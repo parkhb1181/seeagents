@@ -1,0 +1,2070 @@
+//! Agent board: running Claude Code / Codex sessions grouped by status, with
+//! subagents and de-duplicated token estimates.
+//!
+//! The logic is a Rust port of the author's agent-board (Python/Textual) data
+//! layer; the UI, iTerm/AppleScript and tmux parts were intentionally dropped.
+//! Everything here is strictly read-only over `~/.claude` and `~/.codex`, and
+//! every string that leaves this module is redacted first.
+
+// Part of the ported logic (plain-log rules, card helpers) is exercised by tests but not
+// wired to a route yet; the redesigned UI decides what it needs in the next milestone.
+#![allow(dead_code)]
+
+pub mod process;
+pub mod redact;
+pub mod status;
+pub mod subagents;
+pub mod tokens;
+pub mod tool_summary;
+pub mod transcript;
+
+use fancy_regex::Regex as FancyRegex;
+use process::{ProcessSnapshot, SessionProbe, attribute_writers};
+use redact::{redact, summary};
+use serde::Serialize;
+use serde_json::Value;
+use status::{
+    DONE_VISIBLE_SECONDS, EXPIRE_SECONDS, NeedsSource, Probe, Reported, STALE_SECONDS, Status,
+    TailState, Writer, classify, needs_input, tail_state,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex, OnceLock},
+    time::SystemTime,
+};
+use subagents::{SubagentSummary, iso, parse_timestamp, seconds_between};
+use tokens::{ClaudeUsage, LogKind, TokenUsage, scan_file_cached};
+use transcript::{
+    ChatEvent, EVENT_LIMIT, EventLine, bounded_records, feed, json_events, read_events_before,
+    read_last_events, text_content,
+};
+
+/// Time thresholds of the board. Defaults match the `sessions.*` setting defaults.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Thresholds {
+    /// `sessions.staleMinutes`: quiet for longer with no owning process = stopped.
+    pub stale_seconds: f64,
+    /// `sessions.doneHideMinutes`: finished sessions leave the board after this long.
+    pub done_visible_seconds: f64,
+    /// `sessions.boardHours`: older sessions are not discovered at all.
+    pub expire_seconds: f64,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Self {
+            stale_seconds: STALE_SECONDS,
+            done_visible_seconds: DONE_VISIBLE_SECONDS,
+            expire_seconds: EXPIRE_SECONDS,
+        }
+    }
+}
+
+/// Where to look for transcripts, and how to judge their age. Tests point this at
+/// synthetic folders.
+#[derive(Debug, Clone, Default)]
+pub struct Roots {
+    /// `~/.claude/projects` (`None` = Claude is turned off or there is no home directory)
+    pub claude_projects: Option<PathBuf>,
+    /// `~/.codex/sessions`
+    pub codex_sessions: Option<PathBuf>,
+    /// Look up official titles in the Claude/Codex desktop indexes.
+    pub desktop_titles: bool,
+    /// More folders laid out like `~/.claude/projects` (`sessions.extraClaudeRoots`).
+    pub extra_claude_projects: Vec<PathBuf>,
+    /// More folders laid out like `~/.codex/sessions` (`sessions.extraCodexRoots`).
+    pub extra_codex_sessions: Vec<PathBuf>,
+    pub thresholds: Thresholds,
+}
+
+/// A configured extra root may be the data folder itself or its parent
+/// (`D:\work\.claude` as well as `D:\work\.claude\projects`).
+fn resolve_extra_root(raw: &str, child: &str) -> PathBuf {
+    let path = crate::settings::expand_home(raw);
+    let nested = path.join(child);
+    if nested.is_dir() { nested } else { path }
+}
+
+fn unique_dirs<'a>(main: Option<&'a Path>, extra: &'a [PathBuf]) -> Vec<&'a Path> {
+    let mut seen = HashSet::new();
+    main.into_iter()
+        .chain(extra.iter().map(PathBuf::as_path))
+        .filter(|dir| seen.insert(process::normalize_path(&dir.to_string_lossy())))
+        .collect()
+}
+
+impl Roots {
+    pub fn from_home() -> Self {
+        let home = dirs::home_dir();
+        Self {
+            claude_projects: home.as_ref().map(|h| h.join(".claude").join("projects")),
+            codex_sessions: home.as_ref().map(|h| h.join(".codex").join("sessions")),
+            desktop_titles: true,
+            ..Self::default()
+        }
+    }
+
+    /// Roots and thresholds from the user's settings: provider switches, extra
+    /// folders, `staleMinutes` / `doneHideMinutes` / `boardHours`.
+    pub fn from_settings(settings: &crate::settings::Settings) -> Self {
+        let mut roots = Self::from_home();
+        let sessions = &settings.sessions;
+        if settings.providers.claude {
+            roots.extra_claude_projects = sessions
+                .extra_claude_roots
+                .iter()
+                .map(|raw| resolve_extra_root(raw, "projects"))
+                .collect();
+        } else {
+            roots.claude_projects = None;
+        }
+        if settings.providers.codex {
+            roots.extra_codex_sessions = sessions
+                .extra_codex_roots
+                .iter()
+                .map(|raw| resolve_extra_root(raw, "sessions"))
+                .collect();
+        } else {
+            roots.codex_sessions = None;
+        }
+        roots.thresholds = Thresholds {
+            stale_seconds: f64::from(sessions.stale_minutes) * 60.0,
+            done_visible_seconds: f64::from(sessions.done_hide_minutes) * 60.0,
+            expire_seconds: f64::from(sessions.board_hours) * 3600.0,
+        };
+        roots
+    }
+
+    fn claude_dirs(&self) -> Vec<&Path> {
+        unique_dirs(self.claude_projects.as_deref(), &self.extra_claude_projects)
+    }
+
+    fn codex_dirs(&self) -> Vec<&Path> {
+        unique_dirs(self.codex_sessions.as_deref(), &self.extra_codex_sessions)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct StatusCounts {
+    pub running: usize,
+    pub needs: usize,
+    pub failed: usize,
+    pub stopped: usize,
+    pub done: usize,
+}
+
+impl StatusCounts {
+    fn add(&mut self, status: Status) {
+        match status {
+            Status::Running => self.running += 1,
+            Status::Needs => self.needs += 1,
+            Status::Failed => self.failed += 1,
+            Status::Stopped => self.stopped += 1,
+            Status::Done => self.done += 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BoardSession {
+    pub id: String,
+    /// "claude" | "codex"
+    pub provider: &'static str,
+    pub title: String,
+    pub project: Option<String>,
+    pub cwd: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub status: Status,
+    /// Result of writer detection for this session.
+    pub writer: Writer,
+    /// Status Claude Code reports about itself in `~/.claude/sessions/<pid>.json` (unverified pass-through).
+    pub reported_status: Option<String>,
+    /// Present when `status` is `needs`: what the session is waiting for and how we know.
+    pub needs: Option<NeedsInfo>,
+    /// One redacted line describing the last event.
+    pub doing: String,
+    /// Newest card lines (commands, results, edits, messages), redacted.
+    pub events: Vec<EventLine>,
+    pub started_at: Option<String>,
+    pub updated_at: String,
+    pub age_seconds: u64,
+    pub elapsed_seconds: u64,
+    pub tool_calls: usize,
+    /// Session estimate INCLUDING its subagents, de-duplicated by (message.id, requestId).
+    pub tokens: TokenUsage,
+    /// Estimate for the main transcript alone.
+    pub own_tokens: TokenUsage,
+    pub subagents: Vec<SubagentSummary>,
+    pub subagent_counts: StatusCounts,
+    /// True for a Codex subagent rollout whose parent session is not on the board.
+    pub orphan_subagent: bool,
+}
+
+/// Why a session is in the `needs` group. Codes only; the UI words it.
+#[derive(Debug, Clone, Serialize)]
+pub struct NeedsInfo {
+    /// `registry` (Claude Code's own status) | `approval_event` (Codex) | `heuristic`
+    /// (a permission-gated call that has been quiet; can be a slow command).
+    pub source: NeedsSource,
+    /// `permission` | `question` | `unknown`
+    pub kind: &'static str,
+    /// Tool waiting for the answer (`Bash`, `Edit`, `exec_command`, ...), when known.
+    pub tool: Option<String>,
+    /// Its command line or file path, redacted (at most 200 chars), when known.
+    pub command: Option<String>,
+}
+
+fn needs_info(source: NeedsSource, tail: &TailState) -> NeedsInfo {
+    NeedsInfo {
+        source,
+        kind: if tail.pending_question {
+            "question"
+        } else if tail.pending_gated || tail.approval_requested {
+            "permission"
+        } else {
+            "unknown"
+        },
+        tool: Some(tail.pending_tool.clone()).filter(|t| !t.is_empty()),
+        command: Some(tail.pending_hint.clone()).filter(|c| !c.is_empty()),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BoardGroups {
+    pub running: Vec<BoardSession>,
+    pub needs: Vec<BoardSession>,
+    pub failed: Vec<BoardSession>,
+    pub stopped: Vec<BoardSession>,
+    pub done: Vec<BoardSession>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WriterDetection {
+    pub claude_reliable: bool,
+    pub codex_reliable: bool,
+    pub claude_pid_registry: bool,
+    /// Plain-language caveat for the UI.
+    pub note: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BoardSnapshot {
+    pub generated_at: String,
+    pub counts: StatusCounts,
+    pub total_sessions: usize,
+    pub total_subagents: usize,
+    /// Finished sessions older than `sessions.doneHideMinutes` (default 30) that were
+    /// left out (`?all=1` shows them).
+    pub hidden_done: usize,
+    pub tokens_are_estimates: bool,
+    pub writer_detection: WriterDetection,
+    pub groups: BoardGroups,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SubagentDetail {
+    pub provider: &'static str,
+    pub session_id: String,
+    pub agent_id: String,
+    pub summary: Option<SubagentSummary>,
+    /// Newest events (at most 400), redacted.
+    pub events: Vec<ChatEvent>,
+    pub has_older: bool,
+}
+
+// ------------------------------------------------------------
+// Titles
+// ------------------------------------------------------------
+
+static AGENTS_WRAPPER: LazyLock<FancyRegex> =
+    LazyLock::new(|| FancyRegex::new(r"\A\s*#\s+AGENTS\.md\s+instructions(?:\s|$)").unwrap());
+static TAG_BLOCK: LazyLock<FancyRegex> =
+    LazyLock::new(|| FancyRegex::new(r"(?s)<([a-zA-Z_-]+)[^>]*>.*?</\1>").unwrap());
+static FIRST_SENTENCE: LazyLock<FancyRegex> =
+    LazyLock::new(|| FancyRegex::new(r"^(.+?[.!?。])(?=\s|$)").unwrap());
+
+/// Card title: first sentence only. A period must be followed by whitespace or
+/// the end, so names like AGENTS.md are not cut.
+pub fn first_sentence(line: &str) -> String {
+    FIRST_SENTENCE
+        .captures(line)
+        .ok()
+        .flatten()
+        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
+        .unwrap_or_else(|| line.to_owned())
+}
+
+/// First line a human actually typed, skipping injected instruction wrappers
+/// and `<tag>...</tag>` blocks. Ported from agent-board `plain_request`.
+pub fn plain_request(text: &str) -> String {
+    if AGENTS_WRAPPER.is_match(text).unwrap_or(false) {
+        return String::new();
+    }
+    let stripped = TAG_BLOCK.replace_all(text, "");
+    stripped
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('<'))
+        .map(first_sentence)
+        .unwrap_or_default()
+}
+
+// ------------------------------------------------------------
+// Session parsing
+// ------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+struct Parsed {
+    id: String,
+    cwd: String,
+    model: String,
+    effort: String,
+    request: String,
+    assistant: String,
+    custom_title: String,
+    timestamp: String,
+    /// Codex: this rollout belongs to a subagent thread.
+    codex_subagent: bool,
+    codex_parent: String,
+    codex_agent_label: String,
+    events: Vec<ChatEvent>,
+    tail: TailState,
+}
+
+fn str_field<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn set_if_present(slot: &mut String, value: &str) {
+    if !value.is_empty() {
+        *slot = value.to_owned();
+    }
+}
+
+/// The first record can be far larger than the head window (Codex embeds its
+/// base instructions in `session_meta`), so read that one line on its own.
+fn read_first_record(path: &Path, cap: u64) -> Option<Value> {
+    use std::io::Read;
+    let file = File::open(path).ok()?;
+    let mut line = Vec::new();
+    BufReader::new(file.take(cap))
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    if line.last() != Some(&b'\n') {
+        return None;
+    }
+    serde_json::from_slice::<Value>(&line)
+        .ok()
+        .filter(Value::is_object)
+}
+
+fn apply_record(parsed: &mut Parsed, kind: LogKind, record: &Value) {
+    let record_type = str_field(record, "type");
+    let mut request = String::new();
+    match kind {
+        LogKind::Codex => {
+            let Some(payload) = record.get("payload").filter(|p| p.is_object()) else {
+                return;
+            };
+            match record_type {
+                "session_meta" => {
+                    set_if_present(&mut parsed.id, str_field(payload, "id"));
+                    set_if_present(&mut parsed.cwd, str_field(payload, "cwd"));
+                    set_if_present(&mut parsed.model, str_field(payload, "model"));
+                    set_if_present(&mut parsed.timestamp, str_field(payload, "timestamp"));
+                    let source = payload.get("source");
+                    let from_source = source.and_then(|s| s.get("subagent"));
+                    if str_field(payload, "thread_source") == "subagent" || from_source.is_some() {
+                        parsed.codex_subagent = true;
+                    }
+                    // Parent link observed in real rollouts: `parent_thread_id`.
+                    set_if_present(
+                        &mut parsed.codex_parent,
+                        str_field(payload, "parent_thread_id"),
+                    );
+                    if let Some(sub) = from_source {
+                        let label = match sub {
+                            Value::String(s) => s.clone(),
+                            Value::Object(map) => map.keys().next().cloned().unwrap_or_default(),
+                            _ => String::new(),
+                        };
+                        set_if_present(&mut parsed.codex_agent_label, &label);
+                    }
+                }
+                "turn_context" => {
+                    set_if_present(&mut parsed.model, str_field(payload, "model"));
+                    let effort = match str_field(payload, "effort") {
+                        "" => str_field(payload, "reasoning_effort"),
+                        value => value,
+                    };
+                    set_if_present(&mut parsed.effort, effort);
+                    set_if_present(&mut parsed.cwd, str_field(payload, "cwd"));
+                }
+                "response_item" if str_field(payload, "role") == "user" => {
+                    request = payload.get("content").map(text_content).unwrap_or_default();
+                }
+                "event_msg" if str_field(payload, "type") == "user_message" => {
+                    request = str_field(payload, "message").to_owned();
+                }
+                _ => {}
+            }
+        }
+        LogKind::Claude => {
+            set_if_present(&mut parsed.cwd, str_field(record, "cwd"));
+            if parsed.timestamp.is_empty() {
+                set_if_present(&mut parsed.timestamp, str_field(record, "timestamp"));
+            }
+            if record_type == "custom-title" {
+                set_if_present(&mut parsed.custom_title, str_field(record, "customTitle"));
+            }
+            let Some(message) = record.get("message").filter(|m| m.is_object()) else {
+                return;
+            };
+            let model = str_field(message, "model");
+            if !model.starts_with('<') {
+                set_if_present(&mut parsed.model, model);
+            }
+            let is_meta = record
+                .get("isMeta")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if record_type == "user" && !is_meta {
+                request = message.get("content").map(text_content).unwrap_or_default();
+            }
+        }
+    }
+    if parsed.assistant.is_empty()
+        && let Some(event) = json_events(&[(0, record.clone())])
+            .iter()
+            .find(|e| e.kind == "assistant")
+    {
+        parsed.assistant = redact(&plain_request(&event.text));
+    }
+    if parsed.request.is_empty() && !request.is_empty() {
+        let line = plain_request(&redact(&request));
+        if !line.is_empty() {
+            parsed.request = redact(&line);
+        }
+    }
+}
+
+fn title_cache() -> &'static Mutex<HashMap<PathBuf, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The first prompt may sit between the head and tail windows. Scan forward for
+/// it with a 16 MiB budget, skipping oversized records. Only the redacted first
+/// request line is cached, never conversation content.
+fn first_request(path: &Path, kind: LogKind) -> String {
+    if let Some(hit) = title_cache().lock().ok().and_then(|g| g.get(path).cloned()) {
+        return hit;
+    }
+    let mut found = String::new();
+    if let Ok(file) = File::open(path) {
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        let mut consumed: u64 = 0;
+        let mut line = Vec::new();
+        while consumed < 16 * 1024 * 1024 {
+            line.clear();
+            let Ok(read) = reader.read_until(b'\n', &mut line) else {
+                break;
+            };
+            if read == 0 || line.last() != Some(&b'\n') {
+                break;
+            }
+            consumed += read as u64;
+            if read > 1024 * 1024 {
+                continue;
+            }
+            let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+                continue;
+            };
+            let mut scratch = Parsed::default();
+            apply_record(&mut scratch, kind, &record);
+            if !scratch.request.is_empty() {
+                found = scratch.request;
+                break;
+            }
+        }
+    }
+    if !found.is_empty()
+        && let Ok(mut guard) = title_cache().lock()
+    {
+        if guard.len() > 4096 {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), found.clone());
+    }
+    found
+}
+
+type ParseCache = HashMap<PathBuf, (u64, Option<SystemTime>, Option<Parsed>)>;
+
+fn parse_cache() -> &'static Mutex<ParseCache> {
+    static CACHE: OnceLock<Mutex<ParseCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `parse_session_uncached`, memoized on (size, mtime). Only already-redacted
+/// values are held (events are masked when they are created).
+fn parse_session(kind: LogKind, path: &Path) -> Option<Parsed> {
+    let meta = std::fs::metadata(path).ok()?;
+    let signature = (meta.len(), meta.modified().ok());
+    if let Some((len, modified, cached)) =
+        parse_cache().lock().ok().and_then(|g| g.get(path).cloned())
+        && (len, modified) == signature
+    {
+        return cached;
+    }
+    let parsed = parse_session_uncached(kind, path);
+    if let Ok(mut guard) = parse_cache().lock() {
+        if guard.len() > 2048 {
+            guard.clear();
+        }
+        guard.insert(
+            path.to_path_buf(),
+            (signature.0, signature.1, parsed.clone()),
+        );
+    }
+    parsed
+}
+
+fn parse_session_uncached(kind: LogKind, path: &Path) -> Option<Parsed> {
+    let items = bounded_records(path).ok()?;
+    let mut parsed = Parsed::default();
+    if kind == LogKind::Codex
+        && items
+            .first()
+            .is_none_or(|(_, r)| str_field(r, "type") != "session_meta")
+        && let Some(first) = read_first_record(path, 8 * 1024 * 1024)
+    {
+        apply_record(&mut parsed, kind, &first);
+    }
+    for (_, record) in &items {
+        apply_record(&mut parsed, kind, record);
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_owned();
+    match kind {
+        // The file name is what `claude --resume` takes.
+        LogKind::Claude => parsed.id = stem,
+        LogKind::Codex if parsed.id.is_empty() => parsed.id = stem,
+        LogKind::Codex => {}
+    }
+    parsed.events = json_events(&items);
+    parsed.tail = tail_state(&items);
+    if parsed.id.is_empty() && parsed.events.is_empty() {
+        return None;
+    }
+    if parsed.request.is_empty() {
+        parsed.request = first_request(path, kind);
+    }
+    Some(parsed)
+}
+
+fn folder_name(cwd: &str) -> Option<String> {
+    cwd.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+// ------------------------------------------------------------
+// Discovery
+// ------------------------------------------------------------
+
+fn jsonl_files(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, SystemTime)>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            jsonl_files(&path, depth - 1, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+            && let Ok(modified) = entry.metadata().and_then(|m| m.modified())
+        {
+            out.push((path, modified));
+        }
+    }
+}
+
+struct Candidate {
+    kind: LogKind,
+    path: PathBuf,
+    /// Last write to the session itself or any of its subagents.
+    activity: SystemTime,
+    parsed: Parsed,
+}
+
+fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
+    let mut found = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let fresh = |t: SystemTime| seconds_between(now, t) <= roots.thresholds.expire_seconds;
+
+    for root in roots.claude_dirs() {
+        // `<projects>/<proj>/<sessionId>.jsonl` only; subagent files live deeper.
+        let mut files = Vec::new();
+        jsonl_files(root, 2, &mut files);
+        for (path, modified) in files {
+            let activity =
+                subagents::newest_subagent_mtime(&path).map_or(modified, |sub| sub.max(modified));
+            if !fresh(activity) || !seen.insert(path.clone()) {
+                continue;
+            }
+            if let Some(parsed) = parse_session(LogKind::Claude, &path) {
+                found.push(Candidate {
+                    kind: LogKind::Claude,
+                    path,
+                    activity,
+                    parsed,
+                });
+            }
+        }
+    }
+    for root in roots.codex_dirs() {
+        let mut files = Vec::new();
+        jsonl_files(root, 5, &mut files);
+        for (path, modified) in files {
+            if !fresh(modified) || !seen.insert(path.clone()) {
+                continue;
+            }
+            if let Some(parsed) = parse_session(LogKind::Codex, &path) {
+                found.push(Candidate {
+                    kind: LogKind::Codex,
+                    path,
+                    activity: modified,
+                    parsed,
+                });
+            }
+        }
+    }
+    found
+}
+
+fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn doing_line(events: &[EventLine]) -> String {
+    events.last().map(|l| l.text.clone()).unwrap_or_default()
+}
+
+fn title_of(roots: &Roots, kind: LogKind, parsed: &Parsed) -> String {
+    let official = if roots.desktop_titles {
+        match kind {
+            LogKind::Claude => crate::sessions::claude_desktop_title(&parsed.id),
+            LogKind::Codex => crate::sessions::codex_desktop_title(&parsed.id),
+        }
+    } else {
+        None
+    };
+    let title = official
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| Some(parsed.custom_title.clone()).filter(|t| !t.trim().is_empty()))
+        .or_else(|| Some(parsed.request.clone()).filter(|t| !t.is_empty()))
+        .or_else(|| Some(parsed.assistant.clone()).filter(|t| !t.is_empty()))
+        .unwrap_or_default();
+    summary(&title, 120)
+}
+
+fn codex_subagent_summary(
+    candidate: &Candidate,
+    status: Status,
+    now: SystemTime,
+) -> SubagentSummary {
+    let stats = scan_file_cached(LogKind::Codex, &candidate.path);
+    let parsed = &candidate.parsed;
+    let started = parse_timestamp(&parsed.timestamp)
+        .or_else(|| stats.first_timestamp.as_deref().and_then(parse_timestamp));
+    let end = if status.is_live() {
+        now
+    } else {
+        candidate.activity
+    };
+    SubagentSummary {
+        agent_id: parsed.id.clone(),
+        agent_type: if parsed.codex_agent_label.is_empty() {
+            "subagent".to_owned()
+        } else {
+            summary(&parsed.codex_agent_label, 40)
+        },
+        description: summary(
+            if parsed.request.is_empty() {
+                &parsed.assistant
+            } else {
+                &parsed.request
+            },
+            160,
+        ),
+        status,
+        finished: status == Status::Done,
+        depth: 1,
+        parent_agent_id: None,
+        model: Some(parsed.model.clone()).filter(|m| !m.is_empty()),
+        started_at: started.map(iso),
+        updated_at: iso(candidate.activity),
+        elapsed_seconds: seconds_between(end, started.unwrap_or(candidate.activity)) as u64,
+        tool_calls: stats.tool_calls,
+        tokens: stats.usage(LogKind::Codex),
+        now_doing: doing_line(&feed(&parsed.events, 1)),
+    }
+}
+
+/// Build the board from explicit roots, clock and process snapshot (pure enough to test).
+pub fn build_board_from(
+    roots: &Roots,
+    now: SystemTime,
+    snapshot: &ProcessSnapshot,
+    include_old_done: bool,
+) -> BoardSnapshot {
+    let candidates = discover(roots, now);
+    let probes: Vec<SessionProbe> = candidates
+        .iter()
+        .map(|c| SessionProbe {
+            kind: c.kind,
+            session_id: &c.parsed.id,
+            cwd: &c.parsed.cwd,
+            modified: unix_seconds(c.activity),
+        })
+        .collect();
+    let writers = attribute_writers(&probes, snapshot);
+
+    // Codex subagent rollouts hang off their parent thread when it is on the board.
+    let main_codex_ids: Vec<&str> = candidates
+        .iter()
+        .filter(|c| c.kind == LogKind::Codex && !c.parsed.codex_subagent)
+        .map(|c| c.parsed.id.as_str())
+        .collect();
+    let mut codex_children: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut is_child = vec![false; candidates.len()];
+    for (i, candidate) in candidates.iter().enumerate() {
+        let parent = candidate.parsed.codex_parent.as_str();
+        if candidate.kind == LogKind::Codex
+            && candidate.parsed.codex_subagent
+            && main_codex_ids.contains(&parent)
+        {
+            codex_children.entry(parent.to_owned()).or_default().push(i);
+            is_child[i] = true;
+        }
+    }
+
+    let mut groups = BoardGroups::default();
+    let mut counts = StatusCounts::default();
+    let (mut hidden_done, mut total_subagents) = (0usize, 0usize);
+
+    for (i, candidate) in candidates.iter().enumerate() {
+        if is_child[i] {
+            continue;
+        }
+        let parsed = &candidate.parsed;
+        let writer = writers[i];
+        let stale_seconds = roots.thresholds.stale_seconds;
+        let reported_status = (candidate.kind == LogKind::Claude)
+            .then(|| snapshot.claude_sessions.get(&parsed.id))
+            .flatten()
+            .filter(|entry| entry.alive)
+            .and_then(|entry| entry.status.clone());
+        let reported = reported_status.as_deref().map(Reported::parse);
+        let stats = scan_file_cached(candidate.kind, &candidate.path);
+        let own_tokens = stats.usage(candidate.kind);
+        let mut tokens = own_tokens;
+        let mut tool_calls = stats.tool_calls;
+
+        let mut children: Vec<SubagentSummary> = Vec::new();
+        match candidate.kind {
+            LogKind::Claude => {
+                // Merge usage maps so a response present in two files counts once.
+                let mut merged: ClaudeUsage = stats.claude_usage.clone();
+                let parent = subagents::ParentCtx {
+                    writer,
+                    reported,
+                    stale_seconds,
+                };
+                for (child, usage) in subagents::list_claude_subagents(&candidate.path, now, parent)
+                {
+                    merged.merge(&usage);
+                    tool_calls += child.tool_calls;
+                    children.push(child);
+                }
+                tokens = merged.total();
+            }
+            LogKind::Codex => {
+                for index in codex_children.get(&parsed.id).into_iter().flatten() {
+                    let child = &candidates[*index];
+                    let age = seconds_between(now, child.activity);
+                    let child_status = classify(&Probe {
+                        stale_seconds,
+                        ..Probe::new(age, writers[*index], &child.parsed.tail)
+                    });
+                    let row = codex_subagent_summary(child, child_status, now);
+                    tokens = tokens.plus(row.tokens);
+                    tool_calls += row.tool_calls;
+                    children.push(row);
+                }
+            }
+        }
+
+        let age = seconds_between(now, candidate.activity);
+        let probe = Probe {
+            age_seconds: age,
+            writer,
+            tail: &parsed.tail,
+            reported,
+            stale_seconds,
+        };
+        let mut status = classify(&probe);
+        // A parent whose subagent is still live is itself still working.
+        if !status.is_live() && children.iter().any(|c| c.status == Status::Running) {
+            status = Status::Running;
+        }
+        let needs = (status == Status::Needs)
+            .then(|| needs_input(&probe))
+            .flatten()
+            .map(|source| needs_info(source, &parsed.tail));
+        if status == Status::Done
+            && age > roots.thresholds.done_visible_seconds
+            && !include_old_done
+        {
+            hidden_done += 1;
+            continue;
+        }
+
+        let mut subagent_counts = StatusCounts::default();
+        for child in &children {
+            subagent_counts.add(child.status);
+        }
+        total_subagents += children.len();
+
+        let started = parse_timestamp(&parsed.timestamp)
+            .or_else(|| stats.first_timestamp.as_deref().and_then(parse_timestamp));
+        let end = if status.is_live() {
+            now
+        } else {
+            candidate.activity
+        };
+        let lines = feed(&parsed.events, 6);
+
+        let session = BoardSession {
+            id: parsed.id.clone(),
+            provider: match candidate.kind {
+                LogKind::Claude => "claude",
+                LogKind::Codex => "codex",
+            },
+            title: title_of(roots, candidate.kind, parsed),
+            project: folder_name(&parsed.cwd).map(|f| redact(&f)),
+            cwd: Some(redact(&parsed.cwd)).filter(|c| !c.is_empty()),
+            model: Some(parsed.model.clone()).filter(|m| !m.is_empty()),
+            effort: Some(parsed.effort.clone()).filter(|e| !e.is_empty()),
+            status,
+            writer,
+            reported_status,
+            needs,
+            doing: doing_line(&lines),
+            events: lines,
+            started_at: started.map(iso),
+            updated_at: iso(candidate.activity),
+            age_seconds: age as u64,
+            elapsed_seconds: seconds_between(end, started.unwrap_or(candidate.activity)) as u64,
+            tool_calls,
+            tokens,
+            own_tokens,
+            subagents: children,
+            subagent_counts,
+            orphan_subagent: candidate.parsed.codex_subagent,
+        };
+        counts.add(status);
+        match status {
+            Status::Running => groups.running.push(session),
+            Status::Needs => groups.needs.push(session),
+            Status::Failed => groups.failed.push(session),
+            Status::Stopped => groups.stopped.push(session),
+            Status::Done => groups.done.push(session),
+        }
+    }
+
+    for group in [
+        &mut groups.running,
+        &mut groups.needs,
+        &mut groups.failed,
+        &mut groups.stopped,
+        &mut groups.done,
+    ] {
+        group.sort_by(|a, b| {
+            a.age_seconds
+                .cmp(&b.age_seconds)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    BoardSnapshot {
+        generated_at: iso(now),
+        counts,
+        total_sessions: counts.running
+            + counts.needs
+            + counts.failed
+            + counts.stopped
+            + counts.done,
+        total_subagents,
+        hidden_done,
+        tokens_are_estimates: true,
+        writer_detection: WriterDetection {
+            claude_reliable: snapshot.reliable_claude,
+            codex_reliable: snapshot.reliable_codex,
+            claude_pid_registry: snapshot.claude_registry_present,
+            note: "Writer detection checks whether the owning agent process is alive (pid registry / working directory), not which file it has open. When unreliable, sessions are never reported as stopped. 'needs' comes from Claude Code's own status when available (see each session's needs.source); 'heuristic' can be a slow command.",
+        },
+        groups,
+    }
+}
+
+/// Process snapshot honouring `sessions.processProbe`. With the probe off nothing is
+/// known about writers, so no session is ever reported as stopped or needing input.
+fn live_snapshot(settings: &crate::settings::Settings) -> ProcessSnapshot {
+    if settings.sessions.process_probe {
+        process::snapshot()
+    } else {
+        ProcessSnapshot::unreliable()
+    }
+}
+
+/// The live board over the real `~/.claude` and `~/.codex` logs (read-only), using the
+/// current settings (provider switches, extra roots, thresholds, process probe).
+pub fn build_board(include_old_done: bool) -> BoardSnapshot {
+    let settings = crate::settings::current();
+    build_board_from(
+        &Roots::from_settings(&settings),
+        SystemTime::now(),
+        &live_snapshot(&settings),
+        include_old_done,
+    )
+}
+
+/// Drop every cached, already-redacted parse result. Called when a setting that
+/// changes what the cached text looks like (`privacy.redactSecrets`) is switched.
+pub fn clear_caches() {
+    if let Ok(mut guard) = parse_cache().lock() {
+        guard.clear();
+    }
+    if let Ok(mut guard) = title_cache().lock() {
+        guard.clear();
+    }
+    subagents::clear_cache();
+}
+
+/// Who owns a session right now, for `POST /api/sessions/focus`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionOwner {
+    /// The session exists in the local logs.
+    pub found: bool,
+    /// Process that owns the session, when one could be attributed.
+    pub pid: Option<u32>,
+    /// Working directory recorded in the transcript. Stays on this machine: it is only
+    /// used to pick the right window and to build the local deep link.
+    pub cwd: Option<String>,
+    /// The session runs inside the desktop app (Claude Desktop), not a terminal.
+    pub desktop_hosted: bool,
+}
+
+/// Find the process that owns `id`: Claude Code's pid registry first, then an agent
+/// process of the same kind in the session's working directory (the N-th newest
+/// session of a directory goes with the N-th newest process there).
+pub fn session_owner_from(
+    roots: &Roots,
+    provider: &str,
+    id: &str,
+    now: SystemTime,
+    snapshot: &ProcessSnapshot,
+) -> SessionOwner {
+    let kind = match provider {
+        "claude" => LogKind::Claude,
+        "codex" => LogKind::Codex,
+        _ => return SessionOwner::default(),
+    };
+    let candidates = discover(roots, now);
+    let target = candidates
+        .iter()
+        .find(|c| c.kind == kind && c.parsed.id == id);
+    let mut owner = SessionOwner {
+        found: target.is_some(),
+        cwd: target
+            .map(|c| c.parsed.cwd.clone())
+            .filter(|cwd| !cwd.is_empty()),
+        ..SessionOwner::default()
+    };
+    if kind == LogKind::Claude
+        && let Some(entry) = snapshot.claude_sessions.get(id).filter(|e| e.alive)
+    {
+        owner.found = true;
+        owner.pid = Some(entry.pid);
+        owner.desktop_hosted = entry
+            .entrypoint
+            .as_deref()
+            .is_some_and(|e| e.to_ascii_lowercase().contains("desktop"));
+        return owner;
+    }
+    let (Some(target), Some(cwd)) = (target, owner.cwd.as_deref()) else {
+        return owner;
+    };
+    let cwd = process::normalize_path(cwd);
+    let registered: Vec<u32> = snapshot
+        .claude_sessions
+        .values()
+        .filter(|e| e.alive)
+        .map(|e| e.pid)
+        .collect();
+    let registered_sessions: Vec<&str> = snapshot
+        .claude_sessions
+        .values()
+        .filter(|e| e.alive)
+        .map(|e| e.session_id.as_str())
+        .collect();
+    // Sessions of this kind in this directory that the registry does not explain, newest first.
+    let mut peers: Vec<&Candidate> = candidates
+        .iter()
+        .filter(|c| {
+            c.kind == kind
+                && process::normalize_path(&c.parsed.cwd) == cwd
+                && !registered_sessions.contains(&c.parsed.id.as_str())
+        })
+        .collect();
+    peers.sort_by_key(|c| std::cmp::Reverse(c.activity));
+    let mut owners: Vec<&process::AgentProcess> = snapshot
+        .processes
+        .iter()
+        .filter(|p| {
+            p.kind == kind
+                && !p.multi_session_host
+                && !registered.contains(&p.pid)
+                && p.cwd
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .is_some_and(|dir| process::normalize_path(dir) == cwd)
+        })
+        .collect();
+    owners.sort_by_key(|p| std::cmp::Reverse(p.start_time));
+    let rank = peers.iter().position(|c| std::ptr::eq(*c, target));
+    owner.pid = rank.and_then(|r| owners.get(r)).map(|p| p.pid);
+    owner
+}
+
+/// [`session_owner_from`] over the real logs and the live process table.
+pub fn session_owner(provider: &str, id: &str) -> SessionOwner {
+    let settings = crate::settings::current();
+    session_owner_from(
+        &Roots::from_settings(&settings),
+        provider,
+        id,
+        SystemTime::now(),
+        &live_snapshot(&settings),
+    )
+}
+
+/// `seeagents board [--all]`: print counts only (no titles, prompts or transcript text).
+pub fn print_counts(include_old_done: bool) {
+    let started = std::time::Instant::now();
+    let board = build_board(include_old_done);
+    let first_ms = started.elapsed().as_millis();
+    let again = std::time::Instant::now();
+    let _ = build_board(include_old_done);
+    let g = &board.groups;
+    let sessions: Vec<&BoardSession> = g
+        .running
+        .iter()
+        .chain(&g.needs)
+        .chain(&g.failed)
+        .chain(&g.stopped)
+        .chain(&g.done)
+        .collect();
+    let by = |provider: &str| sessions.iter().filter(|s| s.provider == provider).count();
+    let mut sub = StatusCounts::default();
+    for s in &sessions {
+        for child in &s.subagents {
+            sub.add(child.status);
+        }
+    }
+    let writers = |w: Writer| sessions.iter().filter(|s| s.writer == w).count();
+    println!(
+        "sessions: {} (claude {}, codex {})",
+        board.total_sessions,
+        by("claude"),
+        by("codex")
+    );
+    println!(
+        "status: running {} / needs {} / failed {} / stopped {} / done {} (hidden done {})",
+        board.counts.running,
+        board.counts.needs,
+        board.counts.failed,
+        board.counts.stopped,
+        board.counts.done,
+        board.hidden_done
+    );
+    println!(
+        "subagents: {} (running {} / needs {} / failed {} / stopped {} / done {})",
+        board.total_subagents, sub.running, sub.needs, sub.failed, sub.stopped, sub.done
+    );
+    println!(
+        "writers: alive {} / absent {} / unknown {} | reliable: claude {} codex {} | claude pid registry {}",
+        writers(Writer::Alive),
+        writers(Writer::Absent),
+        writers(Writer::Unknown),
+        board.writer_detection.claude_reliable,
+        board.writer_detection.codex_reliable,
+        board.writer_detection.claude_pid_registry
+    );
+    println!(
+        "token estimate (deduped, incl. subagents): {} over {} responses; titled sessions {}; with tool calls {}",
+        sessions.iter().map(|s| s.tokens.total).sum::<u64>(),
+        sessions.iter().map(|s| s.tokens.requests).sum::<usize>(),
+        sessions.iter().filter(|s| !s.title.is_empty()).count(),
+        sessions.iter().filter(|s| s.tool_calls > 0).count()
+    );
+    println!(
+        "build time: first {first_ms} ms, cached {} ms",
+        again.elapsed().as_millis()
+    );
+    for name in ["claude", "codex"] {
+        let found = crate::platform::find_cli_binary(name);
+        let kind = found
+            .as_deref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .unwrap_or("no extension");
+        println!(
+            "cli {name}: {}",
+            if found.is_some() {
+                format!("found ({kind})")
+            } else {
+                "not found".into()
+            }
+        );
+    }
+    println!(
+        "claude desktop session index roots: {}",
+        crate::platform::claude_desktop_session_roots().len()
+    );
+}
+
+fn is_safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// One page of a session's own transcript (`GET /api/sessions/{provider}/{id}/events`).
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionEvents {
+    pub provider: &'static str,
+    pub session_id: String,
+    /// Oldest first, redacted. At most `limit` (400) events, plus the rest of a record
+    /// that would otherwise be split.
+    pub events: Vec<ChatEvent>,
+    pub has_older: bool,
+    /// Pass as `?before=` to load the page above this one (`null` when there is none).
+    pub next_before: Option<u64>,
+}
+
+/// Transcript file of a main session, from explicit roots.
+fn session_file(roots: &Roots, provider: &str, session_id: &str) -> Option<(LogKind, PathBuf)> {
+    // The id becomes a path component: allow nothing that could leave the root.
+    if !is_safe_id(session_id) {
+        return None;
+    }
+    match provider {
+        "claude" => roots.claude_dirs().into_iter().find_map(|root| {
+            std::fs::read_dir(root).ok()?.flatten().find_map(|project| {
+                let path = project.path().join(format!("{session_id}.jsonl"));
+                path.is_file().then_some((LogKind::Claude, path))
+            })
+        }),
+        "codex" => {
+            let mut files = Vec::new();
+            for root in roots.codex_dirs() {
+                jsonl_files(root, 5, &mut files);
+            }
+            // Rollout file names end with the thread id; confirm against session_meta.
+            files
+                .into_iter()
+                .filter(|(path, _)| {
+                    path.file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.ends_with(session_id))
+                })
+                .find_map(|(path, _)| {
+                    let parsed = parse_session(LogKind::Codex, &path)?;
+                    (parsed.id == session_id).then_some((LogKind::Codex, path))
+                })
+        }
+        _ => None,
+    }
+}
+
+/// A page of redacted events of one session, from explicit roots. `before` is the
+/// `next_before` of the page below (`None` = the newest page).
+pub fn session_events_from(
+    roots: &Roots,
+    provider: &str,
+    session_id: &str,
+    before: Option<u64>,
+    limit: usize,
+) -> Option<SessionEvents> {
+    let (kind, path) = session_file(roots, provider, session_id)?;
+    let limit = limit.clamp(1, EVENT_LIMIT);
+    let (events, has_older) = read_events_before(&path, true, limit, before).ok()?;
+    Some(SessionEvents {
+        provider: match kind {
+            LogKind::Claude => "claude",
+            LogKind::Codex => "codex",
+        },
+        session_id: session_id.to_owned(),
+        next_before: events.first().map(|e| e.offset).filter(|_| has_older),
+        events,
+        has_older,
+    })
+}
+
+/// `GET /api/sessions/{provider}/{id}/events`
+pub fn session_events(
+    provider: &str,
+    session_id: &str,
+    before: Option<u64>,
+    limit: usize,
+) -> Option<SessionEvents> {
+    let settings = crate::settings::current();
+    session_events_from(
+        &Roots::from_settings(&settings),
+        provider,
+        session_id,
+        before,
+        limit,
+    )
+}
+
+/// Redacted events of one subagent, from explicit roots.
+pub fn subagent_events_from(
+    roots: &Roots,
+    provider: &str,
+    session_id: &str,
+    agent_id: &str,
+    now: SystemTime,
+    snapshot: &ProcessSnapshot,
+) -> Option<SubagentDetail> {
+    // Ids become path components: allow nothing that could leave the session folder.
+    if !is_safe_id(session_id) || !is_safe_id(agent_id) {
+        return None;
+    }
+    match provider {
+        "claude" => {
+            let transcript = roots.claude_dirs().into_iter().find_map(|root| {
+                std::fs::read_dir(root).ok()?.flatten().find_map(|project| {
+                    let path = project
+                        .path()
+                        .join(session_id)
+                        .join("subagents")
+                        .join(format!("agent-{agent_id}.jsonl"));
+                    path.is_file().then_some(path)
+                })
+            })?;
+            let probe = [SessionProbe {
+                kind: LogKind::Claude,
+                session_id,
+                cwd: "",
+                modified: 0,
+            }];
+            let writer = attribute_writers(&probe, snapshot)[0];
+            let (events, has_older) = read_last_events(&transcript, true, EVENT_LIMIT).ok()?;
+            Some(SubagentDetail {
+                provider: "claude",
+                session_id: session_id.to_owned(),
+                agent_id: agent_id.to_owned(),
+                summary: subagents::summarize_claude_subagent(
+                    &transcript,
+                    now,
+                    subagents::ParentCtx {
+                        writer,
+                        reported: snapshot
+                            .claude_sessions
+                            .get(session_id)
+                            .filter(|entry| entry.alive)
+                            .and_then(|entry| entry.status.as_deref())
+                            .map(Reported::parse),
+                        stale_seconds: roots.thresholds.stale_seconds,
+                    },
+                )
+                .map(|(s, _)| s),
+                events,
+                has_older,
+            })
+        }
+        "codex" => {
+            let mut files = Vec::new();
+            for root in roots.codex_dirs() {
+                jsonl_files(root, 5, &mut files);
+            }
+            // Rollout file names end with the thread id; confirm against session_meta.
+            let (path, modified, parsed) = files
+                .into_iter()
+                .filter(|(path, _)| {
+                    path.file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.ends_with(agent_id))
+                })
+                .find_map(|(path, modified)| {
+                    let parsed = parse_session(LogKind::Codex, &path)?;
+                    let matches = parsed.id == agent_id
+                        && parsed.codex_subagent
+                        && (parsed.codex_parent == session_id || parsed.codex_parent.is_empty());
+                    matches.then_some((path, modified, parsed))
+                })?;
+            let probe = [SessionProbe {
+                kind: LogKind::Codex,
+                session_id: agent_id,
+                cwd: &parsed.cwd,
+                modified: unix_seconds(modified),
+            }];
+            let writer = attribute_writers(&probe, snapshot)[0];
+            let status = classify(&Probe {
+                stale_seconds: roots.thresholds.stale_seconds,
+                ..Probe::new(seconds_between(now, modified), writer, &parsed.tail)
+            });
+            let (events, has_older) = read_last_events(&path, true, EVENT_LIMIT).ok()?;
+            let candidate = Candidate {
+                kind: LogKind::Codex,
+                path,
+                activity: modified,
+                parsed,
+            };
+            Some(SubagentDetail {
+                provider: "codex",
+                session_id: session_id.to_owned(),
+                agent_id: agent_id.to_owned(),
+                summary: Some(codex_subagent_summary(&candidate, status, now)),
+                events,
+                has_older,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `GET /api/sessions/{provider}/{id}/subagents/{agent_id}`
+pub fn subagent_events(provider: &str, session_id: &str, agent_id: &str) -> Option<SubagentDetail> {
+    let settings = crate::settings::current();
+    subagent_events_from(
+        &Roots::from_settings(&settings),
+        provider,
+        session_id,
+        agent_id,
+        SystemTime::now(),
+        &live_snapshot(&settings),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::transcript::tests::{claude_rows, codex_rows};
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    fn write(path: &Path, rows: &[Value], age_seconds: u64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let data: String = rows.iter().map(|r| format!("{r}\n")).collect();
+        std::fs::write(path, data).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(age_seconds))
+            .unwrap();
+    }
+
+    fn temp_roots(tag: &str) -> (PathBuf, Roots) {
+        let base =
+            std::env::temp_dir().join(format!("seeagents-board-{tag}-{}", uuid::Uuid::new_v4()));
+        let roots = Roots {
+            claude_projects: Some(base.join("claude")),
+            codex_sessions: Some(base.join("codex")),
+            desktop_titles: false,
+            ..Roots::default()
+        };
+        (base, roots)
+    }
+
+    fn all(board: &BoardSnapshot) -> Vec<&BoardSession> {
+        let g = &board.groups;
+        g.running
+            .iter()
+            .chain(&g.needs)
+            .chain(&g.failed)
+            .chain(&g.stopped)
+            .chain(&g.done)
+            .collect()
+    }
+
+    #[test]
+    fn plain_request_skips_injected_wrappers() {
+        assert_eq!(
+            plain_request("# AGENTS.md instructions for /x\n<INSTRUCTIONS>...</INSTRUCTIONS>"),
+            ""
+        );
+        assert_eq!(
+            plain_request(
+                "<system-reminder>\nhidden\n</system-reminder>\n\nAGENTS.md 를 고쳐 주세요. 그리고 테스트도."
+            ),
+            "AGENTS.md 를 고쳐 주세요."
+        );
+        assert_eq!(plain_request("<local-command-stdout>x"), "");
+        assert_eq!(first_sentence("버전 1.2 확인"), "버전 1.2 확인");
+        assert_eq!(first_sentence("Done! Next"), "Done!");
+    }
+
+    // Ported from test_sessions.py::test_sessions_models_names_feeds_children_and_expiry
+    #[test]
+    fn board_groups_sessions_with_children_and_expiry() {
+        let (base, roots) = temp_roots("main");
+        let claude = roots.claude_projects.clone().unwrap();
+        let codex = roots.codex_sessions.clone().unwrap();
+        write(
+            &codex.join("2026/11/12/rollout-one.jsonl"),
+            &codex_rows("codex-one"),
+            0,
+        );
+        write(
+            &claude.join("project/session.jsonl"),
+            &claude_rows("claude-one", ""),
+            200,
+        );
+        write(
+            &claude.join("project/session/subagents/agent-child.jsonl"),
+            &claude_rows("claude-one", "child"),
+            201,
+        );
+        write(
+            &codex.join("2026/11/12/rollout-old.jsonl"),
+            &codex_rows("old"),
+            EXPIRE_SECONDS as u64 + 60,
+        );
+
+        let now = SystemTime::now();
+        let board = build_board_from(&roots, now, &ProcessSnapshot::reliable_empty(), false);
+        assert_eq!(
+            board.total_sessions, 2,
+            "expired rollout must not be discovered"
+        );
+        assert!(all(&board).iter().all(|s| s.id != "old"));
+
+        let codex_session = board
+            .groups
+            .running
+            .iter()
+            .find(|s| s.provider == "codex")
+            .unwrap();
+        assert_eq!(codex_session.id, "codex-one");
+        assert_eq!(codex_session.model.as_deref(), Some("gpt-6-astra"));
+        assert_eq!(codex_session.effort.as_deref(), Some("high"));
+        assert_eq!(codex_session.project.as_deref(), Some("project"));
+        assert!(codex_session.title.starts_with("기능을 수정해 주세요"));
+        assert!(!codex_session.title.contains("synthetic@example.com"));
+        assert!(
+            codex_session
+                .events
+                .iter()
+                .any(|e| e.kind == "add" && e.text.contains("+new"))
+        );
+        assert!(codex_session.events.iter().any(|e| e.kind == "remove"));
+        assert_eq!(codex_session.doing, "수정했습니다");
+        assert_eq!(codex_session.tool_calls, 2);
+        assert_eq!(
+            codex_session.started_at.as_deref(),
+            Some("2033-05-18T03:30:00Z")
+        );
+
+        // 200s old with a final text answer: done, and so is its child.
+        let parent = board
+            .groups
+            .done
+            .iter()
+            .find(|s| s.provider == "claude")
+            .unwrap();
+        assert_eq!(parent.id, "session");
+        assert_eq!(parent.model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(parent.title, format!("첫 요청 {}", "길".repeat(60)));
+        assert_eq!(parent.project.as_deref(), Some("claude-project"));
+        assert_eq!(parent.subagents.len(), 1);
+        assert_eq!(parent.subagents[0].agent_id, "child");
+        assert_eq!(parent.subagents[0].status, Status::Done);
+        assert_eq!(parent.subagent_counts.done, 1);
+        assert_eq!(board.total_subagents, 1);
+        assert_eq!(
+            board.counts,
+            StatusCounts {
+                running: 1,
+                done: 1,
+                ..Default::default()
+            }
+        );
+
+        // Later: everything is done; later still: done cards are hidden unless asked for.
+        let later = now + Duration::from_secs(181);
+        let board = build_board_from(&roots, later, &ProcessSnapshot::reliable_empty(), false);
+        assert_eq!(
+            board.counts,
+            StatusCounts {
+                done: 2,
+                ..Default::default()
+            }
+        );
+        let much_later = now + Duration::from_secs(1801);
+        let board = build_board_from(
+            &roots,
+            much_later,
+            &ProcessSnapshot::reliable_empty(),
+            false,
+        );
+        assert_eq!((board.total_sessions, board.hidden_done), (0, 2));
+        let board = build_board_from(&roots, much_later, &ProcessSnapshot::reliable_empty(), true);
+        assert_eq!(board.counts.done, 2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn settings_drive_roots_and_thresholds() {
+        let (base, mut roots) = temp_roots("settings");
+        let claude = roots.claude_projects.clone().unwrap();
+        // Only a prompt, quiet for 12 minutes; and a finished session, quiet for 10 minutes.
+        write(
+            &claude.join("p/open.jsonl"),
+            &claude_rows("open", "")[..1],
+            12 * 60,
+        );
+        write(
+            &claude.join("p/finished.jsonl"),
+            &claude_rows("finished", ""),
+            10 * 60,
+        );
+        // A session that only exists in an extra root (given as the parent of `projects/`).
+        let extra = base.join("elsewhere");
+        write(
+            &extra.join("projects/q/far.jsonl"),
+            &claude_rows("far", ""),
+            10,
+        );
+
+        let now = SystemTime::now();
+        let snapshot = ProcessSnapshot::reliable_empty();
+        let board = build_board_from(&roots, now, &snapshot, false);
+        assert_eq!(
+            board.counts,
+            StatusCounts {
+                running: 1,
+                done: 1,
+                ..Default::default()
+            }
+        );
+
+        // staleMinutes 10 -> the open one is stopped; doneHideMinutes 5 -> the finished one is hidden.
+        roots.thresholds.stale_seconds = 600.0;
+        roots.thresholds.done_visible_seconds = 300.0;
+        let board = build_board_from(&roots, now, &snapshot, false);
+        assert_eq!(
+            board.counts,
+            StatusCounts {
+                stopped: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(board.hidden_done, 1);
+
+        // boardHours: nothing older than 11 minutes is listed at all.
+        roots.thresholds.expire_seconds = 11.0 * 60.0;
+        let board = build_board_from(&roots, now, &snapshot, true);
+        assert_eq!(
+            all(&board)
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["finished"]
+        );
+
+        // Extra roots are scanned too, and listing the main root twice changes nothing.
+        roots.thresholds = Thresholds::default();
+        roots.extra_claude_projects = vec![
+            resolve_extra_root(&extra.to_string_lossy(), "projects"),
+            claude.clone(),
+        ];
+        let board = build_board_from(&roots, now, &snapshot, true);
+        let mut ids: Vec<_> = all(&board).iter().map(|s| s.id.clone()).collect();
+        ids.sort();
+        assert_eq!(ids, ["far", "finished", "open"]);
+
+        // A provider that is switched off is not scanned.
+        let mut settings = crate::settings::Settings::default();
+        settings.providers.claude = false;
+        settings.sessions.stale_minutes = 5;
+        settings.sessions.board_hours = 2;
+        let from_settings = Roots::from_settings(&settings);
+        assert!(
+            from_settings.claude_projects.is_none()
+                && from_settings.extra_claude_projects.is_empty()
+        );
+        assert_eq!(
+            from_settings.thresholds,
+            Thresholds {
+                stale_seconds: 300.0,
+                done_visible_seconds: 1800.0,
+                expire_seconds: 7200.0
+            }
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn session_owner_uses_registry_then_working_directory() {
+        let (base, roots) = temp_roots("owner");
+        let claude = roots.claude_projects.clone().unwrap();
+        let codex = roots.codex_sessions.clone().unwrap();
+        write(&claude.join("p/reg.jsonl"), &claude_rows("reg", ""), 5);
+        write(
+            &codex.join("2026/11/12/rollout-new.jsonl"),
+            &codex_rows("codex-new"),
+            5,
+        );
+        write(
+            &codex.join("2026/11/12/rollout-old.jsonl"),
+            &codex_rows("codex-old"),
+            50,
+        );
+
+        let mut snapshot = ProcessSnapshot::reliable_empty();
+        snapshot.claude_sessions.insert(
+            "reg".into(),
+            process::ClaudeSessionPid {
+                pid: 77,
+                session_id: "reg".into(),
+                status: Some("idle".into()),
+                alive: true,
+                entrypoint: Some("claude-desktop".into()),
+            },
+        );
+        for (pid, start_time) in [(201, 100), (202, 900)] {
+            snapshot.processes.push(process::AgentProcess {
+                pid,
+                kind: LogKind::Codex,
+                cwd: Some(PathBuf::from("/synthetic/project")),
+                start_time,
+                multi_session_host: false,
+            });
+        }
+        let now = SystemTime::now();
+        let owner = session_owner_from(&roots, "claude", "reg", now, &snapshot);
+        assert_eq!(
+            (owner.found, owner.pid, owner.desktop_hosted),
+            (true, Some(77), true)
+        );
+        assert_eq!(owner.cwd.as_deref(), Some("/synthetic/claude-project"));
+        // Newest session <-> newest process in the same directory.
+        assert_eq!(
+            session_owner_from(&roots, "codex", "codex-new", now, &snapshot).pid,
+            Some(202)
+        );
+        assert_eq!(
+            session_owner_from(&roots, "codex", "codex-old", now, &snapshot).pid,
+            Some(201)
+        );
+        let missing = session_owner_from(&roots, "codex", "nope", now, &snapshot);
+        assert_eq!(missing, SessionOwner::default());
+        assert!(!session_owner_from(&roots, "antigravity", "reg", now, &snapshot).found);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn session_events_page_backwards_without_splitting_records() {
+        let (base, roots) = temp_roots("events");
+        let claude = roots.claude_projects.clone().unwrap();
+        let codex = roots.codex_sessions.clone().unwrap();
+        let mut rows = vec![
+            json!({"type":"user","sessionId":"sess","cwd":"/synthetic/p",
+            "message":{"content":"시작 password=hunter2"}}),
+        ];
+        for i in 0..7 {
+            // Two events per record: a command and a message.
+            rows.push(json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":format!("t{i}"),"name":"Bash","input":{"command":format!("step {i}")}},
+                {"type":"text","text":format!("note {i}")}]}}));
+        }
+        write(&claude.join("p/sess.jsonl"), &rows, 5);
+        write(
+            &codex.join("2026/11/12/rollout-2026-cx-1.jsonl"),
+            &codex_rows("cx-1"),
+            5,
+        );
+
+        // Newest page: limit 5 falls inside a record, so that record is kept whole (6 events).
+        let page = session_events_from(&roots, "claude", "sess", None, 5).unwrap();
+        let texts = |p: &SessionEvents| p.events.iter().map(|e| e.text.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            texts(&page),
+            ["step 4", "note 4", "step 5", "note 5", "step 6", "note 6"]
+        );
+        assert_eq!(page.events[0].tool, "Bash");
+        assert!(page.has_older && page.next_before.is_some());
+
+        // Walk up to the top; every event is seen exactly once, in order.
+        let mut all_texts = texts(&page);
+        let mut cursor = page.next_before;
+        let mut pages = 1;
+        while let Some(before) = cursor {
+            let older = session_events_from(&roots, "claude", "sess", Some(before), 5).unwrap();
+            let mut merged = texts(&older);
+            merged.extend(all_texts);
+            all_texts = merged;
+            cursor = older.next_before;
+            pages += 1;
+            assert!(pages < 10);
+        }
+        assert_eq!(all_texts.len(), 15);
+        assert_eq!(all_texts[0], "시작 password=[REDACTED]");
+        assert_eq!(&all_texts[1..3], ["step 0", "note 0"]);
+        assert_eq!(pages, 3);
+
+        let codex_page = session_events_from(&roots, "codex", "cx-1", None, 400).unwrap();
+        assert_eq!(codex_page.events.len(), 6);
+        assert!(!codex_page.has_older && codex_page.next_before.is_none());
+
+        for (provider, id) in [
+            ("claude", "nope"),
+            ("claude", "../sess"),
+            ("claude", "sess.jsonl"),
+            ("codex", "nope"),
+            ("antigravity", "sess"),
+        ] {
+            assert!(
+                session_events_from(&roots, provider, id, None, 400).is_none(),
+                "{provider} {id}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unreliable_snapshot_never_reports_stopped() {
+        let (base, roots) = temp_roots("unreliable");
+        let claude = roots.claude_projects.clone().unwrap();
+        // Only a user prompt: no final answer, quiet for an hour.
+        write(
+            &claude.join("p/s1.jsonl"),
+            &claude_rows("s1", "")[..1],
+            3600,
+        );
+        let now = SystemTime::now();
+        let stopped = build_board_from(&roots, now, &ProcessSnapshot::reliable_empty(), false);
+        assert_eq!(
+            stopped.counts,
+            StatusCounts {
+                stopped: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(stopped.groups.stopped[0].writer, Writer::Absent);
+        let unknown = build_board_from(&roots, now, &ProcessSnapshot::unreliable(), false);
+        assert_eq!(
+            unknown.counts,
+            StatusCounts {
+                running: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(unknown.groups.running[0].writer, Writer::Unknown);
+        assert!(!unknown.writer_detection.claude_reliable);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn usage_row(
+        sid: &str,
+        message_id: &str,
+        request_id: &str,
+        output: u64,
+        block: Value,
+    ) -> Value {
+        json!({"type":"assistant","sessionId":sid,"cwd":"/synthetic/tok","requestId":request_id,
+               "timestamp":"2033-05-18T03:31:00Z",
+               "message":{"id":message_id,"model":"claude-sonnet-5-5","stop_reason":"end_turn",
+                          "usage":{"input_tokens":10,"output_tokens":output,
+                                   "cache_creation_input_tokens":0,"cache_read_input_tokens":0},
+                          "content":[block]}})
+    }
+
+    #[test]
+    fn session_tokens_include_subagents_once_and_live_registry_marks_needs() {
+        let (base, roots) = temp_roots("tokens");
+        let claude = roots.claude_projects.clone().unwrap();
+        let text = json!({"type":"text","text":"부모 답"});
+        let parent_rows = vec![
+            json!({"type":"user","sessionId":"sess","cwd":"/synthetic/tok","timestamp":"2033-05-18T03:30:00Z",
+                   "message":{"content":"토큰 합계를 확인해 주세요"}}),
+            usage_row("sess", "msg_p", "req_p", 100, text.clone()),
+            usage_row("sess", "msg_p", "req_p", 100, text.clone()),
+            // Parent's record of the finished subagent: totals here must NOT be added again.
+            json!({"type":"user","sessionId":"sess","toolUseResult":{"agentId":"kid","status":"completed","totalTokens":777777},
+                   "message":{"content":[{"type":"tool_result","tool_use_id":"toolu_agent","content":"sub done"}]}}),
+            json!({"type":"assistant","sessionId":"sess","requestId":"req_q",
+                   "message":{"id":"msg_q","stop_reason":"tool_use",
+                              "usage":{"input_tokens":1,"output_tokens":9,"cache_creation_input_tokens":0,"cache_read_input_tokens":0},
+                              "content":[{"type":"tool_use","id":"toolu_wait","name":"Bash","input":{"command":"deploy --prod"}}]}}),
+        ];
+        write(&claude.join("p/sess.jsonl"), &parent_rows, 60);
+        let kid_rows = vec![
+            json!({"type":"user","sessionId":"sess","agentId":"kid","isSidechain":true,"message":{"content":"하위 작업"}}),
+            usage_row(
+                "sess",
+                "msg_k",
+                "req_k",
+                30,
+                json!({"type":"text","text":"하위 완료"}),
+            ),
+            usage_row(
+                "sess",
+                "msg_k",
+                "req_k",
+                50,
+                json!({"type":"text","text":"하위 완료"}),
+            ),
+        ];
+        write(
+            &claude.join("p/sess/subagents/agent-kid.jsonl"),
+            &kid_rows,
+            90,
+        );
+        std::fs::write(
+            claude.join("p/sess/subagents/agent-kid.meta.json"),
+            json!({"agentType":"general-purpose","description":"하위 작업","spawnDepth":1,"finished":true}).to_string(),
+        )
+        .unwrap();
+
+        // Claude Code's pid registry says the owning process is alive.
+        let mut snapshot = ProcessSnapshot::reliable_empty();
+        snapshot.claude_registry_present = true;
+        snapshot.claude_sessions.insert(
+            "sess".into(),
+            process::ClaudeSessionPid {
+                pid: 1,
+                session_id: "sess".into(),
+                status: Some("idle".into()),
+                alive: true,
+                entrypoint: None,
+            },
+        );
+        let board = build_board_from(&roots, SystemTime::now(), &snapshot, false);
+        assert_eq!(
+            board.counts,
+            StatusCounts {
+                needs: 1,
+                ..Default::default()
+            }
+        );
+        let session = &board.groups.needs[0];
+        assert_eq!(session.writer, Writer::Alive);
+        assert_eq!(session.reported_status.as_deref(), Some("idle"));
+        let needs = session.needs.as_ref().expect("needs info");
+        assert_eq!(
+            (needs.source, needs.kind),
+            (NeedsSource::Registry, "permission")
+        );
+        assert_eq!(needs.tool.as_deref(), Some("Bash"));
+        assert_eq!(needs.command.as_deref(), Some("deploy --prod"));
+        assert_eq!(
+            serde_json::to_value(needs).unwrap()["source"],
+            json!("registry")
+        );
+        assert_eq!(session.doing, "$ deploy --prod");
+        // own: msg_p (10+100) + msg_q (1+9) = 120; child: msg_k max(30,50)+10 = 60.
+        assert_eq!(
+            (session.own_tokens.total, session.own_tokens.requests),
+            (120, 2)
+        );
+        assert_eq!((session.tokens.total, session.tokens.requests), (180, 3));
+        assert!(session.tokens.estimated);
+        assert_eq!(session.subagents[0].tokens.total, 60);
+        assert_eq!(session.tool_calls, 1);
+        assert_eq!(session.title, "토큰 합계를 확인해 주세요");
+
+        // The same log while Claude Code reports itself busy: the tool is running, nobody is asked.
+        if let Some(entry) = snapshot.claude_sessions.get_mut("sess") {
+            entry.status = Some("busy".into());
+        }
+        let board = build_board_from(&roots, SystemTime::now(), &snapshot, false);
+        assert_eq!(
+            board.counts,
+            StatusCounts {
+                running: 1,
+                ..Default::default()
+            }
+        );
+        assert!(board.groups.running[0].needs.is_none());
+
+        // Without a live writer the same log is just a quiet running session.
+        let board = build_board_from(
+            &roots,
+            SystemTime::now(),
+            &ProcessSnapshot::reliable_empty(),
+            false,
+        );
+        assert_eq!(
+            board.counts,
+            StatusCounts {
+                running: 1,
+                ..Default::default()
+            }
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn codex_subagent_rollouts_attach_to_parent_thread() {
+        let (base, roots) = temp_roots("codexsub");
+        let codex = roots.codex_sessions.clone().unwrap();
+        write(
+            &codex.join("2026/11/12/rollout-2026-parent-1.jsonl"),
+            &codex_rows("parent-1"),
+            10,
+        );
+        let mut child = codex_rows("child-1");
+        child[0]["payload"]["source"] = json!({"subagent": {"other": "reviewer"}});
+        child[0]["payload"]["thread_source"] = json!("subagent");
+        child[0]["payload"]["parent_thread_id"] = json!("parent-1");
+        child[0]["payload"]["base_instructions"] = json!("synthetic instructions ".repeat(10000));
+        child.push(
+            json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":
+            {"input_tokens":50,"cached_input_tokens":20,"output_tokens":7,"total_tokens":57}}}}),
+        );
+        write(
+            &codex.join("2026/11/12/rollout-2026-child-1.jsonl"),
+            &child,
+            20,
+        );
+        let mut orphan = codex_rows("orphan-1");
+        orphan[0]["payload"]["thread_source"] = json!("subagent");
+        orphan[0]["payload"]["parent_thread_id"] = json!("missing-parent");
+        write(
+            &codex.join("2026/11/12/rollout-2026-orphan-1.jsonl"),
+            &orphan,
+            30,
+        );
+
+        let now = SystemTime::now();
+        let snapshot = ProcessSnapshot::reliable_empty();
+        let board = build_board_from(&roots, now, &snapshot, false);
+        assert_eq!(board.total_sessions, 2);
+        let parent = all(&board)
+            .into_iter()
+            .find(|s| s.id == "parent-1")
+            .unwrap();
+        assert_eq!(parent.subagents.len(), 1);
+        let child = &parent.subagents[0];
+        assert_eq!(
+            (child.agent_id.as_str(), child.agent_type.as_str()),
+            ("child-1", "other")
+        );
+        assert!(child.description.starts_with("기능을 수정해 주세요"));
+        assert_eq!(
+            (
+                child.tokens.input,
+                child.tokens.cache_read,
+                child.tokens.total
+            ),
+            (30, 20, 57)
+        );
+        assert_eq!(parent.tokens.total, 57);
+        assert_eq!(parent.tool_calls, 4);
+        let orphan = all(&board)
+            .into_iter()
+            .find(|s| s.id == "orphan-1")
+            .unwrap();
+        assert!(orphan.orphan_subagent && orphan.subagents.is_empty());
+
+        let detail =
+            subagent_events_from(&roots, "codex", "parent-1", "child-1", now, &snapshot).unwrap();
+        assert_eq!(detail.summary.unwrap().agent_id, "child-1");
+        assert!(
+            detail
+                .events
+                .iter()
+                .any(|e| e.kind == "command" && e.text == "pytest -q")
+        );
+        assert!(
+            subagent_events_from(&roots, "codex", "other-parent", "child-1", now, &snapshot)
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn subagent_events_are_redacted_bounded_and_path_safe() {
+        let (base, roots) = temp_roots("detail");
+        let claude = roots.claude_projects.clone().unwrap();
+        let mut rows = vec![
+            json!({"type":"user","sessionId":"sess","agentId":"kid","isSidechain":true,
+            "message":{"content":"배포 키는 api_key=SYNTHETICSECRET123 입니다"}}),
+        ];
+        for i in 0..450 {
+            rows.push(
+                json!({"type":"assistant","agentId":"kid","timestamp":"2033-05-18T03:31:00Z",
+                "message":{"content":[{"type":"text","text":format!("단계 {i}")}]}}),
+            );
+        }
+        write(&claude.join("p/sess/subagents/agent-kid.jsonl"), &rows, 5);
+        std::fs::write(claude.join("outside.jsonl"), "{}\n").unwrap();
+
+        let now = SystemTime::now();
+        let snapshot = ProcessSnapshot::reliable_empty();
+        let detail = subagent_events_from(&roots, "claude", "sess", "kid", now, &snapshot).unwrap();
+        assert_eq!(detail.events.len(), 400);
+        assert!(detail.has_older);
+        assert_eq!(detail.events.last().unwrap().text, "단계 449");
+        assert_eq!(detail.events[0].text, "단계 50");
+        assert_eq!(detail.summary.as_ref().unwrap().agent_type, "subagent");
+
+        // The first (secret-bearing) event is outside the newest 400; force it into view.
+        let short = &rows[..3];
+        write(&claude.join("p/sess/subagents/agent-kid2.jsonl"), short, 5);
+        let detail =
+            subagent_events_from(&roots, "claude", "sess", "kid2", now, &snapshot).unwrap();
+        let serialized = serde_json::to_string(&detail).unwrap();
+        assert!(!serialized.contains("SYNTHETICSECRET123"));
+        assert!(serialized.contains("api_key=[REDACTED]"));
+
+        for (session, agent) in [
+            ("..", "kid"),
+            ("sess", "../../outside"),
+            ("sess/..", "kid"),
+            ("sess", "kid.jsonl"),
+            ("", "kid"),
+        ] {
+            assert!(
+                subagent_events_from(&roots, "claude", session, agent, now, &snapshot).is_none()
+            );
+        }
+        assert!(subagent_events_from(&roots, "claude", "sess", "nope", now, &snapshot).is_none());
+        assert!(
+            subagent_events_from(&roots, "antigravity", "sess", "kid", now, &snapshot).is_none()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

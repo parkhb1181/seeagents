@@ -1,0 +1,961 @@
+//! Read-only, redacted conversation events for JSONL transcripts (Claude Code,
+//! Codex rollouts) and plain Codex stdout logs. Ported from agent-board
+//! `transcript.py` plus the card feed from `sessions.py`.
+
+use super::redact::{redact, redact_preserving_lines, summary};
+use super::tool_summary::{
+    CallKind, TOOL_RUN, patch_files, result_text, result_text_value, wrapped_calls,
+};
+use regex::Regex;
+use serde::Serialize;
+use serde_json::Value;
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+    sync::LazyLock,
+};
+
+pub const HEAD_BYTES: u64 = 64 * 1024;
+pub const TAIL_BYTES: u64 = 192 * 1024;
+pub const EVENT_LIMIT: usize = 400;
+const MAX_EVENT_CHARS: usize = 65536;
+/// Appended to an event that was cut at `MAX_EVENT_CHARS` (see `ChatEvent::truncated`).
+const TRUNCATED_NOTE: &str = "\n…";
+
+static CODEX_FAILED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:exit(?:ed)?(?: with)? (?:code )?|"exit_code"\s*:\s*)[1-9]|^Error\b"#)
+        .unwrap()
+});
+static PLAIN_FAILED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?im)^(?:error|fatal|failed)\b|exited (?:with (?:code|status) )?[1-9]").unwrap()
+});
+
+/// One conversation event. `kind` is a code, one of
+/// `user` | `assistant` | `command` | `result` | `diff` | `tool`.
+///
+/// `tool` is a tool run whose arguments are opaque wrapper code: `text` is then the
+/// tool name and the UI supplies the label. No sentence in this struct is built by
+/// the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChatEvent {
+    /// Byte offset of the source record in the transcript file.
+    pub offset: u64,
+    /// Position among the events emitted by that record.
+    pub index: usize,
+    pub kind: &'static str,
+    pub text: String,
+    pub file: String,
+    pub failed: bool,
+    pub timestamp: String,
+    /// Name of the tool that produced a `command` / `diff` / `tool` event
+    /// (`Bash`, `Read`, `Task`, `exec_command`, ...). Empty for messages and results.
+    pub tool: String,
+    /// The text was cut at 65,536 characters (it then ends with `…`).
+    pub truncated: bool,
+}
+
+impl ChatEvent {
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.offset, self.index)
+    }
+}
+
+/// A compact line for cards. `kind` is a code:
+/// `message` | `command` | `result` | `file` | `add` | `remove` | `tool`.
+///
+/// `file` lines carry the edited path as `text` (no translated prefix); `command`
+/// lines start with `$ `; `tool` lines carry the tool name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EventLine {
+    pub text: String,
+    pub kind: &'static str,
+    pub file: String,
+}
+
+/// Text of a message `content` value (string, or list of text blocks).
+pub fn text_content(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b.get("type").and_then(Value::as_str),
+                    Some("text" | "input_text" | "output_text")
+                )
+            })
+            .map(|b| b.get("text").and_then(Value::as_str).unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Parse complete JSONL lines into `(byte offset, object)` pairs. Broken lines
+/// and non-object values are skipped.
+pub fn records(data: &[u8], start: u64) -> Vec<(u64, Value)> {
+    let mut out = Vec::new();
+    let mut offset = start;
+    for line in data.split_inclusive(|b| *b == b'\n') {
+        if let Ok(value) = serde_json::from_slice::<Value>(line)
+            && value.is_object()
+        {
+            out.push((offset, value));
+        }
+        offset += line.len() as u64;
+    }
+    out
+}
+
+fn truthy(value: Option<&Value>) -> Option<&Value> {
+    value.filter(|v| match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        Value::Number(n) => n.as_f64() != Some(0.0),
+    })
+}
+
+fn display(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => items.iter().map(display).collect::<Vec<_>>().join(" "),
+        other => other.to_string(),
+    }
+}
+
+struct Emitter {
+    offset: u64,
+    timestamp: String,
+    /// Tool whose call is being emitted (empty outside `tool`).
+    tool: String,
+    out: Vec<ChatEvent>,
+}
+
+impl Emitter {
+    fn add(&mut self, kind: &'static str, text: &str, file: &str, failed: bool) {
+        if text.trim().is_empty() {
+            return;
+        }
+        // Agents inject machine turns as "user" messages (task notifications, system
+        // reminders, slash-command wrappers); show only what the person wrote.
+        let visible;
+        let text = if kind == "user" {
+            match crate::sessions::visible_user_text(text) {
+                Some(t) => {
+                    visible = t;
+                    visible.as_str()
+                }
+                None => return,
+            }
+        } else {
+            text
+        };
+        // Mask the COMPLETE value before any length clipping.
+        let mut safe = redact(text);
+        if safe.trim().is_empty() {
+            return;
+        }
+        let truncated = safe.chars().count() > MAX_EVENT_CHARS;
+        if truncated {
+            safe = safe.chars().take(MAX_EVENT_CHARS).collect();
+            safe.push_str(TRUNCATED_NOTE);
+        }
+        self.out.push(ChatEvent {
+            offset: self.offset,
+            index: self.out.len(),
+            kind,
+            text: safe,
+            file: redact(file),
+            failed,
+            timestamp: self.timestamp.clone(),
+            tool: if matches!(kind, "command" | "diff" | "tool") {
+                summary(&self.tool, 64)
+            } else {
+                String::new()
+            },
+            truncated,
+        });
+    }
+
+    fn tool(&mut self, name: &str, args: &Value) {
+        self.tool = name.to_owned();
+        self.tool_inner(name, args);
+        self.tool.clear();
+    }
+
+    fn tool_inner(&mut self, name: &str, args: &Value) {
+        let parsed;
+        let args = match args {
+            Value::String(raw) => {
+                parsed = serde_json::from_str::<Value>(raw)
+                    .unwrap_or_else(|_| serde_json::json!({ "input": raw }));
+                &parsed
+            }
+            other => other,
+        };
+        let Some(map) = args.as_object() else {
+            return;
+        };
+        let short = name.rsplit('.').next().unwrap_or(name);
+        match short {
+            "apply_patch" => {
+                let patch = truthy(map.get("input")).or_else(|| truthy(map.get("patch")));
+                self.add("diff", &patch.map(display).unwrap_or_default(), "", false);
+            }
+            "Edit" | "Write" | "MultiEdit" => {
+                let file = map.get("file_path").and_then(Value::as_str).unwrap_or("");
+                let single = [args.clone()];
+                let edits: &[Value] = match map.get("edits") {
+                    Some(Value::Array(list)) => list,
+                    Some(_) => &[],
+                    None => &single,
+                };
+                for edit in edits {
+                    let Some(edit) = edit.as_object() else {
+                        continue;
+                    };
+                    let old = edit.get("old_string").map(display).unwrap_or_default();
+                    let new = edit
+                        .get("new_string")
+                        .or_else(|| edit.get("content"))
+                        .map(display)
+                        .unwrap_or_default();
+                    let body = old
+                        .lines()
+                        .map(|l| format!("-{l}"))
+                        .chain(new.lines().map(|l| format!("+{l}")))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.add("diff", &body, file, false);
+                }
+            }
+            _ => {
+                let command = ["cmd", "command", "code", "input"]
+                    .iter()
+                    .find_map(|key| truthy(map.get(*key)))
+                    .map(display)
+                    .unwrap_or_default();
+                let nested = wrapped_calls(&command);
+                if !nested.is_empty() {
+                    for (kind, value) in nested {
+                        let kind = if kind == CallKind::Command {
+                            "command"
+                        } else {
+                            "diff"
+                        };
+                        self.add(kind, &value, "", false);
+                    }
+                    return;
+                }
+                if matches!(short, "exec" | "wait") {
+                    // Wrapper code that could not be read literally is never shown.
+                    self.add(TOOL_RUN, short, "", false);
+                    return;
+                }
+                let text = if !command.is_empty() {
+                    command
+                } else {
+                    // Tools without a command (Read, Grep, Agent, ...): name plus its main argument.
+                    let hint = [
+                        "file_path",
+                        "path",
+                        "pattern",
+                        "query",
+                        "url",
+                        "description",
+                        "subagent_type",
+                    ]
+                    .iter()
+                    .find_map(|key| map.get(*key).and_then(Value::as_str))
+                    .unwrap_or("");
+                    format!("{name} {hint}").trim().to_owned()
+                };
+                self.add("command", &text, "", false);
+            }
+        }
+    }
+}
+
+/// Turn parsed records into redacted conversation events.
+pub fn json_events(items: &[(u64, Value)]) -> Vec<ChatEvent> {
+    let mut events: Vec<ChatEvent> = Vec::new();
+    for (offset, record) in items {
+        let mut emit = Emitter {
+            offset: *offset,
+            timestamp: record
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            tool: String::new(),
+            out: Vec::new(),
+        };
+        let record_type = record.get("type").and_then(Value::as_str).unwrap_or("");
+        let payload = record.get("payload").filter(|p| p.is_object());
+        match (record_type, payload) {
+            ("response_item", Some(payload)) => {
+                match payload.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "message" => {
+                        let role = match payload.get("role").and_then(Value::as_str) {
+                            Some("user") => Some("user"),
+                            Some("assistant") => Some("assistant"),
+                            _ => None,
+                        };
+                        if let Some(role) = role {
+                            let text = payload.get("content").map(text_content).unwrap_or_default();
+                            emit.add(role, &text, "", false);
+                        }
+                    }
+                    "function_call" | "custom_tool_call" => {
+                        let name = payload
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("tool");
+                        let empty = Value::Object(Default::default());
+                        let args = payload
+                            .get("arguments")
+                            .or_else(|| payload.get("input"))
+                            .unwrap_or(&empty);
+                        emit.tool(name, args);
+                    }
+                    "function_call_output" | "custom_tool_call_output" => {
+                        let raw = payload
+                            .get("output")
+                            .cloned()
+                            .unwrap_or(Value::String(String::new()));
+                        let (output, text) = match &raw {
+                            Value::String(s) => (s.clone(), result_text(s)),
+                            other => (other.to_string(), result_text_value(other)),
+                        };
+                        emit.add("result", &text, "", CODEX_FAILED.is_match(&output));
+                    }
+                    _ => {}
+                }
+            }
+            ("event_msg", Some(payload)) => {
+                let role = match payload.get("type").and_then(Value::as_str) {
+                    Some("user_message") => Some("user"),
+                    Some("agent_message") => Some("assistant"),
+                    _ => None,
+                };
+                if let Some(role) = role {
+                    let text = payload.get("message").map(display).unwrap_or_default();
+                    emit.add(role, &text, "", false);
+                }
+            }
+            ("user" | "assistant", _) if !truthy(record.get("isMeta")).is_some() => {
+                let role = if record_type == "user" {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                let Some(message) = record.get("message").filter(|m| m.is_object()) else {
+                    continue;
+                };
+                match message.get("content") {
+                    Some(Value::String(text)) => emit.add(role, text, "", false),
+                    Some(Value::Array(blocks)) => {
+                        for block in blocks {
+                            match block.get("type").and_then(Value::as_str) {
+                                Some("text") => {
+                                    let text =
+                                        block.get("text").and_then(Value::as_str).unwrap_or("");
+                                    emit.add(role, text, "", false);
+                                }
+                                Some("tool_use") => {
+                                    let name =
+                                        block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                    let empty = Value::Object(Default::default());
+                                    emit.tool(name, block.get("input").unwrap_or(&empty));
+                                }
+                                Some("tool_result") => {
+                                    let text =
+                                        block.get("content").map(text_content).unwrap_or_default();
+                                    let failed = truthy(block.get("is_error")).is_some();
+                                    emit.add("result", &text, "", failed);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        for event in emit.out {
+            // Codex can mirror a message in event_msg and response_item.
+            if let Some(previous) = events.last()
+                && matches!(event.kind, "user" | "assistant")
+                && event.kind == previous.kind
+                && event.text == previous.text
+            {
+                continue;
+            }
+            events.push(event);
+        }
+    }
+    events
+}
+
+/// Events from a plain Codex stdout log (`user` / `codex` / `exec` marker lines).
+///
+/// A quoted value or PEM block may span command/result boundaries, or even
+/// contain lines such as "codex". Everything is masked before ANY log marker
+/// is interpreted, while line slots and byte offsets stay intact.
+pub fn plain_events(data: &[u8], start: u64) -> Vec<ChatEvent> {
+    let raw_lines: Vec<&[u8]> = data.split_inclusive(|b| *b == b'\n').collect();
+    let text = raw_lines
+        .iter()
+        .map(|raw| {
+            String::from_utf8_lossy(raw)
+                .trim_end_matches(['\r', '\n'])
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let safe = redact_preserving_lines(&text);
+    let safe_lines: Vec<&str> = safe.split('\n').collect();
+
+    let mut result: Vec<ChatEvent> = Vec::new();
+    let mut mode: &'static str = "";
+    let mut body: Vec<&str> = Vec::new();
+    let mut offset = start;
+    let mut cursor = start;
+
+    fn flush(result: &mut Vec<ChatEvent>, mode: &'static str, body: &[&str], offset: u64) {
+        if body.is_empty() || mode.is_empty() {
+            return;
+        }
+        let text = redact(body.join("\n").trim());
+        if text.is_empty() {
+            return;
+        }
+        let failed = mode == "result" && PLAIN_FAILED.is_match(&text);
+        result.push(ChatEvent {
+            offset,
+            index: 0,
+            kind: mode,
+            text,
+            file: String::new(),
+            failed,
+            timestamp: String::new(),
+            tool: String::new(),
+            truncated: false,
+        });
+    }
+
+    for (raw, line) in raw_lines.iter().zip(safe_lines.iter().copied()) {
+        let stripped = line.trim();
+        let is_patch_start = [
+            "diff --git ",
+            "*** Begin Patch",
+            "*** Update File:",
+            "*** Add File:",
+            "*** Delete File:",
+        ]
+        .iter()
+        .any(|p| line.starts_with(p));
+        if matches!(
+            stripped,
+            "user" | "codex" | "exec" | "thinking" | "tokens used" | "file update"
+        ) {
+            flush(&mut result, mode, &body, offset);
+            mode = match stripped {
+                "user" => "user",
+                "codex" => "assistant",
+                "exec" => "command",
+                "file update" => "diff",
+                _ => "",
+            };
+            body.clear();
+            offset = cursor;
+        } else if mode == "command" && !body.is_empty() {
+            flush(&mut result, mode, &body, offset);
+            mode = "result";
+            body = vec![line];
+            offset = cursor;
+        } else if is_patch_start && mode != "diff" {
+            flush(&mut result, mode, &body, offset);
+            mode = "diff";
+            body = vec![line];
+            offset = cursor;
+        } else if !mode.is_empty() {
+            body.push(line);
+        }
+        cursor += raw.len() as u64;
+    }
+    flush(&mut result, mode, &body, offset);
+    result
+}
+
+/// Compact card feed (newest `limit` lines) from conversation events.
+pub fn feed(events: &[ChatEvent], limit: usize) -> Vec<EventLine> {
+    let mut lines: Vec<EventLine> = Vec::new();
+    for event in events {
+        match event.kind {
+            "diff" => {
+                if !event.file.is_empty() {
+                    let file = summary(&event.file, 80);
+                    lines.push(EventLine {
+                        text: file.clone(),
+                        kind: "file",
+                        file: file.clone(),
+                    });
+                    for line in event
+                        .text
+                        .lines()
+                        .filter(|l| l.starts_with('+') || l.starts_with('-'))
+                    {
+                        lines.push(EventLine {
+                            text: summary(line, 80),
+                            kind: if line.starts_with('+') {
+                                "add"
+                            } else {
+                                "remove"
+                            },
+                            file: file.clone(),
+                        });
+                    }
+                } else {
+                    // apply_patch body: "*** Update File: x" headers followed by +/- hunks.
+                    let mut current = String::new();
+                    for line in event.text.lines() {
+                        if let Some(file) = patch_files(line).into_iter().next() {
+                            current = summary(&file, 80);
+                            lines.push(EventLine {
+                                text: current.clone(),
+                                kind: "file",
+                                file: current.clone(),
+                            });
+                        } else if !current.is_empty()
+                            && (line.starts_with('+') || line.starts_with('-'))
+                            && !line.starts_with("+++ ")
+                            && !line.starts_with("--- ")
+                        {
+                            lines.push(EventLine {
+                                text: summary(line, 80),
+                                kind: if line.starts_with('+') {
+                                    "add"
+                                } else {
+                                    "remove"
+                                },
+                                file: current.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            "tool" => lines.push(EventLine {
+                text: summary(&event.text, 80),
+                kind: "tool",
+                file: String::new(),
+            }),
+            "command" | "result" | "assistant" => {
+                let kind = if event.kind == "assistant" {
+                    "message"
+                } else {
+                    event.kind
+                };
+                let clean = redact(&event.text);
+                let Some(first) = clean.trim().lines().next().filter(|l| !l.is_empty()) else {
+                    continue;
+                };
+                let prefix = if kind == "command" { "$ " } else { "" };
+                lines.push(EventLine {
+                    text: summary(&format!("{prefix}{first}"), 80),
+                    kind,
+                    file: String::new(),
+                });
+            }
+            _ => {}
+        }
+    }
+    let skip = lines.len().saturating_sub(limit);
+    lines.split_off(skip)
+}
+
+/// Head (first 64 KiB) plus tail (last 192 KiB) records of a JSONL file.
+/// Unfinished trailing records are never parsed while a writer is appending.
+pub fn bounded_records(path: &Path) -> std::io::Result<Vec<(u64, Value)>> {
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut head = vec![0u8; HEAD_BYTES.min(size) as usize];
+    file.read_exact(&mut head)?;
+    let complete_len = head
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let mut out = records(&head[..complete_len], 0);
+    if size <= HEAD_BYTES {
+        return Ok(out);
+    }
+    let mut tail_start = (complete_len as u64).max(size.saturating_sub(TAIL_BYTES));
+    file.seek(SeekFrom::Start(tail_start))?;
+    let mut tail = Vec::with_capacity(TAIL_BYTES as usize);
+    file.take(TAIL_BYTES).read_to_end(&mut tail)?;
+    let mut slice: &[u8] = &tail;
+    if tail_start > complete_len as u64 {
+        // Landed mid-record: skip to the next line start.
+        match slice.iter().position(|b| *b == b'\n') {
+            Some(first) => {
+                tail_start += first as u64 + 1;
+                slice = &slice[first + 1..];
+            }
+            None => slice = &[],
+        }
+    }
+    let end = slice
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    out.extend(records(&slice[..end], tail_start));
+    Ok(out)
+}
+
+/// Newest `limit` events of a transcript, reading backwards in growing windows
+/// (2 MiB .. 16 MiB) instead of loading the whole file. Returns the events and
+/// whether older ones exist.
+pub fn read_last_events(
+    path: &Path,
+    jsonl: bool,
+    limit: usize,
+) -> std::io::Result<(Vec<ChatEvent>, bool)> {
+    read_events_before(path, jsonl, limit, None)
+}
+
+/// One page of events: the newest `limit` events whose record starts before byte
+/// `before` (`None` = the end of the file). Pass the `offset` of the first event of a
+/// page as `before` to get the page above it. A record is never split across pages,
+/// so a page can hold a few more than `limit` events.
+pub fn read_events_before(
+    path: &Path,
+    jsonl: bool,
+    limit: usize,
+    before: Option<u64>,
+) -> std::io::Result<(Vec<ChatEvent>, bool)> {
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let size = before.map_or(size, |end| end.min(size));
+    let mut window: u64 = 2 * 1024 * 1024;
+    loop {
+        let start = size.saturating_sub(window);
+        file.seek(SeekFrom::Start(start))?;
+        let mut raw = Vec::with_capacity((size - start) as usize);
+        (&mut file).take(size - start).read_to_end(&mut raw)?;
+        let mut slice: &[u8] = &raw;
+        let mut offset = start;
+        if start > 0 {
+            match slice.iter().position(|b| *b == b'\n') {
+                Some(first) => {
+                    offset += first as u64 + 1;
+                    slice = &slice[first + 1..];
+                }
+                None => slice = &[],
+            }
+        }
+        if jsonl {
+            // Keep an unfinished JSON record for the next poll.
+            let end = slice
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            slice = &slice[..end];
+        }
+        let mut events = if jsonl {
+            json_events(&records(slice, offset))
+        } else {
+            plain_events(slice, offset)
+        };
+        if events.len() > limit || start == 0 || window >= 16 * 1024 * 1024 {
+            let mut skip = events.len().saturating_sub(limit);
+            // Do not cut inside the events of one record.
+            while skip > 0 && events[skip - 1].offset == events[skip].offset {
+                skip -= 1;
+            }
+            let has_older = start > 0 || skip > 0;
+            return Ok((events.split_off(skip), has_older));
+        }
+        window *= 2;
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use serde_json::json;
+
+    pub(crate) fn jsonl(rows: &[Value]) -> Vec<u8> {
+        let mut out = String::new();
+        for row in rows {
+            out.push_str(&row.to_string());
+            out.push('\n');
+        }
+        out.into_bytes()
+    }
+
+    // Fixtures ported from agent-board tests/test_sessions.py
+    pub(crate) fn codex_rows(sid: &str) -> Vec<Value> {
+        vec![
+            json!({"type":"session_meta","payload":{"id":sid,"cwd":"/synthetic/project","timestamp":"2033-05-18T03:30:00Z"}}),
+            json!({"type":"turn_context","payload":{"model":"gpt-6-astra","effort":"high"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"기능을 수정해 주세요 synthetic@example.com"}]}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call-1","arguments":"{\"cmd\":\"pytest -q\"}"}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"3 passed"}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"call-2","input":"*** Begin Patch\n*** Update File: main.py\n@@\n-old\n+new\n*** End Patch"}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call-2","output":"Done"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"수정했습니다\n다음 줄"}]}}),
+        ]
+    }
+
+    pub(crate) fn claude_rows(sid: &str, child: &str) -> Vec<Value> {
+        let mut user = json!({"sessionId":sid,"cwd":"/synthetic/claude-project","type":"user",
+            "timestamp":"2033-05-18T03:30:00Z",
+            "message":{"role":"user","content":format!("첫 요청 {}", "길".repeat(60))}});
+        let mut assistant = json!({"sessionId":sid,"cwd":"/synthetic/claude-project","type":"assistant",
+            "timestamp":"2033-05-18T03:31:00Z",
+            "message":{"model":"claude-sonnet-5-5","content":[
+                {"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"echo - list"}},
+                {"type":"tool_use","id":"toolu_2","name":"Edit","input":{"file_path":"ui.py","old_string":"before","new_string":"after"}},
+                {"type":"text","text":"계속 진행합니다"}]}});
+        if !child.is_empty() {
+            user["agentId"] = json!(child);
+            assistant["agentId"] = json!(child);
+        }
+        vec![user, assistant]
+    }
+
+    // Ported from test_sessions.py::test_malformed_and_partial_records_are_ignored_and_claude_diff_is_explicit
+    #[test]
+    fn malformed_records_are_ignored_and_claude_diff_is_explicit() {
+        let mut raw = jsonl(&claude_rows("claude-one", "")[1..]);
+        raw.extend_from_slice(b"{broken\n[]\n");
+        let events = json_events(&records(&raw, 0));
+        let kinds: Vec<_> = events.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, ["command", "diff", "assistant"]);
+        assert_eq!(events[0].text, "echo - list");
+        assert_eq!(events[1].file, "ui.py");
+        assert_eq!(events[1].text, "-before\n+after");
+        assert_eq!(events[2].timestamp, "2033-05-18T03:31:00Z");
+        assert_eq!(events[1].key(), "0:1");
+    }
+
+    #[test]
+    fn injected_machine_turns_are_not_shown_as_user_messages() {
+        let rows = vec![
+            json!({"type": "user", "message": {"role": "user", "content":
+                "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>"}}),
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "text", "text": "<system-reminder>\nhidden\n</system-reminder>\n\nfix the build"}
+            ]}}),
+            json!({"type": "user", "message": {"role": "user", "content":
+                "<command-name>/clear</command-name>"}}),
+        ];
+        let events = json_events(&records(&jsonl(&rows), 0));
+        let users: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "user")
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(users, ["fix the build"]);
+    }
+
+    #[test]
+    fn codex_commands_patches_and_results_are_extracted() {
+        let rows = codex_rows("codex-one");
+        let events = json_events(&records(&jsonl(&rows), 0));
+        let kinds: Vec<_> = events.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            ["user", "command", "result", "diff", "result", "assistant"]
+        );
+        assert_eq!(events[1].text, "pytest -q");
+        assert!(events[3].text.contains("*** Update File: main.py"));
+        assert!(!events[0].text.contains("synthetic@example.com"));
+        assert!(events[0].text.contains("[REDACTED]"));
+
+        let lines = feed(&events, 10);
+        let texts: Vec<_> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert!(texts.contains(&"$ pytest -q"));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.kind == "file" && l.text == "main.py")
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.kind == "add" && l.text == "+new" && l.file == "main.py")
+        );
+        assert!(lines.iter().any(|l| l.kind == "remove" && l.text == "-old"));
+        assert_eq!(lines.last().unwrap().text, "수정했습니다");
+    }
+
+    // Ported from test_tool_summary.py::test_wrapped_commands_patch_and_result_json_are_readable
+    #[test]
+    fn exec_wrapper_is_unwrapped_without_showing_code() {
+        let code = r#"text(await tools.exec_command({cmd:"pytest -q"})); text(await tools.apply_patch("*** Begin Patch\n*** Update File: main.py\n@@\n-old\n+new\n*** End Patch"));"#;
+        let rows = vec![
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"functions.exec","input":code}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","output":
+                json!([{"type":"input_text","text":"Script completed\nOutput: 3 passed"}]).to_string()}}),
+        ];
+        let events = json_events(&records(&jsonl(&rows), 0));
+        let lines = feed(&events, 6);
+        let texts: Vec<_> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert!(texts.contains(&"$ pytest -q"));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.kind == "file" && l.text == "main.py")
+        );
+        assert_eq!(lines.last().unwrap().text, "Script completed");
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("text(await") || t.contains("input_text"))
+        );
+
+        // A wrapper whose code cannot be read literally shows a neutral label, never the code.
+        let opaque = vec![
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","input":"await run(secretPlan)"}}),
+        ];
+        let events = json_events(&records(&jsonl(&opaque), 0));
+        assert_eq!((events[0].kind, events[0].text.as_str()), ("tool", "exec"));
+        assert_eq!(feed(&events, 3)[0].kind, "tool");
+    }
+
+    #[test]
+    fn claude_write_multiedit_and_results() {
+        let rows = vec![
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"a","name":"Write","input":{"file_path":"new.txt","content":"one\ntwo"}},
+                {"type":"tool_use","id":"b","name":"MultiEdit","input":{"file_path":"m.rs","edits":[
+                    {"old_string":"x","new_string":"y"},{"old_string":"p","new_string":"q"}]}},
+                {"type":"tool_use","id":"c","name":"Read","input":{"file_path":"src/lib.rs"}}]}}),
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"a","content":"password=hunter2 written"},
+                {"type":"tool_result","tool_use_id":"b","is_error":true,"content":[{"type":"text","text":"edit failed"}]}]}}),
+            json!({"type":"user","isMeta":true,"message":{"content":"hidden meta"}}),
+        ];
+        let events = json_events(&records(&jsonl(&rows), 0));
+        let summary: Vec<_> = events
+            .iter()
+            .map(|e| (e.kind, e.text.as_str(), e.file.as_str(), e.failed))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("diff", "+one\n+two", "new.txt", false),
+                ("diff", "-x\n+y", "m.rs", false),
+                ("diff", "-p\n+q", "m.rs", false),
+                ("command", "Read src/lib.rs", "", false),
+                ("result", "password=[REDACTED] written", "", false),
+                ("result", "edit failed", "", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn mirrored_codex_messages_are_deduplicated_and_failures_flagged() {
+        let rows = vec![
+            json!({"type":"event_msg","payload":{"type":"agent_message","message":"같은 답"}}),
+            json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"같은 답"}]}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","output":"Process exited with code 2"}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","output":{"exit_code":0,"output":"fine"}}}),
+        ];
+        let events = json_events(&records(&jsonl(&rows), 0));
+        assert_eq!(events.len(), 3);
+        assert!(events[1].failed);
+        assert!(!events[2].failed);
+        assert_eq!(events[2].text, "fine");
+    }
+
+    // Ported from test_plain_privacy.py::test_masking_precedes_all_markers_and_preserves_original_byte_offsets
+    #[test]
+    fn plain_log_masking_precedes_markers_and_keeps_offsets() {
+        let secret = "SYNTHETIC_CONTINUATION_SECRET";
+        let visible_code = "```python\ndef greet():\n    return \"hello\"\n```";
+        let blocks = [
+            format!("password=\"first-line\n{secret}\""),
+            format!("api_key='first-line\n{secret}'"),
+            format!("-----BEGIN PRIVATE KEY-----\n{secret}\n-----END PRIVATE KEY-----"),
+            format!("-----BEGIN CERTIFICATE-----\n{secret}\n-----END CERTIFICATE-----"),
+            format!("password=\"first-line\ncodex\n{secret}\nexec\nlast-line\""),
+            format!(
+                "-----BEGIN RSA PRIVATE KEY-----\ncodex\n{secret}\n-----END RSA PRIVATE KEY-----"
+            ),
+        ];
+        for block in &blocks {
+            for newline in ["\n", "\r\n"] {
+                let text = format!(
+                    "user\n일반 요청 유지\nexec\n{block}\nVISIBLE_RESULT\ncodex\nVISIBLE_REPLY\n{visible_code}\n"
+                );
+                let data = text.replace('\n', newline).into_bytes();
+                let events = plain_events(&data, 123);
+                assert!(!format!("{events:?}").contains(secret));
+                let kinds: Vec<_> = events.iter().map(|e| e.kind).collect();
+                assert_eq!(
+                    kinds,
+                    ["user", "command", "result", "assistant"],
+                    "block {block:?}"
+                );
+                assert!(events[2].text.contains("VISIBLE_RESULT"));
+                assert!(events[3].text.contains(visible_code));
+                let find = |needle: String| {
+                    let needle = needle.into_bytes();
+                    data.windows(needle.len())
+                        .position(|w| w == needle.as_slice())
+                        .unwrap() as u64
+                };
+                assert_eq!(events[1].offset, 123 + find(format!("exec{newline}")));
+                assert_eq!(
+                    events[3].offset,
+                    123 + find(format!("codex{newline}VISIBLE_REPLY"))
+                );
+                assert_eq!(events[3].key(), format!("{}:0", events[3].offset));
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_records_skip_the_middle_and_unfinished_tail() {
+        let dir = std::env::temp_dir().join(format!("seeagents-bounded-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-big.jsonl");
+        let mut rows = codex_rows("codex-one");
+        rows.insert(3, json!({"type":"response_item","payload":{"type":"reasoning","text":"x".repeat(1_000_000)}}));
+        rows.push(json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"token=sk-secretvalue\n최신 답"}]}}));
+        let mut data = jsonl(&rows);
+        data.extend_from_slice(b"{\"type\":\"response_item\",\"payload\":{\"unfinished");
+        std::fs::write(&path, &data).unwrap();
+
+        let entries = bounded_records(&path).unwrap();
+        assert!(
+            entries
+                .iter()
+                .all(|(_, r)| r["payload"]["type"] != "reasoning")
+        );
+        assert_eq!(entries.first().unwrap().1["type"], "session_meta");
+        let events = json_events(&entries);
+        let last = events.last().unwrap();
+        assert!(last.text.contains("최신 답"));
+        assert!(!last.text.contains("sk-secretvalue"));
+        // Offsets point at the real record start in the file.
+        let (offset, _) = entries.last().unwrap();
+        assert_eq!(data[*offset as usize], b'{');
+
+        let (newest, has_older) = read_last_events(&path, true, 2).unwrap();
+        assert_eq!(newest.len(), 2);
+        assert!(has_older);
+        assert!(newest[1].text.contains("최신 답"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "seeagents",
+  "private": true,
+  "version": "1.0.0",
+  "description": "SeeAgents desktop app (Tauri shell around the Rust backend and the web UI in web/)",
+  "license": "MIT",
+  "scripts": {
+    "tauri": "tauri",
+    "build:web": "npm --prefix web run build",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "icons": "tauri icon web/public/brand/seeagents-mark.svg --output src-tauri/icons"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.9.0"
+  }
+}

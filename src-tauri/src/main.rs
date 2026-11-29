@@ -1,0 +1,259 @@
+//! SeeAgents desktop app.
+//!
+//! Starts the backend in this process (`seeagents::run`), shows its web UI in a
+//! window, and adds what only a desktop app can do: a tray icon whose face is the most
+//! urgent agent, a popover, notifications, launch at login, single instance, updates.
+//!
+//! The windows load `http://127.0.0.1:<port>/` from the embedded server. No Tauri
+//! commands are exposed to that page (there are no capabilities), so the web UI has
+//! exactly the powers it has in a browser; the shell and the UI talk through the
+//! local API, the URL hash and `seeagents::desktop`.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod face;
+mod notify;
+mod shell;
+mod strings;
+mod tray;
+mod updates;
+mod watch;
+
+use chrono::Timelike;
+use seeagents::{ServerOptions, desktop, i18n::Lang};
+use shell::Shell;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_window_state::StateFlags;
+
+/// Passed by the login item: start in the tray without opening the window.
+const BACKGROUND_ARG: &str = "--background";
+/// `SeeAgents --popover` while the app runs: toggle the tray popover (for a shortcut or hotkey tool).
+const POPOVER_ARG: &str = "--popover";
+const POLL_EVERY: Duration = Duration::from_secs(2);
+
+fn started_in_background() -> bool {
+    std::env::args().any(|arg| arg == BACKGROUND_ARG)
+}
+
+/// Make the OS login item match `settings.launchAtLogin`. The shell owns it: the
+/// backend only stores the setting (see `seeagents::desktop::attach_shell`).
+fn apply_autostart(app: &AppHandle, wanted: bool) {
+    let autostart = app.autolaunch();
+    let current = autostart.is_enabled().unwrap_or(false);
+    if current == wanted {
+        return;
+    }
+    let applied = if wanted {
+        autostart.enable()
+    } else {
+        autostart.disable()
+    };
+    match applied {
+        Ok(()) => tracing::info!(enabled = wanted, "launch at login updated"),
+        Err(error) => tracing::warn!(%error, enabled = wanted, "could not update launch at login"),
+    }
+}
+
+/// Every two seconds: follow the settings (language, launch at login) and the agent
+/// board (tray face, tooltip, notifications).
+async fn follow(app: AppHandle) {
+    let mut tracker = watch::Tracker::default();
+    let mut lang = desktop::language();
+    let mut autostart: Option<bool> = None;
+    let mut shown: Option<(face::Face, u64)> = None;
+    let mut tooltip = String::new();
+    let mut ticker = tokio::time::interval(POLL_EVERY);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        ticker.tick().await;
+        if app.state::<Shell>().is_quitting() {
+            return;
+        }
+        let settings = seeagents::settings::current();
+
+        if autostart != Some(settings.launch_at_login) {
+            autostart = Some(settings.launch_at_login);
+            apply_autostart(&app, settings.launch_at_login);
+        }
+
+        let now_lang = desktop::language();
+        let lang_changed = now_lang != lang;
+        if lang_changed {
+            lang = now_lang;
+            tray::refresh_menu(&app, lang);
+        }
+
+        // No board yet (first build still running): keep the idle face.
+        let Some(board) = desktop::board().await else {
+            continue;
+        };
+        let now = Instant::now();
+        let notices = tracker.update(&board, now);
+        if !notices.is_empty() {
+            let local = chrono::Local::now();
+            let minute_of_day = local.hour() * 60 + local.minute();
+            let visible = if shell::main_in_view(&app) {
+                desktop::open_panes()
+            } else {
+                Vec::new()
+            };
+            for notice in &notices {
+                if watch::allowed(notice, &settings, minute_of_day, &visible) {
+                    notify::session(&app, notice, lang);
+                }
+            }
+        }
+
+        let face = tracker.face(&board, now);
+        let scale = tray::scale_factor(&app);
+        // Redraw when the expression or the DPI changed.
+        let key = (face, (scale * 100.0).round() as u64);
+        if shown != Some(key) {
+            shown = Some(key);
+            tray::set_face(&app, face, scale);
+        }
+
+        let text = strings::tooltip(
+            lang,
+            board.count(desktop::SessionState::Running),
+            board.count(desktop::SessionState::Needs),
+            board.count(desktop::SessionState::Failed),
+        );
+        if text != tooltip {
+            tray::set_tooltip(&app, &text);
+            tooltip = text;
+        }
+    }
+}
+
+fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let handle = app.handle().clone();
+
+    // From here on the backend leaves launch-at-login to us and forwards "Quit".
+    desktop::attach_shell();
+
+    // The built web UI ships as a bundle resource (`web/`); a dev build falls back to
+    // the backend's own lookup (`web/dist` in the checkout).
+    let static_dir = app
+        .path()
+        .resource_dir()
+        .ok()
+        .map(|dir| dir.join("web"))
+        .filter(|dir| dir.join("index.html").is_file());
+    let server = tauri::async_runtime::block_on(seeagents::run(ServerOptions {
+        static_dir,
+        background_tasks: true,
+        log_to_stdout: cfg!(debug_assertions),
+        ..ServerOptions::default()
+    }))?;
+    tracing::info!(
+        port = server.port(),
+        version = env!("CARGO_PKG_VERSION"),
+        "desktop shell started"
+    );
+    app.manage(Shell::new(server));
+    app.manage(updates::Pending::default());
+
+    let lang: Lang = desktop::language();
+    tray::create(&handle, lang)?;
+    shell::create_main(&handle, !started_in_background())?;
+
+    tauri::async_runtime::spawn(follow(handle.clone()));
+    tauri::async_runtime::spawn(updates::run(handle.clone()));
+    // Tray popover "Quit" arrives through the local API.
+    tauri::async_runtime::spawn(async move {
+        desktop::quit_requested().await;
+        shell::quit(&handle);
+    });
+    Ok(())
+}
+
+fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
+    let app = window.app_handle();
+    let quitting = app
+        .try_state::<Shell>()
+        .is_none_or(|shell| shell.is_quitting());
+    match (window.label(), event) {
+        // Closing the main window keeps the agents in view from the tray.
+        (shell::MAIN, WindowEvent::CloseRequested { api, .. }) if !quitting => {
+            api.prevent_close();
+            shell::hide_main_to_tray(app, window);
+        }
+        (shell::POPOVER, WindowEvent::CloseRequested { api, .. }) if !quitting => {
+            api.prevent_close();
+            let _ = window.hide();
+            shell::note_popover_hidden(app);
+        }
+        // The popover goes away as soon as the user clicks elsewhere.
+        (shell::POPOVER, WindowEvent::Focused(false)) if window.is_visible().unwrap_or(false) => {
+            let _ = window.hide();
+            shell::note_popover_hidden(app);
+        }
+        _ => {}
+    }
+}
+
+fn main() {
+    let app = tauri::Builder::default()
+        // Must be first: a second launch only wakes the running app.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            if args.iter().any(|arg| arg == POPOVER_ARG) {
+                tray::toggle_popover_from_icon(app);
+            } else if !args.iter().any(|arg| arg == BACKGROUND_ARG) {
+                shell::show_main(app, None);
+            }
+        }))
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                // We decide when the window shows (tray start, hide on close).
+                .with_state_flags(StateFlags::all() - StateFlags::VISIBLE)
+                .with_denylist(&[shell::POPOVER])
+                .build(),
+        )
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec![BACKGROUND_ARG]),
+        ))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .setup(setup)
+        .on_window_event(on_window_event)
+        .build(tauri::generate_context!());
+
+    let app = match app {
+        Ok(app) => app,
+        Err(error) => {
+            // No console in a release build: leave a trace in the log file too.
+            tracing::error!(%error, "SeeAgents could not start");
+            eprintln!("SeeAgents could not start: {error}");
+            std::process::exit(1);
+        }
+    };
+
+    app.run(|app, event| match event {
+        // Hidden windows are not "no windows": only an explicit quit ends the app.
+        RunEvent::ExitRequested {
+            code: None, api, ..
+        } => api.prevent_exit(),
+        RunEvent::Exit => shell::stop_server_blocking(app),
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => {
+            // Dock click, or a click on one of our notifications.
+            let recent = app
+                .state::<Shell>()
+                .last_notified
+                .lock()
+                .ok()
+                .and_then(|mut last| last.take())
+                .filter(|(at, _)| at.elapsed() < Duration::from_secs(20));
+            match recent {
+                Some((_, key)) => shell::open_session(app, &key),
+                None => shell::show_main(app, None),
+            }
+        }
+        _ => {}
+    });
+}

@@ -1,0 +1,453 @@
+//! Shared state, the two windows (main + tray popover), navigation policy and quit.
+
+use crate::strings;
+use seeagents::ServerHandle;
+use std::{
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tauri::{
+    AppHandle, Manager, PhysicalPosition, PhysicalSize, Url, WebviewUrl, WebviewWindow,
+    webview::{NewWindowResponse, WebviewWindowBuilder},
+};
+
+pub const MAIN: &str = "main";
+pub const POPOVER: &str = "tray";
+
+const MAIN_SIZE: (f64, f64) = (1440.0, 900.0);
+const MAIN_MIN: (f64, f64) = (960.0, 640.0);
+pub const POPOVER_SIZE: (f64, f64) = (380.0, 600.0);
+/// Gap between the popover and the tray icon / screen edge, in logical px.
+const POPOVER_MARGIN: f64 = 8.0;
+/// A click on the tray icon first blurs the popover (which hides it); that same
+/// click must not open it again.
+const POPOVER_REOPEN_GUARD: Duration = Duration::from_millis(300);
+
+pub struct Shell {
+    pub port: u16,
+    pub data_dir: PathBuf,
+    server: Mutex<Option<ServerHandle>>,
+    quitting: AtomicBool,
+    popover_hidden_at: Mutex<Option<Instant>>,
+    /// Last session a notification was shown for (macOS reports a click only as "reopen").
+    pub last_notified: Mutex<Option<(Instant, String)>>,
+}
+
+impl Shell {
+    pub fn new(server: ServerHandle) -> Self {
+        Self {
+            port: server.port(),
+            data_dir: server.data_dir().to_path_buf(),
+            server: Mutex::new(Some(server)),
+            quitting: AtomicBool::new(false),
+            popover_hidden_at: Mutex::new(None),
+            last_notified: Mutex::new(None),
+        }
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    pub fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::Relaxed)
+    }
+
+    fn take_server(&self) -> Option<ServerHandle> {
+        self.server.lock().ok().and_then(|mut slot| slot.take())
+    }
+}
+
+/// Is `url` a page of our own embedded server?
+pub fn is_own_url(url: &Url, port: u16) -> bool {
+    matches!(url.scheme(), "http")
+        && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))
+        && url.port_or_known_default() == Some(port)
+}
+
+/// Hand a link to the default browser. Only web links leave the app.
+pub fn open_external(url: &Url) {
+    if matches!(url.scheme(), "http" | "https" | "mailto")
+        && let Err(error) = open::that_detached(url.as_str())
+    {
+        tracing::warn!(kind = ?error.kind(), "could not open a link in the default browser");
+    }
+}
+
+/// `#/…` of a link to our own UI, defaulting to the workspace.
+fn hash_of(url: &Url) -> String {
+    match url.fragment() {
+        Some(fragment) if fragment.starts_with('/') => format!("#{fragment}"),
+        _ => "#/".to_owned(),
+    }
+}
+
+/// Windows only ever show our own server. Anything else opens in the default browser.
+fn guard_navigation<'a>(
+    builder: WebviewWindowBuilder<'a, tauri::Wry, AppHandle>,
+    app: &AppHandle,
+    port: u16,
+) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
+    let for_new_window = app.clone();
+    builder
+        .on_navigation(move |url| {
+            if is_own_url(url, port) || url.as_str() == "about:blank" {
+                return true;
+            }
+            open_external(url);
+            false
+        })
+        .on_new_window(move |url, _features| {
+            if is_own_url(&url, port) {
+                // A link from the tray popover (or `target="_blank"` to ourselves):
+                // show it in the main window instead of a second one.
+                let app = for_new_window.clone();
+                let hash = hash_of(&url);
+                tauri::async_runtime::spawn(async move {
+                    hide_popover(&app);
+                    show_main(&app, Some(&hash));
+                });
+            } else {
+                open_external(&url);
+            }
+            NewWindowResponse::Deny
+        })
+}
+
+/// Default size, shrunk to fit a small screen.
+fn initial_main_size(app: &AppHandle) -> (f64, f64) {
+    let Ok(Some(monitor)) = app.primary_monitor() else {
+        return MAIN_SIZE;
+    };
+    let scale = monitor.scale_factor().max(0.5);
+    let work = monitor.work_area().size;
+    let (max_w, max_h) = (
+        f64::from(work.width) / scale - 32.0,
+        f64::from(work.height) / scale - 64.0,
+    );
+    (
+        MAIN_SIZE.0.min(max_w).max(MAIN_MIN.0),
+        MAIN_SIZE.1.min(max_h).max(MAIN_MIN.1),
+    )
+}
+
+pub fn create_main(app: &AppHandle, show: bool) -> tauri::Result<WebviewWindow> {
+    let shell = app.state::<Shell>();
+    let url: Url = format!("{}/", shell.base_url())
+        .parse()
+        .expect("loopback url");
+    let (width, height) = initial_main_size(app);
+    let builder = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::External(url))
+        .title("SeeAgents")
+        .inner_size(width, height)
+        .min_inner_size(MAIN_MIN.0, MAIN_MIN.1)
+        .center()
+        .visible(false);
+    // The window-state plugin restores the saved size and position while the window is
+    // still hidden, so it never jumps.
+    let window = guard_navigation(builder, app, shell.port).build()?;
+    if show {
+        window.show()?;
+        let _ = window.set_focus();
+    }
+    Ok(window)
+}
+
+/// Bring the main window to the front, optionally on a route (`#/settings`,
+/// `#/?open=<provider>:<id>`).
+pub fn show_main(app: &AppHandle, hash: Option<&str>) {
+    let window = match app.get_webview_window(MAIN) {
+        Some(window) => window,
+        None => match create_main(app, false) {
+            Ok(window) => window,
+            Err(error) => {
+                tracing::error!(%error, "could not create the main window");
+                return;
+            }
+        },
+    };
+    if let Some(hash) = hash {
+        // JSON string literal = safely quoted for JS.
+        let literal = serde_json::Value::String(hash.to_owned()).to_string();
+        let _ = window.eval(format!("window.location.hash = {literal};"));
+    }
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
+/// Open one session in the focused pane of the main window.
+pub fn open_session(app: &AppHandle, key: &str) {
+    let encoded: String = url::form_urlencoded::byte_serialize(key.as_bytes()).collect();
+    show_main(app, Some(&format!("#/?open={encoded}")));
+}
+
+/// Is the user looking at the main window right now?
+pub fn main_in_view(app: &AppHandle) -> bool {
+    app.get_webview_window(MAIN).is_some_and(|w| {
+        w.is_visible().unwrap_or(false)
+            && !w.is_minimized().unwrap_or(false)
+            && w.is_focused().unwrap_or(false)
+    })
+}
+
+/// Closing the main window keeps the app in the tray; say so once.
+pub fn hide_main_to_tray(app: &AppHandle, window: &tauri::Window) {
+    let _ = window.hide();
+    let shell = app.state::<Shell>();
+    let flag = shell.data_dir.join("shell.json");
+    let seen = std::fs::read_to_string(&flag)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|doc| doc.get("closeHintShown").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    if seen {
+        return;
+    }
+    let _ = std::fs::write(
+        &flag,
+        serde_json::json!({ "closeHintShown": true }).to_string(),
+    );
+    let lang = seeagents::desktop::language();
+    crate::notify::plain(app, "SeeAgents", strings::close_hint(lang));
+}
+
+// ---------------------------------------------------------------- tray popover
+
+/// Where to put a popover of `size` for a tray icon at `icon` (x, y, w, h) inside the
+/// monitor work area `work` (x, y, w, h); everything in physical px. Above the icon
+/// when the icon is in the lower half of the screen (Windows taskbar), below it
+/// otherwise (macOS menu bar), always fully inside the work area.
+pub fn popover_position(
+    icon: (f64, f64, f64, f64),
+    work: (f64, f64, f64, f64),
+    size: (f64, f64),
+    margin: f64,
+) -> (i32, i32) {
+    let icon_center_x = icon.0 + icon.2 / 2.0;
+    let icon_center_y = icon.1 + icon.3 / 2.0;
+    let below = icon_center_y < work.1 + work.3 / 2.0;
+    let x = icon_center_x - size.0 / 2.0;
+    let y = if below {
+        icon.1 + icon.3 + margin
+    } else {
+        icon.1 - size.1 - margin
+    };
+    let clamp = |value: f64, low: f64, high: f64| {
+        if high < low {
+            low
+        } else {
+            value.clamp(low, high)
+        }
+    };
+    let x = clamp(x, work.0 + margin, work.0 + work.2 - size.0 - margin);
+    let y = clamp(y, work.1 + margin, work.1 + work.3 - size.1 - margin);
+    (x.round() as i32, y.round() as i32)
+}
+
+fn create_popover(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    let shell = app.state::<Shell>();
+    let url: Url = format!("{}/#/tray", shell.base_url())
+        .parse()
+        .expect("loopback url");
+    let builder = WebviewWindowBuilder::new(app, POPOVER, WebviewUrl::External(url))
+        .title("SeeAgents")
+        .inner_size(POPOVER_SIZE.0, POPOVER_SIZE.1)
+        .resizable(false)
+        .maximizable(false)
+        .minimizable(false)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .shadow(true)
+        .visible(false);
+    guard_navigation(builder, app, shell.port).build()
+}
+
+pub fn hide_popover(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(POPOVER)
+        && window.is_visible().unwrap_or(false)
+    {
+        let _ = window.hide();
+        tracing::info!("tray popover hidden");
+        note_popover_hidden(app);
+    }
+}
+
+pub fn note_popover_hidden(app: &AppHandle) {
+    if let Ok(mut at) = app.state::<Shell>().popover_hidden_at.lock() {
+        *at = Some(Instant::now());
+    }
+}
+
+/// Left click on the tray icon. `icon` is the icon's rectangle in physical px.
+/// Must not run on the main thread (it may create a window).
+pub fn toggle_popover(app: &AppHandle, icon: (f64, f64, f64, f64)) {
+    let shell = app.state::<Shell>();
+    if let Some(window) = app.get_webview_window(POPOVER)
+        && window.is_visible().unwrap_or(false)
+    {
+        hide_popover(app);
+        return;
+    }
+    let just_hidden = shell
+        .popover_hidden_at
+        .lock()
+        .ok()
+        .and_then(|at| *at)
+        .is_some_and(|at| at.elapsed() < POPOVER_REOPEN_GUARD);
+    if just_hidden {
+        return;
+    }
+    let window = match app.get_webview_window(POPOVER) {
+        Some(window) => window,
+        None => match create_popover(app) {
+            Ok(window) => window,
+            Err(error) => {
+                tracing::error!(%error, "could not create the tray popover");
+                return;
+            }
+        },
+    };
+
+    let monitor = app
+        .monitor_from_point(icon.0 + icon.2 / 2.0, icon.1 + icon.3 / 2.0)
+        .ok()
+        .flatten()
+        .or_else(|| app.primary_monitor().ok().flatten());
+    if let Some(monitor) = monitor {
+        let scale = monitor.scale_factor().max(0.5);
+        let work = monitor.work_area();
+        let size = (POPOVER_SIZE.0 * scale, POPOVER_SIZE.1 * scale);
+        let (x, y) = popover_position(
+            icon,
+            (
+                f64::from(work.position.x),
+                f64::from(work.position.y),
+                f64::from(work.size.width),
+                f64::from(work.size.height),
+            ),
+            size,
+            POPOVER_MARGIN * scale,
+        );
+        // Move first (the window may change monitor and DPI), then size, then settle.
+        let _ = window.set_position(PhysicalPosition::new(x, y));
+        let _ = window.set_size(PhysicalSize::new(
+            size.0.round() as u32,
+            size.1.round() as u32,
+        ));
+        let _ = window.set_position(PhysicalPosition::new(x, y));
+        tracing::info!(icon = ?icon, x, y, "tray popover shown");
+    }
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
+// ---------------------------------------------------------------- quit
+
+/// Stop the embedded server (waits for in-flight requests, removes `server.json`).
+/// Safe to call more than once. Must not be called from an async task.
+pub fn stop_server_blocking(app: &AppHandle) {
+    if let Some(server) = app.state::<Shell>().take_server() {
+        tauri::async_runtime::block_on(server.shutdown());
+    }
+}
+
+/// Quit for good: tray menu, tray popover button, or an update that needs a restart.
+pub fn quit(app: &AppHandle) {
+    let shell = app.state::<Shell>();
+    if shell.quitting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let server = shell.take_server();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(server) = server {
+            server.shutdown().await;
+        }
+        app.exit(0);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_embedded_server_counts_as_our_own_page() {
+        let own = |raw: &str| is_own_url(&raw.parse().unwrap(), 4747);
+        assert!(own("http://127.0.0.1:4747/"));
+        assert!(own("http://127.0.0.1:4747/#/settings"));
+        assert!(own("http://localhost:4747/api/health"));
+        assert!(!own("http://127.0.0.1:4748/"));
+        assert!(!own("https://127.0.0.1:4747/"));
+        assert!(!own("http://127.0.0.1.example.com:4747/"));
+        assert!(!own("http://example.com/"));
+        assert!(!own("https://github.com/parkhb1181/seeagents"));
+        assert!(!own("file:///C:/Windows/win.ini"));
+    }
+
+    #[test]
+    fn links_to_ourselves_keep_their_route() {
+        let hash = |raw: &str| hash_of(&raw.parse().unwrap());
+        assert_eq!(hash("http://127.0.0.1:4747/#/settings"), "#/settings");
+        assert_eq!(
+            hash("http://127.0.0.1:4747/#/?open=claude%3Aabc"),
+            "#/?open=claude%3Aabc"
+        );
+        assert_eq!(hash("http://127.0.0.1:4747/"), "#/");
+        assert_eq!(hash("http://127.0.0.1:4747/#main"), "#/");
+    }
+
+    #[test]
+    fn popover_sits_above_a_bottom_taskbar_icon() {
+        // 1920×1080 screen, 48 px taskbar at the bottom, icon near the right end.
+        let work = (0.0, 0.0, 1920.0, 1032.0);
+        let icon = (1700.0, 1044.0, 24.0, 24.0);
+        let (x, y) = popover_position(icon, work, (380.0, 600.0), 8.0);
+        assert_eq!(x, 1712 - 190);
+        assert_eq!(y, 1032 - 600 - 8, "kept inside the work area");
+    }
+
+    #[test]
+    fn popover_never_leaves_the_screen() {
+        let work = (0.0, 0.0, 1920.0, 1032.0);
+        // Icon at the far right edge.
+        let (x, _) = popover_position((1900.0, 1044.0, 16.0, 16.0), work, (380.0, 600.0), 8.0);
+        assert_eq!(x, 1920 - 380 - 8);
+        // Taskbar on the left: icon outside the work area on the left.
+        let work_left = (48.0, 0.0, 1872.0, 1080.0);
+        let (x, y) = popover_position((12.0, 1000.0, 24.0, 24.0), work_left, (380.0, 600.0), 8.0);
+        assert_eq!(x, 56);
+        assert_eq!(y, 1000 - 600 - 8);
+        // A second monitor left of the primary one (negative coordinates).
+        let work_neg = (-1920.0, 0.0, 1920.0, 1040.0);
+        let (x, y) = popover_position((-100.0, 1050.0, 24.0, 24.0), work_neg, (380.0, 600.0), 8.0);
+        assert!((-1920 + 8..=-380 - 8).contains(&x));
+        assert_eq!(y, 1040 - 600 - 8);
+    }
+
+    #[test]
+    fn popover_drops_below_a_menu_bar_icon() {
+        // macOS: menu bar at the top, work area starts below it.
+        let work = (0.0, 25.0, 1440.0, 875.0);
+        let (x, y) = popover_position((1200.0, 0.0, 30.0, 24.0), work, (380.0, 600.0), 8.0);
+        assert_eq!(x, 1215 - 190);
+        assert_eq!(y, 33, "clamped under the menu bar");
+    }
+
+    #[test]
+    fn popover_on_a_tiny_screen_stays_at_the_top_left_margin() {
+        let (x, y) = popover_position(
+            (300.0, 500.0, 16.0, 16.0),
+            (0.0, 0.0, 320.0, 480.0),
+            (380.0, 600.0),
+            8.0,
+        );
+        assert_eq!((x, y), (8, 8));
+    }
+}

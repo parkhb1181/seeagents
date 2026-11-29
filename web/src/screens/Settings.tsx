@@ -1,0 +1,395 @@
+import { useEffect, useState } from 'react';
+import { api } from '../api';
+import { AddAccountDialog } from '../components/AccountDialogs';
+import { Mark, Switch } from '../components/ui';
+import { LANGS, LANG_NAMES, useT, type TKey } from '../i18n';
+import { useData, useSettings } from '../state/app';
+import type { LangSetting, QuotaRefresh, Settings as SettingsShape } from '../types';
+
+type Row =
+  | { kind: 'toggle'; label: string; desc?: string; value: boolean; set: (v: boolean) => void }
+  | { kind: 'select'; label: string; desc?: string; value: string; options: { value: string; label: string }[]; set: (v: string) => void }
+  | { kind: 'text'; label: string; desc?: string; value: string; placeholder?: string; set: (v: string) => void }
+  | { kind: 'time'; label: string; desc?: string; start: string; end: string; disabled: boolean; set: (start: string, end: string) => void }
+  | { kind: 'button'; label: string; desc?: string; action: string; primary?: boolean; onClick: () => void }
+  | { kind: 'info'; label: string; desc?: string; value: string; mono?: boolean };
+
+interface Section {
+  id: string;
+  label: string;
+  desc: string;
+  note?: string;
+  rows: Row[];
+}
+
+const SECTION_IDS = ['general', 'accounts', 'sessions', 'notify', 'privacy', 'shortcuts', 'updates', 'about'] as const;
+type SectionId = (typeof SECTION_IDS)[number];
+
+const splitList = (v: string) => v.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
+
+function TextRow({ row }: { row: Extract<Row, { kind: 'text' }> }) {
+  const [draft, setDraft] = useState(row.value);
+  useEffect(() => setDraft(row.value), [row.value]);
+  const commit = () => draft !== row.value && row.set(draft);
+  return (
+    <input
+      className="input"
+      aria-label={row.label}
+      value={draft}
+      placeholder={row.placeholder}
+      spellCheck={false}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => e.key === 'Enter' && commit()}
+    />
+  );
+}
+
+function RowControl({ row }: { row: Row }) {
+  const { t } = useT();
+  switch (row.kind) {
+    case 'toggle':
+      return <Switch checked={row.value} onChange={row.set} label={row.label} />;
+    case 'select':
+      return (
+        <select className="input" aria-label={row.label} value={row.value} onChange={(e) => row.set(e.target.value)}>
+          {row.options.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
+            </option>
+          ))}
+        </select>
+      );
+    case 'text':
+      return <TextRow row={row} />;
+    case 'time':
+      return (
+        <span className="time-range">
+          <input className="input" type="time" aria-label={t('set.quietStart')} value={row.start} disabled={row.disabled} onChange={(e) => e.target.value && row.set(e.target.value, row.end)} />
+          <span aria-hidden="true">–</span>
+          <input className="input" type="time" aria-label={t('set.quietEnd')} value={row.end} disabled={row.disabled} onChange={(e) => e.target.value && row.set(row.start, e.target.value)} />
+        </span>
+      );
+    case 'button':
+      return (
+        <button type="button" className={`btn${row.primary ? ' btn-primary' : ''}`} onClick={row.onClick}>
+          {row.action}
+        </button>
+      );
+    case 'info':
+      return <span className={row.mono ? 'kbd-text' : 'info-value'}>{row.value}</span>;
+  }
+}
+
+export function Settings() {
+  const { t } = useT();
+  const { settings: s, meta, patch, saveError } = useSettings();
+  const { dashboard } = useData();
+  const [tab, setTab] = useState<SectionId>('general');
+  const [query, setQuery] = useState('');
+  const [adding, setAdding] = useState(false);
+  const [update, setUpdate] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) location.hash = '#/';
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const connected = (provider: string) =>
+    t('set.connected', { n: dashboard.data?.accounts.filter((a) => a.provider === provider).length ?? 0 });
+  const minutes = (values: number[], zero?: TKey) =>
+    values.map((v) => ({
+      value: String(v),
+      label: v === 0 && zero ? t(zero) : v >= 60 && v % 60 === 0 ? t('set.hours', { n: v / 60 }) : t('set.minutes', { n: v }),
+    }));
+  const version = meta?.version ?? '—';
+  const os = meta?.platform === 'macos' ? 'macOS' : meta?.platform === 'linux' ? 'Linux' : 'Windows';
+
+  const checkUpdates = () => {
+    setUpdate(t('common.loading'));
+    api.checkUpdates().then(
+      (u) => setUpdate(u.update_available ? t('set.updateAvailable', { v: u.latest_version ?? '' }) : t('set.upToDate')),
+      (e: unknown) => setUpdate(t('common.failed', { msg: e instanceof Error ? e.message : String(e) })),
+    );
+  };
+  const copyDataDir = () => {
+    if (!meta?.dataDir) return;
+    navigator.clipboard?.writeText(meta.dataDir).then(
+      () => setCopied(true),
+      () => {},
+    );
+  };
+  const exportDiagnostics = () => {
+    // Settings and environment only — never transcripts, tokens or account identifiers.
+    const { layout: _layout, ...rest } = s;
+    const body = { exportedAt: new Date().toISOString(), meta, settings: rest, userAgent: navigator.userAgent, saveError };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(body, null, 2)], { type: 'application/json' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'seeagents-diagnostics.json';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const sections: Record<SectionId, Section> = {
+    general: {
+      id: 'general',
+      label: t('set.general'),
+      desc: t('set.generalDesc'),
+      rows: [
+        {
+          kind: 'select',
+          label: t('set.language'),
+          desc: t('set.languageDesc'),
+          value: s.language,
+          options: [{ value: 'system', label: t('set.followSystemLang') }, ...LANGS.map((l) => ({ value: l, label: LANG_NAMES[l] }))],
+          set: (v) => patch({ language: v as LangSetting }),
+        },
+        {
+          kind: 'select',
+          label: t('set.theme'),
+          desc: t('set.themeDesc'),
+          value: s.theme,
+          options: [
+            { value: 'system', label: t('set.followSystem') },
+            { value: 'light', label: t('set.light') },
+            { value: 'dark', label: t('set.dark') },
+          ],
+          set: (v) => patch({ theme: v as SettingsShape['theme'] }),
+        },
+        { kind: 'toggle', label: t('set.launch'), desc: t('set.launchDesc', { os }), value: s.launchAtLogin, set: (v) => patch({ launchAtLogin: v }) },
+        {
+          kind: 'select',
+          label: t('set.defaultView'),
+          desc: t('set.defaultViewDesc'),
+          value: s.defaultView,
+          options: [
+            { value: 'split', label: t('nav.workspace') },
+            { value: 'accounts', label: t('acct.title') },
+          ],
+          set: (v) => patch({ defaultView: v as SettingsShape['defaultView'] }),
+        },
+        {
+          kind: 'select',
+          label: t('set.tray'),
+          desc: t('set.trayDesc'),
+          value: s.trayIcon,
+          options: [
+            { value: 'faceAndPercent', label: t('set.trayBoth') },
+            { value: 'face', label: t('set.trayFace') },
+            { value: 'percent', label: t('set.trayPercent') },
+          ],
+          set: (v) => patch({ trayIcon: v as SettingsShape['trayIcon'] }),
+        },
+        {
+          kind: 'select',
+          label: t('set.clock'),
+          desc: t('set.clockDesc'),
+          value: s.clock,
+          options: [
+            { value: '24h', label: t('set.clock24') },
+            { value: '12h', label: t('set.clock12') },
+          ],
+          set: (v) => patch({ clock: v as SettingsShape['clock'] }),
+        },
+      ],
+    },
+    accounts: {
+      id: 'accounts',
+      label: t('set.accounts'),
+      desc: t('set.accountsDesc'),
+      rows: [
+        { kind: 'toggle', label: 'OpenAI Codex', desc: connected('codex'), value: s.providers.codex, set: (v) => patch({ providers: { codex: v } }) },
+        { kind: 'toggle', label: 'Anthropic Claude', desc: connected('claude'), value: s.providers.claude, set: (v) => patch({ providers: { claude: v } }) },
+        { kind: 'toggle', label: 'Google Antigravity', desc: connected('antigravity'), value: s.providers.antigravity, set: (v) => patch({ providers: { antigravity: v } }) },
+        { kind: 'button', label: t('acct.add'), desc: t('set.addDesc'), action: `+ ${t('acct.add')}`, primary: true, onClick: () => setAdding(true) },
+        { kind: 'toggle', label: t('set.vault'), desc: t('set.vaultDesc'), value: s.credentialVault, set: (v) => patch({ credentialVault: v }) },
+        {
+          kind: 'select',
+          label: t('set.quotaRefresh'),
+          desc: t('set.quotaRefreshDesc'),
+          value: String(s.refresh.quota),
+          options: [{ value: 'adaptive', label: t('set.adaptive') }, ...minutes([1, 2, 5, 15, 30]).map((o) => ({ ...o, value: String(Number(o.value) * 60) }))],
+          set: (v) => patch({ refresh: { quota: (v === 'adaptive' ? v : Number(v)) as QuotaRefresh } }),
+        },
+      ],
+    },
+    sessions: {
+      id: 'sessions',
+      label: t('set.sessions'),
+      desc: t('set.sessionsDesc'),
+      rows: [
+        {
+          kind: 'text',
+          label: t('set.claudeRoots'),
+          desc: t('set.claudeRootsDesc'),
+          value: s.sessions.extraClaudeRoots.join(', '),
+          placeholder: '~/.claude/projects',
+          set: (v) => patch({ sessions: { extraClaudeRoots: splitList(v) } }),
+        },
+        {
+          kind: 'text',
+          label: t('set.codexRoots'),
+          desc: t('set.codexRootsDesc'),
+          value: s.sessions.extraCodexRoots.join(', '),
+          placeholder: '~/.codex/sessions',
+          set: (v) => patch({ sessions: { extraCodexRoots: splitList(v) } }),
+        },
+        { kind: 'text', label: t('set.claudePath'), desc: t('set.pathDesc'), value: s.sessions.claudePath ?? '', placeholder: t('set.auto'), set: (v) => patch({ sessions: { claudePath: v.trim() || null } }) },
+        { kind: 'text', label: t('set.codexPath'), desc: t('set.pathDesc'), value: s.sessions.codexPath ?? '', placeholder: t('set.auto'), set: (v) => patch({ sessions: { codexPath: v.trim() || null } }) },
+        { kind: 'select', label: t('set.stale'), desc: t('set.staleDesc'), value: String(s.sessions.staleMinutes), options: minutes([15, 30, 60]), set: (v) => patch({ sessions: { staleMinutes: Number(v) } }) },
+        { kind: 'select', label: t('set.doneHide'), desc: t('set.doneHideDesc'), value: String(s.sessions.doneHideMinutes), options: minutes([10, 30, 120, 0], 'set.never'), set: (v) => patch({ sessions: { doneHideMinutes: Number(v) } }) },
+        { kind: 'select', label: t('set.boardHours'), desc: t('set.boardHoursDesc'), value: String(s.sessions.boardHours), options: [12, 24, 48, 72].map((h) => ({ value: String(h), label: t('set.hours', { n: h }) })), set: (v) => patch({ sessions: { boardHours: Number(v) } }) },
+        { kind: 'toggle', label: t('set.probe'), desc: t('set.probeDesc'), value: s.sessions.processProbe, set: (v) => patch({ sessions: { processProbe: v } }) },
+        { kind: 'toggle', label: t('set.restore'), desc: t('set.restoreDesc'), value: s.sessions.restoreLayout, set: (v) => patch({ sessions: { restoreLayout: v } }) },
+      ],
+    },
+    notify: {
+      id: 'notify',
+      label: t('set.notify'),
+      desc: t('set.notifyDesc'),
+      rows: [
+        { kind: 'toggle', label: t('status.needs'), desc: t('set.nNeedsDesc'), value: s.notifications.needsInput, set: (v) => patch({ notifications: { needsInput: v } }) },
+        { kind: 'toggle', label: t('status.failed'), desc: t('set.nFailedDesc'), value: s.notifications.failed, set: (v) => patch({ notifications: { failed: v } }) },
+        { kind: 'toggle', label: t('status.done'), desc: t('set.nDoneDesc'), value: s.notifications.done, set: (v) => patch({ notifications: { done: v } }) },
+        { kind: 'toggle', label: t('set.nLimit'), desc: t('set.nLimitDesc'), value: s.notifications.limitLow, set: (v) => patch({ notifications: { limitLow: v } }) },
+        { kind: 'toggle', label: t('set.nBank'), desc: t('set.nBankDesc'), value: s.notifications.bankedExpiry, set: (v) => patch({ notifications: { bankedExpiry: v } }) },
+        { kind: 'toggle', label: t('set.quiet'), desc: t('set.quietDesc'), value: s.notifications.quietHours.enabled, set: (v) => patch({ notifications: { quietHours: { enabled: v } } }) },
+        {
+          kind: 'time',
+          label: t('set.quietHours'),
+          start: s.notifications.quietHours.start,
+          end: s.notifications.quietHours.end,
+          disabled: !s.notifications.quietHours.enabled,
+          set: (start, end) => patch({ notifications: { quietHours: { start, end } } }),
+        },
+      ],
+    },
+    privacy: {
+      id: 'privacy',
+      label: t('set.privacy'),
+      desc: t('set.privacyDesc'),
+      note: t('set.privacyNote'),
+      rows: [
+        { kind: 'toggle', label: t('set.mask'), desc: t('set.maskDesc'), value: s.privacy.mask, set: (v) => patch({ privacy: { mask: v } }) },
+        { kind: 'toggle', label: t('set.redact'), desc: t('set.redactDesc'), value: s.privacy.redactSecrets, set: (v) => patch({ privacy: { redactSecrets: v } }) },
+        { kind: 'toggle', label: t('set.telemetry'), desc: t('set.telemetryDesc'), value: s.privacy.telemetry, set: (v) => patch({ privacy: { telemetry: v } }) },
+        { kind: 'button', label: t('set.dataDir'), desc: meta?.dataDir ?? t('set.dataDirDesc'), action: copied ? t('set.copied') : t('set.copyPath'), onClick: copyDataDir },
+      ],
+    },
+    shortcuts: {
+      id: 'shortcuts',
+      label: t('set.shortcuts'),
+      desc: t('set.shortcutsDesc'),
+      rows: [
+        { kind: 'info', mono: true, label: t('set.scSearch'), value: 'Ctrl + K' },
+        { kind: 'info', mono: true, label: t('set.scSplit'), value: 'Ctrl + \\' },
+        { kind: 'info', mono: true, label: t('set.scNeeds'), value: 'Ctrl + Shift + U' },
+        { kind: 'info', mono: true, label: t('set.scFocus'), value: 'Ctrl + 1 – 4' },
+        { kind: 'info', mono: true, label: t('set.scClose'), value: 'Ctrl + W' },
+        { kind: 'info', mono: true, label: t('set.scEsc'), value: 'Esc' },
+      ],
+    },
+    updates: {
+      id: 'updates',
+      label: t('set.updates'),
+      desc: t('set.updatesDesc'),
+      rows: [
+        { kind: 'toggle', label: t('set.autoUpdate'), desc: t('set.autoUpdateDesc'), value: s.updates.auto, set: (v) => patch({ updates: { auto: v } }) },
+        {
+          kind: 'select',
+          label: t('set.channel'),
+          value: s.updates.channel,
+          options: [
+            { value: 'stable', label: t('set.stable') },
+            { value: 'preview', label: t('set.preview') },
+          ],
+          set: (v) => patch({ updates: { channel: v as SettingsShape['updates']['channel'] } }),
+        },
+        { kind: 'button', label: t('set.checkNow'), desc: update ?? t('set.currentVersion', { v: version }), action: t('set.checkAction'), onClick: checkUpdates },
+      ],
+    },
+    about: {
+      id: 'about',
+      label: t('set.about'),
+      desc: t('set.aboutDesc'),
+      rows: [
+        { kind: 'info', label: t('set.version'), value: `SeeAgents ${version}` },
+        { kind: 'info', label: t('set.license'), value: 'MIT' },
+        { kind: 'info', label: t('set.credits'), desc: t('set.creditsDesc'), value: 'nocap · agent-board' },
+        { kind: 'button', label: t('set.diagnostics'), desc: t('set.diagnosticsDesc'), action: t('set.export'), onClick: exportDiagnostics },
+      ],
+    },
+  };
+
+  const q = query.trim().toLowerCase();
+  const shown: Section[] = q
+    ? SECTION_IDS.map((id) => sections[id])
+        .map((sec) => ({ ...sec, rows: sec.rows.filter((r) => `${r.label} ${r.desc ?? ''} ${sec.label}`.toLowerCase().includes(q)) }))
+        .filter((sec) => sec.rows.length > 0)
+    : [sections[tab]];
+
+  return (
+    <div className="settings">
+      <nav className="settings-nav" aria-label={t('set.menu')}>
+        <div className="settings-brand">
+          <Mark size={22} />
+          <span className="settings-title">{t('nav.settings')}</span>
+          <span className="grow" />
+          <a href="#/" className="btn btn-small">
+            {t('common.close')}
+          </a>
+        </div>
+        <input className="input" type="search" placeholder={t('set.search')} aria-label={t('set.search')} value={query} onChange={(e) => setQuery(e.target.value)} />
+        <div className="settings-tabs">
+          {SECTION_IDS.map((id) => (
+            <button
+              key={id}
+              type="button"
+              aria-current={!q && id === tab ? 'page' : undefined}
+              onClick={() => {
+                setTab(id);
+                setQuery('');
+              }}
+            >
+              {sections[id].label}
+            </button>
+          ))}
+        </div>
+      </nav>
+      <main id="main" className="settings-main">
+        {saveError && (
+          <p className="inline-error" role="alert">
+            {t('set.saveError', { msg: saveError })}
+          </p>
+        )}
+        {shown.length === 0 && <p className="muted">{t('set.noMatch', { q: query.trim() })}</p>}
+        {shown.map((sec) => (
+          <section key={sec.id} aria-labelledby={`sec-${sec.id}`}>
+            <div className="settings-head">
+              <h1 id={`sec-${sec.id}`}>{sec.label}</h1>
+              {sec.desc && <p className="muted">{sec.desc}</p>}
+            </div>
+            <div className="card settings-card">
+              {sec.rows.map((row) => (
+                <div key={row.label} className="settings-row">
+                  <div className="settings-label">
+                    <span>{row.label}</span>
+                    {row.desc && <span className="muted small">{row.desc}</span>}
+                  </div>
+                  <RowControl row={row} />
+                </div>
+              ))}
+            </div>
+            {sec.note && <p className="muted settings-note">{sec.note}</p>}
+          </section>
+        ))}
+      </main>
+      {adding && <AddAccountDialog onClose={() => setAdding(false)} />}
+    </div>
+  );
+}

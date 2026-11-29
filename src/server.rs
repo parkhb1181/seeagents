@@ -1,0 +1,2342 @@
+//! The local HTTP server: routes, background jobs and lifecycle.
+//!
+//! [`run`] is the entry point for both the `seeagents` CLI and the desktop shell:
+//! it binds loopback only, falls back to a free port when the preferred one is
+//! taken, and returns a [`ServerHandle`] that knows the chosen port and can shut
+//! the server down gracefully.
+
+use crate::{
+    advisor, board, focus, logging, mcp,
+    models::*,
+    news,
+    notifier::Notifier,
+    oauth::{self, OAuthManager},
+    platform, providers, security, sessions,
+    settings::{self, Settings},
+    setup,
+    store::{SettingsUpdateError, Store, default_data_dir},
+    updater,
+};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{Html, IntoResponse},
+    routing::{delete, get, patch, post},
+};
+use chrono::{DateTime, Timelike, Utc};
+use reqwest::Client;
+use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    net::TcpListener,
+    sync::{RwLock, oneshot},
+    task::JoinHandle,
+};
+use tower_http::services::{ServeDir, ServeFile};
+
+/// Preferred port. When it is taken the server moves to a free one (see [`ServerOptions`]).
+pub const DEFAULT_PORT: u16 = 4747;
+/// File in the data directory that records the port of the running server.
+pub const PORT_FILE: &str = "server.json";
+
+static BOUND_PORT: AtomicU16 = AtomicU16::new(DEFAULT_PORT);
+
+/// Port of the server running in this process (the default until one has started).
+pub fn bound_port() -> u16 {
+    BOUND_PORT.load(Ordering::Relaxed)
+}
+
+/// How to start the server.
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    /// Address to listen on. Must be loopback; anything else is refused.
+    pub bind: IpAddr,
+    /// Preferred port (`0` = let the OS pick).
+    pub port: u16,
+    /// When the preferred port can not be bound, use a free loopback port instead of failing.
+    pub port_fallback: bool,
+    /// Folder with the built web UI (`index.html`). `None` = look next to the executable
+    /// and in `./web/dist`; when nothing is found only the API is served.
+    pub static_dir: Option<PathBuf>,
+    /// Where `store.json`, `server.json` and `logs/` live. `None` = the default data directory.
+    pub data_dir: Option<PathBuf>,
+    /// Run the periodic quota/news refresh, local discovery and update checks.
+    /// Turn off for tests and for tools that only need the routes.
+    pub background_tasks: bool,
+    /// Write JSON logs to `<data dir>/logs/seeagents.log` (rotated by size).
+    pub log_to_file: bool,
+    /// Also log human-readable lines to stdout.
+    pub log_to_stdout: bool,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: DEFAULT_PORT,
+            port_fallback: true,
+            static_dir: None,
+            data_dir: None,
+            background_tasks: true,
+            log_to_file: true,
+            log_to_stdout: true,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ServerError {
+    /// The API is local-only by design.
+    NotLoopback(IpAddr),
+    /// No port could be bound (`port` is the one that was asked for).
+    Bind { port: u16, source: std::io::Error },
+}
+
+impl std::fmt::Display for ServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServerError::NotLoopback(ip) => {
+                write!(
+                    f,
+                    "refusing to listen on {ip}: only loopback addresses are allowed"
+                )
+            }
+            ServerError::Bind { port, source } => {
+                write!(f, "could not bind 127.0.0.1:{port}: {source}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ServerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ServerError::NotLoopback(_) => None,
+            ServerError::Bind { source, .. } => Some(source),
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, ServerError>;
+
+/// A running server. Dropping the handle stops the background jobs and asks the
+/// server to shut down; call [`ServerHandle::shutdown`] to wait for it.
+#[derive(Debug)]
+pub struct ServerHandle {
+    addr: SocketAddr,
+    data_dir: PathBuf,
+    port_file: PathBuf,
+    shutdown: Option<oneshot::Sender<()>>,
+    serve_task: Option<JoinHandle<()>>,
+    background: Vec<JoinHandle<()>>,
+}
+
+impl ServerHandle {
+    /// The port that was actually bound (differs from the requested one after a fallback).
+    pub fn port(&self) -> u16 {
+        self.addr.port()
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// `http://127.0.0.1:<port>`: what the desktop shell loads in its window.
+    pub fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
+
+    fn stop_background(&mut self) {
+        for task in self.background.drain(..) {
+            task.abort();
+        }
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        let _ = std::fs::remove_file(&self.port_file);
+    }
+
+    /// Stop accepting connections, let in-flight requests finish (up to 5 seconds),
+    /// stop the background jobs and remove the port file.
+    pub async fn shutdown(mut self) {
+        self.stop_background();
+        if let Some(mut task) = self.serve_task.take()
+            && tokio::time::timeout(Duration::from_secs(5), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+        }
+        tracing::info!("server stopped");
+    }
+
+    /// Wait until the server task ends on its own (it normally never does).
+    pub async fn wait(mut self) {
+        if let Some(task) = self.serve_task.take() {
+            let _ = task.await;
+        }
+        self.stop_background();
+    }
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        self.stop_background();
+    }
+}
+
+struct AppState {
+    store: Arc<Store>,
+    http: Client,
+    news: RwLock<NewsSnapshot>,
+    oauth: Arc<OAuthManager>,
+    notifier: Arc<Notifier>,
+    updater: Arc<updater::UpdateManager>,
+    guard: security::Guard,
+    port: u16,
+    data_dir: PathBuf,
+}
+
+async fn bind(ip: IpAddr, port: u16, fallback: bool) -> Result<TcpListener> {
+    match TcpListener::bind((ip, port)).await {
+        Ok(listener) => Ok(listener),
+        Err(first) if fallback && port != 0 => {
+            tracing::warn!(port, kind = ?first.kind(), "preferred port unavailable; using a free port");
+            TcpListener::bind((ip, 0))
+                .await
+                .map_err(|_| ServerError::Bind {
+                    port,
+                    source: first,
+                })
+        }
+        Err(source) => Err(ServerError::Bind { port, source }),
+    }
+}
+
+/// Record the chosen port so `seeagents open` / `cook` and other tools can find a
+/// server that had to move off the default port.
+fn write_port_file(path: &std::path::Path, port: u16) {
+    let body = serde_json::json!({
+        "port": port,
+        "pid": std::process::id(),
+        "version": updater::CURRENT_VERSION,
+        "started_at": Utc::now().to_rfc3339(),
+    });
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, body.to_string());
+}
+
+/// Base URL of a server that is (probably) running on this machine: the port recorded
+/// in the data directory, else the default port.
+pub fn local_server_url() -> String {
+    let recorded = std::fs::read_to_string(default_data_dir().join(PORT_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|doc| doc.get("port").and_then(serde_json::Value::as_u64))
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port != 0);
+    format!("http://127.0.0.1:{}", recorded.unwrap_or(DEFAULT_PORT))
+}
+
+/// Start the server. Returns once the port is bound and requests are being served.
+pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
+    if !opts.bind.is_loopback() {
+        return Err(ServerError::NotLoopback(opts.bind));
+    }
+    let data_dir = opts.data_dir.clone().unwrap_or_else(default_data_dir);
+    if opts.log_to_file || opts.log_to_stdout {
+        logging::init(
+            opts.log_to_file.then_some(data_dir.as_path()),
+            opts.log_to_stdout,
+        );
+    }
+
+    let store = Arc::new(match &opts.data_dir {
+        Some(dir) => Store::load_from(dir),
+        None => Store::load(),
+    });
+    settings::set_current(store.settings().await);
+
+    // Bind before anything slow so a cold start never leaves the UI without a server.
+    let listener = bind(opts.bind, opts.port, opts.port_fallback).await?;
+    let addr = listener.local_addr().map_err(|source| ServerError::Bind {
+        port: opts.port,
+        source,
+    })?;
+    let port = addr.port();
+    BOUND_PORT.store(port, Ordering::Relaxed);
+
+    let state = Arc::new(AppState {
+        store,
+        http: providers::build_http_client(),
+        news: RwLock::new(NewsSnapshot::default()),
+        oauth: Arc::new(OAuthManager::new()),
+        notifier: Arc::new(Notifier::new()),
+        updater: Arc::new(updater::UpdateManager::new()),
+        guard: security::Guard::new(port),
+        port,
+        data_dir: data_dir.clone(),
+    });
+
+    let background = if opts.background_tasks {
+        spawn_background(&state)
+    } else {
+        Vec::new()
+    };
+
+    let static_dir = opts
+        .static_dir
+        .clone()
+        .filter(|dir| dir.is_dir())
+        .or_else(resolve_web_dist);
+    let serves_ui = static_dir.is_some();
+    let app = build_router(Arc::clone(&state), static_dir);
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let serve_task = tokio::spawn(async move {
+        let served = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        if let Err(error) = served {
+            tracing::error!(kind = ?error.kind(), "server task ended with an error");
+        }
+    });
+
+    // Warm the agent board so the first window opens on data instead of a spinner.
+    // Tied to background tasks so tests and `--no-background` runs never scan logs early.
+    if opts.background_tasks {
+        warm_board_cache();
+    }
+
+    let port_file = data_dir.join(PORT_FILE);
+    write_port_file(&port_file, port);
+    tracing::info!(
+        port,
+        fallback = port != opts.port && opts.port != 0,
+        serves_ui,
+        background_tasks = opts.background_tasks,
+        version = updater::CURRENT_VERSION,
+        "seeagents server listening on loopback"
+    );
+
+    Ok(ServerHandle {
+        addr,
+        data_dir,
+        port_file,
+        shutdown: Some(shutdown_tx),
+        serve_task: Some(serve_task),
+        background,
+    })
+}
+
+/// Minutes since local midnight, for quiet hours.
+fn local_minute_of_day() -> u32 {
+    let now = chrono::Local::now();
+    now.hour() * 60 + now.minute()
+}
+
+fn spawn_background(state: &Arc<AppState>) -> Vec<JoinHandle<()>> {
+    let mut tasks = Vec::new();
+
+    // Update check: 15s after boot, then every 6 hours (when `updates.auto` is on).
+    {
+        let st = Arc::clone(state);
+        tasks.push(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            loop {
+                if settings::current().updates.auto {
+                    let notify_on = st.store.snapshot().await.notifications.enabled;
+                    st.updater.run_background_check(&st.http, notify_on).await;
+                }
+                tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+            }
+        }));
+    }
+
+    // Startup: first news fetch, non-intrusive local discovery, first quota sync.
+    {
+        let st = Arc::clone(state);
+        tasks.push(tokio::spawn(async move {
+            let initial_news = news::fetch_news(&st.http).await;
+            *st.news.write().await = initial_news;
+
+            let current = settings::current();
+            let discovered = providers::discover_local_accounts(&st.http, false).await;
+            let existing = st.store.snapshot().await;
+            for acc in discovered {
+                if current.provider_enabled(acc.provider)
+                    && !existing.accounts.iter().any(|a| a.id == acc.id)
+                {
+                    let _ = st.store.upsert_account(acc).await;
+                }
+            }
+            refresh_all_accounts(&st).await;
+        }));
+    }
+
+    // Periodic refresh. The interval comes from `refresh.quota` and is re-read every
+    // tick, so a settings change applies without a restart. News: every 10 minutes.
+    {
+        let st = Arc::clone(state);
+        tasks.push(tokio::spawn(async move {
+            let mut last_quota = Instant::now();
+            let mut last_news = Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                let current = settings::current();
+                let ui_active = st.guard.active_within(600);
+                if last_quota.elapsed() < current.quota_interval(ui_active) {
+                    continue;
+                }
+                last_quota = Instant::now();
+                let started = Instant::now();
+                refresh_all_accounts(&st).await;
+                if last_news.elapsed() >= Duration::from_secs(600) {
+                    last_news = Instant::now();
+                    let latest = news::fetch_news(&st.http).await;
+                    *st.news.write().await = latest;
+                }
+                tracing::debug!(
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    ui_active,
+                    "background quota refresh finished"
+                );
+                if current.in_quiet_hours(local_minute_of_day()) {
+                    continue;
+                }
+                let persisted = st.store.snapshot().await;
+                let news_snap = st.news.read().await.clone();
+                let dash = advisor::build_dashboard(&persisted, news_snap, "en");
+                let mut notify = persisted.notifications.clone();
+                notify.banked_expiry_24h &= current.notifications.banked_expiry;
+                st.notifier.evaluate(&dash, &notify).await;
+            }
+        }));
+    }
+    tasks
+}
+
+fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
+    let api = Router::new()
+        .route("/health", get(health))
+        .route("/meta", get(get_meta))
+        .route("/settings", get(get_settings).patch(patch_settings))
+        .route("/dashboard", get(get_dashboard))
+        .route("/cook", get(get_cook_order))
+        .route("/refresh", post(post_refresh_all))
+        .route("/discover", post(post_discover))
+        .route("/accounts", post(post_manual_account))
+        .route("/accounts/{id}", patch(patch_account))
+        .route("/accounts/{id}", delete(delete_account))
+        .route("/accounts/{id}/refresh", post(post_refresh_one))
+        .route("/news/refresh", post(post_refresh_news))
+        .route("/promos", post(post_promo))
+        .route("/promos/{id}", delete(delete_promo))
+        .route("/notifications", patch(patch_notifications))
+        .route("/notifications/test", post(post_test_notification))
+        .route("/oauth/start", post(post_oauth_start))
+        .route("/oauth/sessions/{id}", get(get_oauth_session))
+        .route("/oauth/sessions/{id}/code", post(post_oauth_code))
+        .route("/oauth/sessions/{id}/open", post(post_oauth_open_browser))
+        .route("/oauth/google/callback", get(get_google_callback))
+        .route("/sessions", get(get_sessions))
+        .route("/sessions/{provider}/{id}", get(get_session_detail))
+        .route("/board", get(get_board))
+        .route(
+            "/sessions/{provider}/{id}/subagents/{agent_id}",
+            get(get_subagent_events),
+        )
+        .route("/sessions/{provider}/{id}/events", get(get_session_events))
+        .route("/sessions/open", post(post_open_native_app))
+        .route("/sessions/focus", post(post_focus_session))
+        .route("/sessions/send", post(post_send_session_prompt))
+        .route("/sessions/stop", post(post_stop_session_run))
+        .route("/sessions/new", post(post_start_new_session))
+        .route("/setup/status", get(get_setup_status))
+        .route("/setup/open-settings", post(post_open_settings))
+        .route("/setup/install-cli", post(post_install_cli))
+        .route("/setup/autostart", post(post_set_launch_at_login))
+        .route("/setup/app-ax", post(post_parent_app_ax))
+        .route("/app/quit", post(post_app_quit))
+        .route("/update/status", get(get_update_status))
+        .route("/update/check", get(get_update_check))
+        .route("/update/apply", post(post_update_apply))
+        .route("/update/prefs", patch(patch_update_prefs))
+        .fallback(api_not_found);
+
+    let mut app = Router::new().nest("/api", api);
+    if let Some(dist) = static_dir {
+        // Single-page app: unknown paths get index.html so the hash router can take over.
+        let serve = ServeDir::new(&dist).fallback(ServeFile::new(dist.join("index.html")));
+        app = app.fallback_service(serve);
+    }
+    // No CORS layer on purpose: the UI is served from this same origin.
+    app.layer(axum::middleware::from_fn(cache_headers))
+        .layer(axum::middleware::from_fn_with_state(
+            state.guard.clone(),
+            security::guard,
+        ))
+        .with_state(state)
+}
+
+/// `Cache-Control` per kind of response:
+/// - `/api/*`: `no-store`, so session content never lands in a disk cache;
+/// - `/assets/*` (content-hashed by Vite): cached for a year, immutable;
+/// - everything else (`index.html`, SPA routes): `no-cache`, so an update is
+///   picked up on the next load instead of running a stale UI.
+async fn cache_headers(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let value = cache_control_for(req.uri().path());
+    let mut res = next.run(req).await;
+    res.headers_mut()
+        .entry(axum::http::header::CACHE_CONTROL)
+        .or_insert(axum::http::HeaderValue::from_static(value));
+    res
+}
+
+fn cache_control_for(path: &str) -> &'static str {
+    if path == "/api" || path.starts_with("/api/") {
+        "no-store"
+    } else if path.starts_with("/assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    }
+}
+
+fn error_json(
+    status: StatusCode,
+    code: &str,
+    message: impl Into<String>,
+) -> axum::response::Response {
+    (
+        status,
+        Json(serde_json::json!({ "error": code, "message": message.into() })),
+    )
+        .into_response()
+}
+
+async fn api_not_found() -> impl IntoResponse {
+    error_json(StatusCode::NOT_FOUND, "not_found", "No such API route.")
+}
+
+/// `?lang=` when given, else the language chosen in settings (unless `system`), else
+/// English. The advisor accepts `ko`, `en`, `ja`, `zh-CN` and falls back to `en`.
+fn resolve_lang(requested: Option<&str>) -> String {
+    match requested.map(str::trim).filter(|l| !l.is_empty()) {
+        Some(lang) => lang.to_owned(),
+        None => {
+            let current = settings::current();
+            if current.language == "system" {
+                "en".to_owned()
+            } else {
+                current.language.clone()
+            }
+        }
+    }
+}
+
+fn parse_provider(raw: &str) -> Option<ProviderKind> {
+    match raw.to_ascii_lowercase().as_str() {
+        "codex" => Some(ProviderKind::Codex),
+        "claude" => Some(ProviderKind::Claude),
+        "antigravity" => Some(ProviderKind::Antigravity),
+        _ => None,
+    }
+}
+
+// ------------------------------------------------------------
+// Settings, meta, focus
+// ------------------------------------------------------------
+
+/// `GET /api/settings`: the full object with defaults filled in.
+async fn get_settings(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.store.settings().await)
+}
+
+/// Things that have to happen outside the store when a setting changes.
+async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings) {
+    settings::set_current(new.clone());
+    // Thresholds, roots and provider toggles all shape the board.
+    invalidate_board_cache();
+    if old.privacy.redact_secrets != new.privacy.redact_secrets {
+        // Cached parse results hold text redacted under the old rule.
+        board::clear_caches();
+    }
+    // Under the desktop shell the autostart plugin owns the login item (the shell
+    // watches this setting); writing a second one here would start the app twice.
+    if old.launch_at_login != new.launch_at_login && !crate::desktop::shell_attached() {
+        let enabled = new.launch_at_login;
+        let applied =
+            tokio::task::spawn_blocking(move || setup::set_launch_at_login(enabled)).await;
+        if !matches!(applied, Ok(Ok(_))) {
+            tracing::warn!(
+                enabled,
+                "launch-at-login could not be applied by the server"
+            );
+        }
+    }
+    if old.updates.auto != new.updates.auto {
+        state
+            .updater
+            .set_prefs(updater::UpdatePrefsReq {
+                auto_check: Some(new.updates.auto),
+                auto_install_releases: Some(new.updates.auto),
+            })
+            .await;
+    }
+}
+
+/// `PATCH /api/settings`: deep-merge a partial object, validate, save, return the full
+/// object. `400` with `{ error, field, message }` when a value is not acceptable;
+/// nothing is saved in that case.
+async fn patch_settings(State(state): State<Arc<AppState>>, body: Bytes) -> impl IntoResponse {
+    let patch: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return error_json(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                "The request body must be a JSON object.",
+            );
+        }
+    };
+    let old = state.store.settings().await;
+    match state.store.update_settings(&patch).await {
+        Ok(new) => {
+            apply_settings_change(&state, &old, &new).await;
+            tracing::info!(
+                changed = old != new,
+                keys = patch.as_object().map(|m| m.len()).unwrap_or(0),
+                "settings updated"
+            );
+            Json(new).into_response()
+        }
+        Err(SettingsUpdateError::Invalid(error)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid_settings",
+                "field": error.field,
+                "code": error.code,
+                "message": error.message,
+            })),
+        )
+            .into_response(),
+        Err(SettingsUpdateError::Storage(cause)) => {
+            tracing::error!(%cause, "settings could not be saved");
+            error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_failed",
+                "The settings could not be saved.",
+            )
+        }
+    }
+}
+
+fn platform_code() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+/// `GET /api/meta`: what the UI needs before it can render anything.
+async fn get_meta(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let locale = sys_locale::get_locale()
+        .filter(|l| !l.trim().is_empty())
+        .unwrap_or_else(|| "en".to_owned());
+    Json(serde_json::json!({
+        "version": updater::CURRENT_VERSION,
+        "commit": updater::CURRENT_COMMIT,
+        "platform": platform_code(),
+        "locale": locale,
+        "dataDir": state.data_dir.to_string_lossy(),
+        "port": state.port,
+        "languages": ["ko", "en", "ja", "zh-CN"],
+    }))
+}
+
+#[derive(Deserialize)]
+struct FocusReq {
+    provider: String,
+    id: String,
+}
+
+/// `POST /api/sessions/focus`: bring the window that owns the session to the front.
+async fn post_focus_session(body: Bytes) -> impl IntoResponse {
+    let Ok(req) = serde_json::from_slice::<FocusReq>(&body) else {
+        return error_json(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Expected a JSON body { provider, id }.",
+        );
+    };
+    let Some(provider) = parse_provider(&req.provider) else {
+        return error_json(
+            StatusCode::BAD_REQUEST,
+            "invalid_provider",
+            "provider must be claude, codex or antigravity.",
+        );
+    };
+    let id_ok = !req.id.is_empty()
+        && req.id.len() <= 128
+        && req
+            .id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !id_ok {
+        return error_json(
+            StatusCode::BAD_REQUEST,
+            "invalid_id",
+            "id is not a session id.",
+        );
+    }
+    let result = focus::focus_session(provider, &req.id).await;
+    tracing::info!(ok = result.ok, method = result.method, "focus requested");
+    Json(result).into_response()
+}
+
+// ------------------------------------------------------------
+// Existing routes
+// ------------------------------------------------------------
+
+fn resolve_web_dist() -> Option<PathBuf> {
+    let cwd_dist = PathBuf::from("web/dist");
+    if cwd_dist.is_dir() {
+        return Some(cwd_dist);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        // Inside seeagents.app/Contents/Resources/seeagents-server -> Contents/Resources/web/dist
+        if let Some(parent) = exe.parent() {
+            let sibling = parent.join("web/dist");
+            if sibling.is_dir() {
+                return Some(sibling);
+            }
+            // Inside target/release/seeagents -> repo/web/dist
+            if let Some(root) = parent.parent().and_then(|p| p.parent()) {
+                let repo_dist = root.join("web/dist");
+                if repo_dist.is_dir() {
+                    return Some(repo_dist);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Sync every enabled account of every enabled provider (`providers.*` settings).
+async fn refresh_all_accounts(state: &AppState) {
+    let snapshot = state.store.snapshot().await;
+    let current = settings::current();
+    for mut acc in snapshot.accounts {
+        if !acc.enabled || !current.provider_enabled(acc.provider) {
+            continue;
+        }
+        providers::sync_account(&state.http, &mut acc).await;
+        let _ = state.store.upsert_account(acc).await;
+    }
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "app": "seeagents",
+        "version": updater::CURRENT_VERSION,
+        "commit": updater::CURRENT_COMMIT,
+        "port": state.port,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+struct LangQuery {
+    lang: Option<String>,
+}
+
+async fn get_dashboard(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LangQuery>,
+) -> impl IntoResponse {
+    let lang = resolve_lang(q.lang.as_deref());
+    let lang = lang.as_str();
+    let persisted = state.store.snapshot().await;
+    let news_snap = state.news.read().await.clone();
+    let dashboard = advisor::build_dashboard(&persisted, news_snap, lang);
+    Json(dashboard)
+}
+
+#[derive(Deserialize, Default)]
+struct CookQuery {
+    task: Option<String>,
+    full: Option<String>,
+    lang: Option<String>,
+}
+
+async fn get_cook_order(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<CookQuery>,
+) -> impl IntoResponse {
+    let lang = resolve_lang(q.lang.as_deref());
+    let lang = lang.as_str();
+    let persisted = state.store.snapshot().await;
+    let news_snap = state.news.read().await.clone();
+    let dashboard = advisor::build_dashboard(&persisted, news_snap, lang);
+    let is_full = matches!(q.full.as_deref(), Some("1") | Some("true") | Some("yes"));
+    if is_full {
+        mcp::format_full_status_text(&dashboard, lang)
+    } else {
+        mcp::format_cook_order_text(&dashboard, q.task.as_deref(), lang)
+    }
+}
+
+async fn post_refresh_all(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LangQuery>,
+) -> impl IntoResponse {
+    let lang = resolve_lang(q.lang.as_deref());
+    let lang = lang.as_str();
+    refresh_all_accounts(&state).await;
+    let latest_news = news::fetch_news(&state.http).await;
+    *state.news.write().await = latest_news;
+    let persisted = state.store.snapshot().await;
+    let news_snap = state.news.read().await.clone();
+    Json(advisor::build_dashboard(&persisted, news_snap, lang))
+}
+
+#[derive(Deserialize, Default)]
+struct DiscoverReq {
+    #[serde(default)]
+    include_keychain: bool,
+    #[serde(default)]
+    lang: Option<String>,
+}
+
+async fn post_discover(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LangQuery>,
+    body: Option<Json<DiscoverReq>>,
+) -> impl IntoResponse {
+    let (include_keychain, body_lang) = match body {
+        Some(Json(b)) => (b.include_keychain, b.lang),
+        None => (true, None),
+    };
+    let lang = resolve_lang(body_lang.as_deref().or(q.lang.as_deref()));
+    let lang = lang.as_str();
+    // `credentialVault` off = never touch the OS credential store; `providers.*` off = skip.
+    let current = settings::current();
+    let include_keychain = include_keychain && current.credential_vault;
+    let discovered: Vec<AccountRecord> =
+        providers::discover_local_accounts(&state.http, include_keychain)
+            .await
+            .into_iter()
+            .filter(|acc| current.provider_enabled(acc.provider))
+            .collect();
+    let existing = state.store.snapshot().await;
+    let mut added = 0usize;
+    let mut updated = 0usize;
+
+    for mut acc in discovered {
+        if let Some(prev) = existing.accounts.iter().find(|a| a.id == acc.id) {
+            // Preserve user billing, label, native note, manual banked resets
+            acc.billing = prev.billing.clone();
+            acc.manual_banked_resets = prev.manual_banked_resets.clone();
+            // Keep a label the user chose; the placeholder ones (old Korean, new English) may be replaced.
+            if !prev.label.is_empty() && !providers::is_placeholder_label(&prev.label) {
+                acc.label = prev.label.clone();
+            }
+            if prev.native_app_note.is_some() {
+                acc.native_app_note = prev.native_app_note.clone();
+            }
+            let _ = state.store.upsert_account(acc).await;
+            updated += 1;
+        } else {
+            let _ = state.store.upsert_account(acc).await;
+            added += 1;
+        }
+    }
+
+    let persisted = state.store.snapshot().await;
+    let news_snap = state.news.read().await.clone();
+    Json(serde_json::json!({
+        "added": added,
+        "updated": updated,
+        "dashboard": advisor::build_dashboard(&persisted, news_snap, lang),
+    }))
+}
+
+#[derive(Deserialize)]
+struct CreateManualAccountReq {
+    provider: ProviderKind,
+    label: String,
+    email: Option<String>,
+    plan: Option<String>,
+    native_app_note: Option<String>,
+    #[serde(default)]
+    task_tags: Vec<String>,
+    #[serde(default)]
+    billing: BillingInfo,
+    session_remaining: Option<f64>,
+    session_resets_at: Option<DateTime<Utc>>,
+    weekly_remaining: Option<f64>,
+    weekly_resets_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    manual_banked_resets: Vec<BankedResetCredit>,
+}
+
+async fn post_manual_account(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateManualAccountReq>,
+) -> impl IntoResponse {
+    let mut windows = Vec::new();
+    if let Some(rem) = req.session_remaining {
+        let r = rem.clamp(0.0, 100.0);
+        windows.push(QuotaWindow {
+            id: "manual-session".into(),
+            label: "Session (5h)".into(),
+            remaining_percent: Some(r),
+            used_percent: Some(100.0 - r),
+            window_seconds: Some(5 * 3600),
+            resets_at: req.session_resets_at,
+            extra_note: None,
+        });
+    }
+    if let Some(rem) = req.weekly_remaining {
+        let r = rem.clamp(0.0, 100.0);
+        windows.push(QuotaWindow {
+            id: "manual-weekly".into(),
+            label: "Weekly (7d)".into(),
+            remaining_percent: Some(r),
+            used_percent: Some(100.0 - r),
+            window_seconds: Some(7 * 86400),
+            resets_at: req.weekly_resets_at,
+            extra_note: None,
+        });
+    }
+
+    let account = AccountRecord {
+        id: format!("manual-{}", uuid::Uuid::new_v4()),
+        provider: req.provider,
+        source: AccountSource::Manual,
+        label: req.label,
+        email: req.email,
+        plan: req.plan,
+        native_app_note: req.native_app_note,
+        task_tags: if req.task_tags.is_empty() {
+            req.provider.default_task_tags()
+        } else {
+            req.task_tags
+        },
+        billing: req.billing,
+        manual_banked_resets: req.manual_banked_resets,
+        api_banked_resets: vec![],
+        windows,
+        extra_credits_balance: None,
+        profile_stats: None,
+        last_synced_at: Some(Utc::now()),
+        last_error: None,
+        enabled: true,
+        credentials: None,
+    };
+
+    match state.store.upsert_account(account).await {
+        Ok(saved) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "id": saved.id })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PatchAccountReq {
+    label: Option<String>,
+    plan: Option<String>,
+    native_app_note: Option<String>,
+    task_tags: Option<Vec<String>>,
+    enabled: Option<bool>,
+    billing: Option<BillingInfo>,
+    manual_banked_resets: Option<Vec<BankedResetCredit>>,
+    /// Optional quick manual override for session/weekly remaining %
+    session_remaining: Option<f64>,
+    session_resets_at: Option<DateTime<Utc>>,
+    weekly_remaining: Option<f64>,
+    weekly_resets_at: Option<DateTime<Utc>>,
+}
+
+async fn patch_account(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<PatchAccountReq>,
+) -> impl IntoResponse {
+    let res = state
+        .store
+        .update_account(&id, |acc| {
+            if let Some(l) = req.label {
+                acc.label = l;
+            }
+            if let Some(p) = req.plan {
+                acc.plan = if p.trim().is_empty() { None } else { Some(p) };
+            }
+            if let Some(n) = req.native_app_note {
+                acc.native_app_note = if n.trim().is_empty() { None } else { Some(n) };
+            }
+            if let Some(tags) = req.task_tags {
+                acc.task_tags = tags;
+            }
+            if let Some(e) = req.enabled {
+                acc.enabled = e;
+            }
+            if let Some(b) = req.billing {
+                acc.billing = b;
+            }
+            if let Some(br) = req.manual_banked_resets {
+                acc.manual_banked_resets = br;
+            }
+            if let Some(rem) = req.session_remaining {
+                let r = rem.clamp(0.0, 100.0);
+                if let Some(w) = acc.windows.iter_mut().find(|w| {
+                    w.label.to_lowercase().contains("session") || w.window_seconds == Some(18000)
+                }) {
+                    w.remaining_percent = Some(r);
+                    w.used_percent = Some(100.0 - r);
+                    if req.session_resets_at.is_some() {
+                        w.resets_at = req.session_resets_at;
+                    }
+                } else {
+                    acc.windows.push(QuotaWindow {
+                        id: "manual-session".into(),
+                        label: "Session (5h)".into(),
+                        remaining_percent: Some(r),
+                        used_percent: Some(100.0 - r),
+                        window_seconds: Some(18000),
+                        resets_at: req.session_resets_at,
+                        extra_note: None,
+                    });
+                }
+                acc.last_synced_at = Some(Utc::now());
+            }
+            if let Some(rem) = req.weekly_remaining {
+                let r = rem.clamp(0.0, 100.0);
+                if let Some(w) = acc.windows.iter_mut().find(|w| {
+                    w.label.to_lowercase().contains("weekly") || w.window_seconds == Some(604800)
+                }) {
+                    w.remaining_percent = Some(r);
+                    w.used_percent = Some(100.0 - r);
+                    if req.weekly_resets_at.is_some() {
+                        w.resets_at = req.weekly_resets_at;
+                    }
+                } else {
+                    acc.windows.push(QuotaWindow {
+                        id: "manual-weekly".into(),
+                        label: "Weekly (7d)".into(),
+                        remaining_percent: Some(r),
+                        used_percent: Some(100.0 - r),
+                        window_seconds: Some(604800),
+                        resets_at: req.weekly_resets_at,
+                        extra_note: None,
+                    });
+                }
+                acc.last_synced_at = Some(Utc::now());
+            }
+        })
+        .await;
+
+    match res {
+        Ok(Some(_)) => StatusCode::OK.into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_account(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.store.delete_account(&id).await {
+        Ok(true) => StatusCode::OK.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_refresh_one(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<LangQuery>,
+) -> impl IntoResponse {
+    let lang = resolve_lang(q.lang.as_deref());
+    let lang = lang.as_str();
+    let snap = state.store.snapshot().await;
+    let Some(mut acc) = snap.accounts.into_iter().find(|a| a.id == id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    providers::sync_account(&state.http, &mut acc).await;
+    let _ = state.store.upsert_account(acc).await;
+    let persisted = state.store.snapshot().await;
+    let news_snap = state.news.read().await.clone();
+    Json(advisor::build_dashboard(&persisted, news_snap, lang)).into_response()
+}
+
+async fn post_refresh_news(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let latest = news::fetch_news(&state.http).await;
+    *state.news.write().await = latest.clone();
+    Json(latest)
+}
+
+#[derive(Deserialize)]
+struct CreatePromoReq {
+    provider: Option<ProviderKind>,
+    title: String,
+    description: String,
+    event_type: String,
+    expires_at: Option<DateTime<Utc>>,
+    url: Option<String>,
+}
+
+async fn post_promo(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreatePromoReq>,
+) -> impl IntoResponse {
+    let event = PromoEvent {
+        id: uuid::Uuid::new_v4().to_string(),
+        provider: req.provider,
+        title: req.title,
+        description: req.description,
+        event_type: req.event_type,
+        starts_at: Some(Utc::now()),
+        expires_at: req.expires_at,
+        url: req.url,
+        active: true,
+    };
+    match state.store.add_promo_event(event).await {
+        Ok(ev) => (StatusCode::CREATED, Json(ev)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_promo(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.store.delete_promo_event(&id).await {
+        Ok(true) => StatusCode::OK.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn patch_notifications(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<NotificationSettings>,
+) -> impl IntoResponse {
+    match state.store.update_notifications(req).await {
+        Ok(saved) => (StatusCode::OK, Json(saved)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_test_notification(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.notifier.send_test().await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct StartOAuthReq {
+    provider: ProviderKind,
+    label: Option<String>,
+}
+
+async fn post_oauth_start(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<StartOAuthReq>,
+) -> impl IntoResponse {
+    match state
+        .oauth
+        .start(
+            req.provider,
+            req.label,
+            Arc::clone(&state.store),
+            state.http.clone(),
+        )
+        .await
+    {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_oauth_session(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match state.oauth.get(&id).await {
+        Some(view) => (StatusCode::OK, Json(view)).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SubmitCodeReq {
+    code: String,
+}
+
+async fn post_oauth_code(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<SubmitCodeReq>,
+) -> impl IntoResponse {
+    match state
+        .oauth
+        .submit_manual_code(&id, &req.code, &state.store, &state.http)
+        .await
+    {
+        Ok(acc) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "account_id": acc.id, "label": acc.label })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenBrowserReq {
+    browser: String, // "firefox" | "chrome" | "default"
+}
+
+async fn post_oauth_open_browser(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<OpenBrowserReq>,
+) -> impl IntoResponse {
+    let Some(session) = state.oauth.get(&id).await else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "oauth_session_not_found" })),
+        )
+            .into_response();
+    };
+    match platform::open_url_in_browser(&session.auth_url, req.browser.as_str()) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "browser_open_failed", "message": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_google_callback(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let Some(code) = params.get("code") else {
+        let err = params
+            .get("error")
+            .cloned()
+            .unwrap_or_else(|| "No authorization code was returned.".into());
+        return Html(strip_http_header(&oauth::callback_html(false, &err)));
+    };
+    let Some(st) = params.get("state") else {
+        return Html(strip_http_header(&oauth::callback_html(
+            false,
+            "The state parameter is missing.",
+        )));
+    };
+    match state
+        .oauth
+        .complete_google_callback(code, st, &state.store, &state.http)
+        .await
+    {
+        Ok(acc) => Html(strip_http_header(&oauth::callback_html(
+            true,
+            &format!(
+                "Antigravity account ({}) connected. You can return to SeeAgents.",
+                acc.label
+            ),
+        ))),
+        Err(e) => Html(strip_http_header(&oauth::callback_html(
+            false,
+            &format!("Could not connect Antigravity: {e}"),
+        ))),
+    }
+}
+
+fn strip_http_header(raw: &str) -> String {
+    raw.split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_owned())
+        .unwrap_or_else(|| raw.to_owned())
+}
+
+#[derive(Deserialize, Default)]
+struct SessionsQuery {
+    limit: Option<usize>,
+}
+
+async fn get_sessions(Query(q): Query<SessionsQuery>) -> impl IntoResponse {
+    let limit = q.limit.unwrap_or(40).clamp(1, 100);
+    let list = tokio::task::spawn_blocking(move || sessions::list_unified_sessions(limit))
+        .await
+        .unwrap_or_default();
+    Json(list)
+}
+
+async fn get_session_detail(Path((provider_str, id)): Path<(String, String)>) -> impl IntoResponse {
+    let Some(provider) = parse_provider(&provider_str) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid provider" })),
+        )
+            .into_response();
+    };
+    let res = tokio::task::spawn_blocking(move || sessions::get_session_detail(provider, &id))
+        .await
+        .ok()
+        .flatten();
+    match res {
+        Some(detail) => Json(detail).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "session not found" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_open_native_app(Json(req): Json<sessions::OpenNativeAppReq>) -> impl IntoResponse {
+    match sessions::open_native_app(req).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_send_session_prompt(
+    Json(req): Json<sessions::SendSessionPromptReq>,
+) -> impl IntoResponse {
+    match sessions::send_prompt_to_session(req).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_stop_session_run(Json(req): Json<sessions::StopSessionRunReq>) -> impl IntoResponse {
+    Json(sessions::stop_session_run(req).await)
+}
+
+async fn post_start_new_session(
+    Json(req): Json<sessions::StartNewSessionReq>,
+) -> impl IntoResponse {
+    match sessions::start_new_session(req).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+/// Setup status probes the filesystem (CLI symlinks, skills, launch agent), so it runs
+/// on the blocking pool.
+async fn setup_status(state: &AppState) -> setup::SetupStatus {
+    let persisted = state.store.snapshot().await;
+    tokio::task::spawn_blocking(move || setup::build_setup_status(&persisted))
+        .await
+        .unwrap_or_else(|_| setup::build_setup_status(&PersistedStore::default()))
+}
+
+async fn get_setup_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(setup_status(&state).await)
+}
+
+async fn post_open_settings(Json(req): Json<setup::OpenSettingsReq>) -> impl IntoResponse {
+    match setup::open_macos_settings(&req.pane).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_install_cli(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let installed = tokio::task::spawn_blocking(setup::install_cli_and_skills)
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match installed {
+        Ok((cli_path, skills_installed)) => Json(serde_json::json!({
+            "ok": true,
+            "cli_path": cli_path,
+            "skills_installed": skills_installed,
+            "status": setup_status(&state).await,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/app/quit`: ask the desktop shell to quit (tray popover "Quit").
+/// `{ ok: false }` when the server runs without a shell; it keeps running then.
+async fn post_app_quit() -> impl IntoResponse {
+    Json(serde_json::json!({ "ok": crate::desktop::request_quit() }))
+}
+
+async fn post_set_launch_at_login(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<setup::LaunchAtLoginReq>,
+) -> impl IntoResponse {
+    let requested = req.enabled;
+    let applied = if crate::desktop::shell_attached() {
+        // The shell applies `settings.launchAtLogin` itself; never write a second login item.
+        Ok(crate::settings::current().launch_at_login)
+    } else {
+        tokio::task::spawn_blocking(move || setup::set_launch_at_login(requested))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+    };
+    match applied {
+        Ok(enabled) => Json(serde_json::json!({
+            "ok": true,
+            "launch_at_login": enabled,
+            "status": setup_status(&state).await,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_parent_app_ax(Json(req): Json<setup::ParentAxReq>) -> impl IntoResponse {
+    setup::set_parent_app_accessibility(req.trusted);
+    Json(serde_json::json!({ "ok": true, "trusted": req.trusted }))
+}
+
+#[derive(Deserialize, Default)]
+struct UpdateCheckQuery {
+    force: Option<String>,
+}
+
+async fn get_update_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.updater.status().await)
+}
+
+async fn get_update_check(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<UpdateCheckQuery>,
+) -> impl IntoResponse {
+    let force = matches!(q.force.as_deref(), Some("1") | Some("true") | Some("yes"));
+    Json(state.updater.check_for_updates(&state.http, force).await)
+}
+
+async fn post_update_apply(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match state.updater.apply_update(&state.http).await {
+        Ok(st) => Json(st).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn patch_update_prefs(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<updater::UpdatePrefsReq>,
+) -> impl IntoResponse {
+    Json(state.updater.set_prefs(req).await)
+}
+
+#[derive(Deserialize, Default)]
+struct BoardQuery {
+    /// `all=1` also returns finished sessions older than `sessions.doneHideMinutes`.
+    all: Option<String>,
+}
+
+/// A board this young is served as is; an older one is served immediately while a
+/// single background rebuild refreshes it (stale-while-revalidate).
+const BOARD_FRESH: Duration = Duration::from_millis(800);
+/// How long a request without any cached board waits for the first build.
+const BOARD_FIRST_BUILD_WAIT: Duration = Duration::from_secs(120);
+
+/// Last serialized board per `all` flag (index 0 = default, 1 = `all=1`).
+#[derive(Default)]
+struct BoardCache {
+    last: [Option<(Instant, Bytes)>; 2],
+    building: [bool; 2],
+}
+
+static BOARD_CACHE: std::sync::LazyLock<std::sync::Mutex<BoardCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BoardCache::default()));
+
+/// Forget cached boards, e.g. after a setting that changes their content.
+fn invalidate_board_cache() {
+    if let Ok(mut cache) = BOARD_CACHE.lock() {
+        cache.last = [None, None];
+    }
+}
+
+/// Start building the default board in the background unless one is already building.
+fn warm_board_cache() {
+    let start = match BOARD_CACHE.lock() {
+        Ok(mut cache) if !cache.building[0] && cache.last[0].is_none() => {
+            cache.building[0] = true;
+            true
+        }
+        _ => false,
+    };
+    if start {
+        tokio::spawn(async {
+            if let Err(e) = rebuild_board(0).await {
+                tracing::warn!(error = %e, "initial board build failed");
+            }
+        });
+    }
+}
+
+fn board_json(body: Bytes) -> axum::response::Response {
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
+
+/// Build one board off the async runtime and store it in the cache.
+async fn rebuild_board(index: usize) -> std::result::Result<Bytes, String> {
+    let include_old_done = index == 1;
+    rebuild_board_with(index, move || {
+        serde_json::to_vec(&board::build_board(include_old_done)).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+/// Run `build` on the blocking pool, then store its result and clear `building`.
+async fn rebuild_board_with<F>(index: usize, build: F) -> std::result::Result<Bytes, String>
+where
+    F: FnOnce() -> std::result::Result<Vec<u8>, String> + Send + 'static,
+{
+    let built = tokio::task::spawn_blocking(build)
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+    if let Ok(mut cache) = BOARD_CACHE.lock() {
+        cache.building[index] = false;
+        if let Ok(bytes) = &built {
+            cache.last[index] = Some((Instant::now(), Bytes::from(bytes.clone())));
+        }
+    }
+    built.map(Bytes::from)
+}
+
+/// The default board for in-process callers (the desktop shell's tray): the cached
+/// body, refreshed in the background when it is older than [`BOARD_FRESH`]. Never
+/// waits for a build; `None` until the first board exists.
+pub(crate) async fn cached_board() -> Option<Bytes> {
+    let (cached, start_rebuild) = {
+        let mut cache = BOARD_CACHE.lock().ok()?;
+        let cached = cache.last[0].clone();
+        let fresh = cached
+            .as_ref()
+            .is_some_and(|(built, _)| built.elapsed() < BOARD_FRESH);
+        let start = !fresh && !cache.building[0];
+        if start {
+            cache.building[0] = true;
+        }
+        (cached, start)
+    };
+    if start_rebuild {
+        tokio::spawn(async {
+            if let Err(e) = rebuild_board(0).await {
+                tracing::warn!(error = %e, "background board rebuild failed");
+            }
+        });
+    }
+    cached.map(|(_, body)| body)
+}
+
+/// Agent board: sessions grouped by status, each with subagent summaries and a
+/// de-duplicated token estimate. Read-only over the local agent logs.
+///
+/// Rebuilding can take seconds on a large log history, so once one board exists
+/// requests never wait for a rebuild: they get the last board and at most one
+/// background rebuild runs per flag.
+async fn get_board(Query(q): Query<BoardQuery>) -> impl IntoResponse {
+    let include_old_done = matches!(q.all.as_deref(), Some("1") | Some("true") | Some("yes"));
+    let index = usize::from(include_old_done);
+    let (cached, start_rebuild) = match BOARD_CACHE.lock() {
+        Ok(mut cache) => {
+            let cached = cache.last[index].clone();
+            let fresh = cached
+                .as_ref()
+                .is_some_and(|(built, _)| built.elapsed() < BOARD_FRESH);
+            let start = !fresh && !cache.building[index];
+            if start {
+                cache.building[index] = true;
+            }
+            (cached, start)
+        }
+        Err(_) => (None, true),
+    };
+
+    if let Some((_, body)) = cached {
+        if start_rebuild {
+            tokio::spawn(async move {
+                if let Err(e) = rebuild_board(index).await {
+                    tracing::warn!(error = %e, "background board rebuild failed");
+                }
+            });
+        }
+        return board_json(body);
+    }
+
+    if start_rebuild {
+        // Detached: if this client disconnects, axum drops this handler, but the
+        // build must still finish and clear `building`, or every later request
+        // would wait on a build that never completes.
+        let built = tokio::spawn(rebuild_board(index))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        return match built {
+            Ok(body) => board_json(body),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response(),
+        };
+    }
+
+    // Another request is building the very first board: wait for it.
+    let deadline = Instant::now() + BOARD_FIRST_BUILD_WAIT;
+    while Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ready = BOARD_CACHE
+            .lock()
+            .ok()
+            .and_then(|cache| cache.last[index].clone());
+        if let Some((_, body)) = ready {
+            return board_json(body);
+        }
+    }
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({ "error": "board is still being built" })),
+    )
+        .into_response()
+}
+
+/// Redacted event list (newest 400) of one subagent transcript.
+async fn get_subagent_events(
+    Path((provider, id, agent_id)): Path<(String, String, String)>,
+) -> impl IntoResponse {
+    let result =
+        tokio::task::spawn_blocking(move || board::subagent_events(&provider, &id, &agent_id))
+            .await;
+    match result {
+        Ok(Some(detail)) => Json(detail).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "subagent not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct EventsQuery {
+    /// `next_before` of the page below; omit for the newest page.
+    before: Option<u64>,
+    /// 1..=400 (default 400).
+    limit: Option<usize>,
+}
+
+/// One page (newest first request, then `?before=`) of a session's own transcript as
+/// redacted events: what a workspace pane renders.
+async fn get_session_events(
+    Path((provider, id)): Path<(String, String)>,
+    Query(q): Query<EventsQuery>,
+) -> impl IntoResponse {
+    let provider = provider.to_ascii_lowercase();
+    let limit = q.limit.unwrap_or(400);
+    let before = q.before;
+    let result =
+        tokio::task::spawn_blocking(move || board::session_events(&provider, &id, before, limit))
+            .await;
+    match result {
+        Ok(Some(page)) => Json(page).into_response(),
+        Ok(None) => error_json(
+            StatusCode::NOT_FOUND,
+            "session_not_found",
+            "No such session.",
+        ),
+        Err(_) => error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "The transcript could not be read.",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("seeagents-server-{tag}-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn quiet(data_dir: &std::path::Path) -> ServerOptions {
+        ServerOptions {
+            port: 0,
+            data_dir: Some(data_dir.to_path_buf()),
+            background_tasks: false,
+            log_to_file: false,
+            log_to_stdout: false,
+            ..ServerOptions::default()
+        }
+    }
+
+    /// A server on a free port with its own empty data directory and no background
+    /// jobs: nothing here reads real accounts or talks to the network.
+    async fn start(tag: &str) -> (ServerHandle, PathBuf) {
+        let dir = temp_dir(tag);
+        let handle = run(quiet(&dir)).await.expect("server starts");
+        (handle, dir)
+    }
+
+    fn http() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    async fn json_of(resp: reqwest::Response) -> Value {
+        resp.json::<Value>().await.unwrap()
+    }
+
+    /// Regression: a client that disconnects while the first board is building must
+    /// not leave `building` stuck, or every later request waits until it times out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_board_request_still_finishes_the_build() {
+        const INDEX: usize = 1;
+        {
+            let mut cache = BOARD_CACHE.lock().unwrap();
+            cache.last[INDEX] = None;
+            cache.building[INDEX] = true;
+        }
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        // The handler's shape: a detached build awaited by the request.
+        let request = tokio::spawn(async move {
+            let _ = tokio::spawn(rebuild_board_with(INDEX, move || {
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+                Ok(b"{}".to_vec())
+            }))
+            .await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        request.abort(); // the client went away mid-build
+        release.send(()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (building, ready) = {
+                let cache = BOARD_CACHE.lock().unwrap();
+                (cache.building[INDEX], cache.last[INDEX].is_some())
+            };
+            if !building && ready {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the build was abandoned");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        invalidate_board_cache();
+    }
+
+    #[test]
+    fn cache_control_matches_the_kind_of_response() {
+        assert_eq!(cache_control_for("/api/board"), "no-store");
+        assert_eq!(cache_control_for("/api"), "no-store");
+        assert_eq!(
+            cache_control_for("/assets/index-abc.js"),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(cache_control_for("/"), "no-cache");
+        assert_eq!(cache_control_for("/settings"), "no-cache");
+    }
+
+    #[tokio::test]
+    async fn host_header_must_be_this_servers_loopback_address() {
+        let (server, dir) = start("host").await;
+        let (port, url) = (server.port(), server.url());
+        assert!(server.addr().ip().is_loopback());
+        let http = http();
+
+        let ok = http.get(format!("{url}/api/health")).send().await.unwrap();
+        assert_eq!(ok.status(), 200);
+        assert_eq!(ok.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(ok.headers()["cache-control"], "no-store");
+        let body = json_of(ok).await;
+        assert_eq!(
+            (body["ok"].as_bool(), body["port"].as_u64()),
+            (Some(true), Some(port as u64))
+        );
+
+        let localhost = http
+            .get(format!("{url}/api/health"))
+            .header("Host", format!("localhost:{port}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(localhost.status(), 200);
+
+        // DNS rebinding: the attacker's name resolves to 127.0.0.1 but the Host header gives it away.
+        for host in [
+            "evil.example".to_owned(),
+            format!("evil.example:{port}"),
+            format!("127.0.0.1.evil.example:{port}"),
+            format!("127.0.0.1:{}", port.wrapping_add(1).max(1)),
+            "localhost".to_owned(),
+        ] {
+            let resp = http
+                .get(format!("{url}/api/health"))
+                .header("Host", &host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 403, "{host}");
+            assert_eq!(json_of(resp).await["error"], "forbidden_host");
+        }
+        // Also for pages and static files, not only the API.
+        let page = http
+            .get(format!("{url}/"))
+            .header("Host", "evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status(), 403);
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn writes_need_the_client_header_and_there_is_no_cors() {
+        let (server, dir) = start("header").await;
+        let url = server.url();
+        let http = http();
+
+        // A cross-site form post has no way to add the header.
+        let blocked = http
+            .patch(format!("{url}/api/settings"))
+            .header("Content-Type", "text/plain")
+            .body("{\"theme\":\"dark\"}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), 403);
+        assert_eq!(json_of(blocked).await["error"], "missing_client_header");
+        let still_default = json_of(
+            http.get(format!("{url}/api/settings"))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(still_default["theme"], "system");
+
+        for (method, path) in [
+            (reqwest::Method::POST, "/api/sessions/focus"),
+            (reqwest::Method::POST, "/api/discover"),
+            (reqwest::Method::DELETE, "/api/accounts/x"),
+            (reqwest::Method::PATCH, "/api/notifications"),
+        ] {
+            let resp = http
+                .request(method.clone(), format!("{url}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 403, "{method} {path}");
+        }
+        let wrong_value = http
+            .patch(format!("{url}/api/settings"))
+            .header("X-SeeAgents", "true")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_value.status(), 403);
+
+        // With the header the same request goes through.
+        let allowed = http
+            .patch(format!("{url}/api/settings"))
+            .header("X-SeeAgents", "1")
+            .body("{\"theme\":\"dark\"}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), 200);
+
+        // No CORS: a preflight is refused and no response ever carries an allow-origin header.
+        let preflight = http
+            .request(reqwest::Method::OPTIONS, format!("{url}/api/settings"))
+            .header("Origin", "https://evil.example")
+            .header("Access-Control-Request-Method", "PATCH")
+            .header("Access-Control-Request-Headers", "x-seeagents")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), 403);
+        assert!(
+            preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none()
+        );
+        let read = http
+            .get(format!("{url}/api/settings"))
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read.status(), 200);
+        assert!(read.headers().get("access-control-allow-origin").is_none());
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn settings_merge_validate_and_survive_a_restart() {
+        let dir = temp_dir("settings");
+        let server = run(quiet(&dir)).await.unwrap();
+        let url = server.url();
+        let http = http();
+        let patch = |body: Value| {
+            http.patch(format!("{url}/api/settings"))
+                .header("X-SeeAgents", "1")
+                .json(&body)
+                .send()
+        };
+
+        let defaults = json_of(
+            http.get(format!("{url}/api/settings"))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(defaults, Settings::default().to_value());
+
+        let merged = patch(json!({
+            "clock": "12h",
+            "sessions": { "boardHours": 48 },
+            "layout": { "panes": [ { "provider": "claude", "id": "abc" } ], "sidebarOpen": false }
+        }))
+        .await
+        .unwrap();
+        assert_eq!(merged.status(), 200);
+        let merged = json_of(merged).await;
+        assert_eq!(merged["clock"], "12h");
+        assert_eq!(merged["sessions"]["boardHours"], 48);
+        assert_eq!(merged["sessions"]["staleMinutes"], 30);
+        assert_eq!(merged["layout"]["panes"][0]["id"], "abc");
+        assert_eq!(merged["layout"]["sidebarOpen"], false);
+        assert_eq!(merged["layout"]["view"], "split");
+
+        // Bad values: 400, the field is named, and nothing is saved.
+        for (body, field) in [
+            (json!({ "clock": "13h" }), "clock"),
+            (
+                json!({ "sessions": { "boardHours": 0 } }),
+                "sessions.boardHours",
+            ),
+            (
+                json!({ "sessions": { "staleMinutes": "soon" } }),
+                "sessions.staleMinutes",
+            ),
+            (
+                json!({ "clock": "24h", "privacy": { "telemetry": true } }),
+                "privacy.telemetry",
+            ),
+            (json!({ "refresh": { "quota": 7 } }), "refresh.quota"),
+        ] {
+            let resp = patch(body.clone()).await.unwrap();
+            assert_eq!(resp.status(), 400, "{body}");
+            let error = json_of(resp).await;
+            assert_eq!(error["error"], "invalid_settings");
+            assert_eq!(error["field"], field);
+        }
+        for raw in ["{ not json", "[1,2]", "\"dark\"", ""] {
+            let resp = http
+                .patch(format!("{url}/api/settings"))
+                .header("X-SeeAgents", "1")
+                .body(raw)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 400, "{raw}");
+        }
+        let after = json_of(
+            http.get(format!("{url}/api/settings"))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(after, merged);
+
+        // Restart on the same data directory: the settings are still there.
+        server.shutdown().await;
+        let server = run(quiet(&dir)).await.unwrap();
+        let reloaded = json_of(
+            http.get(format!("{}/api/settings", server.url()))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(reloaded, merged);
+        // Put the process-wide settings back for other tests.
+        settings::set_current(Settings::default());
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn meta_and_focus_follow_the_contract() {
+        let (server, dir) = start("meta").await;
+        let url = server.url();
+        let http = http();
+
+        let meta = json_of(http.get(format!("{url}/api/meta")).send().await.unwrap()).await;
+        assert_eq!(meta["version"], env!("CARGO_PKG_VERSION"));
+        assert!(matches!(
+            meta["platform"].as_str(),
+            Some("windows" | "macos" | "linux")
+        ));
+        assert_eq!(meta["port"].as_u64(), Some(server.port() as u64));
+        assert!(!meta["locale"].as_str().unwrap().is_empty());
+        assert_eq!(
+            PathBuf::from(meta["dataDir"].as_str().unwrap()),
+            server.data_dir().to_path_buf()
+        );
+
+        // Input validation happens before any log or process is looked at.
+        for (body, code) in [
+            (
+                json!({ "provider": "gpt", "id": "abc" }),
+                "invalid_provider",
+            ),
+            (
+                json!({ "provider": "claude", "id": "../../etc" }),
+                "invalid_id",
+            ),
+            (json!({ "provider": "claude", "id": "" }), "invalid_id"),
+            (json!({ "provider": "claude" }), "invalid_request"),
+            (json!("claude"), "invalid_request"),
+        ] {
+            let resp = http
+                .post(format!("{url}/api/sessions/focus"))
+                .header("X-SeeAgents", "1")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 400, "{body}");
+            assert_eq!(json_of(resp).await["error"], code);
+        }
+
+        let missing = http
+            .get(format!("{url}/api/no/such/route"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), 404);
+        assert_eq!(json_of(missing).await["error"], "not_found");
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_a_free_port_and_reports_it() {
+        // Occupy a port, then ask for exactly that one.
+        let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let busy_port = taken.local_addr().unwrap().port();
+        let dir = temp_dir("port");
+
+        let strict = run(ServerOptions {
+            port: busy_port,
+            port_fallback: false,
+            ..quiet(&dir)
+        })
+        .await;
+        match strict {
+            Err(ServerError::Bind { port, .. }) => assert_eq!(port, busy_port),
+            other => panic!("expected a bind error, got {other:?}"),
+        }
+
+        let server = run(ServerOptions {
+            port: busy_port,
+            ..quiet(&dir)
+        })
+        .await
+        .unwrap();
+        assert_ne!(server.port(), busy_port);
+        assert_ne!(server.port(), 0);
+        let health = http()
+            .get(format!("{}/api/health", server.url()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health.status(), 200);
+
+        // The chosen port is recorded for the CLI, and removed again on shutdown.
+        let port_file = dir.join(PORT_FILE);
+        let recorded: Value =
+            serde_json::from_str(&std::fs::read_to_string(&port_file).unwrap()).unwrap();
+        assert_eq!(recorded["port"].as_u64(), Some(server.port() as u64));
+        let url = server.url();
+        server.shutdown().await;
+        assert!(!port_file.exists());
+        assert!(
+            http()
+                .get(format!("{url}/api/health"))
+                .send()
+                .await
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn only_loopback_can_be_bound() {
+        let dir = temp_dir("bind");
+        let result = run(ServerOptions {
+            bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            ..quiet(&dir)
+        })
+        .await;
+        assert!(matches!(result, Err(ServerError::NotLoopback(_))));
+        assert!(!dir.exists(), "nothing is created before the address check");
+    }
+
+    #[tokio::test]
+    async fn serves_the_web_ui_from_the_static_dir_with_spa_fallback() {
+        let dir = temp_dir("static");
+        let dist = dir.join("dist");
+        std::fs::create_dir_all(dist.join("assets")).unwrap();
+        std::fs::write(
+            dist.join("index.html"),
+            "<!doctype html><title>SeeAgents</title>",
+        )
+        .unwrap();
+        std::fs::write(dist.join("assets/app.js"), "console.log(1)").unwrap();
+        let server = run(ServerOptions {
+            static_dir: Some(dist),
+            ..quiet(&dir.join("data"))
+        })
+        .await
+        .unwrap();
+        let url = server.url();
+        let http = http();
+        for path in ["/", "/index.html", "/settings", "/deep/link/route"] {
+            let resp = http.get(format!("{url}{path}")).send().await.unwrap();
+            assert_eq!(
+                resp.headers()["cache-control"],
+                "no-cache",
+                "{path} must be revalidated so updates show up"
+            );
+            assert!(
+                resp.text()
+                    .await
+                    .unwrap()
+                    .contains("<title>SeeAgents</title>"),
+                "{path}"
+            );
+        }
+        let asset = http
+            .get(format!("{url}/assets/app.js"))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            asset.headers()["cache-control"]
+                .to_str()
+                .unwrap()
+                .contains("immutable")
+        );
+        assert_eq!(asset.text().await.unwrap(), "console.log(1)");
+        // API misses stay JSON 404s instead of falling through to index.html.
+        let api = http.get(format!("{url}/api/unknown")).send().await.unwrap();
+        assert_eq!(api.status(), 404);
+        assert_eq!(api.headers()["cache-control"], "no-store");
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn language_falls_back_to_english() {
+        assert_eq!(resolve_lang(Some("ja")), "ja");
+        assert_eq!(resolve_lang(Some("  ")), resolve_lang(None));
+        assert_eq!(parse_provider("Claude"), Some(ProviderKind::Claude));
+        assert_eq!(parse_provider("gpt"), None);
+        assert!(matches!(platform_code(), "windows" | "macos" | "linux"));
+    }
+
+    /// Read-only smoke test over the REAL local agent logs, so it is opt-in:
+    /// `cargo test -- --ignored board_routes`. Asserts shapes only and prints nothing.
+    #[tokio::test]
+    #[ignore = "reads the real ~/.claude and ~/.codex logs (read-only)"]
+    async fn board_routes_respond_over_http() {
+        let (server, dir) = start("board").await;
+        let addr = server.addr();
+        let http = http();
+        let resp = http
+            .get(format!("http://{addr}/api/board?all=1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let board: serde_json::Value = resp.json().await.unwrap();
+        for key in [
+            "generated_at",
+            "counts",
+            "groups",
+            "writer_detection",
+            "tokens_are_estimates",
+            "hidden_done",
+        ] {
+            assert!(board.get(key).is_some(), "missing key {key}");
+        }
+        for group in ["running", "needs", "failed", "stopped", "done"] {
+            assert!(board["groups"][group].is_array());
+            assert!(board["counts"][group].is_u64());
+            for session in board["groups"][group].as_array().unwrap() {
+                if group != "needs" {
+                    assert!(session["needs"].is_null());
+                }
+                for line in session["events"].as_array().unwrap() {
+                    assert!(matches!(
+                        line["kind"].as_str(),
+                        Some("message" | "command" | "result" | "file" | "add" | "remove" | "tool")
+                    ));
+                }
+            }
+        }
+
+        // First subagent on the board (if any) must be retrievable, bounded to 400 events.
+        let first = ["running", "needs", "failed", "stopped", "done"]
+            .iter()
+            .find_map(|group| {
+                board["groups"][*group].as_array()?.iter().find_map(|s| {
+                    let agent = s["subagents"].as_array()?.first()?;
+                    Some((
+                        s["provider"].as_str()?.to_owned(),
+                        s["id"].as_str()?.to_owned(),
+                        agent["agent_id"].as_str()?.to_owned(),
+                    ))
+                })
+            });
+        if let Some((provider, id, agent)) = first {
+            let url = format!("http://{addr}/api/sessions/{provider}/{id}/subagents/{agent}");
+            let resp = http.get(url).send().await.unwrap();
+            assert_eq!(resp.status(), 200);
+            let detail: serde_json::Value = resp.json().await.unwrap();
+            assert!(detail["events"].as_array().unwrap().len() <= 400);
+            assert!(detail["summary"].is_object());
+        }
+        let missing = http
+            .get(format!(
+                "http://{addr}/api/sessions/claude/no-such-session/subagents/none"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), 404);
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

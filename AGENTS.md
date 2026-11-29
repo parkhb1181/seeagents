@@ -1,0 +1,101 @@
+# Agent Setup Guide
+
+If a user asked you (Claude Code, OpenAI Codex, Antigravity, Cursor, etc.) to install and connect this app for them, follow these exact steps:
+
+## 1. Check & Install Prerequisites
+- **Rust (`cargo` / `rustc`)**: If missing, install via `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y` and source `$HOME/.cargo/env`.
+- **Bun** (or Node.js + npm): If `bun` is missing, either install Bun (`curl -fsSL https://bun.sh/install | bash`) or run `npm install && npm run build` inside `web/`.
+- **Desktop app toolchain**: Windows needs the MSVC build tools and the WebView2 runtime; macOS needs the Xcode Command Line Tools. Only required for building the desktop app (tray + window).
+
+## 2. Build & Launch
+### Desktop app with tray icon (Recommended; Windows and macOS)
+```bash
+npm ci && npm --prefix web ci
+npm run tauri build        # installers in src-tauri/target/release/bundle/
+```
+Run the installer it produced (ask the user first), or start the app without installing: `npm run tauri dev`.
+### Or Web Server Only (`http://127.0.0.1:4747`)
+```bash
+cd web && bun install && bun run build && cd ..
+cargo build --release
+./target/release/seeagents
+```
+
+## 3. Connect the User's Accounts Automatically
+Once `http://127.0.0.1:4747/api/health` returns `{"ok":true}`:
+
+1. **Auto-discover local logins (Codex, Antigravity, Claude):**
+   ```bash
+   curl -s -X POST -H "X-SeeAgents: 1" http://127.0.0.1:4747/api/discover \
+     -H "Content-Type: application/json" \
+     -d '{"include_keychain":true}'
+   ```
+   *(On macOS, this may prompt the user once to click "Always Allow" for Keychain access.)*
+
+2. **Connect extra accounts (same service, multiple accounts — e.g. 2nd ChatGPT in Firefox, Claude Max, 2nd Google/Antigravity):**
+   ```bash
+   # provider: "codex" | "antigravity" | "claude"
+   SID=$(curl -s -X POST -H "X-SeeAgents: 1" http://127.0.0.1:4747/api/oauth/start \
+     -H "Content-Type: application/json" \
+     -d '{"provider":"codex","label":"Codex #2"}' | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
+
+   # browser: "firefox" | "chrome" | "default"
+   curl -s -X POST -H "X-SeeAgents: 1" "http://127.0.0.1:4747/api/oauth/sessions/$SID/open" \
+     -H "Content-Type: application/json" \
+     -d '{"browser":"firefox"}'
+   ```
+   - For **Codex** and **Antigravity**: browser callback completes automatically after the user approves.
+   - For **Claude**: ask the user to paste the `code#state` shown by Anthropic, then submit it:
+     ```bash
+     curl -s -X POST -H "X-SeeAgents: 1" "http://127.0.0.1:4747/api/oauth/sessions/$SID/code" \
+       -H "Content-Type: application/json" \
+       -d '{"code":"<PASTE_CODE_HERE>"}'
+     ```
+
+3. **Verify all connected accounts:**
+   ```bash
+   curl -s -X POST -H "X-SeeAgents: 1" http://127.0.0.1:4747/api/refresh
+   ```
+
+## 4. Connect `seeagents` Directly Inside Your Chat (CLI + Skill — Recommended, Zero Context Overhead)
+Just like `ego-browser`, using a thin `SKILL.md` + local `seeagents` CLI gives instant in-chat answers with **zero permanent MCP schema token overhead** and works across Claude Code, OpenAI Codex, Antigravity, and Cursor with zero restart:
+
+1. **Install the `seeagents` CLI symlink on `PATH`:**
+   ```bash
+   mkdir -p "$HOME/.local/bin"
+   ln -sf "$(pwd)/target/release/seeagents" "$HOME/.local/bin/seeagents"
+   # If /opt/homebrew/bin exists and is writable, also symlink there so non-login shells find it immediately:
+   [ -w /opt/homebrew/bin ] && ln -sf "$(pwd)/target/release/seeagents" /opt/homebrew/bin/seeagents || true
+   ```
+
+2. **Install the thin `seeagents` Skill into the user's agent(s):**
+   ```bash
+   # Claude Code
+   mkdir -p "$HOME/.claude/skills/seeagents" && cp skills/seeagents/SKILL.md "$HOME/.claude/skills/seeagents/SKILL.md"
+   # OpenAI Codex
+   mkdir -p "$HOME/.codex/skills/seeagents" && cp skills/seeagents/SKILL.md "$HOME/.codex/skills/seeagents/SKILL.md"
+   # Antigravity (if ~/.gemini/config/skills exists)
+   [ -d "$HOME/.gemini/config/skills" ] && mkdir -p "$HOME/.gemini/config/skills/seeagents" && cp skills/seeagents/SKILL.md "$HOME/.gemini/config/skills/seeagents/SKILL.md" || true
+   ```
+
+3. **Verify instant in-chat CLI:**
+   ```bash
+   seeagents cook
+   ```
+
+4. *(Optional)* **Built-in stdio MCP Server** (for MCP-only clients like Claude Desktop):
+   ```bash
+   claude mcp add seeagents -- "$(pwd)/target/release/seeagents" --mcp
+   ```
+   Exposes `seeagents_cook_order`, `seeagents_status`, and `seeagents_refresh`.
+
+## Local API rules
+- The API only answers on loopback and only to `Host: 127.0.0.1:<port>` / `localhost:<port>`.
+- Every request that is not `GET` must carry the header `X-SeeAgents: 1` (the examples above do).
+- The port is 4747 unless it was taken at startup; the running port is recorded in
+  `<data dir>/server.json` and reported by `GET /api/health` and `GET /api/meta`.
+- Full route reference: `docs/API.md`.
+
+## Security Rules for Agents
+- Never read, print, or upload `~/Library/Application Support/seeagents/store.json`.
+- Never ask users to paste raw API tokens or cookies into chat; always use the local discovery or OAuth endpoints above.

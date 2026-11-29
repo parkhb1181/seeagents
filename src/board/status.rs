@@ -1,0 +1,1181 @@
+//! Status classification ported from agent-board (`sessions.py`, `data.py`),
+//! extended with a fifth state: `needs` (waiting for the user).
+//!
+//! States: `running` | `needs` | `failed` | `stopped` | `done`.
+
+use super::redact::{redact, summary};
+use super::transcript::{json_events, text_content};
+use regex::Regex;
+use serde::Serialize;
+use serde_json::Value;
+use std::sync::LazyLock;
+
+/// A native session written within this window is running.
+pub const ACTIVE_SECONDS: f64 = 180.0;
+/// Quiet for longer than this with no live writer means stopped.
+pub const STALE_SECONDS: f64 = 30.0 * 60.0;
+/// Registry/stdout logs: written within this window means running.
+pub const RECENT_SECONDS: f64 = 90.0;
+/// Done cards are hidden after this long.
+pub const DONE_VISIBLE_SECONDS: f64 = 30.0 * 60.0;
+/// Sessions older than this are not discovered at all.
+pub const EXPIRE_SECONDS: f64 = 24.0 * 60.0 * 60.0;
+/// Quiet time before a direct signal (registry status, approval event, a question) counts as "needs input".
+pub const NEEDS_QUIET_REGISTRY_SECONDS: f64 = 3.0;
+/// Quiet time before a permission-gated call with no direct signal counts as "needs input".
+pub const NEEDS_QUIET_HEURISTIC_SECONDS: f64 = 20.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Running,
+    Needs,
+    Failed,
+    Stopped,
+    Done,
+}
+
+impl Status {
+    pub const ALL: [Status; 5] = [
+        Status::Running,
+        Status::Needs,
+        Status::Failed,
+        Status::Stopped,
+        Status::Done,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Running => "running",
+            Status::Needs => "needs",
+            Status::Failed => "failed",
+            Status::Stopped => "stopped",
+            Status::Done => "done",
+        }
+    }
+
+    pub fn is_live(self) -> bool {
+        matches!(self, Status::Running | Status::Needs)
+    }
+}
+
+/// What the process snapshot says about a session's writer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Writer {
+    /// A live agent process is attributed to this session.
+    Alive,
+    /// The snapshot is reliable and no process owns this session.
+    Absent,
+    /// The snapshot could not prove absence. Never turn this into `stopped`.
+    Unknown,
+}
+
+/// Whether a tool call can stop and wait for the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallGate {
+    /// Runs without asking (Read, Grep, Task, ...). A long quiet period is just a long tool.
+    Open,
+    /// May show a permission prompt (shell commands, edits, network, MCP tools).
+    Permission,
+    /// Always waits for the user (a question, a plan to approve).
+    Question,
+}
+
+/// Classify a tool by name. Unknown tools count as `Open`, so a tool we have never
+/// seen can not produce a false "needs input".
+pub fn call_gate(tool: &str) -> CallGate {
+    let short = tool.rsplit('.').next().unwrap_or(tool);
+    match short {
+        "AskUserQuestion" | "ExitPlanMode" | "request_user_input" => CallGate::Question,
+        "Bash" | "PowerShell" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "WebFetch"
+        | "WebSearch" | "shell" | "shell_command" | "local_shell" | "exec_command" | "exec"
+        | "apply_patch" => CallGate::Permission,
+        _ if short.starts_with("mcp__") => CallGate::Permission,
+        _ => CallGate::Open,
+    }
+}
+
+/// What the readable end of a transcript says about the current turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TailState {
+    /// The last turn ended with a final (non-commentary) answer.
+    pub final_response: bool,
+    /// A tool call was issued and no result has been recorded for it yet.
+    pub pending_tool_call: bool,
+    /// The last meaningful record is an error reported by the agent runtime.
+    pub ended_with_error: bool,
+    /// One of the outstanding calls is a kind that can show a permission prompt.
+    pub pending_gated: bool,
+    /// One of the outstanding calls is a question to the user.
+    pub pending_question: bool,
+    /// Codex recorded an approval request that has not been answered yet.
+    pub approval_requested: bool,
+    /// Tool the user is most likely being asked about (redacted, at most 64 chars).
+    pub pending_tool: String,
+    /// Its main argument: the command line or file path (redacted, at most 200 chars).
+    pub pending_hint: String,
+}
+
+#[derive(Debug, Clone)]
+struct Outstanding {
+    id: String,
+    tool: String,
+    gate: CallGate,
+    hint: String,
+}
+
+fn payload_of(record: &Value) -> Option<&Value> {
+    record.get("payload").filter(|p| p.is_object())
+}
+
+fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn is_true(value: Option<&Value>) -> bool {
+    value.and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Main argument of a tool call, for the "waiting for your input" card.
+fn call_hint(args: Option<&Value>) -> String {
+    let parsed;
+    let args = match args {
+        Some(Value::String(raw)) => match serde_json::from_str::<Value>(raw) {
+            Ok(value) => {
+                parsed = value;
+                &parsed
+            }
+            Err(_) => return String::new(),
+        },
+        Some(other) => other,
+        None => return String::new(),
+    };
+    let Some(map) = args.as_object() else {
+        return String::new();
+    };
+    for key in [
+        "command",
+        "cmd",
+        "file_path",
+        "path",
+        "url",
+        "query",
+        "pattern",
+    ] {
+        match map.get(key) {
+            Some(Value::String(s)) if !s.trim().is_empty() => return summary(s, 200),
+            Some(Value::Array(parts)) if !parts.is_empty() => {
+                let joined = parts
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return summary(&joined, 200);
+            }
+            _ => {}
+        }
+    }
+    String::new()
+}
+
+/// Keep completed turns done, without treating tools/commentary as results.
+/// Ported from agent-board `has_final_response`.
+pub fn has_final_response(items: &[(u64, Value)]) -> bool {
+    tail_state(items).final_response
+}
+
+/// Single pass over the tail records: final answer, outstanding tool calls, runtime errors.
+pub fn tail_state(items: &[(u64, Value)]) -> TailState {
+    let mut final_response = false;
+    let mut ended_with_error = false;
+    let mut outstanding: Vec<Outstanding> = Vec::new();
+    // Codex `approval_policy: never` means a pending call can not be waiting for approval.
+    let mut approvals_off = false;
+    // Codex approval request (`exec_approval_request`, ...) not answered yet: (tool, hint).
+    let mut approval: Option<(String, String)> = None;
+
+    fn settle(outstanding: &mut Vec<Outstanding>, id: &str) {
+        outstanding.retain(|call| call.id != id);
+    }
+
+    for (_, record) in items {
+        let record_type = str_of(record, "type");
+        match (record_type, payload_of(record)) {
+            ("turn_context", Some(payload)) => {
+                let policy = str_of(payload, "approval_policy");
+                if !policy.is_empty() {
+                    approvals_off = policy == "never";
+                }
+            }
+            ("event_msg", Some(payload)) => match str_of(payload, "type") {
+                "task_complete" | "turn_complete" => {
+                    final_response = true;
+                    ended_with_error = false;
+                    outstanding.clear();
+                    approval = None;
+                }
+                "agent_message" => {
+                    final_response = str_of(payload, "phase") != "commentary"
+                        && !payload
+                            .get("message")
+                            .map(text_or_display)
+                            .unwrap_or_default()
+                            .is_empty();
+                    ended_with_error = false;
+                }
+                "task_started" | "user_message" => {
+                    final_response = false;
+                    ended_with_error = false;
+                    outstanding.clear();
+                    approval = None;
+                }
+                "agent_reasoning" => final_response = false,
+                "turn_aborted" => {
+                    final_response = false;
+                    outstanding.clear();
+                    approval = None;
+                }
+                "error" | "stream_error" => {
+                    final_response = false;
+                    ended_with_error = true;
+                }
+                // Event names from the Codex protocol. They were NOT present in the local
+                // rollouts inspected while writing this (Codex persists few event_msg kinds),
+                // so this path is best effort.
+                kind @ ("exec_approval_request"
+                | "apply_patch_approval_request"
+                | "request_user_input"
+                | "request_permissions"
+                | "elicitation_request") => {
+                    final_response = false;
+                    let tool = match kind {
+                        "exec_approval_request" => "exec_command",
+                        "apply_patch_approval_request" => "apply_patch",
+                        other => other,
+                    };
+                    approval = Some((tool.to_owned(), call_hint(Some(payload))));
+                }
+                // The request was granted and the tool started.
+                "exec_command_begin" | "patch_apply_begin" | "exec_command_end"
+                | "patch_apply_end" => approval = None,
+                _ => {}
+            },
+            ("response_item", Some(payload)) => {
+                let kind = str_of(payload, "type");
+                let role = str_of(payload, "role");
+                if role == "assistant" {
+                    final_response = str_of(payload, "phase") != "commentary"
+                        && !payload
+                            .get("content")
+                            .map(text_content)
+                            .unwrap_or_default()
+                            .is_empty();
+                    ended_with_error = false;
+                } else if role == "user" {
+                    final_response = false;
+                } else if matches!(
+                    kind,
+                    "function_call"
+                        | "custom_tool_call"
+                        | "function_call_output"
+                        | "custom_tool_call_output"
+                        | "reasoning"
+                ) {
+                    final_response = false;
+                    ended_with_error = false;
+                    if kind.ends_with("_output") {
+                        approval = None;
+                    }
+                    let call_id = str_of(payload, "call_id");
+                    if !call_id.is_empty() {
+                        if kind.ends_with("_output") {
+                            settle(&mut outstanding, call_id);
+                        } else if kind != "reasoning" {
+                            let tool = str_of(payload, "name");
+                            let gate = match call_gate(tool) {
+                                CallGate::Permission if approvals_off => CallGate::Open,
+                                gate => gate,
+                            };
+                            settle(&mut outstanding, call_id);
+                            outstanding.push(Outstanding {
+                                id: call_id.to_owned(),
+                                tool: summary(tool, 64),
+                                gate,
+                                hint: call_hint(
+                                    payload.get("arguments").or_else(|| payload.get("input")),
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            ("user" | "assistant", _) if !is_true(record.get("isMeta")) => {
+                let Some(message) = record.get("message").filter(|m| m.is_object()) else {
+                    continue;
+                };
+                let blocks: &[Value] = message
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if record_type == "user" {
+                    final_response = false;
+                    ended_with_error = false;
+                    let mut had_result = false;
+                    for block in blocks {
+                        if str_of(block, "type") == "tool_result" {
+                            had_result = true;
+                            settle(&mut outstanding, str_of(block, "tool_use_id"));
+                        }
+                    }
+                    if !had_result {
+                        // A new human prompt starts a new turn; calls of an interrupted turn are moot.
+                        outstanding.clear();
+                    }
+                } else {
+                    for block in blocks {
+                        if str_of(block, "type") == "tool_use" {
+                            let id = str_of(block, "id");
+                            if !id.is_empty() {
+                                let tool = str_of(block, "name");
+                                settle(&mut outstanding, id);
+                                outstanding.push(Outstanding {
+                                    id: id.to_owned(),
+                                    tool: summary(tool, 64),
+                                    gate: call_gate(tool),
+                                    hint: call_hint(block.get("input")),
+                                });
+                            }
+                        }
+                    }
+                    if is_true(record.get("isApiErrorMessage")) || truthy_field(record, "error") {
+                        final_response = false;
+                        ended_with_error = true;
+                        continue;
+                    }
+                    ended_with_error = false;
+                    let reason = message.get("stop_reason").and_then(Value::as_str);
+                    let ends_with_text = || {
+                        json_events(&[(0, record.clone())])
+                            .last()
+                            .is_some_and(|event| event.kind == "assistant")
+                    };
+                    final_response = matches!(reason, Some("end_turn" | "stop_sequence"))
+                        || (reason.is_none() && ends_with_text());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if final_response {
+        return TailState {
+            final_response,
+            ended_with_error,
+            ..TailState::default()
+        };
+    }
+    // The call the user is most likely being asked about: a question first, then a
+    // permission-gated call, then whatever is outstanding.
+    let focus = [CallGate::Question, CallGate::Permission, CallGate::Open]
+        .iter()
+        .find_map(|gate| outstanding.iter().find(|call| call.gate == *gate));
+    let (pending_tool, pending_hint) = match (&approval, focus) {
+        (Some((tool, hint)), _) => (tool.clone(), hint.clone()),
+        (None, Some(call)) => (call.tool.clone(), call.hint.clone()),
+        (None, None) => (String::new(), String::new()),
+    };
+    TailState {
+        final_response,
+        pending_tool_call: !outstanding.is_empty(),
+        ended_with_error,
+        pending_gated: outstanding
+            .iter()
+            .any(|call| call.gate == CallGate::Permission),
+        pending_question: outstanding
+            .iter()
+            .any(|call| call.gate == CallGate::Question),
+        approval_requested: approval.is_some(),
+        pending_tool,
+        pending_hint,
+    }
+}
+
+fn truthy_field(record: &Value, key: &str) -> bool {
+    match record.get(key) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn text_or_display(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// What Claude Code says about a session in its pid registry
+/// (`~/.claude/sessions/<pid>.json`, field `status`). Only read for live entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reported {
+    /// Working: generating, or running a tool.
+    Busy,
+    /// At the prompt.
+    Idle,
+    /// Explicitly waiting for the user (value seen in newer Claude Code builds; unverified here).
+    Waiting,
+    /// A value this build does not know.
+    Other,
+}
+
+impl Reported {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "busy" | "running" | "working" => Reported::Busy,
+            "idle" => Reported::Idle,
+            "waiting" | "waiting_for_input" | "needs_input" | "blocked" => Reported::Waiting,
+            _ => Reported::Other,
+        }
+    }
+}
+
+/// Which signal decided that a session needs the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NeedsSource {
+    /// Claude Code's own registry says it is not busy while a tool call is outstanding.
+    Registry,
+    /// Codex recorded an approval request.
+    ApprovalEvent,
+    /// No direct signal: a permission-gated call has been quiet for a while.
+    Heuristic,
+}
+
+/// Everything status classification looks at for one session.
+#[derive(Debug, Clone, Copy)]
+pub struct Probe<'a> {
+    pub age_seconds: f64,
+    pub writer: Writer,
+    pub tail: &'a TailState,
+    /// Registry status of the live owning process, when there is one.
+    pub reported: Option<Reported>,
+    /// `sessions.staleMinutes` in seconds.
+    pub stale_seconds: f64,
+}
+
+impl<'a> Probe<'a> {
+    pub fn new(age_seconds: f64, writer: Writer, tail: &'a TailState) -> Self {
+        Self {
+            age_seconds,
+            writer,
+            tail,
+            reported: None,
+            stale_seconds: STALE_SECONDS,
+        }
+    }
+}
+
+/// Is the agent waiting for the user (a permission prompt or a question)?
+///
+/// 1. Claude Code's pid registry, when it has a live entry for the session:
+///    `busy` is never "needs"; `waiting` always is; anything else (`idle`) is "needs"
+///    when a tool call is outstanding and the log has been quiet for 3 seconds.
+/// 2. Codex: an unanswered approval-request event, quiet for 3 seconds.
+/// 3. No direct signal: the outstanding call must be a permission-gated kind (or a
+///    question), the owning process must be known alive, and the log quiet for 20
+///    seconds (3 for a question). Known false positive of this last rule: a slow
+///    shell command looks the same from the log alone.
+pub fn needs_input(probe: &Probe) -> Option<NeedsSource> {
+    let tail = probe.tail;
+    if tail.final_response || probe.writer == Writer::Absent {
+        return None;
+    }
+    let quiet = probe.age_seconds;
+    match probe.reported {
+        Some(Reported::Busy) => return None,
+        Some(Reported::Waiting) => return Some(NeedsSource::Registry),
+        Some(Reported::Idle | Reported::Other) => {
+            return (tail.pending_tool_call && quiet >= NEEDS_QUIET_REGISTRY_SECONDS)
+                .then_some(NeedsSource::Registry);
+        }
+        None => {}
+    }
+    if tail.approval_requested && quiet >= NEEDS_QUIET_REGISTRY_SECONDS {
+        return Some(NeedsSource::ApprovalEvent);
+    }
+    if probe.writer != Writer::Alive || !tail.pending_tool_call {
+        return None;
+    }
+    if tail.pending_question && quiet >= NEEDS_QUIET_REGISTRY_SECONDS {
+        return Some(NeedsSource::Heuristic);
+    }
+    (tail.pending_gated && quiet >= NEEDS_QUIET_HEURISTIC_SECONDS).then_some(NeedsSource::Heuristic)
+}
+
+/// Classify a native session (Claude Code JSONL / Codex rollout).
+///
+/// In order:
+/// - waiting for the user (see [`needs_input`]): needs
+/// - the registry says busy: running
+/// - the registry says idle and the turn has a final answer: done
+/// - written within 180s: running
+/// - live writer and the turn is not finished: running
+/// - final response: done
+/// - the runtime reported an error as the last record: failed
+/// - unreliable process snapshot: running (never stopped)
+/// - quiet for longer than `stale_seconds` with no writer: stopped
+/// - otherwise: running
+///
+/// Deviation from agent-board: there a writer meant "has the file open", so a writer
+/// always won. Here a writer means "the owning process is alive", which stays true
+/// while an interactive session idles after its answer, so a finished turn is `done`
+/// even when the process is still alive.
+pub fn classify(probe: &Probe) -> Status {
+    let (age_seconds, writer, tail) = (probe.age_seconds, probe.writer, probe.tail);
+    if needs_input(probe).is_some() {
+        return Status::Needs;
+    }
+    match probe.reported {
+        Some(Reported::Busy) => return Status::Running,
+        Some(Reported::Idle) if tail.final_response => return Status::Done,
+        _ => {}
+    }
+    if age_seconds <= ACTIVE_SECONDS {
+        return Status::Running;
+    }
+    if writer == Writer::Alive && !tail.final_response && !tail.ended_with_error {
+        return Status::Running;
+    }
+    if tail.final_response {
+        return Status::Done;
+    }
+    if tail.ended_with_error {
+        return Status::Failed;
+    }
+    if writer == Writer::Unknown {
+        return Status::Running;
+    }
+    if age_seconds > probe.stale_seconds {
+        return Status::Stopped;
+    }
+    Status::Running
+}
+
+/// [`classify`] with no registry data and the default stale threshold.
+pub fn classify_native(age_seconds: f64, writer: Writer, tail: &TailState) -> Status {
+    classify(&Probe::new(age_seconds, writer, tail))
+}
+
+static FOOTER_COUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\d,]+$").unwrap());
+static ERROR_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)^(?:error\b|fatal\b|failed\b|failure\b|\w+(?:Error|Exception):|시작 실패|오류|실패)",
+        r"|(?:command not found|no such file or directory|permission denied",
+        r"|exited (?:with (?:code|status) )?[1-9]\d*|종료 코드\s*[1-9])",
+    ))
+    .unwrap()
+});
+
+/// Redacted, non-empty, trimmed lines of a plain log.
+pub fn meaningful_lines(log: &str) -> Vec<String> {
+    redact(log)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Does a plain stdout log end in an error? Only the known Codex usage footer
+/// is skipped, never arbitrary later output. Ported from agent-board `ended_in_error`.
+pub fn ended_in_error(log: &str) -> bool {
+    let mut lines = meaningful_lines(log);
+    let n = lines.len();
+    if n >= 2 && lines[n - 2] == "tokens used" && FOOTER_COUNT.is_match(&lines[n - 1]) {
+        lines.truncate(n - 2);
+    } else if lines.last().is_some_and(|l| l == "tokens used") {
+        lines.pop();
+    }
+    lines.last().is_some_and(|last| ERROR_LINE.is_match(last))
+}
+
+/// Classify a registry / plain stdout log. `writing`: Some(true) = a writer has the
+/// file open, Some(false) = known not to, None = the process snapshot is unreliable.
+/// Ported from agent-board `data.classify`.
+pub fn classify_log(
+    age_seconds: f64,
+    writing: Option<bool>,
+    has_result: bool,
+    log: &str,
+) -> Status {
+    if writing == Some(true) || age_seconds <= RECENT_SECONDS {
+        return Status::Running;
+    }
+    if has_result {
+        return Status::Done;
+    }
+    if ended_in_error(log) {
+        return Status::Failed;
+    }
+    // Unknown process snapshots must never turn a quiet live task into stopped.
+    if writing == Some(false) && age_seconds > STALE_SECONDS {
+        return Status::Stopped;
+    }
+    Status::Running
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::transcript::tests::{claude_rows, codex_rows};
+    use super::*;
+    use serde_json::json;
+
+    fn items(rows: Vec<Value>) -> Vec<(u64, Value)> {
+        rows.into_iter()
+            .enumerate()
+            .map(|(i, r)| (i as u64, r))
+            .collect()
+    }
+
+    // Ported from test_data.py::test_status_precedence
+    #[test]
+    fn log_status_precedence() {
+        let cases: [(f64, bool, bool, &str, Status); 15] = [
+            (0.0, false, false, "", Status::Running),
+            (90.0, false, true, "error: bad", Status::Running),
+            (91.0, true, true, "", Status::Running),
+            (91.0, false, true, "error: bad", Status::Done),
+            (
+                91.0,
+                false,
+                false,
+                "시작 실패: timeout command not found",
+                Status::Failed,
+            ),
+            (91.0, false, false, "ERROR: failed to start", Status::Failed),
+            (
+                91.0,
+                false,
+                false,
+                "Traceback (most recent call last):\nRuntimeError: execution failed",
+                Status::Failed,
+            ),
+            (
+                91.0,
+                false,
+                false,
+                "exec\ncmd exited with code 1",
+                Status::Failed,
+            ),
+            (
+                91.0,
+                false,
+                false,
+                "ERROR: old\nexec\ncmd succeeded in 1s",
+                Status::Running,
+            ),
+            (
+                200.0,
+                false,
+                false,
+                "ERROR: temporary\nRetry completed successfully\nAll tasks finished",
+                Status::Running,
+            ),
+            (
+                200.0,
+                false,
+                false,
+                "ERROR: temporary\nRetry completed successfully\ntokens used\n123",
+                Status::Running,
+            ),
+            (
+                200.0,
+                false,
+                false,
+                "ERROR: temporary\n복구 완료\n정상 종료",
+                Status::Running,
+            ),
+            (
+                200.0,
+                false,
+                false,
+                "ERROR: temporary\n다음 작업을 처리하는 중",
+                Status::Running,
+            ),
+            (
+                200.0,
+                false,
+                false,
+                "Retry completed successfully\nERROR: final failure\ntokens used\n123",
+                Status::Failed,
+            ),
+            (200.0, false, false, "codex\n계속 확인 중", Status::Running),
+        ];
+        for (age, writing, out, log, expected) in cases {
+            assert_eq!(
+                classify_log(age, Some(writing), out, log),
+                expected,
+                "age {age} log {log:?}"
+            );
+        }
+    }
+
+    // Ported from test_stopped.py::test_stale_threshold_and_writer_precedence
+    // and test_terminal_results_keep_precedence_over_stopped
+    #[test]
+    fn log_stale_threshold_and_writer_precedence() {
+        let log = "exec\necho synthetic\n";
+        assert_eq!(
+            classify_log(STALE_SECONDS - 1.0, Some(false), false, log),
+            Status::Running
+        );
+        assert_eq!(
+            classify_log(STALE_SECONDS, Some(false), false, log),
+            Status::Running
+        );
+        assert_eq!(
+            classify_log(STALE_SECONDS + 1.0, Some(false), false, log),
+            Status::Stopped
+        );
+        assert_eq!(
+            classify_log(115.0 * 3600.0, Some(false), false, log),
+            Status::Stopped
+        );
+        assert_eq!(
+            classify_log(115.0 * 3600.0, Some(true), false, log),
+            Status::Running
+        );
+        assert_eq!(
+            classify_log(115.0 * 3600.0, None, false, log),
+            Status::Running
+        );
+        assert_eq!(classify_log(36000.0, Some(false), true, ""), Status::Done);
+        assert_eq!(
+            classify_log(36000.0, Some(false), false, "Error: synthetic failure"),
+            Status::Failed
+        );
+    }
+
+    // Ported from test_stopped.py::test_incomplete_native_session_uses_same_stale_rule
+    #[test]
+    fn incomplete_native_session_uses_stale_rule() {
+        let mut codex = codex_rows("codex-one");
+        codex.pop();
+        let claude = claude_rows("claude-one", "")[..1].to_vec();
+        for rows in [codex, claude] {
+            let tail = tail_state(&items(rows));
+            assert!(!tail.final_response);
+            for (age, expected) in [
+                (STALE_SECONDS - 1.0, Status::Running),
+                (STALE_SECONDS, Status::Running),
+                (STALE_SECONDS + 1.0, Status::Stopped),
+            ] {
+                assert_eq!(classify_native(age, Writer::Absent, &tail), expected);
+                assert_eq!(classify_native(age, Writer::Alive, &tail), Status::Running);
+                // An unreliable snapshot must never produce `stopped`.
+                assert_eq!(
+                    classify_native(age, Writer::Unknown, &tail),
+                    Status::Running
+                );
+            }
+        }
+    }
+
+    // Ported from test_stopped.py::test_commentary_and_tool_use_are_not_final_responses
+    #[test]
+    fn commentary_and_tool_use_are_not_final_responses() {
+        let mut codex = codex_rows("codex-one");
+        let last = codex.len() - 1;
+        codex[last]["payload"]["phase"] = json!("commentary");
+        let mut claude = claude_rows("claude-one", "");
+        claude[1]["message"]["stop_reason"] = json!("tool_use");
+        for rows in [codex, claude] {
+            let tail = tail_state(&items(rows));
+            assert!(!tail.final_response);
+            assert_eq!(
+                classify_native(3600.0, Writer::Absent, &tail),
+                Status::Stopped
+            );
+        }
+    }
+
+    // Ported from test_stopped.py::test_codex_completion_markers_and_new_turn
+    #[test]
+    fn codex_completion_markers_and_new_turn() {
+        for ending in ["agent_message", "task_complete", "turn_complete"] {
+            let mut rows = codex_rows("codex-one");
+            rows.pop();
+            rows.push(json!({"type":"event_msg","payload":{"type":ending,"message":"합성 완료"}}));
+            let tail = tail_state(&items(rows.clone()));
+            assert!(tail.final_response, "{ending}");
+            assert_eq!(classify_native(300.0, Writer::Absent, &tail), Status::Done);
+            rows.push(
+                json!({"type":"event_msg","payload":{"type":"user_message","message":"새 요청"}}),
+            );
+            let tail = tail_state(&items(rows));
+            assert!(!tail.final_response);
+            assert_eq!(
+                classify_native(STALE_SECONDS + 1.0, Writer::Absent, &tail),
+                Status::Stopped
+            );
+        }
+    }
+
+    #[test]
+    fn claude_final_response_rules() {
+        // Text with no stop_reason counts (older logs); end_turn counts; a later user/tool record resets.
+        let rows = claude_rows("claude-one", "");
+        assert!(has_final_response(&items(rows.clone())));
+        let mut done = rows.clone();
+        done.push(json!({"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"끝"}]}}));
+        assert!(has_final_response(&items(done.clone())));
+        done.push(json!({"type":"user","message":{"content":"다음 요청"}}));
+        assert!(!has_final_response(&items(done)));
+        let mut meta = rows;
+        meta.push(json!({"type":"user","isMeta":true,"message":{"content":"meta"}}));
+        assert!(has_final_response(&items(meta)));
+    }
+
+    #[test]
+    fn recent_write_is_running_and_done_needs_final_answer() {
+        let done = TailState {
+            final_response: true,
+            ..Default::default()
+        };
+        assert_eq!(classify_native(0.0, Writer::Absent, &done), Status::Running);
+        assert_eq!(
+            classify_native(ACTIVE_SECONDS, Writer::Absent, &done),
+            Status::Running
+        );
+        assert_eq!(
+            classify_native(ACTIVE_SECONDS + 1.0, Writer::Absent, &done),
+            Status::Done
+        );
+        // An idle interactive process after a finished turn is done, not running.
+        assert_eq!(
+            classify_native(ACTIVE_SECONDS + 1.0, Writer::Alive, &done),
+            Status::Done
+        );
+        assert_eq!(
+            classify_native(ACTIVE_SECONDS + 1.0, Writer::Unknown, &done),
+            Status::Done
+        );
+    }
+
+    fn claude_pending(tool: &str, input: Value) -> TailState {
+        let call = json!({"type":"assistant","message":{"stop_reason":"tool_use","content":[
+            {"type":"tool_use","id":"toolu_9","name":tool,"input":input}]}});
+        tail_state(&items(vec![call]))
+    }
+
+    fn probe<'a>(
+        age: f64,
+        writer: Writer,
+        tail: &'a TailState,
+        reported: Option<&str>,
+    ) -> Probe<'a> {
+        Probe {
+            reported: reported.map(Reported::parse),
+            ..Probe::new(age, writer, tail)
+        }
+    }
+
+    #[test]
+    fn pending_calls_are_tracked_and_settled() {
+        let pending = json!({"type":"assistant","message":{"stop_reason":"tool_use","content":[
+            {"type":"tool_use","id":"toolu_9","name":"Bash","input":{"command":"rm -rf build --token abcdef"}}]}});
+        let tail = tail_state(&items(vec![pending.clone()]));
+        assert!(tail.pending_tool_call && tail.pending_gated && !tail.pending_question);
+        assert_eq!(tail.pending_tool, "Bash");
+        // The hint is redacted like everything else.
+        assert_eq!(tail.pending_hint, "rm -rf build --token [REDACTED]");
+
+        // Once the result arrives the call is no longer pending.
+        let result = json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_9","content":"ok"}]}});
+        let tail = tail_state(&items(vec![pending.clone(), result]));
+        assert_eq!(tail, TailState::default());
+
+        // Codex: call without output is pending; output clears it.
+        let call = json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"c1","arguments":"{\"cmd\":\"cargo build\"}"}});
+        let output = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}});
+        let tail = tail_state(&items(vec![call.clone()]));
+        assert!(tail.pending_tool_call && tail.pending_gated);
+        assert_eq!(
+            (tail.pending_tool.as_str(), tail.pending_hint.as_str()),
+            ("exec_command", "cargo build")
+        );
+        assert!(!tail_state(&items(vec![call, output])).pending_tool_call);
+
+        // A new human prompt abandons the calls of an interrupted turn.
+        let prompt = json!({"type":"user","message":{"content":"그만하고 다른 것 해줘"}});
+        assert!(!tail_state(&items(vec![pending, prompt])).pending_tool_call);
+    }
+
+    #[test]
+    fn tools_are_classified_by_whether_they_can_ask() {
+        for tool in [
+            "Bash",
+            "Edit",
+            "Write",
+            "WebFetch",
+            "mcp__github__create_issue",
+            "exec_command",
+            "functions.exec",
+            "apply_patch",
+        ] {
+            assert_eq!(call_gate(tool), CallGate::Permission, "{tool}");
+        }
+        for tool in ["AskUserQuestion", "ExitPlanMode", "request_user_input"] {
+            assert_eq!(call_gate(tool), CallGate::Question, "{tool}");
+        }
+        for tool in [
+            "Read",
+            "Grep",
+            "Glob",
+            "Task",
+            "Agent",
+            "TodoWrite",
+            "",
+            "something_new",
+        ] {
+            assert_eq!(call_gate(tool), CallGate::Open, "{tool}");
+        }
+    }
+
+    // Path 1: Claude Code's pid registry status.
+    #[test]
+    fn needs_input_from_registry_status() {
+        let tail = claude_pending("Bash", json!({"command":"deploy --prod"}));
+        // idle (or any non-busy value) + pending call + 3 quiet seconds.
+        assert_eq!(
+            classify(&probe(2.0, Writer::Alive, &tail, Some("idle"))),
+            Status::Running
+        );
+        assert_eq!(
+            classify(&probe(3.0, Writer::Alive, &tail, Some("idle"))),
+            Status::Needs
+        );
+        assert_eq!(
+            needs_input(&probe(3.0, Writer::Alive, &tail, Some("idle"))),
+            Some(NeedsSource::Registry)
+        );
+        assert_eq!(
+            classify(&probe(900.0, Writer::Alive, &tail, Some("something-new"))),
+            Status::Needs
+        );
+        // busy always means running, however long the tool has been quiet.
+        for age in [0.0, 30.0, 900.0, 7200.0] {
+            assert_eq!(
+                classify(&probe(age, Writer::Alive, &tail, Some("busy"))),
+                Status::Running
+            );
+            assert_eq!(
+                needs_input(&probe(age, Writer::Alive, &tail, Some("busy"))),
+                None
+            );
+        }
+        // An explicit waiting status needs no quiet period and no particular tool.
+        assert_eq!(
+            classify(&probe(0.0, Writer::Alive, &tail, Some("waiting"))),
+            Status::Needs
+        );
+
+        // With registry data the tool kind does not matter: a non-gated call + idle is still "needs".
+        let read = claude_pending("Read", json!({"file_path":"src/lib.rs"}));
+        assert_eq!(
+            classify(&probe(10.0, Writer::Alive, &read, Some("idle"))),
+            Status::Needs
+        );
+        assert_eq!(
+            classify(&probe(10.0, Writer::Alive, &read, Some("busy"))),
+            Status::Running
+        );
+
+        // idle with nothing outstanding is not "needs"; with a final answer it is done at once.
+        let quiet = TailState::default();
+        assert_eq!(
+            classify(&probe(10.0, Writer::Alive, &quiet, Some("idle"))),
+            Status::Running
+        );
+        let done = TailState {
+            final_response: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify(&probe(1.0, Writer::Alive, &done, Some("idle"))),
+            Status::Done
+        );
+        assert_eq!(
+            classify(&probe(1.0, Writer::Alive, &done, Some("busy"))),
+            Status::Running
+        );
+    }
+
+    // Path 2: no registry data.
+    #[test]
+    fn needs_input_without_registry_requires_gated_call_and_20_quiet_seconds() {
+        let bash = claude_pending("Bash", json!({"command":"rm -rf build"}));
+        assert_eq!(classify_native(8.0, Writer::Alive, &bash), Status::Running);
+        assert_eq!(
+            classify_native(NEEDS_QUIET_HEURISTIC_SECONDS - 0.1, Writer::Alive, &bash),
+            Status::Running
+        );
+        assert_eq!(
+            classify_native(NEEDS_QUIET_HEURISTIC_SECONDS, Writer::Alive, &bash),
+            Status::Needs
+        );
+        assert_eq!(
+            needs_input(&Probe::new(600.0, Writer::Alive, &bash)),
+            Some(NeedsSource::Heuristic)
+        );
+        // The owning process must be known alive.
+        assert_eq!(
+            classify_native(600.0, Writer::Unknown, &bash),
+            Status::Running
+        );
+        assert_eq!(
+            classify_native(600.0, Writer::Absent, &bash),
+            Status::Running
+        );
+        assert_eq!(
+            classify_native(STALE_SECONDS + 1.0, Writer::Absent, &bash),
+            Status::Stopped
+        );
+
+        // Tools that never ask (a long Read, a subagent that writes elsewhere) stay running.
+        for tool in ["Read", "Task", "Grep", "never_seen_before"] {
+            let tail = claude_pending(tool, json!({"file_path":"x"}));
+            assert!(tail.pending_tool_call && !tail.pending_gated);
+            assert_eq!(
+                classify_native(600.0, Writer::Alive, &tail),
+                Status::Running,
+                "{tool}"
+            );
+        }
+
+        // A question to the user needs only the short quiet period.
+        let ask = claude_pending("AskUserQuestion", json!({"questions":[]}));
+        assert!(ask.pending_question);
+        assert_eq!(classify_native(2.0, Writer::Alive, &ask), Status::Running);
+        assert_eq!(classify_native(3.0, Writer::Alive, &ask), Status::Needs);
+    }
+
+    // Path 3: Codex approval policy and approval-request events.
+    #[test]
+    fn codex_approval_policy_and_request_events() {
+        let call = json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"c1","arguments":"{\"cmd\":\"npm publish\"}"}});
+        let policy = |value: &str| json!({"type":"turn_context","payload":{"model":"gpt-6-astra","approval_policy":value}});
+
+        // approval_policy=never: a pending command can not be waiting for approval.
+        let never = tail_state(&items(vec![policy("never"), call.clone()]));
+        assert!(never.pending_tool_call && !never.pending_gated);
+        assert_eq!(
+            classify_native(600.0, Writer::Alive, &never),
+            Status::Running
+        );
+
+        // on-request: the 20 second heuristic applies.
+        let on_request = tail_state(&items(vec![policy("on-request"), call.clone()]));
+        assert!(on_request.pending_gated);
+        assert_eq!(
+            classify_native(19.0, Writer::Alive, &on_request),
+            Status::Running
+        );
+        assert_eq!(
+            classify_native(20.0, Writer::Alive, &on_request),
+            Status::Needs
+        );
+
+        // An approval-request event is a direct signal: 3 quiet seconds, writer alive or unknown.
+        let request = json!({"type":"event_msg","payload":{"type":"exec_approval_request","call_id":"c1",
+            "command":["npm","publish","--token","abcdef"],"cwd":"/synthetic/project"}});
+        let asked = tail_state(&items(vec![policy("never"), call.clone(), request.clone()]));
+        assert!(asked.approval_requested);
+        assert_eq!(asked.pending_tool, "exec_command");
+        assert_eq!(asked.pending_hint, "npm publish --token [REDACTED]");
+        assert_eq!(classify_native(2.0, Writer::Alive, &asked), Status::Running);
+        assert_eq!(classify_native(3.0, Writer::Alive, &asked), Status::Needs);
+        assert_eq!(classify_native(3.0, Writer::Unknown, &asked), Status::Needs);
+        assert_eq!(
+            needs_input(&Probe::new(3.0, Writer::Unknown, &asked)),
+            Some(NeedsSource::ApprovalEvent)
+        );
+        assert_eq!(
+            classify_native(600.0, Writer::Absent, &asked),
+            Status::Running
+        );
+
+        // Answered: the tool started, or its output arrived, or the turn ended.
+        let begin =
+            json!({"type":"event_msg","payload":{"type":"exec_command_begin","call_id":"c1"}});
+        let output = json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}});
+        let aborted = json!({"type":"event_msg","payload":{"type":"turn_aborted"}});
+        for after in [begin, output, aborted] {
+            let tail = tail_state(&items(vec![call.clone(), request.clone(), after]));
+            assert!(!tail.approval_requested);
+        }
+        let patch = json!({"type":"event_msg","payload":{"type":"apply_patch_approval_request","call_id":"c2"}});
+        assert_eq!(tail_state(&items(vec![patch])).pending_tool, "apply_patch");
+    }
+
+    #[test]
+    fn stale_threshold_comes_from_the_probe() {
+        let tail = TailState::default();
+        let mut p = Probe::new(700.0, Writer::Absent, &tail);
+        assert_eq!(classify(&p), Status::Running);
+        p.stale_seconds = 600.0;
+        assert_eq!(classify(&p), Status::Stopped);
+    }
+
+    #[test]
+    fn runtime_errors_mark_failed() {
+        let api_error = json!({"type":"assistant","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"API Error: 529"}]}});
+        let tail = tail_state(&items(vec![
+            claude_rows("s", "")[0].clone(),
+            api_error.clone(),
+        ]));
+        assert!(tail.ended_with_error && !tail.final_response);
+        assert_eq!(
+            classify_native(60.0, Writer::Absent, &tail),
+            Status::Running
+        );
+        assert_eq!(
+            classify_native(600.0, Writer::Absent, &tail),
+            Status::Failed
+        );
+        assert_eq!(classify_native(600.0, Writer::Alive, &tail), Status::Failed);
+        assert_eq!(
+            classify_native(36000.0, Writer::Absent, &tail),
+            Status::Failed
+        );
+
+        // A retry that succeeds clears the error.
+        let recovered = json!({"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"완료"}]}});
+        let tail = tail_state(&items(vec![api_error, recovered]));
+        assert!(!tail.ended_with_error);
+        assert_eq!(classify_native(600.0, Writer::Absent, &tail), Status::Done);
+
+        let codex_error =
+            json!({"type":"event_msg","payload":{"type":"error","message":"stream disconnected"}});
+        let tail = tail_state(&items(vec![codex_error]));
+        assert_eq!(
+            classify_native(600.0, Writer::Absent, &tail),
+            Status::Failed
+        );
+    }
+
+    #[test]
+    fn ended_in_error_ignores_only_the_usage_footer() {
+        assert!(ended_in_error(
+            "work\nValueError: synthetic\ntokens used\n1,234"
+        ));
+        assert!(ended_in_error("work\npermission denied\ntokens used"));
+        assert!(!ended_in_error("ERROR: early\nall good"));
+        assert!(!ended_in_error(""));
+        assert!(ended_in_error("종료 코드 2"));
+    }
+}

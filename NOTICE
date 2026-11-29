@@ -1,0 +1,40 @@
+SeeAgents
+=========
+
+SeeAgents merges two projects.
+
+1. nocap  (https://github.com/hyukkyulee-samwon/nocap)
+   Copyright (c) 2026 nocap Contributors. MIT License (see LICENSE, kept unchanged).
+   SeeAgents started as a copy of nocap: the Rust/Axum backend (multi-account
+   Claude / Codex / Antigravity quota advisor, Unified Sessions, OAuth, MCP/CLI),
+   and the React web UI under web/. nocap's SwiftUI macOS wrapper (macos/) was
+   carried along at first and has since been removed: the desktop app is now
+   the Tauri shell under src-tauri/, on Windows and macOS alike.
+   The original README is preserved at docs/NOCAP_README.md.
+
+2. agent-board  (private repository of the SeeAgents author)
+   A Python/Textual TUI showing running agents as cards. Only its logic was
+   ported, to Rust, under src/board/: status rules, transcript/tool extraction,
+   redaction rules and their test cases. Its UI, iTerm/AppleScript and tmux
+   code was not carried over.
+
+Changes made on top of nocap in SeeAgents
+-----------------------------------------
+- Renamed crate, binary, bundle and store directory to "seeagents"
+  (one-time copy of an existing nocap/store.json).
+- Cross-platform core (Windows + macOS): src/platform.rs, bundled SQLite,
+  process inspection through sysinfo; macOS-only features are gated.
+- New agent board: src/board/, GET /api/board,
+  GET /api/sessions/{provider}/{id}/subagents/{agent_id}.
+- The backend's own self-update is disabled (the upstream release channel ships
+  nocap.app); updates are delivered by the desktop shell instead.
+- Desktop shell: src-tauri/ (Tauri 2). Tray icon with status expressions, tray
+  popover, notifications, launch at login, single instance, signed updates from
+  GitHub Releases, NSIS/MSI installers for Windows and a dmg for macOS.
+
+Third-party components of the desktop shell
+-------------------------------------------
+Tauri and its plugins (window-state, notification, single-instance, autostart,
+updater): MIT or Apache-2.0. resvg / tiny-skia (tray icon rendering): Apache-2.0
+or MIT / BSD-3-Clause. The full dependency list is in Cargo.lock and
+src-tauri/Cargo.lock (`cargo tree`).

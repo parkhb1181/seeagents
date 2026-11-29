@@ -61,6 +61,7 @@ pub struct ProcInfo {
 
 /// A visible top-level window.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))] // only Windows enumerates windows
 pub struct TopWindow {
     pub handle: isize,
     pub pid: u32,
@@ -118,6 +119,7 @@ pub fn ancestor_chain(pid: u32, table: &HashMap<u32, ProcInfo>, own_pid: u32) ->
 /// The window to activate: the first process of the chain that has windows wins;
 /// among its windows prefer one whose title mentions the session's folder, else the
 /// first (windows are listed front to back).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn pick_window<'a>(
     chain: &[u32],
     windows: &'a [TopWindow],

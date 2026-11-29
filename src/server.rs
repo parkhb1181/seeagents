@@ -1807,10 +1807,13 @@ mod tests {
             cache.building[INDEX] = true;
         }
         let (release, wait) = std::sync::mpsc::channel::<()>();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = Arc::clone(&finished);
         // The handler's shape: a detached build awaited by the request.
         let request = tokio::spawn(async move {
             let _ = tokio::spawn(rebuild_board_with(INDEX, move || {
                 let _ = wait.recv_timeout(Duration::from_secs(5));
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(b"{}".to_vec())
             }))
             .await;
@@ -1819,13 +1822,12 @@ mod tests {
         request.abort(); // the client went away mid-build
         release.send(()).unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Other tests share BOARD_CACHE and may invalidate the stored result at any time,
+        // so only check what this test is about: the build ran and released `building`.
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let (building, ready) = {
-                let cache = BOARD_CACHE.lock().unwrap();
-                (cache.building[INDEX], cache.last[INDEX].is_some())
-            };
-            if !building && ready {
+            let building = BOARD_CACHE.lock().unwrap().building[INDEX];
+            if finished.load(std::sync::atomic::Ordering::SeqCst) && !building {
                 break;
             }
             assert!(Instant::now() < deadline, "the build was abandoned");

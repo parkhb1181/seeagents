@@ -1,37 +1,15 @@
 <!doctype html>
+<!--
+  Stage-1 phone harness: function only, deliberately unstyled. The phone will use
+  the PC web UI (web/) once it is finished; this page only proves pairing, the
+  device token and the board feed (docs/MOBILE.md §4, §8). Do not design it.
+-->
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
-<meta name="color-scheme" content="light dark">
 <title>SeeAgents</title>
-<style>
-  :root { --bg:#f6f6f4; --fg:#1d1d1b; --muted:#6b6b66; --card:#fff; --line:#e3e3de;
-          --needs:#b45309; --failed:#b91c1c; --running:#1d4ed8; --done:#4d7c0f; --stopped:#6b6b66; }
-  @media (prefers-color-scheme: dark) {
-    :root { --bg:#151514; --fg:#ececea; --muted:#9a9a94; --card:#1f1f1d; --line:#2e2e2b;
-            --needs:#f59e0b; --failed:#f87171; --running:#60a5fa; --done:#a3e635; --stopped:#9a9a94; }
-  }
-  * { box-sizing: border-box; }
-  body { margin:0; font:15px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-         background:var(--bg); color:var(--fg); padding:16px 14px calc(24px + env(safe-area-inset-bottom)); }
-  header { display:flex; align-items:baseline; gap:8px; margin-bottom:12px; }
-  h1 { font-size:18px; margin:0; }
-  .muted { color:var(--muted); font-size:13px; }
-  .counts { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:14px; }
-  .pill { border:1px solid var(--line); border-radius:999px; padding:2px 10px; font-size:13px; background:var(--card); }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:10px 12px; margin-bottom:8px; }
-  .card.needs { border-color:var(--needs); }
-  .row { display:flex; gap:8px; align-items:center; }
-  .dot { width:8px; height:8px; border-radius:50%; flex:none; }
-  .title { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
-  .doing { margin-top:4px; font-size:13px; color:var(--muted); overflow-wrap:anywhere; }
-  .ask { margin-top:6px; font-size:13px; color:var(--needs); overflow-wrap:anywhere; }
-  code { font:12px ui-monospace, SFMono-Regular, Menlo, monospace; }
-  .notice { padding:14px; border-radius:12px; border:1px dashed var(--line); background:var(--card); }
-  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:16px 0 6px; }
-</style>
 </head>
 <body>
 <header><h1>SeeAgents</h1><span class="muted" id="updated"></span></header>
@@ -84,7 +62,6 @@
   }
 
   function render(board) {
-    const css = getComputedStyle(document.documentElement);
     const frag = document.createDocumentFragment();
     const counts = el('div', 'counts');
     for (const s of ['needs', 'failed', 'running', 'stopped', 'done']) {
@@ -97,9 +74,7 @@
       if (s.status !== last) { frag.append(el('h2', null, LABEL[s.status] || s.status)); last = s.status; }
       const card = el('div', 'card' + (s.status === 'needs' ? ' needs' : ''));
       const row = el('div', 'row');
-      const dot = el('span', 'dot');
-      dot.style.background = css.getPropertyValue('--' + s.status) || 'gray';
-      row.append(dot, el('span', 'title', s.title || s.id), el('span', 'muted', ago(s.age_seconds)));
+      row.append(el('strong', null, s.title || s.id), document.createTextNode(' '), el('small', null, ago(s.age_seconds)));
       card.append(row);
       const meta = [s.provider, s.project].filter(Boolean).join(' · ');
       if (meta) card.append(el('div', 'muted', meta));
@@ -107,7 +82,7 @@
       if (s.needs) {
         const kind = s.needs.kind === 'permission' ? T.permission : s.needs.kind === 'question' ? T.question : T.waiting;
         const ask = el('div', 'ask', kind + (s.needs.tool ? ` · ${s.needs.tool}` : ''));
-        if (s.needs.command) { ask.append(document.createElement('br'), el('code', null, s.needs.command)); }
+        if (s.needs.command) ask.append(document.createElement('br'), el('code', null, s.needs.command));
         card.append(ask);
       }
       frag.append(card);

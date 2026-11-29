@@ -350,5 +350,27 @@
     "diagnostics": "Export diagnostics",
     "diagnosticsDesc": "Settings and error logs only · no conversations",
     "export": "Export"
+  },
+  "phone": {
+    "title": "Phone",
+    "desc": "See your agents from a phone on the same Wi-Fi (preview, read-only)",
+    "note": "Off by default. Only a phone that scanned a QR from this computer can read the board, and nothing goes through the internet. Turning this off or quitting SeeAgents forgets every phone.",
+    "status": "Phone access",
+    "statusOn": "On · {address}",
+    "statusOff": "Off",
+    "pair": "Show pairing QR",
+    "pairAction": "Show QR",
+    "pairDesc": "Scan it with the phone camera. It works once and expires in 5 minutes.",
+    "turnOff": "Turn off phone access",
+    "turnOffAction": "Turn off",
+    "turnOffDesc": "Stops listening on the network and removes every paired phone.",
+    "qrAlt": "Pairing QR code",
+    "expires": "Expires at {time}",
+    "linkHint": "Or open this address on the phone:",
+    "lastSeen": "Last seen {time}",
+    "neverSeen": "Paired, not connected yet",
+    "remove": "Remove",
+    "error": "Phone access could not start: {msg}",
+    "firewall": "If the system asks whether to allow incoming connections, allow them on private networks only."
   }
 }

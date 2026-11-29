@@ -350,5 +350,27 @@
     "diagnostics": "导出诊断信息",
     "diagnosticsDesc": "不含对话内容 · 仅设置和错误记录",
     "export": "导出"
+  },
+  "phone": {
+    "title": "手机",
+    "desc": "在同一 Wi-Fi 的手机上查看智能体（预览，只读）",
+    "note": "默认关闭。只有扫描过本机二维码的手机才能读取看板，数据不经过互联网。关闭此功能或退出 SeeAgents 会清除所有手机。",
+    "status": "手机连接",
+    "statusOn": "已开启 · {address}",
+    "statusOff": "已关闭",
+    "pair": "显示配对二维码",
+    "pairAction": "显示二维码",
+    "pairDesc": "用手机相机扫描。只能使用一次，5 分钟后过期。",
+    "turnOff": "关闭手机连接",
+    "turnOffAction": "关闭",
+    "turnOffDesc": "停止在网络上监听，并删除所有已配对的手机。",
+    "qrAlt": "配对二维码",
+    "expires": "{time} 过期",
+    "linkHint": "或在手机上打开此地址：",
+    "lastSeen": "上次连接 {time}",
+    "neverSeen": "已配对，尚未连接",
+    "remove": "删除",
+    "error": "无法开启手机连接：{msg}",
+    "firewall": "如果系统询问是否允许传入连接，请仅在专用网络上允许。"
   }
 }

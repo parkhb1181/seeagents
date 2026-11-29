@@ -345,6 +345,21 @@ folder name per session, from the same cache as `GET /api/board`), `open_panes()
 CLI equivalents: `seeagents [--port N] [--no-port-fallback] [--static-dir DIR] [--data-dir DIR] [--no-background]`;
 environment: `SEEAGENTS_PORT`, `SEEAGENTS_DATA_DIR`, `RUST_LOG`.
 
+## Phone access (preview, off by default)
+Design and threat model: `docs/MOBILE.md`. Management routes on this (loopback) API:
+
+| Route | Returns |
+| --- | --- |
+| `GET /api/remote` | `{ enabled, address, offer_expires_at, devices: [{ id, name, paired_at, last_seen }], max_devices }` |
+| `POST /api/remote/pair` | starts the LAN listener if needed, returns `{ url, qr_svg, address, expires_at }`; `503 no_lan_address` / `lan_bind_failed` |
+| `DELETE /api/remote/devices/{id}` | status, `404 device_not_found` |
+| `POST /api/remote/disable` | status (listener stopped, every phone forgotten) |
+
+The phone talks to a **separate listener** on the private LAN address (port 4748 or a free one) that only
+serves `GET /m`, `POST /m/api/pair { code, name }` → `{ device_id, token }` and
+`GET /m/api/board` (`Authorization: Bearer <token>`, a reduced board). It accepts private, link-local and
+loopback peers only and `Host: <advertised ip:port>` only; writes need `X-SeeAgents: 1`.
+
 ## Data directory and logs
 
 `<data dir>` is `SEEAGENTS_DATA_DIR`, else `%APPDATA%\seeagents` (Windows) or

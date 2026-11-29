@@ -11,7 +11,7 @@ use crate::{
     news,
     notifier::Notifier,
     oauth::{self, OAuthManager},
-    platform, providers, security, sessions,
+    platform, providers, remote, security, sessions,
     settings::{self, Settings},
     setup,
     store::{SettingsUpdateError, Store, default_data_dir},
@@ -208,6 +208,8 @@ struct AppState {
     notifier: Arc<Notifier>,
     updater: Arc<updater::UpdateManager>,
     guard: security::Guard,
+    /// Phone access over the LAN (off until the user asks for a QR; docs/MOBILE.md).
+    remote: Arc<remote::Remote>,
     port: u16,
     data_dir: PathBuf,
 }
@@ -291,6 +293,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         notifier: Arc::new(Notifier::new()),
         updater: Arc::new(updater::UpdateManager::new()),
         guard: security::Guard::new(port),
+        remote: remote::Remote::new(),
         port,
         data_dir: data_dir.clone(),
     });
@@ -481,6 +484,10 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/update/check", get(get_update_check))
         .route("/update/apply", post(post_update_apply))
         .route("/update/prefs", patch(patch_update_prefs))
+        .route("/remote", get(get_remote_status))
+        .route("/remote/pair", post(post_remote_pair))
+        .route("/remote/disable", post(post_remote_disable))
+        .route("/remote/devices/{id}", delete(delete_remote_device))
         .fallback(api_not_found);
 
     let mut app = Router::new().nest("/api", api);
@@ -758,6 +765,40 @@ async fn refresh_all_accounts(state: &AppState) {
         }
         providers::sync_account(&state.http, &mut acc).await;
         let _ = state.store.upsert_account(acc).await;
+    }
+}
+
+// Phone access (src/remote.rs). These routes live on the loopback API, behind the
+// usual guard: only this machine can turn phone access on, make a QR or drop a phone.
+
+async fn get_remote_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.remote.status())
+}
+
+async fn post_remote_pair(State(state): State<Arc<AppState>>) -> axum::response::Response {
+    match state.remote.start_pairing().await {
+        Ok(offer) => Json(offer).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn post_remote_disable(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.remote.disable();
+    Json(state.remote.status())
+}
+
+async fn delete_remote_device(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    if state.remote.revoke(&id) {
+        Json(state.remote.status()).into_response()
+    } else {
+        error_json(
+            StatusCode::NOT_FOUND,
+            "device_not_found",
+            "No such paired phone.",
+        )
     }
 }
 
@@ -1846,6 +1887,36 @@ mod tests {
         );
         assert_eq!(cache_control_for("/"), "no-cache");
         assert_eq!(cache_control_for("/settings"), "no-cache");
+    }
+
+    /// Phone access is off until asked for, and turning it on is a guarded write.
+    #[tokio::test]
+    async fn phone_access_is_off_by_default_and_needs_the_client_header() {
+        let (server, dir) = start("remote").await;
+        let url = server.url();
+        let http = http();
+        let status = json_of(http.get(format!("{url}/api/remote")).send().await.unwrap()).await;
+        assert_eq!(status["enabled"], false);
+        assert_eq!(status["devices"].as_array().map(Vec::len), Some(0));
+
+        let unmarked = http
+            .post(format!("{url}/api/remote/pair"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unmarked.status(), 403);
+        let status = json_of(http.get(format!("{url}/api/remote")).send().await.unwrap()).await;
+        assert_eq!(status["enabled"], false);
+
+        let missing = http
+            .delete(format!("{url}/api/remote/devices/nope"))
+            .header("x-seeagents", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), 404);
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

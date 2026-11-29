@@ -33,17 +33,17 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
           - name: macOS Apple Silicon
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     env:
       RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm

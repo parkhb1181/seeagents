@@ -1,0 +1,153 @@
+import type { ChatEvent } from '../types';
+
+export interface CommandItem {
+  key: string;
+  cmd: string;
+  result: string | null;
+  failed: boolean;
+}
+
+export interface FileItem {
+  name: string;
+  added: number;
+  removed: number;
+}
+
+export type CommandsBlock = { kind: 'commands'; key: string; items: CommandItem[] };
+export type FilesBlock = { kind: 'files'; key: string; items: FileItem[] };
+export type DelegatedBlock = { kind: 'delegated'; key: string; count: number };
+
+export type Block =
+  | { kind: 'user'; key: string; text: string }
+  | { kind: 'say'; key: string; text: string }
+  | { kind: 'error'; key: string; text: string }
+  | CommandsBlock
+  | FilesBlock
+  | DelegatedBlock;
+
+export const eventKey = (e: Pick<ChatEvent, 'offset' | 'index'>) => `${e.offset}:${e.index}`;
+
+/** Merge two pages of events: de-duplicated by key (newer copy wins), ordered by file position. */
+export function mergeEvents(prev: ChatEvent[], next: ChatEvent[]): ChatEvent[] {
+  if (prev.length === 0) return next;
+  if (next.length === 0) return prev;
+  const map = new Map<string, ChatEvent>();
+  for (const e of prev) map.set(eventKey(e), e);
+  for (const e of next) map.set(eventKey(e), e);
+  return [...map.values()].sort((a, b) => a.offset - b.offset || a.index - b.index);
+}
+
+/** A command event that spawns a subagent (Claude `Task`/`Agent` tool, Codex `spawn_agent`). */
+export function isDelegation(text: string): boolean {
+  return /^(Task|Agent|spawn_agent|Subagent)\b/i.test(text.trim());
+}
+
+export function firstLine(text: string, max = 160): string {
+  const line = text.split('\n').find((l) => l.trim()) ?? '';
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+}
+
+export function diffCounts(text: string): { added: number; removed: number } {
+  let added = 0;
+  let removed = 0;
+  for (const line of text.split('\n')) {
+    if (line.startsWith('+++') || line.startsWith('---')) continue;
+    if (line.startsWith('+')) added += 1;
+    else if (line.startsWith('-')) removed += 1;
+  }
+  return { added, removed };
+}
+
+/** Fold a flat event list into transcript blocks (collapsed command runs, file-change cards, …). */
+export function buildBlocks(events: ChatEvent[]): Block[] {
+  const blocks: Block[] = [];
+  let cmds: CommandsBlock | null = null;
+  let files: FilesBlock | null = null;
+  let delegated: DelegatedBlock | null = null;
+
+  const closeCommands = () => {
+    if (!cmds) return;
+    const lastItem = cmds.items[cmds.items.length - 1];
+    const key = cmds.key;
+    cmds = null;
+    if (lastItem?.failed && lastItem.result) {
+      blocks.push({ kind: 'error', key: `${key}:err`, text: firstLine(lastItem.result) });
+    }
+  };
+  const closeAll = () => {
+    closeCommands();
+    files = null;
+    delegated = null;
+  };
+
+  for (const e of events) {
+    const key = eventKey(e);
+    if (e.kind === 'user' || e.kind === 'assistant') {
+      if (!e.text.trim()) continue;
+      closeAll();
+      blocks.push({ kind: e.kind === 'user' ? 'user' : 'say', key, text: e.text });
+    } else if (e.kind === 'command') {
+      files = null;
+      if (isDelegation(e.text)) {
+        closeCommands();
+        if (delegated) {
+          delegated.count += 1;
+        } else {
+          delegated = { kind: 'delegated', key, count: 1 };
+          blocks.push(delegated);
+        }
+        continue;
+      }
+      delegated = null;
+      if (!cmds) {
+        cmds = { kind: 'commands', key, items: [] };
+        blocks.push(cmds);
+      }
+      cmds.items.push({ key, cmd: e.text, result: null, failed: false });
+    } else if (e.kind === 'result') {
+      // Results of a delegation or an edit are noise unless they failed.
+      const open: CommandsBlock | null = cmds;
+      const target = open ? open.items[open.items.length - 1] : undefined;
+      if (target && target.result === null) {
+        target.result = e.text;
+        target.failed = e.failed;
+      } else if (e.failed) {
+        closeAll();
+        blocks.push({ kind: 'error', key, text: firstLine(e.text) });
+      }
+    } else if (e.kind === 'diff') {
+      closeCommands();
+      delegated = null;
+      if (!files) {
+        files = { kind: 'files', key, items: [] };
+        blocks.push(files);
+      }
+      const name = e.file || '—';
+      const { added, removed } = diffCounts(e.text);
+      const existing = files.items.find((f) => f.name === name);
+      if (existing) {
+        existing.added += added;
+        existing.removed += removed;
+      } else {
+        files.items.push({ name, added, removed });
+      }
+    }
+  }
+  closeCommands();
+  return blocks;
+}
+
+export const REDACTION = /\[REDACTED\]|\[가림\]/g;
+
+/** Split text around redaction markers: odd entries are markers. */
+export function splitRedacted(text: string): string[] {
+  const out: string[] = [];
+  let last = 0;
+  for (const m of text.matchAll(REDACTION)) {
+    const at = m.index ?? 0;
+    out.push(text.slice(last, at), m[0]);
+    last = at + m[0].length;
+  }
+  out.push(text.slice(last));
+  return out;
+}

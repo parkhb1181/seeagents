@@ -1,0 +1,221 @@
+//! What the desktop shell (`src-tauri`) needs from the backend beyond [`crate::run`]:
+//! a compact view of the agent board for the tray icon and notifications, the UI
+//! language, and two hand-overs (launch at login, quit).
+//!
+//! Nothing here carries transcript text: a [`SessionBrief`] is ids, a status and the
+//! project folder name.
+
+use crate::{board::status::Status, i18n::Lang, server, settings};
+use serde::Deserialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::Notify;
+
+static SHELL_ATTACHED: AtomicBool = AtomicBool::new(false);
+static QUIT: Notify = Notify::const_new();
+
+/// Tell the backend a desktop shell is hosting it. From then on the shell owns
+/// "launch at login" (the backend stops writing its own login item) and
+/// `POST /api/app/quit` is forwarded to [`quit_requested`].
+pub fn attach_shell() {
+    SHELL_ATTACHED.store(true, Ordering::Relaxed);
+}
+
+pub fn shell_attached() -> bool {
+    SHELL_ATTACHED.load(Ordering::Relaxed)
+}
+
+/// Ask the shell to quit. `false` when no shell is attached (nothing happens then).
+pub(crate) fn request_quit() -> bool {
+    let attached = shell_attached();
+    if attached {
+        QUIT.notify_one();
+    }
+    attached
+}
+
+/// Resolves when the web UI asked to quit the app (`POST /api/app/quit`).
+pub async fn quit_requested() {
+    QUIT.notified().await;
+}
+
+/// Status of one session, most urgent first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SessionState {
+    Needs,
+    Failed,
+    Running,
+    Stopped,
+    Done,
+}
+
+impl From<Status> for SessionState {
+    fn from(status: Status) -> Self {
+        match status {
+            Status::Needs => SessionState::Needs,
+            Status::Failed => SessionState::Failed,
+            Status::Running => SessionState::Running,
+            Status::Stopped => SessionState::Stopped,
+            Status::Done => SessionState::Done,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionBrief {
+    /// `claude` | `codex`
+    pub provider: String,
+    pub id: String,
+    pub state: SessionState,
+    /// Project folder name (never a transcript line).
+    pub project: Option<String>,
+}
+
+impl SessionBrief {
+    /// `provider:id`, the key the web UI uses in `#/?open=<key>` and in the saved layout.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.provider, self.id)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoardBrief {
+    pub sessions: Vec<SessionBrief>,
+}
+
+impl BoardBrief {
+    pub fn count(&self, state: SessionState) -> usize {
+        self.sessions.iter().filter(|s| s.state == state).count()
+    }
+}
+
+#[derive(Deserialize)]
+struct RawSession {
+    id: String,
+    provider: String,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawGroups {
+    running: Vec<RawSession>,
+    needs: Vec<RawSession>,
+    failed: Vec<RawSession>,
+    stopped: Vec<RawSession>,
+    done: Vec<RawSession>,
+}
+
+#[derive(Deserialize)]
+struct RawBoard {
+    groups: RawGroups,
+}
+
+fn folder_name(raw: &RawSession) -> Option<String> {
+    let named = raw
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    let from_cwd = || {
+        raw.cwd
+            .as_deref()
+            .and_then(|cwd| cwd.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next())
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+    };
+    named.or_else(from_cwd).map(|name| {
+        // A folder name in a toast: keep it short.
+        name.chars().take(60).collect()
+    })
+}
+
+/// Reduce a serialized `/api/board` body to what the shell needs.
+pub fn brief_from_board_json(body: &[u8]) -> Option<BoardBrief> {
+    let raw: RawBoard = serde_json::from_slice(body).ok()?;
+    let groups = [
+        (SessionState::Needs, raw.groups.needs),
+        (SessionState::Failed, raw.groups.failed),
+        (SessionState::Running, raw.groups.running),
+        (SessionState::Stopped, raw.groups.stopped),
+        (SessionState::Done, raw.groups.done),
+    ];
+    let sessions = groups
+        .into_iter()
+        .flat_map(|(state, list)| {
+            list.into_iter().map(move |raw| SessionBrief {
+                project: folder_name(&raw),
+                provider: raw.provider,
+                id: raw.id,
+                state,
+            })
+        })
+        .collect();
+    Some(BoardBrief { sessions })
+}
+
+/// The current agent board, straight from the server's cache (the same
+/// stale-while-revalidate board `GET /api/board` serves). `None` until the first
+/// board has been built.
+pub async fn board() -> Option<BoardBrief> {
+    let body = server::cached_board().await?;
+    brief_from_board_json(&body)
+}
+
+/// Sessions open in the main window's panes (`provider:id`), from the saved layout.
+pub fn open_panes() -> Vec<String> {
+    settings::current()
+        .layout
+        .panes
+        .iter()
+        .map(|pane| format!("{}:{}", pane.provider, pane.id))
+        .collect()
+}
+
+/// UI language: the `language` setting, or the OS language when it is `system`.
+pub fn language() -> Lang {
+    let settings = settings::current();
+    if settings.language == "system" {
+        Lang::parse(&sys_locale::get_locale().unwrap_or_default())
+    } else {
+        Lang::parse(&settings.language)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn board_json_is_reduced_to_ids_states_and_folder_names() {
+        let body = serde_json::json!({
+            "generated_at": "2026-01-01T00:00:00Z",
+            "groups": {
+                "running": [{ "id": "a", "provider": "claude", "project": "web", "title": "secret words" }],
+                "needs": [{ "id": "b", "provider": "codex", "project": null, "cwd": "C:\\work\\api\\" }],
+                "failed": [],
+                "done": [{ "id": "c", "provider": "claude", "project": " ", "cwd": "/home/u/tool" }]
+            }
+        });
+        let brief = brief_from_board_json(body.to_string().as_bytes()).unwrap();
+        assert_eq!(brief.sessions.len(), 3);
+        // Most urgent first.
+        assert_eq!(brief.sessions[0].key(), "codex:b");
+        assert_eq!(brief.sessions[0].state, SessionState::Needs);
+        assert_eq!(brief.sessions[0].project.as_deref(), Some("api"));
+        assert_eq!(brief.sessions[1].project.as_deref(), Some("web"));
+        assert_eq!(brief.sessions[2].project.as_deref(), Some("tool"));
+        assert_eq!(brief.count(SessionState::Running), 1);
+        assert_eq!(brief.count(SessionState::Stopped), 0);
+        assert!(brief_from_board_json(b"not json").is_none());
+    }
+
+    #[test]
+    fn quit_is_only_forwarded_to_an_attached_shell() {
+        // No shell in unit tests: the request is refused and nothing is queued.
+        assert!(!shell_attached());
+        assert!(!request_quit());
+    }
+}

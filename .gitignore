@@ -1,0 +1,28 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Frontend
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+
+# Desktop shell (Tauri)
+/node_modules/
+/src-tauri/target/
+/src-tauri/gen/
+
+# Updater signing keys never belong in the repository (docs/RELEASE.md)
+*.key
+*.key.pub
+
+# Local secrets & OS artifacts
+.DS_Store
+*.env
+*.env.local
+store.json
+data/
+
+# Local tool state
+.bkit/
+.claude/

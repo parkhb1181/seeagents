@@ -1,0 +1,43 @@
+//! SeeAgents backend: a local-first board for running AI coding agents, their
+//! subagents and multi-account quotas.
+//!
+//! The crate is a library first so the desktop shell can embed the server:
+//!
+//! ```no_run
+//! # async fn demo() -> Result<(), seeagents::ServerError> {
+//! let server = seeagents::run(seeagents::ServerOptions::default()).await?;
+//! println!("listening on {}", server.url()); // 4747, or a free port if that was taken
+//! server.shutdown().await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! The `seeagents` binary (`src/main.rs`) is a thin wrapper over [`run`] and [`cli`].
+//! Everything is read-only over the agents' own logs (`~/.claude`, `~/.codex`,
+//! `~/.gemini`), and the HTTP API only listens on loopback (see [`security`]).
+
+mod advisor;
+mod advisor_text;
+mod board;
+pub mod cli;
+pub mod desktop;
+mod focus;
+pub mod i18n;
+pub mod logging;
+mod mcp;
+mod models;
+mod news;
+mod notifier;
+mod oauth;
+mod platform;
+mod providers;
+pub mod security;
+pub mod server;
+mod sessions;
+pub mod settings;
+mod setup;
+mod store;
+mod updater;
+
+pub use server::{DEFAULT_PORT, ServerError, ServerHandle, ServerOptions, run};
+pub use settings::Settings;

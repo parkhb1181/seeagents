@@ -1,0 +1,46 @@
+[package]
+name = "seeagents-desktop"
+version = "1.0.0"
+edition = "2024"
+description = "SeeAgents desktop app: tray, windows, notifications and updates around the embedded backend"
+license = "MIT"
+publish = false
+
+# Built on its own (own Cargo.lock and target dir); the backend crate stays buildable
+# without the desktop toolchain (WebView2 / WebKit).
+[workspace]
+
+[[bin]]
+name = "seeagents-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+seeagents = { path = ".." }
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-window-state = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
+tauri-plugin-autostart = "2"
+tauri-plugin-updater = "2"
+# Tray expressions are drawn from SVG at the tray's pixel size (no text, no system fonts).
+resvg = { version = "0.45", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["time", "sync"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+tracing = "0.1"
+open = "5"
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+# Toasts that report a click, so a notification can open its session.
+tauri-winrt-notification = "0.8"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+strip = true

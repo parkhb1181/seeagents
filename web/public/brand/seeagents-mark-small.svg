@@ -1,0 +1,8 @@
+<!-- 16–24px 전용: 눈을 키우고 테두리를 굵게, 반짝임을 뺐습니다 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 64 64" role="img" aria-label="SeeAgents">
+  <rect width="64" height="64" rx="14" fill="#B6FF00"/>
+  <circle cx="19.5" cy="32" r="12.5" fill="#FFFFFF" stroke="#111111" stroke-width="4.6"/>
+  <circle cx="44.5" cy="32" r="12.5" fill="#FFFFFF" stroke="#111111" stroke-width="4.6"/>
+  <circle cx="23.5" cy="32" r="6.2" fill="#111111"/>
+  <circle cx="48.5" cy="32" r="6.2" fill="#111111"/>
+</svg>

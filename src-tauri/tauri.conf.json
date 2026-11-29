@@ -1,0 +1,93 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "SeeAgents",
+  "mainBinaryName": "SeeAgents",
+  "version": "1.0.0",
+  "identifier": "app.seeagents.desktop",
+  "build": {
+    "beforeBuildCommand": "npm run build:web",
+    "beforeDevCommand": "npm run build:web"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "createUpdaterArtifacts": false,
+    "publisher": "SeeAgents",
+    "copyright": "Copyright (c) 2026 SeeAgents contributors. MIT License.",
+    "category": "DeveloperTool",
+    "shortDescription": "See every AI coding agent you are running",
+    "longDescription": "SeeAgents shows every running Claude Code and Codex session, their subagents and your account quotas in one window. Local-first: session logs are only read, nothing leaves your computer.",
+    "homepage": "https://github.com/parkhb1181/seeagents",
+    "licenseFile": "../LICENSE",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../web/dist/": "web/"
+    },
+    "windows": {
+      "certificateThumbprint": null,
+      "digestAlgorithm": "sha256",
+      "timestampUrl": "",
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "English",
+          "Korean",
+          "Japanese",
+          "SimpChinese"
+        ],
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico"
+      },
+      "wix": {
+        "language": "en-US"
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "13.0",
+      "signingIdentity": null,
+      "hardenedRuntime": true,
+      "dmg": {
+        "windowSize": {
+          "width": 660,
+          "height": 400
+        },
+        "appPosition": {
+          "x": 180,
+          "y": 170
+        },
+        "applicationFolderPosition": {
+          "x": 480,
+          "y": 170
+        }
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/parkhb1181/seeagents/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDg0NDIxMzlFNzZBMDQ2RDMKUldUVFJxQjJuaE5DaEgrMXVWSmxVYzdGczFLQWpuaDJiN2habHZTYVNBSkY2VWpHMm5PbTYrNDQK",
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

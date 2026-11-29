@@ -1,0 +1,922 @@
+//! User settings (docs/DESIGN.md §6): the `Settings` object, its defaults,
+//! validation, JSON merge for `PATCH /api/settings`, and the process-wide current
+//! value the rest of the backend reads.
+//!
+//! Stored inside `store.json` as raw JSON so a newer or damaged settings block can
+//! never make the account vault unreadable. Unknown top-level keys are kept
+//! (forward compatibility); a stored value that no longer validates falls back to
+//! its default, field group by field group.
+
+use crate::models::ProviderKind;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{
+    path::PathBuf,
+    sync::{Arc, LazyLock, RwLock},
+    time::Duration,
+};
+
+pub const LANGUAGES: [&str; 5] = ["system", "ko", "en", "ja", "zh-CN"];
+pub const QUOTA_INTERVALS: [u64; 5] = [60, 120, 300, 900, 1800];
+const MAX_ROOTS: usize = 16;
+const MAX_PATH_CHARS: usize = 1024;
+const MAX_PANES: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    /// `system` | `ko` | `en` | `ja` | `zh-CN`
+    pub language: String,
+    /// `system` | `light` | `dark`
+    pub theme: String,
+    pub launch_at_login: bool,
+    /// `split` | `single` | `accounts`
+    pub default_view: String,
+    /// `faceAndPercent` | `face` | `percent`
+    pub tray_icon: String,
+    /// `24h` | `12h`
+    pub clock: String,
+    pub providers: ProviderToggles,
+    /// Allow reading logins from the OS credential store (Windows Credential Manager / macOS Keychain).
+    pub credential_vault: bool,
+    pub sessions: SessionSettings,
+    pub layout: LayoutSettings,
+    pub notifications: NotifySettings,
+    pub refresh: RefreshSettings,
+    pub privacy: PrivacySettings,
+    pub updates: UpdateSettings,
+    /// Top-level keys this build does not know. Kept and returned untouched.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            language: "system".into(),
+            theme: "system".into(),
+            launch_at_login: false,
+            default_view: "split".into(),
+            tray_icon: "faceAndPercent".into(),
+            clock: "24h".into(),
+            providers: ProviderToggles::default(),
+            credential_vault: true,
+            sessions: SessionSettings::default(),
+            layout: LayoutSettings::default(),
+            notifications: NotifySettings::default(),
+            refresh: RefreshSettings::default(),
+            privacy: PrivacySettings::default(),
+            updates: UpdateSettings::default(),
+            extra: Map::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProviderToggles {
+    pub codex: bool,
+    pub claude: bool,
+    pub antigravity: bool,
+}
+
+impl Default for ProviderToggles {
+    fn default() -> Self {
+        Self {
+            codex: true,
+            claude: true,
+            antigravity: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SessionSettings {
+    /// Extra folders scanned like `~/.claude/projects` (a folder that contains
+    /// `projects/` is also accepted).
+    pub extra_claude_roots: Vec<String>,
+    /// Extra folders scanned like `~/.codex/sessions`.
+    pub extra_codex_roots: Vec<String>,
+    /// Explicit `claude` CLI path; `null` = find it automatically.
+    pub claude_path: Option<String>,
+    pub codex_path: Option<String>,
+    /// Quiet for longer than this with no owning process = stopped.
+    pub stale_minutes: u32,
+    /// Finished sessions leave the board after this long (`?all=1` still shows them).
+    pub done_hide_minutes: u32,
+    /// Sessions older than this are not listed at all.
+    pub board_hours: u32,
+    /// Look at the process table to tell running from stopped. Off = never report "stopped".
+    pub process_probe: bool,
+    pub restore_layout: bool,
+}
+
+impl Default for SessionSettings {
+    fn default() -> Self {
+        Self {
+            extra_claude_roots: Vec::new(),
+            extra_codex_roots: Vec::new(),
+            claude_path: None,
+            codex_path: None,
+            stale_minutes: 30,
+            done_hide_minutes: 30,
+            board_hours: 24,
+            process_probe: true,
+            restore_layout: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneRef {
+    pub provider: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LayoutSettings {
+    /// `split` | `single`
+    pub view: String,
+    pub panes: Vec<PaneRef>,
+    pub focus: u32,
+    pub sidebar_open: bool,
+}
+
+impl Default for LayoutSettings {
+    fn default() -> Self {
+        Self {
+            view: "split".into(),
+            panes: Vec::new(),
+            focus: 0,
+            sidebar_open: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QuietHours {
+    pub enabled: bool,
+    /// Local time, `HH:MM`.
+    pub start: String,
+    pub end: String,
+}
+
+impl Default for QuietHours {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start: "22:00".into(),
+            end: "08:00".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NotifySettings {
+    pub needs_input: bool,
+    pub failed: bool,
+    pub done: bool,
+    pub limit_low: bool,
+    pub banked_expiry: bool,
+    pub quiet_hours: QuietHours,
+}
+
+impl Default for NotifySettings {
+    fn default() -> Self {
+        Self {
+            needs_input: true,
+            failed: true,
+            done: false,
+            limit_low: true,
+            banked_expiry: true,
+            quiet_hours: QuietHours::default(),
+        }
+    }
+}
+
+/// `"adaptive"` or a fixed number of seconds (60, 120, 300, 900, 1800).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum QuotaRefresh {
+    Mode(String),
+    Seconds(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RefreshSettings {
+    pub quota: QuotaRefresh,
+}
+
+impl Default for RefreshSettings {
+    fn default() -> Self {
+        Self {
+            quota: QuotaRefresh::Mode("adaptive".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PrivacySettings {
+    /// Hide account emails and names in the UI (applied by the web UI).
+    pub mask: bool,
+    /// Mask secrets in everything read from transcripts.
+    pub redact_secrets: bool,
+    /// Always false: SeeAgents sends no telemetry.
+    pub telemetry: bool,
+}
+
+impl Default for PrivacySettings {
+    fn default() -> Self {
+        Self {
+            mask: false,
+            redact_secrets: true,
+            telemetry: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UpdateSettings {
+    pub auto: bool,
+    /// `stable` | `preview`
+    pub channel: String,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            auto: true,
+            channel: "stable".into(),
+        }
+    }
+}
+
+/// A rejected value: `field` is the camelCase JSON path (`sessions.staleMinutes`),
+/// `code` a stable machine-readable reason, `message` a short English explanation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FieldError {
+    pub field: String,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl FieldError {
+    fn new(field: impl Into<String>, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+fn one_of(field: &str, value: &str, allowed: &[&str]) -> Result<(), FieldError> {
+    if allowed.contains(&value) {
+        Ok(())
+    } else {
+        Err(FieldError::new(
+            field,
+            "not_allowed",
+            format!("must be one of: {}", allowed.join(", ")),
+        ))
+    }
+}
+
+fn in_range(field: &str, value: u32, min: u32, max: u32) -> Result<(), FieldError> {
+    if (min..=max).contains(&value) {
+        Ok(())
+    } else {
+        Err(FieldError::new(
+            field,
+            "out_of_range",
+            format!("must be between {min} and {max}"),
+        ))
+    }
+}
+
+fn is_absolute_or_home(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    // A drive path counts on every OS so a settings file can move between machines.
+    let drive = bytes.len() > 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    drive
+        || path.starts_with('~')
+        || path.starts_with('/')
+        || path.starts_with("\\\\")
+        || std::path::Path::new(path).is_absolute()
+}
+
+fn valid_path(field: &str, path: &str) -> Result<(), FieldError> {
+    if path.trim().is_empty() || path.chars().count() > MAX_PATH_CHARS || path.contains('\0') {
+        return Err(FieldError::new(
+            field,
+            "invalid_path",
+            format!("must be a non-empty path of at most {MAX_PATH_CHARS} characters"),
+        ));
+    }
+    if !is_absolute_or_home(path.trim()) {
+        return Err(FieldError::new(
+            field,
+            "invalid_path",
+            "must be an absolute path (or start with ~)",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_hhmm(value: &str) -> Option<u32> {
+    let (h, m) = value.split_once(':')?;
+    if h.len() != 2 || m.len() != 2 {
+        return None;
+    }
+    let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+/// `~` and `~/x` expanded against the home directory.
+pub fn expand_home(raw: &str) -> PathBuf {
+    let raw = raw.trim();
+    if raw == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(raw));
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+impl Settings {
+    pub fn validate(&self) -> Result<(), FieldError> {
+        one_of("language", &self.language, &LANGUAGES)?;
+        one_of("theme", &self.theme, &["system", "light", "dark"])?;
+        one_of(
+            "defaultView",
+            &self.default_view,
+            &["split", "single", "accounts"],
+        )?;
+        one_of(
+            "trayIcon",
+            &self.tray_icon,
+            &["faceAndPercent", "face", "percent"],
+        )?;
+        one_of("clock", &self.clock, &["24h", "12h"])?;
+
+        let s = &self.sessions;
+        for (field, roots) in [
+            ("sessions.extraClaudeRoots", &s.extra_claude_roots),
+            ("sessions.extraCodexRoots", &s.extra_codex_roots),
+        ] {
+            if roots.len() > MAX_ROOTS {
+                return Err(FieldError::new(
+                    field,
+                    "too_many",
+                    format!("at most {MAX_ROOTS} folders"),
+                ));
+            }
+            for (i, root) in roots.iter().enumerate() {
+                valid_path(&format!("{field}[{i}]"), root)?;
+            }
+        }
+        if let Some(path) = &s.claude_path {
+            valid_path("sessions.claudePath", path)?;
+        }
+        if let Some(path) = &s.codex_path {
+            valid_path("sessions.codexPath", path)?;
+        }
+        in_range("sessions.staleMinutes", s.stale_minutes, 1, 1440)?;
+        in_range("sessions.doneHideMinutes", s.done_hide_minutes, 0, 10080)?;
+        in_range("sessions.boardHours", s.board_hours, 1, 720)?;
+
+        let l = &self.layout;
+        one_of("layout.view", &l.view, &["split", "single"])?;
+        if l.panes.len() > MAX_PANES {
+            return Err(FieldError::new(
+                "layout.panes",
+                "too_many",
+                format!("at most {MAX_PANES} panes"),
+            ));
+        }
+        for (i, pane) in l.panes.iter().enumerate() {
+            one_of(
+                &format!("layout.panes[{i}].provider"),
+                &pane.provider,
+                &["claude", "codex", "antigravity"],
+            )?;
+            let id_ok = !pane.id.is_empty()
+                && pane.id.chars().count() <= 200
+                && !pane.id.chars().any(char::is_control);
+            if !id_ok {
+                return Err(FieldError::new(
+                    format!("layout.panes[{i}].id"),
+                    "invalid_id",
+                    "must be 1 to 200 characters",
+                ));
+            }
+        }
+        if l.focus as usize >= l.panes.len().max(1) {
+            return Err(FieldError::new(
+                "layout.focus",
+                "out_of_range",
+                "must point at an open pane",
+            ));
+        }
+
+        let q = &self.notifications.quiet_hours;
+        for (field, value) in [
+            ("notifications.quietHours.start", &q.start),
+            ("notifications.quietHours.end", &q.end),
+        ] {
+            if parse_hhmm(value).is_none() {
+                return Err(FieldError::new(
+                    field,
+                    "invalid_time",
+                    "must be a local time written as HH:MM",
+                ));
+            }
+        }
+
+        let quota_ok = match &self.refresh.quota {
+            QuotaRefresh::Mode(mode) => mode == "adaptive",
+            QuotaRefresh::Seconds(seconds) => QUOTA_INTERVALS.contains(seconds),
+        };
+        if !quota_ok {
+            return Err(FieldError::new(
+                "refresh.quota",
+                "not_allowed",
+                "must be \"adaptive\" or one of 60, 120, 300, 900, 1800",
+            ));
+        }
+        if self.privacy.telemetry {
+            return Err(FieldError::new(
+                "privacy.telemetry",
+                "not_allowed",
+                "telemetry is not available and must stay false",
+            ));
+        }
+        one_of(
+            "updates.channel",
+            &self.updates.channel,
+            &["stable", "preview"],
+        )?;
+        Ok(())
+    }
+
+    pub fn provider_enabled(&self, provider: ProviderKind) -> bool {
+        match provider {
+            ProviderKind::Codex => self.providers.codex,
+            ProviderKind::Claude => self.providers.claude,
+            ProviderKind::Antigravity => self.providers.antigravity,
+        }
+    }
+
+    /// Time between background quota refreshes. `adaptive`: every 3 minutes while
+    /// somebody is looking at the app, every 15 minutes otherwise.
+    pub fn quota_interval(&self, ui_active: bool) -> Duration {
+        let seconds = match &self.refresh.quota {
+            QuotaRefresh::Seconds(seconds) => *seconds,
+            QuotaRefresh::Mode(_) if ui_active => 180,
+            QuotaRefresh::Mode(_) => 900,
+        };
+        Duration::from_secs(seconds.clamp(60, 1800))
+    }
+
+    /// Is `minute_of_day` (local time, 0..1440) inside the quiet hours?
+    pub fn in_quiet_hours(&self, minute_of_day: u32) -> bool {
+        let q = &self.notifications.quiet_hours;
+        if !q.enabled {
+            return false;
+        }
+        let (Some(start), Some(end)) = (parse_hhmm(&q.start), parse_hhmm(&q.end)) else {
+            return false;
+        };
+        if start <= end {
+            (start..end).contains(&minute_of_day)
+        } else {
+            minute_of_day >= start || minute_of_day < end
+        }
+    }
+
+    /// The explicit CLI path for `claude` / `codex`, when it is set and still exists.
+    pub fn cli_override(&self, name: &str) -> Option<PathBuf> {
+        let raw = match name {
+            "claude" => self.sessions.claude_path.as_deref(),
+            "codex" => self.sessions.codex_path.as_deref(),
+            _ => None,
+        }?;
+        Some(expand_home(raw)).filter(|p| p.is_file())
+    }
+
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
+fn type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn join(path: &str, key: &str) -> String {
+    if path.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{path}.{key}")
+    }
+}
+
+/// Merge `patch` into `base` (RFC 7396 style): objects merge key by key, everything
+/// else replaces, and `null` resets a key to its default. Type mismatches against the
+/// default shape are reported with the offending path before anything is applied.
+fn merge(base: &mut Value, patch: &Value, defaults: &Value, path: &str) -> Result<(), FieldError> {
+    let Some(patch_map) = patch.as_object() else {
+        return Err(FieldError::new(
+            path,
+            "wrong_type",
+            format!("expected object, got {}", type_name(patch)),
+        ));
+    };
+    if !base.is_object() {
+        *base = Value::Object(Map::new());
+    }
+    let base_map = base.as_object_mut().expect("object ensured above");
+    for (key, value) in patch_map {
+        let field = join(path, key);
+        let default = defaults.get(key);
+        match (value, default) {
+            (Value::Null, Some(default)) => {
+                base_map.insert(key.clone(), default.clone());
+            }
+            (Value::Null, None) => {
+                base_map.remove(key);
+            }
+            // Unknown key: kept as is at the top level (forward compatibility); serde
+            // ignores it inside known groups.
+            (_, None) => {
+                base_map.insert(key.clone(), value.clone());
+            }
+            (Value::Object(_), Some(default @ Value::Object(_))) => {
+                let slot = base_map.entry(key.clone()).or_insert(Value::Null);
+                merge(slot, value, default, &field)?;
+            }
+            (_, Some(default)) => {
+                let ok = match default {
+                    // `refresh.quota` is a string mode or a number of seconds.
+                    _ if field == "refresh.quota" => value.is_string() || value.is_u64(),
+                    Value::Bool(_) => value.is_boolean(),
+                    Value::Number(_) => value.is_u64(),
+                    Value::String(_) => value.is_string(),
+                    Value::Array(_) => value.is_array(),
+                    Value::Object(_) => value.is_object(),
+                    // Nullable strings (`sessions.claudePath`).
+                    Value::Null => value.is_string(),
+                };
+                if !ok {
+                    let expected = match default {
+                        _ if field == "refresh.quota" => "string or whole number",
+                        Value::Null => "string or null",
+                        Value::Number(_) => "whole number (0 or greater)",
+                        other => type_name(other),
+                    };
+                    return Err(FieldError::new(
+                        field,
+                        "wrong_type",
+                        format!("expected {expected}, got {}", type_name(value)),
+                    ));
+                }
+                base_map.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_validated(value: Value) -> Result<Settings, FieldError> {
+    let settings: Settings =
+        serde_json::from_value(value).map_err(|e| FieldError::new("", "invalid", e.to_string()))?;
+    settings.validate()?;
+    Ok(settings)
+}
+
+/// Apply a `PATCH /api/settings` body to `current`. Nothing changes unless the whole
+/// result is valid.
+pub fn apply_patch(current: &Settings, patch: &Value) -> Result<Settings, FieldError> {
+    if !patch.is_object() {
+        return Err(FieldError::new(
+            "",
+            "wrong_type",
+            format!("expected a JSON object, got {}", type_name(patch)),
+        ));
+    }
+    let defaults = Settings::default().to_value();
+    let mut merged = current.to_value();
+    merge(&mut merged, patch, &defaults, "")?;
+    parse_validated(merged)
+}
+
+/// Read settings saved by any version of the app. Never fails: whatever cannot be
+/// used falls back to its default, one top-level key at a time.
+pub fn from_stored(stored: &Value) -> Settings {
+    let defaults = Settings::default();
+    let Some(map) = stored.as_object() else {
+        return defaults;
+    };
+    if let Ok(all) = apply_patch(&defaults, stored) {
+        return all;
+    }
+    let mut current = defaults;
+    for (key, value) in map {
+        let mut single = Map::new();
+        single.insert(key.clone(), value.clone());
+        if let Ok(next) = apply_patch(&current, &Value::Object(single)) {
+            current = next;
+        }
+    }
+    current
+}
+
+static CURRENT: LazyLock<RwLock<Arc<Settings>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(Settings::default())));
+
+/// The settings in effect. Cheap: clones an `Arc`.
+pub fn current() -> Arc<Settings> {
+    match CURRENT.read() {
+        Ok(guard) => Arc::clone(&guard),
+        Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+    }
+}
+
+/// Publish new settings to the whole process and apply the ones that are plain switches.
+pub fn set_current(settings: Settings) {
+    crate::board::redact::set_enabled(settings.privacy.redact_secrets);
+    let next = Arc::new(settings);
+    match CURRENT.write() {
+        Ok(mut guard) => *guard = next,
+        Err(poisoned) => *poisoned.into_inner() = next,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn default_json_matches_the_design_contract() {
+        let value = Settings::default().to_value();
+        assert_eq!(
+            value,
+            json!({
+                "language": "system", "theme": "system", "launchAtLogin": false,
+                "defaultView": "split", "trayIcon": "faceAndPercent", "clock": "24h",
+                "providers": { "codex": true, "claude": true, "antigravity": true },
+                "credentialVault": true,
+                "sessions": {
+                    "extraClaudeRoots": [], "extraCodexRoots": [], "claudePath": null, "codexPath": null,
+                    "staleMinutes": 30, "doneHideMinutes": 30, "boardHours": 24,
+                    "processProbe": true, "restoreLayout": true
+                },
+                "layout": { "view": "split", "panes": [], "focus": 0, "sidebarOpen": true },
+                "notifications": {
+                    "needsInput": true, "failed": true, "done": false, "limitLow": true, "bankedExpiry": true,
+                    "quietHours": { "enabled": false, "start": "22:00", "end": "08:00" }
+                },
+                "refresh": { "quota": "adaptive" },
+                "privacy": { "mask": false, "redactSecrets": true, "telemetry": false },
+                "updates": { "auto": true, "channel": "stable" }
+            })
+        );
+        assert!(Settings::default().validate().is_ok());
+    }
+
+    #[test]
+    fn patch_deep_merges_and_keeps_everything_else() {
+        let base = Settings::default();
+        let patched = apply_patch(
+            &base,
+            &json!({
+                "theme": "dark",
+                "sessions": { "staleMinutes": 45, "claudePath": "C:\\tools\\claude.exe" },
+                "notifications": { "quietHours": { "enabled": true } },
+                "refresh": { "quota": 300 },
+                "layout": { "panes": [ { "provider": "claude", "id": "abc" }, { "provider": "codex", "id": "def" } ], "focus": 1 }
+            }),
+        )
+        .unwrap();
+        assert_eq!(patched.theme, "dark");
+        assert_eq!(patched.sessions.stale_minutes, 45);
+        assert_eq!(patched.sessions.done_hide_minutes, 30);
+        assert_eq!(
+            patched.sessions.claude_path.as_deref(),
+            Some("C:\\tools\\claude.exe")
+        );
+        assert!(patched.notifications.quiet_hours.enabled);
+        assert_eq!(patched.notifications.quiet_hours.start, "22:00");
+        assert_eq!(patched.refresh.quota, QuotaRefresh::Seconds(300));
+        assert_eq!((patched.layout.panes.len(), patched.layout.focus), (2, 1));
+
+        // null resets to the default; arrays replace.
+        let reset = apply_patch(
+            &patched,
+            &json!({ "theme": null, "sessions": { "claudePath": null, "staleMinutes": null }, "layout": { "panes": [], "focus": 0 } }),
+        )
+        .unwrap();
+        assert_eq!(reset.theme, "system");
+        assert_eq!(reset.sessions.claude_path, None);
+        assert_eq!(reset.sessions.stale_minutes, 30);
+        assert!(reset.layout.panes.is_empty());
+        // An empty patch changes nothing.
+        assert_eq!(apply_patch(&patched, &json!({})).unwrap(), patched);
+    }
+
+    #[test]
+    fn bad_values_are_rejected_with_the_field_path() {
+        let base = Settings::default();
+        let cases = [
+            (json!({ "theme": "neon" }), "theme", "not_allowed"),
+            (json!({ "language": "fr" }), "language", "not_allowed"),
+            (json!({ "theme": 3 }), "theme", "wrong_type"),
+            (
+                json!({ "launchAtLogin": "yes" }),
+                "launchAtLogin",
+                "wrong_type",
+            ),
+            (
+                json!({ "sessions": { "staleMinutes": 0 } }),
+                "sessions.staleMinutes",
+                "out_of_range",
+            ),
+            (
+                json!({ "sessions": { "staleMinutes": -5 } }),
+                "sessions.staleMinutes",
+                "wrong_type",
+            ),
+            (
+                json!({ "sessions": { "staleMinutes": 2.5 } }),
+                "sessions.staleMinutes",
+                "wrong_type",
+            ),
+            (
+                json!({ "sessions": { "boardHours": 100000 } }),
+                "sessions.boardHours",
+                "out_of_range",
+            ),
+            (json!({ "sessions": "all" }), "sessions", "wrong_type"),
+            (
+                json!({ "sessions": { "extraClaudeRoots": ["relative/dir"] } }),
+                "sessions.extraClaudeRoots[0]",
+                "invalid_path",
+            ),
+            (
+                json!({ "sessions": { "extraCodexRoots": "C:\\x" } }),
+                "sessions.extraCodexRoots",
+                "wrong_type",
+            ),
+            (
+                json!({ "sessions": { "claudePath": "" } }),
+                "sessions.claudePath",
+                "invalid_path",
+            ),
+            (
+                json!({ "sessions": { "codexPath": 7 } }),
+                "sessions.codexPath",
+                "wrong_type",
+            ),
+            (
+                json!({ "refresh": { "quota": 45 } }),
+                "refresh.quota",
+                "not_allowed",
+            ),
+            (
+                json!({ "refresh": { "quota": "fast" } }),
+                "refresh.quota",
+                "not_allowed",
+            ),
+            (
+                json!({ "refresh": { "quota": true } }),
+                "refresh.quota",
+                "wrong_type",
+            ),
+            (
+                json!({ "privacy": { "telemetry": true } }),
+                "privacy.telemetry",
+                "not_allowed",
+            ),
+            (
+                json!({ "updates": { "channel": "nightly" } }),
+                "updates.channel",
+                "not_allowed",
+            ),
+            (
+                json!({ "notifications": { "quietHours": { "start": "25:00" } } }),
+                "notifications.quietHours.start",
+                "invalid_time",
+            ),
+            (
+                json!({ "layout": { "focus": 2 } }),
+                "layout.focus",
+                "out_of_range",
+            ),
+            (
+                json!({ "layout": { "panes": [ { "provider": "gpt", "id": "x" } ] } }),
+                "layout.panes[0].provider",
+                "not_allowed",
+            ),
+            (json!([1, 2]), "", "wrong_type"),
+        ];
+        for (patch, field, code) in cases {
+            let err = apply_patch(&base, &patch).expect_err(&patch.to_string());
+            assert_eq!((err.field.as_str(), err.code), (field, code), "{patch}");
+        }
+        let five: Vec<Value> = (0..5)
+            .map(|i| json!({ "provider": "claude", "id": format!("s{i}") }))
+            .collect();
+        let err = apply_patch(&base, &json!({ "layout": { "panes": five } })).unwrap_err();
+        assert_eq!(err.field, "layout.panes");
+    }
+
+    #[test]
+    fn stored_settings_are_read_leniently_and_unknown_keys_survive() {
+        // Missing keys get defaults; an unknown top-level key is kept.
+        let loaded = from_stored(
+            &json!({ "theme": "dark", "futureFeature": { "x": 1 }, "sessions": { "boardHours": 48, "futureKnob": 9 } }),
+        );
+        assert_eq!(loaded.theme, "dark");
+        assert_eq!(loaded.sessions.board_hours, 48);
+        assert_eq!(loaded.sessions.stale_minutes, 30);
+        assert_eq!(loaded.extra.get("futureFeature"), Some(&json!({ "x": 1 })));
+        assert_eq!(loaded.to_value()["futureFeature"]["x"], 1);
+
+        // One broken group does not take the others down.
+        let loaded = from_stored(
+            &json!({ "theme": "light", "sessions": { "staleMinutes": "soon" }, "clock": "12h", "language": "xx" }),
+        );
+        assert_eq!(
+            (loaded.theme.as_str(), loaded.clock.as_str()),
+            ("light", "12h")
+        );
+        assert_eq!(loaded.sessions, SessionSettings::default());
+        assert_eq!(loaded.language, "system");
+
+        for junk in [json!(null), json!("x"), json!([]), json!(7)] {
+            assert_eq!(from_stored(&junk), Settings::default());
+        }
+    }
+
+    #[test]
+    fn quota_interval_and_quiet_hours() {
+        let mut s = Settings::default();
+        assert_eq!(s.quota_interval(true), Duration::from_secs(180));
+        assert_eq!(s.quota_interval(false), Duration::from_secs(900));
+        s.refresh.quota = QuotaRefresh::Seconds(60);
+        assert_eq!(s.quota_interval(false), Duration::from_secs(60));
+
+        assert!(!s.in_quiet_hours(23 * 60));
+        s.notifications.quiet_hours.enabled = true;
+        // 22:00 -> 08:00 wraps past midnight.
+        assert!(s.in_quiet_hours(23 * 60));
+        assert!(s.in_quiet_hours(7 * 60 + 59));
+        assert!(!s.in_quiet_hours(8 * 60));
+        assert!(!s.in_quiet_hours(12 * 60));
+        s.notifications.quiet_hours.start = "09:00".into();
+        s.notifications.quiet_hours.end = "17:00".into();
+        assert!(s.in_quiet_hours(12 * 60));
+        assert!(!s.in_quiet_hours(18 * 60));
+    }
+
+    #[test]
+    fn provider_toggles_and_cli_override() {
+        let mut s = Settings::default();
+        assert!(s.provider_enabled(ProviderKind::Codex));
+        s.providers.codex = false;
+        assert!(!s.provider_enabled(ProviderKind::Codex));
+        assert!(s.provider_enabled(ProviderKind::Claude));
+
+        // A configured path that does not exist is ignored (auto-discovery takes over).
+        s.sessions.claude_path = Some("/definitely/not/here/claude".into());
+        assert_eq!(s.cli_override("claude"), None);
+        let file = std::env::temp_dir().join(format!("seeagents-cli-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&file, "").unwrap();
+        s.sessions.codex_path = Some(file.to_string_lossy().into_owned());
+        assert_eq!(s.cli_override("codex"), Some(file.clone()));
+        assert_eq!(s.cli_override("node"), None);
+        let _ = std::fs::remove_file(file);
+    }
+}

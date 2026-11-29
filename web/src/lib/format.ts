@@ -1,0 +1,132 @@
+import type { BurnRecommendation, PublicAccount, QuotaWindow } from '../types';
+
+export type Lang = 'ko' | 'en' | 'ja' | 'zh-CN';
+
+const unit = (lang: Lang, value: number, u: 'day' | 'hour' | 'minute' | 'second') =>
+  new Intl.NumberFormat(lang, { style: 'unit', unit: u, unitDisplay: 'narrow' }).format(value);
+
+/** "1m 12s", "3h 4m", "2d 3h" — the two most significant units. */
+export function fmtDuration(totalSeconds: number, lang: Lang): string {
+  const s = Math.max(0, Math.floor(totalSeconds));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return h > 0 ? `${unit(lang, d, 'day')} ${unit(lang, h, 'hour')}` : unit(lang, d, 'day');
+  if (h > 0) return m > 0 ? `${unit(lang, h, 'hour')} ${unit(lang, m, 'minute')}` : unit(lang, h, 'hour');
+  if (m > 0) return `${unit(lang, m, 'minute')} ${unit(lang, s % 60, 'second')}`;
+  return unit(lang, s, 'second');
+}
+
+export function secondsUntil(iso: string | null | undefined, now = Date.now()): number | null {
+  if (!iso) return null;
+  const t = new Date(iso).getTime();
+  return Number.isNaN(t) ? null : Math.round((t - now) / 1000);
+}
+
+export function fmtRelative(iso: string | null | undefined, lang: Lang, now = Date.now()): string {
+  const diff = secondsUntil(iso, now);
+  if (diff === null) return '—';
+  const rtf = new Intl.RelativeTimeFormat(lang, { numeric: 'auto', style: 'short' });
+  const abs = Math.abs(diff);
+  if (abs < 60) return rtf.format(0, 'second');
+  if (abs < 3600) return rtf.format(Math.trunc(diff / 60), 'minute');
+  if (abs < 86400) return rtf.format(Math.trunc(diff / 3600), 'hour');
+  return rtf.format(Math.trunc(diff / 86400), 'day');
+}
+
+export function fmtTime(iso: string | null | undefined, lang: Lang, clock: '24h' | '12h'): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return new Intl.DateTimeFormat(lang, {
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: clock === '12h',
+  }).format(d);
+}
+
+export function fmtDate(iso: string | null | undefined, lang: Lang): string {
+  if (!iso) return '—';
+  // Date-only strings are calendar days, not UTC instants.
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  const d = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return new Intl.DateTimeFormat(lang, { month: 'short', day: 'numeric' }).format(d);
+}
+
+export function fmtCompact(n: number, lang: Lang): string {
+  return new Intl.NumberFormat(lang, { notation: 'compact', maximumFractionDigits: 1 }).format(n);
+}
+
+export function fmtPercent(value: number | null | undefined): string {
+  return value === null || value === undefined || Number.isNaN(value) ? '—' : `${Math.round(value)}%`;
+}
+
+export type Level = 'ok' | 'low' | 'critical' | 'unknown';
+
+/** Quota bars are grey; below 20% amber, below 5% red. */
+export function quotaLevel(remaining: number | null | undefined): Level {
+  if (remaining === null || remaining === undefined || Number.isNaN(remaining)) return 'unknown';
+  if (remaining < 5) return 'critical';
+  if (remaining < 20) return 'low';
+  return 'ok';
+}
+
+const SIX_HOURS = 6 * 3600;
+const SIX_DAYS = 6 * 86400;
+
+export function pickWindows(windows: QuotaWindow[]): {
+  five: QuotaWindow | null;
+  week: QuotaWindow | null;
+} {
+  const timed = windows.filter(
+    (w): w is QuotaWindow & { window_seconds: number } =>
+      w.window_seconds !== null && w.remaining_percent !== null,
+  );
+  const five =
+    timed.filter((w) => w.window_seconds <= SIX_HOURS).sort((a, b) => a.window_seconds - b.window_seconds)[0] ??
+    windows.find((w) => /5\s*h|session/i.test(`${w.id} ${w.label}`) && w.remaining_percent !== null) ??
+    null;
+  const week =
+    timed.filter((w) => w.window_seconds >= SIX_DAYS)[0] ??
+    windows.find((w) => /week/i.test(`${w.id} ${w.label}`) && w.remaining_percent !== null) ??
+    null;
+  return { five, week };
+}
+
+export function maskEmail(email: string | null | undefined, mask: boolean): string {
+  if (!email) return '';
+  if (!mask) return email;
+  const [user, domain] = email.split('@');
+  return `${user.slice(0, 1)}•••@${domain ? domain.replace(/^[^.]+/, '•••') : '•••'}`;
+}
+
+export function accountName(a: Pick<PublicAccount, 'label' | 'plan' | 'provider_name'>): string {
+  return a.label?.trim() || [a.provider_name, a.plan].filter(Boolean).join(' ');
+}
+
+export function providerMark(provider: string): string {
+  if (provider === 'codex') return 'Cx';
+  if (provider === 'claude') return 'Cl';
+  if (provider === 'antigravity') return 'Ag';
+  return provider.slice(0, 2);
+}
+
+/** Enabled accounts ordered by the ranking of the advisor, unranked ones last. */
+export function rankedAccounts(accounts: PublicAccount[], recs: BurnRecommendation[]): PublicAccount[] {
+  const rank = new Map(recs.map((r) => [r.account_id, r.rank]));
+  return accounts
+    .filter((a) => a.enabled)
+    .slice()
+    .sort((a, b) => (rank.get(a.id) ?? 999) - (rank.get(b.id) ?? 999));
+}
+
+/** Mean 5h remaining across enabled accounts that report it. */
+export function overallQuota(accounts: PublicAccount[]): number | null {
+  const values = accounts
+    .filter((a) => a.enabled)
+    .map((a) => pickWindows(a.windows).five?.remaining_percent)
+    .filter((v): v is number => typeof v === 'number');
+  if (values.length === 0) return null;
+  return Math.round(values.reduce((s, v) => s + v, 0) / values.length);
+}

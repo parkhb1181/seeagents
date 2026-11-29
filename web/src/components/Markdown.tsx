@@ -1,0 +1,52 @@
+import { memo } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { useT } from '../i18n';
+import { REDACTION } from '../lib/blocks';
+
+// Redaction markers travel through the Markdown parser as an inline-code sentinel,
+// then come out as a localized "hidden" chip.
+const SENTINEL = '⁣hidden⁣';
+const SENTINEL_CODE = `\`${SENTINEL}\``;
+
+/** Assistant text: GitHub-flavoured Markdown. Remote images are never loaded (local-first). */
+export const Markdown = memo(function Markdown({ text }: { text: string }) {
+  const { t } = useT();
+  const hidden = t('tx.hidden');
+  return (
+    <div className="md">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        disallowedElements={['img']}
+        unwrapDisallowed
+        components={{
+          a: ({ href, children }) => (
+            <a href={href} target="_blank" rel="noreferrer noopener">
+              {children}
+            </a>
+          ),
+          pre: ({ children }) => <>{children}</>,
+          code: ({ className, children }) => {
+            const raw = String(children ?? '');
+            if (raw === SENTINEL) return <span className="chip-hidden">{hidden}</span>;
+            if (className || raw.includes('\n')) {
+              return (
+                <pre className="code-block">
+                  <code>{raw.replace(/\n$/, '').split(SENTINEL_CODE).join(`[${hidden}]`)}</code>
+                </pre>
+              );
+            }
+            return <code className="code-inline">{raw}</code>;
+          },
+          table: ({ children }) => (
+            <div className="table-wrap">
+              <table>{children}</table>
+            </div>
+          ),
+        }}
+      >
+        {text.replace(REDACTION, SENTINEL_CODE)}
+      </ReactMarkdown>
+    </div>
+  );
+});

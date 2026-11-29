@@ -1,0 +1,150 @@
+import { useState } from 'react';
+import { ExternalLink, RefreshCw } from 'lucide-react';
+import { api } from '../api';
+import { Mark, QuotaBar, Skeleton, StatusDot, Wordmark } from '../components/ui';
+import { useT } from '../i18n';
+import { accountName, fmtDate, fmtPercent, fmtRelative, overallQuota, pickWindows, rankedAccounts } from '../lib/format';
+import { allSessions, byUrgency, countStatuses, expressionFor, folderOf, sessionKey } from '../lib/status';
+import { useData } from '../state/app';
+
+/** The tray lives in its own small window; links target the named main window. */
+const MAIN_WINDOW = 'seeagents-main';
+
+/** Tray popover, 380×600, rendered in a frameless window by the desktop shell. */
+export function Tray() {
+  const { t, lang } = useT();
+  const { board, dashboard } = useData();
+  const [syncing, setSyncing] = useState(false);
+  const data = dashboard.data;
+  const sessions = allSessions(board.data);
+  const counts = countStatuses(sessions);
+  const attention = byUrgency(sessions.filter((s) => s.status !== 'done')).slice(0, 5);
+  const accounts = data ? rankedAccounts(data.accounts, data.recommendations) : [];
+  const top = data?.recommendations[0];
+  const overall = data ? overallQuota(data.accounts) : null;
+
+  const sync = () => {
+    setSyncing(true);
+    board.refresh();
+    api
+      .refreshAll(lang)
+      .then(dashboard.set, () => {})
+      .finally(() => setSyncing(false));
+  };
+  const quit = () => {
+    api.quitApp().catch(() => {});
+    window.close();
+  };
+
+  const summary = (['needs', 'running', 'failed', 'stopped'] as const)
+    .filter((s) => counts[s] > 0)
+    .map((s) => `${t(`status.${s}`)} ${counts[s]}`)
+    .join(' · ');
+  const topDetail = top
+    ? [
+        `${t('acct.fiveShort')} ${fmtPercent(top.session_remaining)}`,
+        `${t('acct.weekShort')} ${fmtPercent(top.weekly_remaining)}`,
+        top.banked_count > 0 ? `${t('acct.bankedShort')} ${top.banked_count}` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : '';
+
+  return (
+    <div className="tray">
+      <header className="tray-head">
+        <Mark size={24} expression={expressionFor(sessions)} />
+        <Wordmark />
+        {overall !== null && <span className="muted small">{t('tray.overall', { pct: overall })}</span>}
+        <span className="grow" />
+        <button type="button" className="icon-btn" aria-label={t('tray.refresh')} title={t('tray.refresh')} disabled={syncing} onClick={sync}>
+          <RefreshCw size={15} aria-hidden="true" className={syncing ? 'spin' : undefined} />
+        </button>
+        <a href="#/" target={MAIN_WINDOW} className="icon-btn" aria-label={t('tray.openMain')} title={t('tray.openMain')}>
+          <ExternalLink size={15} aria-hidden="true" />
+        </a>
+      </header>
+
+      <main id="main" className="tray-body">
+        {!data && !board.data && (board.loading || dashboard.loading) && <Skeleton lines={6} />}
+        {!data && !board.data && board.error && !board.loading && (
+          <div className="inline-error" role="alert">
+            {t('state.offlineTitle')}{' '}
+            <button type="button" className="link-btn" onClick={board.refresh}>
+              {t('common.retry')}
+            </button>
+          </div>
+        )}
+
+        {top && (
+          <section className="tray-pick" aria-labelledby="t-pick">
+            <h2 id="t-pick">{t('acct.useNext')}</h2>
+            <div className="tray-pick-row">
+              <span className="rank">{t('acct.rank', { n: 1 })}</span>
+              <b>{top.label || top.provider_name}</b>
+            </div>
+            <span className="small">{topDetail}</span>
+          </section>
+        )}
+
+        {board.data && (
+          <section aria-labelledby="t-ag">
+            <div className="tray-sec-head">
+              <h2 id="t-ag">{t('tray.agents')}</h2>
+              <span className="muted small">{summary}</span>
+            </div>
+            {attention.length === 0 ? (
+              <p className="muted small">{t('tray.noAgents')}</p>
+            ) : (
+              <ul className="tray-agents">
+                {attention.map((s) => (
+                  <li key={sessionKey(s)}>
+                    <a href={`#/?open=${encodeURIComponent(sessionKey(s))}`} target={MAIN_WINDOW}>
+                      <StatusDot status={s.status} />
+                      <span className="row-text">
+                        {folderOf(s)} · {s.title || t('sidebar.untitled')}
+                      </span>
+                      <span className={`small st-${s.status}`}>{t(`status.${s.status}`)}</span>
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
+
+        {accounts.length > 0 && (
+          <section aria-labelledby="t-lim">
+            <h2 id="t-lim">{t('tray.limits')}</h2>
+            <ul className="tray-limits">
+              {accounts.map((a) => {
+                const { five, week } = pickWindows(a.windows);
+                const banked = a.banked_resets.map((b) => b.expires_at).filter((v): v is string => Boolean(v)).sort()[0];
+                return (
+                  <li key={a.id}>
+                    <span className="tray-acct">
+                      {accountName(a)}
+                      {banked && <span className="muted small"> · {t('acct.banked', { n: a.banked_resets.length, when: fmtDate(banked, lang) })}</span>}
+                    </span>
+                    <QuotaBar label={t('acct.fiveShort')} remaining={five?.remaining_percent} />
+                    <QuotaBar label={t('acct.weekShort')} remaining={week?.remaining_percent} />
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
+      </main>
+
+      <footer className="tray-foot">
+        <a href="#/settings" target={MAIN_WINDOW} className="btn btn-small">
+          {t('nav.settings')}
+        </a>
+        <span className="muted small grow center">{data ? t('acct.synced', { when: fmtRelative(data.generated_at, lang) }) : ''}</span>
+        <button type="button" className="btn btn-small" onClick={quit}>
+          {t('tray.quit')}
+        </button>
+      </footer>
+    </div>
+  );
+}

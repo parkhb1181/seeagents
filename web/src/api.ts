@@ -1,0 +1,174 @@
+import type {
+  BankedResetCredit,
+  BillingInfo,
+  BoardProvider,
+  BoardSnapshot,
+  DashboardResponse,
+  DeepPartial,
+  FocusResp,
+  Meta,
+  NewsSnapshot,
+  OAuthSessionView,
+  ProviderKind,
+  SendSessionPromptResp,
+  SessionDetail,
+  SessionEvents,
+  Settings,
+  SubagentDetail,
+  UpdateStatus,
+} from './types';
+import type { Lang } from './lib/format';
+
+/** `VITE_MOCK=1` at build/dev time, or `?mock=1` in the URL, serves fixtures instead of the backend. */
+export const MOCK: boolean =
+  import.meta.env.VITE_MOCK === '1' ||
+  (typeof location !== 'undefined' && new URLSearchParams(location.search).get('mock') === '1');
+
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+export const PAGE_SIZE = 400;
+
+async function request<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+  const method = init.method ?? 'GET';
+  if (MOCK) {
+    const { mockRequest } = await import('./mock/server');
+    return mockRequest(method, path, init.body) as Promise<T>;
+  }
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (init.body !== undefined) headers['Content-Type'] = 'application/json';
+  // Every state-changing request carries this header; the backend rejects cross-site posts without it.
+  if (method !== 'GET') headers['X-SeeAgents'] = '1';
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method,
+      headers,
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+    });
+  } catch (e) {
+    throw new ApiError(0, e instanceof Error ? e.message : 'network error');
+  }
+  const text = await res.text();
+  let parsed: unknown;
+  try {
+    parsed = text ? JSON.parse(text) : undefined;
+  } catch {
+    parsed = undefined;
+  }
+  if (!res.ok) {
+    const msg = (parsed as { error?: string } | undefined)?.error ?? `HTTP ${res.status}`;
+    throw new ApiError(res.status, msg);
+  }
+  return parsed as T;
+}
+
+const enc = encodeURIComponent;
+const post = <T>(path: string, body?: unknown) => request<T>(path, { method: 'POST', body });
+
+/** Set once the paged events route is known to be missing (older backend). */
+let eventsRouteMissing = false;
+
+export const api = {
+  // ── workspace ──
+  getBoard: () => request<BoardSnapshot>('/api/board'),
+  getSubagent: (provider: BoardProvider, id: string, agentId: string) =>
+    request<SubagentDetail>(`/api/sessions/${enc(provider)}/${enc(id)}/subagents/${enc(agentId)}`),
+  /**
+   * Newest page of events, or the page before `before` (a ChatEvent offset).
+   * Falls back to the legacy message-only detail route when the paged route does not exist.
+   */
+  async getSessionEvents(provider: BoardProvider, id: string, before?: number): Promise<SessionEvents> {
+    const base = `/api/sessions/${enc(provider)}/${enc(id)}`;
+    let missing: ApiError | null = null;
+    if (!eventsRouteMissing) {
+      try {
+        const q = before === undefined ? '' : `&before=${before}`;
+        return await request<SessionEvents>(`${base}/events?limit=${PAGE_SIZE}${q}`);
+      } catch (e) {
+        if (!(e instanceof ApiError) || (e.status !== 404 && e.status !== 405)) throw e;
+        missing = e;
+      }
+    }
+    if (before !== undefined) return { events: [], has_older: false, partial: true };
+    const detail = await request<SessionDetail>(base);
+    // The session exists but the paged route answered 404: the route itself is missing.
+    if (missing) eventsRouteMissing = true;
+    return {
+      events: detail.messages.map((m, i) => ({
+        offset: i,
+        index: 0,
+        kind: m.role,
+        text: m.text,
+        file: '',
+        failed: false,
+        timestamp: m.timestamp ?? '',
+      })),
+      has_older: false,
+      active_run: detail.active_run,
+      partial: true,
+    };
+  },
+  sendPrompt: (payload: { provider: BoardProvider; session_id: string; cwd?: string | null; prompt: string }) =>
+    post<SendSessionPromptResp>('/api/sessions/send', {
+      ...payload,
+      resume_id: payload.session_id,
+      auto_send: true,
+    }),
+  stopRun: (provider: BoardProvider, sessionId: string) =>
+    post<{ ok: boolean; stopped: boolean }>('/api/sessions/stop', { provider, session_id: sessionId }),
+  newSession: (payload: { provider: BoardProvider; cwd?: string | null; prompt: string }) =>
+    post<{ ok: boolean; provider: ProviderKind; cwd: string; hint: string | null }>(
+      '/api/sessions/new',
+      payload,
+    ),
+  focusWindow: (provider: BoardProvider, id: string) =>
+    post<FocusResp>('/api/sessions/focus', { provider, id }),
+
+  // ── settings / meta ──
+  getSettings: () => request<Settings>('/api/settings'),
+  patchSettings: (patch: DeepPartial<Settings>) =>
+    request<Settings>('/api/settings', { method: 'PATCH', body: patch }),
+  getMeta: () => request<Meta>('/api/meta'),
+
+  // ── accounts ──
+  getDashboard: (lang: Lang) => request<DashboardResponse>(`/api/dashboard?lang=${enc(lang)}`),
+  refreshAll: (lang: Lang) => post<DashboardResponse>(`/api/refresh?lang=${enc(lang)}`),
+  refreshOne: (id: string, lang: Lang) =>
+    post<DashboardResponse>(`/api/accounts/${enc(id)}/refresh?lang=${enc(lang)}`),
+  discoverLocal: (lang: Lang, includeKeychain: boolean) =>
+    post<{ added: number; updated: number; dashboard: DashboardResponse }>(
+      `/api/discover?lang=${enc(lang)}`,
+      { include_keychain: includeKeychain, lang },
+    ),
+  createManualAccount: (payload: {
+    provider: ProviderKind;
+    label: string;
+    plan?: string;
+    billing: BillingInfo;
+    manual_banked_resets: BankedResetCredit[];
+  }) => post<{ id: string }>('/api/accounts', payload),
+  patchAccount: (id: string, payload: { label?: string; plan?: string; enabled?: boolean }) =>
+    request<void>(`/api/accounts/${enc(id)}`, { method: 'PATCH', body: payload }),
+  deleteAccount: (id: string) => request<void>(`/api/accounts/${enc(id)}`, { method: 'DELETE' }),
+  refreshNews: () => post<NewsSnapshot>('/api/news/refresh'),
+  startOAuth: (provider: ProviderKind, label?: string) =>
+    post<OAuthSessionView>('/api/oauth/start', { provider, label: label?.trim() || null }),
+  pollOAuth: (id: string) => request<OAuthSessionView>(`/api/oauth/sessions/${enc(id)}`),
+  submitOAuthCode: (id: string, code: string) =>
+    post<{ account_id: string; label: string }>(`/api/oauth/sessions/${enc(id)}/code`, { code }),
+  openOAuthInBrowser: (id: string) =>
+    post<{ ok: boolean }>(`/api/oauth/sessions/${enc(id)}/open`, { browser: 'default' }),
+
+  // ── updates / app ──
+  checkUpdates: () => request<UpdateStatus>('/api/update/check?force=1'),
+  /** Not in the v1 contract yet; the desktop shell may add it. Callers must tolerate failure. */
+  quitApp: () => post<{ ok: boolean }>('/api/app/quit'),
+};

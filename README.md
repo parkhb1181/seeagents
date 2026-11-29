@@ -92,6 +92,21 @@ Releases (tags, updater signing key, code signing): [docs/RELEASE.md](docs/RELEA
 `seeagents cook` (which account to use next), `seeagents status`, `seeagents refresh`, `seeagents --mcp`
 (stdio MCP server for Claude Desktop and other MCP clients), `seeagents version`.
 
+## Code signing policy
+
+Release binaries are built from this repository by GitHub Actions only (`.github/workflows/release.yml`); nothing
+is built or signed on a personal machine. Every release is approved by hand before it is signed and published.
+
+- Committers and reviewers: [parkhb1181](https://github.com/parkhb1181)
+- Approvers: [parkhb1181](https://github.com/parkhb1181)
+
+Privacy: this program will not transfer any information to other networked systems unless specifically requested
+by the user or the person installing or operating it. The requests it makes when you use those features (quota
+checks with the accounts you connect, optional reset news, update checks) are listed in [PRIVACY.md](PRIVACY.md).
+
+Windows code signing through the SignPath Foundation open-source program is being applied for; until it is in
+place the installers are unsigned (see the release notes for the SmartScreen / Gatekeeper prompts).
+
 ## Credits and license
 
 MIT. SeeAgents started from [nocap](https://github.com/hyukkyulee-samwon/nocap) (MIT) and ports the status and

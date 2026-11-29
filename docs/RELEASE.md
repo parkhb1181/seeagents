@@ -94,6 +94,27 @@ and add its credentials as secrets in the workflow's `env`. Tauri signs the app 
 
 Code signing is separate from the updater signature in section 1; the updater signature is always required.
 
+**Windows through SignPath Foundation (free for open source).** Apply at <https://signpath.org/apply>. Conditions
+(<https://signpath.org/terms>): OSI license (MIT), no proprietary parts, already released, actively maintained,
+MFA for every team member on SignPath and GitHub, manual approval of every signing request, and a
+"Code signing policy" section on the project page (README — already there). After approval:
+
+1. In SignPath, add the predefined **GitHub.com** trusted build system and link it to the project; create a
+   signing policy and an artifact configuration whose root is `<zip-file>` containing `<authenticode-sign>` for
+   `*-setup.exe` and `*.msi`. Add the API token as the `SIGNPATH_API_TOKEN` secret.
+2. In the release workflow, after the Windows build: upload the two installers with `actions/upload-artifact@v4+`,
+   run `signpath/github-action-submit-signing-request@v3` (`organization-id`, `project-slug`,
+   `signing-policy-slug`, `github-artifact-id`, `wait-for-completion: true`, `output-artifact-directory`).
+   SignPath only signs artifacts that a GitHub-hosted runner uploaded (origin verification).
+3. **Re-sign for the updater.** Authenticode changes the installer bytes, so the `.sig` files from the build no
+   longer match: run `npx tauri signer sign` (with `TAURI_SIGNING_PRIVATE_KEY` / `_PASSWORD`) on each signed
+   installer, put the new signatures into `latest.json`, and upload the signed installers, `.sig` files and
+   `latest.json` to the draft release (replacing the unsigned ones) before publishing it.
+4. Add to the README's code signing policy: "Free code signing provided by [SignPath.io](https://about.signpath.io),
+   certificate by [SignPath Foundation](https://signpath.org)".
+
+SignPath does not document macOS signing for open-source projects; macOS still needs an Apple Developer ID.
+
 ## 5. Checks before tagging
 
 ```bash

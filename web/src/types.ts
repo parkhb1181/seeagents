@@ -303,3 +303,26 @@ export interface UpdateStatus {
 }
 
 export * from './board-types';
+
+// ── phone access (GET /api/remote, POST /api/remote/pair) ──
+export interface PhoneDevice {
+  id: string;
+  name: string;
+  paired_at: string;
+  last_seen: string | null;
+}
+
+export interface RemoteStatus {
+  enabled: boolean;
+  address: string | null;
+  offer_expires_at: string | null;
+  devices: PhoneDevice[];
+  max_devices: number;
+}
+
+export interface PairingOffer {
+  url: string;
+  qr_svg: string;
+  address: string;
+  expires_at: string;
+}

@@ -20,6 +20,9 @@ SeeAgents never writes to, moves or deletes any of these files.
 - Usage/quota requests to each connected provider's official endpoint (Anthropic, OpenAI, Google), authenticated
   with your own login. Nothing else is attached.
 - Optional public reset-news requests (codex-reset.com, public community feeds) without any personal data.
+- Update checks (desktop app, when "Automatic updates" is on): a request for
+  `github.com/parkhb1181/seeagents/releases/latest/download/latest.json`, and the installer download when you
+  choose to update. Nothing about you or your sessions is attached.
 - No analytics or telemetry unless you turn on "Send anonymous usage statistics" (off by default).
 
 Conversation content, prompts, file contents, tokens, emails and file paths are **never** sent anywhere.

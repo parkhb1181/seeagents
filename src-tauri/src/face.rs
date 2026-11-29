@@ -2,6 +2,9 @@
 //! (`seeagents-brand/seeagents-tray-states.svg`, and `seeagents-mark-small.svg` for
 //! sizes up to 24 px) and rasterized at the tray's pixel size.
 
+// macOS shows the monochrome menu-bar template instead of the coloured faces.
+#![cfg_attr(target_os = "macos", allow(dead_code))]
+
 use resvg::{tiny_skia, usvg};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -41,6 +41,7 @@ pub fn open_url_in_browser(url: &str, browser: &str) -> Result<(), String> {
 
 /// URL scheme that brings a known desktop app to the front on platforms
 /// without `open -a <App>`.
+#[cfg_attr(target_os = "macos", allow(dead_code))] // macOS uses `open -a`
 fn app_scheme(app: &str) -> Option<&'static str> {
     match app.to_ascii_lowercase().as_str() {
         "claude" => Some("claude://"),

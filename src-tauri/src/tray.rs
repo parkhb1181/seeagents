@@ -97,11 +97,15 @@ pub fn create(app: &AppHandle, lang: Lang) -> tauri::Result<TrayIcon> {
             }
         });
     if let Some(image) = face_image(Face::Idle, scale_factor(app)) {
-        builder = builder.icon(image);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        builder = builder.icon_as_template(true);
+        // macOS draws the menu-bar icon as a template (the system tints it).
+        #[cfg(target_os = "macos")]
+        {
+            builder = builder.icon_templated(image);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            builder = builder.icon(image);
+        }
     }
     builder.build(app)
 }
@@ -133,12 +137,12 @@ fn tray(app: &AppHandle) -> Option<TrayIcon> {
 
 pub fn set_face(app: &AppHandle, face: Face, scale: f64) {
     if let (Some(tray), Some(image)) = (tray(app), face_image(face, scale)) {
-        if let Err(error) = tray.set_icon(Some(image)) {
-            tracing::warn!(%error, "could not update the tray icon");
-        }
         #[cfg(target_os = "macos")]
-        {
-            let _ = tray.set_icon_as_template(true);
+        let result = tray.set_icon_templated(Some(image));
+        #[cfg(not(target_os = "macos"))]
+        let result = tray.set_icon(Some(image));
+        if let Err(error) = result {
+            tracing::warn!(%error, "could not update the tray icon");
         }
     }
 }

@@ -1,4 +1,9 @@
 import type {
+  Artifact,
+  Extension,
+  Schedule,
+  ScheduleInput,
+  SearchPage,
   BankedResetCredit,
   BillingInfo,
   BoardProvider,
@@ -101,6 +106,18 @@ export const api = {
   getBoard: () => request<BoardSnapshot>('/api/board'),
   /** Past sessions of any age, newest first, matching every word of `q`. */
   getHistory: (q: string, limit = 60) => request<HistoryPage>(`/api/history?q=${enc(q)}&limit=${limit}`),
+  // ── library: search, artifacts, skills and plugins, schedules ──
+  search: (q: string, limit = 40) => request<SearchPage>(`/api/search?q=${enc(q)}&limit=${limit}`),
+  getArtifacts: (days = 14) => request<Artifact[]>(`/api/artifacts?days=${days}`),
+  getExtensions: () => request<Extension[]>('/api/extensions'),
+  openFile: (path: string, reveal = false) => post<{ ok: boolean }>('/api/files/open', { path, reveal }),
+  getSchedules: () => request<Schedule[]>('/api/schedules'),
+  createSchedule: (input: ScheduleInput) => post<Schedule>('/api/schedules', input),
+  updateSchedule: (id: string, input: ScheduleInput) =>
+    request<Schedule>(`/api/schedules/${enc(id)}`, { method: 'PUT', body: input }),
+  deleteSchedule: (id: string) => request<{ ok: boolean }>(`/api/schedules/${enc(id)}`, { method: 'DELETE' }),
+  setScheduleEnabled: (id: string, enabled: boolean) => post<Schedule>(`/api/schedules/${enc(id)}/enabled`, { enabled }),
+  runSchedule: (id: string) => post<Schedule>(`/api/schedules/${enc(id)}/run`),
   getSubagent: (provider: BoardProvider, id: string, agentId: string) =>
     request<SubagentDetail>(`/api/sessions/${enc(provider)}/${enc(id)}/subagents/${enc(agentId)}`),
   /**
@@ -218,8 +235,9 @@ export const api = {
   setRelay: (url: string | null) => request<RemoteStatus>('/api/remote/relay', { method: 'PUT', body: { url } }),
   // ── permission requests answered from SeeAgents (docs/MOBILE.md stage 4) ──
   getApprovals: () => request<Approval[]>('/api/approvals'),
-  answerApproval: (id: string, decision: 'allow' | 'deny') =>
-    post<{ ok: boolean }>(`/api/approvals/${enc(id)}`, { decision }),
+  /** `answers` (question text → chosen label, several joined by ", ") answers a question. */
+  answerApproval: (id: string, decision: 'allow' | 'deny', answers?: Record<string, string>) =>
+    post<{ ok: boolean }>(`/api/approvals/${enc(id)}`, answers ? { decision, answers } : { decision }),
 
   // ── updates / app ──
   checkUpdates: () => request<UpdateStatus>('/api/update/check?force=1'),

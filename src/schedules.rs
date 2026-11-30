@@ -1,0 +1,586 @@
+//! Scheduled sessions ("예약됨"): start a new Claude Code / Codex session with a saved
+//! prompt once, every day, on chosen weekdays, or every few hours.
+//!
+//! Stored in `<data dir>/schedules.json` (0600). A ticker checks every 30 seconds; a
+//! schedule missed while the computer slept runs once when it wakes, never repeatedly.
+//! Loopback only: none of these routes is on the phone allow-list.
+
+use crate::models::ProviderKind;
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveTime, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
+
+const FILE: &str = "schedules.json";
+const MAX_SCHEDULES: usize = 50;
+const MAX_PROMPT: usize = 20_000;
+pub const TICK: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum When {
+    /// One time, at this moment.
+    Once { at: DateTime<Utc> },
+    /// Every day at `time` (local `HH:MM`).
+    Daily { time: String },
+    /// On these weekdays (0 = Monday … 6 = Sunday) at `time` (local `HH:MM`).
+    Weekly { days: Vec<u8>, time: String },
+    /// Every `hours` hours, counted from the last run (or from creation).
+    Interval { hours: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Schedule {
+    pub id: String,
+    pub name: String,
+    pub provider: ProviderKind,
+    pub cwd: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    pub when: When,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub last_run: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub runs: u32,
+}
+
+/// A schedule as the UI sees it: with its next run.
+#[derive(Debug, Clone, Serialize)]
+pub struct ScheduleView {
+    #[serde(flatten)]
+    pub schedule: Schedule,
+    pub next_run: Option<DateTime<Utc>>,
+}
+
+/// Fields a person sets (create and update).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ScheduleInput {
+    pub name: String,
+    pub provider: ProviderKind,
+    pub cwd: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    pub when: When,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn parse_time(s: &str) -> Option<NaiveTime> {
+    NaiveTime::parse_from_str(s.trim(), "%H:%M").ok()
+}
+
+/// Whether the timing is well formed.
+fn when_ok(when: &When) -> Result<(), String> {
+    match when {
+        When::Once { .. } => Ok(()),
+        When::Daily { time } => parse_time(time).map(|_| ()).ok_or("bad_time".into()),
+        When::Weekly { days, time } => {
+            if days.is_empty() || days.iter().any(|d| *d > 6) {
+                return Err("bad_days".into());
+            }
+            parse_time(time).map(|_| ()).ok_or("bad_time".into())
+        }
+        When::Interval { hours } => {
+            if (1..=168).contains(hours) {
+                Ok(())
+            } else {
+                Err("bad_interval".into())
+            }
+        }
+    }
+}
+
+/// The first local `time` on an allowed weekday strictly after `after`.
+fn next_at_time<Tz: TimeZone>(
+    tz: &Tz,
+    after: DateTime<Utc>,
+    time: NaiveTime,
+    days: Option<&[u8]>,
+) -> Option<DateTime<Utc>> {
+    let local = after.with_timezone(tz);
+    for offset in 0..=8 {
+        let date = local.date_naive() + ChronoDuration::days(offset);
+        if let Some(days) = days
+            && !days.contains(&(date.weekday().num_days_from_monday() as u8))
+        {
+            continue;
+        }
+        let Some(candidate) = tz.from_local_datetime(&date.and_time(time)).earliest() else {
+            continue; // a time skipped by a DST change
+        };
+        let candidate = candidate.with_timezone(&Utc);
+        if candidate > after {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// When `s` runs next, counted from its last run (or creation); `None` when it never
+/// will (a one-time schedule that already ran).
+fn next_run_in<Tz: TimeZone>(tz: &Tz, s: &Schedule) -> Option<DateTime<Utc>> {
+    let from = s.last_run.unwrap_or(s.created_at);
+    match &s.when {
+        When::Once { at } => s.last_run.is_none().then_some(*at),
+        When::Daily { time } => next_at_time(tz, from, parse_time(time)?, None),
+        When::Weekly { days, time } => next_at_time(tz, from, parse_time(time)?, Some(days)),
+        When::Interval { hours } => Some(from + ChronoDuration::hours(i64::from(*hours))),
+    }
+}
+
+pub fn next_run(s: &Schedule) -> Option<DateTime<Utc>> {
+    next_run_in(&Local, s)
+}
+
+struct Store {
+    file: PathBuf,
+    list: Mutex<Vec<Schedule>>,
+}
+
+fn store() -> &'static OnceLock<Store> {
+    static S: OnceLock<Store> = OnceLock::new();
+    &S
+}
+
+/// Load `<data_dir>/schedules.json` (once per process).
+pub fn init(data_dir: &Path) {
+    let file = data_dir.join(FILE);
+    let list: Vec<Schedule> = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let _ = store().set(Store {
+        file,
+        list: Mutex::new(list),
+    });
+}
+
+fn persist(file: &Path, list: &[Schedule]) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+    let tmp = file.with_extension("json.tmp");
+    {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp, file).map_err(|e| e.to_string())
+}
+
+fn with<T>(f: impl FnOnce(&mut Vec<Schedule>) -> Result<T, String>) -> Result<T, String> {
+    let s = store().get().ok_or("not_ready")?;
+    let mut list = s.list.lock().map_err(|_| "poisoned")?;
+    let before = list.clone();
+    let out = f(&mut list)?;
+    if *list != before {
+        persist(&s.file, &list)?;
+    }
+    Ok(out)
+}
+
+fn view(s: &Schedule) -> ScheduleView {
+    ScheduleView {
+        next_run: if s.enabled { next_run(s) } else { None },
+        schedule: s.clone(),
+    }
+}
+
+pub fn list() -> Vec<ScheduleView> {
+    store()
+        .get()
+        .and_then(|s| s.list.lock().ok().map(|l| l.iter().map(view).collect()))
+        .unwrap_or_default()
+}
+
+fn validate(input: &ScheduleInput) -> Result<(), String> {
+    if !matches!(input.provider, ProviderKind::Claude | ProviderKind::Codex) {
+        return Err("bad_provider".into());
+    }
+    let prompt = input.prompt.trim();
+    if prompt.is_empty() || prompt.chars().count() > MAX_PROMPT {
+        return Err("bad_prompt".into());
+    }
+    if input.name.trim().is_empty() || input.name.chars().count() > 120 {
+        return Err("bad_name".into());
+    }
+    let cwd = input.cwd.trim();
+    if cwd.is_empty() || !Path::new(&crate::sessions::expand_dir(cwd)).is_dir() {
+        return Err("bad_folder".into());
+    }
+    when_ok(&input.when)
+}
+
+pub fn create(input: ScheduleInput) -> Result<ScheduleView, String> {
+    validate(&input)?;
+    with(|list| {
+        if list.len() >= MAX_SCHEDULES {
+            return Err("too_many".into());
+        }
+        let s = Schedule {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: input.name.trim().to_owned(),
+            provider: input.provider,
+            cwd: crate::sessions::expand_dir(input.cwd.trim()),
+            prompt: input.prompt.trim().to_owned(),
+            model: input.model.filter(|m| !m.trim().is_empty()),
+            effort: input.effort.filter(|e| !e.trim().is_empty()),
+            when: input.when,
+            enabled: input.enabled,
+            created_at: Utc::now(),
+            last_run: None,
+            last_error: None,
+            runs: 0,
+        };
+        list.push(s.clone());
+        Ok(view(&s))
+    })
+}
+
+pub fn update(id: &str, input: ScheduleInput) -> Result<ScheduleView, String> {
+    validate(&input)?;
+    with(|list| {
+        let s = list.iter_mut().find(|s| s.id == id).ok_or("not_found")?;
+        let timing_changed = s.when != input.when;
+        s.name = input.name.trim().to_owned();
+        s.provider = input.provider;
+        s.cwd = crate::sessions::expand_dir(input.cwd.trim());
+        s.prompt = input.prompt.trim().to_owned();
+        s.model = input.model.filter(|m| !m.trim().is_empty());
+        s.effort = input.effort.filter(|e| !e.trim().is_empty());
+        s.when = input.when;
+        s.enabled = input.enabled;
+        if timing_changed {
+            // A new timing counts from now: editing must not fire it immediately.
+            s.created_at = Utc::now();
+            s.last_run = None;
+        }
+        Ok(view(s))
+    })
+}
+
+pub fn set_enabled(id: &str, enabled: bool) -> Result<ScheduleView, String> {
+    with(|list| {
+        let s = list.iter_mut().find(|s| s.id == id).ok_or("not_found")?;
+        if enabled && !s.enabled {
+            // Turning it back on does not catch up on runs missed while it was off.
+            s.created_at = Utc::now();
+            if !matches!(s.when, When::Once { .. }) {
+                s.last_run = None;
+            }
+        }
+        s.enabled = enabled;
+        Ok(view(s))
+    })
+}
+
+pub fn delete(id: &str) -> Result<(), String> {
+    with(|list| {
+        let before = list.len();
+        list.retain(|s| s.id != id);
+        if list.len() == before {
+            Err("not_found".into())
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// Mark `id` as run now (so it is not started twice) and return what to start.
+fn claim(id: &str, now: DateTime<Utc>) -> Result<Schedule, String> {
+    with(|list| {
+        let s = list.iter_mut().find(|s| s.id == id).ok_or("not_found")?;
+        s.last_run = Some(now);
+        s.runs = s.runs.saturating_add(1);
+        s.last_error = None;
+        if matches!(s.when, When::Once { .. }) {
+            s.enabled = false;
+        }
+        Ok(s.clone())
+    })
+}
+
+fn record_error(id: &str, error: String) {
+    let _ = with(|list| {
+        if let Some(s) = list.iter_mut().find(|s| s.id == id) {
+            s.last_error = Some(error.chars().take(300).collect());
+        }
+        Ok(())
+    });
+}
+
+async fn start(s: Schedule) {
+    let req = crate::sessions::StartNewSessionReq {
+        provider: s.provider,
+        cwd: Some(s.cwd.clone()),
+        prompt: s.prompt.clone(),
+        model: s.model.clone(),
+        effort: s.effort.clone(),
+        fast: None,
+    };
+    match crate::sessions::start_new_session(req).await {
+        Ok(_) => tracing::info!(schedule = %s.name, "scheduled session started"),
+        Err(e) => {
+            tracing::warn!(schedule = %s.name, error = %e, "scheduled session failed");
+            record_error(&s.id, e);
+        }
+    }
+}
+
+/// Start `id` now, whatever its timing.
+pub async fn run_now(id: &str) -> Result<ScheduleView, String> {
+    let s = claim(id, Utc::now())?;
+    start(s.clone()).await;
+    Ok(list()
+        .into_iter()
+        .find(|v| v.schedule.id == s.id)
+        .unwrap_or_else(|| view(&s)))
+}
+
+/// Ids due at `now`.
+fn due(list: &[Schedule], now: DateTime<Utc>) -> Vec<String> {
+    list.iter()
+        .filter(|s| s.enabled && next_run(s).is_some_and(|n| n <= now))
+        .map(|s| s.id.clone())
+        .collect()
+}
+
+/// Start every due schedule (called by the ticker).
+pub async fn tick() {
+    let now = Utc::now();
+    let ids = store()
+        .get()
+        .and_then(|s| s.list.lock().ok().map(|l| due(&l, now)))
+        .unwrap_or_default();
+    for id in ids {
+        if let Ok(s) = claim(&id, now) {
+            start(s).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::FixedOffset;
+
+    fn sched(when: When, created: DateTime<Utc>) -> Schedule {
+        Schedule {
+            id: "s".into(),
+            name: "n".into(),
+            provider: ProviderKind::Claude,
+            cwd: "/tmp".into(),
+            prompt: "p".into(),
+            model: None,
+            effort: None,
+            when,
+            enabled: true,
+            created_at: created,
+            last_run: None,
+            last_error: None,
+            runs: 0,
+        }
+    }
+
+    fn utc(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn next_runs_follow_local_time() {
+        let seoul = FixedOffset::east_opt(9 * 3600).unwrap();
+        // Created Monday 2026-11-30 10:00 in Seoul (01:00 UTC).
+        let created = utc("2026-11-30T01:00:00Z");
+        let daily = sched(
+            When::Daily {
+                time: "09:00".into(),
+            },
+            created,
+        );
+        assert_eq!(
+            next_run_in(&seoul, &daily),
+            Some(utc("2026-12-01T00:00:00Z")),
+            "tomorrow 09:00 KST"
+        );
+        let later_today = sched(
+            When::Daily {
+                time: "18:30".into(),
+            },
+            created,
+        );
+        assert_eq!(
+            next_run_in(&seoul, &later_today),
+            Some(utc("2026-11-30T09:30:00Z"))
+        );
+        // Weekly on Wednesday (2) and Friday (4).
+        let weekly = sched(
+            When::Weekly {
+                days: vec![2, 4],
+                time: "08:00".into(),
+            },
+            created,
+        );
+        assert_eq!(
+            next_run_in(&seoul, &weekly),
+            Some(utc("2026-12-01T23:00:00Z")),
+            "Wed 08:00 KST"
+        );
+        let interval = sched(When::Interval { hours: 6 }, created);
+        assert_eq!(
+            next_run_in(&seoul, &interval),
+            Some(utc("2026-11-30T07:00:00Z"))
+        );
+        let mut once = sched(
+            When::Once {
+                at: utc("2026-12-24T00:00:00Z"),
+            },
+            created,
+        );
+        assert_eq!(
+            next_run_in(&seoul, &once),
+            Some(utc("2026-12-24T00:00:00Z"))
+        );
+        once.last_run = Some(utc("2026-12-24T00:00:10Z"));
+        assert_eq!(
+            next_run_in(&seoul, &once),
+            None,
+            "a one-time schedule runs once"
+        );
+    }
+
+    #[test]
+    fn a_missed_run_fires_once_not_repeatedly() {
+        let created = utc("2026-11-01T00:00:00Z");
+        let mut s = sched(When::Interval { hours: 1 }, created);
+        let now = utc("2026-11-03T00:00:00Z"); // two days asleep
+        assert_eq!(due(std::slice::from_ref(&s), now), vec!["s".to_string()]);
+        s.last_run = Some(now);
+        assert!(due(std::slice::from_ref(&s), now).is_empty());
+        s.enabled = false;
+        assert!(due(std::slice::from_ref(&s), now + ChronoDuration::hours(5)).is_empty());
+    }
+
+    #[test]
+    fn timings_are_checked() {
+        assert!(
+            when_ok(&When::Daily {
+                time: "25:00".into()
+            })
+            .is_err()
+        );
+        assert!(
+            when_ok(&When::Weekly {
+                days: vec![],
+                time: "09:00".into()
+            })
+            .is_err()
+        );
+        assert!(
+            when_ok(&When::Weekly {
+                days: vec![7],
+                time: "09:00".into()
+            })
+            .is_err()
+        );
+        assert!(when_ok(&When::Interval { hours: 0 }).is_err());
+        assert!(when_ok(&When::Interval { hours: 200 }).is_err());
+        assert!(
+            when_ok(&When::Daily {
+                time: "07:05".into()
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn create_edit_and_persist() {
+        let dir = std::env::temp_dir().join(format!("seeagents-sched-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        init(&dir);
+        let input = |name: &str, when: When| ScheduleInput {
+            name: name.into(),
+            provider: ProviderKind::Claude,
+            cwd: dir.display().to_string(),
+            prompt: "Summarize yesterday's commits".into(),
+            model: None,
+            effort: None,
+            when,
+            enabled: true,
+        };
+        assert_eq!(
+            create(ScheduleInput {
+                prompt: " ".into(),
+                ..input("x", When::Interval { hours: 2 })
+            })
+            .unwrap_err(),
+            "bad_prompt"
+        );
+        assert_eq!(
+            create(ScheduleInput {
+                cwd: "/no/such/folder".into(),
+                ..input("x", When::Interval { hours: 2 })
+            })
+            .unwrap_err(),
+            "bad_folder"
+        );
+        let v = create(input(
+            "morning",
+            When::Daily {
+                time: "09:00".into(),
+            },
+        ))
+        .unwrap();
+        assert!(v.next_run.is_some());
+        let id = v.schedule.id.clone();
+        let off = set_enabled(&id, false).unwrap();
+        assert!(off.next_run.is_none());
+        update(
+            &id,
+            input(
+                "evening",
+                When::Daily {
+                    time: "21:00".into(),
+                },
+            ),
+        )
+        .unwrap();
+        let saved: Vec<Schedule> =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(FILE)).unwrap()).unwrap();
+        let mine = saved.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(mine.name, "evening");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        delete(&id).unwrap();
+        assert!(list().iter().all(|v| v.schedule.id != id));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

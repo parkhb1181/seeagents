@@ -3,7 +3,7 @@ import { api, ApiError } from '../api';
 import { useT } from '../i18n';
 import { enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe } from '../lib/phone';
 import { useData } from '../state/app';
-import type { Approval } from '../types';
+import type { Approval, ApprovalQuestion } from '../types';
 import { Mark, StateCard } from './ui';
 
 /** Fired whenever the desktop says something changed (board, approvals). */
@@ -187,12 +187,12 @@ export function ApprovalsBar() {
   if (list.length === 0) return null;
   // An answer that does not reach the computer must not look sent: the card stays and
   // says so. One quiet retry covers a dropped request on a flaky mobile network.
-  const answer = (id: string, decision: 'allow' | 'deny') => {
+  const answer = (id: string, decision: 'allow' | 'deny', answers?: Record<string, string>) => {
     setBusy(id);
     setFailed(null);
     // 404: already answered (a retry after a lost reply) or expired — nothing left to send.
     const send = () =>
-      api.answerApproval(id, decision).then(
+      api.answerApproval(id, decision, answers).then(
         () => undefined,
         (e: unknown) => {
           if (e instanceof ApiError && e.status === 404) return;
@@ -214,25 +214,104 @@ export function ApprovalsBar() {
           <div className="approval-text">
             <span className="approval-title">
               {a.project ? `${a.project} · ` : ''}
-              {t('approvals.wants', { tool: a.tool })}
+              {a.questions ? t('approvals.asks') : t('approvals.wants', { tool: a.tool })}
             </span>
-            <pre className="approval-detail">{a.detail}</pre>
+            {!a.questions && <pre className="approval-detail">{a.detail}</pre>}
             {failed === a.id && (
               <span className="approval-error" role="alert">
                 {t('approvals.failed')}
               </span>
             )}
           </div>
-          <div className="approval-actions">
-            <button type="button" className="btn btn-danger-quiet" disabled={busy === a.id} onClick={() => answer(a.id, 'deny')}>
-              {t('approvals.deny')}
-            </button>
-            <button type="button" className="btn btn-primary" disabled={busy === a.id} onClick={() => answer(a.id, 'allow')}>
-              {t('approvals.allow')}
-            </button>
-          </div>
+          {a.questions ? (
+            <QuestionForm
+              questions={a.questions}
+              busy={busy === a.id}
+              onSend={(answers) => answer(a.id, 'allow', answers)}
+              onSkip={() => answer(a.id, 'deny')}
+            />
+          ) : (
+            <div className="approval-actions">
+              <button type="button" className="btn btn-danger-quiet" disabled={busy === a.id} onClick={() => answer(a.id, 'deny')}>
+                {t('approvals.deny')}
+              </button>
+              <button type="button" className="btn btn-primary" disabled={busy === a.id} onClick={() => answer(a.id, 'allow')}>
+                {t('approvals.allow')}
+              </button>
+            </div>
+          )}
         </div>
       ))}
     </section>
+  );
+}
+
+/** Choices of an agent's question as buttons; sends once every question has a pick. */
+function QuestionForm({
+  questions,
+  busy,
+  onSend,
+  onSkip,
+}: {
+  questions: ApprovalQuestion[];
+  busy: boolean;
+  onSend: (answers: Record<string, string>) => void;
+  onSkip: () => void;
+}) {
+  const { t } = useT();
+  const [picked, setPicked] = useState<Record<string, string[]>>({});
+  const toggle = (q: ApprovalQuestion, label: string) =>
+    setPicked((p) => {
+      const now = p[q.question] ?? [];
+      const next = q.multiSelect ? (now.includes(label) ? now.filter((l) => l !== label) : [...now, label]) : [label];
+      return { ...p, [q.question]: next };
+    });
+  const complete = questions.every((q) => (picked[q.question] ?? []).length > 0);
+  const send = () => {
+    const answers: Record<string, string> = {};
+    for (const q of questions) {
+      // Keep the choices' own order for multi-select answers.
+      answers[q.question] = q.options
+        .map((o) => o.label)
+        .filter((l) => picked[q.question]?.includes(l))
+        .join(', ');
+    }
+    onSend(answers);
+  };
+  return (
+    <div className="question-form">
+      {questions.map((q) => (
+        <fieldset key={q.question} className="question">
+          <legend className="question-text">{q.question}</legend>
+          <div className="question-options">
+            {q.options.map((o) => {
+              const on = (picked[q.question] ?? []).includes(o.label);
+              return (
+                <button
+                  key={o.label}
+                  type="button"
+                  className={`question-option${on ? ' on' : ''}`}
+                  aria-pressed={on}
+                  disabled={busy}
+                  onClick={() => toggle(q, o.label)}
+                >
+                  <span className="question-label">{o.label}</span>
+                  {o.description && <span className="question-desc">{o.description}</span>}
+                </button>
+              );
+            })}
+          </div>
+          {q.multiSelect && <span className="question-hint">{t('approvals.several')}</span>}
+        </fieldset>
+      ))}
+      <div className="approval-actions">
+        <button type="button" className="btn btn-danger-quiet" disabled={busy} onClick={onSkip}>
+          {t('approvals.skip')}
+        </button>
+        <button type="button" className="btn btn-primary" disabled={busy || !complete} onClick={send}>
+          {t('approvals.send')}
+        </button>
+      </div>
+    </div>
   );
 }

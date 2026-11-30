@@ -2187,6 +2187,19 @@ pub async fn stop_session_run(req: StopSessionRunReq) -> StopSessionRunResp {
     }
 }
 
+/// `~` and `~/…` expanded; unlike `expand_user_dir`, a missing folder stays as typed.
+pub fn expand_dir(raw: &str) -> String {
+    let s = raw.trim();
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    if s == "~" {
+        return home.display().to_string();
+    }
+    match s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
+        Some(rest) => home.join(rest).display().to_string(),
+        None => s.to_owned(),
+    }
+}
+
 fn expand_user_dir(raw: Option<&str>) -> PathBuf {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {

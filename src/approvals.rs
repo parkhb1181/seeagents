@@ -6,10 +6,14 @@
 //! returns at once and Claude Code shows its own prompt as usual. When the user is
 //! away, the request is listed for paired phones (and the desktop UI) until someone
 //! answers or it times out; then Claude Code asks in its own window.
+//!
+//! Questions work the same way: a `PreToolUse` hook for `AskUserQuestion` lists the
+//! question with its choices, and the phone's pick goes back as `updatedInput.answers`
+//! (question text → chosen label; several labels joined with ", " for multi-select).
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -32,6 +36,41 @@ pub struct Approval {
     pub detail: String,
     pub project: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// For `AskUserQuestion`: the questions and their choices, to answer with buttons.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<Question>>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Question {
+    pub question: String,
+    pub header: String,
+    pub options: Vec<QuestionOption>,
+    #[serde(rename = "multiSelect")]
+    pub multi_select: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: String,
+}
+
+/// The tool Claude Code uses to ask the user a multiple-choice question.
+pub const ASK_TOOL: &str = "AskUserQuestion";
+
+/// An answer: the decision, plus the chosen labels when it answers a question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    pub decision: Decision,
+    pub answers: Option<BTreeMap<String, String>>,
+}
+
+impl Reply {
+    pub const NONE: Reply = Reply {
+        decision: Decision::None,
+        answers: None,
+    };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,7 +105,7 @@ fn claude() -> String {
 
 struct Pending {
     approval: Approval,
-    answer: Option<oneshot::Sender<Decision>>,
+    answer: Option<oneshot::Sender<Reply>>,
     created: Instant,
 }
 
@@ -77,6 +116,14 @@ fn table() -> &'static Mutex<HashMap<String, Pending>> {
 
 /// One line describing what the tool wants to do.
 fn detail_of(tool: &str, input: &serde_json::Value) -> String {
+    if tool == ASK_TOOL {
+        return questions_of(input)
+            .unwrap_or_default()
+            .iter()
+            .map(|q| q.question.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
     let pick = |k: &str| input.get(k).and_then(|v| v.as_str()).map(str::to_owned);
     // File changes show what would be written, not only where: nobody should approve
     // an edit from a phone without seeing it. (Too long → not offered, see MAX_DETAIL.)
@@ -120,6 +167,61 @@ fn detail_of(tool: &str, input: &serde_json::Value) -> String {
         })
 }
 
+/// The questions of an `AskUserQuestion` call; `None` unless every question has a text
+/// and at least two choices (anything else is left to Claude Code's own window).
+fn questions_of(input: &serde_json::Value) -> Option<Vec<Question>> {
+    let s = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_owned);
+    let list = input.get("questions")?.as_array()?;
+    if list.is_empty() || list.len() > 4 {
+        return None;
+    }
+    list.iter()
+        .map(|q| {
+            let options = q
+                .get("options")?
+                .as_array()?
+                .iter()
+                .map(|o| {
+                    Some(QuestionOption {
+                        label: s(o, "label").filter(|l| !l.trim().is_empty())?,
+                        description: s(o, "description").unwrap_or_default(),
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            (2..=8).contains(&options.len()).then_some(())?;
+            Some(Question {
+                question: s(q, "question").filter(|t| !t.trim().is_empty())?,
+                header: s(q, "header").unwrap_or_default(),
+                options,
+                multi_select: q
+                    .get("multiSelect")
+                    .and_then(|m| m.as_bool())
+                    .unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// Whether `answers` answers every question with its own choices (several, joined by
+/// ", ", only where the question allows it).
+fn answers_fit(questions: &[Question], answers: &BTreeMap<String, String>) -> bool {
+    answers.len() == questions.len()
+        && questions.iter().all(|q| {
+            let Some(picked) = answers.get(&q.question) else {
+                return false;
+            };
+            let labels: Vec<&str> = if q.multi_select {
+                picked.split(", ").collect()
+            } else {
+                vec![picked.as_str()]
+            };
+            !labels.is_empty()
+                && labels
+                    .iter()
+                    .all(|l| q.options.iter().any(|o| o.label == *l))
+        })
+}
+
 fn project_of(cwd: Option<&str>) -> Option<String> {
     cwd.and_then(|c| c.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next())
         .filter(|s| !s.is_empty())
@@ -148,23 +250,34 @@ pub async fn idle_seconds() -> Option<u64> {
 
 /// Handle a hook request: list it and wait for an answer, or return `None` at once
 /// when the user is at the computer (or no phone is paired).
-pub async fn request(req: HookRequest, has_phone: bool) -> (Decision, Option<Approval>) {
+pub async fn request(req: HookRequest, has_phone: bool) -> (Reply, Option<Approval>) {
     if !has_phone {
-        return (Decision::None, None);
+        return (Reply::NONE, None);
     }
     if !req.force_wait {
         let away = idle_seconds()
             .await
             .is_some_and(|s| s >= AWAY_AFTER.as_secs());
         if !away {
-            return (Decision::None, None);
+            return (Reply::NONE, None);
         }
     }
     // The phone shows the whole command. Anything too long to read on a phone is not
     // offered there at all: Claude Code asks in its own window instead.
+    let questions = if req.tool_name == ASK_TOOL {
+        match questions_of(&req.tool_input) {
+            Some(q) => Some(q),
+            None => return (Reply::NONE, None),
+        }
+    } else {
+        None
+    };
     let raw = detail_of(&req.tool_name, &req.tool_input);
-    if raw.chars().count() > MAX_DETAIL {
-        return (Decision::None, None);
+    let long = questions.as_ref().map_or(raw.chars().count(), |q| {
+        serde_json::to_string(q).map_or(usize::MAX, |t| t.chars().count())
+    });
+    if long > MAX_DETAIL * 2 || (questions.is_none() && raw.chars().count() > MAX_DETAIL) {
+        return (Reply::NONE, None);
     }
     let detail = crate::board::redact::redact(&raw);
     let approval = Approval {
@@ -175,6 +288,7 @@ pub async fn request(req: HookRequest, has_phone: bool) -> (Decision, Option<App
         detail,
         project: project_of(req.cwd.as_deref()),
         created_at: chrono::Utc::now(),
+        questions,
     };
     let (tx, rx) = oneshot::channel();
     // Removed from the list however this ends — answered, timed out, or the hook gave up
@@ -191,12 +305,12 @@ pub async fn request(req: HookRequest, has_phone: bool) -> (Decision, Option<App
             },
         );
     }
-    let decision = tokio::time::timeout(MAX_WAIT, rx)
+    let reply = tokio::time::timeout(MAX_WAIT, rx)
         .await
         .ok()
         .and_then(Result::ok)
-        .unwrap_or(Decision::None);
-    (decision, Some(approval))
+        .unwrap_or(Reply::NONE);
+    (reply, Some(approval))
 }
 
 /// Takes a request off the list when its waiter ends.
@@ -220,19 +334,70 @@ pub fn pending() -> Vec<Approval> {
     list
 }
 
-/// Answer one request. `false` when it is unknown or already answered.
-pub fn answer(id: &str, decision: Decision) -> bool {
-    let sender = table()
-        .lock()
-        .ok()
-        .and_then(|mut t| t.get_mut(id).and_then(|p| p.answer.take()));
+/// Answer one request. `false` when it is unknown, already answered, or the answers do
+/// not fit its questions (a question can only be answered with its own choices).
+pub fn answer(id: &str, reply: Reply) -> bool {
+    let sender = table().lock().ok().and_then(|mut t| {
+        let p = t.get_mut(id)?;
+        let fits = match (&p.approval.questions, reply.decision, &reply.answers) {
+            (Some(q), Decision::Allow, Some(a)) => answers_fit(q, a),
+            (Some(_), Decision::Allow, None) => false,
+            (None, _, Some(_)) => false,
+            _ => true,
+        };
+        if fits { p.answer.take() } else { None }
+    });
     match sender {
-        Some(tx) => tx.send(decision).is_ok(),
+        Some(tx) => tx.send(reply).is_ok(),
         None => false,
     }
 }
 
-/// What the hook prints for Claude Code.
+/// What the hook prints for Claude Code: `event` is the hook's `hook_event_name` and
+/// `input` the tool input it received (needed to hand answers back).
+pub fn hook_output_for(event: &str, input: &serde_json::Value, reply: &Reply) -> Option<String> {
+    if event != "PreToolUse" {
+        if let Some(answers) = &reply.answers
+            && reply.decision == Decision::Allow
+        {
+            let mut updated = input.clone();
+            updated["answers"] = serde_json::to_value(answers).ok()?;
+            return Some(
+                serde_json::json!({ "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": { "behavior": "allow", "updatedInput": updated }
+                }})
+                .to_string(),
+            );
+        }
+        return hook_output(reply.decision);
+    }
+    match (reply.decision, &reply.answers) {
+        (Decision::Allow, Some(answers)) => {
+            let mut updated = input.clone();
+            updated["answers"] = serde_json::to_value(answers).ok()?;
+            Some(
+                serde_json::json!({ "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow",
+                    "updatedInput": updated
+                }})
+                .to_string(),
+            )
+        }
+        (Decision::Deny, _) => Some(
+            serde_json::json!({ "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": "The user declined to answer from SeeAgents"
+            }})
+            .to_string(),
+        ),
+        _ => None,
+    }
+}
+
+/// What the hook prints for a `PermissionRequest` decision.
 pub fn hook_output(decision: Decision) -> Option<String> {
     let behavior = match decision {
         Decision::Allow => "allow",
@@ -254,6 +419,117 @@ pub fn hook_output(decision: Decision) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn allow() -> Reply {
+        Reply {
+            decision: Decision::Allow,
+            answers: None,
+        }
+    }
+    fn deny() -> Reply {
+        Reply {
+            decision: Decision::Deny,
+            answers: None,
+        }
+    }
+
+    fn ask_input() -> serde_json::Value {
+        serde_json::json!({ "questions": [
+            { "question": "Which color?", "header": "Color", "multiSelect": false,
+              "options": [{ "label": "Red", "description": "warm" }, { "label": "Blue", "description": "cool" }] },
+            { "question": "Which parts?", "header": "Parts", "multiSelect": true,
+              "options": [{ "label": "A", "description": "" }, { "label": "B", "description": "" }, { "label": "C", "description": "" }] }
+        ]})
+    }
+
+    #[tokio::test]
+    async fn questions_are_answered_only_with_their_own_choices() {
+        let req = HookRequest {
+            provider: "claude".into(),
+            session_id: "q1".into(),
+            tool_name: ASK_TOOL.into(),
+            tool_input: ask_input(),
+            cwd: None,
+            force_wait: true,
+        };
+        let waiting = tokio::spawn(request(req, true));
+        let mut listed = None;
+        for _ in 0..50 {
+            if let Some(a) = pending().into_iter().find(|a| a.session_id == "q1") {
+                listed = Some(a);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let a = listed.expect("listed");
+        let qs = a.questions.clone().expect("questions");
+        assert_eq!(qs.len(), 2);
+        assert!(qs[1].multi_select);
+        assert_eq!(a.detail, "Which color?\nWhich parts?");
+        let with = |pairs: &[(&str, &str)]| Reply {
+            decision: Decision::Allow,
+            answers: Some(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            ),
+        };
+        assert!(!answer(&a.id, allow()), "an allow without answers");
+        assert!(
+            !answer(&a.id, with(&[("Which color?", "Red")])),
+            "every question"
+        );
+        assert!(
+            !answer(
+                &a.id,
+                with(&[("Which color?", "Green"), ("Which parts?", "A")])
+            ),
+            "own choices"
+        );
+        assert!(
+            !answer(
+                &a.id,
+                with(&[("Which color?", "Red, Blue"), ("Which parts?", "A")])
+            ),
+            "one pick"
+        );
+        let good = with(&[("Which color?", "Blue"), ("Which parts?", "A, C")]);
+        assert!(answer(&a.id, good.clone()));
+        let (reply, _) = waiting.await.unwrap();
+        assert_eq!(reply, good);
+        let out: serde_json::Value =
+            serde_json::from_str(&hook_output_for("PreToolUse", &ask_input(), &reply).unwrap())
+                .unwrap();
+        let h = &out["hookSpecificOutput"];
+        assert_eq!(h["hookEventName"], "PreToolUse");
+        assert_eq!(h["permissionDecision"], "allow");
+        assert_eq!(h["updatedInput"]["questions"], ask_input()["questions"]);
+        assert_eq!(h["updatedInput"]["answers"]["Which parts?"], "A, C");
+    }
+
+    #[test]
+    fn odd_questions_and_unanswered_ones_stay_in_the_terminal() {
+        assert!(questions_of(&serde_json::json!({ "questions": [] })).is_none());
+        assert!(
+            questions_of(&serde_json::json!({ "questions": [
+                { "question": "Only one?", "options": [{ "label": "Yes" }] }
+            ]}))
+            .is_none(),
+            "a single choice"
+        );
+        assert!(hook_output_for("PreToolUse", &ask_input(), &Reply::NONE).is_none());
+        let deny: serde_json::Value =
+            serde_json::from_str(&hook_output_for("PreToolUse", &ask_input(), &deny()).unwrap())
+                .unwrap();
+        assert_eq!(deny["hookSpecificOutput"]["permissionDecision"], "deny");
+        // A plain permission request keeps its old shape.
+        let p: serde_json::Value = serde_json::from_str(
+            &hook_output_for("PermissionRequest", &serde_json::Value::Null, &allow()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(p["hookSpecificOutput"]["decision"]["behavior"], "allow");
+    }
 
     #[tokio::test]
     async fn waits_for_an_answer_and_lists_it_meanwhile() {
@@ -280,10 +556,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let id = id.expect("listed");
-        assert!(answer(&id, Decision::Deny));
-        assert!(!answer(&id, Decision::Allow), "only once");
-        let (decision, _) = waiting.await.unwrap();
-        assert_eq!(decision, Decision::Deny);
+        assert!(answer(&id, deny()));
+        assert!(!answer(&id, allow()), "only once");
+        let (reply, _) = waiting.await.unwrap();
+        assert_eq!(reply.decision, Decision::Deny);
         assert!(pending().iter().all(|a| a.id != id));
     }
 
@@ -310,7 +586,7 @@ mod tests {
         waiting.abort();
         let _ = waiting.await;
         assert!(pending().iter().all(|a| a.id != id), "gone with its waiter");
-        assert!(!answer(&id, Decision::Deny));
+        assert!(!answer(&id, deny()));
     }
 
     #[tokio::test]
@@ -323,7 +599,7 @@ mod tests {
             cwd: None,
             force_wait: true,
         };
-        assert_eq!(request(req, false).await.0, Decision::None);
+        assert_eq!(request(req, false).await.0, Reply::NONE);
     }
 
     #[tokio::test]
@@ -336,8 +612,8 @@ mod tests {
             cwd: None,
             force_wait: true,
         };
-        let (decision, listed) = request(req, true).await;
-        assert_eq!(decision, Decision::None);
+        let (reply, listed) = request(req, true).await;
+        assert_eq!(reply, Reply::NONE);
         assert!(listed.is_none());
     }
 

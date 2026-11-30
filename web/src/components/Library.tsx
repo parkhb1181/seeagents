@@ -1,0 +1,741 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  Clock,
+  Copy,
+  ExternalLink,
+  FolderOpen,
+  Pencil,
+  Play,
+  Plug,
+  Plus,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { api } from '../api';
+import { useT, type TKey } from '../i18n';
+import type {
+  Artifact,
+  BoardProvider,
+  Extension,
+  ModelsResp,
+  PaneRef,
+  Schedule,
+  ScheduleInput,
+  ScheduleWhen,
+  SearchHit,
+} from '../types';
+import { Dialog, ProviderMark, Skeleton, StateCard, Switch } from './ui';
+
+export type LibraryView = 'search' | 'artifacts' | 'scheduled' | 'plugins';
+
+const DAY_KEYS = [
+  'library.day.mon',
+  'library.day.tue',
+  'library.day.wed',
+  'library.day.thu',
+  'library.day.fri',
+  'library.day.sat',
+  'library.day.sun',
+] as const;
+
+const ERR_KEYS: Record<string, TKey> = {
+  bad_prompt: 'library.err.prompt',
+  bad_name: 'library.err.name',
+  bad_folder: 'library.err.folder',
+  bad_time: 'library.err.time',
+  bad_days: 'library.err.days',
+  bad_interval: 'library.err.interval',
+  too_many: 'library.err.tooMany',
+};
+
+/** The sidebar's top menu: new session, search, artifacts, scheduled, plugins. */
+export function SidebarNav({
+  active,
+  onNew,
+  onView,
+}: {
+  active: LibraryView | null;
+  onNew: () => void;
+  onView: (view: LibraryView) => void;
+}) {
+  const { t } = useT();
+  const item = (view: LibraryView, icon: ReactNode, label: string) => (
+    <li>
+      <button
+        type="button"
+        className={`nav-item${active === view ? ' on' : ''}`}
+        aria-current={active === view ? 'page' : undefined}
+        onClick={() => onView(view)}
+      >
+        {icon}
+        <span>{label}</span>
+      </button>
+    </li>
+  );
+  return (
+    <ul className="sidebar-nav">
+      <li>
+        <button type="button" className="nav-item" onClick={onNew}>
+          <Plus size={16} aria-hidden="true" />
+          <span>{t('library.new')}</span>
+        </button>
+      </li>
+      {item('search', <Search size={16} aria-hidden="true" />, t('library.search'))}
+      {item('artifacts', <Copy size={16} aria-hidden="true" />, t('library.artifacts'))}
+      {item('scheduled', <Clock size={16} aria-hidden="true" />, t('library.scheduled'))}
+      {item('plugins', <Plug size={16} aria-hidden="true" />, t('library.plugins'))}
+    </ul>
+  );
+}
+
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+function folderOf(cwd: string): string {
+  const parts = cwd.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? cwd;
+}
+
+function useDateFmt() {
+  const { lang } = useT();
+  return useMemo(
+    () => new Intl.DateTimeFormat(lang, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
+    [lang],
+  );
+}
+
+/** Main-area page for one library view (the panes come back on close). */
+export function LibraryPanel({
+  view,
+  folders,
+  onClose,
+  onOpenSession,
+}: {
+  view: LibraryView;
+  folders: string[];
+  onClose: () => void;
+  onOpenSession: (ref: PaneRef) => void;
+}) {
+  const { t } = useT();
+  const title = {
+    search: t('library.search'),
+    artifacts: t('library.artifacts'),
+    scheduled: t('library.scheduled'),
+    plugins: t('library.plugins'),
+  }[view];
+  return (
+    <section className="library" aria-label={title}>
+      <header className="library-head">
+        <h1>{title}</h1>
+        <span className="grow" />
+        <button type="button" className="icon-btn" aria-label={t('common.close')} title={t('common.close')} onClick={onClose}>
+          <X size={16} aria-hidden="true" />
+        </button>
+      </header>
+      <div className="library-body">
+        {view === 'search' && <SearchView onOpenSession={onOpenSession} />}
+        {view === 'artifacts' && <ArtifactsView onOpenSession={onOpenSession} />}
+        {view === 'scheduled' && <ScheduledView folders={folders} />}
+        {view === 'plugins' && <PluginsView />}
+      </div>
+    </section>
+  );
+}
+
+// ── search ──────────────────────────────────────────────────────────────────
+
+function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }) {
+  const { t } = useT();
+  const fmt = useDateFmt();
+  const [q, setQ] = useState('');
+  const [hits, setHits] = useState<SearchHit[] | null>(null);
+  const [partial, setPartial] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => input.current?.focus(), []);
+  useEffect(() => {
+    const query = q.trim();
+    if (query.length < 2) {
+      setHits(null);
+      return;
+    }
+    let live = true;
+    setBusy(true);
+    const id = setTimeout(() => {
+      api.search(query).then(
+        (page) => {
+          if (!live) return;
+          setHits(page.hits);
+          setPartial(page.partial);
+          setError(null);
+        },
+        (e) => live && setError(errText(e)),
+      ).finally(() => live && setBusy(false));
+    }, 300);
+    return () => {
+      live = false;
+      clearTimeout(id);
+    };
+  }, [q]);
+  return (
+    <>
+      <div className="search library-search">
+        <Search size={14} aria-hidden="true" />
+        <input
+          ref={input}
+          type="search"
+          value={q}
+          placeholder={t('library.searchPlaceholder')}
+          aria-label={t('library.search')}
+          onChange={(e) => setQ(e.target.value)}
+        />
+      </div>
+      {error && <p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p>}
+      {busy && hits === null && <Skeleton lines={4} />}
+      {hits && hits.length === 0 && !busy && <p className="muted small">{t('library.noResults', { q: q.trim() })}</p>}
+      {hits && hits.length > 0 && (
+        <ul className="library-list" aria-busy={busy}>
+          {hits.map((h) => (
+            <li key={`${h.provider}:${h.id}`}>
+              <button type="button" className="library-row" onClick={() => onOpenSession({ provider: h.provider, id: h.id })}>
+                <span className="library-row-top">
+                  <ProviderMark provider={h.provider} />
+                  <span className="library-title">{h.title || t('sidebar.untitled')}</span>
+                  <span className="muted small">{folderOf(h.cwd)} · {fmt.format(new Date(h.updated_at))}</span>
+                </span>
+                <span className="library-snippet">
+                  <span className="muted">{h.role === 'user' ? t('library.you') : t('library.agent')}: </span>
+                  {h.snippet}
+                  {h.matches > 1 && <span className="muted"> {t('library.more', { n: h.matches - 1 })}</span>}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {partial && <p className="muted small">{t('library.partial')}</p>}
+      {hits === null && !busy && <p className="muted small">{t('library.searchHint')}</p>}
+    </>
+  );
+}
+
+// ── artifacts ───────────────────────────────────────────────────────────────
+
+function FileActions({ path, exists }: { path: string; exists: boolean }) {
+  const { t } = useT();
+  const [error, setError] = useState<string | null>(null);
+  const act = (reveal: boolean) => api.openFile(path, reveal).then(() => setError(null), (e) => setError(errText(e)));
+  return (
+    <span className="library-actions">
+      {exists && (
+        <>
+          <button type="button" className="icon-btn" title={t('library.open')} aria-label={t('library.open')} onClick={() => act(false)}>
+            <ExternalLink size={14} aria-hidden="true" />
+          </button>
+          <button type="button" className="icon-btn" title={t('library.reveal')} aria-label={t('library.reveal')} onClick={() => act(true)}>
+            <FolderOpen size={14} aria-hidden="true" />
+          </button>
+        </>
+      )}
+      {error && <span className="inline-error small" role="alert">{error}</span>}
+    </span>
+  );
+}
+
+function ArtifactsView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }) {
+  const { t } = useT();
+  const fmt = useDateFmt();
+  const [list, setList] = useState<Artifact[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [filter, setFilter] = useState('');
+  useEffect(() => {
+    api.getArtifacts(14).then(setList, (e) => setError(errText(e)));
+  }, []);
+  const shown = (list ?? []).filter((a) => {
+    const f = filter.trim().toLowerCase();
+    return !f || a.path.toLowerCase().includes(f) || a.session_title.toLowerCase().includes(f);
+  });
+  if (error) return <p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p>;
+  if (!list) return <Skeleton lines={6} />;
+  if (list.length === 0) return <StateCard title={t('library.noArtifacts')} body={t('library.noArtifactsBody')} />;
+  return (
+    <>
+      <p className="muted small">{t('library.artifactsHint')}</p>
+      <div className="search library-search">
+        <Search size={14} aria-hidden="true" />
+        <input type="search" value={filter} placeholder={t('library.filter')} aria-label={t('library.filter')} onChange={(e) => setFilter(e.target.value)} />
+      </div>
+      <ul className="library-list">
+        {shown.map((a) => (
+          <li key={a.path} className={`library-item${a.exists ? '' : ' gone'}`}>
+            <span className="library-row-top">
+              <ProviderMark provider={a.provider} />
+              <span className="library-title" title={a.path}>{a.name}</span>
+              <span className={`tag tag-${a.action}`}>{t(`library.action.${a.action}` as const)}</span>
+              {!a.exists && <span className="tag">{t('library.missing')}</span>}
+              <span className="grow" />
+              <FileActions path={a.path} exists={a.exists} />
+            </span>
+            <span className="muted small library-path">{a.path}</span>
+            <button type="button" className="link-btn small" onClick={() => onOpenSession({ provider: a.provider, id: a.session_id })}>
+              {a.session_title || t('sidebar.untitled')} · {fmt.format(new Date(a.at))}
+            </button>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+// ── skills and plugins ──────────────────────────────────────────────────────
+
+function PluginsView() {
+  const { t } = useT();
+  const [list, setList] = useState<Extension[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    api.getExtensions().then(setList, (e) => setError(errText(e)));
+  }, []);
+  if (error) return <p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p>;
+  if (!list) return <Skeleton lines={6} />;
+  if (list.length === 0) return <StateCard title={t('library.noPlugins')} body={t('library.noPluginsBody')} />;
+  const agents: Extension['agent'][] = ['claude', 'codex', 'antigravity'];
+  const names = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
+  return (
+    <>
+      <p className="muted small">{t('library.pluginsHint')}</p>
+      {agents.map((agent) => {
+        const rows = list.filter((e) => e.agent === agent);
+        if (rows.length === 0) return null;
+        return (
+          <section key={agent} className="library-group">
+            <h2>
+              <ProviderMark provider={agent} /> {names[agent]} <span className="count">{rows.length}</span>
+            </h2>
+            <ul className="library-list">
+              {rows.map((e) => (
+                <li key={`${e.kind}:${e.name}`} className="library-item">
+                  <span className="library-row-top">
+                    <span className="library-title">{e.name}</span>
+                    <span className="tag">{t(`library.kind.${e.kind}` as const)}</span>
+                    {e.ours && <span className="tag tag-ours">SeeAgents</span>}
+                    {e.kind === 'plugin' && <span className={`tag${e.enabled ? ' tag-on' : ''}`}>{e.enabled ? t('library.on') : t('library.off')}</span>}
+                    <span className="grow" />
+                    <FileActions path={e.path} exists />
+                  </span>
+                  {e.description && <span className="muted small">{e.description}</span>}
+                </li>
+              ))}
+            </ul>
+          </section>
+        );
+      })}
+    </>
+  );
+}
+
+// ── scheduled sessions ──────────────────────────────────────────────────────
+
+function useModels() {
+  const [models, setModels] = useState<ModelsResp | null>(null);
+  useEffect(() => {
+    api.getModels().then(setModels, () => setModels(null));
+  }, []);
+  return models;
+}
+
+function whenText(w: ScheduleWhen, t: ReturnType<typeof useT>['t'], fmt: Intl.DateTimeFormat): string {
+  const dayNames = DAY_KEYS.map((k) => t(k));
+  switch (w.kind) {
+    case 'once':
+      return t('library.when.onceAt', { at: fmt.format(new Date(w.at)) });
+    case 'daily':
+      return t('library.when.dailyAt', { time: w.time });
+    case 'weekly':
+      return t('library.when.weeklyAt', { days: w.days.map((d) => dayNames[d]).join(', '), time: w.time });
+    case 'interval':
+      return t('library.when.everyHours', { n: w.hours });
+  }
+}
+
+function ScheduledView({ folders }: { folders: string[] }) {
+  const { t } = useT();
+  const fmt = useDateFmt();
+  const [list, setList] = useState<Schedule[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [editing, setEditing] = useState<Schedule | 'new' | null>(null);
+  const [deleting, setDeleting] = useState<Schedule | null>(null);
+  const load = () => api.getSchedules().then(setList, (e) => setError(errText(e)));
+  useEffect(() => {
+    load();
+    const id = setInterval(load, 30_000);
+    return () => clearInterval(id);
+  }, []);
+  const replace = (s: Schedule) => setList((l) => (l ?? []).map((x) => (x.id === s.id ? s : x)));
+  const act = (p: Promise<Schedule>) => p.then(replace, (e) => setError(errText(e)));
+  return (
+    <>
+      <div className="library-toolbar">
+        <p className="muted small">{t('library.scheduledHint')}</p>
+        <span className="grow" />
+        <button type="button" className="btn btn-primary" onClick={() => setEditing('new')}>
+          <Plus size={14} aria-hidden="true" /> {t('library.newSchedule')}
+        </button>
+      </div>
+      {error && <p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p>}
+      {!list && !error && <Skeleton lines={4} />}
+      {list && list.length === 0 && <StateCard title={t('library.noSchedules')} body={t('library.noSchedulesBody')} />}
+      {list && list.length > 0 && (
+        <ul className="library-list">
+          {list.map((s) => (
+            <li key={s.id} className={`library-item${s.enabled ? '' : ' gone'}`}>
+              <span className="library-row-top">
+                <ProviderMark provider={s.provider} />
+                <span className="library-title">{s.name}</span>
+                <span className="muted small">{whenText(s.when, t, fmt)}</span>
+                <span className="grow" />
+                <Switch checked={s.enabled} label={t('library.enabled')} onChange={(on) => act(api.setScheduleEnabled(s.id, on))} />
+                <button type="button" className="icon-btn" title={t('library.runNow')} aria-label={t('library.runNow')} onClick={() => act(api.runSchedule(s.id))}>
+                  <Play size={14} aria-hidden="true" />
+                </button>
+                <button type="button" className="icon-btn" title={t('library.edit')} aria-label={t('library.edit')} onClick={() => setEditing(s)}>
+                  <Pencil size={14} aria-hidden="true" />
+                </button>
+                <button type="button" className="icon-btn" title={t('library.delete')} aria-label={t('library.delete')} onClick={() => setDeleting(s)}>
+                  <Trash2 size={14} aria-hidden="true" />
+                </button>
+              </span>
+              <span className="muted small">
+                {folderOf(s.cwd)} · {s.next_run ? t('library.nextRun', { at: fmt.format(new Date(s.next_run)) }) : t('library.noNextRun')}
+                {s.last_run && ` · ${t('library.lastRun', { at: fmt.format(new Date(s.last_run)) })}`}
+              </span>
+              <span className="library-snippet">{s.prompt}</span>
+              {s.last_error && <span className="inline-error small">{t('common.failed', { msg: s.last_error })}</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+      {editing && (
+        <ScheduleForm
+          initial={editing === 'new' ? null : editing}
+          folders={folders}
+          onClose={() => setEditing(null)}
+          onSaved={() => {
+            setEditing(null);
+            load();
+          }}
+        />
+      )}
+      {deleting && (
+        <Dialog title={t('library.deleteTitle')} onClose={() => setDeleting(null)}>
+          <p>{t('library.deleteBody', { name: deleting.name })}</p>
+          <div className="btn-row">
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() =>
+                api.deleteSchedule(deleting.id).then(
+                  () => {
+                    setDeleting(null);
+                    load();
+                  },
+                  (e) => setError(errText(e)),
+                )
+              }
+            >
+              {t('library.delete')}
+            </button>
+            <button type="button" className="btn" onClick={() => setDeleting(null)}>
+              {t('common.cancel')}
+            </button>
+          </div>
+        </Dialog>
+      )}
+    </>
+  );
+}
+
+/** `datetime-local` value (local time) ↔ ISO string. */
+function toLocalInput(iso: string): string {
+  const d = new Date(iso);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function FolderField({ value, onChange, folders, label }: { value: string; onChange: (v: string) => void; folders: string[]; label: string }) {
+  const id = useMemo(() => `folders-${Math.random().toString(36).slice(2)}`, []);
+  return (
+    <label className="field">
+      <span>{label}</span>
+      <input className="input" list={id} value={value} placeholder="~/project" onChange={(e) => onChange(e.target.value)} />
+      <datalist id={id}>
+        {folders.map((f) => (
+          <option key={f} value={f} />
+        ))}
+      </datalist>
+    </label>
+  );
+}
+
+function ModelFields({
+  models,
+  provider,
+  model,
+  effort,
+  onChange,
+}: {
+  models: ModelsResp | null;
+  provider: 'claude' | 'codex';
+  model: string;
+  effort: string;
+  onChange: (next: { model?: string; effort?: string }) => void;
+}) {
+  const { t } = useT();
+  const list = models?.[provider];
+  if (!list) return null;
+  return (
+    <div className="field-row">
+      <label className="field">
+        <span>{t('library.model')}</span>
+        <select className="input" value={model} onChange={(e) => onChange({ model: e.target.value })}>
+          <option value="">{t('library.defaultModel')}</option>
+          {list.models.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      {list.efforts.length > 0 && (
+        <label className="field">
+          <span>{t('library.effort')}</span>
+          <select className="input" value={effort} onChange={(e) => onChange({ effort: e.target.value })}>
+            <option value="">{t('library.defaultModel')}</option>
+            {list.efforts.map((x) => (
+              <option key={x} value={x}>
+                {x}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+    </div>
+  );
+}
+
+function ProviderField({ value, onChange }: { value: 'claude' | 'codex'; onChange: (p: 'claude' | 'codex') => void }) {
+  const { t } = useT();
+  return (
+    <fieldset className="field segmented">
+      <legend>{t('library.agentLabel')}</legend>
+      {(['claude', 'codex'] as const).map((p) => (
+        <button key={p} type="button" className={`seg${value === p ? ' on' : ''}`} aria-pressed={value === p} onClick={() => onChange(p)}>
+          <ProviderMark provider={p} /> {p === 'claude' ? 'Claude Code' : 'Codex'}
+        </button>
+      ))}
+    </fieldset>
+  );
+}
+
+function ScheduleForm({
+  initial,
+  folders,
+  onClose,
+  onSaved,
+}: {
+  initial: Schedule | null;
+  folders: string[];
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const { t } = useT();
+  const models = useModels();
+  const [name, setName] = useState(initial?.name ?? '');
+  const [provider, setProvider] = useState<'claude' | 'codex'>(initial?.provider ?? 'claude');
+  const [cwd, setCwd] = useState(initial?.cwd ?? folders[0] ?? '');
+  const [prompt, setPrompt] = useState(initial?.prompt ?? '');
+  const [model, setModel] = useState(initial?.model ?? '');
+  const [effort, setEffort] = useState(initial?.effort ?? '');
+  const w = initial?.when;
+  const [kind, setKind] = useState<ScheduleWhen['kind']>(w?.kind ?? 'daily');
+  const [time, setTime] = useState(w && 'time' in w ? w.time : '09:00');
+  const [days, setDays] = useState<number[]>(w?.kind === 'weekly' ? w.days : [0, 1, 2, 3, 4]);
+  const [hours, setHours] = useState(w?.kind === 'interval' ? w.hours : 6);
+  const [at, setAt] = useState(w?.kind === 'once' ? toLocalInput(w.at) : toLocalInput(new Date(Date.now() + 3600_000).toISOString()));
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const when = (): ScheduleWhen => {
+    switch (kind) {
+      case 'once':
+        return { kind, at: new Date(at).toISOString() };
+      case 'daily':
+        return { kind, time };
+      case 'weekly':
+        return { kind, days: [...days].sort(), time };
+      case 'interval':
+        return { kind, hours };
+    }
+  };
+  const save = () => {
+    const input: ScheduleInput = {
+      name: name.trim() || prompt.trim().slice(0, 40),
+      provider,
+      cwd,
+      prompt,
+      model: model || null,
+      effort: effort || null,
+      when: when(),
+      enabled: initial?.enabled ?? true,
+    };
+    setBusy(true);
+    (initial ? api.updateSchedule(initial.id, input) : api.createSchedule(input)).then(onSaved, (e) => {
+      const code = errText(e);
+      const known = ERR_KEYS[code];
+      setError(known ? t(known) : t('common.failed', { msg: code }));
+      setBusy(false);
+    });
+  };
+  return (
+    <Dialog title={initial ? t('library.editSchedule') : t('library.newSchedule')} onClose={onClose} wide>
+      <div className="form-stack">
+        <label className="field">
+          <span>{t('library.name')}</span>
+          <input className="input" value={name} placeholder={t('library.namePlaceholder')} onChange={(e) => setName(e.target.value)} />
+        </label>
+        <ProviderField value={provider} onChange={(p) => { setProvider(p); setModel(''); setEffort(''); }} />
+        <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />
+        <label className="field">
+          <span>{t('library.prompt')}</span>
+          <textarea className="input" rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+        </label>
+        <ModelFields models={models} provider={provider} model={model} effort={effort} onChange={(n) => { if (n.model !== undefined) setModel(n.model); if (n.effort !== undefined) setEffort(n.effort); }} />
+        <fieldset className="field segmented">
+          <legend>{t('library.repeat')}</legend>
+          {(['once', 'daily', 'weekly', 'interval'] as const).map((k) => (
+            <button key={k} type="button" className={`seg${kind === k ? ' on' : ''}`} aria-pressed={kind === k} onClick={() => setKind(k)}>
+              {t(`library.kindOf.${k}` as const)}
+            </button>
+          ))}
+        </fieldset>
+        {kind === 'once' && (
+          <label className="field">
+            <span>{t('library.at')}</span>
+            <input className="input" type="datetime-local" value={at} onChange={(e) => setAt(e.target.value)} />
+          </label>
+        )}
+        {kind === 'weekly' && (
+          <fieldset className="field segmented">
+            <legend>{t('library.days')}</legend>
+            {[0, 1, 2, 3, 4, 5, 6].map((d) => (
+              <button
+                key={d}
+                type="button"
+                className={`seg${days.includes(d) ? ' on' : ''}`}
+                aria-pressed={days.includes(d)}
+                onClick={() => setDays((x) => (x.includes(d) ? x.filter((y) => y !== d) : [...x, d]))}
+              >
+                {t(DAY_KEYS[d])}
+              </button>
+            ))}
+          </fieldset>
+        )}
+        {(kind === 'daily' || kind === 'weekly') && (
+          <label className="field">
+            <span>{t('library.time')}</span>
+            <input className="input" type="time" value={time} onChange={(e) => setTime(e.target.value)} />
+          </label>
+        )}
+        {kind === 'interval' && (
+          <label className="field">
+            <span>{t('library.hours')}</span>
+            <input className="input" type="number" min={1} max={168} value={hours} onChange={(e) => setHours(Number(e.target.value) || 1)} />
+          </label>
+        )}
+        {error && <p className="inline-error" role="alert">{error}</p>}
+        <div className="btn-row">
+          <button type="button" className="btn btn-primary" disabled={busy || !prompt.trim() || !cwd.trim()} onClick={save}>
+            {t('common.save')}
+          </button>
+          <button type="button" className="btn" onClick={onClose}>
+            {t('common.cancel')}
+          </button>
+        </div>
+      </div>
+    </Dialog>
+  );
+}
+
+// ── new session ─────────────────────────────────────────────────────────────
+
+/** "새로 만들기": start a new Claude Code / Codex session in a folder with a first message. */
+export function NewSessionDialog({ folders, onClose }: { folders: string[]; onClose: () => void }) {
+  const { t } = useT();
+  const models = useModels();
+  const [provider, setProvider] = useState<'claude' | 'codex'>('claude');
+  const [cwd, setCwd] = useState(folders[0] ?? '');
+  // The board may still be loading when the dialog opens.
+  useEffect(() => {
+    if (!cwd && folders[0]) setCwd(folders[0]);
+  }, [cwd, folders]);
+  const [prompt, setPrompt] = useState('');
+  const [model, setModel] = useState('');
+  const [effort, setEffort] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [started, setStarted] = useState(false);
+  const start = () => {
+    setBusy(true);
+    setError(null);
+    api
+      .newSession({ provider: provider as BoardProvider, cwd: cwd || null, prompt, ...(model ? { model } : {}), ...(effort ? { effort } : {}) })
+      .then(
+        () => setStarted(true),
+        (e) => setError(errText(e)),
+      )
+      .finally(() => setBusy(false));
+  };
+  return (
+    <Dialog title={t('library.newSession')} onClose={onClose} wide>
+      {started ? (
+        <>
+          <p>{t('library.started')}</p>
+          <div className="btn-row">
+            <button type="button" className="btn btn-primary" onClick={onClose}>
+              {t('common.close')}
+            </button>
+          </div>
+        </>
+      ) : (
+        <div className="form-stack">
+          <ProviderField value={provider} onChange={(p) => { setProvider(p); setModel(''); setEffort(''); }} />
+          <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />
+          <label className="field">
+            <span>{t('library.firstMessage')}</span>
+            <textarea
+              className="input"
+              rows={5}
+              value={prompt}
+              autoFocus
+              placeholder={t('library.firstMessagePlaceholder')}
+              onChange={(e) => setPrompt(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && prompt.trim() && !busy) start();
+              }}
+            />
+          </label>
+          <ModelFields models={models} provider={provider} model={model} effort={effort} onChange={(n) => { if (n.model !== undefined) setModel(n.model); if (n.effort !== undefined) setEffort(n.effort); }} />
+          {error && <p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p>}
+          <div className="btn-row">
+            <button type="button" className="btn btn-primary" disabled={busy || !prompt.trim()} onClick={start}>
+              {t('library.start')}
+            </button>
+            <button type="button" className="btn" onClick={onClose}>
+              {t('common.cancel')}
+            </button>
+          </div>
+        </div>
+      )}
+    </Dialog>
+  );
+}

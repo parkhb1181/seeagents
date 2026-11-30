@@ -46,6 +46,8 @@ nginx를 쓴다면 `/v1/desktop/`에 `proxy_http_version 1.1; proxy_set_header U
 
 > **프록시 접근 로그:** 폰의 이벤트 연결(`/v1/events/…?token=…`)은 기기 토큰을 주소에 싣습니다. 중계 서버 자체는 주소를 기록하지 않지만, 프록시가 쿼리 문자열까지 접근 로그에 남기면 토큰이 로그에 쌓입니다. `/v1/events/`는 접근 로그를 끄거나(nginx `access_log off;`, Caddy는 해당 경로를 `log_skip`) 쿼리를 빼고 기록하세요. 토큰만으로는 요청을 만들거나 내용을 읽을 수 없지만, 이벤트·알림 구독은 할 수 있습니다.
 
+> **Cloudflare 프록시(주황 구름) 뒤에 둘 때:** WebSocket·SSE는 그대로 지나갑니다(중계 서버가 25초마다 신호를 보내 100초 유휴 제한에 걸리지 않습니다). 프록시 쪽에서는 `X-Forwarded-For`를 실제 클라이언트 IP 하나로 넘기세요(Caddy: `trusted_proxies`에 Cloudflare 대역 + `header_up X-Forwarded-For {client_ip}`). Cloudflare Web Analytics 자동 삽입 스크립트는 중계 서버의 CSP가 막으므로, 해당 호스트는 자동 삽입을 꺼 두면 콘솔 오류가 사라집니다. 봇 차단 규칙은 브라우저가 아닌 시험용 클라이언트(`curl`, Python)를 403으로 막을 수 있습니다.
+
 ## Docker
 
 ```sh

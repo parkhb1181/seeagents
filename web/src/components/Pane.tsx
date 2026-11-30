@@ -222,7 +222,6 @@ function Composer({
       ? []
       : commands
           .filter((c) => c.name.toLowerCase().includes(slashQuery))
-          .filter((c) => !(onPhone && c.kind === 'app' && c.name === 'new'))
           .slice(0, 50);
   useEffect(() => setSlashAt(0), [slashQuery]);
 
@@ -477,11 +476,9 @@ function Composer({
           </ul>
         )}
         {slashQuery !== null && commands && shown.length === 0 && <p className="slash-empty muted small">{t('composer.slashEmpty')}</p>}
-        {!onPhone && (
-          <button type="button" className="icon-btn" aria-label={t('composer.new')} title={t('composer.new')} onClick={startNew} disabled={busy}>
-            <Plus size={16} aria-hidden="true" />
-          </button>
-        )}
+        <button type="button" className="icon-btn" aria-label={t('composer.new')} title={t('composer.new')} onClick={startNew} disabled={busy}>
+          <Plus size={16} aria-hidden="true" />
+        </button>
         <textarea
           ref={input}
           rows={1}

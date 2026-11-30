@@ -34,7 +34,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::push::{PushOutcome, PushSender};
-use crate::store::{Check, Store};
+use crate::store::{Check, Device, DeviceAuth, Store};
 
 /// Tunables. `Default` is what the protocol document specifies; tests shorten the timers.
 #[derive(Clone, Debug)]
@@ -53,7 +53,7 @@ pub struct Settings {
     pub trust_proxy: bool,
     /// rpc + pair + push-subscribe requests per minute per client IP.
     pub ip_requests_per_minute: u32,
-    /// Pairing attempts per minute, per client IP and per desktop.
+    /// Pairing attempts per minute per client IP.
     pub pair_per_minute: u32,
     /// New desktop ids registered per hour per client IP.
     pub registrations_per_hour: u32,
@@ -168,6 +168,11 @@ impl Relay {
     /// The stored push subscription of a device of a desktop, if any.
     pub fn push_subscription(&self, desktop: &str, device: &str) -> Option<Value> {
         self.store.push(desktop, device)
+    }
+
+    /// Whether a desktop holds a WebSocket right now.
+    pub fn is_online(&self, desktop: &str) -> bool {
+        self.desktops.lock().unwrap().contains_key(desktop)
     }
 
     /// Forgets desktop registrations (and their push subscriptions) not seen for `registration_ttl`.
@@ -294,13 +299,30 @@ impl Relay {
             }
             "devices" => {
                 let list = frame["devices"].as_array()?;
-                let mut devices: Vec<String> = Vec::new();
-                for d in list.iter().filter_map(Value::as_str) {
-                    if valid_id(d, 'p')
-                        && !devices.iter().any(|x| x == d)
+                let mut devices: Vec<Device> = Vec::new();
+                for item in list {
+                    // `{ id, auth }`; a bare id string (previous desktops) has no auth and is refused.
+                    let (id, auth) = match item {
+                        Value::String(id) => (id.as_str(), None),
+                        Value::Object(o) => (
+                            o.get("id").and_then(Value::as_str).unwrap_or_default(),
+                            o.get("auth")
+                                .and_then(Value::as_str)
+                                .map(str::to_ascii_lowercase)
+                                .filter(|a| {
+                                    a.len() == 64 && a.bytes().all(|c| c.is_ascii_hexdigit())
+                                }),
+                        ),
+                        _ => continue,
+                    };
+                    if valid_id(id, 'p')
+                        && !devices.iter().any(|x| x.id == id)
                         && devices.len() < MAX_DEVICES
                     {
-                        devices.push(d.to_string());
+                        devices.push(Device {
+                            id: id.to_string(),
+                            auth,
+                        });
                     }
                 }
                 tracing::debug!(
@@ -704,6 +726,39 @@ async fn run_desktop(relay: Arc<Relay>, desktop: String, mut socket: WebSocket) 
 
 // ---------------------------------------------------------------- phone side
 
+/// `base64url(sha256("seeagents-relay-auth" || device_key))`, sent by the phone.
+const TOKEN_HEADER: &str = "x-seeagents-device-token";
+
+fn header_token(headers: &HeaderMap) -> Option<&str> {
+    headers.get(TOKEN_HEADER).and_then(|v| v.to_str().ok())
+}
+
+/// Checks the device token for (desktop, device): unknown device → 404, bad token → 401.
+/// Runs after the per-IP bucket and before anything per-device.
+#[allow(clippy::result_large_err)]
+fn authenticate(
+    relay: &Relay,
+    desktop: &str,
+    device: &str,
+    token: Option<&str>,
+) -> Result<(), Response> {
+    let token = token
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && t.len() <= 128);
+    match relay.store.auth_device(desktop, device, token) {
+        DeviceAuth::Ok => Ok(()),
+        DeviceAuth::Unknown => Err(status(StatusCode::NOT_FOUND)),
+        DeviceAuth::Bad => {
+            tracing::info!(
+                desktop = short(desktop),
+                device = short(device),
+                "device token rejected"
+            );
+            Err(status(StatusCode::UNAUTHORIZED))
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct RpcBody {
     device: String,
@@ -714,6 +769,7 @@ async fn rpc(
     State(relay): State<Arc<Relay>>,
     Path(desktop): Path<String>,
     ip: ClientIp,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     if !valid_id(&desktop, 'd') {
@@ -726,9 +782,17 @@ async fn rpc(
         return status(StatusCode::BAD_REQUEST);
     }
     let s = &relay.settings;
-    if !relay.allow(format!("ip:{}", ip.key()), s.ip_requests_per_minute, MINUTE)
-        || !relay.allow(format!("dev:{}", req.device), s.rpc_per_minute, MINUTE)
-    {
+    if !relay.allow(format!("ip:{}", ip.key()), s.ip_requests_per_minute, MINUTE) {
+        return status(StatusCode::TOO_MANY_REQUESTS);
+    }
+    if let Err(res) = authenticate(&relay, &desktop, &req.device, header_token(&headers)) {
+        return res;
+    }
+    if !relay.allow(
+        format!("dev:{desktop}/{}", req.device),
+        s.rpc_per_minute,
+        MINUTE,
+    ) {
         return status(StatusCode::TOO_MANY_REQUESTS);
     }
     let device = req.device;
@@ -772,7 +836,6 @@ async fn pair(
     let ip = ip.key();
     if !relay.allow(format!("ip:{ip}"), s.ip_requests_per_minute, MINUTE)
         || !relay.allow(format!("pair-ip:{ip}"), s.pair_per_minute, MINUTE)
-        || !relay.allow(format!("pair-d:{desktop}"), s.pair_per_minute, MINUTE)
     {
         tracing::info!(desktop = short(&desktop), "pairing attempts rate limited");
         return status(StatusCode::TOO_MANY_REQUESTS);
@@ -797,6 +860,9 @@ async fn pair(
 struct EventsQuery {
     #[serde(default)]
     device: String,
+    /// The device token (EventSource cannot set headers). URIs are never logged.
+    #[serde(default)]
+    token: Option<String>,
 }
 
 async fn events(
@@ -808,8 +874,15 @@ async fn events(
     if !valid_id(&desktop, 'd') || !valid_id(&q.device, 'p') {
         return status(StatusCode::BAD_REQUEST);
     }
-    if !relay.store.has_device(&desktop, &q.device) {
-        return status(StatusCode::NOT_FOUND);
+    if !relay.allow(
+        format!("ip:{}", ip.key()),
+        relay.settings.ip_requests_per_minute,
+        MINUTE,
+    ) {
+        return status(StatusCode::TOO_MANY_REQUESTS);
+    }
+    if let Err(res) = authenticate(&relay, &desktop, &q.device, q.token.as_deref()) {
+        return res;
     }
     let slots = [
         format!("dev:{desktop}/{}", q.device),
@@ -883,6 +956,7 @@ async fn push_subscribe(
     State(relay): State<Arc<Relay>>,
     Path(desktop): Path<String>,
     ip: ClientIp,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     if !valid_id(&desktop, 'd') {
@@ -904,8 +978,8 @@ async fn push_subscribe(
     ) {
         return status(StatusCode::TOO_MANY_REQUESTS);
     }
-    if !relay.store.has_device(&desktop, &req.device) {
-        return status(StatusCode::NOT_FOUND);
+    if let Err(res) = authenticate(&relay, &desktop, &req.device, header_token(&headers)) {
+        return res;
     }
     let Ok(sub) = serde_json::from_value::<web_push::SubscriptionInfo>(req.subscription) else {
         return status(StatusCode::BAD_REQUEST);

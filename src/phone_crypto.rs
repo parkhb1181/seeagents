@@ -88,6 +88,20 @@ pub fn pair_wrap(pair_secret: &[u8]) -> Key {
     tagged("seeagents-pair-wrap", pair_secret)
 }
 
+/// What a phone shows the relay to prove it holds `device_key` (the relay only keeps
+/// `sha256(token)`, so it never learns the key or the token).
+pub fn relay_token(device_key: &Key) -> String {
+    b64(&tagged("seeagents-relay-auth", device_key))
+}
+
+/// `hex(sha256(token))`, as the desktop tells the relay in its `devices` frame.
+pub fn relay_auth(device_key: &Key) -> String {
+    Sha256::digest(relay_token(device_key).as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// Constant-time equality for secrets.
 pub fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
@@ -156,5 +170,14 @@ mod tests {
         assert_eq!(pair_proof(&s), pair_proof(&s));
         assert_ne!(b64(&pair_wrap(&s)), pair_proof(&s));
         assert!(same(b"abc", b"abc") && !same(b"abc", b"abd") && !same(b"a", b"ab"));
+        // Relay token and its hash, same as web/src/lib/phone.ts.
+        assert_eq!(
+            relay_token(&s),
+            "kBJNEa0B8sFLsxBF9S4qC2qTBIJZEnOLqRefjMBqSCI"
+        );
+        assert_eq!(
+            relay_auth(&s),
+            "4fbad23ff5cc42838629542a38120e92fdde669f708a4765dfbf20bea3d70492"
+        );
     }
 }

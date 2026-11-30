@@ -5,8 +5,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
@@ -146,14 +148,39 @@ async fn sync(ws: &mut Ws) {
     }
 }
 
+/// The phone's relay token: `base64url(sha256("seeagents-relay-auth" || device_key))`,
+/// with a made-up device key per device id.
+fn token(device: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"seeagents-relay-auth");
+    h.update(format!("device-key-of-{device}").as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(h.finalize())
+}
+
+/// What the desktop announces for a device: `hex(sha256(token))`.
+fn auth(device: &str) -> String {
+    hex::encode(Sha256::digest(token(device).as_bytes()))
+}
+
 /// Connects a desktop, announces its paired devices and waits until the relay has both.
 async fn desktop_as(t: &TestRelay, id: &str, devices: &[&str]) -> Ws {
     let mut ws = connect(t, id, Some(SECRET))
         .await
         .expect("desktop connects");
-    send_json(&mut ws, json!({ "type": "devices", "devices": devices })).await;
+    let list: Vec<Value> = devices
+        .iter()
+        .map(|d| json!({ "id": d, "auth": auth(d) }))
+        .collect();
+    send_json(&mut ws, json!({ "type": "devices", "devices": list })).await;
     sync(&mut ws).await;
     ws
+}
+
+/// Registers a desktop with its devices, then disconnects it (so rpc answers 503).
+async fn offline_desktop(t: &TestRelay, id: &str, devices: &[&str]) {
+    let mut ws = desktop_as(t, id, devices).await;
+    ws.close(None).await.unwrap();
+    assert!(wait_until(|| !t.relay.is_online(id)).await);
 }
 
 async fn desktop(t: &TestRelay) -> Ws {
@@ -202,8 +229,23 @@ async fn post(t: &TestRelay, path: &str, body: Value) -> reqwest::Response {
     post_from(t, path, body, None).await
 }
 
+/// Posts like a phone: rpc and push carry the device's token header.
 async fn post_from(t: &TestRelay, path: &str, body: Value, xff: Option<&str>) -> reqwest::Response {
+    let tok = body["device"].as_str().map(token);
+    post_token(t, path, body, xff, tok.as_deref()).await
+}
+
+async fn post_token(
+    t: &TestRelay,
+    path: &str,
+    body: Value,
+    xff: Option<&str>,
+    token: Option<&str>,
+) -> reqwest::Response {
     let mut req = t.client.post(format!("{}{path}", t.http)).json(&body);
+    if let Some(tok) = token {
+        req = req.header("x-seeagents-device-token", tok);
+    }
     if let Some(ip) = xff {
         req = req.header("x-forwarded-for", ip);
     }
@@ -302,6 +344,7 @@ async fn rpc_round_trip() {
 #[tokio::test]
 async fn rpc_without_desktop_is_503() {
     let t = start().await;
+    offline_desktop(&t, DESKTOP, &[PHONE_A]).await;
     let res = post(
         &t,
         &format!("/v1/rpc/{DESKTOP}"),
@@ -357,7 +400,7 @@ async fn pair_round_trip() {
 }
 
 #[tokio::test]
-async fn pairing_is_rate_limited_per_ip_and_per_desktop() {
+async fn pairing_is_rate_limited_per_ip_only() {
     let t = start_with(trusting(), PushOutcome::Sent).await;
     let body = json!({ "proof": "x", "name": "n" });
     let pair = format!("/v1/pair/{DESKTOP}");
@@ -367,24 +410,34 @@ async fn pairing_is_rate_limited_per_ip_and_per_desktop() {
     }
     let r = post_from(&t, &pair, body.clone(), Some("203.0.113.1")).await;
     assert_eq!(r.status(), 429, "11th attempt from one IP");
-    let r = post_from(&t, &pair, body.clone(), Some("203.0.113.2")).await;
-    assert_eq!(r.status(), 429, "the desktop's own budget is spent too");
     let r = post_from(
         &t,
         &format!("/v1/pair/{DESKTOP2}"),
-        body,
-        Some("203.0.113.2"),
+        body.clone(),
+        Some("203.0.113.1"),
     )
     .await;
-    assert_eq!(r.status(), 503, "another IP and desktop are unaffected");
+    assert_eq!(r.status(), 429, "the IP budget covers every desktop");
+    // No per-desktop budget: a stranger cannot lock everyone else out of pairing this desktop.
+    let r = post_from(&t, &pair, body, Some("203.0.113.2")).await;
+    assert_eq!(r.status(), 503, "another IP still reaches the desktop");
 }
 
 async fn open_sse(t: &TestRelay, desktop: &str, device: &str) -> reqwest::Response {
-    t.client
-        .get(format!("{}/v1/events/{desktop}?device={device}", t.http))
-        .send()
-        .await
-        .unwrap()
+    open_sse_token(t, desktop, device, Some(&token(device))).await
+}
+
+async fn open_sse_token(
+    t: &TestRelay,
+    desktop: &str,
+    device: &str,
+    tok: Option<&str>,
+) -> reqwest::Response {
+    let mut url = format!("{}/v1/events/{desktop}?device={device}", t.http);
+    if let Some(tok) = tok {
+        url.push_str(&format!("&token={tok}"));
+    }
+    t.client.get(url).send().await.unwrap()
 }
 
 async fn read_data_line(res: &mut reqwest::Response, wait: Duration) -> Option<String> {
@@ -556,6 +609,7 @@ async fn body_too_large_is_413() {
 #[tokio::test]
 async fn rpc_rate_limit_is_429() {
     let t = start().await;
+    offline_desktop(&t, DESKTOP, &[PHONE_A, PHONE_B]).await;
     let env = json!({ "n": "a", "c": "b" });
     for i in 0..60 {
         let r = post(
@@ -585,6 +639,7 @@ async fn rpc_rate_limit_is_429() {
 #[tokio::test]
 async fn rpc_is_rate_limited_per_ip() {
     let t = start_with(trusting(), PushOutcome::Sent).await;
+    offline_desktop(&t, DESKTOP, &[PHONE_A, PHONE_B, PHONE_C]).await;
     let env = json!({ "n": "a", "c": "b" });
     let rpc = format!("/v1/rpc/{DESKTOP}");
     for device in [PHONE_A, PHONE_B] {
@@ -701,9 +756,27 @@ async fn stale_registrations_expire() {
 #[tokio::test]
 async fn legacy_desktops_file_still_loads() {
     let dir = tempfile::tempdir().unwrap();
-    write(dir.path(), "desktops.json", json!({ DESKTOP: "00" }));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    write(
+        dir.path(),
+        "desktops.json",
+        json!({
+            DESKTOP: "00",
+            // Device lists of the previous version: bare ids, which carry no auth.
+            DESKTOP2: { "hash": "00", "devices": [PHONE_A], "last_seen": now },
+        }),
+    );
     let t = start_in(dir, Settings::default(), PushOutcome::Sent).await;
     assert_eq!(http_status(connect(&t, DESKTOP, Some(SECRET)).await), 401);
+    assert_eq!(
+        open_sse(&t, DESKTOP2, PHONE_A).await.status(),
+        401,
+        "known but no auth"
+    );
+    assert_eq!(open_sse(&t, DESKTOP2, PHONE_B).await.status(), 404);
 }
 
 #[test]
@@ -877,4 +950,103 @@ async fn healthz_static_and_headers() {
     let r = get("/v1/nothing").await.unwrap();
     assert_eq!(r.status(), 404);
     assert!(r.headers().get("content-security-policy").is_none());
+}
+
+#[tokio::test]
+async fn rpc_needs_the_device_token() {
+    let t = start().await;
+    let mut d = desktop(&t).await;
+    let rpc = format!("/v1/rpc/{DESKTOP}");
+    let body = json!({ "device": PHONE_A, "env": { "n": "a", "c": "b" } });
+    let wrong = token(PHONE_B);
+    for tok in [None, Some("x"), Some(wrong.as_str())] {
+        let r = post_token(&t, &rpc, body.clone(), None, tok).await;
+        assert_eq!(r.status(), 401, "token {tok:?}");
+    }
+    let unknown = json!({ "device": PHONE_C, "env": { "n": "a", "c": "b" } });
+    let r = post_token(&t, &rpc, unknown, None, Some(&token(PHONE_C))).await;
+    assert_eq!(r.status(), 404, "device not paired with this desktop");
+    // Nothing of the above reached the desktop: the next frame it sees is our pong.
+    send_json(&mut d, json!({ "type": "ping" })).await;
+    assert_eq!(next_json(&mut d).await["type"], "pong");
+    // Failed tokens do not spend the device's own budget.
+    for _ in 0..70 {
+        let r = post_token(&t, &rpc, body.clone(), None, Some("bad")).await;
+        assert_eq!(r.status(), 401);
+    }
+    let _d = echo_desktop(d);
+    let r = post(&t, &rpc, body).await;
+    assert_eq!(r.status(), 200);
+}
+
+#[tokio::test]
+async fn sse_needs_the_device_token() {
+    let t = start().await;
+    let _d = desktop(&t).await;
+    assert_eq!(
+        open_sse_token(&t, DESKTOP, PHONE_A, None).await.status(),
+        401
+    );
+    assert_eq!(
+        open_sse_token(&t, DESKTOP, PHONE_A, Some(&token(PHONE_B)))
+            .await
+            .status(),
+        401
+    );
+    assert_eq!(
+        open_sse_token(&t, DESKTOP, PHONE_C, Some(&token(PHONE_C)))
+            .await
+            .status(),
+        404
+    );
+    assert_eq!(open_sse(&t, DESKTOP, PHONE_A).await.status(), 200);
+}
+
+#[tokio::test]
+async fn push_subscribe_needs_the_device_token() {
+    let t = start().await;
+    let _d = desktop(&t).await;
+    let path = format!("/v1/push/{DESKTOP}");
+    assert_eq!(subscribe(&t, DESKTOP, PHONE_A, sub(FCM)).await, 204);
+    let evil = json!({ "device": PHONE_A, "subscription": sub("https://fcm.googleapis.com/fcm/send/evil") });
+    for tok in [None, Some(token(PHONE_B))] {
+        let r = post_token(&t, &path, evil.clone(), None, tok.as_deref()).await;
+        assert_eq!(r.status(), 401);
+    }
+    assert_eq!(
+        t.relay.push_subscription(DESKTOP, PHONE_A).unwrap()["endpoint"],
+        FCM,
+        "not overwritten"
+    );
+}
+
+#[tokio::test]
+async fn devices_without_auth_are_refused() {
+    let t = start().await;
+    let mut d = connect(&t, DESKTOP, Some(SECRET)).await.unwrap();
+    // The previous frame format: bare ids, no auth. Also a malformed auth.
+    send_json(
+        &mut d,
+        json!({ "type": "devices", "devices": [PHONE_A, { "id": PHONE_B, "auth": "nothex" }] }),
+    )
+    .await;
+    sync(&mut d).await;
+    assert_eq!(open_sse(&t, DESKTOP, PHONE_A).await.status(), 401);
+    assert_eq!(open_sse(&t, DESKTOP, PHONE_B).await.status(), 401);
+    assert_eq!(subscribe(&t, DESKTOP, PHONE_A, sub(FCM)).await, 401);
+    let r = post(
+        &t,
+        &format!("/v1/rpc/{DESKTOP}"),
+        json!({ "device": PHONE_A, "env": { "n": "a", "c": "b" } }),
+    )
+    .await;
+    assert_eq!(r.status(), 401);
+    // An upper-case auth is accepted (hex is compared lower-case).
+    send_json(
+        &mut d,
+        json!({ "type": "devices", "devices": [{ "id": PHONE_A, "auth": auth(PHONE_A).to_uppercase() }] }),
+    )
+    .await;
+    sync(&mut d).await;
+    assert_eq!(open_sse(&t, DESKTOP, PHONE_A).await.status(), 200);
 }

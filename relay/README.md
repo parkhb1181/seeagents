@@ -25,6 +25,11 @@ cargo run --release -- --listen 127.0.0.1:8080 --data-dir ./data --static-dir ..
 
 ## TLS 뒤에서 운영 (Caddy 예)
 
+> **주의: 리버스 프록시(Caddy, nginx, 로드 밸런서 등) 뒤에 둘 때는 반드시 `--trust-proxy`를 켜세요.**
+> 끄면 모든 요청의 상대 주소가 프록시 하나로 보여서, 모든 휴대폰과 데스크톱이 IP별 제한
+> (요청 분당 120회, pair 분당 10회, 새 등록 시간당 10개, SSE 10개)을 **함께** 나눠 쓰게 됩니다. 한 사람이 전부를 막을 수 있습니다.
+> 반대로 프록시 없이 인터넷에 직접 노출할 때는 켜지 마세요. 누구나 `X-Forwarded-For`를 위조해 제한을 피할 수 있습니다.
+
 중계 서버 자체는 평문 HTTP만 말합니다. 휴대폰의 Service Worker와 Web Push는 HTTPS가 필요하므로 반드시 TLS 프록시 뒤에 둡니다.
 
 ```caddy
@@ -51,9 +56,9 @@ docker run -d -p 127.0.0.1:8080:8080 -v relay-data:/data seeagents-relay --hsts
 - 데스크톱: `GET /v1/desktop/{desktop_id}` (WebSocket, `Authorization: Bearer <desktop_secret>`). 첫 연결이 비밀값 해시를 등록, 이후 불일치는 401. 새 연결이 옛 연결을 대체. 25초마다 `{"type":"ping"}`.
 - 휴대폰: `POST /v1/pair/{id}`, `POST /v1/rpc/{id}` (503 데스크톱 오프라인, 504 30초 무응답), `GET /v1/events/{id}?device=` (SSE, 20초 keep-alive), `GET /v1/vapid`, `POST /v1/push/{id}` (204).
 - `GET /healthz` → `ok`.
-- 데스크톱은 접속 직후와 목록이 바뀔 때마다 `{"type":"devices","devices":[…]}`를 보냅니다. SSE·push 구독·`push` 프레임은 그 목록의 기기에만 허용됩니다(아니면 404/무시).
+- 데스크톱은 접속 직후와 목록이 바뀔 때마다 `{"type":"devices","devices":[{"id":"p_…","auth":"<hex sha256(token)>"}]}`를 보냅니다. rpc·SSE·push 구독은 그 목록의 기기가 토큰(`X-SeeAgents-Device-Token` 헤더, SSE는 `&token=`)을 낼 때만 허용됩니다(목록에 없으면 404, 토큰이 틀리면 401). `push` 프레임은 보낸 데스크톱의 목록에 있는 기기에만 갑니다.
 - push 구독 endpoint는 FCM, Apple, Mozilla, Windows 푸시 서비스(https, 443)만 허용, 4 KiB 이하, (데스크톱, 기기)당 1개.
-- 제한: 본문 256 KiB(413), 기기당 rpc 분당 60회, IP당 요청 분당 120회, pair는 IP당·데스크톱당 분당 10회, 새 데스크톱 등록은 IP당 시간당 10개, SSE는 (데스크톱, 기기)당 5개·IP당 10개(모두 429). id는 `^[dp]_[0-9a-f]{32}$`(아니면 400). 90일 동안 접속 없는 데스크톱 등록은 삭제. CORS 헤더 없음.
+- 제한: 본문 256 KiB(413), 기기당 rpc 분당 60회, IP당 요청 분당 120회, pair는 IP당 분당 10회, 새 데스크톱 등록은 IP당 시간당 10개, SSE는 (데스크톱, 기기)당 5개·IP당 10개(모두 429). id는 `^[dp]_[0-9a-f]{32}$`(아니면 400). 90일 동안 접속 없는 데스크톱 등록은 삭제. CORS 헤더 없음.
 
 ## 테스트
 

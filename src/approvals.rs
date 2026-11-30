@@ -78,6 +78,33 @@ fn table() -> &'static Mutex<HashMap<String, Pending>> {
 /// One line describing what the tool wants to do.
 fn detail_of(tool: &str, input: &serde_json::Value) -> String {
     let pick = |k: &str| input.get(k).and_then(|v| v.as_str()).map(str::to_owned);
+    // File changes show what would be written, not only where: nobody should approve
+    // an edit from a phone without seeing it. (Too long → not offered, see MAX_DETAIL.)
+    let path = pick("file_path")
+        .or_else(|| pick("path"))
+        .unwrap_or_default();
+    if let Some(content) = pick("content") {
+        return format!("{path}\n{content}");
+    }
+    if let (Some(old), Some(new)) = (pick("old_string"), pick("new_string")) {
+        return format!(
+            "{path}\n- {}\n+ {}",
+            old.replace('\n', "\n- "),
+            new.replace('\n', "\n+ ")
+        );
+    }
+    if let Some(edits) = input.get("edits").and_then(|e| e.as_array()) {
+        let mut out = path;
+        for e in edits {
+            let s = |k: &str| e.get(k).and_then(|v| v.as_str()).unwrap_or("");
+            out.push_str(&format!(
+                "\n- {}\n+ {}",
+                s("old_string").replace('\n', "\n- "),
+                s("new_string").replace('\n', "\n+ ")
+            ));
+        }
+        return out;
+    }
     pick("command")
         .or_else(|| pick("file_path"))
         .or_else(|| pick("path"))
@@ -275,6 +302,25 @@ mod tests {
         let (decision, listed) = request(req, true).await;
         assert_eq!(decision, Decision::None);
         assert!(listed.is_none());
+    }
+
+    #[test]
+    fn file_changes_show_their_content() {
+        let write = detail_of(
+            "Write",
+            &serde_json::json!({ "file_path": "/w/a.sh", "content": "rm -rf ~" }),
+        );
+        assert_eq!(write, "/w/a.sh\nrm -rf ~");
+        let edit = detail_of(
+            "Edit",
+            &serde_json::json!({ "file_path": "/w/b.rs", "old_string": "a", "new_string": "b" }),
+        );
+        assert_eq!(edit, "/w/b.rs\n- a\n+ b");
+        let multi = detail_of(
+            "MultiEdit",
+            &serde_json::json!({ "file_path": "/w/c.rs", "edits": [{ "old_string": "x", "new_string": "y" }] }),
+        );
+        assert_eq!(multi, "/w/c.rs\n- x\n+ y");
     }
 
     #[test]

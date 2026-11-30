@@ -1,6 +1,7 @@
 //! The little the relay keeps on disk.
 //!
-//! - `desktops.json`: desktop_id → `{ hash: sha256(desktop_secret) hex, devices: [device_id…], last_seen: unix s }`
+//! - `desktops.json`: desktop_id → `{ hash: sha256(desktop_secret) hex, devices: [{ id, auth }…], last_seen: unix s }`
+//!   where `auth` is `hex(sha256(device token))`, as the desktop announced it
 //! - `push.json`: `"<desktop_id>/<device_id>"` → one PushSubscription
 //!
 //! Files are written atomically (temp file + rename) with mode 0600.
@@ -21,10 +22,46 @@ const PUSH_FILE: &str = "push.json";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DesktopEntry {
     pub hash: String,
-    #[serde(default)]
-    pub devices: Vec<String>,
+    #[serde(default, deserialize_with = "devices_compat")]
+    pub devices: Vec<Device>,
     #[serde(default)]
     pub last_seen: u64,
+}
+
+/// A paired device as announced by its desktop. `auth: None` (old desktops) is never accepted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Device {
+    pub id: String,
+    #[serde(default)]
+    pub auth: Option<String>,
+}
+
+/// Device lists from the previous version were bare id strings.
+fn devices_compat<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Device>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Any {
+        Full(Device),
+        Id(String),
+    }
+    let list = Vec::<Any>::deserialize(d)?;
+    Ok(list
+        .into_iter()
+        .map(|a| match a {
+            Any::Full(dev) => dev,
+            Any::Id(id) => Device { id, auth: None },
+        })
+        .collect())
+}
+
+/// Result of presenting a device token.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DeviceAuth {
+    Ok,
+    /// The device is not in that desktop's list (or the desktop is unknown).
+    Unknown,
+    /// Wrong or missing token, or the desktop announced no auth for the device.
+    Bad,
 }
 
 /// `desktops.json` from the first version held only the hash string.
@@ -134,7 +171,7 @@ impl Store {
     }
 
     /// Replaces the desktop's paired-device list and drops push subscriptions of removed devices.
-    pub fn set_devices(&self, desktop: &str, devices: Vec<String>) {
+    pub fn set_devices(&self, desktop: &str, devices: Vec<Device>) {
         {
             let mut map = self.desktops.lock().unwrap();
             let Some(e) = map.get_mut(desktop) else {
@@ -150,7 +187,7 @@ impl Store {
         let mut push = self.push.lock().unwrap();
         let before = push.len();
         push.retain(|k, _| match k.strip_prefix(&prefix) {
-            Some(device) => devices.iter().any(|d| d == device),
+            Some(device) => devices.iter().any(|d| d.id == device),
             None => true,
         });
         if push.len() != before {
@@ -164,7 +201,30 @@ impl Store {
             .lock()
             .unwrap()
             .get(desktop)
-            .is_some_and(|e| e.devices.iter().any(|d| d == device))
+            .is_some_and(|e| e.devices.iter().any(|d| d.id == device))
+    }
+
+    /// Checks `token` for (desktop, device): `hex(sha256(token))` against the announced `auth`,
+    /// compared in constant time.
+    pub fn auth_device(&self, desktop: &str, device: &str, token: Option<&str>) -> DeviceAuth {
+        use sha2::{Digest, Sha256};
+        use subtle::ConstantTimeEq;
+        let map = self.desktops.lock().unwrap();
+        let Some(dev) = map
+            .get(desktop)
+            .and_then(|e| e.devices.iter().find(|d| d.id == device))
+        else {
+            return DeviceAuth::Unknown;
+        };
+        let (Some(expected), Some(token)) = (dev.auth.as_deref(), token) else {
+            return DeviceAuth::Bad;
+        };
+        let got = hex::encode(Sha256::digest(token.as_bytes()));
+        if bool::from(got.as_bytes().ct_eq(expected.as_bytes())) {
+            DeviceAuth::Ok
+        } else {
+            DeviceAuth::Bad
+        }
     }
 
     /// Forgets desktops not seen for `ttl` (unless `keep` says they are connected right now),

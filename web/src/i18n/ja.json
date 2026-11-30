@@ -96,7 +96,9 @@
     "following": "リアルタイム追従中",
     "newActivity": "新しい記録",
     "showMore": "もっと見る",
-    "showLess": "折りたたむ"
+    "showLess": "折りたたむ",
+    "openLink": "開く",
+    "openLinkFailed": "リンクを開けませんでした。"
   },
   "ev": {
     "user": "依頼",

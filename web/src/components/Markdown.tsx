@@ -1,7 +1,9 @@
 import { memo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { api } from '../api';
 import { useT } from '../i18n';
+import { phoneMode } from '../lib/phone';
 import { REDACTION } from '../lib/blocks';
 
 // Redaction markers travel through the Markdown parser as an inline-code sentinel,
@@ -21,7 +23,18 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
         unwrapDisallowed
         components={{
           a: ({ href, children }) => (
-            <a href={href} target="_blank" rel="noreferrer noopener">
+            <a
+              href={href}
+              target="_blank"
+              rel="noreferrer noopener"
+              onClick={(e) => {
+                // The desktop app's window does not open new tabs: hand web links to the
+                // default browser through the local server (a phone opens them itself).
+                if (!href || !/^https?:\/\//i.test(href) || phoneMode()) return;
+                e.preventDefault();
+                api.openUrl(href).catch(() => window.open(href, '_blank', 'noopener,noreferrer'));
+              }}
+            >
               {children}
             </a>
           ),

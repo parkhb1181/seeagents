@@ -172,6 +172,9 @@ pub struct StartNewSessionReq {
     pub effort: Option<String>,
     #[serde(default)]
     pub fast: Option<String>,
+    /// Start in a new git worktree on this new branch (next to the repository).
+    #[serde(default)]
+    pub worktree: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2236,7 +2239,15 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
     let bin = find_cli_binary(bin_name)
         .ok_or_else(|| format!("'{bin_name}' CLI binary not found on this machine"))?;
 
-    let dir = expand_user_dir(req.cwd.as_deref());
+    let mut dir = expand_user_dir(req.cwd.as_deref());
+    if let Some(name) = req
+        .worktree
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        dir = crate::worktree::create(&dir, name).await?;
+    }
     let dir_str = dir.display().to_string();
     let provider = req.provider;
     let path_env = enriched_path();

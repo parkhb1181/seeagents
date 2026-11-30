@@ -81,6 +81,8 @@ export interface BoardSession {
   subagents: SubagentSummary[];
   subagent_counts: StatusCounts;
   orphan_subagent: boolean;
+  /** Stopped on a usage limit (`reset_at` when the error said). */
+  limit?: { reset_at: string | null };
   /** Additive, optional: true when the runner of this app is the writer. */
   managed?: boolean;
   /** Additive, optional: "terminal" | "desktop" | free-form name of the external writer. */
@@ -384,6 +386,8 @@ export interface ScheduleInput {
   effort?: string | null;
   when: ScheduleWhen;
   enabled: boolean;
+  /** Continue this session instead of starting a new one. */
+  resume?: { session_id: string } | null;
 }
 
 /** `GET /api/schedules` */

@@ -11,6 +11,7 @@
 #![allow(dead_code)]
 
 pub mod history;
+pub mod limits;
 pub mod process;
 pub mod redact;
 pub mod status;
@@ -230,6 +231,14 @@ pub struct BoardSession {
     pub subagent_counts: StatusCounts,
     /// True for a Codex subagent rollout whose parent session is not on the board.
     pub orphan_subagent: bool,
+    /// The session stopped on a usage limit (`reset_at`: RFC 3339 when known).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<LimitInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct LimitInfo {
+    pub reset_at: Option<String>,
 }
 
 /// Why a session is in the `needs` group. Codes only; the UI words it.
@@ -923,6 +932,13 @@ pub fn build_board_from(
             subagents: children,
             subagent_counts,
             orphan_subagent: candidate.parsed.codex_subagent,
+            limit: (status == Status::Failed)
+                .then(|| {
+                    parsed.tail.limit.map(|r| LimitInfo {
+                        reset_at: r.map(|t| t.to_rfc3339()),
+                    })
+                })
+                .flatten(),
         };
         counts.add(status);
         match status {

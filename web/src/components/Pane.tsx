@@ -5,6 +5,7 @@ import { phoneMode } from '../lib/phone';
 import { imageForUpload, imageLines, PHONE_MAX_BYTES } from '../lib/attach';
 import { PortLinks } from './PortLinks';
 import { ReviewPanel } from './Review';
+import { LimitBanner } from './LimitBanner';
 import { useT, type TKey } from '../i18n';
 import { fmtDuration } from '../lib/format';
 import { folderOf, sessionKey } from '../lib/status';
@@ -709,6 +710,7 @@ export function Pane({
         </p>
       )}
 
+      {session?.limit && !phoneMode() && <LimitBanner session={session} />}
       {session ? (
         <>
           {review ? (

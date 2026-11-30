@@ -578,13 +578,19 @@
       "time": "時刻を選んでください。",
       "days": "曜日を1つ以上選んでください。",
       "interval": "1〜168時間の間で指定してください。",
-      "tooMany": "予約は50件まで置けます。"
+      "tooMany": "予約は50件まで置けます。",
+      "worktreeName": "ブランチ名には英数字と . _ / - だけ使えます。",
+      "worktreeExists": "同じ名前の worktree がすでにあります。",
+      "notRepo": "このフォルダーは git リポジトリではありません。"
     },
     "newSession": "新しいセッション",
     "firstMessage": "最初のメッセージ",
     "firstMessagePlaceholder": "エージェントに何をさせますか？（⌘/Ctrl + Enter で開始）",
     "start": "開始",
-    "started": "開始しました。エージェントが最初の返答を書くと一覧に表示されます。"
+    "started": "開始しました。エージェントが最初の返答を書くと一覧に表示されます。",
+    "worktree": "新しい git worktree で始める",
+    "worktreeHint": "専用のブランチとフォルダーで、並行するエージェントがぶつからないように",
+    "branch": "ブランチ名"
   },
   "notices": {
     "title": "離れている間に",
@@ -617,5 +623,13 @@
       "modified": "変更",
       "renamed": "名前変更"
     }
+  },
+  "limit": {
+    "stopped": "使用上限で止まりました。",
+    "stoppedUntil": "使用上限で止まりました。{at}に解除されます。",
+    "continueLater": "解除されたら続ける",
+    "scheduled": "{at}に続けます（予約済み）。",
+    "otherAccount": "アカウントと上限",
+    "scheduleName": "続き：{title}"
   }
 }

@@ -1050,3 +1050,34 @@ async fn devices_without_auth_are_refused() {
     sync(&mut d).await;
     assert_eq!(open_sse(&t, DESKTOP, PHONE_A).await.status(), 200);
 }
+
+#[tokio::test]
+async fn unpaired_devices_lose_their_event_stream() {
+    let t = start().await;
+    let mut d = desktop(&t).await;
+    let mut a = open_sse(&t, DESKTOP, PHONE_A).await;
+    let mut b = open_sse(&t, DESKTOP, PHONE_B).await;
+    assert_eq!((a.status().as_u16(), b.status().as_u16()), (200, 200));
+    let list = json!([{ "id": PHONE_B, "auth": auth(PHONE_B) }]);
+    send_json(&mut d, json!({ "type": "devices", "devices": list })).await;
+    sync(&mut d).await;
+    // A's stream ends (end of body), B's stays open.
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match a.chunk().await {
+                Ok(Some(_)) => continue,
+                _ => return true,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(ended, "removed device's stream is closed");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), b.chunk())
+            .await
+            .is_err(),
+        "listed device keeps its stream"
+    );
+    assert_eq!(open_sse(&t, DESKTOP, PHONE_A).await.status(), 404);
+}

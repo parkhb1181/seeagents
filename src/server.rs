@@ -531,6 +531,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/extensions", get(get_extensions))
         .route("/files/open", post(post_open_file))
         .route("/open-url", post(post_open_url))
+        .route("/notices", get(get_notices))
         .route("/schedules", get(get_schedules).post(post_schedule))
         .route("/schedules/{id}", put(put_schedule).delete(delete_schedule))
         .route("/schedules/{id}/enabled", post(post_schedule_enabled))
@@ -1686,6 +1687,17 @@ async fn post_open_file(Json(req): Json<OpenFileReq>) -> axum::response::Respons
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct NoticesQuery {
+    since: Option<u64>,
+}
+
+/// What phones were told about after `since` (to list missed notifications).
+async fn get_notices(Query(q): Query<NoticesQuery>) -> impl IntoResponse {
+    let (notices, last) = crate::notices::since(q.since.unwrap_or(0));
+    Json(serde_json::json!({ "notices": notices, "last": last }))
 }
 
 #[derive(Deserialize)]

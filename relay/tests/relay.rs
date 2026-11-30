@@ -30,12 +30,18 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 struct MockPush {
     calls: Arc<Mutex<Vec<String>>>,
+    payloads: Arc<Mutex<Vec<Option<Vec<u8>>>>>,
     outcome: PushOutcome,
 }
 
 impl PushSender for MockPush {
-    fn send(&self, subscription: web_push::SubscriptionInfo) -> PushFuture {
+    fn send(
+        &self,
+        subscription: web_push::SubscriptionInfo,
+        payload: Option<Vec<u8>>,
+    ) -> PushFuture {
         self.calls.lock().unwrap().push(subscription.endpoint);
+        self.payloads.lock().unwrap().push(payload);
         let outcome = self.outcome.clone();
         Box::pin(async move { outcome })
     }
@@ -46,6 +52,7 @@ struct TestRelay {
     ws: String,
     relay: Arc<Relay>,
     pushes: Arc<Mutex<Vec<String>>>,
+    payloads: Arc<Mutex<Vec<Option<Vec<u8>>>>>,
     dir: tempfile::TempDir,
     client: reqwest::Client,
 }
@@ -53,8 +60,10 @@ struct TestRelay {
 async fn start_in(dir: tempfile::TempDir, settings: Settings, outcome: PushOutcome) -> TestRelay {
     let store = Store::open(Some(dir.path().to_path_buf())).unwrap();
     let pushes = Arc::new(Mutex::new(Vec::new()));
+    let payloads = Arc::new(Mutex::new(Vec::new()));
     let pusher = Arc::new(MockPush {
         calls: pushes.clone(),
+        payloads: payloads.clone(),
         outcome,
     });
     let relay = Relay::new(settings, store, "TEST_PUBLIC_KEY".into(), pusher);
@@ -67,6 +76,7 @@ async fn start_in(dir: tempfile::TempDir, settings: Settings, outcome: PushOutco
         ws: format!("ws://{addr}"),
         relay,
         pushes,
+        payloads,
         dir,
         client: reqwest::Client::new(),
     }
@@ -1108,4 +1118,40 @@ async fn unpaired_devices_lose_their_event_stream() {
         "listed device keeps its stream"
     );
     assert_eq!(open_sse(&t, DESKTOP, PHONE_A).await.status(), 404);
+}
+
+#[tokio::test]
+async fn push_frames_carry_the_sealed_envelope_as_is() {
+    let t = start_with(
+        Settings {
+            push_coalesce: Duration::ZERO,
+            ..Settings::default()
+        },
+        PushOutcome::Sent,
+    )
+    .await;
+    let mut d = desktop(&t).await;
+    assert_eq!(subscribe(&t, DESKTOP, PHONE_A, sub(FCM)).await, 204);
+    let env = json!({ "n": "bm9uY2U", "c": "Y2lwaGVydGV4dA" });
+    send_json(
+        &mut d,
+        json!({ "type": "push", "device": PHONE_A, "env": env }),
+    )
+    .await;
+    sync(&mut d).await;
+    let big = json!({ "n": "x", "c": "y".repeat(4000) });
+    send_json(
+        &mut d,
+        json!({ "type": "push", "device": PHONE_A, "env": big }),
+    )
+    .await;
+    sync(&mut d).await;
+    send_json(&mut d, json!({ "type": "push", "device": PHONE_A })).await;
+    sync(&mut d).await;
+    assert!(wait_until(|| t.payloads.lock().unwrap().len() == 3).await);
+    let got = t.payloads.lock().unwrap().clone();
+    let first: Value = serde_json::from_slice(got[0].as_ref().expect("payload")).unwrap();
+    assert_eq!(first, env);
+    assert!(got[1].is_none(), "too big: sent without a payload");
+    assert!(got[2].is_none());
 }

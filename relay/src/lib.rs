@@ -359,8 +359,14 @@ impl Relay {
             }
             "push" => {
                 let device = frame["device"].as_str().unwrap_or_default();
+                // The desktop's sealed envelope (`{n, c}`), passed on as is; too big → none.
+                let payload = frame
+                    .get("env")
+                    .filter(|e| e.is_object())
+                    .map(|e| e.to_string().into_bytes())
+                    .filter(|p| p.len() <= crate::push::MAX_PAYLOAD);
                 if valid_id(device, 'p') && self.store.has_device(desktop, device) {
-                    self.send_push(desktop.to_string(), device.to_string());
+                    self.send_push(desktop.to_string(), device.to_string(), payload);
                 } else {
                     tracing::debug!(
                         desktop = short(desktop),
@@ -375,7 +381,7 @@ impl Relay {
         None
     }
 
-    fn send_push(self: &Arc<Self>, desktop: String, device: String) {
+    fn send_push(self: &Arc<Self>, desktop: String, device: String, payload: Option<Vec<u8>>) {
         let Some(stored) = self.store.push(&desktop, &device) else {
             tracing::debug!(
                 device = short(&device),
@@ -420,7 +426,7 @@ impl Relay {
         };
         self.push_recent.lock().unwrap().insert(key, now);
         let relay = self.clone();
-        let fut = self.pusher.send(sub);
+        let fut = self.pusher.send(sub, payload);
         tokio::spawn(async move {
             let _permit = permit;
             match fut.await {

@@ -449,7 +449,13 @@
     "lanHttp": "允许在同一 Wi-Fi 下连接（未加密的 HTTP）",
     "lanHttpDesc": "手机端应用在局域网内通过未加密的 HTTP 传输，同一网络中的人可以篡改它并劫持配对。请仅在可信网络中开启；使用中继服务器（https）更安全。",
     "approvals": "在手机上答复权限请求",
-    "approvalsDesc": "离开时（2 分钟无操作），Claude Code 的权限请求会发到手机上允许或拒绝。开启后会在 ~/.claude/settings.json 中添加钩子。"
+    "approvalsDesc": "离开时（2 分钟无操作），Claude Code 的权限请求会发到手机上允许或拒绝。开启后会在 ~/.claude/settings.json 中添加钩子。",
+    "pushNeeds": "手机通知：会话需要你",
+    "pushApprovals": "手机通知：权限请求和提问",
+    "pushFailed": "手机通知：会话失败",
+    "pushDone": "手机通知：会话完成",
+    "pushWhenActive": "正在使用这台电脑时也通知手机",
+    "pushWhenActiveDesc": "关闭后，若最近两分钟内在这台电脑上有操作，就不会推送到手机。手机列表里仍会保留。"
   },
   "phoneApp": {
     "pairing": "正在连接这部手机",
@@ -574,5 +580,15 @@
     "firstMessagePlaceholder": "要让智能体做什么？（⌘/Ctrl + Enter 开始）",
     "start": "开始",
     "started": "已开始。智能体写出第一条回复后会出现在列表中。"
+  },
+  "notices": {
+    "title": "离开期间",
+    "clear": "全部标为已读",
+    "kind": {
+      "needs": "需要你",
+      "approval": "等待许可",
+      "failed": "失败",
+      "done": "完成"
+    }
   }
 }

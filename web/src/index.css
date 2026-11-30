@@ -3530,6 +3530,36 @@ body.is-tray {
   box-shadow: inset 0 0 0 1px var(--accent);
 }
 
+/* Missed notifications (phone). */
+.notices {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  max-height: 40vh;
+  overflow: auto;
+}
+.notices-head {
+  display: flex;
+  align-items: center;
+  padding: 0 2px;
+}
+.tag-needs,
+.tag-approval {
+  border-color: var(--needs);
+  color: var(--needs);
+}
+.tag-failed {
+  border-color: var(--failed);
+  color: var(--failed);
+}
+.tag-done {
+  border-color: var(--done);
+  color: var(--done);
+}
+
 /* "Open" buttons for links in an agent's message (like Claude's). */
 .link-buttons {
   display: flex;

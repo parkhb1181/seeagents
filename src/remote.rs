@@ -361,7 +361,7 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
             [
                 "api",
                 "health" | "meta" | "board" | "dashboard" | "settings" | "models" | "history"
-                | "commands" | "approvals",
+                | "commands" | "approvals" | "notices",
             ],
         ) => true,
         ("GET", ["api", "sessions", "claude" | "codex", id, "events"]) => safe(id),
@@ -1043,7 +1043,7 @@ impl Remote {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let Some(me) = weak.upgrade() else { return };
                 let mut changed = false;
-                let mut wake = Vec::new();
+                let mut fresh: Vec<crate::notices::Notice> = Vec::new();
                 if let Some(brief) = crate::desktop::board().await {
                     let now: HashMap<String, crate::desktop::SessionState> =
                         brief.sessions.iter().map(|s| (s.key(), s.state)).collect();
@@ -1051,20 +1051,44 @@ impl Remote {
                         changed = true;
                         for s in &brief.sessions {
                             use crate::desktop::SessionState as S;
+                            use crate::notices::Kind;
                             let before = last_states.get(&s.key()).copied();
-                            let urgent = matches!(s.state, S::Needs | S::Failed | S::Done);
-                            if !first && urgent && before.is_some_and(|b| b != s.state) {
-                                wake.push(json!({ "key": s.key(), "state": format!("{:?}", s.state).to_lowercase(), "project": s.project }));
+                            let kind = match s.state {
+                                S::Needs => Kind::Needs,
+                                S::Failed => Kind::Failed,
+                                S::Done => Kind::Done,
+                                _ => continue,
+                            };
+                            if !first && before.is_some_and(|b| b != s.state) {
+                                fresh.push(crate::notices::record(
+                                    kind,
+                                    Some(s.key()),
+                                    s.project.clone(),
+                                    s.title.as_deref().unwrap_or(""),
+                                ));
                             }
                         }
                         last_states = now;
                     }
                 }
-                let approvals: HashSet<String> = crate::approvals::pending()
-                    .into_iter()
-                    .map(|a| a.id)
-                    .collect();
-                let new_approval = approvals.difference(&last_approvals).next().is_some();
+                let pending = crate::approvals::pending();
+                let approvals: HashSet<String> = pending.iter().map(|a| a.id.clone()).collect();
+                if !first {
+                    for a in pending.iter().filter(|a| !last_approvals.contains(&a.id)) {
+                        let what = a
+                            .questions
+                            .as_ref()
+                            .and_then(|q| q.first())
+                            .map(|q| q.question.clone())
+                            .unwrap_or_else(|| format!("{}: {}", a.tool, a.detail));
+                        fresh.push(crate::notices::record(
+                            crate::notices::Kind::Approval,
+                            Some(format!("{}:{}", a.provider, a.session_id)),
+                            a.project.clone(),
+                            &what,
+                        ));
+                    }
+                }
                 if approvals != last_approvals {
                     changed = true;
                     last_approvals = approvals;
@@ -1077,11 +1101,25 @@ impl Remote {
                         push: false,
                     });
                 }
-                if !wake.is_empty() || new_approval {
+                if !fresh.is_empty() {
+                    // Push only what the user asked for, not while they are at the computer
+                    // (unless asked), and not the same session twice within seconds.
+                    let prefs = crate::settings::current().phone_notify.clone();
+                    let wanted: Vec<&crate::notices::Notice> = fresh
+                        .iter()
+                        .filter(|n| crate::notices::wanted(n.kind, &prefs))
+                        .collect();
+                    let away = prefs.when_active || crate::notices::user_away().await;
+                    let push = away
+                        && !wanted.is_empty()
+                        && wanted.iter().fold(false, |any, n| {
+                            let key = format!("{:?}:{}", n.kind, n.key.as_deref().unwrap_or(""));
+                            crate::notices::reserve_push(&key) || any
+                        });
                     me.notify(PhoneEvent {
                         kind: "notice",
-                        data: json!({ "sessions": wake, "approval": new_approval }),
-                        push: true,
+                        data: json!({ "notices": fresh, "push": wanted }),
+                        push,
                     });
                 }
             }
@@ -1286,7 +1324,15 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
                         let frame = json!({ "type": "event", "device": device, "env": env });
                         if tx.send(Message::Text(frame.to_string().into())).await.is_err() { broken = true; break; }
                         if event.push {
-                            let push = json!({ "type": "push", "device": device });
+                            // What the notification says, sealed for this phone only.
+                            let shown: Vec<Value> = event.data["push"]
+                                .as_array()
+                                .map(|l| l.iter().take(3).map(|n| json!({
+                                    "kind": n["kind"], "key": n["key"], "project": n["project"], "title": n["title"],
+                                })).collect())
+                                .unwrap_or_default();
+                            let env = pc::seal_json(&key, &json!({ "type": "push", "notices": shown, "ts": Utc::now().timestamp_millis() }));
+                            let push = json!({ "type": "push", "device": device, "env": env });
                             if tx.send(Message::Text(push.to_string().into())).await.is_err() { broken = true; break; }
                         }
                     }
@@ -1748,6 +1794,7 @@ mod tests {
             ("POST", "/api/approvals/x-1"),
             ("GET", "/api/approvals"),
             ("GET", "/api/history?q=a&limit=5"),
+            ("GET", "/api/notices?since=3"),
         ] {
             assert!(phone_may_call(m, p), "{m} {p}");
         }
@@ -1772,6 +1819,14 @@ mod tests {
             ("POST", "/api/sessions/send?x=1"),
             ("POST", "/api/approvals/x-1?a=b"),
             ("GET", "/api/board#x"),
+            ("POST", "/api/open-url"),
+            ("POST", "/api/files/open"),
+            ("GET", "/api/schedules"),
+            ("POST", "/api/schedules"),
+            ("POST", "/api/schedules/x/run"),
+            ("GET", "/api/artifacts"),
+            ("GET", "/api/extensions"),
+            ("GET", "/api/search?q=a"),
         ] {
             assert!(!phone_may_call(m, p), "{m} {p}");
         }

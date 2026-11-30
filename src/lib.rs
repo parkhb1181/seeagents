@@ -30,6 +30,7 @@ pub mod logging;
 mod mcp;
 mod models;
 mod news;
+mod notices;
 mod notifier;
 mod oauth;
 mod phone_crypto;

@@ -156,6 +156,7 @@ export interface Settings {
   credentialVault: boolean;
   /** Ask paired phones about Claude Code permission prompts while you are away. */
   phoneApprovals: boolean;
+  phoneNotify: { needs: boolean; approvals: boolean; failed: boolean; done: boolean; whenActive: boolean };
   /** Let Claude Code and Codex hand work to each other (installs the delegate skill). */
   autoDelegate: boolean;
   /** Per-session choices made in this app (`provider:id` → meta). Only kept here, never written to transcripts. */
@@ -294,6 +295,20 @@ export interface ApprovalQuestion {
   header: string;
   options: { label: string; description: string }[];
   multiSelect: boolean;
+}
+
+/** `GET /api/notices`: what phones were told about (to list missed notifications). */
+export interface Notice {
+  seq: number;
+  at: string;
+  kind: 'needs' | 'approval' | 'failed' | 'done';
+  key: string | null;
+  project: string | null;
+  title: string;
+}
+export interface NoticesPage {
+  notices: Notice[];
+  last: number;
 }
 
 /** `GET /api/search`: sessions whose messages contain every word of the query. */

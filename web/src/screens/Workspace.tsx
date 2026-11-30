@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type CSS
 import { AddAccountDialog, useDiscover } from '../components/AccountDialogs';
 import { DropTarget, Pane, type DropZone, type PaneAccount } from '../components/Pane';
 import { Sidebar } from '../components/Sidebar';
-import { ApprovalsBar } from '../components/Phone';
+import { ApprovalsBar, NoticesBar } from '../components/Phone';
 import { LibraryPanel, NewSessionDialog, type LibraryView } from '../components/Library';
 import { phoneMode } from '../lib/phone';
 import { Splitter, drawnSizes } from '../components/Splitter';
@@ -516,6 +516,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       )}
       {/* On a phone the session list covers the main pane: answers go above everything. */}
       {phone && <ApprovalsBar />}
+      {phone && <NoticesBar onOpen={open} />}
       <div className="workspace">
         {!solo && (
         <Sidebar

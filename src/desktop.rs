@@ -107,6 +107,8 @@ pub struct SessionBrief {
     pub state: SessionState,
     /// Project folder name (never a transcript line).
     pub project: Option<String>,
+    /// The session's title (phone notices only; sealed end to end).
+    pub title: Option<String>,
 }
 
 impl SessionBrief {
@@ -135,6 +137,8 @@ struct RawSession {
     project: Option<String>,
     #[serde(default)]
     cwd: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -186,6 +190,12 @@ pub fn brief_from_board_json(body: &[u8]) -> Option<BoardBrief> {
         .flat_map(|(state, list)| {
             list.into_iter().map(move |raw| SessionBrief {
                 project: folder_name(&raw),
+                title: raw
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(|t| t.chars().take(120).collect()),
                 provider: raw.provider,
                 id: raw.id,
                 state,

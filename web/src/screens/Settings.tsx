@@ -208,6 +208,11 @@ export function Settings() {
       set: (v) => api.setLanHttp(v).then(setRemote, (e: unknown) => setPhoneError(errorText(e))),
     },
     { kind: 'toggle', label: t('phone.approvals'), desc: t('phone.approvalsDesc'), value: s.phoneApprovals, set: (v) => patch({ phoneApprovals: v }) },
+    { kind: 'toggle', label: t('phone.pushNeeds'), value: s.phoneNotify.needs, set: (v) => patch({ phoneNotify: { needs: v } }) },
+    { kind: 'toggle', label: t('phone.pushApprovals'), value: s.phoneNotify.approvals, set: (v) => patch({ phoneNotify: { approvals: v } }) },
+    { kind: 'toggle', label: t('phone.pushFailed'), value: s.phoneNotify.failed, set: (v) => patch({ phoneNotify: { failed: v } }) },
+    { kind: 'toggle', label: t('phone.pushDone'), value: s.phoneNotify.done, set: (v) => patch({ phoneNotify: { done: v } }) },
+    { kind: 'toggle', label: t('phone.pushWhenActive'), desc: t('phone.pushWhenActiveDesc'), value: s.phoneNotify.whenActive, set: (v) => patch({ phoneNotify: { whenActive: v } }) },
     { kind: 'button', label: t('phone.pair'), desc: phoneError ?? t('phone.pairDesc'), action: t('phone.pairAction'), primary: true, onClick: pairPhone },
     ...(remote?.devices ?? []).map(
       (d): Row => ({

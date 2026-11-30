@@ -382,12 +382,13 @@ async fn fetch_text_for_client(
 
     // Fast path: talk to local running seeagents daemon (5ms response, warm cache)
     if force_refresh {
-        let _ = crate::cli::with_token(http.post(format!("{server_url}/api/refresh?lang={norm_lang}")))
-            // Writes to the local API must carry this header (see `security.rs`).
-            .header(crate::security::CLIENT_HEADER, "1")
-            .timeout(std::time::Duration::from_secs(12))
-            .send()
-            .await;
+        let _ =
+            crate::cli::with_token(http.post(format!("{server_url}/api/refresh?lang={norm_lang}")))
+                // Writes to the local API must carry this header (see `security.rs`).
+                .header(crate::security::CLIENT_HEADER, "1")
+                .timeout(std::time::Duration::from_secs(12))
+                .send()
+                .await;
     }
 
     let mut query_params: Vec<(&str, &str)> = vec![("lang", norm_lang)];

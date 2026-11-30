@@ -318,7 +318,10 @@ mod tests {
         let leftovers = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp") && e.file_name() != "store.json.tmp")
+            .filter(|e| {
+                e.file_name().to_string_lossy().ends_with(".tmp")
+                    && e.file_name() != "store.json.tmp"
+            })
             .count();
         assert_eq!(leftovers, 0);
         // Migrated and backup copies are owner-only too.

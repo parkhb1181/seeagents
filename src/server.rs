@@ -2363,7 +2363,11 @@ mod tests {
         assert!(csp.iter().any(|v| v == "frame-ancestors 'none'"), "{csp:?}");
         // With it: allowed.
         let authed = authed(&server);
-        let ok = authed.get(format!("{url}/api/settings")).send().await.unwrap();
+        let ok = authed
+            .get(format!("{url}/api/settings"))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(ok.status(), 200);
         // `seeagents open`: a single-use ticket is traded for the token.
         let ticket = json_of(
@@ -2484,7 +2488,11 @@ mod tests {
             .unwrap();
         assert_eq!(opted.status(), 200);
         assert_eq!(json_of(opted).await["lan_http"], false);
-        let _ = http.post(format!("{url}/api/remote/disable")).header("x-seeagents", "1").send().await;
+        let _ = http
+            .post(format!("{url}/api/remote/disable"))
+            .header("x-seeagents", "1")
+            .send()
+            .await;
 
         let unmarked = http
             .post(format!("{url}/api/remote/pair"))

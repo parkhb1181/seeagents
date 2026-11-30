@@ -159,6 +159,7 @@ export interface Settings {
   /** Ask paired phones about Claude Code permission prompts while you are away. */
   phoneApprovals: boolean;
   phoneNotify: { needs: boolean; approvals: boolean; failed: boolean; done: boolean; whenActive: boolean };
+  externalNotify: { kind: 'off' | 'ntfy' | 'webhook'; url: string };
   /** Let Claude Code and Codex hand work to each other (installs the delegate skill). */
   autoDelegate: boolean;
   /** Per-session choices made in this app (`provider:id` → meta). Only kept here, never written to transcripts. */

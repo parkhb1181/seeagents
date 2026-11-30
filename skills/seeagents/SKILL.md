@@ -29,7 +29,9 @@ Other commands:
 
 If `seeagents` is not on `PATH` yet, query the local daemon directly:
 ```bash
-curl -s "http://127.0.0.1:4747/api/cook"
+# The API token is this user's <data dir>/api-token (macOS path shown; Linux: ~/.config/seeagents).
+AUTH="Authorization: Bearer $(cat "$HOME/Library/Application Support/seeagents/api-token")"
+curl -s -H "$AUTH" "http://127.0.0.1:4747/api/cook"
 # Korean:
-curl -s "http://127.0.0.1:4747/api/cook?lang=ko"
+curl -s -H "$AUTH" "http://127.0.0.1:4747/api/cook?lang=ko"
 ```

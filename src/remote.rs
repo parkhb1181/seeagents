@@ -839,6 +839,8 @@ impl Remote {
             .header(header::HOST, format!("127.0.0.1:{port}"))
             .header(crate::security::CLIENT_HEADER, "1")
             .header(header::CONTENT_TYPE, "application/json")
+            // Already authenticated with the device key; the API token is for other callers.
+            .extension(crate::security::InProcess)
             .body(if has_body {
                 Body::from(serde_json::to_vec(&body).unwrap_or_default())
             } else {

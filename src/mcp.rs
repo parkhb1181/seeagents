@@ -382,8 +382,7 @@ async fn fetch_text_for_client(
 
     // Fast path: talk to local running seeagents daemon (5ms response, warm cache)
     if force_refresh {
-        let _ = http
-            .post(format!("{server_url}/api/refresh?lang={norm_lang}"))
+        let _ = crate::cli::with_token(http.post(format!("{server_url}/api/refresh?lang={norm_lang}")))
             // Writes to the local API must carry this header (see `security.rs`).
             .header(crate::security::CLIENT_HEADER, "1")
             .timeout(std::time::Duration::from_secs(12))
@@ -399,8 +398,7 @@ async fn fetch_text_for_client(
         query_params.push(("full", "1"));
     }
 
-    if let Ok(resp) = http
-        .get(format!("{server_url}/api/cook"))
+    if let Ok(resp) = crate::cli::with_token(http.get(format!("{server_url}/api/cook")))
         .query(&query_params)
         .timeout(std::time::Duration::from_secs(6))
         .send()

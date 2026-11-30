@@ -142,7 +142,9 @@ pub fn bearer(value: Option<&str>) -> Option<&str> {
 
 /// Does `presented` match `token` (constant time)?
 pub fn token_matches(token: &str, presented: Option<&str>) -> bool {
-    presented.is_some_and(|p| !token.is_empty() && crate::phone_crypto::same(p.as_bytes(), token.as_bytes()))
+    presented.is_some_and(|p| {
+        !token.is_empty() && crate::phone_crypto::same(p.as_bytes(), token.as_bytes())
+    })
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -406,15 +408,34 @@ mod tests {
 
     #[test]
     fn api_needs_the_token_except_a_few_routes() {
-        for path in ["/api/board", "/api/settings", "/api/sessions/shell", "/api", "/api/auth/ticket"] {
+        for path in [
+            "/api/board",
+            "/api/settings",
+            "/api/sessions/shell",
+            "/api",
+            "/api/auth/ticket",
+        ] {
             assert!(needs_token(path), "{path}");
         }
-        for path in ["/", "/index.html", "/assets/app.js", "/api/health", "/api/oauth/google/callback", "/api/auth/exchange"] {
+        for path in [
+            "/",
+            "/index.html",
+            "/assets/app.js",
+            "/api/health",
+            "/api/oauth/google/callback",
+            "/api/auth/exchange",
+        ] {
             assert!(!needs_token(path), "{path}");
         }
         let token = "a".repeat(64);
-        assert!(token_matches(&token, bearer(Some(&format!("Bearer {token}")))));
-        assert!(token_matches(&token, bearer(Some(&format!("bearer  {token} ")))));
+        assert!(token_matches(
+            &token,
+            bearer(Some(&format!("Bearer {token}")))
+        ));
+        assert!(token_matches(
+            &token,
+            bearer(Some(&format!("bearer  {token} ")))
+        ));
         assert!(!token_matches(&token, bearer(Some(&token))));
         assert!(!token_matches(&token, bearer(Some("Bearer nope"))));
         assert!(!token_matches(&token, None));
@@ -441,12 +462,18 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let path = token_path(&dir);
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
             // A token others could read is replaced.
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
             let second = load_or_create_token(&dir).unwrap();
             assert_ne!(second, first);
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

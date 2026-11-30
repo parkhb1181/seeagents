@@ -692,7 +692,10 @@ impl Remote {
         };
         self.persist();
         tracing::info!(on, "phone access on the local network changed");
-        if on && enabled && let Some(ip) = lan_address() {
+        if on
+            && enabled
+            && let Some(ip) = lan_address()
+        {
             self.ensure_lan(ip).await?;
         }
         Ok(())
@@ -865,7 +868,11 @@ impl Remote {
 
     /// Take a slot for a LAN event stream, or `None` when a limit is reached.
     fn open_stream_slot(&self, device: &str, peer: IpAddr) -> Option<StreamSlot> {
-        let keys = [format!("dev:{device}"), format!("ip:{peer}"), "all".to_owned()];
+        let keys = [
+            format!("dev:{device}"),
+            format!("ip:{peer}"),
+            "all".to_owned(),
+        ];
         let limits = [
             MAX_LAN_STREAMS_PER_DEVICE,
             MAX_LAN_STREAMS_PER_PEER,
@@ -2067,7 +2074,8 @@ mod tests {
 
     #[test]
     fn lan_http_is_off_for_new_state_and_kept_for_existing_lan_phones() {
-        let dir = std::env::temp_dir().join(format!("seeagents-remote-lan-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("seeagents-remote-lan-{}", uuid::Uuid::new_v4()));
         assert!(!Remote::new(&dir).status().lan_http, "new installs: off");
         // A remote.json from before the switch with a LAN phone keeps working.
         let mut old = Saved::fresh();
@@ -2093,8 +2101,14 @@ mod tests {
     #[tokio::test]
     async fn pairing_without_lan_http_or_relay_is_refused() {
         let remote = Remote::in_memory();
-        assert_eq!(remote.start_pairing().await.unwrap_err(), RemoteError::LanOff);
-        assert!(remote.lock().lan.is_none(), "no plain-http listener was opened");
+        assert_eq!(
+            remote.start_pairing().await.unwrap_err(),
+            RemoteError::LanOff
+        );
+        assert!(
+            remote.lock().lan.is_none(),
+            "no plain-http listener was opened"
+        );
     }
 
     #[test]
@@ -2244,7 +2258,11 @@ mod tests {
         let r = http.get(&first_url).send().await.unwrap();
         assert_eq!(r.status(), 401, "a proof works once");
         for i in 2..=MAX_LAN_STREAMS_PER_DEVICE {
-            let r = http.get(proof(&format!("e{i}"), "events")).send().await.unwrap();
+            let r = http
+                .get(proof(&format!("e{i}"), "events"))
+                .send()
+                .await
+                .unwrap();
             assert_eq!(r.status(), 200);
             open.push(r);
         }

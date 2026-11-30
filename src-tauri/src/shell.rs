@@ -145,9 +145,7 @@ fn initial_main_size(app: &AppHandle) -> (f64, f64) {
 
 pub fn create_main(app: &AppHandle, show: bool) -> tauri::Result<WebviewWindow> {
     let shell = app.state::<Shell>();
-    let url: Url = shell.ui_url("")
-        .parse()
-        .expect("loopback url");
+    let url: Url = shell.ui_url("").parse().expect("loopback url");
     let (width, height) = initial_main_size(app);
     let builder = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::External(url))
         .title("SeeAgents")
@@ -288,9 +286,7 @@ pub fn popover_position(
 
 fn create_popover(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let shell = app.state::<Shell>();
-    let url: Url = shell.ui_url("#/tray")
-        .parse()
-        .expect("loopback url");
+    let url: Url = shell.ui_url("#/tray").parse().expect("loopback url");
     let builder = WebviewWindowBuilder::new(app, POPOVER, WebviewUrl::External(url))
         .title("SeeAgents")
         .inner_size(POPOVER_SIZE.0, POPOVER_SIZE.1)

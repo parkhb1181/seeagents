@@ -162,7 +162,9 @@ impl Relay {
         vapid_public: String,
         pusher: Arc<dyn PushSender>,
     ) -> Arc<Self> {
-        let push_slots = Arc::new(tokio::sync::Semaphore::new(settings.max_push_in_flight.max(1)));
+        let push_slots = Arc::new(tokio::sync::Semaphore::new(
+            settings.max_push_in_flight.max(1),
+        ));
         let relay = Arc::new(Self {
             push_slots,
             push_recent: Mutex::default(),
@@ -406,7 +408,10 @@ impl Relay {
             self.settings.push_per_minute,
             MINUTE,
         ) {
-            tracing::info!(desktop = short(&desktop), "push rate limit reached, dropped");
+            tracing::info!(
+                desktop = short(&desktop),
+                "push rate limit reached, dropped"
+            );
             return;
         }
         let Ok(permit) = self.push_slots.clone().try_acquire_owned() else {

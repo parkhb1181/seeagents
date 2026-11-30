@@ -31,6 +31,7 @@ import type {
 } from './types';
 import type { Lang } from './lib/format';
 import { phoneMode, phoneRequest } from './lib/phone';
+import { currentToken } from './lib/auth';
 
 /** `VITE_MOCK=1` at build/dev time, or `?mock=1` in the URL, serves fixtures instead of the backend. */
 export const MOCK: boolean =
@@ -71,6 +72,9 @@ async function request<T>(path: string, init: { method?: string; body?: unknown 
   if (init.body !== undefined) headers['Content-Type'] = 'application/json';
   // Every state-changing request carries this header; the backend rejects cross-site posts without it.
   if (method !== 'GET') headers['X-SeeAgents'] = '1';
+  // This user's API token: other accounts on the computer can reach loopback too.
+  const token = currentToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
   let res: Response;
   try {
     res = await fetch(path, {

@@ -15,6 +15,10 @@ execute commands through the API, or make SeeAgents send data off the machine.
 ## Design guarantees
 
 - Loopback-only API with Host-header validation and a required `X-SeeAgents` header on non-GET requests.
+- Every `/api` request (reads included, except `/api/health`) needs this user's API token from
+  `<data dir>/api-token` (mode 0600), so other accounts on the same computer cannot use the API.
+  UI pages also refuse to be framed (`X-Frame-Options: DENY`, `frame-ancestors 'none'`).
+- Credential files (`store.json`, `remote.json`, `api-token`) are created owner-only from the first byte.
 - Agent logs are opened read-only; displayed text is passed through secret redaction.
 - Account tokens are stored only in the local data folder or the OS credential vault and are only sent to the
   provider that issued them.

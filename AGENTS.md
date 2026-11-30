@@ -22,11 +22,17 @@ cargo build --release
 ```
 
 ## 3. Connect the User's Accounts Automatically
-Once `http://127.0.0.1:4747/api/health` returns `{"ok":true}`:
+Once `http://127.0.0.1:4747/api/health` returns `{"ok":true}`, read this user's API token
+(every `/api` call except `health` needs it; other accounts on the computer do not have it):
+```bash
+# macOS: "$HOME/Library/Application Support/seeagents"  Linux: "$HOME/.config/seeagents"
+# Windows: "%APPDATA%\seeagents"  (or $SEEAGENTS_DATA_DIR when set)
+AUTH="Authorization: Bearer $(cat "$HOME/Library/Application Support/seeagents/api-token")"
+```
 
 1. **Auto-discover local logins (Codex, Antigravity, Claude):**
    ```bash
-   curl -s -X POST -H "X-SeeAgents: 1" http://127.0.0.1:4747/api/discover \
+   curl -s -X POST -H "X-SeeAgents: 1" -H "$AUTH" http://127.0.0.1:4747/api/discover \
      -H "Content-Type: application/json" \
      -d '{"include_keychain":true}'
    ```
@@ -35,26 +41,26 @@ Once `http://127.0.0.1:4747/api/health` returns `{"ok":true}`:
 2. **Connect extra accounts (same service, multiple accounts — e.g. 2nd ChatGPT in Firefox, Claude Max, 2nd Google/Antigravity):**
    ```bash
    # provider: "codex" | "antigravity" | "claude"
-   SID=$(curl -s -X POST -H "X-SeeAgents: 1" http://127.0.0.1:4747/api/oauth/start \
+   SID=$(curl -s -X POST -H "X-SeeAgents: 1" -H "$AUTH" http://127.0.0.1:4747/api/oauth/start \
      -H "Content-Type: application/json" \
      -d '{"provider":"codex","label":"Codex #2"}' | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
 
    # browser: "firefox" | "chrome" | "default"
-   curl -s -X POST -H "X-SeeAgents: 1" "http://127.0.0.1:4747/api/oauth/sessions/$SID/open" \
+   curl -s -X POST -H "X-SeeAgents: 1" -H "$AUTH" "http://127.0.0.1:4747/api/oauth/sessions/$SID/open" \
      -H "Content-Type: application/json" \
      -d '{"browser":"firefox"}'
    ```
    - For **Codex**, **Antigravity** and **Claude**: the browser callback completes automatically after the user approves (Claude comes back to a one-off loopback port).
    - Only if Claude's session reports `"workflow": "manual_code"` (no loopback port could be opened): ask the user to paste the `code#state` shown by Anthropic, then submit it:
      ```bash
-     curl -s -X POST -H "X-SeeAgents: 1" "http://127.0.0.1:4747/api/oauth/sessions/$SID/code" \
+     curl -s -X POST -H "X-SeeAgents: 1" -H "$AUTH" "http://127.0.0.1:4747/api/oauth/sessions/$SID/code" \
        -H "Content-Type: application/json" \
        -d '{"code":"<PASTE_CODE_HERE>"}'
      ```
 
 3. **Verify all connected accounts:**
    ```bash
-   curl -s -X POST -H "X-SeeAgents: 1" http://127.0.0.1:4747/api/refresh
+   curl -s -X POST -H "X-SeeAgents: 1" -H "$AUTH" http://127.0.0.1:4747/api/refresh
    ```
 
 ## 4. Connect `seeagents` Directly Inside Your Chat (CLI + Skill — Recommended, Zero Context Overhead)
@@ -103,6 +109,9 @@ a delegated agent cannot delegate again. Also exposed as the MCP tool `seeagents
 ## Local API rules
 - The API only answers on loopback and only to `Host: 127.0.0.1:<port>` / `localhost:<port>`.
 - Every request that is not `GET` must carry the header `X-SeeAgents: 1` (the examples above do).
+- Every `/api` request except `GET /api/health` must carry `Authorization: Bearer <token>`, the
+  token being the content of `<data dir>/api-token` (mode 0600). The `seeagents` CLI and MCP
+  server read it themselves; `seeagents open` signs the browser in with a one-time ticket.
 - The port is 4747 unless it was taken at startup; the running port is recorded in
   `<data dir>/server.json` and reported by `GET /api/health` and `GET /api/meta`.
 - Full route reference: `docs/API.md`.

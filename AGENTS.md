@@ -102,7 +102,7 @@ subtasks to each other on their own:
 ```bash
 seeagents delegate --cd "$PWD" "Review src/auth.rs for bugs. List real problems only."
 ```
-`--to auto|codex|claude|agy`, `--write` (default read-only), `--fresh`, `--max-chars N`, `--json`.
+`--to auto|codex|claude|agy`, `--write` (default read-only; `agy` cannot be held read-only and needs it), `--fresh`, `--max-chars N`, `--json`.
 Only the capped final answer comes back; the sub-session is resumed per folder for 12 hours;
 a delegated agent cannot delegate again. Also exposed as the MCP tool `seeagents_delegate`.
 

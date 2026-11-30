@@ -13,7 +13,7 @@ name = "seeagents"
 path = "src/main.rs"
 
 [dependencies]
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["fs"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -46,6 +46,7 @@ tower = { version = "0.5", features = ["util"] }
 # Outbound WebSocket to the relay
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+portable-pty = "0.9"
 
 # Bringing the terminal / app window that owns a session to the front (POST /api/sessions/focus)
 [target.'cfg(windows)'.dependencies]

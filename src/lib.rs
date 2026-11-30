@@ -47,6 +47,7 @@ mod sessions;
 pub mod settings;
 mod setup;
 mod store;
+mod terminal;
 mod updater;
 mod worktree;
 

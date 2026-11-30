@@ -547,6 +547,11 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         )
         .route("/sessions/{provider}/{id}/events", get(get_session_events))
         .route("/sessions/{provider}/{id}/diff", get(get_session_diff))
+        .route(
+            "/sessions/{provider}/{id}/terminal",
+            post(post_terminal_ticket),
+        )
+        .route("/terminal/ws", get(get_terminal_ws))
         .route("/sessions/open", post(post_open_native_app))
         .route("/sessions/focus", post(post_focus_session))
         .route("/sessions/send", post(post_send_session_prompt))
@@ -2311,6 +2316,43 @@ struct EventsQuery {
 
 /// One page (newest first request, then `?before=`) of a session's own transcript as
 /// redacted events: what a workspace pane renders.
+/// A single-use ticket for a terminal in the session's folder.
+async fn post_terminal_ticket(
+    Path((provider, id)): Path<(String, String)>,
+) -> axum::response::Response {
+    match crate::remote::board_cwd(&provider.to_ascii_lowercase(), &id).await {
+        Some(cwd) if std::path::Path::new(&cwd).is_dir() => {
+            Json(serde_json::json!({ "ticket": crate::terminal::issue(cwd.into()) }))
+                .into_response()
+        }
+        _ => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "not_found" })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TerminalQuery {
+    ticket: String,
+}
+
+/// The terminal stream (ticket instead of the token, see `security::token_exempt`).
+async fn get_terminal_ws(
+    ws: axum::extract::ws::WebSocketUpgrade,
+    Query(q): Query<TerminalQuery>,
+) -> axum::response::Response {
+    match crate::terminal::redeem(&q.ticket) {
+        Some(cwd) => ws.on_upgrade(move |socket| crate::terminal::serve(socket, cwd)),
+        None => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "bad_ticket" })),
+        )
+            .into_response(),
+    }
+}
+
 /// What a session changed in its folder (`git diff HEAD` + new files).
 async fn get_session_diff(
     Path((provider, id)): Path<(String, String)>,

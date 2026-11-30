@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
-import { ArrowUp, ChevronDown, FileDiff, GitCompare, ImagePlus, Plus, Square, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
+import { ArrowUp, ChevronDown, FileDiff, GitCompare, ImagePlus, Plus, Terminal as TerminalSquare, Square, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
 import { imageForUpload, imageLines, PHONE_MAX_BYTES } from '../lib/attach';
 import { PortLinks } from './PortLinks';
 import { ReviewPanel } from './Review';
+import { TerminalPanel } from './TerminalPanel';
 import { LimitBanner } from './LimitBanner';
 import { useT, type TKey } from '../i18n';
 import { fmtDuration } from '../lib/format';
@@ -594,6 +595,7 @@ export function Pane({
   const [menu, setMenu] = useState(false);
   const [changesOnly, setChangesOnly] = useState(false);
   const [review, setReview] = useState(false);
+  const [terminal, setTerminal] = useState(false);
   const [insert, setInsert] = useState<{ text: string; seq: number } | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
   const state = useSessionEvents(paneRef, focused, Boolean(session));
@@ -689,10 +691,29 @@ export function Pane({
           title={t('review.title')}
           aria-pressed={review}
           disabled={!session}
-          onClick={() => setReview((v) => !v)}
+          onClick={() => {
+            setReview((v) => !v);
+            setTerminal(false);
+          }}
         >
           <GitCompare size={16} aria-hidden="true" />
         </button>
+        {!phoneMode() && (
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={t('terminal.title')}
+            title={t('terminal.title')}
+            aria-pressed={terminal}
+            disabled={!session}
+            onClick={() => {
+              setTerminal((v) => !v);
+              setReview(false);
+            }}
+          >
+            <TerminalSquare size={16} aria-hidden="true" />
+          </button>
+        )}
         {!phoneMode() && (
           <button type="button" className="icon-btn" aria-label={t('pane.goWindow')} title={t('pane.goWindow')} disabled={!session} onClick={focusWindow}>
             <SquareTerminal size={16} aria-hidden="true" />
@@ -713,7 +734,9 @@ export function Pane({
       {session?.limit && !phoneMode() && <LimitBanner session={session} />}
       {session ? (
         <>
-          {review ? (
+          {terminal ? (
+            <TerminalPanel pane={paneRef} />
+          ) : review ? (
             <ReviewPanel
               pane={paneRef}
               onInsert={(text) => setInsert((cur) => ({ text, seq: (cur?.seq ?? 0) + 1 }))}

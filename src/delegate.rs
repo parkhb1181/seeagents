@@ -56,6 +56,12 @@ impl Target {
         }
     }
 
+    /// Can this agent's CLI be held to read-only for every run, resumes included?
+    /// Antigravity's CLI has no such switch, so it is only used with `write`.
+    pub fn enforces_read_only(self) -> bool {
+        !matches!(self, Self::Agy)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
@@ -362,6 +368,15 @@ fn save_full(target: Target, text: &str) -> Option<String> {
     Some(path.display().to_string())
 }
 
+/// `-c` override for `codex exec resume` (which takes no `-s`).
+fn resume_sandbox(write: bool) -> &'static str {
+    if write {
+        "sandbox_mode=\"workspace-write\""
+    } else {
+        "sandbox_mode=\"read-only\""
+    }
+}
+
 pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
     if req.task.trim().is_empty() {
         return Err("the task is empty".into());
@@ -380,6 +395,13 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
     };
     if Some(target) == me && req.to.is_none() {
         return Err("auto routing picked the calling agent itself".into());
+    }
+    if !req.write && !target.enforces_read_only() {
+        return Err(format!(
+            "{} cannot be limited to read-only from the command line; \
+             pass --write (write: true) to let it edit files, or pick codex or claude",
+            target.name()
+        ));
     }
     let bin = binary(target).ok_or_else(|| format!("`{}` is not installed", target.bin()))?;
     let resume = if req.fresh {
@@ -409,9 +431,8 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
             Some(id) => {
                 cmd.args(["exec", "resume", "--skip-git-repo-check", "--json", "-o"]);
                 cmd.arg(&out_file).arg(id).arg(&prompt);
-                if req.write {
-                    cmd.args(["-c", "sandbox_mode=\"workspace-write\""]);
-                }
+                // Always explicit: a resumed thread must not keep a wider sandbox.
+                cmd.args(["-c", resume_sandbox(req.write)]);
             }
             None => {
                 cmd.args(["exec", "--skip-git-repo-check", "--json", "-s"]);
@@ -607,6 +628,31 @@ mod tests {
         assert!(b.contains("Review src/lib.rs"));
         assert!(b.contains("Do not edit"));
         assert!(brief("x", true, 3000).contains("may edit"));
+    }
+
+    #[test]
+    fn read_only_is_enforced_for_every_target_and_resume() {
+        assert!(Target::Codex.enforces_read_only());
+        assert!(Target::Claude.enforces_read_only());
+        assert!(!Target::Agy.enforces_read_only());
+        assert_eq!(resume_sandbox(false), "sandbox_mode=\"read-only\"");
+        assert_eq!(resume_sandbox(true), "sandbox_mode=\"workspace-write\"");
+    }
+
+    #[tokio::test]
+    async fn read_only_delegation_to_antigravity_is_refused() {
+        let err = run(DelegateReq {
+            to: Some(Target::Agy),
+            task: "look".into(),
+            cwd: std::env::temp_dir(),
+            write: false,
+            fresh: true,
+            max_chars: 1000,
+            timeout: std::time::Duration::from_secs(30),
+        })
+        .await
+        .unwrap_err();
+        assert!(err.contains("read-only"), "{err}");
     }
 
     #[test]

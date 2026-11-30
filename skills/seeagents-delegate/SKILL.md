@@ -15,7 +15,8 @@ seeagents delegate --cd "$PWD" "Review the diff in src/auth.rs for bugs. List re
 
 - `--to auto` (default) picks the other company's agent that has the most 5-hour quota left;
   `--to codex` / `--to claude` force one. (`--to agy` runs Antigravity, but only when the user asks
-  for it: Google does not support wrapping its CLI on consumer plans.)
+  for it: Google does not support wrapping its CLI on consumer plans. Its CLI cannot be held to
+  read-only, so it also needs `--write`.)
 - Read-only by default. Add `--write` only when the sub-agent should change files, and never let
   two agents edit the same files at once.
 - The sub-agent's session for this folder is resumed automatically for 12 hours, so follow-up

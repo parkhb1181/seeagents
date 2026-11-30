@@ -275,6 +275,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     }
     let data_dir = opts.data_dir.clone().unwrap_or_else(default_data_dir);
     crate::schedules::init(&data_dir);
+    crate::attachments::init(&data_dir);
     if opts.log_to_file || opts.log_to_stdout {
         logging::init(
             opts.log_to_file.then_some(data_dir.as_path()),
@@ -532,6 +533,8 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/files/open", post(post_open_file))
         .route("/open-url", post(post_open_url))
         .route("/notices", get(get_notices))
+        .route("/ports", get(get_ports))
+        .route("/attachments", post(post_attachment))
         .route("/schedules", get(get_schedules).post(post_schedule))
         .route("/schedules/{id}", put(put_schedule).delete(delete_schedule))
         .route("/schedules/{id}/enabled", post(post_schedule_enabled))
@@ -1687,6 +1690,36 @@ async fn post_open_file(Json(req): Json<OpenFileReq>) -> axum::response::Respons
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct AttachmentReq {
+    /// base64 (a `data:` URL prefix is fine).
+    data: String,
+}
+
+/// Save an image to hand to an agent; answers its path.
+async fn post_attachment(Json(req): Json<AttachmentReq>) -> axum::response::Response {
+    match tokio::task::spawn_blocking(move || crate::attachments::save(&req.data)).await {
+        Ok(Ok(path)) => {
+            Json(serde_json::json!({ "path": path.display().to_string() })).into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// TCP ports listening on this computer, with the folder of the process (dev servers).
+async fn get_ports() -> impl IntoResponse {
+    Json(
+        tokio::task::spawn_blocking(crate::ports::listening)
+            .await
+            .unwrap_or_default(),
+    )
 }
 
 #[derive(Deserialize)]

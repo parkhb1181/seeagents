@@ -297,6 +297,15 @@ export interface ApprovalQuestion {
   multiSelect: boolean;
 }
 
+/** `GET /api/ports`: a TCP port listening on this computer. */
+export interface Listening {
+  port: number;
+  pid: number;
+  command: string;
+  cwd: string;
+  local_only: boolean;
+}
+
 /** `GET /api/notices`: what phones were told about (to list missed notifications). */
 export interface Notice {
   seq: number;

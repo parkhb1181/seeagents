@@ -1,0 +1,61 @@
+/** Images attached to a message: shrunk in the browser, then saved on the computer. */
+
+/** Through the relay a request is at most 256 KiB, base64 included. */
+export const PHONE_MAX_BYTES = 170 * 1024;
+const MAX_SIDE = 1920;
+
+function readAsDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result));
+    r.onerror = () => reject(r.error ?? new Error('read failed'));
+    r.readAsDataURL(blob);
+  });
+}
+
+function loadImage(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('not an image'));
+    img.src = url;
+  });
+}
+
+/**
+ * The image as a data URL, re-encoded as JPEG (smaller each try) when it is bigger than
+ * `maxBytes` or larger than ~1920 px. PNG / GIF / WebP under the limit pass unchanged.
+ */
+export async function imageForUpload(file: Blob, maxBytes: number): Promise<string> {
+  const original = await readAsDataUrl(file);
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await loadImage(url);
+    const big = Math.max(img.naturalWidth, img.naturalHeight) > MAX_SIDE;
+    if (file.size <= maxBytes && !big) return original;
+    let side = Math.min(MAX_SIDE, Math.max(img.naturalWidth, img.naturalHeight));
+    for (let quality = 0.85; ; ) {
+      const scale = side / Math.max(img.naturalWidth, img.naturalHeight);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return original;
+      ctx.fillStyle = '#fff'; // transparent PNGs on white, not black
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      const data = canvas.toDataURL('image/jpeg', quality);
+      // base64 is 4/3 of the bytes.
+      if ((data.length - data.indexOf(',') - 1) * 0.75 <= maxBytes || side <= 480) return data;
+      if (quality > 0.55) quality -= 0.15;
+      else side = Math.round(side * 0.75);
+    }
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+/** The text that hands saved images to the agent (an absolute path per line). */
+export function imageLines(paths: string[]): string {
+  return paths.map((p) => `[Attached image: ${p}]`).join('\n');
+}

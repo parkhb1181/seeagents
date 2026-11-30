@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
-import { ArrowUp, ChevronDown, FileDiff, Plus, Square, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
+import { ArrowUp, ChevronDown, FileDiff, ImagePlus, Plus, Square, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
+import { imageForUpload, imageLines, PHONE_MAX_BYTES } from '../lib/attach';
+import { PortLinks } from './PortLinks';
 import { useT, type TKey } from '../i18n';
 import { fmtDuration } from '../lib/format';
 import { folderOf, sessionKey } from '../lib/status';
@@ -154,6 +156,9 @@ function Composer({
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
   const [runs, setRuns] = useState<ShellRun[]>([]);
+  const [images, setImages] = useState<{ path: string; preview: string }[]>([]);
+  const [attaching, setAttaching] = useState(0);
+  const fileInput = useRef<HTMLInputElement>(null);
   const [cardOpen, setCardOpen] = useState(0);
   const [commands, setCommands] = useState<SlashCommand[] | null>(null);
   const [slashAt, setSlashAt] = useState(0);
@@ -220,16 +225,31 @@ function Composer({
     );
   };
 
-  /** What goes to the agent: shell output first (if any), then the typed text. */
+  /** What goes to the agent: shell output first (if any), the typed text, then images. */
   const withContext = (prompt: string) => {
     const ctx = shellContext(runs);
-    return ctx ? `${ctx}\n\n${prompt}` : prompt;
+    const withShell = ctx ? `${ctx}\n\n${prompt}` : prompt;
+    const pics = imageLines(images.map((i) => i.path));
+    return pics ? `${withShell}\n\n${pics}`.trim() : withShell;
+  };
+  const addImages = (files: Iterable<File>) => {
+    for (const file of files) {
+      if (!file.type.startsWith('image/')) continue;
+      setAttaching((n) => n + 1);
+      imageForUpload(file, onPhone ? PHONE_MAX_BYTES : 8 * 1024 * 1024)
+        .then((data) => api.attachImage(data).then((r) => ({ data, path: r.path })))
+        .then(
+          ({ data, path }) => setImages((l) => [...l, { path, preview: data }].slice(-6)),
+          (e: unknown) => setNotice({ tone: 'error', text: t('composer.attachFailed', { msg: e instanceof Error ? e.message : String(e) }) }),
+        )
+        .finally(() => setAttaching((n) => n - 1));
+    }
   };
   const choice = { model: m.model || undefined, effort: m.effort || undefined, fast: m.fast || undefined };
 
   const send = () => {
     const raw = text.trim();
-    if (!raw || busy || locked) return;
+    if ((!raw && images.length === 0) || busy || locked || attaching > 0) return;
     if (bash) {
       const command = raw.slice(1).trim();
       if (command) runShell(command);
@@ -250,6 +270,7 @@ function Composer({
         if (!live) sentFromHere.add(key);
         setText('');
         setRuns([]);
+        setImages([]);
         const done =
           r.mode === 'live_queued'
             ? t('composer.liveQueued')
@@ -395,6 +416,25 @@ function Composer({
           <p className="muted small">{t('composer.shellAttached')}</p>
         </div>
       )}
+      {(images.length > 0 || attaching > 0) && (
+        <ul className="attach-strip" aria-label={t('composer.attach')}>
+          {images.map((img) => (
+            <li key={img.path}>
+              <img src={img.preview} alt={t('composer.imageAlt')} />
+              <button
+                type="button"
+                className="attach-remove"
+                aria-label={t('composer.removeImage')}
+                title={t('composer.removeImage')}
+                onClick={() => setImages((l) => l.filter((x) => x.path !== img.path))}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            </li>
+          ))}
+          {attaching > 0 && <li className="attach-pending" aria-busy="true" />}
+        </ul>
+      )}
       <div className={`composer-box${locked ? ' locked' : ''}${bash ? ' bash' : ''}`}>
         {shown.length > 0 && (
           <ul className="slash-list" role="listbox" aria-label="/">
@@ -434,14 +474,44 @@ function Composer({
           }
           onChange={(e) => setText(bash ? `!${e.target.value}` : e.target.value)}
           onKeyDown={onKeyDown}
+          onPaste={(e) => {
+            const files = Array.from(e.clipboardData.files).filter((f) => f.type.startsWith('image/'));
+            if (files.length > 0) {
+              e.preventDefault();
+              addImages(files);
+            }
+          }}
         />
+        <input
+          ref={fileInput}
+          type="file"
+          accept="image/*"
+          multiple
+          hidden
+          onChange={(e) => {
+            if (e.target.files) addImages(Array.from(e.target.files));
+            e.target.value = '';
+          }}
+        />
+        {!bash && (
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={t('composer.attach')}
+            title={t('composer.attach')}
+            disabled={locked || images.length >= 6}
+            onClick={() => fileInput.current?.click()}
+          >
+            <ImagePlus size={16} aria-hidden="true" />
+          </button>
+        )}
         {bash && <span className="bash-badge">bash</span>}
         <button
           type="button"
           className="icon-btn icon-act btn-send"
           aria-label={t('composer.send')}
           title={t('composer.send')}
-          disabled={locked || busy || !text.trim() || text.trim() === '!'}
+          disabled={locked || busy || attaching > 0 || ((!text.trim() || text.trim() === '!') && images.length === 0)}
           onClick={send}
         >
           <ArrowUp size={18} aria-hidden="true" />
@@ -580,6 +650,7 @@ export function Pane({
             />
           )}
         </div>
+        {session && !phoneMode() && <PortLinks cwd={session.cwd} />}
         {session && (
           <span className={`pane-status st-${session.status}`}>
             {t(`status.${session.status}`)}

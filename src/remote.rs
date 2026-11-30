@@ -377,6 +377,8 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
             ],
         ) => safe(id) && safe(agent),
         ("POST", ["api", "sessions", "send" | "stop"]) => true,
+        // Photos for a message: images only, saved under a server-chosen name.
+        ("POST", ["api", "attachments"]) => true,
         ("POST", ["api", "approvals", id]) => safe(id) && *id != "request",
         _ => false,
     }
@@ -1795,6 +1797,7 @@ mod tests {
             ("GET", "/api/approvals"),
             ("GET", "/api/history?q=a&limit=5"),
             ("GET", "/api/notices?since=3"),
+            ("POST", "/api/attachments"),
         ] {
             assert!(phone_may_call(m, p), "{m} {p}");
         }
@@ -1827,6 +1830,8 @@ mod tests {
             ("GET", "/api/artifacts"),
             ("GET", "/api/extensions"),
             ("GET", "/api/search?q=a"),
+            ("GET", "/api/ports"),
+            ("POST", "/api/attachments?x=1"),
         ] {
             assert!(!phone_may_call(m, p), "{m} {p}");
         }

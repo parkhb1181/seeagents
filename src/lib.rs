@@ -32,6 +32,7 @@ mod notifier;
 mod oauth;
 mod platform;
 mod providers;
+pub mod remote;
 pub mod security;
 pub mod server;
 mod sessions;

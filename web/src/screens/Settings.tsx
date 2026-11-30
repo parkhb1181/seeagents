@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { api } from '../api';
 import { AddAccountDialog } from '../components/AccountDialogs';
 import { Mark, Switch } from '../components/ui';
 import { LANGS, LANG_NAMES, useT, type TKey } from '../i18n';
 import { useData, useSettings } from '../state/app';
-import type { LangSetting, QuotaRefresh, Settings as SettingsShape } from '../types';
+import type { LangSetting, PairingOffer, QuotaRefresh, RemoteStatus, Settings as SettingsShape } from '../types';
 
 type Row =
   | { kind: 'toggle'; label: string; desc?: string; value: boolean; set: (v: boolean) => void }
@@ -21,9 +21,11 @@ interface Section {
   desc: string;
   note?: string;
   rows: Row[];
+  /** Rendered under the card (the phone QR). */
+  extra?: ReactNode;
 }
 
-const SECTION_IDS = ['general', 'accounts', 'sessions', 'notify', 'privacy', 'shortcuts', 'updates', 'about'] as const;
+const SECTION_IDS = ['general', 'accounts', 'sessions', 'notify', 'phone', 'privacy', 'shortcuts', 'updates', 'about'] as const;
 type SectionId = (typeof SECTION_IDS)[number];
 
 const splitList = (v: string) => v.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
@@ -91,6 +93,26 @@ export function Settings() {
   const [adding, setAdding] = useState(false);
   const [update, setUpdate] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [remote, setRemote] = useState<RemoteStatus | null>(null);
+  const [offer, setOffer] = useState<PairingOffer | null>(null);
+  const [phoneError, setPhoneError] = useState<string | null>(null);
+
+  // Phone access status, polled only while its tab is open (a paired phone shows up here).
+  useEffect(() => {
+    if (tab !== 'phone' && !query) return;
+    let live = true;
+    const load = () => api.getRemote().then((r) => live && setRemote(r), () => {});
+    load();
+    const timer = setInterval(load, 3000);
+    return () => {
+      live = false;
+      clearInterval(timer);
+    };
+  }, [tab, query]);
+  useEffect(() => {
+    // Drop the QR once it was used (a new phone appeared) or expired.
+    if (offer && remote && (!remote.enabled || !remote.offer_expires_at)) setOffer(null);
+  }, [offer, remote]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -135,6 +157,59 @@ export function Settings() {
     a.click();
     URL.revokeObjectURL(url);
   };
+
+  const errorText = (e: unknown) => t('phone.error', { msg: e instanceof Error ? e.message : String(e) });
+  const pairPhone = () => {
+    setPhoneError(null);
+    api.pairPhone().then(
+      // Show the QR only together with a status that knows about it, or the
+      // "used or expired" check below would drop it at once.
+      (o) =>
+        api.getRemote().then(
+          (r) => {
+            setRemote(r);
+            setOffer(o);
+          },
+          () => setOffer(o),
+        ),
+      (e: unknown) => setPhoneError(errorText(e)),
+    );
+  };
+  const disablePhone = () => {
+    setOffer(null);
+    api.disableRemote().then(setRemote, (e: unknown) => setPhoneError(errorText(e)));
+  };
+  const removePhone = (id: string) => api.removePhone(id).then(setRemote, (e: unknown) => setPhoneError(errorText(e)));
+  const clock = (iso: string) => new Date(iso).toLocaleTimeString();
+  const phoneRows: Row[] = [
+    {
+      kind: 'info',
+      label: t('phone.status'),
+      desc: t('phone.firewall'),
+      value: remote?.enabled ? t('phone.statusOn', { address: remote.address ?? '' }) : t('phone.statusOff'),
+    },
+    { kind: 'button', label: t('phone.pair'), desc: phoneError ?? t('phone.pairDesc'), action: t('phone.pairAction'), primary: true, onClick: pairPhone },
+    ...(remote?.devices ?? []).map(
+      (d): Row => ({
+        kind: 'button',
+        label: d.name,
+        desc: d.last_seen ? t('phone.lastSeen', { time: clock(d.last_seen) }) : t('phone.neverSeen'),
+        action: t('phone.remove'),
+        onClick: () => removePhone(d.id),
+      }),
+    ),
+    ...(remote?.enabled
+      ? [{ kind: 'button', label: t('phone.turnOff'), desc: t('phone.turnOffDesc'), action: t('phone.turnOffAction'), onClick: disablePhone } as Row]
+      : []),
+  ];
+  const phoneQr = offer && (
+    <div className="card settings-card phone-qr">
+      <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(offer.qr_svg)}`} alt={t('phone.qrAlt')} width={240} height={240} />
+      <p className="muted small">{t('phone.expires', { time: clock(offer.expires_at) })}</p>
+      <p className="muted small">{t('phone.linkHint')}</p>
+      <code className="kbd-text phone-url">{offer.url}</code>
+    </div>
+  );
 
   const sections: Record<SectionId, Section> = {
     general: {
@@ -271,6 +346,14 @@ export function Settings() {
         },
       ],
     },
+    phone: {
+      id: 'phone',
+      label: t('phone.title'),
+      desc: t('phone.desc'),
+      note: t('phone.note'),
+      rows: phoneRows,
+      extra: phoneQr,
+    },
     privacy: {
       id: 'privacy',
       label: t('set.privacy'),
@@ -377,8 +460,8 @@ export function Settings() {
               {sec.desc && <p className="muted">{sec.desc}</p>}
             </div>
             <div className="card settings-card">
-              {sec.rows.map((row) => (
-                <div key={row.label} className="settings-row">
+              {sec.rows.map((row, i) => (
+                <div key={`${i}-${row.label}`} className="settings-row">
                   <div className="settings-label">
                     <span>{row.label}</span>
                     {row.desc && <span className="muted small">{row.desc}</span>}
@@ -387,6 +470,7 @@ export function Settings() {
                 </div>
               ))}
             </div>
+            {sec.extra}
             {sec.note && <p className="muted settings-note">{sec.note}</p>}
           </section>
         ))}

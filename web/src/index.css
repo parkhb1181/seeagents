@@ -3047,3 +3047,21 @@ body.is-tray {
     animation: none;
   }
 }
+/* Phone pairing QR (Settings → Phone) */
+.phone-qr {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+  padding: 16px;
+}
+.phone-qr img {
+  background: #fff;
+  border-radius: 8px;
+}
+.phone-url {
+  word-break: break-all;
+  text-align: center;
+  user-select: all;
+}

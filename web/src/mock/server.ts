@@ -1,7 +1,7 @@
 // In-browser stand-in for the backend, used only in mock mode (loaded lazily, never in a normal build path).
 import { ApiError } from '../api';
 import { deepMerge } from '../lib/poll';
-import type { DeepPartial, OAuthSessionView, ProviderKind, PublicAccount, Settings } from '../types';
+import type { DeepPartial, OAuthSessionView, PairingOffer, ProviderKind, PublicAccount, RemoteStatus, Settings } from '../types';
 import {
   DEFAULT_SETTINGS,
   META,
@@ -21,6 +21,27 @@ const DOWN = params.get('down') === '1';
 let settings: Settings = DEFAULT_SETTINGS;
 let accounts: PublicAccount[] = EMPTY ? [] : buildAccounts();
 const oauth = new Map<string, { view: OAuthSessionView; polls: number }>();
+
+// Phone access: an in-memory stand-in with one fake phone after the first QR.
+let remote: RemoteStatus = { enabled: false, address: null, offer_expires_at: null, devices: [], max_devices: 5 };
+function mockRemote(method: string, seg: string[]): unknown {
+  if (seg[1] === 'pair') {
+    const expires = new Date(Date.now() + 5 * 60_000).toISOString();
+    remote = {
+      ...remote,
+      enabled: true,
+      address: '192.168.0.10:4748',
+      offer_expires_at: expires,
+      devices: remote.devices.length ? remote.devices : [{ id: 'p1', name: 'iPhone', paired_at: new Date().toISOString(), last_seen: null }],
+    };
+    const qr = '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240"><rect width="240" height="240" fill="#fff"/><rect x="20" y="20" width="60" height="60"/><rect x="160" y="20" width="60" height="60"/><rect x="20" y="160" width="60" height="60"/></svg>';
+    const offer: PairingOffer = { url: 'http://192.168.0.10:4748/m#pair=demo', qr_svg: qr, address: remote.address ?? '', expires_at: expires };
+    return offer;
+  }
+  if (seg[1] === 'disable') remote = { ...remote, enabled: false, address: null, offer_expires_at: null, devices: [] };
+  if (seg[1] === 'devices' && method === 'DELETE') remote = { ...remote, devices: remote.devices.filter((d) => d.id !== seg[2]) };
+  return remote;
+}
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const notFound = () => new ApiError(404, 'not found');
@@ -71,6 +92,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
     return EMPTY ? { ...board, groups: { running: [], needs: [], failed: [], stopped: [], done: [] }, hidden_done: 0 } : board;
   }
   if (seg[0] === 'meta') return META;
+  if (seg[0] === 'remote') return mockRemote(method, seg);
   if (seg[0] === 'settings') {
     if (method === 'PATCH') settings = deepMerge(settings, body as DeepPartial<Settings>);
     return settings;

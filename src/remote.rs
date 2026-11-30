@@ -1,71 +1,167 @@
-//! Phone access over the local network ("폰 연결", docs/MOBILE.md, stage 1).
+//! Phone access ("폰 연결"): docs/MOBILE.md and docs/REMOTE-PROTOCOL.md.
 //!
-//! Off by default. Nothing here touches the loopback API or its guard
-//! ([`crate::security`]): when the user asks for a pairing QR in the desktop UI, a
-//! **second, separate** listener starts on this machine's private LAN address and
-//! serves only:
+//! Off by default. A paired phone runs the same web app as the desktop and talks to
+//! this computer through one encrypted channel (NaCl secretbox with a key made for
+//! that phone at pairing time), either:
 //!
-//! - `GET  /m`               the phone page (static HTML, no data);
-//! - `POST /m/api/pair`      trade the one-time code from the QR for a device token;
-//! - `GET  /m/api/board`     a reduced, read-only board, for a paired device only.
+//! - directly on the local network: a **separate** listener on this machine's private
+//!   address (never the loopback API), which serves the web app, `POST /m/api/pair`,
+//!   `POST /m/api/rpc` and `GET /m/api/events`; or
+//! - through a relay on the internet (`relay/`), which only ever sees ciphertext.
 //!
-//! Every request on that listener must come from a private, link-local or loopback
-//! peer address and carry `Host: <advertised ip>:<port>` (DNS rebinding). The pairing
-//! code is random (256 bits), single use and expires after five minutes; device
-//! tokens are random too and only their SHA-256 is kept, in memory. Turning phone
-//! access off, or quitting the app, stops the listener and forgets every device.
+//! Each decrypted request is checked against an allow-list and then handed to the local
+//! API router in process, so the phone gets exactly the desktop's behaviour for the
+//! routes it may use, and nothing else (no shell, Trash, settings, accounts, …).
+//! The pairing secret travels only in the QR; device keys live in `remote.json`
+//! (mode 0600) next to the rest of SeeAgents' data.
 
+use crate::phone_crypto::{self as pc, Envelope, Key};
 use axum::{
     Json, Router,
-    body::Bytes,
-    extract::{ConnectInfo, Request, State},
+    body::{Body, Bytes},
+    extract::{ConnectInfo, Query, Request, State},
     http::{HeaderValue, Method, StatusCode, header},
     middleware::Next,
-    response::{Html, IntoResponse, Response},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
     routing::{get, post},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
-    future::Future,
+    collections::{HashMap, HashSet},
+    convert::Infallible,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    pin::Pin,
-    sync::{Arc, Mutex, Weak},
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use tokio::{net::TcpListener, sync::broadcast, sync::oneshot, task::JoinHandle};
 
 /// Preferred LAN port (the loopback API keeps 4747). Falls back to a free port.
 pub const LAN_PORT: u16 = 4748;
 /// How long a pairing QR stays valid.
 pub const OFFER_TTL: Duration = Duration::from_secs(5 * 60);
-/// Wrong codes tolerated before the current QR is thrown away.
+/// Wrong proofs tolerated before the current QR is thrown away.
 const MAX_FAILURES: u8 = 5;
 /// Paired phones at the same time.
 pub const MAX_DEVICES: usize = 5;
-/// Finished sessions sent to the phone (the rest stay on the desktop).
-const DONE_LIMIT: usize = 20;
+/// A request whose timestamp is further than this from our clock is refused.
+const CLOCK_SKEW_MS: i64 = 120_000;
+/// Request ids are remembered this long (replay protection).
+const REPLAY_WINDOW: Duration = Duration::from_secs(600);
+/// Largest phone request accepted (envelope included).
+const MAX_BODY: usize = 256 * 1024;
 
-const PHONE_PAGE: &str = include_str!("remote_mobile.html");
+const FILE_NAME: &str = "remote.json";
 
-type BoardFuture = Pin<Box<dyn Future<Output = Option<Bytes>> + Send>>;
-type BoardSource = Arc<dyn Fn() -> BoardFuture + Send + Sync>;
+/// What `remote.json` holds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Saved {
+    desktop_id: String,
+    desktop_secret: String,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    relay_url: Option<String>,
+    #[serde(default)]
+    devices: Vec<SavedDevice>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedDevice {
+    id: String,
+    name: String,
+    /// base64url device key.
+    key: String,
+    paired_at: DateTime<Utc>,
+    #[serde(default)]
+    last_seen: Option<DateTime<Utc>>,
+    /// `lan` or `relay`: the path the phone paired on, and the only one its key works
+    /// on (a key from a plain-http LAN page is never good on the internet).
+    #[serde(default)]
+    via: String,
+}
+
+/// Which path a phone request came in on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via {
+    Lan,
+    Relay,
+}
+
+impl Via {
+    fn as_str(self) -> &'static str {
+        match self {
+            Via::Lan => "lan",
+            Via::Relay => "relay",
+        }
+    }
+}
+
+fn hex_id(prefix: &str) -> String {
+    let bytes: [u8; 16] = pc::random_bytes();
+    format!(
+        "{prefix}{}",
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    )
+}
+
+/// `d_…` / `p_…` ids as the relay accepts them.
+pub fn valid_id(id: &str, prefix: char) -> bool {
+    id.len() == 34
+        && id.starts_with(prefix)
+        && id.as_bytes()[1] == b'_'
+        && id[2..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl Saved {
+    fn fresh() -> Self {
+        Saved {
+            desktop_id: hex_id("d_"),
+            desktop_secret: pc::b64(&pc::random_bytes::<32>()),
+            enabled: false,
+            relay_url: None,
+            devices: Vec::new(),
+        }
+    }
+}
+
+/// One event for paired phones (sealed per device before it leaves).
+#[derive(Debug, Clone, Serialize)]
+pub struct PhoneEvent {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub data: Value,
+    /// Also wake the phone with a push (relay only).
+    #[serde(skip)]
+    pub push: bool,
+}
+
+type Dispatch = (Router, u16);
 
 /// Phone-access state of one server.
 pub struct Remote {
     inner: Mutex<Inner>,
-    board: BoardSource,
+    file: Option<PathBuf>,
+    dispatch: OnceLock<Dispatch>,
+    web_dist: OnceLock<Option<PathBuf>>,
+    events: broadcast::Sender<PhoneEvent>,
+    seen: Mutex<HashMap<String, Instant>>,
 }
 
-#[derive(Default)]
 struct Inner {
+    saved: Saved,
     lan: Option<Lan>,
     offer: Option<Offer>,
-    devices: Vec<Device>,
+    relay: Option<JoinHandle<()>>,
+    relay_connected: bool,
+    watcher: Option<JoinHandle<()>>,
 }
 
 struct Lan {
@@ -84,26 +180,21 @@ impl Drop for Lan {
 }
 
 struct Offer {
-    hash: [u8; 32],
+    proof: String,
+    wrap: Key,
     expires: Instant,
     expires_at: DateTime<Utc>,
     failures: u8,
-}
-
-struct Device {
-    id: String,
-    name: String,
-    token_hash: [u8; 32],
-    paired_at: DateTime<Utc>,
-    last_seen: Option<DateTime<Utc>>,
 }
 
 /// What the desktop UI shows (`GET /api/remote`). Never contains a secret.
 #[derive(Debug, Serialize)]
 pub struct RemoteStatus {
     pub enabled: bool,
-    /// `ip:port` the phone dials, while enabled.
+    /// `ip:port` the phone dials on the LAN, while enabled.
     pub address: Option<String>,
+    pub relay_url: Option<String>,
+    pub relay_connected: bool,
     pub offer_expires_at: Option<DateTime<Utc>>,
     pub devices: Vec<DeviceView>,
     pub max_devices: usize,
@@ -120,12 +211,14 @@ pub struct DeviceView {
 /// A fresh pairing QR (`POST /api/remote/pair`). Shown once, on this machine only.
 #[derive(Debug, Serialize)]
 pub struct PairingOffer {
-    /// `http://<ip>:<port>/m#pair=<code>`: the code rides in the fragment, which
-    /// browsers never send to the server or put in a Referer.
+    /// The pairing secret rides in the URL fragment, which browsers never send to a
+    /// server or put in a Referer.
     pub url: String,
     pub qr_svg: String,
     pub address: String,
     pub expires_at: DateTime<Utc>,
+    /// `lan` or `relay`: where the QR points.
+    pub via: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,11 +227,13 @@ pub enum RemoteError {
     NoLanAddress,
     /// The LAN listener could not be started.
     Bind,
-    /// The phone's code is unknown, used, or wrong.
+    /// The phone's proof is unknown, used, or wrong.
     BadCode,
     /// The QR expired.
     Expired,
     TooManyDevices,
+    /// The relay address is not an https URL.
+    BadRelay,
 }
 
 impl RemoteError {
@@ -149,6 +244,7 @@ impl RemoteError {
             RemoteError::BadCode => "bad_pairing_code",
             RemoteError::Expired => "pairing_code_expired",
             RemoteError::TooManyDevices => "too_many_devices",
+            RemoteError::BadRelay => "bad_relay_url",
         }
     }
 
@@ -157,6 +253,7 @@ impl RemoteError {
             RemoteError::NoLanAddress | RemoteError::Bind => StatusCode::SERVICE_UNAVAILABLE,
             RemoteError::BadCode | RemoteError::Expired => StatusCode::UNAUTHORIZED,
             RemoteError::TooManyDevices => StatusCode::CONFLICT,
+            RemoteError::BadRelay => StatusCode::BAD_REQUEST,
         }
     }
 
@@ -169,6 +266,7 @@ impl RemoteError {
             RemoteError::BadCode => "Unknown or already used pairing code. Scan a new QR.",
             RemoteError::Expired => "The pairing QR expired. Make a new one on the computer.",
             RemoteError::TooManyDevices => "Too many phones are paired. Remove one first.",
+            RemoteError::BadRelay => "The relay address must start with https://",
         }
     }
 
@@ -181,33 +279,92 @@ impl RemoteError {
     }
 }
 
-fn random_secret() -> String {
-    let mut buf = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut buf);
-    URL_SAFE_NO_PAD.encode(buf)
+/// The decrypted phone request.
+#[derive(Debug, Deserialize)]
+struct RpcRequest {
+    ts: i64,
+    rid: String,
+    method: String,
+    path: String,
+    #[serde(default)]
+    body: Value,
 }
 
-fn digest(secret: &str) -> [u8; 32] {
-    Sha256::digest(secret.as_bytes()).into()
-}
-
-/// Constant-time equality, so a wrong token leaks nothing through timing.
-fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+/// Which routes a paired phone may reach (docs/REMOTE-PROTOCOL.md).
+pub fn phone_may_call(method: &str, path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or("");
+    if path.contains("..") || path.contains("//") || !path.starts_with("/api/") {
+        return false;
+    }
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let safe = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    match (method, parts.as_slice()) {
+        (
+            "GET",
+            [
+                "api",
+                "health" | "meta" | "board" | "dashboard" | "settings" | "models" | "history"
+                | "commands" | "approvals",
+            ],
+        ) => true,
+        ("GET", ["api", "sessions", "claude" | "codex", id, "events"]) => safe(id),
+        (
+            "GET",
+            [
+                "api",
+                "sessions",
+                "claude" | "codex",
+                id,
+                "subagents",
+                agent,
+            ],
+        ) => safe(id) && safe(agent),
+        ("POST", ["api", "sessions", "send" | "stop"]) => true,
+        ("POST", ["api", "approvals", id]) => safe(id) && *id != "request",
+        _ => false,
+    }
 }
 
 impl Remote {
-    /// Phone access backed by the server's cached board.
-    pub fn new() -> Arc<Self> {
-        Self::with_board(Arc::new(|| {
-            Box::pin(crate::server::cached_board()) as BoardFuture
-        }))
+    /// Phone access with its state in `<data_dir>/remote.json`.
+    pub fn new(data_dir: &std::path::Path) -> Arc<Self> {
+        let file = data_dir.join(FILE_NAME);
+        let saved = std::fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
+            .filter(|s| valid_id(&s.desktop_id, 'd'))
+            .unwrap_or_else(Saved::fresh);
+        let remote = Self::build(saved, Some(file));
+        remote.persist();
+        remote
     }
 
-    fn with_board(board: BoardSource) -> Arc<Self> {
+    #[cfg(test)]
+    fn in_memory() -> Arc<Self> {
+        Self::build(Saved::fresh(), None)
+    }
+
+    fn build(saved: Saved, file: Option<PathBuf>) -> Arc<Self> {
+        let (events, _) = broadcast::channel(64);
         Arc::new(Self {
-            inner: Mutex::new(Inner::default()),
-            board,
+            inner: Mutex::new(Inner {
+                saved,
+                lan: None,
+                offer: None,
+                relay: None,
+                relay_connected: false,
+                watcher: None,
+            }),
+            file,
+            dispatch: OnceLock::new(),
+            web_dist: OnceLock::new(),
+            events,
+            seen: Mutex::new(HashMap::new()),
         })
     }
 
@@ -215,17 +372,68 @@ impl Remote {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Write `remote.json` (0600). Holds device keys, so never world-readable.
+    fn persist(&self) {
+        let Some(file) = &self.file else { return };
+        let saved = self.lock().saved.clone();
+        let Ok(bytes) = serde_json::to_vec_pretty(&saved) else {
+            return;
+        };
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = file.with_extension("json.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            // Created 0600 from the first byte: it holds device keys.
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let written = options.open(&tmp).and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(&bytes)?;
+            f.sync_all()
+        });
+        if written.is_ok() {
+            let _ = std::fs::rename(&tmp, file);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    /// Called once the local API router exists: phone requests are dispatched to it.
+    /// Resumes phone access if it was on when the app last quit.
+    pub fn attach(self: &Arc<Self>, router: Router, port: u16, web_dist: Option<PathBuf>) {
+        let _ = self.dispatch.set((router, port));
+        let _ = self.web_dist.set(web_dist);
+        let resume = self.lock().saved.enabled;
+        if resume {
+            let me = Arc::clone(self);
+            tokio::spawn(async move {
+                if let Err(e) = me.enable().await {
+                    tracing::warn!(error = e.code(), "could not resume phone access");
+                }
+            });
+        }
+    }
+
     pub fn status(&self) -> RemoteStatus {
         let inner = self.lock();
         RemoteStatus {
-            enabled: inner.lan.is_some(),
+            enabled: inner.saved.enabled,
             address: inner.lan.as_ref().map(|lan| lan.addr.to_string()),
+            relay_url: inner.saved.relay_url.clone(),
+            relay_connected: inner.relay_connected,
             offer_expires_at: inner
                 .offer
                 .as_ref()
                 .filter(|o| o.expires > Instant::now())
                 .map(|o| o.expires_at),
             devices: inner
+                .saved
                 .devices
                 .iter()
                 .map(|d| DeviceView {
@@ -239,55 +447,493 @@ impl Remote {
         }
     }
 
-    /// Start the LAN listener on this machine's private address (if it is not running
-    /// yet) and make a new pairing QR. Any earlier, unused QR stops working.
-    pub async fn start_pairing(self: &Arc<Self>) -> Result<PairingOffer, RemoteError> {
-        let ip = lan_address().ok_or(RemoteError::NoLanAddress)?;
-        self.start_pairing_on(ip).await
+    pub fn has_devices(&self) -> bool {
+        let inner = self.lock();
+        inner.saved.enabled && !inner.saved.devices.is_empty()
     }
 
-    /// [`start_pairing`](Self::start_pairing) on a given address (tests use loopback).
+    /// Turn phone access on: LAN listener (when there is a private address), relay
+    /// connection (when configured) and the change watcher.
+    pub async fn enable(self: &Arc<Self>) -> Result<(), RemoteError> {
+        let lan_ip = lan_address();
+        if let Some(ip) = lan_ip {
+            self.ensure_lan(ip).await?;
+        }
+        let relay = {
+            let mut inner = self.lock();
+            inner.saved.enabled = true;
+            inner.saved.relay_url.clone()
+        };
+        self.persist();
+        if lan_ip.is_none() && relay.is_none() {
+            return Err(RemoteError::NoLanAddress);
+        }
+        self.ensure_watcher();
+        if relay.is_some() {
+            self.restart_relay();
+        }
+        Ok(())
+    }
+
+    async fn ensure_lan(self: &Arc<Self>, ip: IpAddr) -> Result<SocketAddr, RemoteError> {
+        if !peer_allowed(ip) || ip.is_unspecified() {
+            return Err(RemoteError::NoLanAddress);
+        }
+        if let Some(addr) = self.lock().lan.as_ref().map(|l| l.addr) {
+            return Ok(addr);
+        }
+        let lan = self.listen(ip).await?;
+        let addr = lan.addr;
+        let mut inner = self.lock();
+        Ok(match &inner.lan {
+            Some(existing) => existing.addr,
+            None => {
+                inner.lan = Some(lan);
+                addr
+            }
+        })
+    }
+
+    /// Start (if needed) and make a new pairing QR. Any earlier, unused QR stops working.
+    pub async fn start_pairing(self: &Arc<Self>) -> Result<PairingOffer, RemoteError> {
+        self.enable().await.or_else(|e| {
+            // A relay alone is enough to pair.
+            if e == RemoteError::NoLanAddress && self.lock().saved.relay_url.is_some() {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })?;
+        self.make_offer()
+    }
+
+    /// [`start_pairing`](Self::start_pairing) on a given LAN address (tests use loopback).
+    #[cfg(test)]
     pub(crate) async fn start_pairing_on(
         self: &Arc<Self>,
         ip: IpAddr,
     ) -> Result<PairingOffer, RemoteError> {
-        if !peer_allowed(ip) || ip.is_unspecified() {
-            return Err(RemoteError::NoLanAddress);
-        }
-        let running = self.lock().lan.as_ref().map(|lan| lan.addr);
-        let addr = match running {
-            Some(addr) => addr,
-            None => {
-                let lan = self.listen(ip).await?;
-                let addr = lan.addr;
-                let mut inner = self.lock();
-                match &inner.lan {
-                    // Another request started one meanwhile: keep that one.
-                    Some(existing) => existing.addr,
-                    None => {
-                        inner.lan = Some(lan);
-                        addr
-                    }
-                }
-            }
-        };
+        self.ensure_lan(ip).await?;
+        self.lock().saved.enabled = true;
+        self.make_offer()
+    }
 
-        let code = random_secret();
+    fn make_offer(&self) -> Result<PairingOffer, RemoteError> {
+        let secret: [u8; 32] = pc::random_bytes();
         let expires_at = Utc::now() + chrono::Duration::from_std(OFFER_TTL).unwrap_or_default();
-        self.lock().offer = Some(Offer {
-            hash: digest(&code),
+        let mut inner = self.lock();
+        inner.offer = Some(Offer {
+            proof: pc::pair_proof(&secret),
+            wrap: pc::pair_wrap(&secret),
             expires: Instant::now() + OFFER_TTL,
             expires_at,
             failures: 0,
         });
-        let url = format!("http://{addr}/m#pair={code}");
-        tracing::info!(address = %addr, "phone pairing offer created");
+        let fragment = format!("p={}&d={}", pc::b64(&secret), inner.saved.desktop_id);
+        // Prefer the relay when it is up: the phone then works away from home too.
+        let (url, address, via) = match (&inner.saved.relay_url, inner.relay_connected, &inner.lan)
+        {
+            (Some(relay), true, _) => (
+                format!("{relay}/#{fragment}&r={}", urlencode(relay)),
+                relay.clone(),
+                "relay",
+            ),
+            (_, _, Some(lan)) => (
+                format!("http://{}/#{fragment}", lan.addr),
+                lan.addr.to_string(),
+                "lan",
+            ),
+            (Some(relay), false, None) => (
+                format!("{relay}/#{fragment}&r={}", urlencode(relay)),
+                relay.clone(),
+                "relay",
+            ),
+            (None, _, None) => return Err(RemoteError::NoLanAddress),
+        };
+        tracing::info!(via, "phone pairing offer created");
         Ok(PairingOffer {
             qr_svg: qr_svg(&url),
             url,
-            address: addr.to_string(),
+            address,
             expires_at,
+            via,
         })
+    }
+
+    /// Set (or clear) the relay address; reconnects.
+    pub fn set_relay(self: &Arc<Self>, url: Option<String>) -> Result<(), RemoteError> {
+        let url = match url
+            .map(|u| u.trim().trim_end_matches('/').to_owned())
+            .filter(|u| !u.is_empty())
+        {
+            None => None,
+            Some(u) => {
+                let ok = url::Url::parse(&u).is_ok_and(|p| {
+                    p.scheme() == "https"
+                        || (p.scheme() == "http"
+                            && p.host_str()
+                                .is_some_and(|h| h == "127.0.0.1" || h == "localhost"))
+                });
+                if !ok {
+                    return Err(RemoteError::BadRelay);
+                }
+                Some(u)
+            }
+        };
+        let enabled = {
+            let mut inner = self.lock();
+            inner.saved.relay_url = url;
+            inner.relay_connected = false;
+            if let Some(task) = inner.relay.take() {
+                task.abort();
+            }
+            inner.saved.enabled
+        };
+        self.persist();
+        if enabled {
+            self.restart_relay();
+        }
+        Ok(())
+    }
+
+    /// Stop listening (LAN and relay). Paired phones are kept for next time.
+    pub fn disable(&self) {
+        let mut inner = self.lock();
+        inner.saved.enabled = false;
+        inner.lan = None;
+        inner.offer = None;
+        inner.relay_connected = false;
+        for task in [inner.relay.take(), inner.watcher.take()]
+            .into_iter()
+            .flatten()
+        {
+            task.abort();
+        }
+        drop(inner);
+        self.persist();
+        tracing::info!("phone access turned off");
+    }
+
+    /// Forget one phone. `false` when there is no such device.
+    pub fn revoke(&self, id: &str) -> bool {
+        let removed = {
+            let mut inner = self.lock();
+            let before = inner.saved.devices.len();
+            inner.saved.devices.retain(|d| d.id != id);
+            inner.saved.devices.len() != before
+        };
+        if removed {
+            self.persist();
+            // Streams of the removed phone check their pairing on the next event.
+            self.notify(PhoneEvent {
+                kind: "board",
+                data: Value::Null,
+                push: false,
+            });
+        }
+        removed
+    }
+
+    /// Check the pairing proof (single use) and create a device key for the phone.
+    /// Returns `(device_id, box)` where `box` holds the key, sealed with the QR's secret.
+    fn redeem(&self, proof: &str, name: &str, via: Via) -> Result<(String, Envelope), RemoteError> {
+        let result = {
+            let mut inner = self.lock();
+            let Some(offer) = inner.offer.as_mut() else {
+                return Err(RemoteError::BadCode);
+            };
+            if offer.expires <= Instant::now() {
+                inner.offer = None;
+                return Err(RemoteError::Expired);
+            }
+            if !pc::same(offer.proof.as_bytes(), proof.trim().as_bytes()) {
+                // Counted for the log only: a 256-bit secret cannot be guessed, and
+                // throwing the QR away would let anyone who knows the desktop id
+                // (through the relay) block pairing.
+                offer.failures = offer.failures.saturating_add(1);
+                if offer.failures == MAX_FAILURES {
+                    tracing::warn!("repeated wrong pairing proofs");
+                }
+                return Err(RemoteError::BadCode);
+            }
+            let wrap = offer.wrap;
+            if inner.saved.devices.len() >= MAX_DEVICES {
+                return Err(RemoteError::TooManyDevices);
+            }
+            inner.offer = None;
+            let key: Key = pc::random_bytes();
+            let id = hex_id("p_");
+            inner.saved.devices.push(SavedDevice {
+                id: id.clone(),
+                name: clean_name(name),
+                key: pc::b64(&key),
+                paired_at: Utc::now(),
+                last_seen: None,
+                via: via.as_str().to_owned(),
+            });
+            let boxed = pc::seal_json(&wrap, &json!({ "device_key": pc::b64(&key) }));
+            (id, boxed)
+        };
+        self.persist();
+        tracing::info!(device = %&result.0[..10], "phone paired");
+        Ok(result)
+    }
+
+    #[cfg(test)]
+    fn device_key(&self, device: &str) -> Option<Key> {
+        let inner = self.lock();
+        let d = inner.saved.devices.iter().find(|d| d.id == device)?;
+        pc::key_from_b64(&d.key)
+    }
+
+    /// The key of a device paired on `via` (and only on that path).
+    fn device_key_on(&self, device: &str, via: Via) -> Option<Key> {
+        let inner = self.lock();
+        let d = inner
+            .saved
+            .devices
+            .iter()
+            .find(|d| d.id == device && d.via == via.as_str())?;
+        pc::key_from_b64(&d.key)
+    }
+
+    fn devices_on(&self, via: Via) -> Vec<(String, Key)> {
+        self.lock()
+            .saved
+            .devices
+            .iter()
+            .filter(|d| d.via == via.as_str())
+            .filter_map(|d| Some((d.id.clone(), pc::key_from_b64(&d.key)?)))
+            .collect()
+    }
+
+    fn touch(&self, device: &str) {
+        let mut inner = self.lock();
+        if let Some(d) = inner.saved.devices.iter_mut().find(|d| d.id == device) {
+            let stale = d
+                .last_seen
+                .is_none_or(|t| (Utc::now() - t).num_seconds() > 60);
+            d.last_seen = Some(Utc::now());
+            if stale {
+                drop(inner);
+                self.persist();
+            }
+        }
+    }
+
+    /// Decrypt, check and run one phone request; returns the sealed response.
+    pub async fn handle_rpc(
+        &self,
+        device: &str,
+        env: &Envelope,
+        via: Via,
+    ) -> Result<Envelope, StatusCode> {
+        let key = self
+            .device_key_on(device, via)
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        let req: RpcRequest = pc::open_json(&key, env).ok_or(StatusCode::UNAUTHORIZED)?;
+        let now = Utc::now().timestamp_millis();
+        if (now - req.ts).abs() > CLOCK_SKEW_MS || req.rid.is_empty() || req.rid.len() > 64 {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        {
+            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            seen.retain(|_, at| at.elapsed() < REPLAY_WINDOW);
+            if seen
+                .insert(format!("{device}:{}", req.rid), Instant::now())
+                .is_some()
+            {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+        }
+        self.touch(device);
+        let (status, body) = if phone_may_call(&req.method, &req.path) {
+            self.dispatch(&req.method, &req.path, req.body).await
+        } else {
+            tracing::warn!(method = %req.method, "phone request outside the allow-list refused");
+            (403, json!({ "error": "not_allowed" }))
+        };
+        Ok(pc::seal_json(
+            &key,
+            &json!({ "rid": req.rid, "status": status, "body": body }),
+        ))
+    }
+
+    /// Run an allow-listed request against the local API router, in process.
+    async fn dispatch(&self, method: &str, path: &str, mut body: Value) -> (u16, Value) {
+        use tower::ServiceExt;
+        let Some((router, port)) = self.dispatch.get().cloned() else {
+            return (503, json!({ "error": "not_ready" }));
+        };
+        let mut path = path.to_owned();
+        if path == "/api/sessions/send" {
+            // Only to a session on the board, resuming that same session, in the folder
+            // the board knows; and never a `!` message (Claude Code would run it as a
+            // shell command when it is pasted into the terminal).
+            let Some(obj) = body.as_object_mut() else {
+                return (400, json!({ "error": "bad_request" }));
+            };
+            let provider = obj
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let id = obj
+                .get("session_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let resume = obj
+                .get("resume_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&id)
+                .to_owned();
+            let prompt = obj
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim_start()
+                .to_owned();
+            if resume != id || prompt.starts_with('!') {
+                return (403, json!({ "error": "not_allowed" }));
+            }
+            let Some(cwd) = board_cwd(&provider, &id).await else {
+                return (404, json!({ "error": "session_not_on_board" }));
+            };
+            obj.insert("cwd".into(), Value::String(cwd));
+        }
+        if path.starts_with("/api/commands") {
+            // A phone may only ask about a folder one of the board's sessions uses.
+            let query: HashMap<String, String> = url::form_urlencoded::parse(
+                path.split_once('?')
+                    .map(|(_, q)| q)
+                    .unwrap_or("")
+                    .as_bytes(),
+            )
+            .into_owned()
+            .collect();
+            let provider = query.get("provider").cloned().unwrap_or_default();
+            let cwd = query.get("cwd").cloned().unwrap_or_default();
+            let known = !cwd.is_empty() && board_cwds().await.contains(&cwd);
+            let mut q = url::form_urlencoded::Serializer::new(String::new());
+            q.append_pair("provider", &provider);
+            if known {
+                q.append_pair("cwd", &cwd);
+            }
+            path = format!("/api/commands?{}", q.finish());
+        }
+        let path = path.as_str();
+        let has_body = method != "GET" && !body.is_null();
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, format!("127.0.0.1:{port}"))
+            .header(crate::security::CLIENT_HEADER, "1")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(if has_body {
+                Body::from(serde_json::to_vec(&body).unwrap_or_default())
+            } else {
+                Body::empty()
+            });
+        let Ok(request) = request else {
+            return (400, json!({ "error": "bad_request" }));
+        };
+        let Ok(response) = router.oneshot(request).await;
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
+            .await
+            .unwrap_or_default();
+        let value = serde_json::from_slice::<Value>(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, value)
+    }
+
+    /// Tell paired phones something changed.
+    pub fn notify(&self, event: PhoneEvent) {
+        let _ = self.events.send(event);
+    }
+
+    /// Watch the board and approvals; tell phones when something changes, and wake
+    /// them (push) when a session needs the user, failed or finished.
+    fn ensure_watcher(self: &Arc<Self>) {
+        let mut inner = self.lock();
+        if inner.watcher.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        inner.watcher = Some(tokio::spawn(async move {
+            let mut last_states: HashMap<String, crate::desktop::SessionState> = HashMap::new();
+            let mut last_approvals: HashSet<String> = HashSet::new();
+            let mut first = true;
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let Some(me) = weak.upgrade() else { return };
+                let mut changed = false;
+                let mut wake = Vec::new();
+                if let Some(brief) = crate::desktop::board().await {
+                    let now: HashMap<String, crate::desktop::SessionState> =
+                        brief.sessions.iter().map(|s| (s.key(), s.state)).collect();
+                    if now != last_states {
+                        changed = true;
+                        for s in &brief.sessions {
+                            use crate::desktop::SessionState as S;
+                            let before = last_states.get(&s.key()).copied();
+                            let urgent = matches!(s.state, S::Needs | S::Failed | S::Done);
+                            if !first && urgent && before.is_some_and(|b| b != s.state) {
+                                wake.push(json!({ "key": s.key(), "state": format!("{:?}", s.state).to_lowercase(), "project": s.project }));
+                            }
+                        }
+                        last_states = now;
+                    }
+                }
+                let approvals: HashSet<String> = crate::approvals::pending()
+                    .into_iter()
+                    .map(|a| a.id)
+                    .collect();
+                let new_approval = approvals.difference(&last_approvals).next().is_some();
+                if approvals != last_approvals {
+                    changed = true;
+                    last_approvals = approvals;
+                }
+                first = false;
+                if changed {
+                    me.notify(PhoneEvent {
+                        kind: "board",
+                        data: Value::Null,
+                        push: false,
+                    });
+                }
+                if !wake.is_empty() || new_approval {
+                    me.notify(PhoneEvent {
+                        kind: "notice",
+                        data: json!({ "sessions": wake, "approval": new_approval }),
+                        push: true,
+                    });
+                }
+            }
+        }));
+    }
+
+    fn restart_relay(self: &Arc<Self>) {
+        let mut inner = self.lock();
+        if let Some(task) = inner.relay.take() {
+            task.abort();
+        }
+        let Some(url) = inner.saved.relay_url.clone() else {
+            return;
+        };
+        let id = inner.saved.desktop_id.clone();
+        let secret = inner.saved.desktop_secret.clone();
+        inner.relay = Some(tokio::spawn(relay_loop(
+            Arc::downgrade(self),
+            url,
+            id,
+            secret,
+        )));
+    }
+
+    fn set_relay_connected(&self, up: bool) {
+        self.lock().relay_connected = up;
     }
 
     async fn listen(self: &Arc<Self>, ip: IpAddr) -> Result<Lan, RemoteError> {
@@ -298,10 +944,14 @@ impl Remote {
                 .map_err(|_| RemoteError::Bind)?,
         };
         let addr = listener.local_addr().map_err(|_| RemoteError::Bind)?;
-        let app = lan_router(LanState {
-            remote: Arc::downgrade(self),
-            advertised: addr,
-        });
+        let web = self.web_dist.get().cloned().flatten();
+        let app = lan_router(
+            LanState {
+                remote: Arc::downgrade(self),
+                advertised: addr,
+            },
+            web,
+        );
         let (tx, rx) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let served = axum::serve(
@@ -323,77 +973,218 @@ impl Remote {
             task,
         })
     }
-
-    /// Stop the LAN listener and forget every device and QR.
-    pub fn disable(&self) {
-        let mut inner = self.lock();
-        let was_on = inner.lan.is_some();
-        *inner = Inner::default();
-        if was_on {
-            tracing::info!("phone access turned off");
-        }
-    }
-
-    /// Forget one phone. `false` when there is no such device.
-    pub fn revoke(&self, id: &str) -> bool {
-        let mut inner = self.lock();
-        let before = inner.devices.len();
-        inner.devices.retain(|d| d.id != id);
-        inner.devices.len() != before
-    }
-
-    /// Trade the QR's code for a device token (single use).
-    fn redeem(&self, code: &str, name: &str) -> Result<(String, String), RemoteError> {
-        let mut inner = self.lock();
-        let Some(offer) = inner.offer.as_mut() else {
-            return Err(RemoteError::BadCode);
-        };
-        if offer.expires <= Instant::now() {
-            inner.offer = None;
-            return Err(RemoteError::Expired);
-        }
-        if !same(&offer.hash, &digest(code.trim())) {
-            offer.failures += 1;
-            if offer.failures >= MAX_FAILURES {
-                inner.offer = None;
-                tracing::warn!("pairing QR discarded after repeated wrong codes");
-            }
-            return Err(RemoteError::BadCode);
-        }
-        if inner.devices.len() >= MAX_DEVICES {
-            return Err(RemoteError::TooManyDevices);
-        }
-        inner.offer = None;
-        let token = random_secret();
-        let id = uuid::Uuid::new_v4().to_string();
-        inner.devices.push(Device {
-            id: id.clone(),
-            name: clean_name(name),
-            token_hash: digest(&token),
-            paired_at: Utc::now(),
-            last_seen: None,
-        });
-        tracing::info!(device = %id, "phone paired");
-        Ok((id, token))
-    }
-
-    /// The device id for a token, updating when it was last seen.
-    fn authorize(&self, token: &str) -> Option<String> {
-        let hash = digest(token.trim());
-        let mut inner = self.lock();
-        let device = inner
-            .devices
-            .iter_mut()
-            .find(|d| same(&d.token_hash, &hash))?;
-        device.last_seen = Some(Utc::now());
-        Some(device.id.clone())
-    }
 }
 
 impl Drop for Remote {
     fn drop(&mut self) {
-        // `Lan`'s own Drop stops the listener.
-        self.inner.get_mut().map(|i| i.lan.take()).ok();
+        if let Ok(inner) = self.inner.get_mut() {
+            inner.lan.take();
+            for task in [inner.relay.take(), inner.watcher.take()]
+                .into_iter()
+                .flatten()
+            {
+                task.abort();
+            }
+        }
+    }
+}
+
+fn urlencode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+/// Every working folder on the board.
+async fn board_cwds() -> HashSet<String> {
+    let Some(body) = crate::server::cached_board().await else {
+        return HashSet::new();
+    };
+    let Ok(board) = serde_json::from_slice::<Value>(&body) else {
+        return HashSet::new();
+    };
+    board
+        .get("groups")
+        .and_then(Value::as_object)
+        .map(|groups| {
+            groups
+                .values()
+                .filter_map(Value::as_array)
+                .flatten()
+                .filter_map(|s| s.get("cwd")?.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The working folder the board has for a session.
+async fn board_cwd(provider: &str, id: &str) -> Option<String> {
+    let body = crate::server::cached_board().await?;
+    let board: Value = serde_json::from_slice(&body).ok()?;
+    let groups = board.get("groups")?.as_object()?;
+    groups
+        .values()
+        .filter_map(Value::as_array)
+        .flatten()
+        .find_map(|s| {
+            (s.get("provider")?.as_str()? == provider && s.get("id")?.as_str()? == id)
+                .then(|| s.get("cwd")?.as_str().map(str::to_owned))
+                .flatten()
+        })
+}
+
+// ── relay client ──
+
+async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secret: String) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    let ws_url = format!(
+        "{}/v1/desktop/{desktop_id}",
+        url.replacen("https://", "wss://", 1)
+            .replacen("http://", "ws://", 1)
+    );
+    let mut backoff = 2u64;
+    loop {
+        let Some(me) = remote.upgrade() else { return };
+        let mut events = me.events.subscribe();
+        drop(me);
+        let request = ws_url.as_str().into_client_request().map(|mut r| {
+            if let Ok(v) = HeaderValue::from_str(&format!("Bearer {secret}")) {
+                r.headers_mut().insert(header::AUTHORIZATION, v);
+            }
+            r
+        });
+        let connected = match request {
+            Ok(r) => tokio_tungstenite::connect_async(r).await.ok(),
+            Err(_) => None,
+        };
+        let Some((ws, _)) = connected else {
+            tokio::time::sleep(Duration::from_secs(backoff)).await;
+            backoff = (backoff * 2).min(60);
+            continue;
+        };
+        backoff = 2;
+        if let Some(me) = remote.upgrade() {
+            me.set_relay_connected(true);
+        }
+        tracing::info!("connected to the phone relay");
+        let (mut tx, mut rx) = ws.split();
+        let mut ping = tokio::time::interval(Duration::from_secs(25));
+        // Tell the relay which phones belong to this desktop (it only routes pushes
+        // and event streams for those), now and whenever the list changes.
+        let mut announced: Option<Vec<String>> = None;
+        let mut check_devices = tokio::time::interval(Duration::from_secs(3));
+        loop {
+            tokio::select! {
+                frame = rx.next() => {
+                    let Some(Ok(frame)) = frame else { break };
+                    let Message::Text(text) = frame else { continue };
+                    let Ok(msg) = serde_json::from_str::<Value>(&text) else { continue };
+                    let Some(me) = remote.upgrade() else { return };
+                    let reply = relay_frame(&me, &msg).await;
+                    drop(me);
+                    // A frame may answer with several (a pairing sends `devices` first).
+                    let frames = match reply {
+                        Some(Value::Array(list)) => list,
+                        Some(one) => vec![one],
+                        None => Vec::new(),
+                    };
+                    let mut broken = false;
+                    for frame in frames {
+                        if frame.get("type").and_then(Value::as_str) == Some("devices") {
+                            announced = frame.get("devices").and_then(|d| serde_json::from_value(d.clone()).ok());
+                        }
+                        if tx.send(Message::Text(frame.to_string().into())).await.is_err() {
+                            broken = true;
+                            break;
+                        }
+                    }
+                    if broken {
+                        break;
+                    }
+                }
+                event = events.recv() => {
+                    let Ok(event) = event else { continue };
+                    let Some(me) = remote.upgrade() else { return };
+                    let devices = me.devices_on(Via::Relay);
+                    drop(me);
+                    let mut broken = false;
+                    for (device, key) in devices {
+                        let env = pc::seal_json(&key, &json!({ "ts": Utc::now().timestamp_millis(), "type": event.kind, "data": event.data }));
+                        let frame = json!({ "type": "event", "device": device, "env": env });
+                        if tx.send(Message::Text(frame.to_string().into())).await.is_err() { broken = true; break; }
+                        if event.push {
+                            let push = json!({ "type": "push", "device": device });
+                            if tx.send(Message::Text(push.to_string().into())).await.is_err() { broken = true; break; }
+                        }
+                    }
+                    if broken { break; }
+                }
+                _ = ping.tick() => {
+                    if tx.send(Message::Text(json!({ "type": "ping" }).to_string().into())).await.is_err() { break; }
+                }
+                // Fires at once after connecting, then every 3 s.
+                _ = check_devices.tick() => {
+                    let Some(me) = remote.upgrade() else { return };
+                    let ids: Vec<String> = me.devices_on(Via::Relay).into_iter().map(|(id, _)| id).collect();
+                    drop(me);
+                    if announced.as_ref() != Some(&ids) {
+                        let frame = json!({ "type": "devices", "devices": ids });
+                        if tx.send(Message::Text(frame.to_string().into())).await.is_err() { break; }
+                        announced = Some(ids);
+                    }
+                }
+            }
+        }
+        if let Some(me) = remote.upgrade() {
+            me.set_relay_connected(false);
+        }
+        tracing::info!("phone relay connection closed; retrying");
+        tokio::time::sleep(Duration::from_secs(backoff)).await;
+    }
+}
+
+/// Answer one frame from the relay.
+async fn relay_frame(remote: &Arc<Remote>, msg: &Value) -> Option<Value> {
+    let kind = msg.get("type")?.as_str()?;
+    let rid = msg
+        .get("rid")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    match kind {
+        "ping" => Some(json!({ "type": "pong" })),
+        "rpc" => {
+            let device = msg.get("device")?.as_str()?;
+            let env: Envelope = serde_json::from_value(msg.get("env")?.clone()).ok()?;
+            match remote.handle_rpc(device, &env, Via::Relay).await {
+                Ok(env) => Some(json!({ "type": "rpc_reply", "rid": rid, "env": env })),
+                Err(status) => {
+                    Some(json!({ "type": "rpc_reply", "rid": rid, "status": status.as_u16() }))
+                }
+            }
+        }
+        "pair" => {
+            let proof = msg.get("proof").and_then(Value::as_str).unwrap_or("");
+            let name = msg.get("name").and_then(Value::as_str).unwrap_or("");
+            Some(match remote.redeem(proof, name, Via::Relay) {
+                Ok((device_id, boxed)) => {
+                    // The relay must know the new phone before it answers it, or the
+                    // phone's first event stream and push subscription would be refused.
+                    let devices: Vec<String> = remote
+                        .devices_on(Via::Relay)
+                        .into_iter()
+                        .map(|(id, _)| id)
+                        .collect();
+                    json!([
+                        { "type": "devices", "devices": devices },
+                        { "type": "pair_reply", "rid": rid, "status": 200, "body": { "device_id": device_id, "box": boxed } }
+                    ])
+                }
+                Err(e) => {
+                    json!({ "type": "pair_reply", "rid": rid, "status": e.status().as_u16(), "body": { "error": e.code() } })
+                }
+            })
+        }
+        _ => None,
     }
 }
 
@@ -505,18 +1296,42 @@ struct LanState {
     advertised: SocketAddr,
 }
 
-fn lan_router(state: LanState) -> Router {
-    Router::new()
-        .route("/m", get(phone_page))
-        .route("/m/", get(phone_page))
-        .route("/m/api/pair", post(phone_pair))
-        .route("/m/api/board", get(phone_board_route))
-        .fallback(|| async { (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))) })
+/// Content-Security-Policy for the web app as served to phones: only our own files,
+/// and network access only back to this listener.
+const APP_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+     img-src 'self' data:; font-src 'self' data:; connect-src 'self'; manifest-src 'self'; \
+     worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+fn lan_router(state: LanState, web: Option<PathBuf>) -> Router {
+    let api = Router::new()
+        .route("/m/api/pair", post(lan_pair))
+        .route("/m/api/rpc", post(lan_rpc))
+        .route("/m/api/events", get(lan_events))
+        .route("/m/api/{*rest}", get(api_not_found).post(api_not_found));
+    let app = match web {
+        Some(dist) => {
+            let serve = tower_http::services::ServeDir::new(&dist).fallback(
+                tower_http::services::ServeFile::new(dist.join("index.html")),
+            );
+            api.fallback_service(serve)
+        }
+        None => api.fallback(|| async {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SeeAgents: the web app is not available on this computer.",
+            )
+        }),
+    };
+    app.layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             lan_guard,
         ))
         .with_state(state)
+}
+
+async fn api_not_found() -> Response {
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "not_found" }))).into_response()
 }
 
 async fn lan_guard(
@@ -544,9 +1359,17 @@ async fn lan_guard(
         tracing::warn!(reason = ?why, "phone listener refused a request");
         return (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response();
     }
+    let is_api = request.uri().path().starts_with("/m/api/");
     let mut response = next.run(request).await;
     let h = response.headers_mut();
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if is_api {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    } else {
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(APP_CSP),
+        );
+    }
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -563,143 +1386,102 @@ async fn lan_guard(
     response
 }
 
-async fn phone_page() -> Response {
-    let mut response = Html(PHONE_PAGE).into_response();
-    response.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'none'; script-src 'unsafe-inline'; \
-             connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; \
-             frame-ancestors 'none'",
-        ),
-    );
-    response
-}
-
 #[derive(Deserialize)]
 struct PairReq {
-    code: String,
+    proof: String,
     #[serde(default)]
     name: String,
 }
 
-async fn phone_pair(State(state): State<LanState>, body: Bytes) -> Response {
+async fn lan_pair(State(state): State<LanState>, body: Bytes) -> Response {
     let Some(remote) = state.remote.upgrade() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let Ok(req) = serde_json::from_slice::<PairReq>(&body) else {
         return RemoteError::BadCode.into_response();
     };
-    match remote.redeem(&req.code, &req.name) {
-        Ok((device_id, token)) => {
-            Json(json!({ "device_id": device_id, "token": token })).into_response()
+    match remote.redeem(&req.proof, &req.name, Via::Lan) {
+        Ok((device_id, boxed)) => {
+            Json(json!({ "device_id": device_id, "box": boxed })).into_response()
         }
         Err(e) => e.into_response(),
     }
 }
 
-fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
-    headers
-        .get(header::AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
+#[derive(Deserialize)]
+struct RpcEnvelope {
+    device: String,
+    env: Envelope,
 }
 
-async fn phone_board_route(
-    State(state): State<LanState>,
-    headers: axum::http::HeaderMap,
-) -> Response {
+async fn lan_rpc(State(state): State<LanState>, body: Bytes) -> Response {
     let Some(remote) = state.remote.upgrade() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    if bearer(&headers).and_then(|t| remote.authorize(t)).is_none() {
+    let Ok(req) = serde_json::from_slice::<RpcEnvelope>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "bad_request" })),
+        )
+            .into_response();
+    };
+    match remote.handle_rpc(&req.device, &req.env, Via::Lan).await {
+        Ok(env) => Json(json!({ "env": env })).into_response(),
+        Err(status) => (status, Json(json!({ "error": "unauthorized" }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    device: String,
+}
+
+/// Server-sent events for one phone: each `data:` is an envelope sealed with its key.
+async fn lan_events(State(state): State<LanState>, Query(q): Query<EventsQuery>) -> Response {
+    let Some(remote) = state.remote.upgrade() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Some(key) = remote.device_key_on(&q.device, Via::Lan) else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "unpaired" })),
         )
             .into_response();
-    }
-    let source = Arc::clone(&remote.board);
-    drop(remote);
-    match source().await.and_then(|body| phone_board(&body)) {
-        Some(board) => Json(board).into_response(),
-        None => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "board_warming_up" })),
-        )
-            .into_response(),
-    }
-}
-
-fn clip(value: Option<&Value>, max: usize) -> Value {
-    match value.and_then(Value::as_str) {
-        Some(s) => Value::String(s.chars().take(max).collect()),
-        None => Value::Null,
-    }
-}
-
-fn folder(session: &Value) -> Value {
-    let named = session
-        .get("project")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|p| !p.is_empty());
-    let from_cwd = || {
-        session
-            .get("cwd")
-            .and_then(Value::as_str)
-            .and_then(|cwd| cwd.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next())
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
     };
-    match named.or_else(from_cwd) {
-        Some(name) => Value::String(name.chars().take(60).collect()),
-        None => Value::Null,
-    }
-}
-
-/// The board as the phone sees it: most urgent first, folder names instead of full
-/// paths, short strings, no event lines, tokens or subagent trees.
-pub fn phone_board(body: &[u8]) -> Option<Value> {
-    let raw: Value = serde_json::from_slice(body).ok()?;
-    let groups = raw.get("groups")?;
-    let mut sessions = Vec::new();
-    for status in ["needs", "failed", "running", "stopped", "done"] {
-        let Some(list) = groups.get(status).and_then(Value::as_array) else {
-            continue;
-        };
-        let limit = if status == "done" {
-            DONE_LIMIT
-        } else {
-            usize::MAX
-        };
-        for s in list.iter().take(limit) {
-            let needs = s.get("needs").filter(|n| n.is_object()).map(|n| {
-                json!({
-                    "kind": clip(n.get("kind"), 20),
-                    "tool": clip(n.get("tool"), 60),
-                    "command": clip(n.get("command"), 200),
-                })
-            });
-            sessions.push(json!({
-                "id": clip(s.get("id"), 120),
-                "provider": clip(s.get("provider"), 20),
-                "title": clip(s.get("title"), 120),
-                "project": folder(s),
-                "status": status,
-                "doing": clip(s.get("doing"), 200),
-                "updated_at": clip(s.get("updated_at"), 40),
-                "age_seconds": s.get("age_seconds").cloned().unwrap_or(Value::Null),
-                "needs": needs,
-            }));
+    let rx = remote.events.subscribe();
+    drop(remote);
+    let weak = state.remote.clone();
+    let device = q.device.clone();
+    let stream = futures_util::stream::unfold(rx, move |mut rx| {
+        let weak = weak.clone();
+        let device = device.clone();
+        async move {
+            loop {
+                match rx.recv().await {
+                    Ok(event) => {
+                        // A phone removed on the computer stops hearing anything at once.
+                        let still_paired = weak
+                            .upgrade()
+                            .is_some_and(|r| r.device_key_on(&device, Via::Lan).is_some());
+                        if !still_paired {
+                            return None;
+                        }
+                        let env = pc::seal_json(
+                            &key,
+                            &json!({ "ts": Utc::now().timestamp_millis(), "type": event.kind, "data": event.data }),
+                        );
+                        let data = serde_json::to_string(&env).unwrap_or_default();
+                        return Some((Ok::<Event, Infallible>(Event::default().data(data)), rx));
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
         }
-    }
-    Some(json!({
-        "generated_at": raw.get("generated_at").cloned().unwrap_or(Value::Null),
-        "counts": raw.get("counts").cloned().unwrap_or(Value::Null),
-        "sessions": sessions,
-    }))
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
+        .into_response()
 }
 
 #[cfg(test)]
@@ -763,239 +1545,455 @@ mod tests {
         assert_eq!(lan_check(&Method::POST, lan, host, Some("1"), adv), Ok(()));
     }
 
-    fn fixture_board() -> Value {
-        json!({
-            "generated_at": "2026-11-30T00:00:00Z",
-            "counts": { "running": 1, "needs": 1, "failed": 0, "stopped": 0, "done": 25 },
-            "groups": {
-                "running": [{ "id": "r", "provider": "codex", "title": "build", "cwd": "/home/u/api/",
-                              "doing": "cargo test", "events": [{ "text": "secret line" }],
-                              "tokens": { "total": 9 } }],
-                "needs": [{ "id": "n", "provider": "claude", "title": "deploy", "project": "web",
-                            "needs": { "source": "registry", "kind": "permission", "tool": "Bash",
-                                       "command": "deploy --prod" } }],
-                "failed": [],
-                "stopped": [],
-                "done": (0..25).map(|i| json!({ "id": format!("d{i}"), "provider": "claude" })).collect::<Vec<_>>()
-            }
-        })
+    #[test]
+    fn allow_list() {
+        for (m, p) in [
+            ("GET", "/api/board"),
+            ("GET", "/api/dashboard"),
+            ("GET", "/api/sessions/claude/abc-1/events"),
+            ("GET", "/api/sessions/codex/abc/subagents/a_1"),
+            ("POST", "/api/sessions/send"),
+            ("POST", "/api/sessions/stop"),
+            ("POST", "/api/approvals/x-1"),
+            ("GET", "/api/approvals"),
+        ] {
+            assert!(phone_may_call(m, p), "{m} {p}");
+        }
+        for (m, p) in [
+            ("POST", "/api/sessions/shell"),
+            ("POST", "/api/sessions/trash"),
+            ("POST", "/api/sessions/new"),
+            ("PATCH", "/api/settings"),
+            ("POST", "/api/settings"),
+            ("POST", "/api/app/quit"),
+            ("POST", "/api/remote/pair"),
+            ("GET", "/api/remote"),
+            ("DELETE", "/api/accounts/x"),
+            ("GET", "/api/sessions/claude/../x/events"),
+            ("GET", "/api/sessions/claude/a b/events"),
+            ("GET", "/api/sessions/antigravity/x/events"),
+            ("GET", "/m/api/board"),
+            ("GET", "api/board"),
+            ("POST", "/api/approvals/request"),
+            ("POST", "/api/oauth/start"),
+            ("POST", "/api/update/apply"),
+        ] {
+            assert!(!phone_may_call(m, p), "{m} {p}");
+        }
     }
 
     #[test]
-    fn phone_board_is_reduced_and_urgent_first() {
-        let board = phone_board(fixture_board().to_string().as_bytes()).unwrap();
-        let sessions = board["sessions"].as_array().unwrap();
-        assert_eq!(sessions[0]["id"], "n");
-        assert_eq!(sessions[0]["needs"]["tool"], "Bash");
-        assert_eq!(sessions[0]["needs"]["command"], "deploy --prod");
-        assert!(sessions[0]["needs"].get("source").is_none());
-        assert_eq!(sessions[1]["id"], "r");
-        assert_eq!(sessions[1]["project"], "api");
-        assert!(sessions[1].get("events").is_none());
-        assert!(sessions[1].get("tokens").is_none());
-        assert!(sessions[1].get("cwd").is_none());
-        assert_eq!(sessions.len(), 2 + DONE_LIMIT);
-        assert_eq!(board["counts"]["needs"], 1);
-        assert!(phone_board(b"nope").is_none());
+    fn ids() {
+        assert!(valid_id(&hex_id("d_"), 'd'));
+        assert!(valid_id(&hex_id("p_"), 'p'));
+        assert!(!valid_id("d_xyz", 'd'));
+        assert!(!valid_id(&hex_id("p_"), 'd'));
     }
 
-    fn test_remote() -> Arc<Remote> {
-        let body = Bytes::from(fixture_board().to_string());
-        Remote::with_board(Arc::new(move || {
-            let body = body.clone();
-            Box::pin(async move { Some(body) }) as BoardFuture
-        }))
+    fn pair(remote: &Remote, offer_secret: &[u8]) -> (String, Key) {
+        let (id, boxed) = remote
+            .redeem(&pc::pair_proof(offer_secret), "Test phone", Via::Lan)
+            .unwrap();
+        let v: Value = pc::open_json(&pc::pair_wrap(offer_secret), &boxed).unwrap();
+        (
+            id,
+            pc::key_from_b64(v["device_key"].as_str().unwrap()).unwrap(),
+        )
     }
 
-    fn client() -> reqwest::Client {
-        reqwest::Client::builder().no_proxy().build().unwrap()
+    fn offer_secret(remote: &Remote) -> Vec<u8> {
+        let offer = remote.make_offer_for_tests();
+        let frag = offer.url.split('#').nth(1).unwrap();
+        let p = frag
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("p="))
+            .unwrap();
+        pc::unb64(p).unwrap()
+    }
+
+    impl Remote {
+        fn make_offer_for_tests(&self) -> PairingOffer {
+            // Offers need somewhere to point; a fake relay will do.
+            self.lock().saved.relay_url = Some("https://relay.example".into());
+            self.make_offer().unwrap()
+        }
     }
 
     #[test]
-    fn codes_are_single_use_and_wrong_codes_burn_the_offer() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let remote = test_remote();
-            let offer = remote
-                .start_pairing_on(IpAddr::V4(Ipv4Addr::LOCALHOST))
-                .await
-                .unwrap();
-            let code = offer.url.split("#pair=").nth(1).unwrap().to_owned();
-            assert!(offer.qr_svg.starts_with("<?xml") || offer.qr_svg.contains("<svg"));
+    fn pairing_is_single_use_and_wrong_proofs_do_not_burn_the_offer() {
+        let remote = Remote::in_memory();
+        let secret = offer_secret(&remote);
+        let (id, key) = pair(&remote, &secret);
+        assert!(valid_id(&id, 'p'));
+        assert_eq!(remote.device_key(&id), Some(key));
+        assert_eq!(
+            remote
+                .redeem(&pc::pair_proof(&secret), "again", Via::Lan)
+                .unwrap_err(),
+            RemoteError::BadCode
+        );
 
-            let (id, token) = remote.redeem(&code, "my\u{7}phone").unwrap();
-            assert_eq!(remote.authorize(&token), Some(id.clone()));
-            assert_eq!(remote.status().devices[0].name, "myphone");
-            // Used: a second phone can not reuse the same QR.
-            assert_eq!(remote.redeem(&code, ""), Err(RemoteError::BadCode));
-
-            let offer = remote
-                .start_pairing_on(IpAddr::V4(Ipv4Addr::LOCALHOST))
-                .await
-                .unwrap();
-            let code = offer.url.split("#pair=").nth(1).unwrap().to_owned();
-            for _ in 0..MAX_FAILURES {
-                assert_eq!(remote.redeem("guess", ""), Err(RemoteError::BadCode));
-            }
-            // The right code no longer works once the offer is burnt.
-            assert_eq!(remote.redeem(&code, ""), Err(RemoteError::BadCode));
-
-            assert!(remote.revoke(&id));
-            assert_eq!(remote.authorize(&token), None);
-            remote.disable();
-            assert!(!remote.status().enabled);
-        });
+        let secret = offer_secret(&remote);
+        for _ in 0..MAX_FAILURES {
+            assert_eq!(
+                remote.redeem("wrong", "x", Via::Lan).unwrap_err(),
+                RemoteError::BadCode
+            );
+        }
+        // Strangers who know the desktop id cannot throw the QR away.
+        assert!(
+            remote
+                .redeem(&pc::pair_proof(&secret), "x", Via::Lan)
+                .is_ok()
+        );
     }
 
     #[test]
     fn expired_offers_are_refused() {
-        let remote = test_remote();
-        remote.lock().offer = Some(Offer {
-            hash: digest("c"),
-            expires: Instant::now() - Duration::from_secs(1),
-            expires_at: Utc::now(),
-            failures: 0,
-        });
-        assert_eq!(remote.redeem("c", ""), Err(RemoteError::Expired));
+        let remote = Remote::in_memory();
+        let secret = offer_secret(&remote);
+        remote.lock().offer.as_mut().unwrap().expires = Instant::now() - Duration::from_secs(1);
+        assert_eq!(
+            remote
+                .redeem(&pc::pair_proof(&secret), "x", Via::Lan)
+                .unwrap_err(),
+            RemoteError::Expired
+        );
     }
 
     #[test]
-    fn public_addresses_are_never_offered() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async {
-            let remote = test_remote();
-            for ip in ["8.8.8.8", "0.0.0.0", "100.64.0.1"] {
-                assert_eq!(
-                    remote.start_pairing_on(ip.parse().unwrap()).await.err(),
-                    Some(RemoteError::NoLanAddress)
-                );
-            }
-            assert!(!remote.status().enabled);
-        });
+    fn device_limit() {
+        let remote = Remote::in_memory();
+        for _ in 0..MAX_DEVICES {
+            let s = offer_secret(&remote);
+            pair(&remote, &s);
+        }
+        let s = offer_secret(&remote);
+        assert_eq!(
+            remote
+                .redeem(&pc::pair_proof(&s), "x", Via::Lan)
+                .unwrap_err(),
+            RemoteError::TooManyDevices
+        );
     }
 
-    /// End to end over HTTP on loopback: page, pairing, token-gated board, revoke, off.
+    #[test]
+    fn relay_must_be_https() {
+        let remote = Remote::in_memory();
+        assert_eq!(
+            remote.set_relay(Some("http://relay.example".into())),
+            Err(RemoteError::BadRelay)
+        );
+        assert_eq!(
+            remote.set_relay(Some("ftp://x".into())),
+            Err(RemoteError::BadRelay)
+        );
+        assert!(
+            remote
+                .set_relay(Some("https://relay.example/".into()))
+                .is_ok()
+        );
+        assert_eq!(
+            remote.status().relay_url.as_deref(),
+            Some("https://relay.example")
+        );
+        assert!(remote.set_relay(None).is_ok());
+    }
+
+    fn rpc(key: &Key, method: &str, path: &str, ts: i64, rid: &str) -> Envelope {
+        pc::seal_json(
+            key,
+            &json!({ "ts": ts, "rid": rid, "method": method, "path": path, "body": null }),
+        )
+    }
+
     #[tokio::test]
-    async fn phone_flow_over_http() {
-        let remote = test_remote();
+    async fn rpc_checks_key_clock_replay_and_allow_list() {
+        let remote = Remote::in_memory();
+        let router = Router::new().route(
+            "/api/health",
+            get(|headers: axum::http::HeaderMap| async move {
+                Json(json!({ "ok": true, "host": headers.get("host").and_then(|h| h.to_str().ok()) }))
+            }),
+        );
+        remote.dispatch.set((router, 4747)).ok();
+        let s = offer_secret(&remote);
+        let (id, key) = pair(&remote, &s);
+        let now = Utc::now().timestamp_millis();
+
+        let reply = remote
+            .handle_rpc(&id, &rpc(&key, "GET", "/api/health", now, "r1"), Via::Lan)
+            .await
+            .unwrap();
+        let v: Value = pc::open_json(&key, &reply).unwrap();
+        assert_eq!(
+            (v["status"].as_u64(), v["rid"].as_str()),
+            (Some(200), Some("r1"))
+        );
+        assert_eq!(v["body"]["host"], "127.0.0.1:4747");
+
+        // Replay of the same rid.
+        assert_eq!(
+            remote
+                .handle_rpc(&id, &rpc(&key, "GET", "/api/health", now, "r1"), Via::Lan)
+                .await
+                .unwrap_err(),
+            StatusCode::UNAUTHORIZED
+        );
+        // Old timestamp.
+        assert_eq!(
+            remote
+                .handle_rpc(
+                    &id,
+                    &rpc(&key, "GET", "/api/health", now - 10 * 60_000, "r2"),
+                    Via::Lan
+                )
+                .await
+                .unwrap_err(),
+            StatusCode::UNAUTHORIZED
+        );
+        // Wrong key / unknown device.
+        let other: Key = pc::random_bytes();
+        assert_eq!(
+            remote
+                .handle_rpc(&id, &rpc(&other, "GET", "/api/health", now, "r3"), Via::Lan)
+                .await
+                .unwrap_err(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            remote
+                .handle_rpc(
+                    "p_00",
+                    &rpc(&key, "GET", "/api/health", now, "r4"),
+                    Via::Lan
+                )
+                .await
+                .unwrap_err(),
+            StatusCode::UNAUTHORIZED
+        );
+        // Outside the allow-list: answered (sealed) with 403, never dispatched.
+        let reply = remote
+            .handle_rpc(
+                &id,
+                &rpc(&key, "POST", "/api/sessions/shell", now, "r5"),
+                Via::Lan,
+            )
+            .await
+            .unwrap();
+        let v: Value = pc::open_json(&key, &reply).unwrap();
+        assert_eq!(v["status"], 403);
+        // Revoked phones are refused.
+        assert!(remote.revoke(&id));
+        assert_eq!(
+            remote
+                .handle_rpc(&id, &rpc(&key, "GET", "/api/health", now, "r6"), Via::Lan)
+                .await
+                .unwrap_err(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn keys_work_only_on_their_path_and_sends_are_checked() {
+        let remote = Remote::in_memory();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let router = Router::new().route(
+            "/api/sessions/send",
+            post(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Json(json!({ "ok": true })) }
+            }),
+        );
+        remote.dispatch.set((router, 4747)).ok();
+        let secret = offer_secret(&remote);
+        let (id, boxed) = remote
+            .redeem(&pc::pair_proof(&secret), "relay phone", Via::Relay)
+            .unwrap();
+        let v: Value = pc::open_json(&pc::pair_wrap(&secret), &boxed).unwrap();
+        let key = pc::key_from_b64(v["device_key"].as_str().unwrap()).unwrap();
+        let now = Utc::now().timestamp_millis();
+        // A relay-paired key is refused on the LAN path.
+        assert_eq!(
+            remote
+                .handle_rpc(&id, &rpc(&key, "GET", "/api/health", now, "k1"), Via::Lan)
+                .await
+                .unwrap_err(),
+            StatusCode::UNAUTHORIZED
+        );
+        let send = |rid: &str, body: Value| {
+            pc::seal_json(
+                &key,
+                &json!({ "ts": now, "rid": rid, "method": "POST", "path": "/api/sessions/send", "body": body }),
+            )
+        };
+        for (rid, body, want) in [
+            (
+                "s1",
+                json!({ "provider": "claude", "session_id": "abc", "prompt": "!rm -rf /" }),
+                403,
+            ),
+            (
+                "s2",
+                json!({ "provider": "claude", "session_id": "abc", "resume_id": "--version", "prompt": "hi" }),
+                403,
+            ),
+            (
+                "s3",
+                json!({ "provider": "claude", "session_id": "not-on-board", "prompt": "hi" }),
+                404,
+            ),
+        ] {
+            let reply = remote
+                .handle_rpc(&id, &send(rid, body), Via::Relay)
+                .await
+                .unwrap();
+            let out: Value = pc::open_json(&key, &reply).unwrap();
+            assert_eq!(out["status"], want, "{rid}");
+        }
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "nothing reached the send route"
+        );
+    }
+
+    #[test]
+    fn state_survives_a_restart_with_private_permissions() {
+        let dir = std::env::temp_dir().join(format!("seeagents-remote-{}", uuid::Uuid::new_v4()));
+        let remote = Remote::new(&dir);
+        remote.lock().saved.relay_url = Some("https://relay.example".into());
+        let s = offer_secret(&remote);
+        let (id, key) = pair(&remote, &s);
+        let desktop = remote.lock().saved.desktop_id.clone();
+        drop(remote);
+        let again = Remote::new(&dir);
+        assert_eq!(again.lock().saved.desktop_id, desktop);
+        assert_eq!(again.device_key(&id), Some(key));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(FILE_NAME))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn lan_flow_over_http() {
+        let remote = Remote::in_memory();
+        remote
+            .dispatch
+            .set((
+                Router::new().route(
+                    "/api/board",
+                    get(|| async { Json(json!({ "groups": {} })) }),
+                ),
+                4747,
+            ))
+            .ok();
         let offer = remote
-            .start_pairing_on(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .start_pairing_on("127.0.0.1".parse().unwrap())
             .await
             .unwrap();
         let base = format!("http://{}", offer.address);
-        let code = offer.url.split("#pair=").nth(1).unwrap().to_owned();
-        let http = client();
+        let secret = pc::unb64(
+            offer
+                .url
+                .split("p=")
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
-        let page = http.get(format!("{base}/m")).send().await.unwrap();
-        assert_eq!(page.status(), 200);
-        assert!(page.headers().get("content-security-policy").is_some());
-
-        // Nothing but the phone routes exists on this listener.
-        for path in ["/api/board", "/api/settings", "/m/api/nope"] {
-            let r = http.get(format!("{base}{path}")).send().await.unwrap();
-            assert_eq!(r.status(), 404, "{path}");
-        }
-        // Allow-list, not deny-list: loopback-only actions (shell commands, moving
-        // transcripts to the trash, sending, settings) do not exist here, under
-        // either prefix, even with the client marker.
-        for path in [
-            "/api/sessions/shell",
-            "/api/sessions/trash",
-            "/api/sessions/send",
-            "/api/sessions/new",
-            "/api/sessions/stop",
-            "/m/api/sessions/shell",
-            "/m/api/sessions/trash",
-            "/m/api/sessions/send",
-            "/m/api/sessions/new",
-        ] {
-            let r = http
-                .post(format!("{base}{path}"))
-                .header("x-seeagents", "1")
-                .body("{}")
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(r.status(), 404, "POST {path}");
-        }
-        for path in [
-            "/api/history",
-            "/api/models",
-            "/api/commands",
-            "/m/api/history",
-        ] {
-            let r = http.get(format!("{base}{path}")).send().await.unwrap();
-            assert_eq!(r.status(), 404, "{path}");
-        }
-
-        let unpaired = http
-            .get(format!("{base}/m/api/board"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(unpaired.status(), 401);
-        let wrong = http
-            .get(format!("{base}/m/api/board"))
-            .bearer_auth("not-a-token")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(wrong.status(), 401);
-
-        // A cross-site form post (no marker) is refused before pairing is tried.
-        let no_marker = http
+        // Writes need the marker; foreign Host is refused.
+        let r = http
             .post(format!("{base}/m/api/pair"))
-            .body(json!({ "code": code }).to_string())
+            .json(&json!({ "proof": pc::pair_proof(&secret) }))
             .send()
             .await
             .unwrap();
-        assert_eq!(no_marker.status(), 403);
-
-        // DNS rebinding: right socket, foreign Host.
-        let rebound = http
-            .get(format!("{base}/m"))
+        assert_eq!(r.status(), 403);
+        let r = http
+            .get(format!("{base}/m/api/events?device=x"))
             .header("host", "evil.example")
             .send()
             .await
             .unwrap();
-        assert_eq!(rebound.status(), 403);
+        assert_eq!(r.status(), 403);
 
-        let paired: Value = http
+        let r = http
             .post(format!("{base}/m/api/pair"))
             .header("x-seeagents", "1")
-            .body(json!({ "code": code, "name": "Test phone" }).to_string())
+            .json(&json!({ "proof": pc::pair_proof(&secret), "name": "QA" }))
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
-        let token = paired["token"].as_str().unwrap().to_owned();
+        assert_eq!(r.status(), 200);
+        let v: Value = r.json().await.unwrap();
+        let device = v["device_id"].as_str().unwrap().to_owned();
+        let boxed: Envelope = serde_json::from_value(v["box"].clone()).unwrap();
+        let k: Value = pc::open_json(&pc::pair_wrap(&secret), &boxed).unwrap();
+        let key = pc::key_from_b64(k["device_key"].as_str().unwrap()).unwrap();
 
-        let board: Value = http
-            .get(format!("{base}/m/api/board"))
-            .bearer_auth(&token)
+        let env = rpc(
+            &key,
+            "GET",
+            "/api/board",
+            Utc::now().timestamp_millis(),
+            "a1",
+        );
+        let r = http
+            .post(format!("{base}/m/api/rpc"))
+            .header("x-seeagents", "1")
+            .json(&json!({ "device": device, "env": env }))
             .send()
             .await
-            .unwrap()
-            .json()
-            .await
             .unwrap();
-        assert_eq!(board["sessions"][0]["status"], "needs");
-        assert!(remote.status().devices[0].last_seen.is_some());
+        assert_eq!(r.status(), 200);
+        let v: Value = r.json().await.unwrap();
+        let out: Value =
+            pc::open_json(&key, &serde_json::from_value(v["env"].clone()).unwrap()).unwrap();
+        assert_eq!(out["status"], 200);
+        assert!(out["body"]["groups"].is_object());
 
-        let id = paired["device_id"].as_str().unwrap();
-        assert!(remote.revoke(id));
-        let revoked = http
-            .get(format!("{base}/m/api/board"))
-            .bearer_auth(&token)
+        // Nothing of the loopback API is reachable here.
+        for path in [
+            "/api/board",
+            "/api/settings",
+            "/m/api/board",
+            "/m/api/whatever",
+        ] {
+            let r = http.get(format!("{base}{path}")).send().await.unwrap();
+            assert_ne!(r.status(), 200, "{path}");
+        }
+        // Too large a body.
+        let big = "x".repeat(MAX_BODY + 10);
+        let r = http
+            .post(format!("{base}/m/api/rpc"))
+            .header("x-seeagents", "1")
+            .body(big)
             .send()
             .await
             .unwrap();
-        assert_eq!(revoked.status(), 401);
+        assert_eq!(r.status(), 413);
 
         remote.disable();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(http.get(format!("{base}/m")).send().await.is_err());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            http.get(format!("{base}/m/api/events?device={device}"))
+                .send()
+                .await
+                .is_err()
+        );
     }
 }

@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { phoneMode } from '../lib/phone';
 import { api } from '../api';
 import { useT } from '../i18n';
 import { firstLine } from '../lib/blocks';
@@ -23,7 +24,7 @@ function SubagentDetails({ provider, sessionId, sub }: { provider: BoardProvider
   const { t } = useT();
   const detail = usePoll(
     () => api.getSubagent(provider, sessionId, sub.agent_id),
-    sub.status === 'running' ? 2000 : 15_000,
+    sub.status === 'running' ? (phoneMode() ? 6000 : 2000) : 15_000,
     { key: `${provider}:${sessionId}:${sub.agent_id}` },
   );
   const events = detail.data?.events ?? [];

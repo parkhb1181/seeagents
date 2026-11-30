@@ -16,6 +16,7 @@ import type {
   PairingOffer,
   ProviderKind,
   RemoteStatus,
+  Approval,
   SendSessionPromptResp,
   SessionDetail,
   SessionEvents,
@@ -24,6 +25,7 @@ import type {
   UpdateStatus,
 } from './types';
 import type { Lang } from './lib/format';
+import { phoneMode, phoneRequest } from './lib/phone';
 
 /** `VITE_MOCK=1` at build/dev time, or `?mock=1` in the URL, serves fixtures instead of the backend. */
 export const MOCK: boolean =
@@ -47,6 +49,18 @@ async function request<T>(path: string, init: { method?: string; body?: unknown 
   if (MOCK) {
     const { mockRequest } = await import('./mock/server');
     return mockRequest(method, path, init.body) as Promise<T>;
+  }
+  if (phoneMode()) {
+    // On a paired phone: sealed and sent to the desktop (LAN or relay).
+    try {
+      const { status, body } = await phoneRequest(method, path, init.body);
+      if (status >= 400) throw new ApiError(status, (body as { error?: string } | null)?.error ?? `HTTP ${status}`);
+      return body as T;
+    } catch (e) {
+      if (e instanceof ApiError) throw e;
+      const err = e as { status?: number; message?: string };
+      throw new ApiError(err.status ?? 0, err.message ?? 'network error');
+    }
   }
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (init.body !== undefined) headers['Content-Type'] = 'application/json';
@@ -201,6 +215,11 @@ export const api = {
   pairPhone: () => post<PairingOffer>('/api/remote/pair'),
   disableRemote: () => post<RemoteStatus>('/api/remote/disable'),
   removePhone: (id: string) => request<RemoteStatus>(`/api/remote/devices/${enc(id)}`, { method: 'DELETE' }),
+  setRelay: (url: string | null) => request<RemoteStatus>('/api/remote/relay', { method: 'PUT', body: { url } }),
+  // ── permission requests answered from SeeAgents (docs/MOBILE.md stage 4) ──
+  getApprovals: () => request<Approval[]>('/api/approvals'),
+  answerApproval: (id: string, decision: 'allow' | 'deny') =>
+    post<{ ok: boolean }>(`/api/approvals/${enc(id)}`, { decision }),
 
   // ── updates / app ──
   checkUpdates: () => request<UpdateStatus>('/api/update/check?force=1'),

@@ -11,6 +11,7 @@ export const DEFAULT_SETTINGS: Settings = {
   providers: { codex: true, claude: true, antigravity: true },
   credentialVault: true,
   autoDelegate: true,
+  phoneApprovals: false,
   sessions: {
     extraClaudeRoots: [],
     extraCodexRoots: [],

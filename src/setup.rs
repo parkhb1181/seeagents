@@ -407,3 +407,134 @@ fn replace_symlink(target: &Path, link: &Path) -> Result<(), String> {
             .map_err(|e| e.to_string())
     }
 }
+
+/// The command Claude Code runs for permission prompts when `phoneApprovals` is on.
+fn approval_hook_command() -> Option<String> {
+    let exe = detect_cli_path().or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .map(|p| p.display().to_string())
+    })?;
+    Some(format!("\"{exe}\" approve-hook"))
+}
+
+fn is_our_hook(entry: &serde_json::Value) -> bool {
+    entry
+        .get("hooks")
+        .and_then(|h| h.as_array())
+        .is_some_and(|hooks| {
+            hooks.iter().any(|h| {
+                h.get("command")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(|c| c.contains("approve-hook"))
+            })
+        })
+}
+
+/// Add (or remove) SeeAgents' `PermissionRequest` hook in `~/.claude/settings.json`,
+/// leaving every other setting and hook as it was.
+pub fn sync_approval_hook(enabled: bool) -> Result<bool, String> {
+    let home = dirs::home_dir().ok_or("no home directory")?;
+    let root = home.join(".claude");
+    if !root.is_dir() {
+        return Ok(false);
+    }
+    sync_approval_hook_in(
+        &root.join("settings.json"),
+        enabled,
+        approval_hook_command(),
+    )
+}
+
+pub(crate) fn sync_approval_hook_in(
+    file: &Path,
+    enabled: bool,
+    command: Option<String>,
+) -> Result<bool, String> {
+    let mut doc: serde_json::Value = match std::fs::read_to_string(file) {
+        Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)
+            .map_err(|e| format!("{} is not valid JSON: {e}", file.display()))?,
+        _ => serde_json::json!({}),
+    };
+    let obj = doc
+        .as_object_mut()
+        .ok_or("settings.json is not an object")?;
+    let hooks = obj
+        .entry("hooks")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .ok_or("hooks is not an object")?;
+    let list = hooks
+        .entry("PermissionRequest")
+        .or_insert_with(|| serde_json::json!([]))
+        .as_array_mut()
+        .ok_or("PermissionRequest is not a list")?;
+    let before = list.len();
+    list.retain(|e| !is_our_hook(e));
+    let mut changed = list.len() != before;
+    if enabled {
+        let command = command.ok_or("seeagents command not found")?;
+        list.push(serde_json::json!({
+            "matcher": "*",
+            "hooks": [{ "type": "command", "command": command, "timeout": 660 }]
+        }));
+        changed = true;
+    }
+    if list.is_empty() {
+        hooks.remove("PermissionRequest");
+    }
+    if hooks.is_empty() {
+        obj.remove("hooks");
+    }
+    if changed {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+        std::fs::write(file, text + "\n").map_err(|e| e.to_string())?;
+    }
+    Ok(changed)
+}
+
+#[cfg(test)]
+mod approval_hook_tests {
+    use super::*;
+
+    #[test]
+    fn adds_and_removes_only_our_hook() {
+        let dir = std::env::temp_dir().join(format!("seeagents-hook-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        std::fs::write(
+            &file,
+            r#"{"model":"opus","hooks":{"PermissionRequest":[{"matcher":"Bash","hooks":[{"type":"command","command":"other"}]}],"Stop":[]}}"#,
+        )
+        .unwrap();
+        assert!(
+            sync_approval_hook_in(&file, true, Some("\"/x/seeagents\" approve-hook".into()))
+                .unwrap()
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(v["model"], "opus");
+        assert_eq!(v["hooks"]["PermissionRequest"].as_array().unwrap().len(), 2);
+        // Turning on twice keeps one copy.
+        sync_approval_hook_in(&file, true, Some("\"/x/seeagents\" approve-hook".into())).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(v["hooks"]["PermissionRequest"].as_array().unwrap().len(), 2);
+        assert!(sync_approval_hook_in(&file, false, None).unwrap());
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(
+            v["hooks"]["PermissionRequest"][0]["hooks"][0]["command"],
+            "other"
+        );
+        assert!(v["hooks"]["Stop"].is_array());
+        // Broken JSON is never overwritten.
+        std::fs::write(&file, "{ not json").unwrap();
+        assert!(sync_approval_hook_in(&file, true, Some("x approve-hook".into())).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ not json");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

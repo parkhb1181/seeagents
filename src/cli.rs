@@ -168,3 +168,53 @@ pub async fn delegate(args: &[String]) -> ExitCode {
         }
     }
 }
+
+/// `seeagents approve-hook`: Claude Code `PermissionRequest` hook. Reads the hook input
+/// on stdin, asks the running SeeAgents (which waits for a phone only while the user
+/// is away), and prints Claude Code's decision. Prints nothing (= ask as usual) when
+/// SeeAgents is not running, nobody answered, or anything goes wrong.
+pub async fn approve_hook() -> ExitCode {
+    use std::io::Read;
+    let mut input = String::new();
+    if std::io::stdin().read_to_string(&mut input).is_err() {
+        return ExitCode::SUCCESS;
+    }
+    let Ok(mut req) = serde_json::from_str::<serde_json::Value>(&input) else {
+        return ExitCode::SUCCESS;
+    };
+    if let Some(obj) = req.as_object_mut() {
+        obj.insert(
+            "provider".into(),
+            serde_json::Value::String("claude".into()),
+        );
+        obj.remove("force_wait");
+    }
+    let Ok(http) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(crate::approvals::MAX_WAIT + std::time::Duration::from_secs(15))
+        .build()
+    else {
+        return ExitCode::SUCCESS;
+    };
+    let answer = http
+        .post(format!("{}/api/approvals/request", server_url()))
+        .header(crate::security::CLIENT_HEADER, "1")
+        .json(&req)
+        .send()
+        .await;
+    let decision = match answer {
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| {
+                serde_json::from_value::<crate::approvals::Decision>(v["decision"].clone()).ok()
+            })
+            .unwrap_or(crate::approvals::Decision::None),
+        _ => crate::approvals::Decision::None,
+    };
+    if let Some(out) = crate::approvals::hook_output(decision) {
+        println!("{out}");
+    }
+    ExitCode::SUCCESS
+}

@@ -23,7 +23,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::{Html, IntoResponse},
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
 };
 use chrono::{DateTime, Timelike, Utc};
 use reqwest::Client;
@@ -293,7 +293,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         notifier: Arc::new(Notifier::new()),
         updater: Arc::new(updater::UpdateManager::new()),
         guard: security::Guard::new(port),
-        remote: remote::Remote::new(),
+        remote: remote::Remote::new(&data_dir),
         port,
         data_dir: data_dir.clone(),
     });
@@ -310,7 +310,9 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         .filter(|dir| dir.is_dir())
         .or_else(resolve_web_dist);
     let serves_ui = static_dir.is_some();
-    let app = build_router(Arc::clone(&state), static_dir);
+    let app = build_router(Arc::clone(&state), static_dir.clone());
+    // Phone requests are checked against an allow-list, then served by this same router.
+    state.remote.attach(app.clone(), port, static_dir);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let serve_task = tokio::spawn(async move {
@@ -524,6 +526,10 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/remote/pair", post(post_remote_pair))
         .route("/remote/disable", post(post_remote_disable))
         .route("/remote/devices/{id}", delete(delete_remote_device))
+        .route("/remote/relay", put(put_remote_relay))
+        .route("/approvals", get(get_approvals))
+        .route("/approvals/request", post(post_approval_request))
+        .route("/approvals/{id}", post(post_approval_answer))
         .fallback(api_not_found);
 
     let mut app = Router::new().nest("/api", api);
@@ -623,6 +629,14 @@ async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings)
     settings::set_current(new.clone());
     // Thresholds, roots and provider toggles all shape the board.
     invalidate_board_cache();
+    if old.phone_approvals != new.phone_approvals {
+        let enabled = new.phone_approvals;
+        match tokio::task::spawn_blocking(move || setup::sync_approval_hook(enabled)).await {
+            Ok(Ok(_)) => tracing::info!(enabled, "phone approval hook synced"),
+            Ok(Err(error)) => tracing::warn!(%error, "could not sync the phone approval hook"),
+            Err(_) => {}
+        }
+    }
     if old.auto_delegate != new.auto_delegate {
         let enabled = new.auto_delegate;
         match tokio::task::spawn_blocking(move || setup::sync_delegate_skill(enabled)).await {
@@ -816,6 +830,58 @@ async fn refresh_all_accounts(state: &AppState) {
 
 // Phone access (src/remote.rs). These routes live on the loopback API, behind the
 // usual guard: only this machine can turn phone access on, make a QR or drop a phone.
+
+#[derive(Deserialize)]
+struct RelayReq {
+    url: Option<String>,
+}
+
+/// Set or clear the relay that lets a phone reach this computer away from home.
+async fn put_remote_relay(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RelayReq>,
+) -> axum::response::Response {
+    match state.remote.set_relay(req.url) {
+        Ok(()) => Json(state.remote.status()).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// Permission requests waiting for an answer (desktop UI and paired phones).
+async fn get_approvals() -> impl IntoResponse {
+    Json(crate::approvals::pending())
+}
+
+/// From `seeagents approve-hook` (loopback only: not in the phone allow-list). Waits
+/// for an answer while the user is away and a phone is paired; otherwise returns at once.
+async fn post_approval_request(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<crate::approvals::HookRequest>,
+) -> impl IntoResponse {
+    let has_phone = state.remote.has_devices() && settings::current().phone_approvals;
+    let (decision, _) = crate::approvals::request(req, has_phone).await;
+    Json(serde_json::json!({ "decision": decision }))
+}
+
+#[derive(Deserialize)]
+struct ApprovalAnswer {
+    decision: crate::approvals::Decision,
+}
+
+async fn post_approval_answer(
+    Path(id): Path<String>,
+    Json(req): Json<ApprovalAnswer>,
+) -> axum::response::Response {
+    if crate::approvals::answer(&id, req.decision) {
+        Json(serde_json::json!({ "ok": true })).into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "not_found" })),
+        )
+            .into_response()
+    }
+}
 
 async fn get_remote_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(state.remote.status())

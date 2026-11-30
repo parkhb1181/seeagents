@@ -215,7 +215,7 @@ fn run_cli_and_exit() {
     let Some(first) = args.first().map(String::as_str) else {
         return;
     };
-    if !matches!(first, "delegate" | "--mcp" | "mcp" | "skill") {
+    if !matches!(first, "delegate" | "approve-hook" | "--mcp" | "mcp" | "skill") {
         return;
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -225,6 +225,7 @@ fn run_cli_and_exit() {
     let code = runtime.block_on(async {
         match first {
             "delegate" => seeagents::cli::delegate(&args[1..]).await,
+            "approve-hook" => seeagents::cli::approve_hook().await,
             "skill" => {
                 seeagents::cli::skill_guide();
                 std::process::ExitCode::SUCCESS

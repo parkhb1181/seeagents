@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import { ArrowUp, ChevronDown, FileDiff, Plus, Square, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
 import { api } from '../api';
+import { phoneMode } from '../lib/phone';
 import { useT, type TKey } from '../i18n';
 import { fmtDuration } from '../lib/format';
 import { folderOf, sessionKey } from '../lib/status';
@@ -168,14 +169,15 @@ function Composer({
   // Another program has the session open: messages go to it (Codex queue, or pasted
   // into the Claude window) unless the user chose to branch off here.
   const external = session.writer === 'alive' && !managed;
-  const [forkNext, setForkNext] = useState(false);
-  const live = external && !forkNext;
+  const live = external;
   // Only a permission prompt blocks typing: it can only be answered in its own window.
   const locked = needs;
   const appKey = writerLabelKey(session.writer_app);
   const app = appKey ? t(appKey) : (session.writer_app as string);
 
-  const bash = text.startsWith('!');
+  // A phone cannot run shell commands on the computer (not in its allow-list).
+  const onPhone = phoneMode();
+  const bash = !onPhone && text.startsWith('!');
   const slashQuery = !bash && /^\/\S*$/.test(text) ? text.slice(1).toLowerCase() : null;
 
   // Models and efforts this agent offers; the chosen one, else what the session last used.
@@ -196,7 +198,13 @@ function Composer({
     if (!wantCommands || commands) return;
     api.getCommands(session.provider, session.cwd).then(setCommands, () => setCommands([]));
   }, [wantCommands, commands, session.provider, session.cwd]);
-  const shown = slashQuery === null || !commands ? [] : commands.filter((c) => c.name.toLowerCase().includes(slashQuery)).slice(0, 50);
+  const shown =
+    slashQuery === null || !commands
+      ? []
+      : commands
+          .filter((c) => c.name.toLowerCase().includes(slashQuery))
+          .filter((c) => !(onPhone && c.kind === 'app' && c.name === 'new'))
+          .slice(0, 50);
   useEffect(() => setSlashAt(0), [slashQuery]);
 
   const fail = (e: unknown) =>
@@ -242,7 +250,6 @@ function Composer({
         if (!live) sentFromHere.add(key);
         setText('');
         setRuns([]);
-        setForkNext(false);
         const done =
           r.mode === 'live_queued'
             ? t('composer.liveQueued')
@@ -342,21 +349,12 @@ function Composer({
           )}
           <div className="needs-foot">
             <span>{t('composer.needsHelp')}</span>
-            <button type="button" className="icon-btn icon-act" aria-label={t('composer.goWindow')} title={t('composer.goWindow')} onClick={goWindow}>
-              <SquareArrowOutUpRight size={18} aria-hidden="true" />
-            </button>
+            {!onPhone && (
+              <button type="button" className="icon-btn icon-act" aria-label={t('composer.goWindow')} title={t('composer.goWindow')} onClick={goWindow}>
+                <SquareArrowOutUpRight size={18} aria-hidden="true" />
+              </button>
+            )}
           </div>
-        </div>
-      )}
-      {external && !needs && (
-        <div className="external-card">
-          <span>{forkNext ? t('composer.forkOn') : t('composer.liveTo', { app })}</span>
-          <button type="button" className="link-btn small" onClick={() => setForkNext((v) => !v)}>
-            {forkNext ? t('composer.forkCancel') : t('composer.forkInstead')}
-          </button>
-          <button type="button" className="icon-btn icon-act" aria-label={t('composer.goWindow')} title={t('composer.goWindow')} onClick={goWindow}>
-            <SquareArrowOutUpRight size={18} aria-hidden="true" />
-          </button>
         </div>
       )}
       {runs.length > 0 && (
@@ -420,9 +418,11 @@ function Composer({
           </ul>
         )}
         {slashQuery !== null && commands && shown.length === 0 && <p className="slash-empty muted small">{t('composer.slashEmpty')}</p>}
-        <button type="button" className="icon-btn" aria-label={t('composer.new')} title={t('composer.new')} onClick={startNew} disabled={busy}>
-          <Plus size={16} aria-hidden="true" />
-        </button>
+        {!onPhone && (
+          <button type="button" className="icon-btn" aria-label={t('composer.new')} title={t('composer.new')} onClick={startNew} disabled={busy}>
+            <Plus size={16} aria-hidden="true" />
+          </button>
+        )}
         <textarea
           ref={input}
           rows={1}
@@ -597,9 +597,11 @@ export function Pane({
         >
           <FileDiff size={16} aria-hidden="true" />
         </button>
-        <button type="button" className="icon-btn" aria-label={t('pane.goWindow')} title={t('pane.goWindow')} disabled={!session} onClick={focusWindow}>
-          <SquareTerminal size={16} aria-hidden="true" />
-        </button>
+        {!phoneMode() && (
+          <button type="button" className="icon-btn" aria-label={t('pane.goWindow')} title={t('pane.goWindow')} disabled={!session} onClick={focusWindow}>
+            <SquareTerminal size={16} aria-hidden="true" />
+          </button>
+        )}
         {showClose && (
           <button type="button" className="icon-btn" aria-label={t('pane.close', { n })} title={t('pane.close', { n })} onClick={onClose}>
             <X size={16} aria-hidden="true" />

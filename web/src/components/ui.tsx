@@ -118,6 +118,7 @@ export function AgentMark({
   return (
     <svg
       className={`agent-mark${status ? ` agent-st-${status}` : ''}`}
+      style={status === 'running' ? { overflow: 'visible' } : undefined}
       width={size}
       height={size}
       viewBox="0 0 12 12"
@@ -126,6 +127,10 @@ export function AgentMark({
       aria-label={label}
       aria-hidden={label ? undefined : true}
     >
+      {status === 'running' && (
+        // Working: a ripple spreads out of the robot, like the session dot.
+        <circle className="ripple" cx="6" cy="6.9" r="4.6" fill="none" stroke="currentColor" strokeWidth="0.8" />
+      )}
       <line x1="6" y1="1" x2="6" y2="3" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" />
       <rect x="1.8" y="3.4" width="8.4" height="7" rx="2" stroke="currentColor" strokeWidth="1.1" />
       <circle cx="4.5" cy="6.8" r="0.8" fill="currentColor" />
@@ -141,7 +146,7 @@ export function AgentMark({
  */
 /**
  * Which agent runs a session: a small glyph in that service's colour (shapes are our
- * own, not company logos). Claude a clay spark, Codex a white hexagon knot,
+ * own, not company logos). Claude a clay spark, Codex a terminal prompt (`>_`),
  * Antigravity a blue four-point star.
  */
 export function ProviderMark({ provider, size = 13, title }: { provider: string; size?: number; title?: string }) {
@@ -154,9 +159,11 @@ export function ProviderMark({ provider, size = 13, title }: { provider: string;
         <line x1="2.6" y1="9.4" x2="9.4" y2="2.6" />
       </g>
     ) : provider === 'codex' ? (
-      <g fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round">
-        <path d="M6 1.2 10.3 3.6v4.8L6 10.8 1.7 8.4V3.6Z" />
-        <path d="M6 4.1 7.7 5.05v1.9L6 7.9 4.3 6.95v-1.9Z" />
+      // A terminal prompt `>_` in a rounded square: Codex is a command-line agent.
+      <g fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round">
+        <rect x="0.9" y="1.6" width="10.2" height="8.8" rx="2.2" strokeWidth="1.1" />
+        <path d="M3.3 4.4 5.2 6 3.3 7.6" strokeWidth="1.3" />
+        <line x1="6.4" y1="7.7" x2="8.8" y2="7.7" strokeWidth="1.3" />
       </g>
     ) : (
       <path d="M6 0.8C6.5 4 8 5.5 11.2 6 8 6.5 6.5 8 6 11.2 5.5 8 4 6.5 0.8 6 4 5.5 5.5 4 6 0.8Z" fill="currentColor" />

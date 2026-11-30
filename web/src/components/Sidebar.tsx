@@ -5,6 +5,7 @@ import { fmtPercent, modelName, pickWindows, quotaLevel, rankedAccounts } from '
 import { expressionFor, folderOf, groupByProject, isUnseen, orderSubagents, providerOfModel, sessionKey } from '../lib/status';
 import { useData, useSessionMeta } from '../state/app';
 import { api } from '../api';
+import { phoneMode } from '../lib/phone';
 import type { BoardSession, PaneRef, SubagentSummary } from '../types';
 import { PastSessions } from './History';
 import { Menu } from './Menu';
@@ -121,6 +122,7 @@ export function Sidebar({
   const [query, setQuery] = useState('');
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const { meta, update, baseline } = useSessionMeta();
+  const onPhone = phoneMode();
   const { board } = useData();
   const { groups, archived } = useMemo(() => groupByProject(sessions, meta, query), [sessions, meta, query]);
   const [closed, setClosed] = useState<Set<string>>(() => new Set());
@@ -282,12 +284,17 @@ export function Sidebar({
                 disabled: !canSplit && paneNo === undefined,
                 onSelect: () => onOpenNew(ref),
               },
-              { key: 'own', label: t('sidebar.openWindow'), onSelect: () => onOpenWindow(ref) },
-              {
-                key: 'window',
-                label: t('composer.goWindow'),
-                onSelect: () => void api.focusWindow(s.provider, s.id).catch(() => {}),
-              },
+              // A phone has no windows to open or bring forward.
+              ...(onPhone
+                ? []
+                : [
+                    { key: 'own', label: t('sidebar.openWindow'), onSelect: () => onOpenWindow(ref) },
+                    {
+                      key: 'window',
+                      label: t('composer.goWindow'),
+                      onSelect: () => void api.focusWindow(s.provider, s.id).catch(() => {}),
+                    },
+                  ]),
               {
                 key: 'pin',
                 separator: true,
@@ -310,7 +317,9 @@ export function Sidebar({
                 shortcut: 'a',
                 onSelect: () => update(key, { archived: !m.archived, pinned: m.archived ? m.pinned : false }),
               },
-              { key: 'trash', danger: true, label: <MenuLabel text={t('sidebar.trash')} keys="D" />, shortcut: 'd', onSelect: () => setTrashing(s) },
+              ...(onPhone
+                ? []
+                : [{ key: 'trash', danger: true, label: <MenuLabel text={t('sidebar.trash')} keys="D" />, shortcut: 'd', onSelect: () => setTrashing(s) }]),
             ]}
           />
         )}

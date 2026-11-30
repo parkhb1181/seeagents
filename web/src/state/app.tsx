@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import { ApiError, api } from '../api';
+import { phoneMode } from '../lib/phone';
 import { I18nContext, resolveLang, translate, type I18n } from '../i18n';
 import { deepMerge, usePoll, type PollState } from '../lib/poll';
 import type { BoardSnapshot, DashboardResponse, DeepPartial, Meta, SessionMeta, Settings } from '../types';
@@ -85,7 +86,8 @@ export function AppProviders({ children }: { children: ReactNode }) {
       try {
         const remote = await api.getSettings();
         if (cancelled) return;
-        store.current = 'remote';
+        // A phone reads the desktop's settings but keeps its own changes to itself.
+        store.current = phoneMode() ? 'local' : 'remote';
         // Keep anything the user changed while the request was in flight.
         setSettings(deepMerge(deepMerge(DEFAULT_SETTINGS, remote as DeepPartial<Settings>), pending.current ?? undefined));
         setLoaded(true);
@@ -179,7 +181,8 @@ export function AppProviders({ children }: { children: ReactNode }) {
 
   const quota = settings.refresh.quota;
   const dashboardMs = quota === 'adaptive' ? 30_000 : Math.max(30, quota) * 1000;
-  const board = usePoll(api.getBoard, 1500);
+  // A phone is told about changes (live events), so it polls slowly.
+  const board = usePoll(api.getBoard, phoneMode() ? 15_000 : 1500);
   const dashboard = usePoll(() => api.getDashboard(lang), dashboardMs, { key: lang });
 
   const settingsValue = useMemo(

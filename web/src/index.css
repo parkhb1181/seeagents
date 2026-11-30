@@ -17,11 +17,11 @@
   --border-strong: #cdd2c8;
   --text: #16201c;
   --text-2: #56605b;
-  --accent: #9bd33a;
+  --accent: #a8e63a;
   --accent-neon: #b6ff00;
   /* Accent as a foreground (icons, text): dark enough to read on light surfaces. */
   --accent-fg: #4f7d12;
-  --accent-tint: rgba(155, 211, 58, 0.2);
+  --accent-tint: rgba(168, 230, 58, 0.2);
   --on-accent: #111111;
   --running: #4f7d12;
   --needs: #b45309;
@@ -56,10 +56,11 @@
   --border-strong: #3a433e;
   --text: #eef2ef;
   --text-2: #a3ada7;
-  --accent: #a6e23a;
-  --accent-tint: rgba(166, 226, 58, 0.14);
-  --accent-fg: #a6e23a;
-  --running: #a6e23a;
+  /* A touch of neon: brighter, slightly yellower lime. */
+  --accent: #bdf53c;
+  --accent-tint: rgba(189, 245, 60, 0.14);
+  --accent-fg: #bdf53c;
+  --running: #bdf53c;
   --needs: #f59e0b;
   --failed: #f87171;
   --stopped: #7d8882;
@@ -1085,7 +1086,7 @@
   justify-content: center;
   border: 1.5px solid var(--accent);
   border-radius: 10px;
-  background: rgba(155, 211, 58, 0.1);
+  background: rgba(168, 230, 58, 0.1);
   pointer-events: none;
   transition: left 0.12s ease, right 0.12s ease;
 }
@@ -3064,4 +3065,155 @@ body.is-tray {
   word-break: break-all;
   text-align: center;
   user-select: all;
+}
+
+/* Workspace column: approvals above the panes */
+.panes-wrap {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Permission requests answered from SeeAgents */
+.approvals {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.approval {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--needs);
+  border-radius: 10px;
+}
+.approval-text {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.approval-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--needs);
+}
+.approval-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text);
+}
+.approval-actions {
+  display: flex;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+/* Phone app */
+.phone-gate {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  min-height: 100vh;
+  padding: 24px;
+  text-align: center;
+}
+.phone-banner {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 13px;
+}
+
+/* Narrow screens (phones): one pane at a time, the session list as a full-width sheet. */
+@media (max-width: 760px) {
+  .workspace {
+    position: relative;
+  }
+  .sidebar {
+    position: absolute;
+    inset: 0;
+    z-index: 40;
+    width: 100%;
+    max-width: none;
+  }
+  .panes .splitter,
+  .panes .pane-col:not(:has(.pane.focused)),
+  .pane-col > .pane:not(.focused) {
+    display: none;
+  }
+  .panes .pane-col,
+  .pane-col > .pane.focused {
+    flex: 1 1 auto !important;
+  }
+  .pane-head {
+    padding-top: max(4px, env(safe-area-inset-top));
+  }
+  .composer {
+    padding-bottom: max(8px, env(safe-area-inset-bottom));
+  }
+  .composer-box textarea {
+    font-size: 16px; /* no zoom-on-focus in iOS Safari */
+  }
+  .model-card,
+  .quota-card {
+    width: min(340px, calc(100vw - 24px));
+  }
+  .approval {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .approval-actions .btn {
+    flex: 1 1 0;
+    min-height: 40px;
+  }
+}
+
+/* Working robot: steady colour, a ripple spreading out of it (no blinking). */
+.agent-mark.agent-st-running {
+  animation: none;
+}
+.agent-mark .ripple {
+  transform-origin: 6px 6.9px;
+  animation: ripple 1.8s ease-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-mark .ripple {
+    animation: none;
+    opacity: 0;
+  }
+}
+
+/* A soft neon glow on the small lime marks only (dark theme): working dots and
+   robots, the quota ring, the fast-mode bolt. Never on large areas. */
+:root[data-theme='dark'] .dot-running,
+:root[data-theme='dark'] .agent-mark.agent-st-running,
+:root[data-theme='dark'] .quota-ring.lv-ok svg,
+:root[data-theme='dark'] .mc-fast.on svg,
+:root[data-theme='dark'] .foot-pick .fast-on {
+  filter: drop-shadow(0 0 2px rgba(189, 245, 60, 0.7)) drop-shadow(0 0 5px rgba(189, 245, 60, 0.3));
+}
+:root[data-theme='dark'] .dot-running,
+:root[data-theme='dark'] .agent-mark.agent-st-running {
+  color: var(--accent);
+}
+
+.approval-detail {
+  max-height: 160px;
+  margin: 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  font-family: var(--mono, ui-monospace, monospace);
 }

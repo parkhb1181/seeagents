@@ -3,6 +3,7 @@ import { AddAccountDialog, useDiscover } from '../components/AccountDialogs';
 import { DropTarget, Pane, type DropZone, type PaneAccount } from '../components/Pane';
 import { Sidebar } from '../components/Sidebar';
 import { ApprovalsBar } from '../components/Phone';
+import { phoneMode } from '../lib/phone';
 import { Splitter, drawnSizes } from '../components/Splitter';
 import { Mark, Skeleton, StateCard } from '../components/ui';
 import { useT } from '../i18n';
@@ -494,6 +495,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     });
   }
 
+  const phone = phoneMode();
   return (
     <div className={`app${drag ? ' dragging' : ''}`}>
       {board.error && board.data && (
@@ -501,6 +503,8 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
           {t('state.reconnecting')}
         </p>
       )}
+      {/* On a phone the session list covers the main pane: answers go above everything. */}
+      {phone && <ApprovalsBar />}
       <div className="workspace">
         {!solo && (
         <Sidebar
@@ -521,7 +525,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
           />
         )}
         <main id="main" className="panes-wrap">
-          <ApprovalsBar />
+          {!phone && <ApprovalsBar />}
           <div className="panes">{main}</div>
         </main>
       </div>

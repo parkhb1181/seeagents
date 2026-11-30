@@ -136,6 +136,7 @@ pub type Result<T> = std::result::Result<T, ServerError>;
 pub struct ServerHandle {
     addr: SocketAddr,
     data_dir: PathBuf,
+    api_token: String,
     port_file: PathBuf,
     shutdown: Option<oneshot::Sender<()>>,
     serve_task: Option<JoinHandle<()>>,
@@ -159,6 +160,11 @@ impl ServerHandle {
 
     pub fn data_dir(&self) -> &std::path::Path {
         &self.data_dir
+    }
+
+    /// This user's API token (see [`security`]): what the desktop shell hands its windows.
+    pub fn api_token(&self) -> &str {
+        &self.api_token
     }
 
     fn stop_background(&mut self) {
@@ -257,6 +263,11 @@ pub fn local_server_url() -> String {
     format!("http://127.0.0.1:{}", recorded.unwrap_or(DEFAULT_PORT))
 }
 
+/// The API token of the server that runs for this user (the default data directory).
+pub fn local_api_token() -> Option<String> {
+    security::read_token(&default_data_dir())
+}
+
 /// Start the server. Returns once the port is bound and requests are being served.
 pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     if !opts.bind.is_loopback() {
@@ -286,6 +297,14 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     let port = addr.port();
     BOUND_PORT.store(port, Ordering::Relaxed);
 
+    let api_token = security::load_or_create_token(&data_dir).unwrap_or_else(|error| {
+        // Still safe: the token just is not shared with the CLI for this run.
+        tracing::warn!(kind = ?error.kind(), "could not save the API token; using one for this run only");
+        let mut bytes = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    });
+
     let state = Arc::new(AppState {
         store,
         http: providers::build_http_client(),
@@ -293,7 +312,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         oauth: Arc::new(OAuthManager::new()),
         notifier: Arc::new(Notifier::new()),
         updater: Arc::new(updater::UpdateManager::new()),
-        guard: security::Guard::new(port),
+        guard: security::Guard::new(port, api_token.as_str()),
         remote: remote::Remote::new(&data_dir),
         port,
         data_dir: data_dir.clone(),
@@ -347,6 +366,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     Ok(ServerHandle {
         addr,
         data_dir,
+        api_token,
         port_file,
         shutdown: Some(shutdown_tx),
         serve_task: Some(serve_task),
@@ -544,9 +564,12 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/remote/disable", post(post_remote_disable))
         .route("/remote/devices/{id}", delete(delete_remote_device))
         .route("/remote/relay", put(put_remote_relay))
+        .route("/remote/lan", put(put_remote_lan))
         .route("/approvals", get(get_approvals))
         .route("/approvals/request", post(post_approval_request))
         .route("/approvals/{id}", post(post_approval_answer))
+        .route("/auth/ticket", post(post_auth_ticket))
+        .route("/auth/exchange", post(post_auth_exchange))
         .fallback(api_not_found);
 
     let mut app = Router::new().nest("/api", api);
@@ -864,6 +887,22 @@ async fn put_remote_relay(
     }
 }
 
+#[derive(Deserialize)]
+struct LanReq {
+    allow: bool,
+}
+
+/// Allow or stop phone access on the local network (plain HTTP; off by default).
+async fn put_remote_lan(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LanReq>,
+) -> axum::response::Response {
+    match state.remote.set_lan_http(req.allow).await {
+        Ok(()) => Json(state.remote.status()).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
 /// Permission requests waiting for an answer (desktop UI and paired phones).
 async fn get_approvals() -> impl IntoResponse {
     Json(crate::approvals::pending())
@@ -935,6 +974,37 @@ async fn delete_remote_device(
             "device_not_found",
             "No such paired phone.",
         )
+    }
+}
+
+/// `POST /api/auth/ticket` (token required): a single-use ticket for a browser URL.
+async fn post_auth_ticket(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ticket": state.guard.issue_ticket(),
+        "expires_in": security::TICKET_TTL.as_secs(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct ExchangeReq {
+    ticket: String,
+}
+
+/// `POST /api/auth/exchange {ticket}` (no token): the token, once per ticket.
+async fn post_auth_exchange(
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> axum::response::Response {
+    let ticket = serde_json::from_slice::<ExchangeReq>(&body)
+        .map(|r| r.ticket)
+        .unwrap_or_default();
+    match state.guard.redeem_ticket(&ticket) {
+        Some(token) => Json(serde_json::json!({ "token": token })).into_response(),
+        None => error_json(
+            StatusCode::UNAUTHORIZED,
+            "bad_ticket",
+            "The ticket is unknown, used or expired.",
+        ),
     }
 }
 
@@ -2224,6 +2294,114 @@ mod tests {
         reqwest::Client::builder().no_proxy().build().unwrap()
     }
 
+    /// A client that sends this server's API token, like the UI and the CLI do.
+    fn authed(server: &ServerHandle) -> reqwest::Client {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {}", server.api_token()).parse().unwrap(),
+        );
+        reqwest::Client::builder()
+            .no_proxy()
+            .default_headers(headers)
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn api_needs_this_users_token_and_pages_cannot_be_framed() {
+        let (server, dir) = start("token").await;
+        let url = server.url();
+        // The token is in the data directory, owner-only.
+        assert_eq!(
+            security::read_token(&dir).as_deref(),
+            Some(server.api_token())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(security::token_path(&dir))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Without it: reads and writes are refused (another OS user on loopback).
+        let anon = http();
+        for (method, path) in [
+            (reqwest::Method::GET, "/api/board"),
+            (reqwest::Method::GET, "/api/settings"),
+            (reqwest::Method::POST, "/api/sessions/shell"),
+            (reqwest::Method::POST, "/api/auth/ticket"),
+        ] {
+            let resp = anon
+                .request(method.clone(), format!("{url}{path}"))
+                .header("X-SeeAgents", "1")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 401, "{method} {path}");
+            assert_eq!(resp.headers()["x-frame-options"], "DENY");
+            assert_eq!(json_of(resp).await["error"], "unauthorized");
+        }
+        let wrong = anon
+            .get(format!("{url}/api/settings"))
+            .bearer_auth("0".repeat(64))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), 401);
+        // Health stays open (is it running?), and carries no secrets.
+        let health = anon.get(format!("{url}/api/health")).send().await.unwrap();
+        assert_eq!(health.status(), 200);
+        let csp: Vec<_> = health
+            .headers()
+            .get_all("content-security-policy")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect();
+        assert!(csp.iter().any(|v| v == "frame-ancestors 'none'"), "{csp:?}");
+        // With it: allowed.
+        let authed = authed(&server);
+        let ok = authed
+            .get(format!("{url}/api/settings"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+        // `seeagents open`: a single-use ticket is traded for the token.
+        let ticket = json_of(
+            authed
+                .post(format!("{url}/api/auth/ticket"))
+                .header("X-SeeAgents", "1")
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await["ticket"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let exchange = |ticket: String| {
+            anon.post(format!("{url}/api/auth/exchange"))
+                .header("X-SeeAgents", "1")
+                .json(&json!({ "ticket": ticket }))
+                .send()
+        };
+        let first = exchange(ticket.clone()).await.unwrap();
+        assert_eq!(first.status(), 200);
+        assert_eq!(json_of(first).await["token"], server.api_token());
+        assert_eq!(exchange(ticket).await.unwrap().status(), 401);
+        assert_eq!(exchange("nope".into()).await.unwrap().status(), 401);
+        // The same token survives a restart (CLI and open browser tabs keep working).
+        let token = server.api_token().to_owned();
+        server.shutdown().await;
+        let again = run(quiet(&dir)).await.unwrap();
+        assert_eq!(again.api_token(), token);
+        again.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     async fn json_of(resp: reqwest::Response) -> Value {
         resp.json::<Value>().await.unwrap()
     }
@@ -2285,10 +2463,36 @@ mod tests {
     async fn phone_access_is_off_by_default_and_needs_the_client_header() {
         let (server, dir) = start("remote").await;
         let url = server.url();
-        let http = http();
+        let http = authed(&server);
         let status = json_of(http.get(format!("{url}/api/remote")).send().await.unwrap()).await;
         assert_eq!(status["enabled"], false);
+        assert_eq!(status["lan_http"], false, "plain-http LAN access is opt-in");
         assert_eq!(status["devices"].as_array().map(Vec::len), Some(0));
+        // Without a relay and without opting in, nothing listens on the network.
+        let refused = http
+            .post(format!("{url}/api/remote/pair"))
+            .header("x-seeagents", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), 409);
+        assert_eq!(json_of(refused).await["error"], "lan_http_off");
+        let status = json_of(http.get(format!("{url}/api/remote")).send().await.unwrap()).await;
+        assert_eq!(status["address"], Value::Null);
+        let opted = http
+            .put(format!("{url}/api/remote/lan"))
+            .header("x-seeagents", "1")
+            .json(&json!({ "allow": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(opted.status(), 200);
+        assert_eq!(json_of(opted).await["lan_http"], false);
+        let _ = http
+            .post(format!("{url}/api/remote/disable"))
+            .header("x-seeagents", "1")
+            .send()
+            .await;
 
         let unmarked = http
             .post(format!("{url}/api/remote/pair"))
@@ -2315,7 +2519,7 @@ mod tests {
         let (server, dir) = start("host").await;
         let (port, url) = (server.port(), server.url());
         assert!(server.addr().ip().is_loopback());
-        let http = http();
+        let http = authed(&server);
 
         let ok = http.get(format!("{url}/api/health")).send().await.unwrap();
         assert_eq!(ok.status(), 200);
@@ -2369,7 +2573,7 @@ mod tests {
     async fn writes_need_the_client_header_and_there_is_no_cors() {
         let (server, dir) = start("header").await;
         let url = server.url();
-        let http = http();
+        let http = authed(&server);
 
         // A cross-site form post has no way to add the header.
         let blocked = http
@@ -2456,7 +2660,7 @@ mod tests {
         let dir = temp_dir("settings");
         let server = run(quiet(&dir)).await.unwrap();
         let url = server.url();
-        let http = http();
+        let http = authed(&server);
         let patch = |body: Value| {
             http.patch(format!("{url}/api/settings"))
                 .header("X-SeeAgents", "1")
@@ -2552,7 +2756,7 @@ mod tests {
     async fn meta_and_focus_follow_the_contract() {
         let (server, dir) = start("meta").await;
         let url = server.url();
-        let http = http();
+        let http = authed(&server);
 
         let meta = json_of(http.get(format!("{url}/api/meta")).send().await.unwrap()).await;
         assert_eq!(meta["version"], env!("CARGO_PKG_VERSION"));
@@ -2685,7 +2889,7 @@ mod tests {
         .await
         .unwrap();
         let url = server.url();
-        let http = http();
+        let http = authed(&server);
         for path in ["/", "/index.html", "/settings", "/deep/link/route"] {
             let resp = http.get(format!("{url}{path}")).send().await.unwrap();
             assert_eq!(
@@ -2737,7 +2941,7 @@ mod tests {
     async fn board_routes_respond_over_http() {
         let (server, dir) = start("board").await;
         let addr = server.addr();
-        let http = http();
+        let http = authed(&server);
         let resp = http
             .get(format!("http://{addr}/api/board?all=1"))
             .send()

@@ -122,7 +122,7 @@ async fn main() -> ExitCode {
         "delegate" => return cli::delegate(&args[1..]).await,
         "approve-hook" => return cli::approve_hook().await,
         "open" => {
-            if let Err(message) = cli::open_dashboard() {
+            if let Err(message) = cli::open_dashboard().await {
                 eprintln!("seeagents: {message}");
                 return ExitCode::FAILURE;
             }

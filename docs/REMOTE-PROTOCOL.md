@@ -48,10 +48,22 @@ Someone who sees the pairing traffic sees a one-time proof and a box they cannot
 
 ## LAN transport (desktop's phone listener, `http://<private ip>:<port>`)
 
+**Opt-in** (`PUT /api/remote/lan {"allow": true}`, Settings → Phone; `lan_http` in `remote.json`
+and `GET /api/remote`). The listener serves the web app over plain HTTP, so an active attacker on
+the same network can replace that page and read the pairing secret from the QR fragment or the
+device key it unwraps: the secretbox channel protects traffic only from passive observers.
+New installs start with it off; a `remote.json` written before the switch that already had
+LAN-paired phones keeps it on. With it off and no relay, pairing fails with `409 lan_http_off` and
+no network listener is opened.
+
 - `GET  /m/…` the web app (static files of `web/dist`).
 - `POST /m/api/pair` pairing (above).
 - `POST /m/api/rpc` body `{ "device": "<device_id>", "env": { n, c } }` → `{ "env": { n, c } }`.
-- `GET  /m/api/events?device=<device_id>` server-sent events, each `data:` line is an envelope JSON.
+- `GET  /m/api/events?device=<device_id>&n=<n>&c=<c>` server-sent events, each `data:` line is an
+  envelope JSON. `n`/`c` are an envelope sealed with the device key holding
+  `{ts, rid, purpose: "events"}` (same clock and replay rules as rpc; each proof opens one stream,
+  so the phone reconnects with a new one). Open streams are capped at 3 per phone, 4 per peer
+  address and 16 in total (`429`).
 
 Every request must come from a private/link-local/loopback peer with `Host: <advertised ip:port>`;
 non-GET requests carry `X-SeeAgents: 1`.

@@ -23,7 +23,7 @@ let accounts: PublicAccount[] = EMPTY ? [] : buildAccounts();
 const oauth = new Map<string, { view: OAuthSessionView; polls: number }>();
 
 // Phone access: an in-memory stand-in with one fake phone after the first QR.
-let remote: RemoteStatus = { enabled: false, address: null, relay_url: null, relay_connected: false, offer_expires_at: null, devices: [], max_devices: 5 };
+let remote: RemoteStatus = { enabled: false, address: null, relay_url: null, relay_connected: false, lan_http: false, offer_expires_at: null, devices: [], max_devices: 5 };
 function mockRemote(method: string, seg: string[], body?: unknown): unknown {
   if (seg[1] === 'pair') {
     const expires = new Date(Date.now() + 5 * 60_000).toISOString();
@@ -39,6 +39,7 @@ function mockRemote(method: string, seg: string[], body?: unknown): unknown {
     return offer;
   }
   if (seg[1] === 'disable') remote = { ...remote, enabled: false, address: null, offer_expires_at: null };
+  if (seg[1] === 'lan' && method === 'PUT') remote = { ...remote, lan_http: Boolean((body as { allow?: boolean } | undefined)?.allow) };
   if (seg[1] === 'relay' && method === 'PUT') remote = { ...remote, relay_url: ((body as { url?: string } | undefined)?.url ?? null) || null };
   if (seg[1] === 'devices' && method === 'DELETE') remote = { ...remote, devices: remote.devices.filter((d) => d.id !== seg[2]) };
   return remote;

@@ -29,6 +29,8 @@ const POPOVER_REOPEN_GUARD: Duration = Duration::from_millis(300);
 
 pub struct Shell {
     pub port: u16,
+    /// The local API token; windows sign in with it (`?token=`, see `seeagents::security`).
+    api_token: String,
     pub data_dir: PathBuf,
     server: Mutex<Option<ServerHandle>>,
     quitting: AtomicBool,
@@ -41,6 +43,7 @@ impl Shell {
     pub fn new(server: ServerHandle) -> Self {
         Self {
             port: server.port(),
+            api_token: server.api_token().to_owned(),
             data_dir: server.data_dir().to_path_buf(),
             server: Mutex::new(Some(server)),
             quitting: AtomicBool::new(false),
@@ -51,6 +54,11 @@ impl Shell {
 
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// A page of our UI (`hash` = `#/…`) that signs itself in to the local API.
+    pub fn ui_url(&self, hash: &str) -> String {
+        format!("{}/?token={}{hash}", self.base_url(), self.api_token)
     }
 
     pub fn is_quitting(&self) -> bool {
@@ -137,9 +145,7 @@ fn initial_main_size(app: &AppHandle) -> (f64, f64) {
 
 pub fn create_main(app: &AppHandle, show: bool) -> tauri::Result<WebviewWindow> {
     let shell = app.state::<Shell>();
-    let url: Url = format!("{}/", shell.base_url())
-        .parse()
-        .expect("loopback url");
+    let url: Url = shell.ui_url("").parse().expect("loopback url");
     let (width, height) = initial_main_size(app);
     let builder = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::External(url))
         .title("SeeAgents")
@@ -187,7 +193,7 @@ pub fn open_session_window(app: &AppHandle, session: &str, at: Option<(f64, f64)
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let shell = app.state::<Shell>();
     let encoded: String = url::form_urlencoded::byte_serialize(session.as_bytes()).collect();
-    let Ok(url) = format!("{}/#/?solo={encoded}", shell.base_url()).parse::<Url>() else {
+    let Ok(url) = shell.ui_url(&format!("#/?solo={encoded}")).parse::<Url>() else {
         return;
     };
     let (width, height) = (900.0, 720.0);
@@ -280,9 +286,7 @@ pub fn popover_position(
 
 fn create_popover(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let shell = app.state::<Shell>();
-    let url: Url = format!("{}/#/tray", shell.base_url())
-        .parse()
-        .expect("loopback url");
+    let url: Url = shell.ui_url("#/tray").parse().expect("loopback url");
     let builder = WebviewWindowBuilder::new(app, POPOVER, WebviewUrl::External(url))
         .title("SeeAgents")
         .inner_size(POPOVER_SIZE.0, POPOVER_SIZE.1)

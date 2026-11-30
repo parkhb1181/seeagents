@@ -444,6 +444,8 @@
     "relayConnecting": "connecting to relay",
     "relay": "Relay address",
     "relayDesc": "To reach this computer away from home, enter a relay address (https). The relay only passes ciphertext along. Leave empty for same Wi-Fi only.",
+    "lanHttp": "Allow on the same Wi-Fi (plain HTTP)",
+    "lanHttpDesc": "The phone app is loaded over unencrypted HTTP on the local network, so someone on the same network could alter it and take over the pairing. Turn on only on a network you trust; a relay (https) is safer.",
     "approvals": "Answer permission prompts from the phone",
     "approvalsDesc": "While you are away (no input for 2 minutes), Claude Code permission prompts go to your phone to allow or deny. Turning this on adds a hook to ~/.claude/settings.json."
   },

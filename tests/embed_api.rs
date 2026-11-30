@@ -61,6 +61,8 @@ async fn shell_can_start_query_and_stop_the_server() {
     let saved = http
         .patch(format!("{url}/api/settings"))
         .header("X-SeeAgents", "1")
+        // The shell's windows sign in with this token; other OS users do not have it.
+        .bearer_auth(server.api_token())
         .json(&serde_json::json!({ "trayIcon": "face" }))
         .send()
         .await
@@ -127,9 +129,18 @@ async fn quit_without_a_shell_is_refused_and_the_server_keeps_running() {
         .unwrap();
     assert_eq!(bare.status(), 403);
 
+    let anon = http
+        .post(format!("{url}/api/app/quit"))
+        .header("X-SeeAgents", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon.status(), 401);
+
     let reply: serde_json::Value = http
         .post(format!("{url}/api/app/quit"))
         .header("X-SeeAgents", "1")
+        .bearer_auth(server.api_token())
         .send()
         .await
         .unwrap()

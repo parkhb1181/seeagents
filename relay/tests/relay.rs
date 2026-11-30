@@ -867,6 +867,34 @@ async fn push_subscription_is_stored_and_used() {
 }
 
 #[tokio::test]
+async fn pushes_are_coalesced_and_rate_limited_per_desktop() {
+    let t = start_with(
+        Settings {
+            push_per_minute: 2,
+            ..Settings::default()
+        },
+        PushOutcome::Sent,
+    )
+    .await;
+    let mut d = desktop_as(&t, DESKTOP, &[PHONE_A, PHONE_B, PHONE_C]).await;
+    for phone in [PHONE_A, PHONE_B, PHONE_C] {
+        assert_eq!(subscribe(&t, DESKTOP, phone, sub(FCM)).await, 204);
+    }
+    // A burst for one device is one delivery.
+    for _ in 0..50 {
+        send_json(&mut d, json!({ "type": "push", "device": PHONE_A })).await;
+    }
+    sync(&mut d).await;
+    assert!(wait_until(|| t.pushes.lock().unwrap().len() == 1).await);
+    // Other devices of the same desktop share its per-minute budget (2).
+    send_json(&mut d, json!({ "type": "push", "device": PHONE_B })).await;
+    send_json(&mut d, json!({ "type": "push", "device": PHONE_C })).await;
+    sync(&mut d).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(t.pushes.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn push_frames_only_reach_the_senders_devices() {
     let t = start().await;
     let _d = desktop(&t).await;

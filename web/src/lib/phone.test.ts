@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import nacl from 'tweetnacl';
-import { b64, open, pairProof, pairWrap, pairingFromHash, relayToken, seal, unb64 } from './phone';
+import { b64, lanEventsUrl, open, pairProof, pairWrap, pairingFromHash, relayToken, seal, unb64 } from './phone';
 
 describe('phone envelope', () => {
   it('round-trips and rejects a wrong key or a tampered box', () => {
@@ -49,5 +49,22 @@ describe('pairingFromHash', () => {
     expect(pairingFromHash(`#p=${secret}&d=${d}&r=${encodeURIComponent('https://evil.example')}`, 'https://relay.example')).toBeNull();
     expect(pairingFromHash(`#p=${secret}&d=${d}`, 'http://192.168.0.2:4748')?.relay).toBeNull();
     expect(pairingFromHash('#/settings')).toBeNull();
+  });
+});
+
+describe('LAN event stream proof', () => {
+  it('is sealed with the device key, fresh each time', () => {
+    const key = nacl.randomBytes(32);
+    const a = new URL(lanEventsUrl('p_1', key, 1000), 'http://x');
+    const b = new URL(lanEventsUrl('p_1', key, 1000), 'http://x');
+    expect(a.pathname).toBe('/m/api/events');
+    expect(a.searchParams.get('device')).toBe('p_1');
+    const proof = open<{ ts: number; rid: string; purpose: string }>(key, {
+      n: a.searchParams.get('n')!,
+      c: a.searchParams.get('c')!,
+    });
+    expect(proof).toMatchObject({ ts: 1000, purpose: 'events' });
+    expect(a.searchParams.get('n')).not.toBe(b.searchParams.get('n'));
+    expect(open(nacl.randomBytes(32), { n: a.searchParams.get('n')!, c: a.searchParams.get('c')! })).toBeNull();
   });
 });

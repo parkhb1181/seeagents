@@ -1,4 +1,5 @@
 import type {
+  GitStatus,
   ReviewResp,
   Listening,
   NoticesPage,
@@ -119,6 +120,14 @@ export const api = {
   getExtensions: () => request<Extension[]>('/api/extensions'),
   terminalTicket: (provider: string, id: string) =>
     post<{ ticket: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/terminal`),
+  getGit: (provider: string, id: string) => request<GitStatus>(`/api/sessions/${enc(provider)}/${enc(id)}/git`),
+  failedLog: (provider: string, id: string, run: string) =>
+    request<{ log: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/failed-log?run=${enc(run)}`),
+  gitCommit: (provider: string, id: string, message: string) =>
+    post<{ commit: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/commit`, { message }),
+  gitPush: (provider: string, id: string) => post<{ ok: boolean }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/push`),
+  gitPr: (provider: string, id: string, title: string, body: string) =>
+    post<{ url: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/pr`, { title, body }),
   getReview: (provider: string, id: string) =>
     request<ReviewResp>(`/api/sessions/${enc(provider)}/${enc(id)}/diff`),
   getPorts: () => request<Listening[]>('/api/ports'),

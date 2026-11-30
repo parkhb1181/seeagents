@@ -299,6 +299,21 @@ export interface ApprovalQuestion {
   multiSelect: boolean;
 }
 
+/** `GET /api/sessions/{provider}/{id}/git` */
+export interface GitStatus {
+  branch: string | null;
+  ahead: number;
+  behind: number;
+  gh: boolean;
+  pr: {
+    number: number;
+    title: string;
+    state: string;
+    url: string;
+    checks: { name: string; bucket: string; link: string; run_id: string | null }[];
+  } | null;
+}
+
 /** `GET /api/sessions/{provider}/{id}/diff` */
 export interface ReviewResp {
   cwd: string;

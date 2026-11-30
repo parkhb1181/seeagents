@@ -639,5 +639,19 @@
     "closed": "The terminal closed.",
     "resume": "Resume this session here",
     "reopen": "Open again"
+  },
+  "git": {
+    "passed": "{n} passed",
+    "pending": "{n} running",
+    "failed": "{n} failed",
+    "sendLog": "Fix {name}: put the log in the message",
+    "fixPrompt": "The CI check “{name}” failed. Here is the end of its log. Please find the cause and fix it:",
+    "commit": "Commit all",
+    "commitPlaceholder": "Commit message",
+    "committed": "Committed {sha}.",
+    "push": "Push",
+    "pushed": "Pushed.",
+    "openPr": "Push and open a PR",
+    "prOpened": "Opened {url}"
   }
 }

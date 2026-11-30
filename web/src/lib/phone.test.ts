@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import nacl from 'tweetnacl';
-import { b64, open, pairProof, pairWrap, pairingFromHash, seal, unb64 } from './phone';
+import { b64, open, pairProof, pairWrap, pairingFromHash, relayToken, seal, unb64 } from './phone';
 
 describe('phone envelope', () => {
   it('round-trips and rejects a wrong key or a tampered box', () => {
@@ -26,6 +26,9 @@ describe('phone envelope', () => {
     expect(pairProof(secret)).toBe(pairProof(secret));
     expect(pairWrap(secret)).toHaveLength(32);
     expect(b64(pairWrap(secret))).not.toBe(pairProof(secret));
+    // Same values as src/phone_crypto.rs.
+    expect(pairProof(secret)).toBe('GT1MLUbD5LkhKTZ2MbI3SXZmTa5pLuVjvQgugSYetZQ');
+    expect(relayToken(secret)).toBe('kBJNEa0B8sFLsxBF9S4qC2qTBIJZEnOLqRefjMBqSCI');
   });
 });
 

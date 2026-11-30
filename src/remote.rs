@@ -697,6 +697,15 @@ impl Remote {
         pc::key_from_b64(&d.key)
     }
 
+    /// The `devices` list for the relay: each relay-paired phone with the hash of the
+    /// token it proves itself with.
+    fn relay_devices(&self) -> Vec<Value> {
+        self.devices_on(Via::Relay)
+            .into_iter()
+            .map(|(id, key)| json!({ "id": id, "auth": pc::relay_auth(&key) }))
+            .collect()
+    }
+
     fn devices_on(&self, via: Via) -> Vec<(String, Key)> {
         self.lock()
             .saved
@@ -1070,7 +1079,7 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
         let mut ping = tokio::time::interval(Duration::from_secs(25));
         // Tell the relay which phones belong to this desktop (it only routes pushes
         // and event streams for those), now and whenever the list changes.
-        let mut announced: Option<Vec<String>> = None;
+        let mut announced: Option<Vec<Value>> = None;
         let mut check_devices = tokio::time::interval(Duration::from_secs(3));
         loop {
             tokio::select! {
@@ -1124,7 +1133,7 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
                 // Fires at once after connecting, then every 3 s.
                 _ = check_devices.tick() => {
                     let Some(me) = remote.upgrade() else { return };
-                    let ids: Vec<String> = me.devices_on(Via::Relay).into_iter().map(|(id, _)| id).collect();
+                    let ids = me.relay_devices();
                     drop(me);
                     if announced.as_ref() != Some(&ids) {
                         let frame = json!({ "type": "devices", "devices": ids });
@@ -1169,11 +1178,7 @@ async fn relay_frame(remote: &Arc<Remote>, msg: &Value) -> Option<Value> {
                 Ok((device_id, boxed)) => {
                     // The relay must know the new phone before it answers it, or the
                     // phone's first event stream and push subscription would be refused.
-                    let devices: Vec<String> = remote
-                        .devices_on(Via::Relay)
-                        .into_iter()
-                        .map(|(id, _)| id)
-                        .collect();
+                    let devices = remote.relay_devices();
                     json!([
                         { "type": "devices", "devices": devices },
                         { "type": "pair_reply", "rid": rid, "status": 200, "body": { "device_id": device_id, "box": boxed } }

@@ -30,6 +30,11 @@ their local session logs and shows you, live:
 - **A tray icon with a face** — its expression tells you the most urgent state at a glance: idle, working,
   needs input (!), done (^^) or failed (××).
 
+- **On your phone** — Settings → Phone shows a QR; scan it and the phone (as a home-screen app) gets the same
+  view: read sessions, send messages, stop runs, and answer permission prompts while you are away. Directly on the
+  same Wi-Fi, or through a relay you run (`relay/`); everything is encrypted so only the phone and this computer can
+  read it. Details: [docs/MOBILE.md](docs/MOBILE.md).
+
 Everything stays on your computer. Logs are only ever read; nothing about your conversations leaves the machine.
 See [PRIVACY.md](PRIVACY.md).
 

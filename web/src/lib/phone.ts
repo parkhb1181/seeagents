@@ -64,6 +64,8 @@ function tagged(tag: string, secret: Uint8Array): Uint8Array {
 }
 
 export const pairProof = (secret: Uint8Array) => b64(tagged('seeagents-pair-proof', secret));
+/** Shown to the relay to prove this phone holds its key (the relay keeps only a hash). */
+export const relayToken = (key: Uint8Array) => b64(tagged('seeagents-relay-auth', key));
 export const pairWrap = (secret: Uint8Array) => tagged('seeagents-pair-wrap', secret);
 
 /** Is this page running on a phone (served by the LAN listener or the relay)? */
@@ -151,6 +153,12 @@ function keyOf(creds: PhoneCreds): Uint8Array {
   return keyCache.key;
 }
 
+function relayHeaders(c: PhoneCreds, key: Uint8Array): Record<string, string> {
+  const h: Record<string, string> = { 'Content-Type': 'application/json', 'X-SeeAgents': '1' };
+  if (c.via !== 'lan') h['X-SeeAgents-Device-Token'] = relayToken(key);
+  return h;
+}
+
 function rpcUrl(c: PhoneCreds): string {
   return c.via === 'lan' ? '/m/api/rpc' : `${c.via}/v1/rpc/${c.desktop}`;
 }
@@ -175,7 +183,7 @@ export async function phoneRequest(method: string, path: string, body?: unknown)
   try {
     res = await fetch(rpcUrl(creds), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-SeeAgents': '1' },
+      headers: relayHeaders(creds, key),
       body: JSON.stringify({ device: creds.device, env }),
     });
   } catch (e) {
@@ -202,7 +210,7 @@ export function subscribe(onEvent: (e: PhoneEvent) => void): () => void {
   const url =
     creds.via === 'lan'
       ? `/m/api/events?device=${encodeURIComponent(creds.device)}`
-      : `${creds.via}/v1/events/${creds.desktop}?device=${encodeURIComponent(creds.device)}`;
+      : `${creds.via}/v1/events/${creds.desktop}?device=${encodeURIComponent(creds.device)}&token=${relayToken(key)}`;
   const source = new EventSource(url);
   source.onmessage = (m) => {
     try {
@@ -228,7 +236,7 @@ export async function enablePush(): Promise<boolean> {
     (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64(public_key) }));
   const res = await fetch(`${creds.via}/v1/push/${creds.desktop}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-SeeAgents': '1' },
+    headers: relayHeaders(creds, keyOf(creds)),
     body: JSON.stringify({ device: creds.device, subscription: sub.toJSON() }),
   });
   return res.ok;

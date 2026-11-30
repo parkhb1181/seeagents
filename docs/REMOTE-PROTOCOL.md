@@ -71,23 +71,33 @@ connection replaces the old one. Text frames, JSON:
 | desktop → relay | `{ "type": "pair_reply", "rid": "…", "status": 200, "body": {…} }` |
 | desktop → relay | `{ "type": "event", "device": "<device_id>", "env": {…} }` |
 | desktop → relay | `{ "type": "push", "device": "<device_id>" }` |
-| desktop → relay | `{ "type": "devices", "devices": ["<device_id>", …] }` |
+| desktop → relay | `{ "type": "devices", "devices": [{ "id": "<device_id>", "auth": "<64 hex>" }, …] }` |
 | both | `{ "type": "ping" }` / `{ "type": "pong" }` |
 
-`devices` is the desktop's current list of paired device ids (at most 256). The desktop sends it
+`devices` is the desktop's current list of paired devices (at most 256). For each device,
+`auth = hex(sha256(token))` with `token = base64url_nopad(sha256("seeagents-relay-auth" || device_key))`;
+the relay never sees `device_key` and stores only `auth`. A bare id string (the previous frame
+format, accepted for one release) is a device without auth: every token for it is refused (401).
+The desktop sends the list
 right after connecting and again whenever the list changes — in particular **before** its
 `pair_reply` for a new device, so the phone's first SSE / push subscription is accepted. The relay
-binds devices to the desktop with it: SSE and push subscriptions are only accepted for listed
-devices, a `push` frame only reaches the sender's own listed devices, and subscriptions of devices
+binds devices to the desktop with it: rpc, SSE and push subscriptions are only accepted for
+listed devices that present their token, a `push` frame only reaches the sender's own listed devices, and subscriptions of devices
 that leave the list are dropped. The relay pings every 25 s and closes a socket silent for 75 s.
 
-Phone side (HTTPS):
+Phone side (HTTPS). `rpc` and `push` carry the device token in the header
+`X-SeeAgents-Device-Token: <token>`; `events` carries it as `&token=<token>` (EventSource cannot set
+headers; the relay never logs request URIs). The relay checks `sha256(token)` against the
+announced `auth` for (desktop, device) in constant time, after the per-IP limit and before any
+per-device limit, SSE slot or push-subscription write: a device not listed for that desktop gets
+`404`, a missing or wrong token `401`; neither is forwarded to the desktop.
 
 - `GET  /` … the same web app (static files).
 - `POST /v1/pair/<desktop_id>` `{ proof, name }` → forwarded as `pair`; answers the desktop's `body` with its `status`.
-- `POST /v1/rpc/<desktop_id>` `{ "device", "env" }` → forwarded as `rpc`; `200 { "env" }`, `503` desktop offline, `504` no reply in 30 s.
-- `GET  /v1/events/<desktop_id>?device=<device_id>` SSE of that device's `event` envelopes;
-  `404` if the device is not in that desktop's `devices` list.
+- `POST /v1/rpc/<desktop_id>` `{ "device", "env" }` → forwarded as `rpc`; `200 { "env" }`, `401` bad token,
+  `404` unknown device, `503` desktop offline, `504` no reply in 30 s.
+- `GET  /v1/events/<desktop_id>?device=<device_id>&token=<token>` SSE of that device's `event`
+  envelopes; `401` bad token, `404` if the device is not in that desktop's `devices` list.
 - `GET  /v1/vapid` → `{ "public_key": "<base64url>" }`
 - `POST /v1/push/<desktop_id>` `{ "device", "subscription": <PushSubscription JSON> }` → `204`; stores
   one subscription per (desktop, device), replacing an older one; a desktop `push` frame sends a
@@ -100,8 +110,10 @@ Phone side (HTTPS):
 Relay limits (`429` when exceeded, `400` for bad ids, `413` for big bodies):
 
 - body ≤ 256 KiB; ids must match `^[dp]_[0-9a-f]{32}$`;
-- rpc: 60/min per device; rpc + pair + push-subscribe: 120/min per client IP;
-- pair: 10 attempts/min per client IP and 10/min per desktop;
+- rpc: 60/min per (desktop, device), counted only after the token checks out;
+- rpc + pair + events + push-subscribe: 120/min per client IP (failed token checks count here);
+- pair: 10 attempts/min per client IP (no per-desktop budget, so strangers cannot lock a desktop's
+  pairing);
 - new desktop registrations: 10/hour per client IP;
 - SSE: 5 concurrent streams per (desktop, device), 10 per client IP.
 
@@ -112,7 +124,8 @@ with `--trust-proxy`. Every response carries `X-Content-Type-Options: nosniff`,
 `Content-Security-Policy` (`default-src 'none'`, `'self'` for scripts, styles, images, fonts,
 connections, manifest and workers, `frame-ancestors 'none'`). No CORS headers.
 
-The relay stores nothing but, per desktop, `sha256(desktop_secret)`, its `devices` list and a
+The relay stores nothing but, per desktop, `sha256(desktop_secret)`, its `devices` list (ids and
+`auth` hashes) and a
 last-seen time (registrations not seen for 90 days are forgotten), and one push subscription per
 (desktop, device).
 

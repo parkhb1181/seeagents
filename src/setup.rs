@@ -464,24 +464,31 @@ pub(crate) fn sync_approval_hook_in(
         .or_insert_with(|| serde_json::json!({}))
         .as_object_mut()
         .ok_or("hooks is not an object")?;
-    let list = hooks
-        .entry("PermissionRequest")
-        .or_insert_with(|| serde_json::json!([]))
-        .as_array_mut()
-        .ok_or("PermissionRequest is not a list")?;
-    let before = list.len();
-    list.retain(|e| !is_our_hook(e));
-    let mut changed = list.len() != before;
-    if enabled {
-        let command = command.ok_or("seeagents command not found")?;
-        list.push(serde_json::json!({
-            "matcher": "*",
-            "hooks": [{ "type": "command", "command": command, "timeout": 660 }]
-        }));
-        changed = true;
-    }
-    if list.is_empty() {
-        hooks.remove("PermissionRequest");
+    let mut changed = false;
+    // Permission prompts, and multiple-choice questions (answered before the tool runs).
+    for (event, matcher) in [
+        ("PermissionRequest", "*"),
+        ("PreToolUse", crate::approvals::ASK_TOOL),
+    ] {
+        let list = hooks
+            .entry(event)
+            .or_insert_with(|| serde_json::json!([]))
+            .as_array_mut()
+            .ok_or_else(|| format!("{event} is not a list"))?;
+        let before = list.len();
+        list.retain(|e| !is_our_hook(e));
+        changed |= list.len() != before;
+        if enabled {
+            let command = command.clone().ok_or("seeagents command not found")?;
+            list.push(serde_json::json!({
+                "matcher": matcher,
+                "hooks": [{ "type": "command", "command": command, "timeout": 660 }]
+            }));
+            changed = true;
+        }
+        if list.is_empty() {
+            hooks.remove(event);
+        }
     }
     if hooks.is_empty() {
         obj.remove("hooks");
@@ -518,6 +525,7 @@ mod approval_hook_tests {
             serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(v["model"], "opus");
         assert_eq!(v["hooks"]["PermissionRequest"].as_array().unwrap().len(), 2);
+        assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "AskUserQuestion");
         // Turning on twice keeps one copy.
         sync_approval_hook_in(&file, true, Some("\"/x/seeagents\" approve-hook".into())).unwrap();
         let v: serde_json::Value =
@@ -531,6 +539,10 @@ mod approval_hook_tests {
             "other"
         );
         assert!(v["hooks"]["Stop"].is_array());
+        assert!(
+            v["hooks"].get("PreToolUse").is_none(),
+            "question hook removed too"
+        );
         // Broken JSON is never overwritten.
         std::fs::write(&file, "{ not json").unwrap();
         assert!(sync_approval_hook_in(&file, true, Some("x approve-hook".into())).is_err());

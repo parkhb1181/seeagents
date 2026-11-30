@@ -3,6 +3,7 @@ import { AddAccountDialog, useDiscover } from '../components/AccountDialogs';
 import { DropTarget, Pane, type DropZone, type PaneAccount } from '../components/Pane';
 import { Sidebar } from '../components/Sidebar';
 import { ApprovalsBar } from '../components/Phone';
+import { LibraryPanel, NewSessionDialog, type LibraryView } from '../components/Library';
 import { phoneMode } from '../lib/phone';
 import { Splitter, drawnSizes } from '../components/Splitter';
 import { Mark, Skeleton, StateCard } from '../components/ui';
@@ -60,6 +61,8 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   const [layout, dispatch] = useReducer(layoutReducer, EMPTY_LAYOUT);
   const [restored, setRestored] = useState(false);
   const [drag, setDrag] = useState<DragState | null>(null);
+  const [libraryView, setLibraryView] = useState<LibraryView | null>(null);
+  const [newSession, setNewSession] = useState(false);
   const [hover, setHover] = useState<{ index: number; zone: DropZone } | null>(null);
   const [announce, setAnnounce] = useState('');
   const searchRef = useRef<HTMLInputElement>(null);
@@ -83,6 +86,14 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     [board.data, meta],
   );
   const byKey = useMemo(() => new Map(sessions.map((s) => [sessionKey(s), s])), [sessions]);
+  /** Project folders of recent sessions, most recent first: suggestions for new sessions. */
+  const folders = useMemo(() => {
+    const seen = new Set<string>();
+    return [...sessions]
+      .sort((a, b) => (b.updated_at ?? '').localeCompare(a.updated_at ?? ''))
+      .map((s) => s.cwd)
+      .filter((c): c is string => !!c && !seen.has(c) && !!seen.add(c));
+  }, [sessions]);
   const focus = Math.min(layout.focus, Math.max(0, layout.panes.length - 1));
   const focusedRef: PaneRef | undefined = layout.panes[focus];
   const focusedKey = focusedRef ? paneKey(focusedRef) : null;
@@ -522,12 +533,28 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
             onOpenNew={openNew}
             onOpenWindow={openInWindow}
             onDragStart={onDragStart}
+            libraryView={libraryView}
+            onNewSession={() => setNewSession(true)}
+            onLibrary={(v) => setLibraryView((cur) => (cur === v ? null : v))}
           />
         )}
         <main id="main" className="panes-wrap">
           {!phone && <ApprovalsBar />}
-          <div className="panes">{main}</div>
+          {libraryView ? (
+            <LibraryPanel
+              view={libraryView}
+              folders={folders}
+              onClose={() => setLibraryView(null)}
+              onOpenSession={(ref) => {
+                setLibraryView(null);
+                open(ref);
+              }}
+            />
+          ) : (
+            <div className="panes">{main}</div>
+          )}
         </main>
+        {newSession && <NewSessionDialog folders={folders} onClose={() => setNewSession(false)} />}
       </div>
       <div className="sr-only" aria-live="polite" role="status">
         {announce}

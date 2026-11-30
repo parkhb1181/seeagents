@@ -41,12 +41,12 @@ pub struct HistoryPage {
 }
 
 #[derive(Clone)]
-struct Light {
-    id: String,
-    cwd: String,
-    title: String,
+pub(crate) struct Light {
+    pub(crate) id: String,
+    pub(crate) cwd: String,
+    pub(crate) title: String,
     /// Codex subagent rollouts are not sessions of their own.
-    subagent: bool,
+    pub(crate) subagent: bool,
 }
 
 type LightCache = HashMap<PathBuf, (u64, Option<SystemTime>, Option<Light>)>;
@@ -112,7 +112,7 @@ fn read_light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> {
     })
 }
 
-fn light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> {
+pub(crate) fn light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> {
     let meta = std::fs::metadata(path).ok()?;
     let signature = (meta.len(), meta.modified().ok());
     if let Some((len, modified, cached)) =
@@ -132,7 +132,7 @@ fn light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> {
 }
 
 /// Every session file under the roots, newest first.
-fn all_files(roots: &Roots) -> Vec<(LogKind, PathBuf, SystemTime)> {
+pub(crate) fn all_files(roots: &Roots) -> Vec<(LogKind, PathBuf, SystemTime)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for root in roots.claude_dirs() {

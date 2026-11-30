@@ -25,6 +25,9 @@ their local session logs and shows you, live:
 - **What each subagent is doing right now** — tool calls, files touched, elapsed time and a de-duplicated token
   estimate, folded into one line above the composer and expandable on demand.
 - **A split workspace** — drag sessions from the sidebar into up to four gapless panes, side by side.
+- **A sidebar like Claude's** — start a new session, search the full text of every past conversation, see the
+  files agents wrote (artifacts), schedule sessions (once, daily, weekly or every few hours), and list the skills
+  and plugins installed for each agent.
 - **Which account to use next** — the multi-account quota advisor (5-hour / weekly limits, banked resets, reset
   times in your time zone) inherited from [nocap](https://github.com/hyukkyulee-samwon/nocap).
 - **A tray icon with a face** — its expression tells you the most urgent state at a glance: idle, working,

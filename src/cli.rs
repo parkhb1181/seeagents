@@ -202,18 +202,23 @@ pub async fn approve_hook() -> ExitCode {
         .json(&req)
         .send()
         .await;
-    let decision = match answer {
+    let reply = match answer {
         Ok(resp) if resp.status().is_success() => resp
             .json::<serde_json::Value>()
             .await
             .ok()
-            .and_then(|v| {
-                serde_json::from_value::<crate::approvals::Decision>(v["decision"].clone()).ok()
+            .map(|v| crate::approvals::Reply {
+                decision: serde_json::from_value(v["decision"].clone())
+                    .unwrap_or(crate::approvals::Decision::None),
+                answers: serde_json::from_value(v["answers"].clone()).ok().flatten(),
             })
-            .unwrap_or(crate::approvals::Decision::None),
-        _ => crate::approvals::Decision::None,
+            .unwrap_or(crate::approvals::Reply::NONE),
+        _ => crate::approvals::Reply::NONE,
     };
-    if let Some(out) = crate::approvals::hook_output(decision) {
+    let event = req["hook_event_name"]
+        .as_str()
+        .unwrap_or("PermissionRequest");
+    if let Some(out) = crate::approvals::hook_output_for(event, &req["tool_input"], &reply) {
         println!("{out}");
     }
     ExitCode::SUCCESS

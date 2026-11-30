@@ -8,6 +8,7 @@ import { api } from '../api';
 import { phoneMode } from '../lib/phone';
 import type { BoardSession, PaneRef, SubagentSummary } from '../types';
 import { PastSessions } from './History';
+import { SidebarNav, type LibraryView } from './Library';
 import { Menu } from './Menu';
 import { AgentMark, Dialog, Mark, ProviderMark, Skeleton, StatusDot, Wordmark } from './ui';
 
@@ -101,6 +102,9 @@ export function Sidebar({
   onOpenNew,
   onOpenWindow,
   onDragStart,
+  libraryView,
+  onNewSession,
+  onLibrary,
 }: {
   open: boolean;
   onToggle: () => void;
@@ -117,6 +121,10 @@ export function Sidebar({
   onOpenNew: (ref: PaneRef) => void;
   onOpenWindow: (ref: PaneRef) => void;
   onDragStart: (session: BoardSession, e: ReactMouseEvent) => void;
+  /** The library page open in the main area, if any. */
+  libraryView: LibraryView | null;
+  onNewSession: () => void;
+  onLibrary: (view: LibraryView) => void;
 }) {
   const { t } = useT();
   const [query, setQuery] = useState('');
@@ -383,6 +391,7 @@ export function Sidebar({
         <span className="grow" />
         {toggle}
       </div>
+      {!onPhone && <SidebarNav active={libraryView} onNew={onNewSession} onView={onLibrary} />}
       <div className="search">
         <Search size={14} aria-hidden="true" />
         <input

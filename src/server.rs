@@ -263,6 +263,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         return Err(ServerError::NotLoopback(opts.bind));
     }
     let data_dir = opts.data_dir.clone().unwrap_or_else(default_data_dir);
+    crate::schedules::init(&data_dir);
     if opts.log_to_file || opts.log_to_stdout {
         logging::init(
             opts.log_to_file.then_some(data_dir.as_path()),
@@ -361,6 +362,14 @@ fn local_minute_of_day() -> u32 {
 
 fn spawn_background(state: &Arc<AppState>) -> Vec<JoinHandle<()>> {
     let mut tasks = Vec::new();
+
+    // Scheduled sessions: start whatever is due, every 30 seconds.
+    tasks.push(tokio::spawn(async {
+        loop {
+            tokio::time::sleep(crate::schedules::TICK).await;
+            crate::schedules::tick().await;
+        }
+    }));
 
     // Update check: 15s after boot, then every 6 hours (when `updates.auto` is on).
     {
@@ -497,6 +506,14 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/sessions/{provider}/{id}", get(get_session_detail))
         .route("/board", get(get_board))
         .route("/history", get(get_history))
+        .route("/search", get(get_search))
+        .route("/artifacts", get(get_artifacts))
+        .route("/extensions", get(get_extensions))
+        .route("/files/open", post(post_open_file))
+        .route("/schedules", get(get_schedules).post(post_schedule))
+        .route("/schedules/{id}", put(put_schedule).delete(delete_schedule))
+        .route("/schedules/{id}/enabled", post(post_schedule_enabled))
+        .route("/schedules/{id}/run", post(post_schedule_run))
         .route("/models", get(get_models))
         .route("/commands", get(get_commands))
         .route(
@@ -859,20 +876,27 @@ async fn post_approval_request(
     Json(req): Json<crate::approvals::HookRequest>,
 ) -> impl IntoResponse {
     let has_phone = state.remote.has_devices() && settings::current().phone_approvals;
-    let (decision, _) = crate::approvals::request(req, has_phone).await;
-    Json(serde_json::json!({ "decision": decision }))
+    let (reply, _) = crate::approvals::request(req, has_phone).await;
+    Json(serde_json::json!({ "decision": reply.decision, "answers": reply.answers }))
 }
 
 #[derive(Deserialize)]
 struct ApprovalAnswer {
     decision: crate::approvals::Decision,
+    /// For a question: question text → chosen label(s).
+    #[serde(default)]
+    answers: Option<std::collections::BTreeMap<String, String>>,
 }
 
 async fn post_approval_answer(
     Path(id): Path<String>,
     Json(req): Json<ApprovalAnswer>,
 ) -> axum::response::Response {
-    if crate::approvals::answer(&id, req.decision) {
+    let reply = crate::approvals::Reply {
+        decision: req.decision,
+        answers: req.answers,
+    };
+    if crate::approvals::answer(&id, reply) {
         Json(serde_json::json!({ "ok": true })).into_response()
     } else {
         (
@@ -1531,6 +1555,124 @@ async fn get_models() -> impl IntoResponse {
 }
 
 #[derive(Deserialize, Default)]
+struct SearchQuery {
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+/// Full-text search across past sessions' messages.
+async fn get_search(Query(q): Query<SearchQuery>) -> impl IntoResponse {
+    let query = q.q.unwrap_or_default();
+    let limit = q.limit.unwrap_or(40);
+    let page = tokio::task::spawn_blocking(move || crate::library::search(&query, limit))
+        .await
+        .unwrap_or(crate::library::SearchPage {
+            hits: Vec::new(),
+            partial: true,
+        });
+    Json(page)
+}
+
+#[derive(Deserialize)]
+struct ArtifactsQuery {
+    days: Option<u64>,
+    limit: Option<usize>,
+}
+
+/// Files agents wrote recently.
+async fn get_artifacts(Query(q): Query<ArtifactsQuery>) -> impl IntoResponse {
+    let days = q.days.unwrap_or(14);
+    let limit = q.limit.unwrap_or(300);
+    let list = tokio::task::spawn_blocking(move || crate::library::artifacts(days, limit))
+        .await
+        .unwrap_or_default();
+    Json(list)
+}
+
+/// Skills and plugins installed for each agent.
+async fn get_extensions() -> impl IntoResponse {
+    Json(
+        tokio::task::spawn_blocking(crate::library::extensions)
+            .await
+            .unwrap_or_default(),
+    )
+}
+
+#[derive(Deserialize)]
+struct OpenFileReq {
+    path: String,
+    #[serde(default)]
+    reveal: bool,
+}
+
+/// Open (or show in Finder) a file the artifacts / plugins lists returned.
+async fn post_open_file(Json(req): Json<OpenFileReq>) -> axum::response::Response {
+    match crate::library::open_listed(&req.path, req.reveal) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+fn schedule_result<T: serde::Serialize>(
+    r: std::result::Result<T, String>,
+) -> axum::response::Response {
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) if e == "not_found" => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_schedules() -> impl IntoResponse {
+    Json(crate::schedules::list())
+}
+
+async fn post_schedule(
+    Json(input): Json<crate::schedules::ScheduleInput>,
+) -> axum::response::Response {
+    schedule_result(crate::schedules::create(input))
+}
+
+async fn put_schedule(
+    Path(id): Path<String>,
+    Json(input): Json<crate::schedules::ScheduleInput>,
+) -> axum::response::Response {
+    schedule_result(crate::schedules::update(&id, input))
+}
+
+async fn delete_schedule(Path(id): Path<String>) -> axum::response::Response {
+    schedule_result(crate::schedules::delete(&id).map(|()| serde_json::json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct EnabledReq {
+    enabled: bool,
+}
+
+async fn post_schedule_enabled(
+    Path(id): Path<String>,
+    Json(req): Json<EnabledReq>,
+) -> axum::response::Response {
+    schedule_result(crate::schedules::set_enabled(&id, req.enabled))
+}
+
+async fn post_schedule_run(Path(id): Path<String>) -> axum::response::Response {
+    schedule_result(crate::schedules::run_now(&id).await)
+}
+
+#[derive(Deserialize)]
 struct HistoryQuery {
     q: Option<String>,
     provider: Option<String>,

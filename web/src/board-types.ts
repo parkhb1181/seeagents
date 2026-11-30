@@ -285,4 +285,81 @@ export interface Approval {
   detail: string;
   project: string | null;
   created_at: string;
+  /** Present when an agent asks a multiple-choice question (`AskUserQuestion`). */
+  questions?: ApprovalQuestion[];
+}
+
+export interface ApprovalQuestion {
+  question: string;
+  header: string;
+  options: { label: string; description: string }[];
+  multiSelect: boolean;
+}
+
+/** `GET /api/search`: sessions whose messages contain every word of the query. */
+export interface SearchHit {
+  provider: BoardProvider;
+  id: string;
+  title: string;
+  cwd: string;
+  updated_at: string;
+  role: 'user' | 'assistant';
+  snippet: string;
+  matches: number;
+}
+export interface SearchPage {
+  hits: SearchHit[];
+  partial: boolean;
+}
+
+/** `GET /api/artifacts`: a file an agent wrote recently. */
+export interface Artifact {
+  path: string;
+  name: string;
+  action: 'created' | 'edited' | 'deleted';
+  exists: boolean;
+  provider: BoardProvider;
+  session_id: string;
+  session_title: string;
+  cwd: string;
+  at: string;
+}
+
+/** `GET /api/extensions`: a skill or plugin installed for an agent. */
+export interface Extension {
+  agent: 'claude' | 'codex' | 'antigravity';
+  kind: 'skill' | 'plugin';
+  name: string;
+  description: string;
+  path: string;
+  enabled: boolean;
+  ours: boolean;
+}
+
+/** When a scheduled session runs (local times). */
+export type ScheduleWhen =
+  | { kind: 'once'; at: string }
+  | { kind: 'daily'; time: string }
+  | { kind: 'weekly'; days: number[]; time: string }
+  | { kind: 'interval'; hours: number };
+
+export interface ScheduleInput {
+  name: string;
+  provider: 'claude' | 'codex';
+  cwd: string;
+  prompt: string;
+  model?: string | null;
+  effort?: string | null;
+  when: ScheduleWhen;
+  enabled: boolean;
+}
+
+/** `GET /api/schedules` */
+export interface Schedule extends ScheduleInput {
+  id: string;
+  created_at: string;
+  last_run: string | null;
+  last_error: string | null;
+  runs: number;
+  next_run: string | null;
 }

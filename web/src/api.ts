@@ -13,7 +13,9 @@ import type {
   Meta,
   NewsSnapshot,
   OAuthSessionView,
+  PairingOffer,
   ProviderKind,
+  RemoteStatus,
   SendSessionPromptResp,
   SessionDetail,
   SessionEvents,
@@ -193,6 +195,12 @@ export const api = {
     post<{ account_id: string; label: string }>(`/api/oauth/sessions/${enc(id)}/code`, { code }),
   openOAuthInBrowser: (id: string) =>
     post<{ ok: boolean }>(`/api/oauth/sessions/${enc(id)}/open`, { browser: 'default' }),
+
+  // ── phone access (src/remote.rs, docs/MOBILE.md) ──
+  getRemote: () => request<RemoteStatus>('/api/remote'),
+  pairPhone: () => post<PairingOffer>('/api/remote/pair'),
+  disableRemote: () => post<RemoteStatus>('/api/remote/disable'),
+  removePhone: (id: string) => request<RemoteStatus>(`/api/remote/devices/${enc(id)}`, { method: 'DELETE' }),
 
   // ── updates / app ──
   checkUpdates: () => request<UpdateStatus>('/api/update/check?force=1'),

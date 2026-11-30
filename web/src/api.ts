@@ -1,4 +1,5 @@
 import type {
+  UsageRow,
   GitStatus,
   ReviewResp,
   Listening,
@@ -130,6 +131,7 @@ export const api = {
     post<{ url: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/pr`, { title, body }),
   getReview: (provider: string, id: string) =>
     request<ReviewResp>(`/api/sessions/${enc(provider)}/${enc(id)}/diff`),
+  getUsage: (days: number) => request<UsageRow[]>(`/api/usage?days=${days}`),
   getPorts: () => request<Listening[]>('/api/ports'),
   attachImage: (data: string) => post<{ path: string }>('/api/attachments', { data }),
   getNotices: (since: number) => request<NoticesPage>(`/api/notices?since=${since}`),

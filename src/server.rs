@@ -533,6 +533,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/files/open", post(post_open_file))
         .route("/open-url", post(post_open_url))
         .route("/notices", get(get_notices))
+        .route("/usage", get(get_usage))
         .route("/ports", get(get_ports))
         .route("/attachments", post(post_attachment))
         .route("/schedules", get(get_schedules).post(post_schedule))
@@ -1734,6 +1735,21 @@ async fn post_attachment(Json(req): Json<AttachmentReq>) -> axum::response::Resp
 async fn get_ports() -> impl IntoResponse {
     Json(
         tokio::task::spawn_blocking(crate::ports::listening)
+            .await
+            .unwrap_or_default(),
+    )
+}
+
+#[derive(Deserialize)]
+struct UsageQuery {
+    days: Option<u64>,
+}
+
+/// Tokens and API-equivalent cost per day, model and project, from local logs.
+async fn get_usage(Query(q): Query<UsageQuery>) -> impl IntoResponse {
+    let days = q.days.unwrap_or(30);
+    Json(
+        tokio::task::spawn_blocking(move || crate::usage::report(days))
             .await
             .unwrap_or_default(),
     )

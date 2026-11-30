@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
+  BarChart3,
   Clock,
   Copy,
   ExternalLink,
@@ -26,8 +27,9 @@ import type {
   SearchHit,
 } from '../types';
 import { Dialog, ProviderMark, Skeleton, StateCard, Switch } from './ui';
+import { UsageView } from './UsageView';
 
-export type LibraryView = 'search' | 'artifacts' | 'scheduled' | 'plugins';
+export type LibraryView = 'search' | 'artifacts' | 'scheduled' | 'plugins' | 'usage';
 
 const DAY_KEYS = [
   'library.day.mon',
@@ -85,6 +87,7 @@ export function SidebarNav({
       {item('artifacts', <Copy size={16} aria-hidden="true" />, t('library.artifacts'))}
       {item('scheduled', <Clock size={16} aria-hidden="true" />, t('library.scheduled'))}
       {item('plugins', <Plug size={16} aria-hidden="true" />, t('library.plugins'))}
+      {item('usage', <BarChart3 size={16} aria-hidden="true" />, t('usage.title'))}
     </ul>
   );
 }
@@ -122,6 +125,7 @@ export function LibraryPanel({
     artifacts: t('library.artifacts'),
     scheduled: t('library.scheduled'),
     plugins: t('library.plugins'),
+    usage: t('usage.title'),
   }[view];
   return (
     <section className="library" aria-label={title}>
@@ -137,6 +141,7 @@ export function LibraryPanel({
         {view === 'artifacts' && <ArtifactsView onOpenSession={onOpenSession} />}
         {view === 'scheduled' && <ScheduledView folders={folders} />}
         {view === 'plugins' && <PluginsView />}
+        {view === 'usage' && <UsageView />}
       </div>
     </section>
   );

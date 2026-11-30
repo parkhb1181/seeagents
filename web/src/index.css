@@ -3932,3 +3932,91 @@ body.is-tray {
   align-items: center;
   gap: 4px;
 }
+
+/* Usage: tiles, tokens per day, tables. */
+.usage-tiles {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.usage-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 160px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+}
+.usage-tile strong {
+  font-size: 22px;
+  font-variant-numeric: tabular-nums;
+}
+.usage-chart {
+  margin: 4px 0 0;
+}
+.usage-chart figcaption {
+  margin-bottom: 6px;
+  color: var(--text);
+}
+.usage-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 140px;
+  padding-bottom: 1px;
+  border-bottom: 1px solid var(--border);
+}
+.usage-slot {
+  flex: 1 1 0;
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+  cursor: default;
+}
+.usage-bar {
+  width: 100%;
+  min-height: 1px;
+  border-radius: 4px 4px 0 0;
+  background: var(--accent);
+  opacity: 0.75;
+}
+.usage-bar.on {
+  opacity: 1;
+}
+.usage-axis {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 4px;
+}
+.usage-tables {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 16px;
+}
+.usage-table {
+  border-collapse: collapse;
+  font-size: 12px;
+  width: 100%;
+}
+.usage-table caption {
+  text-align: left;
+  font-weight: 600;
+  padding-bottom: 4px;
+}
+.usage-table th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--text-2);
+  border-bottom: 1px solid var(--border);
+  padding: 4px 6px;
+}
+.usage-table td {
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+}
+.usage-table td:first-child {
+  font-family: var(--mono);
+  word-break: break-all;
+}

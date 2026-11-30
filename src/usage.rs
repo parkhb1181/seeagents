@@ -1,0 +1,348 @@
+//! Token use and API-equivalent cost from local session logs: per day, model and project.
+//!
+//! Claude: each assistant response's `usage` (deduplicated by message id + request id,
+//! like the board). Codex: the growth of its cumulative `token_count` between records.
+//! Cost is what the same tokens would cost on the Anthropic API (list prices, cache write
+//! = 1.25× input); subscriptions are billed differently, so this is a size estimate, not a
+//! bill. Codex models get no price (not guessed).
+
+use crate::board::{Roots, history::all_files, tokens::LogKind};
+use chrono::{DateTime, Local, Utc};
+use serde::Serialize;
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufRead, BufReader},
+    path::Path,
+    time::{Duration, SystemTime},
+};
+
+const LINE_CAP: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct UsageRow {
+    /// Local date `YYYY-MM-DD`.
+    pub day: String,
+    pub provider: &'static str,
+    pub model: String,
+    pub project: String,
+    pub input: u64,
+    pub output: u64,
+    pub cache_write: u64,
+    pub cache_read: u64,
+    /// USD at API list prices, when the model's price is known.
+    pub cost: Option<f64>,
+}
+
+/// $ per million tokens: input, output, cache write (5 min), cache read.
+pub fn price(model: &str) -> Option<[f64; 4]> {
+    let m = model.to_ascii_lowercase();
+    let m = m
+        .trim_start_matches("anthropic.")
+        .trim_start_matches("claude-");
+    // (prefix, input, output, cache read); cache write = 1.25 × input.
+    const TABLE: &[(&str, f64, f64, f64)] = &[
+        ("fable-5-2", 8.0, 40.0, 0.20),
+        ("mythos-5-2", 8.0, 40.0, 0.20),
+        ("fable-5-1", 10.0, 50.0, 1.0),
+        ("mythos-5-1", 10.0, 50.0, 1.0),
+        ("fable-5", 10.0, 50.0, 1.0),
+        ("opus-5-5", 4.0, 20.0, 0.20),
+        ("opus-5", 5.0, 25.0, 0.50),
+        ("opus-4-8", 5.0, 25.0, 0.50),
+        ("opus-4-7", 5.0, 25.0, 0.50),
+        ("opus-4-6", 5.0, 25.0, 0.50),
+        ("opus-4-5", 5.0, 25.0, 0.50),
+        ("opus-4-1", 15.0, 75.0, 1.50),
+        ("opus-4", 15.0, 75.0, 1.50),
+        ("sonnet-5-5", 2.0, 10.0, 0.10),
+        ("sonnet-5", 2.0, 10.0, 0.20),
+        ("sonnet-4-6", 3.0, 15.0, 0.30),
+        ("sonnet-4-5", 3.0, 15.0, 0.30),
+        ("sonnet-4", 3.0, 15.0, 0.30),
+        ("3-7-sonnet", 3.0, 15.0, 0.30),
+        ("haiku-5-5", 0.10, 0.50, 0.01),
+        ("haiku-4-5", 1.0, 5.0, 0.10),
+        ("3-5-haiku", 0.80, 4.0, 0.08),
+    ];
+    TABLE
+        .iter()
+        .find(|(p, ..)| m.starts_with(p))
+        .map(|(_, i, o, r)| [*i, *o, *i * 1.25, *r])
+}
+
+fn cost_of(model: &str, t: [u64; 4]) -> Option<f64> {
+    let p = price(model)?;
+    Some(t.iter().zip(p).map(|(n, per)| *n as f64 * per / 1e6).sum())
+}
+
+fn local_day(ts: &str, fallback: SystemTime) -> String {
+    DateTime::parse_from_rfc3339(ts)
+        .map(|t| t.with_timezone(&Local))
+        .unwrap_or_else(|_| DateTime::<Utc>::from(fallback).with_timezone(&Local))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+fn folder(cwd: &str) -> String {
+    cwd.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("?")
+        .chars()
+        .take(60)
+        .collect()
+}
+
+type Key = (String, &'static str, String, String);
+
+fn add(acc: &mut HashMap<Key, [u64; 4]>, key: Key, t: [u64; 4]) {
+    let slot = acc.entry(key).or_insert([0; 4]);
+    for (a, b) in slot.iter_mut().zip(t) {
+        *a += b;
+    }
+}
+
+fn scan(kind: LogKind, path: &Path, modified: SystemTime, acc: &mut HashMap<Key, [u64; 4]>) {
+    let Ok(file) = File::open(path) else { return };
+    let mut cwd = String::new();
+    // Claude: (message id, request id) → (day, model, max per field).
+    let mut responses: HashMap<(String, String), (String, String, [u64; 4])> = HashMap::new();
+    // Codex: running model and the last cumulative totals.
+    let mut codex_model = String::from("codex");
+    let mut last = [0u64; 4];
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if line.len() > LINE_CAP {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if cwd.is_empty() {
+            if let Some(c) = v.get("cwd").and_then(Value::as_str) {
+                cwd = c.to_owned();
+            } else if let Some(c) = v.pointer("/payload/cwd").and_then(Value::as_str) {
+                cwd = c.to_owned();
+            }
+        }
+        let ts = v.get("timestamp").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            LogKind::Claude => {
+                if v.get("type").and_then(Value::as_str) != Some("assistant") {
+                    continue;
+                }
+                let msg = &v["message"];
+                let Some(u) = msg.get("usage").filter(|u| u.is_object()) else {
+                    continue;
+                };
+                let f = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                let seen = [
+                    f("input_tokens"),
+                    f("output_tokens"),
+                    f("cache_creation_input_tokens"),
+                    f("cache_read_input_tokens"),
+                ];
+                let id = (
+                    msg.get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    v.get("requestId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                );
+                if id.0.is_empty() {
+                    continue;
+                }
+                let model = msg
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("claude")
+                    .to_owned();
+                if model == "<synthetic>" {
+                    continue;
+                }
+                let e = responses
+                    .entry(id)
+                    .or_insert_with(|| (local_day(ts, modified), model, [0; 4]));
+                for (a, b) in e.2.iter_mut().zip(seen) {
+                    *a = (*a).max(b);
+                }
+            }
+            LogKind::Codex => {
+                if v.get("type").and_then(Value::as_str) == Some("turn_context")
+                    && let Some(m) = v.pointer("/payload/model").and_then(Value::as_str)
+                {
+                    codex_model = m.to_owned();
+                }
+                let Some(u) = crate::board::tokens::codex_usage_from_record(&v) else {
+                    continue;
+                };
+                let now = [u.input, u.output, u.cache_creation, u.cache_read];
+                // Cumulative: count the growth (a reset starts over).
+                let delta: [u64; 4] = if now.iter().zip(last).any(|(n, l)| *n < l) {
+                    now
+                } else {
+                    [
+                        now[0] - last[0],
+                        now[1] - last[1],
+                        now[2] - last[2],
+                        now[3] - last[3],
+                    ]
+                };
+                last = now;
+                if delta.iter().any(|d| *d > 0) {
+                    add(
+                        acc,
+                        (
+                            local_day(ts, modified),
+                            "codex",
+                            codex_model.clone(),
+                            folder(&cwd),
+                        ),
+                        delta,
+                    );
+                }
+            }
+        }
+    }
+    let project = folder(&cwd);
+    for (day, model, t) in responses.into_values() {
+        add(acc, (day, "claude", model, project.clone()), t);
+    }
+}
+
+type FileUsage = Vec<(Key, [u64; 4])>;
+type UsageCache = std::sync::Mutex<HashMap<std::path::PathBuf, (u64, SystemTime, FileUsage)>>;
+
+/// One file's usage, cached by (size, mtime): only changed transcripts are read again.
+fn scan_cached(kind: LogKind, path: &Path, modified: SystemTime) -> FileUsage {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<UsageCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if let Ok(c) = cache.lock()
+        && let Some((l, m, rows)) = c.get(path)
+        && *l == len
+        && *m == modified
+    {
+        return rows.clone();
+    }
+    let mut acc = HashMap::new();
+    scan(kind, path, modified, &mut acc);
+    let rows: FileUsage = acc.into_iter().collect();
+    if let Ok(mut c) = cache.lock() {
+        if c.len() > 20_000 {
+            c.clear();
+        }
+        c.insert(path.to_path_buf(), (len, modified, rows.clone()));
+    }
+    rows
+}
+
+/// Usage over the last `days` days, newest day first.
+pub fn report_from(roots: &Roots, days: u64) -> Vec<UsageRow> {
+    let days = days.clamp(1, 120);
+    let since = SystemTime::now() - Duration::from_secs(days * 86_400);
+    let first_day = DateTime::<Utc>::from(since)
+        .with_timezone(&Local)
+        .format("%Y-%m-%d")
+        .to_string();
+    let mut acc: HashMap<Key, [u64; 4]> = HashMap::new();
+    for (kind, path, modified) in all_files(roots) {
+        if modified < since {
+            break;
+        }
+        for (key, t) in scan_cached(kind, &path, modified) {
+            add(&mut acc, key, t);
+        }
+    }
+    let mut rows: Vec<UsageRow> = acc
+        .into_iter()
+        .filter(|((day, ..), _)| *day >= first_day)
+        .map(|((day, provider, model, project), t)| UsageRow {
+            cost: cost_of(&model, t),
+            day,
+            provider,
+            model,
+            project,
+            input: t[0],
+            output: t[1],
+            cache_write: t[2],
+            cache_read: t[3],
+        })
+        .collect();
+    rows.sort_by(|a, b| b.day.cmp(&a.day).then(b.input.cmp(&a.input)));
+    rows
+}
+
+/// `GET /api/usage?days=`
+pub fn report(days: u64) -> Vec<UsageRow> {
+    report_from(&Roots::from_settings(&crate::settings::current()), days)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn prices_known_models_only() {
+        assert_eq!(price("claude-opus-5-5"), Some([4.0, 20.0, 5.0, 0.20]));
+        assert_eq!(price("claude-sonnet-4-5-20250929").map(|p| p[0]), Some(3.0));
+        assert_eq!(price("claude-opus-4-20250514").map(|p| p[1]), Some(75.0));
+        assert_eq!(price("claude-opus-4-5-20251101").map(|p| p[1]), Some(25.0));
+        assert_eq!(price("gpt-5.2-codex"), None, "not guessed");
+        let c = cost_of("claude-opus-5-5", [1_000_000, 100_000, 0, 2_000_000]).unwrap();
+        assert!((c - (4.0 + 2.0 + 0.4)).abs() < 1e-9, "{c}");
+    }
+
+    #[test]
+    fn counts_claude_responses_once_and_codex_growth() {
+        let dir = std::env::temp_dir().join(format!("seeagents-usage-{}", uuid::Uuid::new_v4()));
+        let claude = dir.join("claude/-w/s1.jsonl");
+        fs::create_dir_all(claude.parent().unwrap()).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let resp = |input: u64, out: u64| {
+            serde_json::json!({"type":"assistant","cwd":"/w/app","timestamp":now,"requestId":"r1",
+                "message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":input,"output_tokens":out,"cache_read_input_tokens":10}}})
+        };
+        // The same response streamed twice (growing): counted once, at its maximum.
+        fs::write(&claude, format!("{}\n{}\n", resp(100, 5), resp(100, 50))).unwrap();
+        let codex = dir.join("codex/2026/01/01/rollout-x.jsonl");
+        fs::create_dir_all(codex.parent().unwrap()).unwrap();
+        let tc = |input: u64, out: u64| {
+            serde_json::json!({"type":"event_msg","timestamp":now,"payload":{"type":"token_count","info":{"total_token_usage":
+                {"input_tokens":input,"cached_input_tokens":0,"output_tokens":out,"total_tokens":input+out}}}})
+        };
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":"c1","cwd":"/w/api"}});
+        let ctx = serde_json::json!({"type":"turn_context","payload":{"model":"gpt-5.2-codex"}});
+        fs::write(
+            &codex,
+            format!("{meta}\n{ctx}\n{}\n{}\n", tc(1000, 100), tc(1500, 300)),
+        )
+        .unwrap();
+        let roots = Roots {
+            claude_projects: Some(dir.join("claude")),
+            codex_sessions: Some(dir.join("codex")),
+            ..Roots::default()
+        };
+        let rows = report_from(&roots, 7);
+        let c = rows.iter().find(|r| r.provider == "claude").unwrap();
+        assert_eq!(
+            (c.input, c.output, c.cache_read, c.project.as_str()),
+            (100, 50, 10, "app")
+        );
+        assert!(c.cost.is_some());
+        let x = rows.iter().find(|r| r.provider == "codex").unwrap();
+        assert_eq!(
+            (x.input, x.output, x.model.as_str(), x.project.as_str()),
+            (1500, 300, "gpt-5.2-codex", "api")
+        );
+        assert!(x.cost.is_none());
+        fs::remove_dir_all(&dir).ok();
+    }
+}

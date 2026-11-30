@@ -653,5 +653,19 @@
     "pushed": "Pushed.",
     "openPr": "Push and open a PR",
     "prOpened": "Opened {url}"
+  },
+  "usage": {
+    "title": "Usage",
+    "range": "Range",
+    "days": "{n} days",
+    "tokens": "Tokens",
+    "cost": "API-equivalent cost",
+    "unpriced": "Codex models not priced",
+    "costNote": "From this computer's logs. Cost is what the same tokens would cost at Anthropic API list prices, not your subscription bill.",
+    "perDay": "Tokens per day",
+    "byModel": "Model",
+    "byProject": "Project",
+    "empty": "No usage yet",
+    "emptyBody": "Sessions in this range will show up here."
   }
 }

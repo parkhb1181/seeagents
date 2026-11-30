@@ -639,8 +639,12 @@ pub async fn serve(
 async fn security_headers(req: Request, next: Next, hsts: bool) -> Response {
     let path = req.uri().path();
     let api = path.starts_with("/v1/") || path == "/healthz";
+    let cache = static_cache_control(path);
     let mut res = next.run(req).await;
     let h = res.headers_mut();
+    if !api && !h.contains_key(header::CACHE_CONTROL) {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    }
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
@@ -667,6 +671,16 @@ async fn security_headers(req: Request, next: Next, hsts: bool) -> Response {
         );
     }
     res
+}
+
+/// The phone app's files: hashed bundles keep forever, everything else (the page,
+/// `sw.js`, icons) is checked on every load, so a new version reaches phones at once.
+fn static_cache_control(path: &str) -> &'static str {
+    if path.starts_with("/assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    }
 }
 
 // ---------------------------------------------------------------- desktop side

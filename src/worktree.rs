@@ -21,9 +21,11 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let off = crate::review::filters_off(dir);
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(dir)
-        // The repository's hooks and fsmonitor do not run for this.
+        // The repository's hooks, fsmonitor and content filters do not run for this.
+        .args(&off)
         .args([
             "-c",
             "core.hooksPath=/dev/null",
@@ -125,6 +127,15 @@ mod tests {
         run(&["commit", "-q", "-m", "init"]);
         // A post-checkout hook that would leave a marker: it must not run.
         let marker = parent.join("HOOK_RAN");
+        // A smudge filter on every file would run on checkout: it must not either.
+        run(&[
+            "config",
+            "filter.evil.smudge",
+            &format!("touch {}; cat", marker.display()),
+        ]);
+        std::fs::write(repo.join(".gitattributes"), "* filter=evil\n").unwrap();
+        run(&["add", ".gitattributes"]);
+        run(&["commit", "-q", "-m", "attrs"]);
         std::fs::write(
             repo.join(".git/hooks/post-checkout"),
             format!("#!/bin/sh\ntouch {}\n", marker.display()),

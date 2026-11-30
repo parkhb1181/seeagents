@@ -45,10 +45,16 @@ pub fn limit_reset_in<Tz: TimeZone>(
         );
     }
     if let Some(c) = re(&IN_DUR, r"try again in\s+(?:(\d+)\s*days?)?[\s,]*(?:(\d+)\s*hours?)?[\s,]*(?:(\d+)\s*min(?:ute)?s?)?").captures(&lower) {
-        let n = |i: usize| c.get(i).and_then(|m| m.as_str().parse::<i64>().ok()).unwrap_or(0);
-        let total = Duration::days(n(1)) + Duration::hours(n(2)) + Duration::minutes(n(3));
+        // Capped (no limit lasts longer than a month) so odd numbers can never overflow.
+        let n = |i: usize, cap: i64| {
+            c.get(i)
+                .and_then(|m| m.as_str().parse::<i64>().ok())
+                .unwrap_or(0)
+                .min(cap)
+        };
+        let total = Duration::days(n(1, 31)) + Duration::hours(n(2, 24 * 31)) + Duration::minutes(n(3, 60 * 24 * 31));
         if total > Duration::zero() {
-            return Some(Some(now + total));
+            return Some(now.checked_add_signed(total));
         }
     }
     if let Some(c) = re(
@@ -132,6 +138,16 @@ mod tests {
             limit_reset_in(&seoul, "Usage limit reached for this model.", now),
             Some(None)
         );
+    }
+
+    #[test]
+    fn absurd_numbers_do_not_panic() {
+        let now = Utc::now();
+        let r = limit_reset(
+            "usage limit reached, try again in 999999999999999 days 99999999999 hours",
+            now,
+        );
+        assert!(matches!(r, Some(Some(t)) if t <= now + Duration::days(32 + 31)));
     }
 
     #[test]

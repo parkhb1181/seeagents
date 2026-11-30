@@ -191,7 +191,9 @@ pub fn ensure_watcher() {
             }
             first = false;
             if !fresh.is_empty() {
-                send_external(&fresh).await;
+                // A slow webhook must not hold up phones.
+                let out = fresh.clone();
+                tokio::spawn(async move { send_external(&out).await });
             }
             if changed || !fresh.is_empty() {
                 let _ = channel().send(Update { changed, fresh });
@@ -242,6 +244,8 @@ async fn send_external(fresh: &[Notice]) {
             first.project.as_deref().unwrap_or(""),
             label(first.kind)
         );
+        // No control characters in a header (a folder name could carry one).
+        let title: String = title.chars().filter(|c| !c.is_control()).collect();
         // Header values are ASCII: anything else (a Korean folder name) goes RFC 2047-encoded.
         let title = if title.is_ascii() {
             title

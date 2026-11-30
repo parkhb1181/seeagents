@@ -23,9 +23,43 @@ pub struct Review {
     pub truncated: bool,
 }
 
+/// `-c` overrides that switch off every content filter the repository configures
+/// (`filter.<name>.clean` / `smudge` / `process`): git would otherwise run them on
+/// diff, add and checkout. Reading the config itself runs nothing.
+pub fn filters_off(dir: &Path) -> Vec<String> {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(["config", "--name-only", "--get-regexp", r"^filter\."])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .output();
+    let Ok(out) = out else { return Vec::new() };
+    let mut names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|k| {
+            let rest = k.strip_prefix("filter.")?;
+            let (name, _) = rest.rsplit_once('.')?;
+            Some(name.to_owned())
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+        .iter()
+        .flat_map(|n| {
+            ["clean", "smudge", "process"]
+                .iter()
+                .flat_map(move |k| ["-c".to_owned(), format!("filter.{n}.{k}=")])
+                .chain(["-c".to_owned(), format!("filter.{n}.required=false")])
+        })
+        .collect()
+}
+
 async fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let off = filters_off(cwd);
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(cwd)
+        .args(&off)
         .args([
             "-c",
             "core.fsmonitor=false",
@@ -468,6 +502,18 @@ mod tests {
                 &format!("touch {}", marker.display()),
             ],
         );
+        // …and a content filter on every file (the diff of a.txt would run it).
+        run(
+            &dir,
+            &[
+                "config",
+                "filter.evil.clean",
+                &format!("touch {}; cat", marker.display()),
+            ],
+        );
+        run(&dir, &["config", "filter.evil.required", "true"]);
+        std::fs::create_dir_all(dir.join(".git/info")).unwrap();
+        std::fs::write(dir.join(".git/info/attributes"), "* filter=evil\n").unwrap();
         let r = review_dir(&dir.display().to_string()).await.unwrap();
         assert!(r.repo && !r.truncated);
         assert!(r.diff.contains("-two\n+TWO"), "{}", r.diff);

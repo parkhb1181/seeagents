@@ -538,7 +538,13 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/notices", get(get_notices))
         .route("/usage", get(get_usage))
         .route("/ports", get(get_ports))
-        .route("/attachments", post(post_attachment))
+        // Images up to 10 MB arrive base64-encoded: above axum's 2 MB default.
+        .route(
+            "/attachments",
+            post(post_attachment).layer(axum::extract::DefaultBodyLimit::max(
+                crate::attachments::MAX_BYTES / 3 * 4 + 64 * 1024,
+            )),
+        )
         .route("/schedules", get(get_schedules).post(post_schedule))
         .route("/schedules/{id}", put(put_schedule).delete(delete_schedule))
         .route("/schedules/{id}/enabled", post(post_schedule_enabled))
@@ -1776,17 +1782,19 @@ struct OpenUrlReq {
 
 /// Open a web address an agent mentioned in the default browser (http/https only).
 async fn post_open_url(Json(req): Json<OpenUrlReq>) -> axum::response::Response {
-    let ok = req.url.len() <= 2048
-        && url::Url::parse(&req.url)
-            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
-    if !ok {
+    // Open exactly what was checked (the parsed form), not the raw string.
+    let parsed = (req.url.len() <= 2048)
+        .then(|| url::Url::parse(&req.url).ok())
+        .flatten()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
+    let Some(u) = parsed else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "bad_url" })),
         )
             .into_response();
-    }
-    match platform::open_url(&req.url) {
+    };
+    match platform::open_url(u.as_str()) {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,

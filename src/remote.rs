@@ -55,6 +55,10 @@ const CLOCK_SKEW_MS: i64 = 120_000;
 const REPLAY_WINDOW: Duration = Duration::from_secs(600);
 /// Largest phone request accepted (envelope included).
 const MAX_BODY: usize = 256 * 1024;
+/// Open LAN event streams: per phone, per peer address, and in total.
+const MAX_LAN_STREAMS_PER_DEVICE: usize = 3;
+const MAX_LAN_STREAMS_PER_PEER: usize = 4;
+const MAX_LAN_STREAMS: usize = 16;
 
 const FILE_NAME: &str = "remote.json";
 
@@ -67,6 +71,12 @@ struct Saved {
     enabled: bool,
     #[serde(default)]
     relay_url: Option<String>,
+    /// Pairing and serving phones on the local network over plain HTTP. Off for new
+    /// installs (an on-path attacker on the Wi-Fi can alter the page that handles the
+    /// pairing secret); a `remote.json` from before this switch that already has
+    /// LAN-paired phones keeps it on. `None` only until the first load decides.
+    #[serde(default)]
+    lan_http: Option<bool>,
     #[serde(default)]
     devices: Vec<SavedDevice>,
 }
@@ -127,8 +137,13 @@ impl Saved {
             desktop_secret: pc::b64(&pc::random_bytes::<32>()),
             enabled: false,
             relay_url: None,
+            lan_http: Some(false),
             devices: Vec::new(),
         }
+    }
+
+    fn lan_http(&self) -> bool {
+        self.lan_http.unwrap_or(false)
     }
 }
 
@@ -153,6 +168,28 @@ pub struct Remote {
     web_dist: OnceLock<Option<PathBuf>>,
     events: broadcast::Sender<PhoneEvent>,
     seen: Mutex<HashMap<String, Instant>>,
+    /// `dev:<id>` / `ip:<peer>` / `all` → open LAN event streams.
+    lan_streams: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+/// A slot in [`Remote::lan_streams`], released when the stream ends.
+struct StreamSlot {
+    counts: Arc<Mutex<HashMap<String, usize>>>,
+    keys: [String; 3],
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        for key in &self.keys {
+            if let Some(n) = counts.get_mut(key) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    counts.remove(key);
+                }
+            }
+        }
+    }
 }
 
 struct Inner {
@@ -195,6 +232,8 @@ pub struct RemoteStatus {
     pub address: Option<String>,
     pub relay_url: Option<String>,
     pub relay_connected: bool,
+    /// Phones may pair and connect on the local network (plain HTTP).
+    pub lan_http: bool,
     pub offer_expires_at: Option<DateTime<Utc>>,
     pub devices: Vec<DeviceView>,
     pub max_devices: usize,
@@ -234,6 +273,8 @@ pub enum RemoteError {
     TooManyDevices,
     /// The relay address is not an https URL.
     BadRelay,
+    /// Local-network (plain HTTP) phone access is off and there is no relay.
+    LanOff,
 }
 
 impl RemoteError {
@@ -245,6 +286,7 @@ impl RemoteError {
             RemoteError::Expired => "pairing_code_expired",
             RemoteError::TooManyDevices => "too_many_devices",
             RemoteError::BadRelay => "bad_relay_url",
+            RemoteError::LanOff => "lan_http_off",
         }
     }
 
@@ -254,6 +296,7 @@ impl RemoteError {
             RemoteError::BadCode | RemoteError::Expired => StatusCode::UNAUTHORIZED,
             RemoteError::TooManyDevices => StatusCode::CONFLICT,
             RemoteError::BadRelay => StatusCode::BAD_REQUEST,
+            RemoteError::LanOff => StatusCode::CONFLICT,
         }
     }
 
@@ -267,6 +310,10 @@ impl RemoteError {
             RemoteError::Expired => "The pairing QR expired. Make a new one on the computer.",
             RemoteError::TooManyDevices => "Too many phones are paired. Remove one first.",
             RemoteError::BadRelay => "The relay address must start with https://",
+            RemoteError::LanOff => {
+                "Phone access on the local network (plain HTTP) is off. Set a relay, or turn \
+                 on local-network access in Settings → Phone."
+            }
         }
     }
 
@@ -292,8 +339,13 @@ struct RpcRequest {
 
 /// Which routes a paired phone may reach (docs/REMOTE-PROTOCOL.md).
 pub fn phone_may_call(method: &str, path: &str) -> bool {
-    let path = path.split('?').next().unwrap_or("");
+    let (path, query) = split_query(path);
     if path.contains("..") || path.contains("//") || !path.starts_with("/api/") {
+        return false;
+    }
+    // Writes take everything from the (checked) body: a query string there would only
+    // be a way to make this path differ from the one the dispatcher checks.
+    if method != "GET" && query.is_some() {
         return false;
     }
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
@@ -330,6 +382,17 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
     }
 }
 
+/// `(path, query)` of a phone request target. A fragment is never valid.
+fn split_query(target: &str) -> (&str, Option<&str>) {
+    if target.contains('#') {
+        return ("", None);
+    }
+    match target.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (target, None),
+    }
+}
+
 impl Remote {
     /// Phone access with its state in `<data_dir>/remote.json`.
     pub fn new(data_dir: &std::path::Path) -> Arc<Self> {
@@ -338,6 +401,13 @@ impl Remote {
             .ok()
             .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
             .filter(|s| valid_id(&s.desktop_id, 'd'))
+            .map(|mut s| {
+                // Decided once for state from before the switch: keep working LAN phones.
+                if s.lan_http.is_none() {
+                    s.lan_http = Some(s.devices.iter().any(|d| d.via == Via::Lan.as_str()));
+                }
+                s
+            })
             .unwrap_or_else(Saved::fresh);
         let remote = Self::build(saved, Some(file));
         remote.persist();
@@ -365,6 +435,7 @@ impl Remote {
             web_dist: OnceLock::new(),
             events,
             seen: Mutex::new(HashMap::new()),
+            lan_streams: Arc::default(),
         })
     }
 
@@ -427,6 +498,7 @@ impl Remote {
             address: inner.lan.as_ref().map(|lan| lan.addr.to_string()),
             relay_url: inner.saved.relay_url.clone(),
             relay_connected: inner.relay_connected,
+            lan_http: inner.saved.lan_http(),
             offer_expires_at: inner
                 .offer
                 .as_ref()
@@ -455,7 +527,8 @@ impl Remote {
     /// Turn phone access on: LAN listener (when there is a private address), relay
     /// connection (when configured) and the change watcher.
     pub async fn enable(self: &Arc<Self>) -> Result<(), RemoteError> {
-        let lan_ip = lan_address();
+        let lan_on = self.lock().saved.lan_http();
+        let lan_ip = if lan_on { lan_address() } else { None };
         if let Some(ip) = lan_ip {
             self.ensure_lan(ip).await?;
         }
@@ -466,7 +539,11 @@ impl Remote {
         };
         self.persist();
         if lan_ip.is_none() && relay.is_none() {
-            return Err(RemoteError::NoLanAddress);
+            return Err(if lan_on {
+                RemoteError::NoLanAddress
+            } else {
+                RemoteError::LanOff
+            });
         }
         self.ensure_watcher();
         if relay.is_some() {
@@ -498,7 +575,9 @@ impl Remote {
     pub async fn start_pairing(self: &Arc<Self>) -> Result<PairingOffer, RemoteError> {
         self.enable().await.or_else(|e| {
             // A relay alone is enough to pair.
-            if e == RemoteError::NoLanAddress && self.lock().saved.relay_url.is_some() {
+            if matches!(e, RemoteError::NoLanAddress | RemoteError::LanOff)
+                && self.lock().saved.relay_url.is_some()
+            {
                 Ok(())
             } else {
                 Err(e)
@@ -592,6 +671,32 @@ impl Remote {
         self.persist();
         if enabled {
             self.restart_relay();
+        }
+        Ok(())
+    }
+
+    /// Allow (or stop) phone access on the local network over plain HTTP. Turning it
+    /// off closes the LAN listener at once; LAN-paired phones stay paired but cannot
+    /// connect until it is on again.
+    pub async fn set_lan_http(self: &Arc<Self>, on: bool) -> Result<(), RemoteError> {
+        let enabled = {
+            let mut inner = self.lock();
+            inner.saved.lan_http = Some(on);
+            if !on {
+                inner.lan = None;
+                if inner.offer.is_some() && inner.saved.relay_url.is_none() {
+                    inner.offer = None;
+                }
+            }
+            inner.saved.enabled
+        };
+        self.persist();
+        tracing::info!(on, "phone access on the local network changed");
+        if on
+            && enabled
+            && let Some(ip) = lan_address()
+        {
+            self.ensure_lan(ip).await?;
         }
         Ok(())
     }
@@ -730,6 +835,66 @@ impl Remote {
         }
     }
 
+    /// `rid` was not used by `device` within the replay window (and is now).
+    fn fresh_rid(&self, device: &str, rid: &str) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.retain(|_, at| at.elapsed() < REPLAY_WINDOW);
+        seen.insert(format!("{device}:{rid}"), Instant::now())
+            .is_none()
+    }
+
+    /// Check a LAN event-stream proof: `{ts, rid, purpose: "events"}` sealed with the
+    /// device key (so a device id seen on the network is not enough). Single use.
+    fn check_stream_proof(&self, device: &str, env: &Envelope) -> Option<Key> {
+        #[derive(Deserialize)]
+        struct Proof {
+            ts: i64,
+            rid: String,
+            purpose: String,
+        }
+        let key = self.device_key_on(device, Via::Lan)?;
+        let proof: Proof = pc::open_json(&key, env)?;
+        let now = Utc::now().timestamp_millis();
+        if proof.purpose != "events"
+            || (now - proof.ts).abs() > CLOCK_SKEW_MS
+            || proof.rid.is_empty()
+            || proof.rid.len() > 64
+            || !self.fresh_rid(device, &format!("ev:{}", proof.rid))
+        {
+            return None;
+        }
+        Some(key)
+    }
+
+    /// Take a slot for a LAN event stream, or `None` when a limit is reached.
+    fn open_stream_slot(&self, device: &str, peer: IpAddr) -> Option<StreamSlot> {
+        let keys = [
+            format!("dev:{device}"),
+            format!("ip:{peer}"),
+            "all".to_owned(),
+        ];
+        let limits = [
+            MAX_LAN_STREAMS_PER_DEVICE,
+            MAX_LAN_STREAMS_PER_PEER,
+            MAX_LAN_STREAMS,
+        ];
+        let mut counts = self.lan_streams.lock().unwrap_or_else(|e| e.into_inner());
+        if keys
+            .iter()
+            .zip(limits)
+            .any(|(k, max)| counts.get(k).copied().unwrap_or(0) >= max)
+        {
+            return None;
+        }
+        for k in &keys {
+            *counts.entry(k.clone()).or_insert(0) += 1;
+        }
+        Some(StreamSlot {
+            counts: Arc::clone(&self.lan_streams),
+            keys,
+        })
+    }
+
     /// Decrypt, check and run one phone request; returns the sealed response.
     pub async fn handle_rpc(
         &self,
@@ -745,15 +910,8 @@ impl Remote {
         if (now - req.ts).abs() > CLOCK_SKEW_MS || req.rid.is_empty() || req.rid.len() > 64 {
             return Err(StatusCode::UNAUTHORIZED);
         }
-        {
-            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-            seen.retain(|_, at| at.elapsed() < REPLAY_WINDOW);
-            if seen
-                .insert(format!("{device}:{}", req.rid), Instant::now())
-                .is_some()
-            {
-                return Err(StatusCode::UNAUTHORIZED);
-            }
+        if !self.fresh_rid(device, &req.rid) {
+            return Err(StatusCode::UNAUTHORIZED);
         }
         self.touch(device);
         let (status, body) = if phone_may_call(&req.method, &req.path) {
@@ -774,8 +932,13 @@ impl Remote {
         let Some((router, port)) = self.dispatch.get().cloned() else {
             return (503, json!({ "error": "not_ready" }));
         };
+        // The same parse as the allow-list: every check below looks at the route itself.
+        let (route, query) = split_query(path);
+        if method != "GET" && query.is_some() {
+            return (403, json!({ "error": "not_allowed" }));
+        }
         let mut path = path.to_owned();
-        if path == "/api/sessions/send" {
+        if route == "/api/sessions/send" {
             // Only to a session on the board, resuming that same session, in the folder
             // the board knows; and never a `!` message (Claude Code would run it as a
             // shell command when it is pasted into the terminal).
@@ -811,7 +974,7 @@ impl Remote {
             };
             obj.insert("cwd".into(), Value::String(cwd));
         }
-        if path.starts_with("/api/commands") {
+        if route == "/api/commands" {
             // A phone may only ask about a folder one of the board's sessions uses.
             let query: HashMap<String, String> = url::form_urlencoded::parse(
                 path.split_once('?')
@@ -839,6 +1002,8 @@ impl Remote {
             .header(header::HOST, format!("127.0.0.1:{port}"))
             .header(crate::security::CLIENT_HEADER, "1")
             .header(header::CONTENT_TYPE, "application/json")
+            // Already authenticated with the device key; the API token is for other callers.
+            .extension(crate::security::InProcess)
             .body(if has_body {
                 Body::from(serde_json::to_vec(&body).unwrap_or_default())
             } else {
@@ -1439,17 +1604,36 @@ async fn lan_rpc(State(state): State<LanState>, body: Bytes) -> Response {
 #[derive(Deserialize)]
 struct EventsQuery {
     device: String,
+    /// The stream proof (an [`Envelope`]), as `n` and `c`.
+    #[serde(default)]
+    n: String,
+    #[serde(default)]
+    c: String,
 }
 
 /// Server-sent events for one phone: each `data:` is an envelope sealed with its key.
-async fn lan_events(State(state): State<LanState>, Query(q): Query<EventsQuery>) -> Response {
+/// Opening one needs a fresh proof sealed with the device key, and the number of open
+/// streams is capped per phone, per peer and in total.
+async fn lan_events(
+    State(state): State<LanState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(q): Query<EventsQuery>,
+) -> Response {
     let Some(remote) = state.remote.upgrade() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let Some(key) = remote.device_key_on(&q.device, Via::Lan) else {
+    let proof = Envelope { n: q.n, c: q.c };
+    let Some(key) = remote.check_stream_proof(&q.device, &proof) else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "unpaired" })),
+        )
+            .into_response();
+    };
+    let Some(slot) = remote.open_stream_slot(&q.device, peer.ip()) else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "too_many_streams" })),
         )
             .into_response();
     };
@@ -1460,6 +1644,8 @@ async fn lan_events(State(state): State<LanState>, Query(q): Query<EventsQuery>)
     let stream = futures_util::stream::unfold(rx, move |mut rx| {
         let weak = weak.clone();
         let device = device.clone();
+        // Held for as long as the stream lives (dropped with it).
+        let _slot = &slot;
         async move {
             loop {
                 match rx.recv().await {
@@ -1561,6 +1747,7 @@ mod tests {
             ("POST", "/api/sessions/stop"),
             ("POST", "/api/approvals/x-1"),
             ("GET", "/api/approvals"),
+            ("GET", "/api/history?q=a&limit=5"),
         ] {
             assert!(phone_may_call(m, p), "{m} {p}");
         }
@@ -1582,6 +1769,9 @@ mod tests {
             ("POST", "/api/approvals/request"),
             ("POST", "/api/oauth/start"),
             ("POST", "/api/update/apply"),
+            ("POST", "/api/sessions/send?x=1"),
+            ("POST", "/api/approvals/x-1?a=b"),
+            ("GET", "/api/board#x"),
         ] {
             assert!(!phone_may_call(m, p), "{m} {p}");
         }
@@ -1827,12 +2017,30 @@ mod tests {
                 .unwrap_err(),
             StatusCode::UNAUTHORIZED
         );
-        let send = |rid: &str, body: Value| {
+        let send_to = |rid: &str, path: &str, body: Value| {
             pc::seal_json(
                 &key,
-                &json!({ "ts": now, "rid": rid, "method": "POST", "path": "/api/sessions/send", "body": body }),
+                &json!({ "ts": now, "rid": rid, "method": "POST", "path": path, "body": body }),
             )
         };
+        // A query string must not route around the send checks (same URI for both).
+        for (rid, path) in [
+            ("q1", "/api/sessions/send?x=1"),
+            ("q2", "/api/sessions/send?"),
+            ("q3", "/api/sessions/send#x"),
+        ] {
+            let reply = remote
+                .handle_rpc(
+                    &id,
+                    &send_to(rid, path, json!({ "provider": "claude", "session_id": "not-on-board", "cwd": "/", "prompt": "hi" })),
+                    Via::Relay,
+                )
+                .await
+                .unwrap();
+            let out: Value = pc::open_json(&key, &reply).unwrap();
+            assert_eq!(out["status"], 403, "{path}");
+        }
+        let send = |rid: &str, body: Value| send_to(rid, "/api/sessions/send", body);
         for (rid, body, want) in [
             (
                 "s1",
@@ -1861,6 +2069,45 @@ mod tests {
             hits.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "nothing reached the send route"
+        );
+    }
+
+    #[test]
+    fn lan_http_is_off_for_new_state_and_kept_for_existing_lan_phones() {
+        let dir =
+            std::env::temp_dir().join(format!("seeagents-remote-lan-{}", uuid::Uuid::new_v4()));
+        assert!(!Remote::new(&dir).status().lan_http, "new installs: off");
+        // A remote.json from before the switch with a LAN phone keeps working.
+        let mut old = Saved::fresh();
+        old.lan_http = None;
+        old.devices.push(SavedDevice {
+            id: hex_id("p_"),
+            name: "phone".into(),
+            key: pc::b64(&pc::random_bytes::<32>()),
+            paired_at: Utc::now(),
+            last_seen: None,
+            via: "lan".into(),
+        });
+        std::fs::write(dir.join(FILE_NAME), serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(Remote::new(&dir).status().lan_http);
+        // Without LAN phones it stays off.
+        old.lan_http = None;
+        old.devices[0].via = "relay".into();
+        std::fs::write(dir.join(FILE_NAME), serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(!Remote::new(&dir).status().lan_http);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pairing_without_lan_http_or_relay_is_refused() {
+        let remote = Remote::in_memory();
+        assert_eq!(
+            remote.start_pairing().await.unwrap_err(),
+            RemoteError::LanOff
+        );
+        assert!(
+            remote.lock().lan.is_none(),
+            "no plain-http listener was opened"
         );
     }
 
@@ -1970,6 +2217,63 @@ mod tests {
             pc::open_json(&key, &serde_json::from_value(v["env"].clone()).unwrap()).unwrap();
         assert_eq!(out["status"], 200);
         assert!(out["body"]["groups"].is_object());
+
+        // Event streams need a fresh proof sealed with the device key.
+        let proof = |rid: &str, purpose: &str| {
+            let env = pc::seal_json(
+                &key,
+                &json!({ "ts": Utc::now().timestamp_millis(), "rid": rid, "purpose": purpose }),
+            );
+            format!(
+                "{base}/m/api/events?device={device}&n={}&c={}",
+                env.n, env.c
+            )
+        };
+        let r = http
+            .get(format!("{base}/m/api/events?device={device}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401, "a device id alone is not enough");
+        let wrong_key = pc::seal_json(
+            &pc::random_bytes::<32>(),
+            &json!({ "ts": Utc::now().timestamp_millis(), "rid": "w", "purpose": "events" }),
+        );
+        let r = http
+            .get(format!(
+                "{base}/m/api/events?device={device}&n={}&c={}",
+                wrong_key.n, wrong_key.c
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+        let r = http.get(proof("e0", "rpc")).send().await.unwrap();
+        assert_eq!(r.status(), 401, "wrong purpose");
+        let first_url = proof("e1", "events");
+        let mut open = Vec::new();
+        let r = http.get(&first_url).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        open.push(r);
+        let r = http.get(&first_url).send().await.unwrap();
+        assert_eq!(r.status(), 401, "a proof works once");
+        for i in 2..=MAX_LAN_STREAMS_PER_DEVICE {
+            let r = http
+                .get(proof(&format!("e{i}"), "events"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200);
+            open.push(r);
+        }
+        let r = http.get(proof("over", "events")).send().await.unwrap();
+        assert_eq!(r.status(), 429, "streams per phone are capped");
+        drop(open.pop());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let r = http.get(proof("again", "events")).send().await.unwrap();
+        assert_eq!(r.status(), 200, "a closed stream frees its slot");
+        drop(r);
+        drop(open);
 
         // Nothing of the loopback API is reachable here.
         for path in [

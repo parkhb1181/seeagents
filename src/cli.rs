@@ -43,9 +43,46 @@ pub fn server_url() -> String {
     server::local_server_url()
 }
 
-/// `seeagents open`: open the dashboard in the default browser.
-pub fn open_dashboard() -> Result<(), String> {
-    platform::open_url(&server_url())
+/// This user's API token (`<data dir>/api-token`), for requests to the local server.
+pub fn api_token() -> Option<String> {
+    server::local_api_token()
+}
+
+/// `reqwest` builder with this user's API token, when there is one.
+pub(crate) fn with_token(builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    match api_token() {
+        Some(token) => builder.bearer_auth(token),
+        None => builder,
+    }
+}
+
+/// `seeagents open`: open the dashboard in the default browser, signed in with a
+/// single-use ticket (the browser URL never carries the long-lived token).
+pub async fn open_dashboard() -> Result<(), String> {
+    let url = server_url();
+    let ticket = match reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+    {
+        Ok(http) => match with_token(http.post(format!("{url}/api/auth/ticket")))
+            .header(crate::security::CLIENT_HEADER, "1")
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|v| v["ticket"].as_str().map(str::to_owned)),
+            _ => None,
+        },
+        Err(_) => None,
+    };
+    match ticket {
+        Some(ticket) => platform::open_url(&format!("{url}/?ticket={ticket}")),
+        None => platform::open_url(&url),
+    }
 }
 
 /// Is a SeeAgents server already answering at `url`?
@@ -196,8 +233,7 @@ pub async fn approve_hook() -> ExitCode {
     else {
         return ExitCode::SUCCESS;
     };
-    let answer = http
-        .post(format!("{}/api/approvals/request", server_url()))
+    let answer = with_token(http.post(format!("{}/api/approvals/request", server_url())))
         .header(crate::security::CLIENT_HEADER, "1")
         .json(&req)
         .send()

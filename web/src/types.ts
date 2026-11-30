@@ -319,6 +319,8 @@ export interface RemoteStatus {
   /** Relay that lets the phone reach this computer away from home. */
   relay_url: string | null;
   relay_connected: boolean;
+  /** Phones may pair and connect on the local network over plain HTTP (opt-in). */
+  lan_http: boolean;
   offer_expires_at: string | null;
   devices: PhoneDevice[];
   max_devices: number;

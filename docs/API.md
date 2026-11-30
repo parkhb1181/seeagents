@@ -22,18 +22,21 @@ Enforced for every request, pages and static files included (`src/security.rs`):
 | Loopback only | The server binds `127.0.0.1`. A non-loopback bind address is refused at startup. | no listener |
 | Host allow-list | `Host` must be exactly `127.0.0.1:<port>` or `localhost:<port>` (DNS-rebinding defence). | `403 { "error": "forbidden_host" }` |
 | Client header on writes | Every method except `GET` / `HEAD` must send **`X-SeeAgents: 1`** (blocks cross-site form posts). | `403 { "error": "missing_client_header" }` |
+| Per-user token | Every `/api/*` request except `/api/health`, `/api/oauth/google/callback` and `/api/auth/exchange` must send **`Authorization: Bearer <token>`**; the token is `<data dir>/api-token` (0600), so other OS users on the machine cannot call the API. The desktop shell opens its windows with `?token=…`; `seeagents open` mints a single-use ticket (`POST /api/auth/ticket`, 60 s) and opens `/?ticket=…`, which the UI trades for the token (`POST /api/auth/exchange {ticket}`) and keeps in its origin's `localStorage`. | `401 { "error": "unauthorized" }` |
 | No CORS | No `Access-Control-*` header is ever sent; preflight (`OPTIONS`) requests get `403`. The UI must be loaded from this same origin. | |
 
-Responses also carry `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
+Responses also carry `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`,
+`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
 `Cross-Origin-Resource-Policy: same-origin`, and `Cache-Control: no-store` on `/api/*`.
 
 Client checklist:
 
 ```js
+const auth = { Authorization: `Bearer ${token}` };
 // reads
-fetch('/api/board')
+fetch('/api/board', { headers: auth })
 // writes: always add the header
-fetch('/api/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json', 'X-SeeAgents': '1' }, body: JSON.stringify(patch) })
+fetch('/api/settings', { method: 'PATCH', headers: { ...auth, 'Content-Type': 'application/json', 'X-SeeAgents': '1' }, body: JSON.stringify(patch) })
 ```
 
 A dev server on another port (Vite) must proxy `/api` **and rewrite the Host header** to the

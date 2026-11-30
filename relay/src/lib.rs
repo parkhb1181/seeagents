@@ -60,6 +60,12 @@ pub struct Settings {
     pub max_sse_per_ip: usize,
     /// Desktop registrations not seen for this long are forgotten.
     pub registration_ttl: Duration,
+    /// Web Push deliveries per minute per desktop.
+    pub push_per_minute: u32,
+    /// Repeated wakeups of one device within this window are coalesced into one push.
+    pub push_coalesce: Duration,
+    /// Web Push deliveries in flight across the whole relay; more are dropped.
+    pub max_push_in_flight: usize,
 }
 
 impl Default for Settings {
@@ -79,6 +85,9 @@ impl Default for Settings {
             registrations_per_hour: 10,
             max_sse_per_ip: 10,
             registration_ttl: Duration::from_secs(90 * 24 * 3600),
+            push_per_minute: 20,
+            push_coalesce: Duration::from_secs(10),
+            max_push_in_flight: 64,
         }
     }
 }
@@ -140,6 +149,10 @@ pub struct Relay {
     /// `"dev:<desktop>/<device>"` and `"ip:<client>"` → open SSE streams.
     sse: Mutex<HashMap<String, usize>>,
     buckets: Mutex<HashMap<String, Bucket>>,
+    /// Bounds outbound Web Push work (`max_push_in_flight`).
+    push_slots: Arc<tokio::sync::Semaphore>,
+    /// `"<desktop>/<device>"` → when its last push was started (coalescing).
+    push_recent: Mutex<HashMap<String, Instant>>,
 }
 
 impl Relay {
@@ -149,7 +162,12 @@ impl Relay {
         vapid_public: String,
         pusher: Arc<dyn PushSender>,
     ) -> Arc<Self> {
+        let push_slots = Arc::new(tokio::sync::Semaphore::new(
+            settings.max_push_in_flight.max(1),
+        ));
         let relay = Arc::new(Self {
+            push_slots,
+            push_recent: Mutex::default(),
             settings,
             store,
             vapid_public,
@@ -368,9 +386,43 @@ impl Relay {
         let Ok(sub) = serde_json::from_value::<web_push::SubscriptionInfo>(stored.clone()) else {
             return;
         };
+        // Coalesce repeated wakeups of one device: one push already tells the phone to look.
+        let key = format!("{desktop}/{device}");
+        let now = Instant::now();
+        {
+            let mut recent = self.push_recent.lock().unwrap();
+            if recent.len() > 10_000 {
+                let window = self.settings.push_coalesce;
+                recent.retain(|_, at| now.duration_since(*at) < window);
+            }
+            if recent
+                .get(&key)
+                .is_some_and(|at| now.duration_since(*at) < self.settings.push_coalesce)
+            {
+                tracing::debug!(device = short(&device), "push coalesced");
+                return;
+            }
+        }
+        if !self.allow(
+            format!("push:{desktop}"),
+            self.settings.push_per_minute,
+            MINUTE,
+        ) {
+            tracing::info!(
+                desktop = short(&desktop),
+                "push rate limit reached, dropped"
+            );
+            return;
+        }
+        let Ok(permit) = self.push_slots.clone().try_acquire_owned() else {
+            tracing::warn!("too many pushes in flight, dropped");
+            return;
+        };
+        self.push_recent.lock().unwrap().insert(key, now);
         let relay = self.clone();
         let fut = self.pusher.send(sub);
         tokio::spawn(async move {
+            let _permit = permit;
             match fut.await {
                 PushOutcome::Sent => tracing::info!(device = short(&device), "push sent"),
                 PushOutcome::Gone => {

@@ -64,8 +64,13 @@ pub async fn discover_local_rpc(_client: &Client) -> Option<AccountRecord> {
         return None;
     }
 
+    // Antigravity's language server on 127.0.0.1 uses a self-signed certificate that is
+    // not published anywhere to pin against. The port belongs to the checked process
+    // (lsof -p), and redirects are never followed, so the CSRF token cannot be sent on
+    // to another host.
     let local_client = Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .danger_accept_invalid_certs(true)
         .timeout(std::time::Duration::from_secs(2))
         .build()

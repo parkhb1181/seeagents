@@ -10,6 +10,17 @@
 //!    `GET` / `HEAD` must carry `X-SeeAgents: 1`. A custom header can not be set by an
 //!    HTML form, and `fetch` from another origin needs a CORS preflight for it, which
 //!    is never granted because no CORS headers are ever sent.
+//! 3. **Per-user API token** (other OS users on the same machine): loopback is shared
+//!    by every account on the computer, so every `/api/*` request (reads included)
+//!    must carry `Authorization: Bearer <token>`. The token is random, lives in
+//!    `<data dir>/api-token` (mode 0600, directory 0700) and is only readable by the
+//!    user running SeeAgents. Local tools (CLI, MCP, hooks) read the file; the web UI
+//!    receives it from the desktop shell (`?token=`) or from a one-time ticket that
+//!    `seeagents open` mints (`?ticket=`), and keeps it in its origin's storage.
+//!    Exempt: `/api/health`, the Google OAuth redirect (protected by its `state`), and
+//!    `/api/auth/exchange` (needs a single-use ticket). Static UI files carry no data.
+//!
+//! Every response also forbids framing (clickjacking of approvals and other buttons).
 
 use axum::{
     Json,
@@ -18,9 +29,14 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicI64, Ordering},
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 /// Header every non-GET request must carry, with the value `1`.
@@ -32,6 +48,8 @@ pub enum Rejection {
     ForbiddenHost,
     /// A write request without `X-SeeAgents: 1`.
     MissingClientHeader,
+    /// An `/api` request without this user's API token.
+    Unauthorized,
 }
 
 impl Rejection {
@@ -39,6 +57,14 @@ impl Rejection {
         match self {
             Rejection::ForbiddenHost => "forbidden_host",
             Rejection::MissingClientHeader => "missing_client_header",
+            Rejection::Unauthorized => "unauthorized",
+        }
+    }
+
+    fn status(self) -> StatusCode {
+        match self {
+            Rejection::Unauthorized => StatusCode::UNAUTHORIZED,
+            _ => StatusCode::FORBIDDEN,
         }
     }
 
@@ -49,6 +75,10 @@ impl Rejection {
             }
             Rejection::MissingClientHeader => {
                 "Requests other than GET must carry the header X-SeeAgents: 1."
+            }
+            Rejection::Unauthorized => {
+                "Open SeeAgents from the app or with `seeagents open`; API clients send \
+                 Authorization: Bearer <token from the api-token file in the data directory>."
             }
         }
     }
@@ -85,20 +115,137 @@ pub fn check(
     Ok(())
 }
 
+/// File in the data directory that holds the per-user API token.
+pub const TOKEN_FILE: &str = "api-token";
+/// How long a ticket from `POST /api/auth/ticket` can be exchanged for the token.
+pub const TICKET_TTL: Duration = Duration::from_secs(60);
+const MAX_TICKETS: usize = 32;
+
+/// `/api` paths that do not need the token.
+fn token_exempt(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/health" | "/api/oauth/google/callback" | "/api/auth/exchange"
+    )
+}
+
+fn needs_token(path: &str) -> bool {
+    (path == "/api" || path.starts_with("/api/")) && !token_exempt(path)
+}
+
+/// The token from an `Authorization: Bearer …` header value.
+pub fn bearer(value: Option<&str>) -> Option<&str> {
+    let value = value?.trim();
+    let (scheme, rest) = value.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
+}
+
+/// Does `presented` match `token` (constant time)?
+pub fn token_matches(token: &str, presented: Option<&str>) -> bool {
+    presented.is_some_and(|p| {
+        !token.is_empty() && crate::phone_crypto::same(p.as_bytes(), token.as_bytes())
+    })
+}
+
+fn random_hex(bytes: usize) -> String {
+    use rand::RngCore;
+    let mut buf = vec![0u8; bytes];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn valid_token(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Path of the token file in `data_dir`.
+pub fn token_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(TOKEN_FILE)
+}
+
+/// The token stored in `data_dir`, if there is a valid one.
+pub fn read_token(data_dir: &Path) -> Option<String> {
+    std::fs::read_to_string(token_path(data_dir))
+        .ok()
+        .map(|raw| raw.trim().to_owned())
+        .filter(|raw| valid_token(raw))
+}
+
+/// The stored token, or a new one written owner-only (0600 in a 0700 directory).
+/// A file that is readable by others is replaced with a fresh token.
+pub fn load_or_create_token(data_dir: &Path) -> std::io::Result<String> {
+    let path = token_path(data_dir);
+    #[cfg(unix)]
+    let private = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.file_type().is_file() && m.permissions().mode() & 0o077 == 0)
+    };
+    #[cfg(not(unix))]
+    let private = true;
+    if private && let Some(token) = read_token(data_dir) {
+        return Ok(token);
+    }
+    let token = random_hex(32);
+    crate::store::write_private(&path, format!("{token}\n").as_bytes())?;
+    Ok(token)
+}
+
 /// Shared state of the guard middleware.
 #[derive(Debug, Clone)]
 pub struct Guard {
     port: u16,
+    token: Arc<str>,
+    /// One-time tickets for `seeagents open` → when they stop working.
+    tickets: Arc<Mutex<HashMap<String, Instant>>>,
     /// Unix seconds of the last accepted `/api` request (drives the adaptive quota refresh).
     last_api_request: Arc<AtomicI64>,
 }
 
+/// Request extension set by in-process callers (the phone dispatcher), which have
+/// already been authenticated their own way. Never set from the network.
+#[derive(Debug, Clone, Copy)]
+pub struct InProcess;
+
 impl Guard {
-    pub fn new(port: u16) -> Self {
+    pub fn new(port: u16, token: impl Into<Arc<str>>) -> Self {
         Self {
             port,
+            token: token.into(),
+            tickets: Arc::default(),
             last_api_request: Arc::new(AtomicI64::new(0)),
         }
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// A single-use ticket that [`Guard::redeem_ticket`] trades for the token within
+    /// [`TICKET_TTL`] (so a browser URL never carries the long-lived token).
+    pub fn issue_ticket(&self) -> String {
+        let ticket = random_hex(32);
+        let mut tickets = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        tickets.retain(|_, until| *until > now);
+        if tickets.len() >= MAX_TICKETS {
+            tickets.clear();
+        }
+        tickets.insert(ticket.clone(), now + TICKET_TTL);
+        ticket
+    }
+
+    /// The token for a valid, unused ticket (which is used up).
+    pub fn redeem_ticket(&self, ticket: &str) -> Option<String> {
+        let mut tickets = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        tickets.retain(|_, until| *until > now);
+        let key = tickets
+            .keys()
+            .find(|k| crate::phone_crypto::same(k.as_bytes(), ticket.trim().as_bytes()))
+            .cloned()?;
+        tickets.remove(&key);
+        Some(self.token.to_string())
     }
 
     /// Did a client talk to the API within the last `seconds`?
@@ -122,20 +269,39 @@ pub async fn guard(State(guard): State<Guard>, request: Request, next: Next) -> 
         .headers()
         .get(CLIENT_HEADER)
         .and_then(|v| v.to_str().ok());
-    if let Err(rejection) = check(request.method(), host.as_deref(), marker, guard.port) {
+    let authorization = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let in_process = request.extensions().get::<InProcess>().is_some();
+    let checked = check(request.method(), host.as_deref(), marker, guard.port).and_then(|()| {
+        if in_process
+            || !needs_token(request.uri().path())
+            || token_matches(&guard.token, bearer(authorization))
+        {
+            Ok(())
+        } else {
+            Err(Rejection::Unauthorized)
+        }
+    });
+    if let Err(rejection) = checked {
         tracing::warn!(
             reason = rejection.code(),
             method = %request.method(),
             "request rejected by the local API guard"
         );
-        return (
-            StatusCode::FORBIDDEN,
+        let mut response = (
+            rejection.status(),
             Json(serde_json::json!({
                 "error": rejection.code(),
                 "message": rejection.message(),
             })),
         )
             .into_response();
+        let headers = response.headers_mut();
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
     }
 
     let is_api = request.uri().path().starts_with("/api/");
@@ -157,6 +323,13 @@ pub async fn guard(State(guard): State<Guard>, request: Request, next: Next) -> 
     headers.insert(
         "cross-origin-resource-policy",
         HeaderValue::from_static("same-origin"),
+    );
+    // No framing by other pages (clickjacking of approvals). Appended, so a handler's
+    // own policy still applies as well.
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.append(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-ancestors 'none'"),
     );
     if is_api {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -231,5 +404,77 @@ mod tests {
             check(&Method::GET, None, None, 4747),
             Err(Rejection::ForbiddenHost)
         );
+    }
+
+    #[test]
+    fn api_needs_the_token_except_a_few_routes() {
+        for path in [
+            "/api/board",
+            "/api/settings",
+            "/api/sessions/shell",
+            "/api",
+            "/api/auth/ticket",
+        ] {
+            assert!(needs_token(path), "{path}");
+        }
+        for path in [
+            "/",
+            "/index.html",
+            "/assets/app.js",
+            "/api/health",
+            "/api/oauth/google/callback",
+            "/api/auth/exchange",
+        ] {
+            assert!(!needs_token(path), "{path}");
+        }
+        let token = "a".repeat(64);
+        assert!(token_matches(
+            &token,
+            bearer(Some(&format!("Bearer {token}")))
+        ));
+        assert!(token_matches(
+            &token,
+            bearer(Some(&format!("bearer  {token} ")))
+        ));
+        assert!(!token_matches(&token, bearer(Some(&token))));
+        assert!(!token_matches(&token, bearer(Some("Bearer nope"))));
+        assert!(!token_matches(&token, None));
+        assert!(!token_matches("", bearer(Some("Bearer "))));
+    }
+
+    #[test]
+    fn tickets_are_single_use() {
+        let guard = Guard::new(4747, "t".repeat(64));
+        let ticket = guard.issue_ticket();
+        assert_eq!(guard.redeem_ticket("wrong"), None);
+        assert_eq!(guard.redeem_ticket(&ticket).as_deref(), Some(guard.token()));
+        assert_eq!(guard.redeem_ticket(&ticket), None);
+    }
+
+    #[test]
+    fn token_file_is_private_and_stable() {
+        let dir = std::env::temp_dir().join(format!("seeagents-token-{}", uuid::Uuid::new_v4()));
+        let first = load_or_create_token(&dir).unwrap();
+        assert!(valid_token(&first));
+        assert_eq!(load_or_create_token(&dir).unwrap(), first);
+        assert_eq!(read_token(&dir).as_deref(), Some(first.as_str()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = token_path(&dir);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            // A token others could read is replaced.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let second = load_or_create_token(&dir).unwrap();
+            assert_ne!(second, first);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

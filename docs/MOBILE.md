@@ -159,6 +159,23 @@ PC 웹 UI를 폰에서 그대로 쓰기 위해 필요한 기능 작업(디자인
 | 변경 알림 | 없음(UI가 폴링) | `GET /m/api/stream` SSE (2단계) | `needs` 진입·실패·완료만. 폴링 4초를 대체 |
 | 푸시 등록 | 없음 | `POST /m/api/push` (3단계) | 중계 서버에 기기 푸시 토큰 등록 |
 
+**폰 범위는 허용 목록이다.** 폰 리스너는 위 표에서 ✅ 또는 단계가 적힌 경로만 직접 등록하고, 나머지는 모두 404다
+(루프백 경로에 새 기능이 생겨도 폰에는 자동으로 열리지 않음). 아래 루프백 경로는 **어느 단계에서도 폰에 열지 않는다**
+(`src/remote.rs`의 `phone_flow_over_http` 테스트가 404를 확인):
+
+| 루프백 경로 | 폰에서 빼는 이유 |
+| --- | --- |
+| `POST /api/sessions/shell` | 세션 폴더에서 임의 셸 명령 실행 — 토큰이 새면 원격 코드 실행 |
+| `POST /api/sessions/trash` | 세션 기록 파일을 휴지통으로 이동 — 되돌리기 어려운 파괴 동작 |
+| `POST /api/sessions/new` | 새 세션 시작과 `cwd` 지정 — 임의 폴더에서 에이전트 실행 |
+| `/api/settings`, `/api/accounts*`, `/api/oauth/*`, `/api/discover`, `/api/update/*`, `/api/setup/*`, `/api/app/quit`, `/api/remote/*` | 계정·자격 증명·설치·폰 연결 관리는 이 컴퓨터에서만 |
+| `POST /api/sessions/focus`, `/api/sessions/open` | 이 컴퓨터 화면을 조작 |
+
+`feat/sessions-login-workflow`에서 생긴 읽기 경로 `GET /api/history`·`/api/models`·`/api/commands`도 지금은 폰에 없다.
+2단계에서 PC UI가 필요로 하면 `/m/api/` 아래에 읽기 전용으로 하나씩 추가한다(지난 세션 검색 결과는 보드와 같은 기준으로
+줄임). 2단계의 `/m/api/sessions/send`는 `{provider, session_id, prompt}`에 더해 `model`·`effort`를 받을 수 있지만,
+값은 `GET /api/models`가 아는 목록 안에서만 허용하고 그 밖의 필드(`cwd`, 실행 파일 경로 등)는 거절한다.
+
 루프백 쪽 관리 경로(이 컴퓨터 UI 전용, 기존 가드 뒤):
 
 | 경로 | 동작 |

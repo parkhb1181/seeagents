@@ -895,6 +895,38 @@ mod tests {
             let r = http.get(format!("{base}{path}")).send().await.unwrap();
             assert_eq!(r.status(), 404, "{path}");
         }
+        // Allow-list, not deny-list: loopback-only actions (shell commands, moving
+        // transcripts to the trash, sending, settings) do not exist here, under
+        // either prefix, even with the client marker.
+        for path in [
+            "/api/sessions/shell",
+            "/api/sessions/trash",
+            "/api/sessions/send",
+            "/api/sessions/new",
+            "/api/sessions/stop",
+            "/m/api/sessions/shell",
+            "/m/api/sessions/trash",
+            "/m/api/sessions/send",
+            "/m/api/sessions/new",
+        ] {
+            let r = http
+                .post(format!("{base}{path}"))
+                .header("x-seeagents", "1")
+                .body("{}")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 404, "POST {path}");
+        }
+        for path in [
+            "/api/history",
+            "/api/models",
+            "/api/commands",
+            "/m/api/history",
+        ] {
+            let r = http.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(r.status(), 404, "{path}");
+        }
 
         let unpaired = http
             .get(format!("{base}/m/api/board"))

@@ -163,6 +163,7 @@ function Composer({
   const [notice, setNotice] = useState<Notice>(null);
   const [runs, setRuns] = useState<ShellRun[]>([]);
   const [images, setImages] = useState<{ path: string; preview: string }[]>([]);
+  const [forkNext, setForkNext] = useState(false);
   const [attaching, setAttaching] = useState(0);
   useEffect(() => {
     if (!insert) return;
@@ -277,13 +278,14 @@ function Composer({
         cwd: session.cwd,
         prompt: withContext(raw),
         ...choice,
-        ...(live ? { route: 'live' as const } : {}),
+        ...(forkNext ? { fork: true } : live ? { route: 'live' as const } : {}),
       })
       .then((r) => {
         if (!live) sentFromHere.add(key);
         setText('');
         setRuns([]);
         setImages([]);
+        setForkNext(false);
         const done =
           r.mode === 'live_queued'
             ? t('composer.liveQueued')
@@ -330,6 +332,10 @@ function Composer({
       if (c.name === 'model' || c.name === 'effort') setCardOpen((n) => n + 1);
       else if (c.name === 'new') startNew();
       else if (c.name === 'stop') stop();
+      else if (c.name === 'fork') {
+        setForkNext(true);
+        input.current?.focus();
+      }
       return;
     }
     setText(c.insert);
@@ -519,6 +525,11 @@ function Composer({
           </button>
         )}
         {bash && <span className="bash-badge">bash</span>}
+        {forkNext && !bash && (
+          <button type="button" className="bash-badge fork-badge" title={t('composer.forkOff')} onClick={() => setForkNext(false)}>
+            {t('composer.fork')} ×
+          </button>
+        )}
         <button
           type="button"
           className="icon-btn icon-act btn-send"

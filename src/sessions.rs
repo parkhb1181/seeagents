@@ -86,6 +86,10 @@ pub struct SendSessionPromptReq {
     /// (which forks the conversation if something else is writing it).
     #[serde(default)]
     pub route: Option<String>,
+    /// Claude: continue as a new branch of the conversation (`--fork-session`); the
+    /// original session stays as it was.
+    #[serde(default)]
+    pub fork: bool,
 }
 
 /// A model or effort name is passed to the CLI as one argument: letters, digits
@@ -1817,7 +1821,7 @@ pub async fn send_prompt_to_session(
     {
         return Err("Invalid session id".into());
     }
-    if req.route.as_deref() == Some("live") {
+    if req.route.as_deref() == Some("live") && !req.fork {
         return send_to_live_session(&req, &prompt).await;
     }
 
@@ -1917,6 +1921,9 @@ pub async fn send_prompt_to_session(
                 }
                 ProviderKind::Claude => {
                     cmd.arg(format!("--resume={resume_owned}"));
+                    if req.fork {
+                        cmd.arg("--fork-session");
+                    }
                     cmd.args(model_args(
                         provider,
                         req.model.as_deref(),
@@ -2814,6 +2821,12 @@ pub fn slash_commands(provider: ProviderKind, cwd: Option<&str>) -> Vec<SlashCom
         app("new", "Start a new session in this folder"),
         app("stop", "Stop the run started from here"),
     ];
+    if matches!(provider, ProviderKind::Claude) {
+        out.push(app(
+            "fork",
+            "Send the next message as a new branch of this conversation",
+        ));
+    }
     let home = dirs::home_dir().unwrap_or_default();
     let project = cwd.map(PathBuf::from).filter(|p| p.is_dir());
     let mut found = Vec::new();
@@ -2933,6 +2946,7 @@ mod session_id_tests {
             effort: None,
             fast: None,
             route: None,
+            fork: false,
         };
         assert_eq!(
             send_prompt_to_session(req).await.unwrap_err(),

@@ -178,7 +178,8 @@
       "model": "다음 메시지부터 쓸 모델 바꾸기",
       "effort": "다음 메시지부터 쓸 에포트 바꾸기",
       "new": "이 폴더에서 새 세션 시작",
-      "stop": "여기서 시작한 실행 멈추기"
+      "stop": "여기서 시작한 실행 멈추기",
+      "fork": "다음 메시지를 이 대화의 새 갈래로 보내기"
     },
     "scopeUser": "내 명령",
     "scopeProject": "프로젝트",
@@ -190,7 +191,9 @@
     "attach": "이미지 첨부",
     "attachFailed": "이미지를 첨부하지 못했습니다: {msg}",
     "imageAlt": "첨부한 이미지",
-    "removeImage": "이미지 빼기"
+    "removeImage": "이미지 빼기",
+    "fork": "새 갈래",
+    "forkOff": "평소처럼 보내기"
   },
   "acct": {
     "title": "계정과 한도",

@@ -380,6 +380,7 @@ async fn start(s: Schedule) {
             effort: s.effort.clone(),
             fast: None,
             route: None,
+            fork: false,
         };
         match crate::sessions::send_prompt_to_session(req).await {
             Ok(_) => tracing::info!(schedule = %s.name, "scheduled continue sent"),

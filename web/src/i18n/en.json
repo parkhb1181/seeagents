@@ -178,7 +178,8 @@
       "model": "Change the model for the next messages",
       "effort": "Change the effort for the next messages",
       "new": "Start a new session in this folder",
-      "stop": "Stop the run started from here"
+      "stop": "Stop the run started from here",
+      "fork": "Send the next message as a new branch of this conversation"
     },
     "scopeUser": "Yours",
     "scopeProject": "Project",
@@ -190,7 +191,9 @@
     "attach": "Attach images",
     "attachFailed": "Could not attach the image: {msg}",
     "imageAlt": "Attached image",
-    "removeImage": "Remove image"
+    "removeImage": "Remove image",
+    "fork": "New branch",
+    "forkOff": "Send normally instead"
   },
   "acct": {
     "title": "Accounts & limits",

@@ -6,3 +6,4 @@ keystore.properties
 *.jks
 *.keystore
 *.apk
+*.aab

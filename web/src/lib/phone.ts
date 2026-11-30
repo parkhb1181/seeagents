@@ -202,26 +202,52 @@ export interface PhoneEvent {
   data: unknown;
 }
 
+/**
+ * LAN event-stream URL with a fresh, single-use proof sealed with the device key
+ * (the device id alone does not open a stream).
+ */
+export function lanEventsUrl(device: string, key: Uint8Array, now = Date.now()): string {
+  const proof = seal(key, { ts: now, rid: b64(nacl.randomBytes(12)), purpose: 'events' });
+  return `/m/api/events?device=${encodeURIComponent(device)}&n=${proof.n}&c=${proof.c}`;
+}
+
 /** Live events from the desktop (decrypted). Returns a stop function. */
 export function subscribe(onEvent: (e: PhoneEvent) => void): () => void {
   const creds = loadCreds();
   if (!creds || typeof EventSource === 'undefined') return () => {};
   const key = keyOf(creds);
-  const url =
-    creds.via === 'lan'
-      ? `/m/api/events?device=${encodeURIComponent(creds.device)}`
+  const lan = creds.via === 'lan';
+  let stopped = false;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let source: EventSource;
+  const connect = () => {
+    const url = lan
+      ? lanEventsUrl(creds.device, key)
       : `${creds.via}/v1/events/${creds.desktop}?device=${encodeURIComponent(creds.device)}&token=${relayToken(key)}`;
-  const source = new EventSource(url);
-  source.onmessage = (m) => {
-    try {
-      const env = JSON.parse(m.data) as Envelope;
-      const ev = open<PhoneEvent>(key, env);
-      if (ev) onEvent(ev);
-    } catch {
-      /* ignore malformed frames */
+    source = new EventSource(url);
+    source.onmessage = (m) => {
+      try {
+        const env = JSON.parse(m.data) as Envelope;
+        const ev = open<PhoneEvent>(key, env);
+        if (ev) onEvent(ev);
+      } catch {
+        /* ignore malformed frames */
+      }
+    };
+    if (lan) {
+      // A LAN proof works once: reconnect with a new one instead of the browser's retry.
+      source.onerror = () => {
+        source.close();
+        if (!stopped) retry = setTimeout(connect, 3000);
+      };
     }
   };
-  return () => source.close();
+  connect();
+  return () => {
+    stopped = true;
+    clearTimeout(retry);
+    source.close();
+  };
 }
 
 /** Ask for Web Push through the relay (secure origins only). Returns whether it is on. */

@@ -653,5 +653,19 @@
     "pushed": "已推送。",
     "openPr": "推送并创建 PR",
     "prOpened": "已创建 PR：{url}"
+  },
+  "usage": {
+    "title": "用量",
+    "range": "时间范围",
+    "days": "{n} 天",
+    "tokens": "Token",
+    "cost": "API 折算费用",
+    "unpriced": "Codex 模型未计费",
+    "costNote": "按这台电脑的日志统计。费用是同样的 token 按 Anthropic API 标价计算的金额，不是订阅账单。",
+    "perDay": "每日 token",
+    "byModel": "模型",
+    "byProject": "项目",
+    "empty": "还没有用量",
+    "emptyBody": "这个时间范围内的会话会显示在这里。"
   }
 }

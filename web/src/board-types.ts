@@ -322,6 +322,20 @@ export interface ReviewResp {
   truncated: boolean;
 }
 
+/** `GET /api/usage?days=`: tokens per day, model and project from local logs. */
+export interface UsageRow {
+  day: string;
+  provider: 'claude' | 'codex';
+  model: string;
+  project: string;
+  input: number;
+  output: number;
+  cache_write: number;
+  cache_read: number;
+  /** USD at Anthropic API list prices; null when the model's price is not known. */
+  cost: number | null;
+}
+
 /** `GET /api/ports`: a TCP port listening on this computer. */
 export interface Listening {
   port: number;

@@ -653,5 +653,19 @@
     "pushed": "푸시했습니다.",
     "openPr": "푸시하고 PR 열기",
     "prOpened": "PR을 열었습니다: {url}"
+  },
+  "usage": {
+    "title": "사용량",
+    "range": "기간",
+    "days": "{n}일",
+    "tokens": "토큰",
+    "cost": "API 환산 비용",
+    "unpriced": "Codex 모델은 비용 제외",
+    "costNote": "이 컴퓨터의 기록으로 셉니다. 비용은 같은 토큰을 Anthropic API 정가로 썼을 때의 금액이며, 구독 요금과는 다릅니다.",
+    "perDay": "일별 토큰",
+    "byModel": "모델",
+    "byProject": "프로젝트",
+    "empty": "아직 사용량이 없습니다",
+    "emptyBody": "이 기간의 세션이 생기면 여기에 보입니다."
   }
 }

@@ -49,6 +49,7 @@ mod setup;
 mod store;
 mod terminal;
 mod updater;
+mod usage;
 mod worktree;
 
 pub use server::{DEFAULT_PORT, ServerError, ServerHandle, ServerOptions, run};

@@ -653,5 +653,19 @@
     "pushed": "プッシュしました。",
     "openPr": "プッシュして PR を開く",
     "prOpened": "PR を開きました：{url}"
+  },
+  "usage": {
+    "title": "使用量",
+    "range": "期間",
+    "days": "{n}日",
+    "tokens": "トークン",
+    "cost": "API 換算コスト",
+    "unpriced": "Codex モデルは対象外",
+    "costNote": "このコンピューターの記録から数えます。コストは同じトークンを Anthropic API 定価で使った場合の金額で、サブスクリプションの請求とは異なります。",
+    "perDay": "日別トークン",
+    "byModel": "モデル",
+    "byProject": "プロジェクト",
+    "empty": "まだ使用量がありません",
+    "emptyBody": "この期間のセッションがここに表示されます。"
   }
 }

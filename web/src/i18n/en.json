@@ -40,7 +40,30 @@
     "openHere": "Open in pane {n}",
     "openNew": "Open in new pane",
     "hiddenDone": "{n} older finished hidden",
-    "hiddenDone_one": "1 older finished hidden"
+    "hiddenDone_one": "1 older finished hidden",
+    "history": "Past sessions",
+    "historyHint": "Every Claude Code and Codex session on this computer. Open one to continue it",
+    "historyEmpty": "No past sessions",
+    "historyMore": "{n} more · search to narrow down",
+    "historyError": "Could not load past sessions",
+    "pinned": "Pinned",
+    "pin": "Pin",
+    "unpin": "Unpin",
+    "unread": "Unread",
+    "markUnread": "Mark as unread",
+    "markRead": "Mark as read",
+    "rename": "Rename",
+    "renameLabel": "Session name",
+    "archive": "Archive",
+    "unarchive": "Unarchive",
+    "archived": "Archived",
+    "trash": "Move to Trash",
+    "trashTitle": "Move this session to the Trash?",
+    "trashBody": "The transcript of “{title}” moves to the Trash. You can restore it from there.",
+    "trashConfirm": "Move to Trash",
+    "agent": "Agent",
+    "moreAgents": "{n} more agents",
+    "openWindow": "Open in new window"
   },
   "pane": {
     "label": "Pane {n}",
@@ -50,6 +73,7 @@
     "changes": "File changes only",
     "goWindow": "Go to window",
     "close": "Close pane {n}",
+    "resize": "Resize panes {a} and {b} (drag, arrow keys; double-click to reset)",
     "missingTitle": "Session not in list",
     "missingBody": "Ended a while ago or log moved · pick another session"
   },
@@ -123,11 +147,48 @@
     "needsHelp": "Permission prompts: answer in their own window",
     "goWindow": "Go to window",
     "external": "Running in {app} · sending here forks the conversation",
+    "liveTo": "Open in {app} · messages go to that window",
+    "liveQueued": "Queued into the running Codex conversation",
+    "livePasted": "Sent to {app}",
+    "forkInstead": "Branch off here instead",
+    "forkOn": "Next message continues here as a branch (the other window won't see it)",
+    "forkCancel": "Cancel",
     "appTerminal": "a terminal",
     "appDesktop": "the desktop app",
     "appOther": "another window",
     "focusOk": "Window brought to front",
-    "focusFail": "Window not found · switch manually"
+    "focusFail": "Window not found · switch manually",
+    "model": "Model",
+    "effort": "Effort",
+    "modelDefault": "Default",
+    "effortLevels": {
+      "low": "Low",
+      "medium": "Medium",
+      "high": "High",
+      "xhigh": "Extra high",
+      "max": "Max",
+      "ultra": "Ultra"
+    },
+    "phBash": "Shell command · Enter to run",
+    "shellRunning": "Running…",
+    "shellAttached": "Sent with your next message",
+    "shellDiscard": "Remove",
+    "shellExit": "Exit code {code}",
+    "shellTimeout": "Stopped after 2 minutes",
+    "slashEmpty": "No matching command",
+    "slashApp": {
+      "model": "Change the model for the next messages",
+      "effort": "Change the effort for the next messages",
+      "new": "Start a new session in this folder",
+      "stop": "Stop the run started from here"
+    },
+    "scopeUser": "Yours",
+    "scopeProject": "Project",
+    "scopeApp": "App",
+    "fast": "Fast mode",
+    "fastOff": "Fast mode off",
+    "reset": "Back to default",
+    "fastUltra": "Ultra fast mode"
   },
   "acct": {
     "title": "Accounts & limits",
@@ -349,6 +410,17 @@
     "creditsDesc": "Based on nocap (MIT) · agent-board",
     "diagnostics": "Export diagnostics",
     "diagnosticsDesc": "Settings and error logs only · no conversations",
-    "export": "Export"
+    "export": "Export",
+    "delegate": "Automatic cross-model delegation",
+    "delegateDesc": "Claude Code and Codex hand reviews and independent tasks to each other on their own (only a short answer comes back; the one with more quota left is picked)"
+  },
+  "quota": {
+    "title": "Plan usage limits",
+    "all": "View all",
+    "five": "5-hour limit",
+    "week": "Weekly · all models",
+    "left": "{pct} left",
+    "resetsAt": "Resets {when}",
+    "ringLabel": "{name}: {pct} of the 5-hour limit left, show details"
   }
 }

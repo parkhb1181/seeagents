@@ -157,7 +157,7 @@ export const SESSIONS: MockSession[] = [
       tool_calls: 38,
       tokens: tokens(1_240_000),
       subagents: [
-        sub('sub-a', 'Explore', 'Map the quota collector', 'running', 72, 14, 52_000, 'Reading src/providers/claude.rs'),
+        { ...sub('sub-a', 'Explore', 'Map the quota collector', 'running', 72, 14, 52_000, 'Searching the web for quota APIs'), researching: true },
         sub('sub-b', 'Explore', 'Map the board data model', 'running', 123, 21, 88_000, 'Reading agentboard/limits.py'),
         sub('sub-b1', 'Explore', 'Find the lsof call sites', 'running', 31, 4, 9_000, 'grep -rn lsof agentboard/', 'sub-b'),
         sub('sub-c', 'web-fetch', 'Read the 60-30-10 colour article', 'done', 38, 3, 19_000, ''),

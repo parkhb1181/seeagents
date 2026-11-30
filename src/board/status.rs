@@ -115,6 +115,31 @@ pub struct TailState {
     pub pending_tool: String,
     /// Its main argument: the command line or file path (redacted, at most 200 chars).
     pub pending_hint: String,
+    /// An outstanding call looks something up: web search or fetch, code or file search.
+    pub researching: bool,
+}
+
+/// Tools that look things up rather than change them: web search and fetch, code
+/// and file search (Claude Code, Codex and MCP names).
+pub fn is_research_tool(tool: &str) -> bool {
+    let t = tool.to_ascii_lowercase();
+    let t = t.rsplit("__").next().unwrap_or(&t);
+    matches!(
+        t,
+        "websearch"
+            | "webfetch"
+            | "web_search"
+            | "web_fetch"
+            | "web.run"
+            | "web_search_call"
+            | "grep"
+            | "glob"
+            | "search"
+            | "fetch"
+            | "toolsearch"
+    ) || t.contains("search")
+        || t.contains("fetch")
+        || t.ends_with("_query")
 }
 
 #[derive(Debug, Clone)]
@@ -397,6 +422,7 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
             .iter()
             .any(|call| call.gate == CallGate::Question),
         approval_requested: approval.is_some(),
+        researching: outstanding.iter().any(|call| is_research_tool(&call.tool)),
         pending_tool,
         pending_hint,
     }

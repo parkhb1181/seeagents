@@ -35,6 +35,37 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
   const dashboard = () => buildDashboard(accounts, lang);
   const data = (body ?? {}) as Record<string, unknown>;
 
+  if (seg[0] === 'models') {
+    return {
+      claude: { models: [{ id: 'fable', label: 'Fable', efforts: [], fast: [] }, { id: 'opus', label: 'Opus', efforts: [], fast: [] }, { id: 'sonnet', label: 'Sonnet', efforts: [], fast: [] }], efforts: ['low', 'medium', 'high', 'xhigh', 'max'], fast: [{ id: 'fast', name: 'Fast', description: 'Faster output' }], default_model: null, default_effort: null },
+      codex: { models: [{ id: 'gpt-demo', label: 'GPT-Demo', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], fast: [{ id: 'priority', name: 'Fast', description: '2x speed' }, { id: 'ultrafast', name: 'Ultrafast', description: 'Fastest' }] }], efforts: ['low', 'medium', 'high'], fast: [], default_model: 'gpt-demo', default_effort: 'medium' },
+    };
+  }
+  if (seg[0] === 'commands') {
+    return [
+      { name: 'model', description: '', kind: 'app', scope: 'app', insert: '' },
+      { name: 'effort', description: '', kind: 'app', scope: 'app', insert: '' },
+      { name: 'new', description: '', kind: 'app', scope: 'app', insert: '' },
+      { name: 'stop', description: '', kind: 'app', scope: 'app', insert: '' },
+      { name: 'review', description: 'Review the current diff for bugs', kind: 'skill', scope: 'project', insert: '/review ' },
+      { name: 'git:ship', description: 'Commit, push and open a PR', kind: 'command', scope: 'user', insert: '/git:ship ' },
+    ];
+  }
+  if (seg[0] === 'sessions' && seg[1] === 'shell') {
+    const cmd = String((data as { command?: string }).command ?? '');
+    return { exit_code: 0, stdout: `demo output of: ${cmd}\n`, stderr: '', truncated: false, timed_out: false, cwd: '/demo' };
+  }
+  if (seg[0] === 'history') {
+    const words = (q.get('q') ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+    const day = 86_400_000;
+    const all = [
+      { provider: 'claude', id: 'old-1111', title: 'Migrate the billing tables', cwd: '/demo/billing', folder: 'billing', updated_at: new Date(Date.now() - 3 * day).toISOString() },
+      { provider: 'codex', id: 'old-2222', title: 'Add dark mode to settings', cwd: '/demo/web', folder: 'web', updated_at: new Date(Date.now() - 9 * day).toISOString() },
+      { provider: 'claude', id: 'old-3333', title: 'Write release notes for 0.9', cwd: '/demo/docs', folder: 'docs', updated_at: new Date(Date.now() - 40 * day).toISOString() },
+    ];
+    const items = all.filter((i) => words.every((w) => `${i.title} ${i.folder} ${i.cwd} ${i.provider}`.toLowerCase().includes(w)));
+    return { items, total: items.length };
+  }
   if (seg[0] === 'board') {
     const board = buildBoard();
     return EMPTY ? { ...board, groups: { running: [], needs: [], failed: [], stopped: [], done: [] }, hidden_done: 0 } : board;

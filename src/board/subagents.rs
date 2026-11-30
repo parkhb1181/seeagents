@@ -41,6 +41,8 @@ pub struct SubagentSummary {
     pub tokens: TokenUsage,
     /// One redacted line describing the last event.
     pub now_doing: String,
+    /// Working and the call in flight looks something up.
+    pub researching: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -316,6 +318,7 @@ pub fn summarize_claude_subagent(
         elapsed_seconds: seconds_between(end, started.unwrap_or(modified)) as u64,
         tool_calls: stats.tool_calls,
         tokens: stats.usage(LogKind::Claude),
+        researching: status == Status::Running && tail_view.tail.researching,
         now_doing,
     };
     Some((summary_row, stats.claude_usage))

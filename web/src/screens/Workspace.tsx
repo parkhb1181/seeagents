@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
 import { AddAccountDialog, useDiscover } from '../components/AccountDialogs';
 import { DropTarget, Pane, type DropZone, type PaneAccount } from '../components/Pane';
 import { Sidebar } from '../components/Sidebar';
+import { Splitter, drawnSizes } from '../components/Splitter';
 import { Mark, Skeleton, StateCard } from '../components/ui';
 import { useT } from '../i18n';
-import { accountName, pickWindows, rankedAccounts } from '../lib/format';
-import { EMPTY_LAYOUT, MAX_PANES, layoutReducer, paneKey } from '../lib/layout';
-import { parseOpenKey } from '../lib/route';
-import { allSessions, byUrgency, folderOf, nextNeeds, sessionKey } from '../lib/status';
-import { useData, useSettings } from '../state/app';
+import { modelName, pickWindows, rankedAccounts } from '../lib/format';
+import { EMPTY_LAYOUT, MAX_PANES, columnsOf, layoutReducer, paneKey } from '../lib/layout';
+import { parseOpenKey, soloHash } from '../lib/route';
+import { api } from '../api';
+import { allSessions, byUrgency, folderOf, isUnseen, nextNeeds, sessionKey } from '../lib/status';
+import { useData, useSessionMeta, useSettings } from '../state/app';
 import type { AgentStatus, BoardSession, PaneRef } from '../types';
 
 interface DragState {
@@ -49,7 +51,7 @@ function Onboarding() {
   );
 }
 
-export function Workspace({ openParam }: { openParam: string | null }) {
+export function Workspace({ openParam, solo = null }: { openParam: string | null; solo?: string | null }) {
   const { t } = useT();
   const { board, dashboard } = useData();
   const { settings, loaded, patch } = useSettings();
@@ -68,15 +70,47 @@ export function Workspace({ openParam }: { openParam: string | null }) {
   const savedLayout = useRef('');
   const statuses = useRef(new Map<string, AgentStatus>());
 
-  const sessions = useMemo(() => allSessions(board.data), [board.data]);
+  const { meta, update: updateMeta, baseline } = useSessionMeta();
+  // A name given in SeeAgents (right-click → Rename) replaces the first request everywhere.
+  const sessions = useMemo(
+    () =>
+      allSessions(board.data).map((s) => {
+        const title = meta[sessionKey(s)]?.title?.trim();
+        return title ? { ...s, title } : s;
+      }),
+    [board.data, meta],
+  );
   const byKey = useMemo(() => new Map(sessions.map((s) => [sessionKey(s), s])), [sessions]);
   const focus = Math.min(layout.focus, Math.max(0, layout.panes.length - 1));
   const focusedRef: PaneRef | undefined = layout.panes[focus];
   const focusedKey = focusedRef ? paneKey(focusedRef) : null;
 
+  // Looking at a finished session in the focused pane marks it seen (blue dot → grey ring).
+  // Keyed on the finish time only, so "Mark as unread" on the open session sticks.
+  const focusedSession = focusedKey ? sessions.find((s) => sessionKey(s) === focusedKey) : undefined;
+  const seenFor = useRef<string | null>(null);
+  const metaRef = useRef(meta);
+  metaRef.current = meta;
+  useEffect(() => {
+    if (!focusedSession || focusedSession.status !== 'done') return;
+    const key = sessionKey(focusedSession);
+    const mark = `${key}@${focusedSession.updated_at}`;
+    if (seenFor.current === mark) return;
+    seenFor.current = mark;
+    if (isUnseen(focusedSession, metaRef.current[key], baseline)) {
+      updateMeta(key, { unread: false, seenAt: new Date().toISOString() });
+    }
+  }, [focusedSession, baseline, updateMeta]);
+
   // Restore the saved layout once settings are known.
   useEffect(() => {
     if (!loaded || restored) return;
+    if (solo) {
+      const ref = parseOpenKey(solo);
+      dispatch({ type: 'restore', layout: { view: 'split', panes: ref ? [ref] : [], focus: 0, sidebarOpen: false } });
+      setRestored(true);
+      return;
+    }
     const saved = settings.layout;
     dispatch({
       type: 'restore',
@@ -84,16 +118,18 @@ export function Workspace({ openParam }: { openParam: string | null }) {
     });
     savedLayout.current = JSON.stringify(saved);
     setRestored(true);
-  }, [loaded, restored, settings]);
+  }, [loaded, restored, settings, solo]);
 
   // Persist layout changes (the settings store debounces the network write).
   useEffect(() => {
-    if (!restored) return;
+    // A window of its own (dragged out) keeps its layout to itself.
+    if (!restored || solo) return;
     const json = JSON.stringify(layout);
     if (json === savedLayout.current) return;
     savedLayout.current = json;
-    patch({ layout });
-  }, [layout, restored, patch]);
+    // Settings patches merge, so equal widths are sent as [] to clear custom ones.
+    patch({ layout: { ...layout, sizes: layout.sizes ?? [], rows: layout.rows ?? [], heights: layout.heights ?? [] } });
+  }, [layout, restored, patch, solo]);
 
   // Deep link from the tray: #/?open=provider:id
   useEffect(() => {
@@ -134,16 +170,55 @@ export function Workspace({ openParam }: { openParam: string | null }) {
     [layout.panes],
   );
 
-  const open = useCallback((ref: PaneRef) => {
-    if (suppressClick.current) return;
-    dispatch({ type: 'open', ref });
-  }, []);
+  // Past sessions are not on the board until the saved layout reaches the backend
+  // (open panes are always listed); show "loading" for them meanwhile, not "missing".
+  const [arriving, setArriving] = useState<Set<string>>(() => new Set());
+  const refreshBoard = board.refresh;
+  const expectArrival = useCallback(
+    (ref: PaneRef) => {
+      const key = paneKey(ref);
+      if (byKey.has(key)) return;
+      setArriving((prev) => new Set(prev).add(key));
+      setTimeout(refreshBoard, 700);
+      setTimeout(refreshBoard, 2500);
+      setTimeout(
+        () =>
+          setArriving((prev) => {
+            const next = new Set(prev);
+            next.delete(key);
+            return next;
+          }),
+        8000,
+      );
+    },
+    [byKey, refreshBoard],
+  );
+
+  const open = useCallback(
+    (ref: PaneRef) => {
+      if (suppressClick.current) return;
+      expectArrival(ref);
+      dispatch({ type: 'open', ref });
+    },
+    [expectArrival],
+  );
   const openNew = useCallback(
     (ref: PaneRef) => {
+      expectArrival(ref);
       dispatch({ type: 'split', index: focus, ref });
     },
-    [focus],
+    [focus, expectArrival],
   );
+
+  /** A window of its own for one session: the desktop app opens it; a browser opens a tab. */
+  const openInWindow = useCallback((ref: PaneRef, x?: number, y?: number) => {
+    api.openWindow(ref.provider, ref.id, x, y).then(
+      (r) => {
+        if (!r.ok) window.open(soloHash(ref.provider, ref.id), '_blank');
+      },
+      () => window.open(soloHash(ref.provider, ref.id), '_blank'),
+    );
+  }, []);
 
   // ── drag a sidebar row onto a pane (mouse events, not HTML5 drag-and-drop) ──
   const onDragStart = useCallback((session: BoardSession, e: ReactMouseEvent) => {
@@ -174,9 +249,16 @@ export function Workspace({ openParam }: { openParam: string | null }) {
         ghostRef.current.style.transform = `translate(${e.clientX + 12}px, ${e.clientY + 12}px)`;
       }
     };
-    const onUp = () => {
+    const onUp = (e: MouseEvent) => {
       const active = dragRef.current;
       const target = hoverRef.current;
+      const outside = e.clientX < 0 || e.clientY < 0 || e.clientX > window.innerWidth || e.clientY > window.innerHeight;
+      if (active && outside && !target) {
+        // Dropped outside the window: open the session in a window of its own there.
+        openInWindow(active.ref, e.screenX, e.screenY);
+        endDrag();
+        return;
+      }
       if (active) {
         // The click that follows this mouseup must not also open the session.
         suppressClick.current = true;
@@ -188,15 +270,37 @@ export function Workspace({ openParam }: { openParam: string | null }) {
       }
       endDrag();
     };
+    // Some webviews never see the mouseup when it happens outside the window. Then
+    // the pointer comes back (or the window loses focus) with no button held: that
+    // was a drop outside too.
+    let leftAt: { x: number; y: number } | null = null;
+    const onLeave = (e: MouseEvent) => {
+      if (dragRef.current) leftAt = { x: e.screenX, y: e.screenY };
+    };
+    const droppedOutside = () => {
+      const active = dragRef.current;
+      if (active && leftAt) openInWindow(active.ref, leftAt.x, leftAt.y);
+      leftAt = null;
+      endDrag();
+    };
+    const onEnter = (e: MouseEvent) => {
+      if (dragRef.current && leftAt && e.buttons === 0) droppedOutside();
+      else leftAt = null;
+    };
+    const onBlur = () => (dragRef.current && leftAt ? droppedOutside() : endDrag());
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
-    window.addEventListener('blur', endDrag);
+    window.addEventListener('blur', onBlur);
+    document.documentElement.addEventListener('mouseleave', onLeave);
+    document.documentElement.addEventListener('mouseenter', onEnter);
     return () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
-      window.removeEventListener('blur', endDrag);
+      window.removeEventListener('blur', onBlur);
+      document.documentElement.removeEventListener('mouseleave', onLeave);
+      document.documentElement.removeEventListener('mouseenter', onEnter);
     };
-  }, [endDrag]);
+  }, [endDrag, openInWindow]);
 
   // ── keyboard shortcuts ──
   useEffect(() => {
@@ -242,22 +346,39 @@ export function Workspace({ openParam }: { openParam: string | null }) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [byKey, sessions, paneNumbers, layout.panes.length, focus, focusedKey, openNew, endDrag, t]);
+  }, [byKey, sessions, paneNumbers, layout.panes.length, focus, focusedKey, openNew, endDrag, openInWindow, t]);
 
   const accountFor = useCallback(
     (session: BoardSession | undefined): PaneAccount | null => {
       const data = dashboard.data;
       if (!data || !session) return null;
       const account = rankedAccounts(data.accounts, data.recommendations).find((a) => a.provider === session.provider);
-      return account ? { name: accountName(account), five: pickWindows(account.windows).five?.remaining_percent ?? null } : null;
+      return account
+        ? {
+            name: modelName(account, data.accounts),
+            five: pickWindows(account.windows).five?.remaining_percent ?? null,
+            plan: account.plan,
+            windows: account.windows,
+          }
+        : null;
     },
     [dashboard.data],
   );
 
   const count = layout.panes.length;
+  // Widths while a splitter is being dragged; committed to the layout on release.
+  const [liveSizes, setLiveSizes] = useState<number[] | null>(null);
+  const columns = columnsOf(layout);
+  const sizes = liveSizes && liveSizes.length === columns.length ? liveSizes : drawnSizes(layout.sizes, columns.length);
+  // Heights while a splitter inside a column is dragged.
+  const [liveRows, setLiveRows] = useState<{ col: number; sizes: number[] } | null>(null);
+  const heightsOf = (c: number) =>
+    liveRows && liveRows.col === c && liveRows.sizes.length === columns[c].panes.length
+      ? liveRows.sizes
+      : drawnSizes(columns[c].heights ?? undefined, columns[c].panes.length);
   const dragOpenAlready = drag ? paneNumbers.has(paneKey(drag.ref)) : false;
 
-  const renderPane = (ref: PaneRef, index: number) => {
+  const renderPane = (ref: PaneRef, index: number, style?: CSSProperties) => {
     const session = byKey.get(paneKey(ref));
     return (
       <Pane
@@ -271,7 +392,7 @@ export function Workspace({ openParam }: { openParam: string | null }) {
         showDock
         showClose
         account={accountFor(session)}
-        boardReady={Boolean(board.data)}
+        boardReady={Boolean(board.data) && !(arriving.has(paneKey(ref)) && !session)}
         drag={
           drag
             ? {
@@ -284,6 +405,7 @@ export function Workspace({ openParam }: { openParam: string | null }) {
         onFocus={() => dispatch({ type: 'focus', index })}
         onClose={() => dispatch({ type: 'close', index })}
         onSwitch={(next) => dispatch({ type: 'replace', index, ref: next })}
+        style={style}
       />
     );
   };
@@ -323,7 +445,50 @@ export function Workspace({ openParam }: { openParam: string | null }) {
       </div>
     );
   } else {
-    main = layout.panes.map(renderPane);
+    main = columns.flatMap((col, c) => {
+      const stacked = col.panes.length > 1;
+      const heights = heightsOf(c);
+      const cells = col.panes.flatMap((ref, r) => {
+        const index = col.start + r;
+        const pane = renderPane(ref, index, stacked ? { flex: `${heights[r]} 1 0` } : undefined);
+        return r === 0
+          ? [pane]
+          : [
+              <Splitter
+                key={`hsplit-${paneKey(ref)}`}
+                axis="y"
+                index={r - 1}
+                sizes={heights}
+                label={t('pane.resize', { a: index, b: index + 1 })}
+                onLive={(next) => setLiveRows(next ? { col: c, sizes: next } : null)}
+                onCommit={(next) => dispatch({ type: 'resizeRows', col: c, sizes: next })}
+              />,
+              pane,
+            ];
+      });
+      const column = (
+        <div
+          key={`col-${paneKey(col.panes[0])}`}
+          className="pane-col"
+          style={columns.length > 1 ? { flex: `${sizes[c]} 1 0` } : undefined}
+        >
+          {cells}
+        </div>
+      );
+      return c === 0
+        ? [column]
+        : [
+            <Splitter
+              key={`split-${paneKey(col.panes[0])}`}
+              index={c - 1}
+              sizes={sizes}
+              label={t('pane.resize', { a: c, b: c + 1 })}
+              onLive={setLiveSizes}
+              onCommit={(next) => dispatch({ type: 'resize', sizes: next })}
+            />,
+            column,
+          ];
+    });
   }
 
   return (
@@ -334,6 +499,7 @@ export function Workspace({ openParam }: { openParam: string | null }) {
         </p>
       )}
       <div className="workspace">
+        {!solo && (
         <Sidebar
             open={layout.sidebarOpen}
             onToggle={() => dispatch({ type: 'sidebar' })}
@@ -347,8 +513,10 @@ export function Workspace({ openParam }: { openParam: string | null }) {
             searchRef={searchRef}
             onOpen={open}
             onOpenNew={openNew}
+            onOpenWindow={openInWindow}
             onDragStart={onDragStart}
           />
+        )}
         <main id="main" className="panes">
           {main}
         </main>

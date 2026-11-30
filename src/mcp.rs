@@ -524,6 +524,21 @@ pub async fn run_mcp_stdio() {
                                 "type": "object",
                                 "properties": {}
                             }
+                        },
+                        {
+                            "name": "seeagents_delegate",
+                            "description": "Hand one self-contained task (review, second opinion, independent subtask) to another company's coding agent (Codex or Claude Code) with the user's own login, and get back only its short final answer. Auto picks the agent with the most quota left. Pass file paths, not file contents.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "task": { "type": "string", "description": "What to do, with the relevant file paths." },
+                                    "to": { "type": "string", "enum": ["auto", "codex", "claude", "agy"] },
+                                    "cwd": { "type": "string", "description": "Project folder (absolute)." },
+                                    "write": { "type": "boolean", "description": "Allow the sub-agent to edit files (default false: read-only)." },
+                                    "fresh": { "type": "boolean", "description": "Start a new sub-session instead of resuming the last one for this folder." }
+                                },
+                                "required": ["task", "cwd"]
+                            }
                         }
                     ]
                 }
@@ -554,6 +569,23 @@ pub async fn run_mcp_stdio() {
                     "seeagents_refresh" => {
                         let lang = args.get("lang").and_then(|l| l.as_str()).unwrap_or("en");
                         fetch_text_for_client(None, false, true, lang).await
+                    }
+                    "seeagents_delegate" => {
+                        let str_arg = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
+                        let to = crate::delegate::Target::parse(str_arg("to"));
+                        let cwd = std::path::PathBuf::from(str_arg("cwd"));
+                        let req = crate::delegate::DelegateReq {
+                            to,
+                            task: str_arg("task").to_owned(),
+                            cwd,
+                            write: args.get("write").and_then(Value::as_bool).unwrap_or(false),
+                            fresh: args.get("fresh").and_then(Value::as_bool).unwrap_or(false),
+                            max_chars: 6000,
+                            timeout: std::time::Duration::from_secs(1200),
+                        };
+                        crate::delegate::run(req)
+                            .await
+                            .map(|r| crate::delegate::format_result(&r))
                     }
                     other => Err(format!("Unknown tool: {other}")),
                 };

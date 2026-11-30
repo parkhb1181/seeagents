@@ -105,6 +105,21 @@ export function accountName(a: Pick<PublicAccount, 'label' | 'plan' | 'provider_
   return a.label?.trim() || [a.provider_name, a.plan].filter(Boolean).join(' ');
 }
 
+/**
+ * Short name for quota rows: which service/model it is ("Claude Max"), and only when the
+ * same service has two or more accounts, which one: "Claude Max (me@example.com)".
+ */
+export function modelName(
+  a: Pick<PublicAccount, 'id' | 'label' | 'plan' | 'provider' | 'provider_name' | 'email'>,
+  all: Pick<PublicAccount, 'id' | 'provider' | 'enabled'>[],
+): string {
+  const base = [a.provider_name, a.plan].filter(Boolean).join(' ') || a.label;
+  const siblings = all.filter((x) => x.provider === a.provider && x.enabled).length;
+  if (siblings < 2) return base;
+  const who = a.email?.trim() || a.label?.trim();
+  return who && who !== base ? `${base} (${who})` : base;
+}
+
 export function providerMark(provider: string): string {
   if (provider === 'codex') return 'Cx';
   if (provider === 'claude') return 'Cl';

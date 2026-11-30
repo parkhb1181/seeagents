@@ -1,0 +1,296 @@
+//! Every past Claude Code / Codex session on this computer, not only the ones the
+//! board shows (`sessions.boardHours`). Read lightly: only the first records of a
+//! transcript (id, folder, first request), memoized on (size, mtime), so the full
+//! history can be listed and searched without parsing whole transcripts.
+
+use super::redact::summary;
+use super::{LogKind, Parsed, Roots, apply_record, folder_name, jsonl_files, title_of};
+use serde::Serialize;
+use serde_json::Value;
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::SystemTime,
+};
+
+/// How far into a transcript the light read goes looking for the first request.
+const HEAD_BUDGET: u64 = 4 * 1024 * 1024;
+/// Records above this size (embedded instructions, pasted files) are skipped.
+const RECORD_CAP: usize = 1024 * 1024;
+pub const HISTORY_LIMIT: usize = 200;
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct HistoryItem {
+    pub provider: &'static str,
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    pub folder: Option<String>,
+    /// RFC 3339, last write to the transcript.
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HistoryPage {
+    pub items: Vec<HistoryItem>,
+    /// Matching sessions in all (before `limit`).
+    pub total: usize,
+}
+
+#[derive(Clone)]
+struct Light {
+    id: String,
+    cwd: String,
+    title: String,
+    /// Codex subagent rollouts are not sessions of their own.
+    subagent: bool,
+}
+
+type LightCache = HashMap<PathBuf, (u64, Option<SystemTime>, Option<Light>)>;
+
+fn light_cache() -> &'static Mutex<LightCache> {
+    static CACHE: OnceLock<Mutex<LightCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn clear_cache() {
+    if let Ok(mut guard) = light_cache().lock() {
+        guard.clear();
+    }
+}
+
+/// Id, folder and first request from the head of a transcript.
+fn read_light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(128 * 1024, file);
+    let mut parsed = Parsed::default();
+    let mut consumed: u64 = 0;
+    let mut line = Vec::new();
+    while consumed < HEAD_BUDGET {
+        line.clear();
+        let Ok(read) = reader.read_until(b'\n', &mut line) else {
+            break;
+        };
+        if read == 0 {
+            break;
+        }
+        consumed += read as u64;
+        if read > RECORD_CAP {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        apply_record(&mut parsed, kind, &record);
+        if !parsed.request.is_empty() && !parsed.cwd.is_empty() {
+            break;
+        }
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    match kind {
+        // The file name is what `claude --resume` takes.
+        LogKind::Claude => parsed.id = stem.to_owned(),
+        LogKind::Codex if parsed.id.is_empty() => parsed.id = stem.to_owned(),
+        LogKind::Codex => {}
+    }
+    if parsed.id.is_empty() {
+        return None;
+    }
+    // Claude sidechain-only files (no user request at all) are not resumable sessions.
+    if kind == LogKind::Claude && parsed.request.is_empty() && parsed.custom_title.is_empty() {
+        return None;
+    }
+    let title = title_of(roots, kind, &parsed);
+    Some(Light {
+        id: parsed.id,
+        cwd: parsed.cwd,
+        title,
+        subagent: parsed.codex_subagent,
+    })
+}
+
+fn light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> {
+    let meta = std::fs::metadata(path).ok()?;
+    let signature = (meta.len(), meta.modified().ok());
+    if let Some((len, modified, cached)) =
+        light_cache().lock().ok().and_then(|g| g.get(path).cloned())
+        && (len, modified) == signature
+    {
+        return cached;
+    }
+    let read = read_light(roots, kind, path);
+    if let Ok(mut guard) = light_cache().lock() {
+        if guard.len() > 20_000 {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), (signature.0, signature.1, read.clone()));
+    }
+    read
+}
+
+/// Every session file under the roots, newest first.
+fn all_files(roots: &Roots) -> Vec<(LogKind, PathBuf, SystemTime)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for root in roots.claude_dirs() {
+        let mut files = Vec::new();
+        // `<projects>/<proj>/<sessionId>.jsonl` only; subagent files live deeper.
+        jsonl_files(root, 2, &mut files);
+        for (path, modified) in files {
+            if seen.insert(path.clone()) {
+                out.push((LogKind::Claude, path, modified));
+            }
+        }
+    }
+    for root in roots.codex_dirs() {
+        let mut files = Vec::new();
+        jsonl_files(root, 5, &mut files);
+        for (path, modified) in files {
+            if seen.insert(path.clone()) {
+                out.push((LogKind::Codex, path, modified));
+            }
+        }
+    }
+    out.sort_by_key(|(_, _, modified)| std::cmp::Reverse(*modified));
+    out
+}
+
+fn matches(item: &HistoryItem, words: &[String]) -> bool {
+    if words.is_empty() {
+        return true;
+    }
+    let hay = format!(
+        "{} {} {} {} {}",
+        item.title,
+        item.folder.as_deref().unwrap_or(""),
+        item.cwd,
+        item.id,
+        item.provider
+    )
+    .to_lowercase();
+    words.iter().all(|w| hay.contains(w.as_str()))
+}
+
+/// Past sessions matching every word of `query` (title, folder, path, id, provider),
+/// newest first. `provider` narrows to `claude` or `codex`.
+pub fn history_from(
+    roots: &Roots,
+    query: &str,
+    provider: Option<&str>,
+    limit: usize,
+) -> HistoryPage {
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|w| !w.is_empty())
+        .collect();
+    let limit = limit.clamp(1, HISTORY_LIMIT);
+    let mut items = Vec::new();
+    let mut total = 0usize;
+    let mut ids = HashSet::new();
+    for (kind, path, modified) in all_files(roots) {
+        let name = match kind {
+            LogKind::Claude => "claude",
+            LogKind::Codex => "codex",
+        };
+        if provider.is_some_and(|p| p != name) {
+            continue;
+        }
+        let Some(light) = light(roots, kind, &path) else {
+            continue;
+        };
+        if light.subagent || !ids.insert((name, light.id.clone())) {
+            continue;
+        }
+        let item = HistoryItem {
+            provider: name,
+            folder: folder_name(&light.cwd),
+            title: summary(&light.title, 120),
+            cwd: light.cwd,
+            id: light.id,
+            updated_at: chrono::DateTime::<chrono::Utc>::from(modified).to_rfc3339(),
+        };
+        if !matches(&item, &words) {
+            continue;
+        }
+        total += 1;
+        if items.len() < limit {
+            items.push(item);
+        }
+    }
+    HistoryPage { items, total }
+}
+
+/// `GET /api/history`
+pub fn history(query: &str, provider: Option<&str>, limit: usize) -> HistoryPage {
+    let settings = crate::settings::current();
+    history_from(&Roots::from_settings(&settings), query, provider, limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn write(path: &Path, lines: &[Value]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn lists_old_sessions_and_searches_them() {
+        let dir = std::env::temp_dir().join(format!("seeagents-history-{}", uuid::Uuid::new_v4()));
+        let claude = dir.join("claude");
+        let codex = dir.join("codex");
+        write(
+            &claude.join("-proj-alpha/aaaa-1111.jsonl"),
+            &[
+                serde_json::json!({"type":"user","sessionId":"aaaa-1111","cwd":"/work/alpha",
+                "timestamp":"2020-01-01T00:00:00Z","message":{"role":"user","content":"Fix the login page"}}),
+            ],
+        );
+        write(
+            &codex.join("2020/01/02/rollout-2020-01-02T00-00-00-bbbb-2222.jsonl"),
+            &[
+                serde_json::json!({"type":"session_meta","payload":{"id":"bbbb-2222","cwd":"/work/beta"}}),
+                serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user",
+                    "content":[{"type":"input_text","text":"Add dark mode"}]}}),
+            ],
+        );
+        write(
+            &codex.join("2020/01/03/rollout-2020-01-03T00-00-00-cccc-3333.jsonl"),
+            &[
+                serde_json::json!({"type":"session_meta","payload":{"id":"cccc-3333","cwd":"/work/beta",
+                "thread_source":"subagent","source":{"subagent":{"parent_thread_id":"bbbb-2222"}}}}),
+            ],
+        );
+        let roots = Roots {
+            claude_projects: Some(claude),
+            codex_sessions: Some(codex),
+            ..Roots::default()
+        };
+
+        let all = history_from(&roots, "", None, 50);
+        let ids: Vec<&str> = all.items.iter().map(|i| i.id.as_str()).collect();
+        assert!(ids.contains(&"aaaa-1111"), "{ids:?}");
+        assert!(ids.contains(&"bbbb-2222"), "{ids:?}");
+        assert!(
+            !ids.contains(&"cccc-3333"),
+            "subagent rollouts are not sessions: {ids:?}"
+        );
+
+        let hit = history_from(&roots, "LOGIN alpha", None, 50);
+        assert_eq!(hit.total, 1);
+        assert_eq!(hit.items[0].provider, "claude");
+        assert_eq!(hit.items[0].folder.as_deref(), Some("alpha"));
+
+        let codex_only = history_from(&roots, "", Some("codex"), 50);
+        assert!(codex_only.items.iter().all(|i| i.provider == "codex"));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+}

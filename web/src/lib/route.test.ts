@@ -1,14 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { openHash, parseHash, parseOpenKey } from './route';
+import { openHash, soloHash, parseHash, parseOpenKey } from './route';
 
 describe('parseHash', () => {
   it('maps hashes to routes', () => {
-    expect(parseHash('')).toEqual({ name: 'workspace', open: null });
-    expect(parseHash('#/')).toEqual({ name: 'workspace', open: null });
-    expect(parseHash('#/accounts')).toEqual({ name: 'accounts', open: null });
-    expect(parseHash('#/settings')).toEqual({ name: 'settings', open: null });
-    expect(parseHash('#/tray')).toEqual({ name: 'tray', open: null });
-    expect(parseHash('#/nope')).toEqual({ name: 'workspace', open: null });
+    expect(parseHash('')).toEqual({ name: 'workspace', open: null, solo: null });
+    expect(parseHash('#/')).toEqual({ name: 'workspace', open: null, solo: null });
+    expect(parseHash('#/accounts')).toEqual({ name: 'accounts', open: null, solo: null });
+    expect(parseHash('#/settings')).toEqual({ name: 'settings', open: null, solo: null });
+    expect(parseHash('#/tray')).toEqual({ name: 'tray', open: null, solo: null });
+    expect(parseHash('#/nope')).toEqual({ name: 'workspace', open: null, solo: null });
   });
 
   it('reads the session deep link on the workspace only', () => {
@@ -20,7 +20,12 @@ describe('parseHash', () => {
 
   it('round-trips with openHash', () => {
     const hash = openHash('codex', 'id with space&x=1');
-    expect(parseHash(hash)).toEqual({ name: 'workspace', open: 'codex:id with space&x=1' });
+    expect(parseHash(hash)).toEqual({ name: 'workspace', open: 'codex:id with space&x=1', solo: null });
+  });
+
+  it('reads a solo window', () => {
+    expect(parseHash('#/?solo=claude%3Aabc')).toEqual({ name: 'workspace', open: null, solo: 'claude:abc' });
+    expect(parseHash(soloHash('codex', 'x-1')).solo).toBe('codex:x-1');
   });
 });
 

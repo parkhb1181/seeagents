@@ -379,17 +379,47 @@ fn spawn_background(state: &Arc<AppState>) -> Vec<JoinHandle<()>> {
             let initial_news = news::fetch_news(&st.http).await;
             *st.news.write().await = initial_news;
 
-            let current = settings::current();
-            let discovered = providers::discover_local_accounts(&st.http, false).await;
-            let existing = st.store.snapshot().await;
-            for acc in discovered {
-                if current.provider_enabled(acc.provider)
-                    && !existing.accounts.iter().any(|a| a.id == acc.id)
-                {
-                    let _ = st.store.upsert_account(acc).await;
+            // Connect this computer's logins without a click. The OS credential store
+            // (where Claude Code keeps its login on macOS) is read once here, when
+            // `credentialVault` allows it; macOS asks the first time.
+            // Cross-model delegation works without setup: keep the skill in place.
+            if settings::current().auto_delegate {
+                match tokio::task::spawn_blocking(|| setup::sync_delegate_skill(true)).await {
+                    Ok(Ok(changed)) if !changed.is_empty() => {
+                        tracing::info!(changed = changed.len(), "delegate skill installed");
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "could not install the delegate skill")
+                    }
+                    _ => {}
                 }
             }
+            let discovered = discover_enabled(&st, true).await;
+            let (added, updated) = merge_discovered(&st, discovered).await;
+            tracing::info!(added, updated, "startup login discovery");
             refresh_all_accounts(&st).await;
+        }));
+    }
+
+    // Logins made later (a new `codex login`, another Claude account, Antigravity
+    // opened) are picked up every 10 minutes from files and local apps only, so the
+    // credential store is never asked again in the background.
+    {
+        let st = Arc::clone(state);
+        tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                let discovered = discover_enabled(&st, false).await;
+                let known = st.store.snapshot().await;
+                let new: Vec<AccountRecord> = discovered
+                    .into_iter()
+                    .filter(|acc| !known.accounts.iter().any(|a| a.id == acc.id))
+                    .collect();
+                if !new.is_empty() {
+                    let (added, _) = merge_discovered(&st, new).await;
+                    tracing::info!(added, "new local login found");
+                }
+            }
         }));
     }
 
@@ -461,6 +491,9 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/sessions", get(get_sessions))
         .route("/sessions/{provider}/{id}", get(get_session_detail))
         .route("/board", get(get_board))
+        .route("/history", get(get_history))
+        .route("/models", get(get_models))
+        .route("/commands", get(get_commands))
         .route(
             "/sessions/{provider}/{id}/subagents/{agent_id}",
             get(get_subagent_events),
@@ -470,6 +503,8 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/sessions/focus", post(post_focus_session))
         .route("/sessions/send", post(post_send_session_prompt))
         .route("/sessions/stop", post(post_stop_session_run))
+        .route("/sessions/trash", post(post_trash_session))
+        .route("/sessions/shell", post(post_session_shell))
         .route("/sessions/new", post(post_start_new_session))
         .route("/setup/status", get(get_setup_status))
         .route("/setup/open-settings", post(post_open_settings))
@@ -477,6 +512,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/setup/autostart", post(post_set_launch_at_login))
         .route("/setup/app-ax", post(post_parent_app_ax))
         .route("/app/quit", post(post_app_quit))
+        .route("/app/window", post(post_app_window))
         .route("/update/status", get(get_update_status))
         .route("/update/check", get(get_update_check))
         .route("/update/apply", post(post_update_apply))
@@ -580,6 +616,16 @@ async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings)
     settings::set_current(new.clone());
     // Thresholds, roots and provider toggles all shape the board.
     invalidate_board_cache();
+    if old.auto_delegate != new.auto_delegate {
+        let enabled = new.auto_delegate;
+        match tokio::task::spawn_blocking(move || setup::sync_delegate_skill(enabled)).await {
+            Ok(Ok(changed)) => {
+                tracing::info!(enabled, changed = changed.len(), "delegate skill synced")
+            }
+            Ok(Err(error)) => tracing::warn!(%error, "could not sync the delegate skill"),
+            Err(_) => {}
+        }
+    }
     if old.privacy.redact_secrets != new.privacy.redact_secrets {
         // Cached parse results hold text redacted under the old rule.
         board::clear_caches();
@@ -834,26 +880,9 @@ struct DiscoverReq {
     lang: Option<String>,
 }
 
-async fn post_discover(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<LangQuery>,
-    body: Option<Json<DiscoverReq>>,
-) -> impl IntoResponse {
-    let (include_keychain, body_lang) = match body {
-        Some(Json(b)) => (b.include_keychain, b.lang),
-        None => (true, None),
-    };
-    let lang = resolve_lang(body_lang.as_deref().or(q.lang.as_deref()));
-    let lang = lang.as_str();
-    // `credentialVault` off = never touch the OS credential store; `providers.*` off = skip.
-    let current = settings::current();
-    let include_keychain = include_keychain && current.credential_vault;
-    let discovered: Vec<AccountRecord> =
-        providers::discover_local_accounts(&state.http, include_keychain)
-            .await
-            .into_iter()
-            .filter(|acc| current.provider_enabled(acc.provider))
-            .collect();
+/// Add newly found local logins and refresh the credentials of known ones, keeping
+/// what the user set by hand (label, billing, notes, banked resets).
+async fn merge_discovered(state: &AppState, discovered: Vec<AccountRecord>) -> (usize, usize) {
     let existing = state.store.snapshot().await;
     let mut added = 0usize;
     let mut updated = 0usize;
@@ -870,6 +899,8 @@ async fn post_discover(
             if prev.native_app_note.is_some() {
                 acc.native_app_note = prev.native_app_note.clone();
             }
+            // A disabled account stays disabled.
+            acc.enabled = prev.enabled;
             let _ = state.store.upsert_account(acc).await;
             updated += 1;
         } else {
@@ -877,6 +908,35 @@ async fn post_discover(
             added += 1;
         }
     }
+    (added, updated)
+}
+
+/// Local logins, as `POST /api/discover` finds them (provider switches applied;
+/// the OS credential store only when `credentialVault` is on and `keychain` asked).
+async fn discover_enabled(state: &AppState, keychain: bool) -> Vec<AccountRecord> {
+    let current = settings::current();
+    let include_keychain = keychain && current.credential_vault;
+    providers::discover_local_accounts(&state.http, include_keychain)
+        .await
+        .into_iter()
+        .filter(|acc| current.provider_enabled(acc.provider))
+        .collect()
+}
+
+async fn post_discover(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<LangQuery>,
+    body: Option<Json<DiscoverReq>>,
+) -> impl IntoResponse {
+    let (include_keychain, body_lang) = match body {
+        Some(Json(b)) => (b.include_keychain, b.lang),
+        None => (true, None),
+    };
+    let lang = resolve_lang(body_lang.as_deref().or(q.lang.as_deref()));
+    let lang = lang.as_str();
+    // `credentialVault` off = never touch the OS credential store; `providers.*` off = skip.
+    let discovered = discover_enabled(&state, include_keychain).await;
+    let (added, updated) = merge_discovered(&state, discovered).await;
 
     let persisted = state.store.snapshot().await;
     let news_snap = state.news.read().await.clone();
@@ -1335,6 +1395,57 @@ struct SessionsQuery {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize, Default)]
+struct CommandsQuery {
+    provider: Option<String>,
+    cwd: Option<String>,
+}
+
+/// What `/` offers in the composer for one agent and folder.
+async fn get_commands(Query(q): Query<CommandsQuery>) -> impl IntoResponse {
+    let provider = match q.provider.as_deref() {
+        Some("codex") => ProviderKind::Codex,
+        _ => ProviderKind::Claude,
+    };
+    let list =
+        tokio::task::spawn_blocking(move || sessions::slash_commands(provider, q.cwd.as_deref()))
+            .await
+            .unwrap_or_default();
+    Json(list)
+}
+
+/// Models and efforts the composer can switch to.
+async fn get_models() -> impl IntoResponse {
+    Json(
+        tokio::task::spawn_blocking(sessions::available_models)
+            .await
+            .ok(),
+    )
+}
+
+#[derive(Deserialize, Default)]
+struct HistoryQuery {
+    q: Option<String>,
+    provider: Option<String>,
+    limit: Option<usize>,
+}
+
+/// Every past session on this computer (not only the board's window), newest first.
+async fn get_history(Query(q): Query<HistoryQuery>) -> impl IntoResponse {
+    let query = q.q.unwrap_or_default();
+    let provider = q.provider.filter(|p| p == "claude" || p == "codex");
+    let limit = q.limit.unwrap_or(60);
+    let page = tokio::task::spawn_blocking(move || {
+        crate::board::history::history(&query, provider.as_deref(), limit)
+    })
+    .await
+    .unwrap_or(crate::board::history::HistoryPage {
+        items: Vec::new(),
+        total: 0,
+    });
+    Json(page)
+}
+
 async fn get_sessions(Query(q): Query<SessionsQuery>) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(40).clamp(1, 100);
     let list = tokio::task::spawn_blocking(move || sessions::list_unified_sessions(limit))
@@ -1381,6 +1492,42 @@ async fn post_send_session_prompt(
 ) -> impl IntoResponse {
     match sessions::send_prompt_to_session(req).await {
         Ok(resp) => Json(resp).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+/// The composer's `!command` mode: run one shell command in the session folder.
+async fn post_session_shell(Json(req): Json<sessions::ShellReq>) -> impl IntoResponse {
+    match sessions::run_shell(req).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TrashSessionReq {
+    provider: String,
+    id: String,
+}
+
+/// Move a session's transcript to the OS Trash (restorable there).
+async fn post_trash_session(Json(req): Json<TrashSessionReq>) -> impl IntoResponse {
+    let result = tokio::task::spawn_blocking(move || board::trash_session(&req.provider, &req.id))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match result {
+        Ok(moved) => {
+            invalidate_board_cache();
+            Json(serde_json::json!({ "ok": true, "moved": moved.len() })).into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": e })),
@@ -1452,6 +1599,42 @@ async fn post_install_cli(State(state): State<Arc<AppState>>) -> impl IntoRespon
 
 /// `POST /api/app/quit`: ask the desktop shell to quit (tray popover "Quit").
 /// `{ ok: false }` when the server runs without a shell; it keeps running then.
+#[derive(Deserialize)]
+struct WindowReq {
+    /// `<provider>:<id>`
+    session: String,
+    x: Option<f64>,
+    y: Option<f64>,
+}
+
+/// Open one session in a window of its own (desktop app only; `ok: false` in a browser).
+async fn post_app_window(Json(req): Json<WindowReq>) -> impl IntoResponse {
+    let valid = req.session.split_once(':').is_some_and(|(p, id)| {
+        (p == "claude" || p == "codex")
+            && !id.is_empty()
+            && id.len() <= 200
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    });
+    if !valid {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid session" })),
+        )
+            .into_response();
+    }
+    let at = req
+        .x
+        .zip(req.y)
+        .filter(|(x, y)| x.is_finite() && y.is_finite());
+    let ok = crate::desktop::request_window(crate::desktop::WindowRequest {
+        session: req.session,
+        at,
+    });
+    Json(serde_json::json!({ "ok": ok })).into_response()
+}
+
 async fn post_app_quit() -> impl IntoResponse {
     Json(serde_json::json!({ "ok": crate::desktop::request_quit() }))
 }

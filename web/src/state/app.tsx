@@ -11,7 +11,7 @@ import {
 import { ApiError, api } from '../api';
 import { I18nContext, resolveLang, translate, type I18n } from '../i18n';
 import { deepMerge, usePoll, type PollState } from '../lib/poll';
-import type { BoardSnapshot, DashboardResponse, DeepPartial, Meta, Settings } from '../types';
+import type { BoardSnapshot, DashboardResponse, DeepPartial, Meta, SessionMeta, Settings } from '../types';
 import { DEFAULT_SETTINGS } from './defaults';
 
 const LOCAL_KEY = 'seeagents.settings';
@@ -195,4 +195,26 @@ export function AppProviders({ children }: { children: ReactNode }) {
       </I18nContext.Provider>
     </SettingsContext.Provider>
   );
+}
+
+/**
+ * Per-session choices (name, pin, unread, archive) kept in the settings store.
+ * The whole map is always sent: the backend keeps unknown top-level keys as given.
+ */
+export function useSessionMeta() {
+  const { settings, patch, loaded } = useSettings();
+  const meta = settings.sessionMeta ?? {};
+  const baseline = settings.seenBaseline;
+  // First run: everything that already finished counts as seen.
+  useEffect(() => {
+    if (loaded && !baseline) patch({ seenBaseline: new Date().toISOString() });
+  }, [loaded, baseline, patch]);
+  const update = useCallback(
+    (key: string, change: SessionMeta) => {
+      const current = settings.sessionMeta ?? {};
+      patch({ sessionMeta: { ...current, [key]: { ...current[key], ...change } } });
+    },
+    [settings.sessionMeta, patch],
+  );
+  return { meta, update, baseline };
 }

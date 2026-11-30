@@ -39,6 +39,9 @@ pub struct Settings {
     pub providers: ProviderToggles,
     /// Allow reading logins from the OS credential store (Windows Credential Manager / macOS Keychain).
     pub credential_vault: bool,
+    /// Install the `seeagents-delegate` skill into Claude Code and Codex so they hand
+    /// work to each other on their own (and remove it when turned off).
+    pub auto_delegate: bool,
     pub sessions: SessionSettings,
     pub layout: LayoutSettings,
     pub notifications: NotifySettings,
@@ -61,6 +64,7 @@ impl Default for Settings {
             clock: "24h".into(),
             providers: ProviderToggles::default(),
             credential_vault: true,
+            auto_delegate: true,
             sessions: SessionSettings::default(),
             layout: LayoutSettings::default(),
             notifications: NotifySettings::default(),
@@ -143,6 +147,15 @@ pub struct LayoutSettings {
     pub panes: Vec<PaneRef>,
     pub focus: u32,
     pub sidebar_open: bool,
+    /// Pane width weights, one per pane (adding up to about 10000). Empty: equal widths.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sizes: Vec<u32>,
+    /// Panes per column (panes are listed column by column). Empty: one pane per column.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<u32>,
+    /// Height weights, one per pane. Empty: equal heights.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub heights: Vec<u32>,
 }
 
 impl Default for LayoutSettings {
@@ -152,6 +165,9 @@ impl Default for LayoutSettings {
             panes: Vec::new(),
             focus: 0,
             sidebar_open: true,
+            sizes: Vec::new(),
+            rows: Vec::new(),
+            heights: Vec::new(),
         }
     }
 }
@@ -425,6 +441,38 @@ impl Settings {
                 ));
             }
         }
+        let rows_ok = l.rows.is_empty()
+            || (l.rows.iter().all(|&n| n > 0)
+                && l.rows.iter().map(|&n| n as usize).sum::<usize>() == l.panes.len());
+        if !rows_ok {
+            return Err(FieldError::new(
+                "layout.rows",
+                "invalid_rows",
+                "panes per column, adding up to the number of panes",
+            ));
+        }
+        let columns = if l.rows.is_empty() {
+            l.panes.len()
+        } else {
+            l.rows.len()
+        };
+        let weights_ok = |list: &[u32], len: usize| {
+            list.is_empty() || (list.len() == len && list.iter().all(|&n| n > 0 && n <= 10_000))
+        };
+        if !weights_ok(&l.sizes, columns) {
+            return Err(FieldError::new(
+                "layout.sizes",
+                "invalid_sizes",
+                "one width from 1 to 10000 per column, or none",
+            ));
+        }
+        if !weights_ok(&l.heights, l.panes.len()) {
+            return Err(FieldError::new(
+                "layout.heights",
+                "invalid_heights",
+                "one height from 1 to 10000 per pane, or none",
+            ));
+        }
         if l.focus as usize >= l.panes.len().max(1) {
             return Err(FieldError::new(
                 "layout.focus",
@@ -687,7 +735,7 @@ mod tests {
                 "language": "system", "theme": "system", "launchAtLogin": false,
                 "defaultView": "split", "trayIcon": "faceAndPercent", "clock": "24h",
                 "providers": { "codex": true, "claude": true, "antigravity": true },
-                "credentialVault": true,
+                "credentialVault": true, "autoDelegate": true,
                 "sessions": {
                     "extraClaudeRoots": [], "extraCodexRoots": [], "claudePath": null, "codexPath": null,
                     "staleMinutes": 30, "doneHideMinutes": 30, "boardHours": 24,
@@ -744,6 +792,37 @@ mod tests {
         assert!(reset.layout.panes.is_empty());
         // An empty patch changes nothing.
         assert_eq!(apply_patch(&patched, &json!({})).unwrap(), patched);
+    }
+
+    #[test]
+    fn layout_sizes_follow_the_panes() {
+        let base = Settings::default();
+        let two =
+            json!([ { "provider": "claude", "id": "a" }, { "provider": "codex", "id": "b" } ]);
+        let ok = apply_patch(
+            &base,
+            &json!({ "layout": { "panes": two, "sizes": [7000, 3000] } }),
+        )
+        .unwrap();
+        assert_eq!(ok.layout.sizes, vec![7000, 3000]);
+        let cleared = apply_patch(&ok, &json!({ "layout": { "sizes": [] } })).unwrap();
+        assert!(cleared.layout.sizes.is_empty());
+        let err = apply_patch(&ok, &json!({ "layout": { "sizes": [10000] } })).unwrap_err();
+        assert_eq!(err.field, "layout.sizes");
+        let err = apply_patch(&ok, &json!({ "layout": { "sizes": [0, 10000] } })).unwrap_err();
+        assert_eq!(err.field, "layout.sizes");
+        // One column of two stacked panes: one width (or none), two heights.
+        let stacked = apply_patch(
+            &ok,
+            &json!({ "layout": { "rows": [2], "sizes": [], "heights": [6000, 4000] } }),
+        )
+        .unwrap();
+        assert_eq!(
+            (stacked.layout.rows.clone(), stacked.layout.heights.clone()),
+            (vec![2], vec![6000, 4000])
+        );
+        let err = apply_patch(&ok, &json!({ "layout": { "rows": [3] } })).unwrap_err();
+        assert_eq!(err.field, "layout.rows");
     }
 
     #[test]

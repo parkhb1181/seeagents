@@ -1,10 +1,13 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
-import { ChevronDown, FileDiff, Plus, SquareTerminal, X } from 'lucide-react';
+import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
+import { ArrowUp, ChevronDown, FileDiff, Plus, Square, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
 import { api } from '../api';
 import { useT, type TKey } from '../i18n';
-import { fmtDuration, fmtPercent, quotaLevel } from '../lib/format';
+import { fmtDuration } from '../lib/format';
 import { folderOf, sessionKey } from '../lib/status';
-import type { BoardSession, PaneRef } from '../types';
+import { useSessionMeta } from '../state/app';
+import { QuotaRing } from './QuotaRing';
+import { ModelCard } from './ModelCard';
+import type { BoardSession, ModelsResp, QuotaWindow, PaneRef, ShellResp, SlashCommand } from '../types';
 import { Menu } from './Menu';
 import { SubagentDock } from './Subagents';
 import { Transcript, useSessionEvents } from './Transcript';
@@ -13,10 +16,14 @@ import { RichText, StateCard, StatusDot } from './ui';
 export interface PaneAccount {
   name: string;
   five: number | null;
+  /** Plan name (e.g. "Max") for the quota card header. */
+  plan?: string | null;
+  /** 5-hour and weekly windows, for the quota card. */
+  windows?: QuotaWindow[];
 }
 
 /** Where a dragged session lands: over the whole pane, or as a new pane on its left/right. */
-export type DropZone = 'replace' | 'left' | 'right';
+export type DropZone = 'replace' | 'left' | 'right' | 'top' | 'bottom';
 
 /** Share of the pane width, at each edge, that means "split" rather than "open here". */
 const EDGE = 0.25;
@@ -36,10 +43,19 @@ export function DropTarget({
   onHover: (zone: DropZone | null) => void;
 }) {
   const { t } = useT();
-  const pick = (e: { clientX: number; currentTarget: HTMLElement }) => {
+  const pick = (e: { clientX: number; clientY: number; currentTarget: HTMLElement }) => {
     const r = e.currentTarget.getBoundingClientRect();
     const fx = r.width > 0 ? (e.clientX - r.left) / r.width : 0.5;
-    const zone: DropZone = canSplit && fx < EDGE ? 'left' : canSplit && fx > 1 - EDGE ? 'right' : 'replace';
+    const fy = r.height > 0 ? (e.clientY - r.top) / r.height : 0.5;
+    // The nearest edge within the outer quarter splits; the middle replaces.
+    const edges: [DropZone, number][] = [
+      ['left', fx],
+      ['right', 1 - fx],
+      ['top', fy],
+      ['bottom', 1 - fy],
+    ];
+    const [near, dist] = edges.reduce((a, b) => (b[1] < a[1] ? b : a));
+    const zone: DropZone = canSplit && dist < EDGE ? near : 'replace';
     if (zone !== hover) onHover(zone);
   };
   return (
@@ -75,6 +91,50 @@ function writerLabelKey(app: string | null | undefined): TKey | null {
   return null;
 }
 
+let modelsCache: Promise<ModelsResp> | null = null;
+function useModels(): ModelsResp | null {
+  const [models, setModels] = useState<ModelsResp | null>(null);
+  useEffect(() => {
+    modelsCache ??= api.getModels();
+    let live = true;
+    modelsCache.then(
+      (m) => live && setModels(m),
+      () => {
+        modelsCache = null;
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
+  return models;
+}
+
+/** One `!command` run, kept above the composer and sent along with the next message. */
+interface ShellRun {
+  id: number;
+  command: string;
+  result: ShellResp | null;
+  error: string | null;
+}
+
+/** The shell runs, written the way Claude Code adds `!` commands to a conversation. */
+function shellContext(runs: ShellRun[]): string {
+  return runs
+    .filter((r) => r.result)
+    .map((r) => {
+      const res = r.result as ShellResp;
+      const parts = [`<bash-input>${r.command}</bash-input>`];
+      if (res.stdout.trim()) parts.push(`<bash-stdout>${res.stdout.trimEnd()}</bash-stdout>`);
+      if (res.stderr.trim()) parts.push(`<bash-stderr>${res.stderr.trimEnd()}</bash-stderr>`);
+      if (res.exit_code !== 0) parts.push(`(exit code ${res.exit_code ?? 'none'})`);
+      return parts.join('\n');
+    })
+    .join('\n\n');
+}
+
+let shellSeq = 0;
+
 function Composer({
   session,
   account,
@@ -92,17 +152,36 @@ function Composer({
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
+  const [runs, setRuns] = useState<ShellRun[]>([]);
+  const [cardOpen, setCardOpen] = useState(0);
+  const [commands, setCommands] = useState<SlashCommand[] | null>(null);
+  const [slashAt, setSlashAt] = useState(0);
   const input = useRef<HTMLTextAreaElement>(null);
   const key = sessionKey(session);
   const goWindow = useFocusWindow(session, setNotice);
+  const models = useModels();
+  const { meta, update } = useSessionMeta();
+  const m = meta[key] ?? {};
 
   const managed = session.managed ?? (activeRun || sentFromHere.has(key));
   const needs = session.status === 'needs';
-  // Another process is writing this transcript: sending from here would fork the conversation.
+  // Another program has the session open: messages go to it (Codex queue, or pasted
+  // into the Claude window) unless the user chose to branch off here.
   const external = session.writer === 'alive' && !managed;
-  const locked = external || needs;
+  const [forkNext, setForkNext] = useState(false);
+  const live = external && !forkNext;
+  // Only a permission prompt blocks typing: it can only be answered in its own window.
+  const locked = needs;
   const appKey = writerLabelKey(session.writer_app);
   const app = appKey ? t(appKey) : (session.writer_app as string);
+
+  const bash = text.startsWith('!');
+  const slashQuery = !bash && /^\/\S*$/.test(text) ? text.slice(1).toLowerCase() : null;
+
+  // Models and efforts this agent offers; the chosen one, else what the session last used.
+  const list = models ? models[session.provider] : null;
+  const model = m.model || session.model || list?.default_model || '';
+  const effort = m.effort || session.effort || list?.default_effort || '';
 
   useEffect(() => {
     const el = input.current;
@@ -111,20 +190,68 @@ function Composer({
     el.style.height = `${Math.min(el.scrollHeight, 132)}px`;
   }, [text]);
 
+  // The `/` list: fetched once per agent and folder when `/` is first typed.
+  const wantCommands = slashQuery !== null;
+  useEffect(() => {
+    if (!wantCommands || commands) return;
+    api.getCommands(session.provider, session.cwd).then(setCommands, () => setCommands([]));
+  }, [wantCommands, commands, session.provider, session.cwd]);
+  const shown = slashQuery === null || !commands ? [] : commands.filter((c) => c.name.toLowerCase().includes(slashQuery)).slice(0, 50);
+  useEffect(() => setSlashAt(0), [slashQuery]);
+
   const fail = (e: unknown) =>
     setNotice({ tone: 'error', text: t('composer.sendError', { msg: e instanceof Error ? e.message : String(e) }) });
 
+  const runShell = (command: string) => {
+    const id = ++shellSeq;
+    setRuns((r) => [...r, { id, command, result: null, error: null }]);
+    setText('');
+    api.runShell(session.cwd, command).then(
+      (result) => setRuns((r) => r.map((x) => (x.id === id ? { ...x, result } : x))),
+      (e: unknown) => setRuns((r) => r.map((x) => (x.id === id ? { ...x, error: e instanceof Error ? e.message : String(e) } : x))),
+    );
+  };
+
+  /** What goes to the agent: shell output first (if any), then the typed text. */
+  const withContext = (prompt: string) => {
+    const ctx = shellContext(runs);
+    return ctx ? `${ctx}\n\n${prompt}` : prompt;
+  };
+  const choice = { model: m.model || undefined, effort: m.effort || undefined, fast: m.fast || undefined };
+
   const send = () => {
-    const prompt = text.trim();
-    if (!prompt || busy || locked) return;
+    const raw = text.trim();
+    if (!raw || busy || locked) return;
+    if (bash) {
+      const command = raw.slice(1).trim();
+      if (command) runShell(command);
+      return;
+    }
     setBusy(true);
     setNotice(null);
     api
-      .sendPrompt({ provider: session.provider, session_id: session.id, cwd: session.cwd, prompt })
+      .sendPrompt({
+        provider: session.provider,
+        session_id: session.id,
+        cwd: session.cwd,
+        prompt: withContext(raw),
+        ...choice,
+        ...(live ? { route: 'live' as const } : {}),
+      })
       .then((r) => {
-        sentFromHere.add(key);
+        if (!live) sentFromHere.add(key);
         setText('');
-        setNotice({ tone: 'ok', text: r.mode === 'native_cli_queued' ? t('composer.queued') : t('composer.sent') });
+        setRuns([]);
+        setForkNext(false);
+        const done =
+          r.mode === 'live_queued'
+            ? t('composer.liveQueued')
+            : r.mode === 'live_pasted'
+              ? t('composer.livePasted', { app })
+              : r.mode === 'native_cli_queued'
+                ? t('composer.queued')
+                : t('composer.sent');
+        setNotice({ tone: 'ok', text: done });
         onSent();
       }, fail)
       .finally(() => setBusy(false));
@@ -132,7 +259,7 @@ function Composer({
 
   const startNew = () => {
     const prompt = text.trim();
-    if (!prompt) {
+    if (!prompt || bash) {
       setNotice({ tone: 'ok', text: t('composer.newHint') });
       input.current?.focus();
       return;
@@ -140,9 +267,10 @@ function Composer({
     if (busy) return;
     setBusy(true);
     api
-      .newSession({ provider: session.provider, cwd: session.cwd, prompt })
+      .newSession({ provider: session.provider, cwd: session.cwd, prompt: withContext(prompt), ...choice })
       .then(() => {
         setText('');
+        setRuns([]);
         setNotice({ tone: 'ok', text: t('composer.newStarted') });
       }, fail)
       .finally(() => setBusy(false));
@@ -155,7 +283,42 @@ function Composer({
     );
   };
 
+  const pick = (c: SlashCommand) => {
+    if (c.kind === 'app') {
+      setText('');
+      if (c.name === 'model' || c.name === 'effort') setCardOpen((n) => n + 1);
+      else if (c.name === 'new') startNew();
+      else if (c.name === 'stop') stop();
+      return;
+    }
+    setText(c.insert);
+    input.current?.focus();
+  };
+
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (shown.length > 0) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const step = e.key === 'ArrowDown' ? 1 : -1;
+        setSlashAt((i) => (i + step + shown.length) % shown.length);
+        return;
+      }
+      if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.nativeEvent.isComposing) {
+        e.preventDefault();
+        pick(shown[Math.min(slashAt, shown.length - 1)]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setText('');
+        return;
+      }
+    }
+    if (bash && e.key === 'Backspace' && text === '!') {
+      e.preventDefault();
+      setText('');
+      return;
+    }
     // Never send while an IME composition (Korean/Japanese/Chinese) is in progress.
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
@@ -163,7 +326,8 @@ function Composer({
     }
   };
 
-  const level = quotaLevel(account?.five);
+  const scopeLabel = (c: SlashCommand) =>
+    c.scope === 'project' ? t('composer.scopeProject') : c.scope === 'user' ? t('composer.scopeUser') : t('composer.scopeApp');
   return (
     <div className="composer">
       {needs && (
@@ -178,56 +342,129 @@ function Composer({
           )}
           <div className="needs-foot">
             <span>{t('composer.needsHelp')}</span>
-            <button type="button" className="btn btn-primary" onClick={goWindow}>
-              {t('composer.goWindow')}
+            <button type="button" className="icon-btn icon-act" aria-label={t('composer.goWindow')} title={t('composer.goWindow')} onClick={goWindow}>
+              <SquareArrowOutUpRight size={18} aria-hidden="true" />
             </button>
           </div>
         </div>
       )}
       {external && !needs && (
         <div className="external-card">
-          <span>{t('composer.external', { app })}</span>
-          <button type="button" className="btn btn-primary" onClick={goWindow}>
-            {t('composer.goWindow')}
+          <span>{forkNext ? t('composer.forkOn') : t('composer.liveTo', { app })}</span>
+          <button type="button" className="link-btn small" onClick={() => setForkNext((v) => !v)}>
+            {forkNext ? t('composer.forkCancel') : t('composer.forkInstead')}
+          </button>
+          <button type="button" className="icon-btn icon-act" aria-label={t('composer.goWindow')} title={t('composer.goWindow')} onClick={goWindow}>
+            <SquareArrowOutUpRight size={18} aria-hidden="true" />
           </button>
         </div>
       )}
-      <div className={`composer-box${locked ? ' locked' : ''}`}>
+      {runs.length > 0 && (
+        <div className="shell-runs" aria-label={t('composer.shellAttached')}>
+          {runs.map((r) => (
+            <div key={r.id} className="shell-run">
+              <div className="shell-run-head">
+                <code>$ {r.command}</code>
+                <span className="muted small">
+                  {r.error
+                    ? r.error
+                    : !r.result
+                      ? t('composer.shellRunning')
+                      : r.result.timed_out
+                        ? t('composer.shellTimeout')
+                        : r.result.exit_code !== 0
+                          ? t('composer.shellExit', { code: r.result.exit_code ?? '?' })
+                          : ''}
+                </span>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label={t('composer.shellDiscard')}
+                  title={t('composer.shellDiscard')}
+                  onClick={() => setRuns((x) => x.filter((y) => y.id !== r.id))}
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+              {r.result && (r.result.stdout || r.result.stderr) && (
+                <pre className="shell-out">
+                  {r.result.stdout}
+                  {r.result.stderr && <span className="shell-err">{r.result.stderr}</span>}
+                </pre>
+              )}
+            </div>
+          ))}
+          <p className="muted small">{t('composer.shellAttached')}</p>
+        </div>
+      )}
+      <div className={`composer-box${locked ? ' locked' : ''}${bash ? ' bash' : ''}`}>
+        {shown.length > 0 && (
+          <ul className="slash-list" role="listbox" aria-label="/">
+            {shown.map((c, i) => (
+              <li key={`${c.kind}:${c.name}`} role="option" aria-selected={i === slashAt}>
+                <button
+                  type="button"
+                  className={i === slashAt ? 'active' : undefined}
+                  onMouseEnter={() => setSlashAt(i)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => pick(c)}
+                >
+                  <span className="slash-name">{c.name}</span>
+                  <span className="slash-desc">
+                    {c.kind === 'app' ? t(`composer.slashApp.${c.name}` as TKey) : c.description}
+                  </span>
+                  <span className="slash-scope">{scopeLabel(c)}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {slashQuery !== null && commands && shown.length === 0 && <p className="slash-empty muted small">{t('composer.slashEmpty')}</p>}
         <button type="button" className="icon-btn" aria-label={t('composer.new')} title={t('composer.new')} onClick={startNew} disabled={busy}>
           <Plus size={16} aria-hidden="true" />
         </button>
         <textarea
           ref={input}
           rows={1}
-          value={text}
+          value={bash ? text.slice(1) : text}
           disabled={locked}
           aria-label={t('composer.label', { title })}
-          placeholder={locked ? t('composer.phLocked') : session.status === 'running' ? t('composer.phQueue') : t('composer.phIdle')}
-          onChange={(e) => setText(e.target.value)}
+          placeholder={
+            bash ? t('composer.phBash') : locked ? t('composer.phLocked') : session.status === 'running' ? t('composer.phQueue') : t('composer.phIdle')
+          }
+          onChange={(e) => setText(bash ? `!${e.target.value}` : e.target.value)}
           onKeyDown={onKeyDown}
         />
-        <button type="button" className="btn btn-primary btn-send" disabled={locked || busy || !text.trim()} onClick={send}>
-          {t('composer.send')}
+        {bash && <span className="bash-badge">bash</span>}
+        <button
+          type="button"
+          className="icon-btn icon-act btn-send"
+          aria-label={t('composer.send')}
+          title={t('composer.send')}
+          disabled={locked || busy || !text.trim() || text.trim() === '!'}
+          onClick={send}
+        >
+          <ArrowUp size={18} aria-hidden="true" />
         </button>
       </div>
       <div className="composer-foot">
-        {session.model && <span>{session.model}</span>}
-        {session.effort && <span>{session.effort}</span>}
+        {list && (
+          <ModelCard
+            list={list}
+            current={{ model, effort, fast: m.fast ?? '' }}
+            chosen={{ model: m.model ?? '', effort: m.effort ?? '', fast: m.fast ?? '' }}
+            onChange={(next) => update(key, next)}
+            onReset={() => update(key, { model: '', effort: '', fast: '' })}
+            openSignal={cardOpen}
+          />
+        )}
         {managed && session.status === 'running' && (
-          <button type="button" className="link-btn" onClick={stop}>
-            {t('composer.stop')}
+          <button type="button" className="icon-btn icon-stop" aria-label={t('composer.stop')} title={t('composer.stop')} onClick={stop}>
+            <Square size={14} aria-hidden="true" />
           </button>
         )}
         <span className="grow" />
-        {account && (
-          <span className={`lv-${level}`}>
-            {account.name} · {t('acct.fiveShort')}{' '}
-            <b>
-              {level === 'critical' ? '▲ ' : level === 'low' ? '◆ ' : ''}
-              {fmtPercent(account.five)}
-            </b>
-          </span>
-        )}
+        {account && <QuotaRing account={account} />}
       </div>
       <p className={`composer-notice${notice?.tone === 'error' ? ' inline-error' : ''}`} role="status" aria-live="polite">
         {notice?.text}
@@ -251,6 +488,7 @@ export function Pane({
   onFocus,
   onClose,
   onSwitch,
+  style,
 }: {
   paneRef: PaneRef;
   session: BoardSession | undefined;
@@ -267,6 +505,8 @@ export function Pane({
   onFocus: () => void;
   onClose: () => void;
   onSwitch: (ref: PaneRef) => void;
+  /** Width weight set by the splitters. */
+  style?: CSSProperties;
 }) {
   const { t, lang } = useT();
   const [menu, setMenu] = useState(false);
@@ -296,6 +536,7 @@ export function Pane({
       aria-label={t('pane.label', { n })}
       aria-current={focused && count > 1 ? 'true' : undefined}
       data-pane={index}
+      style={style}
       tabIndex={-1}
       onMouseDownCapture={focused ? undefined : onFocus}
       onFocusCapture={focused ? undefined : onFocus}
@@ -312,7 +553,7 @@ export function Pane({
             title={title}
             onClick={() => setMenu((v) => !v)}
           >
-            {session && <StatusDot status={session.status} />}
+            {session && <StatusDot status={session.status} researching={session.researching} />}
             <span className="pane-title-text">{title}</span>
             {session && <span className="sr-only">{t(`status.${session.status}`)}</span>}
             <ChevronDown size={14} aria-hidden="true" />

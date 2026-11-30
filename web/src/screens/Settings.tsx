@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { X } from 'lucide-react';
 import { api } from '../api';
 import { AddAccountDialog } from '../components/AccountDialogs';
 import { Mark, Switch } from '../components/ui';
@@ -208,6 +209,7 @@ export function Settings() {
         { kind: 'toggle', label: 'Google Antigravity', desc: connected('antigravity'), value: s.providers.antigravity, set: (v) => patch({ providers: { antigravity: v } }) },
         { kind: 'button', label: t('acct.add'), desc: t('set.addDesc'), action: `+ ${t('acct.add')}`, primary: true, onClick: () => setAdding(true) },
         { kind: 'toggle', label: t('set.vault'), desc: t('set.vaultDesc'), value: s.credentialVault, set: (v) => patch({ credentialVault: v }) },
+        { kind: 'toggle', label: t('set.delegate'), desc: t('set.delegateDesc'), value: s.autoDelegate, set: (v) => patch({ autoDelegate: v }) },
         {
           kind: 'select',
           label: t('set.quotaRefresh'),
@@ -340,8 +342,8 @@ export function Settings() {
           <Mark size={22} />
           <span className="settings-title">{t('nav.settings')}</span>
           <span className="grow" />
-          <a href="#/" className="btn btn-small">
-            {t('common.close')}
+          <a href="#/" className="icon-btn" aria-label={t('common.close')} title={t('common.close')}>
+            <X size={16} aria-hidden="true" />
           </a>
         </div>
         <input className="input" type="search" placeholder={t('set.search')} aria-label={t('set.search')} value={query} onChange={(e) => setQuery(e.target.value)} />

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Pencil, Plus, RefreshCw } from 'lucide-react';
 import { api } from '../api';
 import { AddAccountDialog, EditAccountDialog } from '../components/AccountDialogs';
 import { QuotaBar, Skeleton, StateCard } from '../components/ui';
@@ -94,11 +95,11 @@ function AccountCard({ account, onEdit }: { account: PublicAccount; onEdit: () =
       <footer className="account-foot">
         <span className="muted small">{t('acct.synced', { when: fmtRelative(account.last_synced_at, lang) })}</span>
         <span className="grow" />
-        <button type="button" className="btn btn-small" disabled={busy} onClick={refresh}>
-          {busy ? t('common.loading') : t('acct.refresh')}
+        <button type="button" className="icon-btn" aria-label={t('acct.refresh')} title={t('acct.refresh')} disabled={busy} onClick={refresh}>
+          <RefreshCw size={15} aria-hidden="true" className={busy ? 'spin' : undefined} />
         </button>
-        <button type="button" className="btn btn-small" onClick={onEdit}>
-          {t('acct.edit')}
+        <button type="button" className="icon-btn" aria-label={t('acct.edit')} title={t('acct.edit')} onClick={onEdit}>
+          <Pencil size={15} aria-hidden="true" />
         </button>
       </footer>
     </article>
@@ -158,11 +159,11 @@ export function Accounts() {
             </p>
           </div>
           <div className="btn-row">
-            <button type="button" className="btn" disabled={syncing || !data} onClick={syncAll}>
-              {syncing ? t('common.loading') : t('acct.syncNow')}
+            <button type="button" className="icon-btn" aria-label={t('acct.syncNow')} title={t('acct.syncNow')} disabled={syncing || !data} onClick={syncAll}>
+              <RefreshCw size={17} aria-hidden="true" className={syncing ? 'spin' : undefined} />
             </button>
-            <button type="button" className="btn btn-primary" onClick={() => setAdding(true)}>
-              + {t('acct.add')}
+            <button type="button" className="icon-btn icon-act" aria-label={t('acct.add')} title={t('acct.add')} onClick={() => setAdding(true)}>
+              <Plus size={18} aria-hidden="true" />
             </button>
           </div>
         </header>
@@ -275,8 +276,8 @@ export function Accounts() {
                 </ul>
               )}
               {data.news.fetch_error && <p className="inline-error small">{t('common.failed', { msg: data.news.fetch_error })}</p>}
-              <button type="button" className="btn btn-small" disabled={newsBusy} onClick={refreshNews}>
-                {newsBusy ? t('common.loading') : t('acct.newsRefresh')}
+              <button type="button" className="icon-btn" aria-label={t('acct.newsRefresh')} title={t('acct.newsRefresh')} disabled={newsBusy} onClick={refreshNews}>
+                <RefreshCw size={15} aria-hidden="true" className={newsBusy ? 'spin' : undefined} />
               </button>
             </section>
           </div>

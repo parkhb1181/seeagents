@@ -44,8 +44,8 @@ Once `http://127.0.0.1:4747/api/health` returns `{"ok":true}`:
      -H "Content-Type: application/json" \
      -d '{"browser":"firefox"}'
    ```
-   - For **Codex** and **Antigravity**: browser callback completes automatically after the user approves.
-   - For **Claude**: ask the user to paste the `code#state` shown by Anthropic, then submit it:
+   - For **Codex**, **Antigravity** and **Claude**: the browser callback completes automatically after the user approves (Claude comes back to a one-off loopback port).
+   - Only if Claude's session reports `"workflow": "manual_code"` (no loopback port could be opened): ask the user to paste the `code#state` shown by Anthropic, then submit it:
      ```bash
      curl -s -X POST -H "X-SeeAgents: 1" "http://127.0.0.1:4747/api/oauth/sessions/$SID/code" \
        -H "Content-Type: application/json" \
@@ -88,6 +88,17 @@ Just like `ego-browser`, using a thin `SKILL.md` + local `seeagents` CLI gives i
    claude mcp add seeagents -- "$(pwd)/target/release/seeagents" --mcp
    ```
    Exposes `seeagents_cook_order`, `seeagents_status`, and `seeagents_refresh`.
+
+## Cross-model delegation (`seeagents delegate`)
+With `autoDelegate` on (the default) the app installs `skills/seeagents-delegate/SKILL.md` into
+`~/.claude/skills` and `~/.codex/skills`, so Claude Code and Codex hand reviews and independent
+subtasks to each other on their own:
+```bash
+seeagents delegate --cd "$PWD" "Review src/auth.rs for bugs. List real problems only."
+```
+`--to auto|codex|claude|agy`, `--write` (default read-only), `--fresh`, `--max-chars N`, `--json`.
+Only the capped final answer comes back; the sub-session is resumed per folder for 12 hours;
+a delegated agent cannot delegate again. Also exposed as the MCP tool `seeagents_delegate`.
 
 ## Local API rules
 - The API only answers on loopback and only to `Host: 127.0.0.1:<port>` / `localhost:<port>`.

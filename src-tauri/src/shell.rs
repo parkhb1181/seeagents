@@ -180,6 +180,35 @@ pub fn show_main(app: &AppHandle, hash: Option<&str>) {
     let _ = window.set_focus();
 }
 
+/// A window that shows one session (dragged out of the main window). Each gets its
+/// own label; its layout is never saved, so it cannot disturb the main window's.
+pub fn open_session_window(app: &AppHandle, session: &str, at: Option<(f64, f64)>) {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let shell = app.state::<Shell>();
+    let encoded: String = url::form_urlencoded::byte_serialize(session.as_bytes()).collect();
+    let Ok(url) = format!("{}/#/?solo={encoded}", shell.base_url()).parse::<Url>() else {
+        return;
+    };
+    let (width, height) = (900.0, 720.0);
+    let mut builder =
+        WebviewWindowBuilder::new(app, format!("session-{n}"), WebviewUrl::External(url))
+            .title("SeeAgents")
+            .inner_size(width, height)
+            .min_inner_size(520.0, 420.0);
+    builder = match at {
+        // Centre the top bar under the pointer, where the session was dropped.
+        Some((x, y)) => builder.position(x - width / 2.0, (y - 20.0).max(0.0)),
+        None => builder.center(),
+    };
+    match guard_navigation(builder, app, shell.port).build() {
+        Ok(window) => {
+            let _ = window.set_focus();
+        }
+        Err(error) => tracing::error!(%error, "could not open a session window"),
+    }
+}
+
 /// Open one session in the focused pane of the main window.
 pub fn open_session(app: &AppHandle, key: &str) {
     let encoded: String = url::form_urlencoded::byte_serialize(key.as_bytes()).collect();

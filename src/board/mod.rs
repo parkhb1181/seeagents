@@ -10,6 +10,7 @@
 // wired to a route yet; the redesigned UI decides what it needs in the next milestone.
 #![allow(dead_code)]
 
+pub mod history;
 pub mod process;
 pub mod redact;
 pub mod status;
@@ -78,6 +79,9 @@ pub struct Roots {
     /// More folders laid out like `~/.codex/sessions` (`sessions.extraCodexRoots`).
     pub extra_codex_sessions: Vec<PathBuf>,
     pub thresholds: Thresholds,
+    /// Sessions open in a pane (`provider:id`): listed whatever their age, never hidden
+    /// as old "done", so a past conversation can be read and continued.
+    pub keep: HashSet<String>,
 }
 
 /// A configured extra root may be the data folder itself or its parent
@@ -130,12 +134,34 @@ impl Roots {
         } else {
             roots.codex_sessions = None;
         }
+        roots.keep = settings
+            .layout
+            .panes
+            .iter()
+            .map(|p| format!("{}:{}", p.provider, p.id))
+            .collect();
         roots.thresholds = Thresholds {
             stale_seconds: f64::from(sessions.stale_minutes) * 60.0,
             done_visible_seconds: f64::from(sessions.done_hide_minutes) * 60.0,
             expire_seconds: f64::from(sessions.board_hours) * 3600.0,
         };
         roots
+    }
+
+    /// A pane holds this transcript (matched on the file name: Claude names it after
+    /// the session id, Codex rollouts end with the thread id).
+    fn kept(&self, kind: LogKind, path: &Path) -> bool {
+        if self.keep.is_empty() {
+            return false;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        self.keep.iter().any(|k| match (kind, k.split_once(':')) {
+            (LogKind::Claude, Some(("claude", id))) => stem == id,
+            (LogKind::Codex, Some(("codex", id))) => !id.is_empty() && stem.ends_with(id),
+            _ => false,
+        })
     }
 
     fn claude_dirs(&self) -> Vec<&Path> {
@@ -187,6 +213,8 @@ pub struct BoardSession {
     pub needs: Option<NeedsInfo>,
     /// One redacted line describing the last event.
     pub doing: String,
+    /// Working and the call in flight looks something up (magnifier in the UI).
+    pub researching: bool,
     /// Newest card lines (commands, results, edits, messages), redacted.
     pub events: Vec<EventLine>,
     pub started_at: Option<String>,
@@ -624,7 +652,9 @@ fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
         for (path, modified) in files {
             let activity =
                 subagents::newest_subagent_mtime(&path).map_or(modified, |sub| sub.max(modified));
-            if !fresh(activity) || !seen.insert(path.clone()) {
+            if !(fresh(activity) || roots.kept(LogKind::Claude, &path))
+                || !seen.insert(path.clone())
+            {
                 continue;
             }
             if let Some(parsed) = parse_session(LogKind::Claude, &path) {
@@ -641,7 +671,8 @@ fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
         let mut files = Vec::new();
         jsonl_files(root, 5, &mut files);
         for (path, modified) in files {
-            if !fresh(modified) || !seen.insert(path.clone()) {
+            if !(fresh(modified) || roots.kept(LogKind::Codex, &path)) || !seen.insert(path.clone())
+            {
                 continue;
             }
             if let Some(parsed) = parse_session(LogKind::Codex, &path) {
@@ -725,6 +756,7 @@ fn codex_subagent_summary(
         tool_calls: stats.tool_calls,
         tokens: stats.usage(LogKind::Codex),
         now_doing: doing_line(&feed(&parsed.events, 1)),
+        researching: status == Status::Running && parsed.tail.researching,
     }
 }
 
@@ -842,6 +874,7 @@ pub fn build_board_from(
         if status == Status::Done
             && age > roots.thresholds.done_visible_seconds
             && !include_old_done
+            && !roots.kept(candidate.kind, &candidate.path)
         {
             hidden_done += 1;
             continue;
@@ -878,6 +911,7 @@ pub fn build_board_from(
             reported_status,
             needs,
             doing: doing_line(&lines),
+            researching: status == Status::Running && parsed.tail.researching,
             events: lines,
             started_at: started.map(iso),
             updated_at: iso(candidate.activity),
@@ -967,6 +1001,7 @@ pub fn clear_caches() {
         guard.clear();
     }
     subagents::clear_cache();
+    history::clear_cache();
 }
 
 /// Who owns a session right now, for `POST /api/sessions/focus`.
@@ -1216,6 +1251,65 @@ fn session_file(roots: &Roots, provider: &str, session_id: &str) -> Option<(LogK
         }
         _ => None,
     }
+}
+
+/// Move a session's transcript (and its subagent folder, for Claude) to the OS
+/// Trash, where it can still be restored. Nothing is deleted outright.
+pub fn trash_session_from(
+    roots: &Roots,
+    provider: &str,
+    session_id: &str,
+    trash: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let (_, path) = session_file(roots, provider, session_id).ok_or("session not found")?;
+    std::fs::create_dir_all(trash).map_err(|e| e.to_string())?;
+    let mut moved = Vec::new();
+    let mut targets = vec![path.clone()];
+    // Claude keeps subagent transcripts in `<project>/<sessionId>/`.
+    let sibling = path.with_extension("");
+    if provider == "claude" && sibling.is_dir() {
+        targets.push(sibling);
+    }
+    for src in targets {
+        let name = src
+            .file_name()
+            .ok_or("bad path")?
+            .to_string_lossy()
+            .into_owned();
+        let mut dest = trash.join(&name);
+        let mut n = 1;
+        while dest.exists() {
+            dest = trash.join(format!("{name}.{n}"));
+            n += 1;
+        }
+        std::fs::rename(&src, &dest).map_err(|e| format!("could not move to Trash: {e}"))?;
+        moved.push(dest);
+    }
+    clear_caches();
+    Ok(moved)
+}
+
+fn trash_dir() -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    if cfg!(target_os = "macos") {
+        Some(home.join(".Trash"))
+    } else if cfg!(target_os = "linux") {
+        Some(dirs::data_dir()?.join("Trash/files"))
+    } else {
+        None
+    }
+}
+
+/// `POST /api/sessions/trash`
+pub fn trash_session(provider: &str, session_id: &str) -> Result<Vec<PathBuf>, String> {
+    let settings = crate::settings::current();
+    let trash = trash_dir().ok_or("no Trash folder on this system")?;
+    trash_session_from(
+        &Roots::from_settings(&settings),
+        provider,
+        session_id,
+        &trash,
+    )
 }
 
 /// A page of redacted events of one session, from explicit roots. `before` is the
@@ -1545,6 +1639,23 @@ mod tests {
     }
 
     #[test]
+    fn trash_moves_the_transcript_and_its_subagents() {
+        let (base, roots) = temp_roots("trash");
+        let claude = roots.claude_projects.clone().unwrap();
+        write(&claude.join("p/gone.jsonl"), &claude_rows("gone", ""), 10);
+        std::fs::create_dir_all(claude.join("p/gone/subagents")).unwrap();
+        let trash = base.join("Trash");
+        let moved = trash_session_from(&roots, "claude", "gone", &trash).unwrap();
+        assert_eq!(moved.len(), 2);
+        assert!(!claude.join("p/gone.jsonl").exists());
+        assert!(trash.join("gone.jsonl").is_file());
+        assert!(trash.join("gone").is_dir());
+        assert!(trash_session_from(&roots, "claude", "gone", &trash).is_err());
+        assert!(trash_session_from(&roots, "claude", "../x", &trash).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn settings_drive_roots_and_thresholds() {
         let (base, mut roots) = temp_roots("settings");
         let claude = roots.claude_projects.clone().unwrap();
@@ -1602,6 +1713,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["finished"]
         );
+
+        // A session open in a pane stays listed (and visible) however old it is.
+        roots.keep.insert("claude:open".into());
+        let board = build_board_from(&roots, now, &snapshot, false);
+        let mut ids: Vec<&str> = all(&board).iter().map(|s| s.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["open"]);
+        roots.keep.clear();
 
         // Extra roots are scanned too, and listing the main root twice changes nothing.
         roots.thresholds = Thresholds::default();

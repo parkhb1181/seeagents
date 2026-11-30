@@ -53,6 +53,7 @@ export interface SubagentSummary {
   tool_calls: number;
   tokens: TokenUsage;
   now_doing: string;
+  researching?: boolean;
 }
 
 export interface BoardSession {
@@ -67,6 +68,8 @@ export interface BoardSession {
   writer: WriterState;
   reported_status: string | null;
   doing: string;
+  /** Working and the call in flight looks something up. */
+  researching?: boolean;
   events: EventLine[];
   started_at: string | null;
   updated_at: string;
@@ -132,6 +135,12 @@ export interface LayoutState {
   panes: PaneRef[];
   focus: number;
   sidebarOpen: boolean;
+  /** Column width weights (one per column, adding up to 10000). Absent: equal widths. */
+  sizes?: number[];
+  /** Panes per column, left to right (panes are listed column by column). Absent: one each. */
+  rows?: number[];
+  /** Height weights, one per pane, adding up to 10000 within each column. Absent: equal. */
+  heights?: number[];
 }
 
 export type QuotaRefresh = 'adaptive' | 60 | 120 | 300 | 900 | 1800;
@@ -145,6 +154,12 @@ export interface Settings {
   clock: '24h' | '12h';
   providers: { codex: boolean; claude: boolean; antigravity: boolean };
   credentialVault: boolean;
+  /** Let Claude Code and Codex hand work to each other (installs the delegate skill). */
+  autoDelegate: boolean;
+  /** Per-session choices made in this app (`provider:id` → meta). Only kept here, never written to transcripts. */
+  sessionMeta?: Record<string, SessionMeta>;
+  /** Finishes before this time count as already seen (set on first run, so old sessions start grey). */
+  seenBaseline?: string;
   sessions: {
     extraClaudeRoots: string[];
     extraCodexRoots: string[];
@@ -186,4 +201,75 @@ export interface Meta {
 export interface FocusResp {
   ok: boolean;
   method: string;
+}
+
+/** `GET /api/history`: a past session found on this computer (any age). */
+export interface HistoryItem {
+  provider: BoardProvider;
+  id: string;
+  title: string;
+  cwd: string;
+  folder: string | null;
+  updated_at: string;
+}
+
+export interface HistoryPage {
+  items: HistoryItem[];
+  total: number;
+}
+
+/** What the user set on a session in SeeAgents (right-click menu). */
+export interface SessionMeta {
+  /** Name shown instead of the first request. Empty = none. */
+  title?: string;
+  pinned?: boolean;
+  unread?: boolean;
+  archived?: boolean;
+  /** When the user last looked at it (RFC 3339). A finish after this shows blue. */
+  seenAt?: string;
+  /** Model and effort chosen in the composer for the next messages. */
+  model?: string;
+  effort?: string;
+  /** Fast mode tier id (Claude `fast`, Codex `priority` / `ultrafast`); empty = off. */
+  fast?: string;
+}
+
+export interface FastTier {
+  id: string;
+  name: string;
+  description: string;
+}
+export interface ModelChoice {
+  id: string;
+  label: string;
+  efforts: string[];
+  fast: FastTier[];
+}
+export interface ProviderModels {
+  models: ModelChoice[];
+  efforts: string[];
+  fast: FastTier[];
+  default_model: string | null;
+  default_effort: string | null;
+}
+export interface ModelsResp {
+  claude: ProviderModels;
+  codex: ProviderModels;
+}
+/** `GET /api/commands`: what `/` offers in the composer. */
+export interface SlashCommand {
+  name: string;
+  description: string;
+  kind: 'app' | 'command' | 'skill' | 'prompt';
+  scope: 'app' | 'user' | 'project';
+  insert: string;
+}
+/** `POST /api/sessions/shell`: the composer's `!command` mode. */
+export interface ShellResp {
+  exit_code: number | null;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  timed_out: boolean;
+  cwd: string;
 }

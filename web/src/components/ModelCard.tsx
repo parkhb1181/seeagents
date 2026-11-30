@@ -1,0 +1,217 @@
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import type { TFn } from '../i18n';
+import { ChevronLeft, ChevronRight, RotateCcw, Zap } from 'lucide-react';
+import { useT, type TKey } from '../i18n';
+import type { FastTier, ProviderModels } from '../types';
+
+/** Short name for a fast tier: Claude `fast` / Codex `priority` = fast, `ultrafast` = ultra fast. */
+function fastName(t: TFn, tier: FastTier | undefined): string {
+  if (!tier) return t('composer.fastOff');
+  if (/ultra/i.test(tier.id) || /ultra/i.test(tier.name)) return t('composer.fastUltra');
+  return t('composer.fast');
+}
+
+export interface ModelPick {
+  model: string;
+  effort: string;
+  fast: string;
+}
+
+/**
+ * Model, effort and fast mode on one card. The effort is a thin bar you drag (or move
+ * with the arrow keys); the model opens a list; the bolt cycles off → fast tiers.
+ */
+export function ModelCard({
+  list,
+  current,
+  chosen,
+  onChange,
+  onReset,
+  openSignal = 0,
+}: {
+  list: ProviderModels;
+  /** What will be used: chosen values, else the session's, else the CLI default. */
+  current: ModelPick;
+  /** Only what the user picked here (empty = not chosen). */
+  chosen: ModelPick;
+  onChange: (next: Partial<ModelPick>) => void;
+  onReset: () => void;
+  /** Bumped by `/model` and `/effort` to open the card. */
+  openSignal?: number;
+}) {
+  const { t } = useT();
+  const [open, setOpen] = useState(false);
+  const [view, setView] = useState<'main' | 'models'>('main');
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (openSignal > 0) {
+      setOpen(true);
+      setView('main');
+    }
+  }, [openSignal]);
+
+  const model = list.models.find((m) => m.id === current.model);
+  const efforts = model?.efforts.length ? model.efforts : list.efforts;
+  const tiers: FastTier[] = model?.fast.length ? model.fast : list.fast;
+  const at = Math.max(0, efforts.indexOf(current.effort));
+  const tier = tiers.find((x) => x.id === current.fast);
+  const effortName = (e: string) => (e ? t(`composer.effortLevels.${e}` as TKey) || e : t('composer.modelDefault'));
+  const modelName = model?.label ?? (current.model || t('composer.modelDefault'));
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (!ref.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', onDown, true);
+    document.addEventListener('keydown', onKey, true);
+    return () => {
+      document.removeEventListener('mousedown', onDown, true);
+      document.removeEventListener('keydown', onKey, true);
+    };
+  }, [open]);
+
+  const cycleFast = () => {
+    const i = tiers.findIndex((x) => x.id === current.fast);
+    const next = i + 1 < tiers.length ? tiers[i + 1].id : '';
+    onChange({ fast: next });
+  };
+  // The handle follows the pointer smoothly (fine steps); the effort snaps to the
+  // nearest level as it passes, and the handle glides onto it when released.
+  const last = Math.max(1, efforts.length - 1);
+  const [pos, setPos] = useState<number | null>(null);
+  const glide = useRef<number | null>(null);
+  const shown = pos ?? at;
+  const fill = efforts.length > 1 ? (shown / last) * 100 : 100;
+  const settle = (from: number) => {
+    const to = Math.round(from);
+    const start = performance.now();
+    if (glide.current) cancelAnimationFrame(glide.current);
+    const step = (now: number) => {
+      const k = Math.min(1, (now - start) / 140);
+      const eased = 1 - (1 - k) * (1 - k);
+      setPos(from + (to - from) * eased);
+      if (k < 1) glide.current = requestAnimationFrame(step);
+      else setPos(null);
+    };
+    glide.current = requestAnimationFrame(step);
+  };
+  useEffect(() => () => {
+    if (glide.current) cancelAnimationFrame(glide.current);
+  }, []);
+  const changed = Boolean(chosen.model || chosen.effort || chosen.fast);
+
+  return (
+    <div className="model-card-wrap" ref={ref}>
+      <button
+        type="button"
+        className="foot-pick"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        title={`${t('composer.model')} · ${t('composer.effort')}`}
+        onClick={() => {
+          setOpen((v) => !v);
+          setView('main');
+        }}
+      >
+        <Zap size={12} className={tier ? 'fast-on' : 'fast-off'} aria-hidden="true" />
+        {tier && <span className="sr-only">{fastName(t, tier)}</span>}
+        {modelName} · {effortName(current.effort)}
+      </button>
+      {open && (
+        <div className="model-card" role="dialog" aria-label={`${t('composer.model')} · ${t('composer.effort')}`}>
+          {view === 'main' ? (
+            <>
+              <div className="mc-top">
+                <button
+                  type="button"
+                  className={`icon-btn mc-fast${tier ? ' on' : ''}`}
+                  aria-pressed={Boolean(tier)}
+                  disabled={tiers.length === 0}
+                  data-tip={fastName(t, tier)}
+                  aria-label={fastName(t, tier)}
+                  onClick={cycleFast}
+                >
+                  <Zap size={16} aria-hidden="true" />
+                  {tiers.length > 1 && (
+                    <span className="mc-fast-steps" aria-hidden="true">
+                      {tiers.map((x) => (
+                        <i key={x.id} className={x.id === current.fast ? 'on' : undefined} />
+                      ))}
+                    </span>
+                  )}
+                </button>
+                <div className="mc-center">
+                  <div className="mc-effort">{effortName(efforts[Math.round(shown)] ?? current.effort)}</div>
+                  <button type="button" className="mc-model" onClick={() => setView('models')}>
+                    {modelName} <ChevronRight size={13} aria-hidden="true" />
+                  </button>
+                </div>
+                <button type="button" className="icon-btn" title={t('composer.reset')} aria-label={t('composer.reset')} disabled={!changed} onClick={onReset}>
+                  <RotateCcw size={15} aria-hidden="true" />
+                </button>
+              </div>
+              {efforts.length > 0 && (
+                <>
+                  <input
+                    type="range"
+                    className="mc-slider"
+                    min={0}
+                    max={last}
+                    step={0.01}
+                    value={shown}
+                    aria-label={t('composer.effort')}
+                    aria-valuetext={effortName(efforts[Math.round(shown)])}
+                    style={{ '--fill': `${fill}%` } as CSSProperties}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setPos(v);
+                      const snapped = efforts[Math.round(v)];
+                      if (snapped && snapped !== current.effort) onChange({ effort: snapped });
+                    }}
+                    onPointerUp={(e) => settle(Number((e.target as HTMLInputElement).value))}
+                    onKeyUp={(e) => settle(Number((e.target as HTMLInputElement).value))}
+                    onBlur={() => pos !== null && settle(pos)}
+                  />
+                  <div className="mc-ticks" aria-hidden="true">
+                    {efforts.map((e, i) => (
+                      <span key={e} className={i === Math.round(shown) ? 'on' : undefined}>
+                        {effortName(e)}
+                      </span>
+                    ))}
+                  </div>
+                </>
+              )}
+            </>
+          ) : (
+            <>
+              <button type="button" className="mc-back" onClick={() => setView('main')}>
+                <ChevronLeft size={14} aria-hidden="true" /> {t('composer.model')}
+              </button>
+              <ul className="mc-models">
+                {list.models.map((m) => (
+                  <li key={m.id}>
+                    <button
+                      type="button"
+                      className={m.id === current.model ? 'on' : undefined}
+                      onClick={() => {
+                        const keepEffort = m.efforts.length === 0 || m.efforts.includes(current.effort);
+                        onChange({ model: m.id, ...(keepEffort ? {} : { effort: '' }) });
+                        setView('main');
+                      }}
+                    >
+                      {m.label}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

@@ -297,6 +297,14 @@ export interface ApprovalQuestion {
   multiSelect: boolean;
 }
 
+/** `GET /api/sessions/{provider}/{id}/diff` */
+export interface ReviewResp {
+  cwd: string;
+  repo: boolean;
+  diff: string;
+  truncated: boolean;
+}
+
 /** `GET /api/ports`: a TCP port listening on this computer. */
 export interface Listening {
   port: number;

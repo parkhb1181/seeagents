@@ -1,4 +1,5 @@
 import type {
+  ReviewResp,
   Listening,
   NoticesPage,
   Artifact,
@@ -116,6 +117,8 @@ export const api = {
   search: (q: string, limit = 40) => request<SearchPage>(`/api/search?q=${enc(q)}&limit=${limit}`),
   getArtifacts: (days = 14) => request<Artifact[]>(`/api/artifacts?days=${days}`),
   getExtensions: () => request<Extension[]>('/api/extensions'),
+  getReview: (provider: string, id: string) =>
+    request<ReviewResp>(`/api/sessions/${enc(provider)}/${enc(id)}/diff`),
   getPorts: () => request<Listening[]>('/api/ports'),
   attachImage: (data: string) => post<{ path: string }>('/api/attachments', { data }),
   getNotices: (since: number) => request<NoticesPage>(`/api/notices?since=${since}`),

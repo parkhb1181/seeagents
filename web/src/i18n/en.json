@@ -595,5 +595,27 @@
       "failed": "Failed",
       "done": "Done"
     }
+  },
+  "review": {
+    "title": "Review changes",
+    "summary": "{n} files changed",
+    "refresh": "Refresh",
+    "sendNotes": "Put {n} notes in the message",
+    "clearNotes": "Clear notes",
+    "promptIntro": "Review notes on your changes. Please address each:",
+    "noRepo": "Not a git repository",
+    "noRepoBody": "Changes are shown for folders under git.",
+    "clean": "No changes",
+    "cleanBody": "The folder matches its last commit.",
+    "truncated": "The diff is long: only the first part is shown.",
+    "binary": "Binary file",
+    "addNote": "Add a note on this line",
+    "notePlaceholder": "What should change here? (⌘/Ctrl + Enter to save)",
+    "status": {
+      "added": "New",
+      "deleted": "Deleted",
+      "modified": "Edited",
+      "renamed": "Renamed"
+    }
   }
 }

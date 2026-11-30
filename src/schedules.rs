@@ -153,22 +153,42 @@ struct Store {
     list: Mutex<Vec<Schedule>>,
 }
 
+impl Store {
+    fn load(data_dir: &Path) -> Store {
+        let file = data_dir.join(FILE);
+        let list: Vec<Schedule> = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        Store {
+            file,
+            list: Mutex::new(list),
+        }
+    }
+}
+
 fn store() -> &'static OnceLock<Store> {
     static S: OnceLock<Store> = OnceLock::new();
     &S
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's own store, so tests never share the process-wide one.
+    static TEST_STORE: std::cell::Cell<Option<&'static Store>> = const { std::cell::Cell::new(None) };
+}
+
+fn current() -> Option<&'static Store> {
+    #[cfg(test)]
+    if let Some(s) = TEST_STORE.with(std::cell::Cell::get) {
+        return Some(s);
+    }
+    store().get()
+}
+
 /// Load `<data_dir>/schedules.json` (once per process).
 pub fn init(data_dir: &Path) {
-    let file = data_dir.join(FILE);
-    let list: Vec<Schedule> = std::fs::read_to_string(&file)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
-    let _ = store().set(Store {
-        file,
-        list: Mutex::new(list),
-    });
+    let _ = store().set(Store::load(data_dir));
 }
 
 fn persist(file: &Path, list: &[Schedule]) -> Result<(), String> {
@@ -190,7 +210,7 @@ fn persist(file: &Path, list: &[Schedule]) -> Result<(), String> {
 }
 
 fn with<T>(f: impl FnOnce(&mut Vec<Schedule>) -> Result<T, String>) -> Result<T, String> {
-    let s = store().get().ok_or("not_ready")?;
+    let s = current().ok_or("not_ready")?;
     let mut list = s.list.lock().map_err(|_| "poisoned")?;
     let before = list.clone();
     let out = f(&mut list)?;
@@ -208,8 +228,7 @@ fn view(s: &Schedule) -> ScheduleView {
 }
 
 pub fn list() -> Vec<ScheduleView> {
-    store()
-        .get()
+    current()
         .and_then(|s| s.list.lock().ok().map(|l| l.iter().map(view).collect()))
         .unwrap_or_default()
 }
@@ -517,7 +536,7 @@ mod tests {
     fn create_edit_and_persist() {
         let dir = std::env::temp_dir().join(format!("seeagents-sched-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        init(&dir);
+        TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
         let input = |name: &str, when: When| ScheduleInput {
             name: name.into(),
             provider: ProviderKind::Claude,

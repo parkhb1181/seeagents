@@ -119,6 +119,7 @@ async fn main() -> ExitCode {
             }
             cli::cook(task, full, refresh, &lang).await;
         }
+        "delegate" => return cli::delegate(&args[1..]).await,
         "open" => {
             if let Err(message) = cli::open_dashboard() {
                 eprintln!("seeagents: {message}");
@@ -132,6 +133,7 @@ async fn main() -> ExitCode {
         "--help" | "-h" | "help" => println!(
             "seeagents [serve] [--port N] [--no-port-fallback] [--static-dir DIR] [--data-dir DIR] [--no-background]\n\
              seeagents cook | status | refresh [--task T] [--lang ko|en|ja|zh-CN]\n\
+             seeagents delegate [--to auto|codex|claude|agy] [--write] [--fresh] [--cd DIR] [--max-chars N] [--timeout SECS] [--json] TASK...\n\
              seeagents board [--all] | open | update [--check] | skill | --mcp | version"
         ),
         // `serve`, flags, or anything unknown: start the server (the historical default).

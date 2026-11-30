@@ -38,6 +38,45 @@ pub async fn quit_requested() {
     QUIT.notified().await;
 }
 
+/// A session the web UI wants in a window of its own (dragged out, or "Open in new window").
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowRequest {
+    /// `<provider>:<id>`
+    pub session: String,
+    /// Where the pointer was released, in screen points; `None` = let the shell choose.
+    pub at: Option<(f64, f64)>,
+}
+
+static WINDOW_QUEUE: std::sync::Mutex<Vec<WindowRequest>> = std::sync::Mutex::new(Vec::new());
+static WINDOW_READY: Notify = Notify::const_new();
+
+/// Queue a new session window for the shell. `false` when no shell is attached
+/// (a browser then opens the window itself).
+pub(crate) fn request_window(req: WindowRequest) -> bool {
+    if !shell_attached() {
+        return false;
+    }
+    if let Ok(mut queue) = WINDOW_QUEUE.lock() {
+        queue.push(req);
+    }
+    WINDOW_READY.notify_one();
+    true
+}
+
+/// The next session window the web UI asked for.
+pub async fn next_window_request() -> WindowRequest {
+    loop {
+        if let Some(req) = WINDOW_QUEUE
+            .lock()
+            .ok()
+            .and_then(|mut q| (!q.is_empty()).then(|| q.remove(0)))
+        {
+            return req;
+        }
+        WINDOW_READY.notified().await;
+    }
+}
+
 /// Status of one session, most urgent first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SessionState {

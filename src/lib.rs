@@ -20,6 +20,7 @@ mod advisor;
 mod advisor_text;
 mod board;
 pub mod cli;
+pub mod delegate;
 pub mod desktop;
 mod focus;
 pub mod i18n;

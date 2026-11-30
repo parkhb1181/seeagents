@@ -40,7 +40,30 @@
     "openHere": "칸 {n}에서 열기",
     "openNew": "새 칸에서 열기",
     "hiddenDone": "오래된 완료 {n}개 숨김",
-    "hiddenDone_one": "오래된 완료 1개 숨김"
+    "hiddenDone_one": "오래된 완료 1개 숨김",
+    "history": "지난 세션",
+    "historyHint": "이 컴퓨터의 모든 Claude Code · Codex 세션. 눌러서 열고 이어서 대화",
+    "historyEmpty": "지난 세션 없음",
+    "historyMore": "{n}개 더 있음 · 검색으로 좁히기",
+    "historyError": "지난 세션을 불러오지 못함",
+    "pinned": "고정됨",
+    "pin": "고정",
+    "unpin": "고정 해제",
+    "unread": "읽지 않음",
+    "markUnread": "읽지 않음으로 표시",
+    "markRead": "읽음으로 표시",
+    "rename": "이름 변경",
+    "renameLabel": "세션 이름",
+    "archive": "보관",
+    "unarchive": "보관 해제",
+    "archived": "보관됨",
+    "trash": "휴지통으로 이동",
+    "trashTitle": "세션을 휴지통으로 옮길까요?",
+    "trashBody": "“{title}” 기록 파일을 휴지통으로 옮깁니다. 휴지통에서 되살릴 수 있습니다.",
+    "trashConfirm": "휴지통으로 이동",
+    "agent": "에이전트",
+    "moreAgents": "에이전트 {n}개 더",
+    "openWindow": "새 창에서 열기"
   },
   "pane": {
     "label": "칸 {n}",
@@ -50,6 +73,7 @@
     "changes": "파일 변경만",
     "goWindow": "창으로 이동",
     "close": "칸 {n} 닫기",
+    "resize": "칸 {a}와 {b} 너비 조절 (끌기·화살표 키, 두 번 클릭하면 같은 너비)",
     "missingTitle": "목록에 없는 세션",
     "missingBody": "종료 후 시간 경과 또는 기록 파일 이동 · 다른 세션 선택"
   },
@@ -123,11 +147,48 @@
     "needsHelp": "권한 요청 응답은 해당 창에서만 가능",
     "goWindow": "창으로 이동",
     "external": "{app}에서 실행 중 · 여기서 전송 시 대화 분기",
+    "liveTo": "{app}에서 열려 있음 · 보내면 그 창으로 전달",
+    "liveQueued": "실행 중인 Codex 대화에 넣음",
+    "livePasted": "{app} 창에 보냄",
+    "forkInstead": "새 갈래로 보내기",
+    "forkOn": "다음 메시지는 여기서 새 갈래로 이어짐 (원래 창은 모름)",
+    "forkCancel": "취소",
     "appTerminal": "터미널",
     "appDesktop": "데스크톱 앱",
     "appOther": "다른 창",
     "focusOk": "창 전환 완료",
-    "focusFail": "창 찾기 실패 · 직접 전환 필요"
+    "focusFail": "창 찾기 실패 · 직접 전환 필요",
+    "model": "모델",
+    "effort": "에포트",
+    "modelDefault": "기본값",
+    "effortLevels": {
+      "low": "낮음",
+      "medium": "중간",
+      "high": "높음",
+      "xhigh": "매우 높음",
+      "max": "최대",
+      "ultra": "울트라"
+    },
+    "phBash": "셸 명령어 입력 · Enter로 실행",
+    "shellRunning": "실행 중…",
+    "shellAttached": "다음 메시지에 함께 보냄",
+    "shellDiscard": "빼기",
+    "shellExit": "종료 코드 {code}",
+    "shellTimeout": "2분이 지나 멈춤",
+    "slashEmpty": "맞는 명령 없음",
+    "slashApp": {
+      "model": "다음 메시지부터 쓸 모델 바꾸기",
+      "effort": "다음 메시지부터 쓸 에포트 바꾸기",
+      "new": "이 폴더에서 새 세션 시작",
+      "stop": "여기서 시작한 실행 멈추기"
+    },
+    "scopeUser": "내 명령",
+    "scopeProject": "프로젝트",
+    "scopeApp": "앱",
+    "fast": "고속 모드",
+    "fastOff": "고속 모드 꺼짐",
+    "reset": "기본값으로",
+    "fastUltra": "초고속 모드"
   },
   "acct": {
     "title": "계정과 한도",
@@ -349,6 +410,17 @@
     "creditsDesc": "nocap (MIT) · agent-board 기반",
     "diagnostics": "진단 정보 내보내기",
     "diagnosticsDesc": "대화 내용 제외 · 설정과 오류 기록만",
-    "export": "내보내기"
+    "export": "내보내기",
+    "delegate": "다른 모델에 자동 위임",
+    "delegateDesc": "Claude Code와 Codex가 검토·독립 작업을 서로에게 알아서 맡김 (짧은 답만 돌려받고, 한도가 많이 남은 쪽으로)"
+  },
+  "quota": {
+    "title": "플랜 사용량 한도",
+    "all": "모두 보기",
+    "five": "5시간 제한",
+    "week": "주간 · 모든 모델",
+    "left": "{pct} 남음",
+    "resetsAt": "{when}에 초기화",
+    "ringLabel": "{name} 5시간 한도 {pct} 남음, 자세히 보기"
   }
 }

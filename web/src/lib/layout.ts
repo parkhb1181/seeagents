@@ -1,20 +1,31 @@
 import type { LayoutState, PaneRef } from '../types';
 
 export const MAX_PANES = 4;
+/** Pane widths (and heights) are integer weights; a full row (column) adds up to this. */
+export const SIZE_TOTAL = 10000;
+/** No pane gets narrower (or shorter) than this share. */
+export const MIN_SIZE = 1200;
 
 export const EMPTY_LAYOUT: LayoutState = { view: 'split', panes: [], focus: 0, sidebarOpen: true };
+
+/** Where a split puts the new pane: a new column left/right, or above/below in the same column. */
+export type SplitSide = 'left' | 'right' | 'top' | 'bottom';
 
 export type LayoutAction =
   /** Sidebar click: focus it if already open, otherwise show it in the focused pane. */
   | { type: 'open'; ref: PaneRef }
   /** Drop on the "Open here" zone of pane `index`. */
   | { type: 'replace'; index: number; ref: PaneRef }
-  /** Drop on the left/right edge of pane `index` (or Ctrl+\ with index = focus). Default side: right. */
-  | { type: 'split'; index: number; ref: PaneRef; side?: 'left' | 'right' }
+  /** Drop on an edge of pane `index` (or Ctrl+\ with index = focus). Default side: right. */
+  | { type: 'split'; index: number; ref: PaneRef; side?: SplitSide }
   | { type: 'close'; index: number }
   | { type: 'focus'; index: number }
   | { type: 'view'; view: LayoutState['view'] }
   | { type: 'sidebar'; open?: boolean }
+  /** Splitter between columns: new width weights, one per column. `null` = equal widths. */
+  | { type: 'resize'; sizes: number[] | null }
+  /** Splitter inside column `col`: new height weights for its panes. `null` = equal heights. */
+  | { type: 'resizeRows'; col: number; sizes: number[] | null }
   | { type: 'restore'; layout: Partial<LayoutState> | null | undefined };
 
 export const paneKey = (ref: PaneRef) => `${ref.provider}:${ref.id}`;
@@ -23,6 +34,150 @@ const indexOf = (panes: PaneRef[], ref: PaneRef) => panes.findIndex((p) => same(
 const clamp = (n: number, max: number) =>
   Math.max(0, Math.min(Number.isFinite(n) ? Math.trunc(n) : 0, max));
 const pick = (ref: PaneRef): PaneRef => ({ provider: ref.provider, id: ref.id });
+
+/** Valid custom widths for `count` panes, or null (equal widths). */
+export function validSizes(sizes: unknown, count: number): number[] | null {
+  if (!Array.isArray(sizes) || sizes.length !== count || count < 2) return null;
+  if (!sizes.every((n) => typeof n === 'number' && Number.isFinite(n) && n > 0)) return null;
+  return scaleSizes(sizes as number[]);
+}
+
+/** Scale weights to add up to SIZE_TOTAL, each at least MIN_SIZE (when that fits). */
+export function scaleSizes(sizes: number[]): number[] {
+  const count = sizes.length;
+  if (count === 0) return [];
+  const sum = sizes.reduce((a, b) => a + Math.max(0, b), 0) || count;
+  let out = sizes.map((n) => (Math.max(0, n) / sum) * SIZE_TOTAL);
+  const floor = MIN_SIZE * count <= SIZE_TOTAL ? MIN_SIZE : SIZE_TOTAL / count;
+  // Raise narrow panes to the floor, taking the space from the wide ones.
+  for (let pass = 0; pass < count; pass++) {
+    const low = out.filter((n) => n < floor).length;
+    if (low === 0) break;
+    const need = out.reduce((a, n) => a + (n < floor ? floor - n : 0), 0);
+    const spare = out.reduce((a, n) => a + (n > floor ? n - floor : 0), 0);
+    out = out.map((n) => (n < floor ? floor : n - (spare > 0 ? ((n - floor) / spare) * need : 0)));
+  }
+  const ints = out.map((n) => Math.round(n));
+  ints[ints.length - 1] += SIZE_TOTAL - ints.reduce((a, b) => a + b, 0);
+  return ints;
+}
+
+export const equalSizes = (count: number) => Array.from({ length: count }, () => SIZE_TOTAL / count);
+
+/** A column of panes stacked top to bottom. */
+export interface Column {
+  panes: PaneRef[];
+  /** Flat indexes of its panes in `state.panes`. */
+  start: number;
+  /** Height weights (custom), or null for equal heights. */
+  heights: number[] | null;
+}
+
+/** Pane count of each column: `rows` when valid, else one pane per column. */
+function rowsOf(state: Pick<LayoutState, 'panes' | 'rows'>): number[] {
+  const rows = state.rows;
+  if (
+    Array.isArray(rows) &&
+    rows.length > 0 &&
+    rows.every((n) => Number.isInteger(n) && n > 0) &&
+    rows.reduce((a, b) => a + b, 0) === state.panes.length
+  ) {
+    return rows.slice();
+  }
+  return state.panes.map(() => 1);
+}
+
+/** The layout as columns, each with its panes and heights. */
+export function columnsOf(state: Pick<LayoutState, 'panes' | 'rows' | 'heights'>): Column[] {
+  const rows = rowsOf(state);
+  const heights = Array.isArray(state.heights) && state.heights.length === state.panes.length ? state.heights : null;
+  const out: Column[] = [];
+  let start = 0;
+  for (const n of rows) {
+    const h = heights ? validSizes(heights.slice(start, start + n), n) : null;
+    out.push({ panes: state.panes.slice(start, start + n), start, heights: h });
+    start += n;
+  }
+  return out;
+}
+
+/** Column and row of flat pane index `i`. */
+export function cellOf(state: Pick<LayoutState, 'panes' | 'rows'>, i: number): { col: number; row: number } {
+  const rows = rowsOf(state);
+  let start = 0;
+  for (let col = 0; col < rows.length; col++) {
+    if (i < start + rows[col]) return { col, row: i - start };
+    start += rows[col];
+  }
+  return { col: Math.max(0, rows.length - 1), row: 0 };
+}
+
+interface Grid {
+  cols: { panes: PaneRef[]; heights: number[] | null }[];
+  widths: number[] | null;
+}
+
+function toGrid(state: LayoutState): Grid {
+  const cols = columnsOf(state).map((c) => ({ panes: c.panes.slice(), heights: c.heights ? c.heights.slice() : null }));
+  return { cols, widths: validSizes(state.sizes, cols.length) };
+}
+
+/** Back to flat state; custom sizes are only kept while they differ from equal shares. */
+function fromGrid(state: LayoutState, grid: Grid, focusRef: PaneRef | null): LayoutState {
+  const cols = grid.cols.filter((c) => c.panes.length > 0);
+  const panes = cols.flatMap((c) => c.panes);
+  const rows = cols.map((c) => c.panes.length);
+  const { sizes: _s, rows: _r, heights: _h, ...rest } = state; // eslint-disable-line @typescript-eslint/no-unused-vars
+  const out: LayoutState = { ...rest, panes };
+  if (rows.some((n) => n > 1)) out.rows = rows;
+  const widths = grid.widths && grid.widths.length === cols.length ? validSizes(grid.widths, cols.length) : null;
+  if (widths && !isEqual(widths)) out.sizes = widths;
+  const heights = cols.flatMap((c) => {
+    const h = c.heights && c.heights.length === c.panes.length ? validSizes(c.heights, c.panes.length) : null;
+    return h && !isEqual(h) ? h : equalSizes(c.panes.length).map(Math.round);
+  });
+  const anyCustom = cols.some((c) => {
+    const h = c.heights && c.heights.length === c.panes.length ? validSizes(c.heights, c.panes.length) : null;
+    return h !== null && !isEqual(h);
+  });
+  if (anyCustom) out.heights = heights;
+  const at = focusRef ? indexOf(panes, focusRef) : -1;
+  out.focus = at >= 0 ? at : clamp(state.focus, Math.max(0, panes.length - 1));
+  return out;
+}
+
+const isEqual = (sizes: number[]) => sizes.every((n) => Math.abs(n - SIZE_TOTAL / sizes.length) <= 1);
+
+/** Take a pane out of the grid; its column's neighbour (or the neighbour column) gets the space. */
+function removeFromGrid(grid: Grid, ref: PaneRef): void {
+  for (let c = 0; c < grid.cols.length; c++) {
+    const col = grid.cols[c];
+    const r = indexOf(col.panes, ref);
+    if (r < 0) continue;
+    col.panes.splice(r, 1);
+    if (col.heights) {
+      const [freed] = col.heights.splice(r, 1);
+      if (col.heights.length > 0) col.heights[Math.max(0, r - 1)] += freed;
+      if (col.heights.length < 2) col.heights = null;
+    }
+    if (col.panes.length === 0) {
+      grid.cols.splice(c, 1);
+      if (grid.widths) {
+        const [freed] = grid.widths.splice(c, 1);
+        if (grid.widths.length > 0) grid.widths[Math.max(0, c - 1)] += freed;
+      }
+    }
+    return;
+  }
+}
+
+function findInGrid(grid: Grid, ref: PaneRef): { col: number; row: number } | null {
+  for (let c = 0; c < grid.cols.length; c++) {
+    const r = indexOf(grid.cols[c].panes, ref);
+    if (r >= 0) return { col: c, row: r };
+  }
+  return null;
+}
 
 /** Drop malformed entries and duplicates, cap at MAX_PANES, clamp focus. */
 export function normalizeLayout(input: Partial<LayoutState> | null | undefined): LayoutState {
@@ -35,12 +190,23 @@ export function normalizeLayout(input: Partial<LayoutState> | null | undefined):
     if (panes.length >= MAX_PANES) break;
     panes.push(pick(p));
   }
-  return {
+  const base: LayoutState = {
     view: input?.view === 'single' ? 'single' : 'split',
     panes,
     focus: clamp(input?.focus ?? 0, Math.max(0, panes.length - 1)),
     sidebarOpen: input?.sidebarOpen !== false,
   };
+  // Columns and sizes only survive when every saved pane survived, so they still line up.
+  if (raw.length !== panes.length) return base;
+  const rows = rowsOf({ panes, rows: input?.rows });
+  if (rows.some((n) => n > 1)) base.rows = rows;
+  const widths = validSizes(input?.sizes, rows.length);
+  if (widths && !isEqual(widths)) base.sizes = widths;
+  if (Array.isArray(input?.heights) && input.heights.length === panes.length && base.rows) {
+    const grid = toGrid({ ...base, heights: input.heights });
+    return fromGrid(base, { ...grid, widths: base.sizes ?? null }, null);
+  }
+  return base;
 }
 
 export function layoutReducer(state: LayoutState, action: LayoutAction): LayoutState {
@@ -72,25 +238,46 @@ export function layoutReducer(state: LayoutState, action: LayoutAction): LayoutS
       const target = state.panes[i];
       // Dropped on its own edge: nothing moves.
       if (same(target, action.ref)) return state.focus === i ? state : { ...state, focus: i };
-      const panes = state.panes.slice();
-      const j = indexOf(panes, action.ref);
-      if (j >= 0) {
-        // Moving an open pane: take it out first, it does not count against the limit.
-        panes.splice(j, 1);
-      } else if (panes.length >= MAX_PANES) {
-        return state;
+      const moving = indexOf(state.panes, action.ref) >= 0;
+      // Moving an open pane does not count against the limit.
+      if (!moving && state.panes.length >= MAX_PANES) return state;
+      const grid = toGrid(state);
+      if (moving) removeFromGrid(grid, action.ref);
+      const cell = findInGrid(grid, target);
+      if (!cell) return state;
+      const ref = pick(action.ref);
+      const side = action.side ?? 'right';
+      if (side === 'left' || side === 'right') {
+        // A new column next to the target's column; it takes half of that column's width.
+        const at = side === 'left' ? cell.col : cell.col + 1;
+        grid.cols.splice(at, 0, { panes: [ref], heights: null });
+        if (grid.widths) {
+          const half = grid.widths[cell.col] / 2;
+          grid.widths[cell.col] = half;
+          grid.widths.splice(at, 0, half);
+        }
+      } else {
+        // Above or below the target in its column; it takes half of the target's height.
+        const col = grid.cols[cell.col];
+        const at = side === 'top' ? cell.row : cell.row + 1;
+        col.panes.splice(at, 0, ref);
+        if (col.heights) {
+          const half = col.heights[cell.row] / 2;
+          col.heights[cell.row] = half;
+          col.heights.splice(at, 0, half);
+        }
       }
-      const t = indexOf(panes, target);
-      const at = action.side === 'left' ? t : t + 1;
-      panes.splice(at, 0, pick(action.ref));
-      return { ...state, panes, focus: at };
+      return fromGrid(state, grid, ref);
     }
     case 'close': {
       if (action.index < 0 || action.index >= state.panes.length) return state;
-      const panes = state.panes.filter((_, i) => i !== action.index);
+      const grid = toGrid(state);
+      const closing = state.panes[action.index];
+      removeFromGrid(grid, closing);
       let focus = state.focus;
       if (action.index < focus) focus -= 1;
-      return { ...state, panes, focus: clamp(focus, Math.max(0, panes.length - 1)) };
+      const next = fromGrid(state, grid, null);
+      return { ...next, focus: clamp(focus, Math.max(0, next.panes.length - 1)) };
     }
     case 'focus': {
       if (action.index < 0 || action.index >= state.panes.length || action.index === state.focus) {
@@ -103,6 +290,32 @@ export function layoutReducer(state: LayoutState, action: LayoutAction): LayoutS
     case 'sidebar': {
       const open = action.open ?? !state.sidebarOpen;
       return open === state.sidebarOpen ? state : { ...state, sidebarOpen: open };
+    }
+    case 'resize': {
+      const count = rowsOf(state).length;
+      if (action.sizes === null) {
+        if (!state.sizes) return state;
+        const { sizes: _s, ...rest } = state; // eslint-disable-line @typescript-eslint/no-unused-vars
+        return rest;
+      }
+      const sizes = validSizes(action.sizes, count);
+      if (!sizes) return state;
+      if (isEqual(sizes)) {
+        if (!state.sizes) return state;
+        const { sizes: _s, ...rest } = state; // eslint-disable-line @typescript-eslint/no-unused-vars
+        return rest;
+      }
+      if (state.sizes && state.sizes.every((n, i) => n === sizes[i])) return state;
+      return { ...state, sizes };
+    }
+    case 'resizeRows': {
+      const grid = toGrid(state);
+      const col = grid.cols[action.col];
+      if (!col) return state;
+      col.heights = action.sizes ? validSizes(action.sizes, col.panes.length) : null;
+      const focusRef = state.panes[state.focus] ?? null;
+      const next = fromGrid(state, grid, focusRef);
+      return JSON.stringify(next) === JSON.stringify(state) ? state : next;
     }
     case 'restore':
       return normalizeLayout(action.layout);

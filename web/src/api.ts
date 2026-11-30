@@ -6,6 +6,10 @@ import type {
   DashboardResponse,
   DeepPartial,
   FocusResp,
+  HistoryPage,
+  ModelsResp,
+  ShellResp,
+  SlashCommand,
   Meta,
   NewsSnapshot,
   OAuthSessionView,
@@ -79,6 +83,8 @@ let eventsRouteMissing = false;
 export const api = {
   // ── workspace ──
   getBoard: () => request<BoardSnapshot>('/api/board'),
+  /** Past sessions of any age, newest first, matching every word of `q`. */
+  getHistory: (q: string, limit = 60) => request<HistoryPage>(`/api/history?q=${enc(q)}&limit=${limit}`),
   getSubagent: (provider: BoardProvider, id: string, agentId: string) =>
     request<SubagentDetail>(`/api/sessions/${enc(provider)}/${enc(id)}/subagents/${enc(agentId)}`),
   /**
@@ -116,15 +122,36 @@ export const api = {
       partial: true,
     };
   },
-  sendPrompt: (payload: { provider: BoardProvider; session_id: string; cwd?: string | null; prompt: string }) =>
+  /** Desktop app: open one session in a window of its own. `ok: false` in a browser. */
+  openWindow: (provider: BoardProvider, id: string, x?: number, y?: number) =>
+    post<{ ok: boolean }>('/api/app/window', { session: `${provider}:${id}`, x, y }),
+  getModels: () => request<ModelsResp>('/api/models'),
+  getCommands: (provider: BoardProvider, cwd: string | null | undefined) =>
+    request<SlashCommand[]>(`/api/commands?provider=${enc(provider)}&cwd=${enc(cwd ?? '')}`),
+  runShell: (cwd: string | null | undefined, command: string) =>
+    post<ShellResp>('/api/sessions/shell', { cwd, command }),
+  sendPrompt: (payload: {
+    provider: BoardProvider;
+    session_id: string;
+    cwd?: string | null;
+    prompt: string;
+    model?: string;
+    effort?: string;
+    fast?: string;
+    /** `live`: into the program that has the session open. Default: resume here. */
+    route?: 'live';
+  }) =>
     post<SendSessionPromptResp>('/api/sessions/send', {
       ...payload,
       resume_id: payload.session_id,
       auto_send: true,
     }),
+  /** Move a session's transcript to the OS Trash (restorable there). */
+  trashSession: (provider: BoardProvider, id: string) =>
+    post<{ ok: boolean; moved: number }>('/api/sessions/trash', { provider, id }),
   stopRun: (provider: BoardProvider, sessionId: string) =>
     post<{ ok: boolean; stopped: boolean }>('/api/sessions/stop', { provider, session_id: sessionId }),
-  newSession: (payload: { provider: BoardProvider; cwd?: string | null; prompt: string }) =>
+  newSession: (payload: { provider: BoardProvider; cwd?: string | null; prompt: string; model?: string; effort?: string; fast?: string }) =>
     post<{ ok: boolean; provider: ProviderKind; cwd: string; hint: string | null }>(
       '/api/sessions/new',
       payload,

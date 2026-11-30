@@ -13,6 +13,9 @@ import {
   nextNeeds,
   orderSubagents,
   sessionKey,
+  groupByProject,
+  isUnseen,
+  providerOfModel,
 } from './status';
 import type { AgentStatus, BoardSession, BoardSnapshot, ChatEvent, QuotaWindow, SubagentSummary } from '../types';
 
@@ -261,5 +264,54 @@ describe('polling and settings merge', () => {
     expect(merged).toEqual({ a: 1, nested: { x: 1, y: [9], deep: { on: true, off: true } } });
     expect(base.nested.y).toEqual([1, 2]);
     expect(deepMerge(base, undefined)).toBe(base);
+  });
+});
+
+describe('groupByProject', () => {
+  const s = (id: string, status: AgentStatus, project: string, updated = '2033-01-01T00:00:00Z') =>
+    ({ ...session(id, status), project, cwd: `/w/${project}`, updated_at: updated }) as BoardSession;
+
+  it('groups by folder, waiting folders first, pinned on top, archived left out', () => {
+    const list = [
+      s('a', 'done', 'web', '2033-01-03T00:00:00Z'),
+      s('b', 'needs', 'api', '2033-01-01T00:00:00Z'),
+      s('c', 'running', 'web', '2033-01-02T00:00:00Z'),
+      s('d', 'done', 'docs'),
+      s('e', 'done', 'docs'),
+    ];
+    const { groups, archived } = groupByProject(list, { 'claude:d': { pinned: true }, 'claude:e': { archived: true } });
+    expect(groups.map((g) => g.key)).toEqual(['pinned', 'project:api', 'project:web']);
+    expect(groups[2].sessions.map((x) => x.id)).toEqual(['c', 'a']);
+    expect(archived.map((x) => x.id)).toEqual(['e']);
+  });
+
+  it('searches the name given in the app', () => {
+    const { groups } = groupByProject([s('a', 'done', 'web')], { 'claude:a': { title: 'Billing fix' } }, 'billing');
+    expect(groups[0].sessions.map((x) => x.id)).toEqual(['a']);
+  });
+});
+
+describe('isUnseen', () => {
+  const done = { status: 'done' as const, updated_at: '2033-01-02T00:00:00Z' };
+  it('is blue when it finished after the last look', () => {
+    expect(isUnseen(done, { seenAt: '2033-01-01T00:00:00Z' }, undefined)).toBe(true);
+    expect(isUnseen(done, { seenAt: '2033-01-03T00:00:00Z' }, undefined)).toBe(false);
+  });
+  it('uses the first-run baseline for sessions never opened', () => {
+    expect(isUnseen(done, undefined, '2033-01-03T00:00:00Z')).toBe(false);
+    expect(isUnseen(done, undefined, '2033-01-01T00:00:00Z')).toBe(true);
+  });
+  it('honours "mark as unread" and ignores unfinished sessions', () => {
+    expect(isUnseen(done, { unread: true, seenAt: '2033-01-03T00:00:00Z' }, undefined)).toBe(true);
+    expect(isUnseen({ ...done, status: 'running' }, { unread: true }, undefined)).toBe(false);
+  });
+});
+
+describe('providerOfModel', () => {
+  it('reads the service from the model name, else the parent session', () => {
+    expect(providerOfModel('claude-sonnet-5-5', 'codex')).toBe('claude');
+    expect(providerOfModel('gpt-6.2-sol', 'claude')).toBe('codex');
+    expect(providerOfModel('gemini-3-pro', 'claude')).toBe('antigravity');
+    expect(providerOfModel(null, 'codex')).toBe('codex');
   });
 });

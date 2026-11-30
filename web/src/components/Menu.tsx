@@ -6,6 +6,12 @@ export interface MenuItem {
   onSelect: () => void;
   disabled?: boolean;
   current?: boolean;
+  /** Draw a divider above this item. */
+  separator?: boolean;
+  /** Destructive action: shown in the failure colour. */
+  danger?: boolean;
+  /** One key that picks this item while the menu is open (e.g. "P"). */
+  shortcut?: string;
 }
 
 /** Small popover menu anchored to its (position: relative) parent. Arrow keys move, Esc/outside click close. */
@@ -23,6 +29,8 @@ export function Menu({
   const ref = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
 
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
@@ -42,6 +50,15 @@ export function Menu({
       if (e.key === 'Tab') {
         closeRef.current();
         return;
+      }
+      if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.length <= 2) {
+        const hit = itemsRef.current.find((i) => !i.disabled && i.shortcut?.toLowerCase() === e.key.toLowerCase());
+        if (hit) {
+          e.preventDefault();
+          closeRef.current();
+          hit.onSelect();
+          return;
+        }
       }
       const list = buttons();
       const at = list.indexOf(document.activeElement as HTMLButtonElement);
@@ -65,11 +82,13 @@ export function Menu({
 
   return (
     <div ref={ref} role="menu" aria-label={label} className={`menu menu-${align}`}>
-      {items.map((item) => (
+      {items.map((item) => [
+        item.separator ? <hr key={`${item.key}-sep`} className="menu-sep" aria-hidden="true" /> : null,
         <button
           key={item.key}
           type="button"
           role="menuitem"
+          className={item.danger ? 'menu-danger' : undefined}
           disabled={item.disabled}
           aria-current={item.current ? 'true' : undefined}
           onClick={() => {
@@ -78,8 +97,8 @@ export function Menu({
           }}
         >
           {item.label}
-        </button>
-      ))}
+        </button>,
+      ])}
     </div>
   );
 }

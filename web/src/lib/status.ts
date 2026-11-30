@@ -3,6 +3,7 @@ import type {
   BoardSession,
   BoardSnapshot,
   PaneRef,
+  SessionMeta,
   StatusCounts,
   SubagentSummary,
 } from '../types';
@@ -136,4 +137,83 @@ export function orderSubagents(subs: SubagentSummary[]): SubagentSummary[] {
   roots.forEach(visit);
   subs.forEach(visit);
   return out;
+}
+
+export interface ProjectGroup {
+  /** `pinned`, or `project:<folder>`. */
+  key: string;
+  /** Folder name; empty for the pinned group. */
+  title: string;
+  sessions: BoardSession[];
+  /** Most urgent status in the group, for its header dot. */
+  top: AgentStatus;
+}
+
+/**
+ * Sidebar groups by project folder: pinned sessions first, then one group per folder.
+ * Folders with something waiting on the user come first, then the most recently active.
+ * Archived sessions are left out (`archived` counts them).
+ */
+export function groupByProject(
+  sessions: BoardSession[],
+  meta: Record<string, SessionMeta> = {},
+  query = '',
+): { groups: ProjectGroup[]; archived: BoardSession[] } {
+  const pinned: BoardSession[] = [];
+  const byFolder = new Map<string, BoardSession[]>();
+  const archived: BoardSession[] = [];
+  for (const s of sessions) {
+    const m = meta[sessionKey(s)];
+    if (m?.archived) {
+      archived.push(s);
+      continue;
+    }
+    if (!matchesQuery(m?.title ? { ...s, title: m.title } : s, query)) continue;
+    if (m?.pinned) {
+      pinned.push(s);
+      continue;
+    }
+    const folder = folderOf(s);
+    const list = byFolder.get(folder) ?? [];
+    list.push(s);
+    byFolder.set(folder, list);
+  }
+  const rank = (list: BoardSession[]) => Math.min(...list.map((s) => URGENCY.indexOf(s.status)));
+  const newest = (list: BoardSession[]) => Math.max(...list.map((s) => Date.parse(s.updated_at ?? '') || 0));
+  const order = (list: BoardSession[]) =>
+    list.sort((a, b) => URGENCY.indexOf(a.status) - URGENCY.indexOf(b.status) || byRecent(a, b));
+  const groups: ProjectGroup[] = [...byFolder.entries()]
+    .map(([title, list]) => ({ key: `project:${title}`, title, sessions: order(list), top: URGENCY[rank(list)] }))
+    .sort((a, b) => {
+      const wait = (g: ProjectGroup) => (g.top === 'needs' || g.top === 'failed' ? 0 : 1);
+      return wait(a) - wait(b) || newest(b.sessions) - newest(a.sessions) || a.title.localeCompare(b.title);
+    });
+  if (pinned.length) groups.unshift({ key: 'pinned', title: '', sessions: order(pinned), top: URGENCY[rank(pinned)] });
+  return { groups, archived };
+}
+
+/**
+ * A finished session the user has not looked at since it finished (blue dot):
+ * marked unread by hand, or its last write is newer than the last look
+ * (or than `baseline`, for sessions never opened in the app).
+ */
+export function isUnseen(
+  s: Pick<BoardSession, 'status' | 'updated_at'>,
+  m: SessionMeta | undefined,
+  baseline: string | undefined,
+): boolean {
+  if (s.status !== 'done') return false;
+  if (m?.unread) return true;
+  const since = m?.seenAt ?? baseline;
+  if (!since) return false;
+  return Date.parse(s.updated_at) > Date.parse(since);
+}
+
+/** The service a model name belongs to; falls back to `fallback` (the parent session's). */
+export function providerOfModel(model: string | null | undefined, fallback: string): string {
+  const m = (model ?? '').toLowerCase();
+  if (/claude|opus|sonnet|haiku|fable|mythos/.test(m)) return 'claude';
+  if (/gpt|codex|^o\d/.test(m)) return 'codex';
+  if (/gemini|antigravity/.test(m)) return 'antigravity';
+  return fallback;
 }

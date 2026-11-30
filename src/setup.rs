@@ -185,6 +185,53 @@ pub fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
 }
 
 const EMBEDDED_SKILL_MD: &str = include_str!("../skills/seeagents/SKILL.md");
+const EMBEDDED_DELEGATE_SKILL_MD: &str = include_str!("../skills/seeagents-delegate/SKILL.md");
+
+/// Skill folders of the agents that can call each other (only for agents installed here).
+fn delegate_skill_targets() -> Vec<PathBuf> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    [home.join(".claude"), home.join(".codex")]
+        .into_iter()
+        .filter(|root| root.is_dir())
+        .map(|root| root.join("skills/seeagents-delegate/SKILL.md"))
+        .collect()
+}
+
+/// `autoDelegate`: put the delegate skill (and the `seeagents` link it calls) in
+/// place, or take the skill away. Files are only written when they differ.
+pub fn sync_delegate_skill(enabled: bool) -> Result<Vec<String>, String> {
+    let mut changed = Vec::new();
+    for dest in delegate_skill_targets() {
+        if enabled {
+            if std::fs::read_to_string(&dest).ok().as_deref() == Some(EMBEDDED_DELEGATE_SKILL_MD) {
+                continue;
+            }
+            let parent = dest.parent().ok_or("bad skill path")?;
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            std::fs::write(&dest, EMBEDDED_DELEGATE_SKILL_MD).map_err(|e| e.to_string())?;
+            changed.push(dest.display().to_string());
+        } else if dest.exists() {
+            let _ = std::fs::remove_file(&dest);
+            if let Some(parent) = dest.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+            changed.push(dest.display().to_string());
+        }
+    }
+    if enabled && detect_cli_path().is_none() {
+        // The skill runs `seeagents delegate`; make sure that name resolves.
+        if let (Ok(exe), Some(home)) = (std::env::current_exe(), dirs::home_dir()) {
+            let local_bin = home.join(".local/bin");
+            if std::fs::create_dir_all(&local_bin).is_ok() {
+                replace_symlink(&exe, &local_bin.join("seeagents"))?;
+                changed.push(local_bin.join("seeagents").display().to_string());
+            }
+        }
+    }
+    Ok(changed)
+}
 
 fn detect_cli_path() -> Option<String> {
     let mut candidates = vec![PathBuf::from("/opt/homebrew/bin/seeagents")];
@@ -339,6 +386,9 @@ pub fn install_cli_and_skills() -> Result<(String, Vec<String>), String> {
         }
     }
 
+    if crate::settings::current().auto_delegate {
+        let _ = sync_delegate_skill(true);
+    }
     Ok((primary_link, installed))
 }
 

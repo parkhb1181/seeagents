@@ -40,7 +40,30 @@
     "openHere": "ペイン {n} で開く",
     "openNew": "新しいペインで開く",
     "hiddenDone": "古い完了 {n} 件を非表示",
-    "hiddenDone_one": "古い完了 1 件を非表示"
+    "hiddenDone_one": "古い完了 1 件を非表示",
+    "history": "過去のセッション",
+    "historyHint": "このコンピューターのすべての Claude Code・Codex セッション。開いて会話を続けられます",
+    "historyEmpty": "過去のセッションなし",
+    "historyMore": "ほか {n} 件 · 検索で絞り込み",
+    "historyError": "過去のセッションを読み込めません",
+    "pinned": "固定",
+    "pin": "固定",
+    "unpin": "固定を解除",
+    "unread": "未読",
+    "markUnread": "未読にする",
+    "markRead": "既読にする",
+    "rename": "名前を変更",
+    "renameLabel": "セッション名",
+    "archive": "アーカイブ",
+    "unarchive": "アーカイブを解除",
+    "archived": "アーカイブ済み",
+    "trash": "ゴミ箱に移動",
+    "trashTitle": "このセッションをゴミ箱に移動しますか？",
+    "trashBody": "「{title}」の記録ファイルをゴミ箱に移動します。ゴミ箱から復元できます。",
+    "trashConfirm": "ゴミ箱に移動",
+    "agent": "エージェント",
+    "moreAgents": "ほか {n} 件のエージェント",
+    "openWindow": "新しいウィンドウで開く"
   },
   "pane": {
     "label": "ペイン {n}",
@@ -50,6 +73,7 @@
     "changes": "ファイル変更のみ",
     "goWindow": "ウィンドウへ移動",
     "close": "ペイン {n} を閉じる",
+    "resize": "ペイン {a} と {b} の幅を調整（ドラッグ・矢印キー、ダブルクリックで均等）",
     "missingTitle": "一覧にないセッション",
     "missingBody": "終了後の時間経過またはログ移動 · 別のセッションを選択"
   },
@@ -123,11 +147,48 @@
     "needsHelp": "許可リクエストへの応答は該当ウィンドウでのみ可能",
     "goWindow": "ウィンドウへ移動",
     "external": "{app}で実行中 · ここから送信すると会話が分岐",
+    "liveTo": "{app} で開いています · 送るとそのウィンドウへ",
+    "liveQueued": "実行中の Codex の会話に追加",
+    "livePasted": "{app} に送信",
+    "forkInstead": "ここで分岐して送る",
+    "forkOn": "次のメッセージはここで分岐（元のウィンドウには届きません）",
+    "forkCancel": "キャンセル",
     "appTerminal": "ターミナル",
     "appDesktop": "デスクトップアプリ",
     "appOther": "別のウィンドウ",
     "focusOk": "ウィンドウ切替完了",
-    "focusFail": "ウィンドウが見つからない · 手動で切替"
+    "focusFail": "ウィンドウが見つからない · 手動で切替",
+    "model": "モデル",
+    "effort": "エフォート",
+    "modelDefault": "既定",
+    "effortLevels": {
+      "low": "低",
+      "medium": "中",
+      "high": "高",
+      "xhigh": "非常に高",
+      "max": "最大",
+      "ultra": "ウルトラ"
+    },
+    "phBash": "シェルコマンド · Enter で実行",
+    "shellRunning": "実行中…",
+    "shellAttached": "次のメッセージと一緒に送信",
+    "shellDiscard": "外す",
+    "shellExit": "終了コード {code}",
+    "shellTimeout": "2 分で停止",
+    "slashEmpty": "一致するコマンドなし",
+    "slashApp": {
+      "model": "次のメッセージから使うモデルを変更",
+      "effort": "次のメッセージから使うエフォートを変更",
+      "new": "このフォルダーで新しいセッション",
+      "stop": "ここから始めた実行を停止"
+    },
+    "scopeUser": "自分",
+    "scopeProject": "プロジェクト",
+    "scopeApp": "アプリ",
+    "fast": "高速モード",
+    "fastOff": "高速モードはオフ",
+    "reset": "既定に戻す",
+    "fastUltra": "超高速モード"
   },
   "acct": {
     "title": "アカウントと上限",
@@ -349,6 +410,17 @@
     "creditsDesc": "nocap (MIT) · agent-board ベース",
     "diagnostics": "診断情報を書き出す",
     "diagnosticsDesc": "会話内容は除外 · 設定とエラー記録のみ",
-    "export": "書き出す"
+    "export": "書き出す",
+    "delegate": "他のモデルへの自動委任",
+    "delegateDesc": "Claude Code と Codex がレビューや独立した作業を互いに自動で任せます（短い回答のみ返り、残り枠が多い方を選択）"
+  },
+  "quota": {
+    "title": "プランの使用量上限",
+    "all": "すべて表示",
+    "five": "5 時間の上限",
+    "week": "週間 · すべてのモデル",
+    "left": "残り {pct}",
+    "resetsAt": "{when} にリセット",
+    "ringLabel": "{name} 5 時間上限の残り {pct}、詳細を表示"
   }
 }

@@ -60,6 +60,8 @@ struct PendingOAuth {
     auth_url: String,
     state: String,
     verifier: String,
+    /// Where the provider sends the browser back; the token exchange must repeat it.
+    redirect_uri: String,
     label: Option<String>,
     status: OAuthStatus,
     account_id: Option<String>,
@@ -135,6 +137,7 @@ impl OAuthManager {
                     auth_url: url.into(),
                     state: state.clone(),
                     verifier: verifier.clone(),
+                    redirect_uri: CODEX_REDIRECT.into(),
                     label,
                     status: OAuthStatus::Waiting,
                     account_id: None,
@@ -189,6 +192,7 @@ impl OAuthManager {
                     auth_url: url.into(),
                     state,
                     verifier,
+                    redirect_uri: google_redirect(),
                     label,
                     status: OAuthStatus::Waiting,
                     account_id: None,
@@ -199,18 +203,34 @@ impl OAuthManager {
                 Ok(view)
             }
             ProviderKind::Claude => {
+                // Like `claude` itself: the browser comes back to a one-off loopback port,
+                // so no code has to be pasted. If no port can be opened, fall back to
+                // Anthropic's page that shows a code to paste.
+                let listener = TcpListener::bind("127.0.0.1:0").await.ok();
+                let port = listener
+                    .as_ref()
+                    .and_then(|l| l.local_addr().ok())
+                    .map(|a| a.port());
+                let (workflow, redirect_uri) = match port {
+                    Some(p) => ("browser_callback", format!("http://localhost:{p}/callback")),
+                    None => ("manual_code", CLAUDE_REDIRECT.to_owned()),
+                };
                 let mut url = url::Url::parse("https://claude.ai/oauth/authorize")
                     .map_err(|e| e.to_string())?;
                 url.query_pairs_mut().extend_pairs([
                     ("client_id", CLAUDE_CLIENT_ID),
-                    ("redirect_uri", CLAUDE_REDIRECT),
+                    ("redirect_uri", redirect_uri.as_str()),
                     ("response_type", "code"),
                     (
                         "scope",
                         "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload",
                     ),
                     ("state", state.as_str()),
-                    ("code", "true"),
+                ]);
+                if workflow == "manual_code" {
+                    url.query_pairs_mut().append_pair("code", "true");
+                }
+                url.query_pairs_mut().extend_pairs([
                     ("code_challenge", challenge.as_str()),
                     ("code_challenge_method", "S256"),
                 ]);
@@ -218,17 +238,32 @@ impl OAuthManager {
                 let session = PendingOAuth {
                     id: id.clone(),
                     provider,
-                    workflow: "manual_code".into(),
+                    workflow: workflow.into(),
                     auth_url: url.into(),
                     state,
                     verifier,
+                    redirect_uri,
                     label,
                     status: OAuthStatus::Waiting,
                     account_id: None,
                     error: None,
                 };
                 let view = session.view();
-                self.sessions.write().await.insert(id, session);
+                self.sessions.write().await.insert(id.clone(), session);
+
+                if let Some(listener) = listener {
+                    let mgr = Arc::clone(self);
+                    tokio::spawn(async move {
+                        if let Err(err) =
+                            mgr.listen_claude_callback(listener, &id, store, http).await
+                            && let Some(s) = mgr.sessions.write().await.get_mut(&id)
+                            && matches!(s.status, OAuthStatus::Waiting)
+                        {
+                            s.status = OAuthStatus::Failed;
+                            s.error = Some(err);
+                        }
+                    });
+                }
                 Ok(view)
             }
         }
@@ -289,6 +324,177 @@ impl OAuthManager {
         };
         let _ = stream.write_all(html.as_bytes()).await;
         result.map(|_| ())
+    }
+
+    /// Wait (5 minutes at most) for the browser to come back to the loopback port.
+    /// Requests for other paths (a favicon, a probe) are answered and ignored.
+    async fn listen_claude_callback(
+        &self,
+        listener: TcpListener,
+        session_id: &str,
+        store: Arc<Store>,
+        http: Client,
+    ) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+        loop {
+            let accepted = tokio::time::timeout_at(deadline, listener.accept())
+                .await
+                .map_err(|_| "Timed out waiting for the login (5 minutes)".to_owned())?;
+            let (mut stream, _) = accepted.map_err(|e| e.to_string())?;
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+            let target = req_str
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_owned();
+            let Ok(parsed) = url::Url::parse(&format!("http://localhost{target}")) else {
+                let _ = stream.write_all(not_found().as_bytes()).await;
+                continue;
+            };
+            if parsed.path() != "/callback" {
+                let _ = stream.write_all(not_found().as_bytes()).await;
+                continue;
+            }
+            let pairs: HashMap<String, String> = parsed
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            let result = match (pairs.get("code"), pairs.get("error")) {
+                (Some(code), _) => {
+                    // The loopback callback must carry the state we sent.
+                    self.complete_claude_with_code(
+                        session_id,
+                        code,
+                        Some(pairs.get("state").map_or("", String::as_str)),
+                        &store,
+                        &http,
+                    )
+                    .await
+                }
+                (None, Some(err)) => Err(format!("Claude sign-in was cancelled ({err})")),
+                (None, None) => Err("The callback has no code parameter".into()),
+            };
+            let html = match &result {
+                Ok(_) => callback_html(
+                    true,
+                    "Claude account added. You can close this tab and return to SeeAgents.",
+                ),
+                Err(e) => callback_html(false, &format!("Could not connect the account: {e}")),
+            };
+            let _ = stream.write_all(html.as_bytes()).await;
+            return result.map(|_| ());
+        }
+    }
+
+    /// Exchange a Claude authorization code (from the loopback callback or pasted).
+    async fn complete_claude_with_code(
+        &self,
+        session_id: &str,
+        code: &str,
+        returned_state: Option<&str>,
+        store: &Store,
+        http: &Client,
+    ) -> Result<AccountRecord, String> {
+        let pending = self
+            .sessions
+            .read()
+            .await
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| "OAuth session not found".to_owned())?;
+        if let Some(st) = returned_state
+            && st != pending.state
+        {
+            return Err("The state of the Claude authorization code does not match".into());
+        }
+
+        let resp = http
+            .post(CLAUDE_TOKEN_URL)
+            .header("Accept", "application/json")
+            .json(&json!({
+                "grant_type": "authorization_code",
+                "client_id": CLAUDE_CLIENT_ID,
+                "code": code,
+                "state": pending.state,
+                "redirect_uri": pending.redirect_uri,
+                "code_verifier": pending.verifier,
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("Claude token exchange failed: {e}"))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("Claude OAuth rejected (HTTP {status}): {text}"));
+        }
+
+        let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let access_token = v
+            .get("access_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "No access_token in the response".to_owned())?
+            .to_owned();
+        let refresh_token = v
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let expires_in = v.get("expires_in").and_then(Value::as_i64).unwrap_or(3600);
+        let uuid = v
+            .pointer("/account/uuid")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let email = v
+            .pointer("/account/email_address")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        let label = pending
+            .label
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| email.clone())
+            .unwrap_or_else(|| "Claude account".to_owned());
+
+        let mut account = AccountRecord {
+            id: format!("claude-oauth-{uuid}"),
+            provider: ProviderKind::Claude,
+            source: AccountSource::OAuth,
+            label,
+            email,
+            plan: None,
+            native_app_note: Some("Claude Code / Web".into()),
+            task_tags: ProviderKind::Claude.default_task_tags(),
+            billing: BillingInfo::default(),
+            manual_banked_resets: vec![],
+            api_banked_resets: vec![],
+            windows: vec![],
+            extra_credits_balance: None,
+            profile_stats: None,
+            last_synced_at: None,
+            last_error: None,
+            enabled: true,
+            credentials: Some(AccountCredentials {
+                access_token: Some(access_token),
+                refresh_token,
+                id_token: None,
+                external_account_id: Some(uuid),
+                expires_at: Some(Utc::now().timestamp() + expires_in),
+                project_id: None,
+            }),
+        };
+
+        providers::sync_account(http, &mut account).await;
+        let saved = store.upsert_account(account).await?;
+
+        if let Some(s) = self.sessions.write().await.get_mut(session_id) {
+            s.status = OAuthStatus::Completed;
+            s.account_id = Some(saved.id.clone());
+        }
+        Ok(saved)
     }
 
     pub async fn complete_codex_with_code(
@@ -555,102 +761,18 @@ impl OAuthManager {
                     .split_once('#')
                     .map(|(c, s)| (c, Some(s)))
                     .unwrap_or((trimmed, None));
-                if let Some(st) = state
-                    && st != pending.state
-                {
-                    return Err("The state of the Claude authorization code does not match".into());
-                }
-
-                let resp = http
-                    .post(CLAUDE_TOKEN_URL)
-                    .header("Accept", "application/json")
-                    .json(&json!({
-                        "grant_type": "authorization_code",
-                        "client_id": CLAUDE_CLIENT_ID,
-                        "code": code,
-                        "state": pending.state,
-                        "redirect_uri": CLAUDE_REDIRECT,
-                        "code_verifier": pending.verifier,
-                    }))
-                    .send()
+                self.complete_claude_with_code(session_id, code, state, store, http)
                     .await
-                    .map_err(|e| format!("Claude token exchange failed: {e}"))?;
-
-                if !resp.status().is_success() {
-                    let status = resp.status();
-                    let text = resp.text().await.unwrap_or_default();
-                    return Err(format!("Claude OAuth rejected (HTTP {status}): {text}"));
-                }
-
-                let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-                let access_token = v
-                    .get("access_token")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "No access_token in the response".to_owned())?
-                    .to_owned();
-                let refresh_token = v
-                    .get("refresh_token")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let expires_in = v.get("expires_in").and_then(Value::as_i64).unwrap_or(3600);
-                let uuid = v
-                    .pointer("/account/uuid")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                let email = v
-                    .pointer("/account/email_address")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-
-                let label = pending
-                    .label
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| email.clone())
-                    .unwrap_or_else(|| "Claude account".to_owned());
-
-                let mut account = AccountRecord {
-                    id: format!("claude-oauth-{uuid}"),
-                    provider: ProviderKind::Claude,
-                    source: AccountSource::OAuth,
-                    label,
-                    email,
-                    plan: None,
-                    native_app_note: Some("Claude Code / Web".into()),
-                    task_tags: ProviderKind::Claude.default_task_tags(),
-                    billing: BillingInfo::default(),
-                    manual_banked_resets: vec![],
-                    api_banked_resets: vec![],
-                    windows: vec![],
-                    extra_credits_balance: None,
-                    profile_stats: None,
-                    last_synced_at: None,
-                    last_error: None,
-                    enabled: true,
-                    credentials: Some(AccountCredentials {
-                        access_token: Some(access_token),
-                        refresh_token,
-                        id_token: None,
-                        external_account_id: Some(uuid),
-                        expires_at: Some(Utc::now().timestamp() + expires_in),
-                        project_id: None,
-                    }),
-                };
-
-                providers::sync_account(http, &mut account).await;
-                let saved = store.upsert_account(account).await?;
-
-                if let Some(s) = self.sessions.write().await.get_mut(session_id) {
-                    s.status = OAuthStatus::Completed;
-                    s.account_id = Some(saved.id.clone());
-                }
-                Ok(saved)
             }
             ProviderKind::Antigravity => {
                 Err("Antigravity uses the automatic browser callback".into())
             }
         }
     }
+}
+
+fn not_found() -> String {
+    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
 }
 
 fn random_b64(bytes_len: usize) -> String {

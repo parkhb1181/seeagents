@@ -250,7 +250,8 @@ export interface SessionDetail {
 
 export interface SendSessionPromptResp {
   ok: boolean;
-  mode: 'native_cli' | 'native_cli_queued' | 'native_app';
+  /** `live_queued` / `live_pasted`: handed to the program that has the session open. */
+  mode: 'native_cli' | 'native_cli_queued' | 'native_app' | 'live_queued' | 'live_pasted';
   target: string;
   auto_sent: boolean;
   hint: string | null;

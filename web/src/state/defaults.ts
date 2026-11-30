@@ -10,6 +10,7 @@ export const DEFAULT_SETTINGS: Settings = {
   clock: '24h',
   providers: { codex: true, claude: true, antigravity: true },
   credentialVault: true,
+  autoDelegate: true,
   sessions: {
     extraClaudeRoots: [],
     extraCodexRoots: [],

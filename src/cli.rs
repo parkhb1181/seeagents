@@ -1,7 +1,8 @@
 //! Entry points for the `seeagents` command line (everything except starting the
 //! server, which is [`crate::run`]).
 
-use crate::{board, mcp, platform, server, updater};
+use crate::{board, delegate, mcp, platform, server, updater};
+use std::process::ExitCode;
 
 /// `seeagents --mcp`: the stdio MCP server.
 pub async fn mcp_stdio() {
@@ -62,5 +63,108 @@ pub async fn is_running(url: &str) -> bool {
             .await
             .is_ok_and(|body| body.get("app").and_then(|v| v.as_str()) == Some("seeagents")),
         _ => false,
+    }
+}
+
+/// `seeagents delegate [options] TASK...`: run one task on another company's agent
+/// and print only its (capped) final answer. `-` as the task reads it from stdin.
+pub async fn delegate(args: &[String]) -> ExitCode {
+    let mut to = None;
+    let mut write = false;
+    let mut fresh = false;
+    let mut json = false;
+    let mut cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    let mut max_chars = 6000usize;
+    let mut timeout = 1200u64;
+    let mut words: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let next = args.get(i + 1);
+        match a {
+            "--to" | "-t" if next.is_some() => {
+                let v = next.unwrap();
+                if v != "auto" {
+                    match delegate::Target::parse(v) {
+                        Some(t) => to = Some(t),
+                        None => {
+                            eprintln!(
+                                "seeagents delegate: unknown agent `{v}` (auto, codex, claude, agy)"
+                            );
+                            return ExitCode::from(2);
+                        }
+                    }
+                }
+                i += 2;
+            }
+            "--cd" | "-C" if next.is_some() => {
+                cwd = next.unwrap().into();
+                i += 2;
+            }
+            "--max-chars" if next.is_some() => {
+                max_chars = next
+                    .unwrap()
+                    .parse()
+                    .unwrap_or(max_chars)
+                    .clamp(500, 100_000);
+                i += 2;
+            }
+            "--timeout" if next.is_some() => {
+                timeout = next.unwrap().parse().unwrap_or(timeout).clamp(30, 7200);
+                i += 2;
+            }
+            "--write" | "-w" => {
+                write = true;
+                i += 1;
+            }
+            "--fresh" => {
+                fresh = true;
+                i += 1;
+            }
+            "--json" => {
+                json = true;
+                i += 1;
+            }
+            "--" => {
+                words.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            _ => {
+                words.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+    let mut task = words.join(" ");
+    if task.trim() == "-" {
+        use std::io::Read;
+        task.clear();
+        let _ = std::io::stdin().read_to_string(&mut task);
+    }
+    let req = delegate::DelegateReq {
+        to,
+        task,
+        cwd,
+        write,
+        fresh,
+        max_chars,
+        timeout: std::time::Duration::from_secs(timeout),
+    };
+    match delegate::run(req).await {
+        Ok(result) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&result).unwrap_or_default()
+                );
+            } else {
+                println!("{}", delegate::format_result(&result));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("seeagents delegate: {e}");
+            ExitCode::FAILURE
+        }
     }
 }

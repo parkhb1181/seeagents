@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { EMPTY_LAYOUT, MAX_PANES, layoutReducer, normalizeLayout, paneKey, type LayoutAction } from './layout';
+import { EMPTY_LAYOUT, columnsOf, MAX_PANES, layoutReducer, normalizeLayout, paneKey, type LayoutAction } from './layout';
 import type { LayoutState, PaneRef } from '../types';
 
 const ref = (id: string, provider: PaneRef['provider'] = 'claude'): PaneRef => ({ provider, id });
@@ -209,5 +209,102 @@ describe('invariants', () => {
       expect(s.focus).toBeGreaterThanOrEqual(0);
       expect(s.focus).toBeLessThanOrEqual(Math.max(0, s.panes.length - 1));
     }
+  });
+});
+
+describe('pane widths', () => {
+  const sized = (list: string[], sizes: number[], focus = 0): LayoutState => ({ ...withPanes(list, focus), sizes });
+
+  it('stores custom widths and drops them again when they are equal', () => {
+    const s = run(withPanes(['a', 'b']), { type: 'resize', sizes: [7000, 3000] });
+    expect(s.sizes).toEqual([7000, 3000]);
+    const back = run(s, { type: 'resize', sizes: [5000, 5000] });
+    expect(back.sizes).toBeUndefined();
+    expect(run(s, { type: 'resize', sizes: null }).sizes).toBeUndefined();
+  });
+
+  it('keeps every pane above the minimum width', () => {
+    const s = run(withPanes(['a', 'b']), { type: 'resize', sizes: [9900, 100] });
+    expect(s.sizes![1]).toBeGreaterThanOrEqual(1200);
+    expect(s.sizes!.reduce((x, y) => x + y, 0)).toBe(10000);
+  });
+
+  it('ignores widths that do not match the pane count', () => {
+    const before = withPanes(['a', 'b', 'c']);
+    expect(run(before, { type: 'resize', sizes: [5000, 5000] })).toBe(before);
+  });
+
+  it('a split takes half of the pane it was dropped on', () => {
+    const s = run(sized(['a', 'b'], [7000, 3000]), { type: 'split', index: 0, ref: ref('x') });
+    expect(ids(s)).toEqual(['a', 'x', 'b']);
+    expect(s.sizes).toEqual([3500, 3500, 3000]);
+  });
+
+  it('closing a pane gives its width to the neighbour', () => {
+    const s = run(sized(['a', 'b', 'c'], [5000, 3000, 2000]), { type: 'close', index: 1 });
+    expect(ids(s)).toEqual(['a', 'c']);
+    expect(s.sizes).toEqual([8000, 2000]);
+    const first = run(sized(['a', 'b', 'c'], [5000, 3000, 2000]), { type: 'close', index: 0 });
+    expect(first.sizes).toEqual([8000, 2000]);
+  });
+
+  it('closing down to one pane forgets the widths', () => {
+    expect(run(sized(['a', 'b'], [7000, 3000]), { type: 'close', index: 0 }).sizes).toBeUndefined();
+  });
+
+  it('replacing a session keeps the slot width', () => {
+    const s = run(sized(['a', 'b'], [7000, 3000]), { type: 'replace', index: 1, ref: ref('x') });
+    expect(s.sizes).toEqual([7000, 3000]);
+  });
+
+  it('restores saved widths only when every pane survived', () => {
+    expect(normalizeLayout({ panes: [ref('a'), ref('b')], sizes: [6000, 4000] }).sizes).toEqual([6000, 4000]);
+    const dropped = normalizeLayout({ panes: [ref('a'), { provider: 'gpt' as never, id: 'z' }], sizes: [6000, 4000] });
+    expect(dropped.sizes).toBeUndefined();
+  });
+});
+
+describe('stacking panes (top/bottom)', () => {
+  it('puts a pane below another in the same column', () => {
+    const s = run(withPanes(['a', 'b']), { type: 'split', index: 0, ref: ref('x'), side: 'bottom' });
+    expect(ids(s)).toEqual(['a', 'x', 'b']);
+    expect(s.rows).toEqual([2, 1]);
+    expect(columnsOf(s).map((c) => c.panes.map((p) => p.id))).toEqual([['a', 'x'], ['b']]);
+    expect(s.focus).toBe(1);
+  });
+
+  it('puts a pane above, and a left/right split adds a column next to the whole column', () => {
+    let s = run(withPanes(['a']), { type: 'split', index: 0, ref: ref('x'), side: 'top' });
+    expect(ids(s)).toEqual(['x', 'a']);
+    s = run(s, { type: 'split', index: 1, ref: ref('y'), side: 'right' });
+    expect(columnsOf(s).map((c) => c.panes.map((p) => p.id))).toEqual([['x', 'a'], ['y']]);
+  });
+
+  it('closing the last pane of a stack drops the stack back to columns', () => {
+    const stacked = run(withPanes(['a', 'b']), { type: 'split', index: 0, ref: ref('x'), side: 'bottom' });
+    const s = run(stacked, { type: 'close', index: 1 });
+    expect(ids(s)).toEqual(['a', 'b']);
+    expect(s.rows).toBeUndefined();
+  });
+
+  it('moving an open pane into another column', () => {
+    const s = run(withPanes(['a', 'b', 'c']), { type: 'split', index: 0, ref: ref('c'), side: 'bottom' });
+    expect(columnsOf(s).map((c) => c.panes.map((p) => p.id))).toEqual([['a', 'c'], ['b']]);
+    expect(unique(s)).toBe(true);
+  });
+
+  it('keeps custom heights inside a column', () => {
+    const stacked = run(withPanes(['a']), { type: 'split', index: 0, ref: ref('x'), side: 'bottom' });
+    const s = run(stacked, { type: 'resizeRows', col: 0, sizes: [7000, 3000] });
+    expect(s.heights).toEqual([7000, 3000]);
+    expect(run(s, { type: 'resizeRows', col: 0, sizes: null }).heights).toBeUndefined();
+  });
+
+  it('restores columns only when they match the panes', () => {
+    const ok = normalizeLayout({ panes: [ref('a'), ref('b'), ref('c')], rows: [2, 1], sizes: [6000, 4000] });
+    expect(ok.rows).toEqual([2, 1]);
+    expect(ok.sizes).toEqual([6000, 4000]);
+    const bad = normalizeLayout({ panes: [ref('a'), ref('b')], rows: [3] });
+    expect(bad.rows).toBeUndefined();
   });
 });

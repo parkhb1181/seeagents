@@ -1,9 +1,9 @@
 import { useState } from 'react';
-import { ExternalLink, RefreshCw } from 'lucide-react';
+import { ExternalLink, Power, RefreshCw, Settings as Gear } from 'lucide-react';
 import { api } from '../api';
 import { Mark, QuotaBar, Skeleton, StatusDot, Wordmark } from '../components/ui';
 import { useT } from '../i18n';
-import { accountName, fmtDate, fmtPercent, fmtRelative, overallQuota, pickWindows, rankedAccounts } from '../lib/format';
+import { fmtDate, modelName, fmtPercent, fmtRelative, overallQuota, pickWindows, rankedAccounts } from '../lib/format';
 import { allSessions, byUrgency, countStatuses, expressionFor, folderOf, sessionKey } from '../lib/status';
 import { useData } from '../state/app';
 
@@ -123,7 +123,7 @@ export function Tray() {
                 return (
                   <li key={a.id}>
                     <span className="tray-acct">
-                      {accountName(a)}
+                      {modelName(a, data?.accounts ?? [])}
                       {banked && <span className="muted small"> · {t('acct.banked', { n: a.banked_resets.length, when: fmtDate(banked, lang) })}</span>}
                     </span>
                     <QuotaBar label={t('acct.fiveShort')} remaining={five?.remaining_percent} />
@@ -137,12 +137,12 @@ export function Tray() {
       </main>
 
       <footer className="tray-foot">
-        <a href="#/settings" target={MAIN_WINDOW} className="btn btn-small">
-          {t('nav.settings')}
+        <a href="#/settings" target={MAIN_WINDOW} className="icon-btn" aria-label={t('nav.settings')} title={t('nav.settings')}>
+          <Gear size={16} aria-hidden="true" />
         </a>
         <span className="muted small grow center">{data ? t('acct.synced', { when: fmtRelative(data.generated_at, lang) }) : ''}</span>
-        <button type="button" className="btn btn-small" onClick={quit}>
-          {t('tray.quit')}
+        <button type="button" className="icon-btn" aria-label={t('tray.quit')} title={t('tray.quit')} onClick={quit}>
+          <Power size={16} aria-hidden="true" />
         </button>
       </footer>
     </div>

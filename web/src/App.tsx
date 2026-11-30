@@ -57,7 +57,7 @@ function Shell() {
 
   useEffect(() => {
     document.body.classList.toggle('is-tray', route.name === 'tray');
-    if (route.name !== 'tray') window.name = 'seeagents-main';
+    if (route.name !== 'tray' && !route.solo) window.name = 'seeagents-main';
     const titles: Record<RouteName, string> = {
       workspace: 'SeeAgents',
       accounts: `${t('acct.title')} · SeeAgents`,
@@ -83,7 +83,7 @@ function Shell() {
       {route.name === 'accounts' && <Accounts />}
       {route.name === 'settings' && <Settings />}
       {route.name === 'tray' && <Tray />}
-      {route.name === 'workspace' && <Workspace openParam={route.open} />}
+      {route.name === 'workspace' && <Workspace key={route.solo ?? 'main'} openParam={route.open} solo={route.solo} />}
     </ErrorBoundary>
   );
 }

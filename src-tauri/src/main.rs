@@ -163,6 +163,17 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     tauri::async_runtime::spawn(follow(handle.clone()));
     tauri::async_runtime::spawn(updates::run(handle.clone()));
+    // Sessions dragged out of the window (or "Open in new window") get their own window.
+    let windows = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let req = desktop::next_window_request().await;
+            let app = windows.clone();
+            let _ = windows.run_on_main_thread(move || {
+                shell::open_session_window(&app, &req.session, req.at);
+            });
+        }
+    });
     // Tray popover "Quit" arrives through the local API.
     tauri::async_runtime::spawn(async move {
         desktop::quit_requested().await;
@@ -196,7 +207,44 @@ fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
     }
 }
 
+/// `SeeAgents delegate …`, `SeeAgents --mcp`, `SeeAgents skill`: the command-line
+/// entry points agents use (through the `seeagents` link the app installs). They run
+/// and exit without starting the app or touching the running instance.
+fn run_cli_and_exit() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(first) = args.first().map(String::as_str) else {
+        return;
+    };
+    if !matches!(first, "delegate" | "--mcp" | "mcp" | "skill") {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let code = runtime.block_on(async {
+        match first {
+            "delegate" => seeagents::cli::delegate(&args[1..]).await,
+            "skill" => {
+                seeagents::cli::skill_guide();
+                std::process::ExitCode::SUCCESS
+            }
+            _ => {
+                seeagents::cli::mcp_stdio().await;
+                std::process::ExitCode::SUCCESS
+            }
+        }
+    });
+    drop(runtime);
+    std::process::exit(if code == std::process::ExitCode::SUCCESS {
+        0
+    } else {
+        1
+    });
+}
+
 fn main() {
+    run_cli_and_exit();
     let app = tauri::Builder::default()
         // Must be first: a second launch only wakes the running app.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {

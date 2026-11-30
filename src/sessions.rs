@@ -72,6 +72,71 @@ pub struct SendSessionPromptReq {
     #[allow(dead_code)]
     #[serde(default = "default_true")]
     pub auto_send: bool,
+    /// Model for this turn (`--model` / `-m`). None = the session's own.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Reasoning effort for this turn (`--effort` / `model_reasoning_effort`).
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Fast mode: Claude `fast`, Codex a service tier id (`priority`, `ultrafast`).
+    #[serde(default)]
+    pub fast: Option<String>,
+    /// `live`: hand the message to the program that has the session open (Codex
+    /// queue, or paste into the Claude window). Default: resume it with the CLI here
+    /// (which forks the conversation if something else is writing it).
+    #[serde(default)]
+    pub route: Option<String>,
+}
+
+/// A model or effort name is passed to the CLI as one argument: letters, digits
+/// and `.-_:[]` only, so nothing can turn it into another option or a shell word.
+fn clean_choice(raw: Option<&str>) -> Option<String> {
+    let v = raw?.trim();
+    let ok = !v.is_empty()
+        && v.len() <= 80
+        && !v.starts_with('-')
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_:[]".contains(c));
+    ok.then(|| v.to_owned())
+}
+
+/// `--model X --effort Y` (Claude) or `-m X -c model_reasoning_effort="Y"` (Codex).
+fn model_args(
+    provider: ProviderKind,
+    model: Option<&str>,
+    effort: Option<&str>,
+    fast: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let model = clean_choice(model);
+    let effort = clean_choice(effort);
+    let fast = clean_choice(fast);
+    match provider {
+        ProviderKind::Claude => {
+            if let Some(m) = model {
+                out.extend(["--model".to_owned(), m]);
+            }
+            if let Some(e) = effort {
+                out.extend(["--effort".to_owned(), e]);
+            }
+            if fast.is_some() {
+                out.extend(["--settings".to_owned(), r#"{"fastMode":true}"#.to_owned()]);
+            }
+        }
+        ProviderKind::Codex => {
+            if let Some(m) = model {
+                out.extend(["-m".to_owned(), m]);
+            }
+            if let Some(e) = effort {
+                out.extend(["-c".to_owned(), format!("model_reasoning_effort=\"{e}\"")]);
+            }
+            if let Some(tier) = fast {
+                out.extend(["-c".to_owned(), format!("service_tier=\"{tier}\"")]);
+            }
+        }
+        ProviderKind::Antigravity => {}
+    }
+    out
 }
 
 #[derive(Debug, Serialize)]
@@ -101,6 +166,12 @@ pub struct StartNewSessionReq {
     #[serde(default)]
     pub cwd: Option<String>,
     pub prompt: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub fast: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1613,6 +1684,113 @@ async fn try_codex_queue_fallback(
     }
 }
 
+/// Deliver a message to the program that has the session open, so the conversation
+/// continues there instead of forking:
+/// - Codex: `codex queue --thread <id>`, which the running Codex picks up.
+/// - Claude: bring its window to the front and paste + Return into it (macOS; the
+///   clipboard is restored afterwards). Only when that exact window was found.
+async fn send_to_live_session(
+    req: &SendSessionPromptReq,
+    prompt: &str,
+) -> Result<SendSessionPromptResp, String> {
+    let id = req
+        .resume_id
+        .as_deref()
+        .unwrap_or(&req.session_id)
+        .trim()
+        .to_owned();
+    match req.provider {
+        ProviderKind::Codex => {
+            let bin = find_cli_binary("codex").ok_or("codex is not installed")?;
+            try_codex_queue_fallback(&bin, &enriched_path(), req.cwd.as_deref(), &id, prompt)
+                .await?;
+            Ok(SendSessionPromptResp {
+                ok: true,
+                mode: "live_queued".into(),
+                target: req.provider.display_name().to_owned(),
+                auto_sent: true,
+                hint: None,
+            })
+        }
+        ProviderKind::Claude => paste_into_session_window(req.provider, &id, prompt).await,
+        ProviderKind::Antigravity => Err("Antigravity sessions can't be reached from here".into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn read_clipboard() -> Option<String> {
+    let out = Command::new("/usr/bin/pbpaste").output().await.ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(target_os = "macos")]
+async fn paste_into_session_window(
+    provider: ProviderKind,
+    id: &str,
+    prompt: &str,
+) -> Result<SendSessionPromptResp, String> {
+    let previous = read_clipboard().await;
+    if !crate::platform::copy_to_clipboard(prompt).await {
+        return Err("Could not use the clipboard".into());
+    }
+    let focus = crate::focus::focus_session(provider, id).await;
+    // Only paste into the session's own window, never into whatever app came forward.
+    if !focus.ok || !matches!(focus.method, "window" | "deeplink") {
+        return Err(
+            "Its window wasn't found · the message is copied, paste it there with ⌘V".into(),
+        );
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    let script = concat!(
+        "tell application \"System Events\"\n",
+        "  key code 9 using command down\n",
+        "  delay 0.25\n",
+        "  key code 36\n",
+        "end tell"
+    );
+    let out = Command::new("/usr/bin/osascript")
+        .args(["-e", script])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(text) = previous {
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let _ = crate::platform::copy_to_clipboard(&text).await;
+        });
+    }
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(
+            if stderr.contains("-1743") || stderr.contains("Not authorized") {
+                "Allow SeeAgents to control System Events (Privacy & Security → Automation), then try again · the message is copied".into()
+            } else {
+                "Allow SeeAgents in Privacy & Security → Accessibility, then try again · the message is copied".into()
+            },
+        );
+    }
+    Ok(SendSessionPromptResp {
+        ok: true,
+        mode: "live_pasted".into(),
+        target: provider.display_name().to_owned(),
+        auto_sent: true,
+        hint: None,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn paste_into_session_window(
+    provider: ProviderKind,
+    id: &str,
+    prompt: &str,
+) -> Result<SendSessionPromptResp, String> {
+    let _ = crate::platform::copy_to_clipboard(prompt).await;
+    let _ = crate::focus::focus_session(provider, id).await;
+    Err("Message copied and its window brought forward · paste it there".into())
+}
+
 /// Send a follow-up prompt directly into the EXACT session & project via the official native CLI
 /// (`codex exec resume <UUID>` / `claude --resume <UUID> -p`) — zero focus bugs, zero wrong-project paste!
 /// When a Codex thread already has an active writer (e.g., open in Codex Desktop), automatically falls back
@@ -1624,6 +1802,9 @@ pub async fn send_prompt_to_session(
     let prompt = req.prompt.trim().to_owned();
     if prompt.is_empty() {
         return Err("Prompt is empty".into());
+    }
+    if req.route.as_deref() == Some("live") {
+        return send_to_live_session(&req, &prompt).await;
     }
 
     let prov_key = match req.provider {
@@ -1710,16 +1891,24 @@ pub async fn send_prompt_to_session(
             }
             match provider {
                 ProviderKind::Codex => {
-                    cmd.args([
-                        "exec",
-                        "resume",
-                        "--skip-git-repo-check",
-                        &resume_owned,
-                        &prompt,
-                    ]);
+                    cmd.args(["exec", "resume", "--skip-git-repo-check"]);
+                    cmd.args(model_args(
+                        provider,
+                        req.model.as_deref(),
+                        req.effort.as_deref(),
+                        req.fast.as_deref(),
+                    ));
+                    cmd.args([&resume_owned, &prompt]);
                 }
                 ProviderKind::Claude => {
-                    cmd.args(["--resume", &resume_owned, "-p", &prompt]);
+                    cmd.args(["--resume", &resume_owned]);
+                    cmd.args(model_args(
+                        provider,
+                        req.model.as_deref(),
+                        req.effort.as_deref(),
+                        req.fast.as_deref(),
+                    ));
+                    cmd.args(["-p", &prompt]);
                 }
                 ProviderKind::Antigravity => unreachable!(),
             }
@@ -2038,9 +2227,22 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
 
         match provider {
             ProviderKind::Codex => {
-                cmd.args(["exec", "--skip-git-repo-check", &prompt]);
+                cmd.args(["exec", "--skip-git-repo-check"]);
+                cmd.args(model_args(
+                    req.provider,
+                    req.model.as_deref(),
+                    req.effort.as_deref(),
+                    req.fast.as_deref(),
+                ));
+                cmd.arg(&prompt);
             }
             ProviderKind::Claude => {
+                cmd.args(model_args(
+                    req.provider,
+                    req.model.as_deref(),
+                    req.effort.as_deref(),
+                    req.fast.as_deref(),
+                ));
                 cmd.args(["-p", &prompt]);
             }
             ProviderKind::Antigravity => unreachable!(),
@@ -2101,5 +2303,560 @@ mod tests {
         let sample = "2026-11-28T07:00:57.765673Z ERROR codex_core::session::session: failed to initialize thread persistence: thread-store conflict: thread 019fcc07-ad86-7b30-bed8-2012d9471d60 already has an active writer\nError: thread/resume: thread/resume failed: thread 019fcc07-ad86-7b30-bed8-2012d9471d60 already has an active writer (code -32600)";
         assert!(is_codex_writer_conflict(sample));
         assert!(!is_codex_writer_conflict("Error: network timeout"));
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelChoice {
+    pub id: String,
+    pub label: String,
+    /// Efforts this model accepts (empty = the provider's list).
+    pub efforts: Vec<String>,
+    /// Faster service tiers (empty = the provider's list).
+    pub fast: Vec<FastTier>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FastTier {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderModels {
+    pub models: Vec<ModelChoice>,
+    pub efforts: Vec<String>,
+    /// Fast tiers when a model lists none of its own.
+    pub fast: Vec<FastTier>,
+    /// What the CLI uses when nothing is chosen.
+    pub default_model: Option<String>,
+    pub default_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelsResp {
+    pub claude: ProviderModels,
+    pub codex: ProviderModels,
+}
+
+/// `GET /api/models`: what the model and effort pickers offer. Claude takes
+/// aliases for its latest models; Codex lists what its own model cache says.
+pub fn available_models() -> ModelsResp {
+    let claude_efforts: Vec<String> = ["low", "medium", "high", "xhigh", "max"]
+        .map(str::to_owned)
+        .to_vec();
+    let claude = ProviderModels {
+        models: [
+            ("fable", "Fable"),
+            ("opus", "Opus"),
+            ("sonnet", "Sonnet"),
+            ("haiku", "Haiku"),
+        ]
+        .into_iter()
+        .map(|(id, label)| ModelChoice {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            efforts: Vec::new(),
+            fast: Vec::new(),
+        })
+        .collect(),
+        efforts: claude_efforts,
+        fast: vec![FastTier {
+            id: "fast".into(),
+            name: "Fast".into(),
+            description: "Faster output, uses more of the plan".into(),
+        }],
+        default_model: None,
+        default_effort: None,
+    };
+
+    let home = dirs::home_dir();
+    let mut codex_models = Vec::new();
+    if let Some(cache) = home
+        .as_ref()
+        .and_then(|h| fs::read(h.join(".codex/models_cache.json")).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        && let Some(list) = cache.get("models").and_then(Value::as_array)
+    {
+        for m in list {
+            if m.get("visibility").and_then(Value::as_str) == Some("hide") {
+                continue;
+            }
+            let Some(id) = m.get("slug").and_then(Value::as_str) else {
+                continue;
+            };
+            let label = m.get("display_name").and_then(Value::as_str).unwrap_or(id);
+            let efforts = m
+                .get("supported_reasoning_levels")
+                .and_then(Value::as_array)
+                .map(|levels| {
+                    levels
+                        .iter()
+                        .filter_map(|l| l.get("effort").and_then(Value::as_str).map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let fast = m
+                .get("service_tiers")
+                .and_then(Value::as_array)
+                .map(|tiers| {
+                    tiers
+                        .iter()
+                        .filter_map(|t| {
+                            Some(FastTier {
+                                id: t.get("id")?.as_str()?.to_owned(),
+                                name: t
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Fast")
+                                    .to_owned(),
+                                description: t
+                                    .get("description")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            codex_models.push(ModelChoice {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                efforts,
+                fast,
+            });
+        }
+    }
+    let config = home
+        .as_ref()
+        .and_then(|h| fs::read_to_string(h.join(".codex/config.toml")).ok())
+        .unwrap_or_default();
+    let toml_value = |key: &str| {
+        config.lines().find_map(|line| {
+            let (k, v) = line.split_once('=')?;
+            (k.trim() == key).then(|| v.trim().trim_matches('"').to_owned())
+        })
+    };
+    let codex = ProviderModels {
+        models: codex_models,
+        efforts: ["low", "medium", "high", "xhigh"]
+            .map(str::to_owned)
+            .to_vec(),
+        fast: Vec::new(),
+        default_model: toml_value("model"),
+        default_effort: toml_value("model_reasoning_effort"),
+    };
+    ModelsResp { claude, codex }
+}
+
+#[cfg(test)]
+mod model_arg_tests {
+    use super::*;
+
+    #[test]
+    fn model_effort_and_fast_become_safe_cli_args() {
+        assert_eq!(
+            model_args(ProviderKind::Claude, Some("opus"), Some("high"), None),
+            ["--model", "opus", "--effort", "high"]
+        );
+        assert_eq!(
+            model_args(
+                ProviderKind::Codex,
+                Some("gpt-6.2-sol"),
+                Some("xhigh"),
+                Some("priority")
+            ),
+            [
+                "-m",
+                "gpt-6.2-sol",
+                "-c",
+                "model_reasoning_effort=\"xhigh\"",
+                "-c",
+                "service_tier=\"priority\""
+            ]
+        );
+        assert_eq!(
+            model_args(ProviderKind::Claude, None, None, Some("fast")),
+            ["--settings", r#"{"fastMode":true}"#]
+        );
+        assert!(
+            model_args(
+                ProviderKind::Claude,
+                Some("--dangerous"),
+                Some("a b"),
+                Some("x y")
+            )
+            .is_empty()
+        );
+        assert!(model_args(ProviderKind::Codex, None, Some(""), None).is_empty());
+        assert_eq!(
+            model_args(
+                ProviderKind::Claude,
+                Some("claude-opus-5-5[1m]"),
+                None,
+                None
+            ),
+            ["--model", "claude-opus-5-5[1m]"]
+        );
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ShellReq {
+    pub cwd: Option<String>,
+    pub command: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ShellResp {
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    /// Output was longer than the cap and was cut.
+    pub truncated: bool,
+    pub timed_out: bool,
+    pub cwd: String,
+}
+
+const SHELL_OUTPUT_CAP: usize = 30_000;
+const SHELL_TIMEOUT_SECS: u64 = 120;
+
+fn cap_output(bytes: &[u8]) -> (String, bool) {
+    let text = String::from_utf8_lossy(bytes);
+    if text.len() <= SHELL_OUTPUT_CAP {
+        return (text.into_owned(), false);
+    }
+    let mut end = SHELL_OUTPUT_CAP;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_owned(), true)
+}
+
+/// `POST /api/sessions/shell`: the composer's `!command` mode. Runs one command in
+/// the session's folder with the user's login shell (like typing it in a terminal
+/// there), waits at most 2 minutes and returns capped output.
+pub async fn run_shell(req: ShellReq) -> Result<ShellResp, String> {
+    let command = req.command.trim().to_owned();
+    if command.is_empty() {
+        return Err("The command is empty".into());
+    }
+    // Unlike starting a session, a missing folder is an error here: running the
+    // command somewhere else (the home folder) would be a surprise.
+    let cwd = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let p = match raw.strip_prefix("~/") {
+                Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
+                None => PathBuf::from(raw),
+            };
+            if !p.is_dir() {
+                return Err(format!("Not a folder: {raw}"));
+            }
+            p
+        }
+        None => expand_user_dir(None),
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("cmd");
+        c.args(["/C", &command]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| Path::new(s).is_file())
+            .unwrap_or_else(|| "/bin/sh".to_owned());
+        let mut c = tokio::process::Command::new(shell);
+        c.args(["-lc", &command]);
+        c
+    };
+    cmd.current_dir(&cwd)
+        .env("PATH", enriched_path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start the shell: {e}"))?;
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_secs(SHELL_TIMEOUT_SECS),
+        child.wait_with_output(),
+    )
+    .await;
+    let cwd_text = cwd.display().to_string();
+    match waited {
+        Err(_) => Ok(ShellResp {
+            exit_code: None,
+            stdout: String::new(),
+            stderr: format!("Stopped after {SHELL_TIMEOUT_SECS}s."),
+            truncated: false,
+            timed_out: true,
+            cwd: cwd_text,
+        }),
+        Ok(Err(e)) => Err(e.to_string()),
+        Ok(Ok(out)) => {
+            let (stdout, cut_out) = cap_output(&out.stdout);
+            let (stderr, cut_err) = cap_output(&out.stderr);
+            Ok(ShellResp {
+                exit_code: out.status.code(),
+                stdout,
+                stderr,
+                truncated: cut_out || cut_err,
+                timed_out: false,
+                cwd: cwd_text,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn runs_in_the_folder_and_reports_the_exit_code() {
+        let dir = std::env::temp_dir();
+        let ok = run_shell(ShellReq {
+            cwd: Some(dir.display().to_string()),
+            command: "echo hi; exit 3".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(ok.stdout.trim(), "hi");
+        assert_eq!(ok.exit_code, Some(3));
+        assert!(
+            run_shell(ShellReq {
+                cwd: None,
+                command: "  ".into()
+            })
+            .await
+            .is_err()
+        );
+        assert!(
+            run_shell(ShellReq {
+                cwd: Some("/definitely/not/here".into()),
+                command: "true".into()
+            })
+            .await
+            .is_err()
+        );
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct SlashCommand {
+    /// What is typed after `/` (or inserted into the prompt).
+    pub name: String,
+    pub description: String,
+    /// `app` = handled by SeeAgents (model, effort, new, stop); `command` / `skill` =
+    /// sent to the agent as text; `prompt` = Codex custom prompt.
+    pub kind: &'static str,
+    /// `user`, `project` or `app`.
+    pub scope: &'static str,
+    /// Text put in the composer when picked (for `app` items: empty).
+    pub insert: String,
+}
+
+/// `description:` (or `name:`) from a Markdown file's front matter, else its first text line.
+fn front_matter(text: &str) -> (Option<String>, String) {
+    let mut name = None;
+    let mut desc = String::new();
+    let mut lines = text.lines();
+    if text.starts_with("---") {
+        lines.next();
+        for line in lines.by_ref() {
+            if line.trim() == "---" {
+                break;
+            }
+            if let Some(v) = line.strip_prefix("name:") {
+                name = Some(v.trim().trim_matches('"').to_owned());
+            } else if let Some(v) = line.strip_prefix("description:") {
+                desc = v.trim().trim_matches('"').to_owned();
+            }
+        }
+    }
+    if desc.is_empty() {
+        desc = lines
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .unwrap_or("")
+            .to_owned();
+    }
+    let desc: String = desc.chars().take(160).collect();
+    (name, desc)
+}
+
+/// `<dir>/**/*.md` as slash commands; sub-folders become `a:b` names.
+fn command_files(
+    dir: &Path,
+    scope: &'static str,
+    kind: &'static str,
+    prefix: &str,
+    out: &mut Vec<SlashCommand>,
+) {
+    fn walk(dir: &Path, depth: usize, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() && depth < 3 {
+                walk(&p, depth + 1, found);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("md") {
+                found.push(p);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(dir, 0, &mut found);
+    for path in found {
+        let Ok(rel) = path.strip_prefix(dir) else {
+            continue;
+        };
+        let name = rel
+            .with_extension("")
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(":");
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let (_, description) = front_matter(&text);
+        let name = format!("{prefix}{name}");
+        out.push(SlashCommand {
+            insert: format!("/{name} "),
+            name,
+            description,
+            kind,
+            scope,
+        });
+    }
+}
+
+/// `<dir>/<skill>/SKILL.md` as skills.
+fn skill_dirs(dir: &Path, scope: &'static str, invoke: char, out: &mut Vec<SlashCommand>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file = entry.path().join("SKILL.md");
+        let Ok(text) = fs::read_to_string(&file) else {
+            continue;
+        };
+        let (name, description) = front_matter(&text);
+        let name = name.unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
+        out.push(SlashCommand {
+            insert: format!("{invoke}{name} "),
+            name,
+            description,
+            kind: "skill",
+            scope,
+        });
+    }
+}
+
+/// `GET /api/commands?provider=&cwd=`: what `/` offers in the composer for this agent:
+/// the app's own actions, then the user's and the project's commands and skills.
+pub fn slash_commands(provider: ProviderKind, cwd: Option<&str>) -> Vec<SlashCommand> {
+    let app = |name: &str, description: &str| SlashCommand {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        kind: "app",
+        scope: "app",
+        insert: String::new(),
+    };
+    let mut out = vec![
+        app("model", "Change the model for the next messages"),
+        app(
+            "effort",
+            "Change the reasoning effort for the next messages",
+        ),
+        app("new", "Start a new session in this folder"),
+        app("stop", "Stop the run started from here"),
+    ];
+    let home = dirs::home_dir().unwrap_or_default();
+    let project = cwd.map(PathBuf::from).filter(|p| p.is_dir());
+    let mut found = Vec::new();
+    match provider {
+        ProviderKind::Claude => {
+            if let Some(p) = &project {
+                command_files(
+                    &p.join(".claude/commands"),
+                    "project",
+                    "command",
+                    "",
+                    &mut found,
+                );
+                skill_dirs(&p.join(".claude/skills"), "project", '/', &mut found);
+            }
+            command_files(
+                &home.join(".claude/commands"),
+                "user",
+                "command",
+                "",
+                &mut found,
+            );
+            skill_dirs(&home.join(".claude/skills"), "user", '/', &mut found);
+        }
+        ProviderKind::Codex => {
+            command_files(
+                &home.join(".codex/prompts"),
+                "user",
+                "prompt",
+                "prompts:",
+                &mut found,
+            );
+            if let Some(p) = &project {
+                skill_dirs(&p.join(".codex/skills"), "project", '$', &mut found);
+            }
+            skill_dirs(&home.join(".codex/skills"), "user", '$', &mut found);
+        }
+        ProviderKind::Antigravity => {}
+    }
+    // A project item hides a user item of the same name, as in the CLIs.
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|c| seen.insert(c.name.clone()));
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found.truncate(300);
+    out.extend(found);
+    out
+}
+
+#[cfg(test)]
+mod slash_tests {
+    use super::*;
+
+    #[test]
+    fn lists_project_commands_and_skills_with_descriptions() {
+        let dir = std::env::temp_dir().join(format!("seeagents-slash-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join(".claude/commands/git")).unwrap();
+        fs::write(
+            dir.join(".claude/commands/git/ship.md"),
+            "---\ndescription: Commit and push\n---\nDo it",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join(".claude/skills/review")).unwrap();
+        fs::write(
+            dir.join(".claude/skills/review/SKILL.md"),
+            "---\nname: review\ndescription: Review the diff\n---\n",
+        )
+        .unwrap();
+        let list = slash_commands(ProviderKind::Claude, Some(dir.to_str().unwrap()));
+        let ship = list
+            .iter()
+            .find(|c| c.name == "git:ship")
+            .expect("namespaced command");
+        assert_eq!(
+            (ship.description.as_str(), ship.insert.as_str()),
+            ("Commit and push", "/git:ship ")
+        );
+        let review = list.iter().find(|c| c.name == "review").expect("skill");
+        assert_eq!((review.kind, review.scope), ("skill", "project"));
+        assert_eq!(list[0].kind, "app");
+        fs::remove_dir_all(&dir).ok();
     }
 }

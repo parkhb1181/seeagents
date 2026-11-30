@@ -40,7 +40,30 @@
     "openHere": "在窗格 {n} 中打开",
     "openNew": "在新窗格中打开",
     "hiddenDone": "已隐藏 {n} 个较早完成项",
-    "hiddenDone_one": "已隐藏 1 个较早完成项"
+    "hiddenDone_one": "已隐藏 1 个较早完成项",
+    "history": "历史会话",
+    "historyHint": "这台电脑上所有 Claude Code 和 Codex 会话。打开即可继续对话",
+    "historyEmpty": "没有历史会话",
+    "historyMore": "还有 {n} 个 · 搜索以缩小范围",
+    "historyError": "无法加载历史会话",
+    "pinned": "已置顶",
+    "pin": "置顶",
+    "unpin": "取消置顶",
+    "unread": "未读",
+    "markUnread": "标为未读",
+    "markRead": "标为已读",
+    "rename": "重命名",
+    "renameLabel": "会话名称",
+    "archive": "归档",
+    "unarchive": "取消归档",
+    "archived": "已归档",
+    "trash": "移到废纸篓",
+    "trashTitle": "将此会话移到废纸篓？",
+    "trashBody": "“{title}”的记录文件将移到废纸篓，可以从那里恢复。",
+    "trashConfirm": "移到废纸篓",
+    "agent": "智能体",
+    "moreAgents": "还有 {n} 个智能体",
+    "openWindow": "在新窗口中打开"
   },
   "pane": {
     "label": "窗格 {n}",
@@ -50,6 +73,7 @@
     "changes": "仅文件改动",
     "goWindow": "前往窗口",
     "close": "关闭窗格 {n}",
+    "resize": "调整窗格 {a} 和 {b} 的宽度（拖动或方向键，双击恢复等宽）",
     "missingTitle": "会话不在列表中",
     "missingBody": "已结束较久或日志已移动 · 请选择其他会话"
   },
@@ -123,11 +147,48 @@
     "needsHelp": "权限请求仅可在对应窗口中回应",
     "goWindow": "前往窗口",
     "external": "正在{app}中运行 · 从此处发送将使对话分叉",
+    "liveTo": "已在 {app} 中打开 · 发送到该窗口",
+    "liveQueued": "已加入正在运行的 Codex 对话",
+    "livePasted": "已发送到 {app}",
+    "forkInstead": "改为在这里分支",
+    "forkOn": "下一条消息将在这里另起分支（原窗口看不到）",
+    "forkCancel": "取消",
     "appTerminal": "终端",
     "appDesktop": "桌面应用",
     "appOther": "其他窗口",
     "focusOk": "已切换窗口",
-    "focusFail": "未找到窗口 · 请手动切换"
+    "focusFail": "未找到窗口 · 请手动切换",
+    "model": "模型",
+    "effort": "推理强度",
+    "modelDefault": "默认",
+    "effortLevels": {
+      "low": "低",
+      "medium": "中",
+      "high": "高",
+      "xhigh": "很高",
+      "max": "最高",
+      "ultra": "超高"
+    },
+    "phBash": "Shell 命令 · Enter 运行",
+    "shellRunning": "运行中…",
+    "shellAttached": "随下一条消息一起发送",
+    "shellDiscard": "移除",
+    "shellExit": "退出码 {code}",
+    "shellTimeout": "2 分钟后已停止",
+    "slashEmpty": "没有匹配的命令",
+    "slashApp": {
+      "model": "更改后续消息使用的模型",
+      "effort": "更改后续消息使用的推理强度",
+      "new": "在此文件夹新建会话",
+      "stop": "停止从这里启动的运行"
+    },
+    "scopeUser": "我的",
+    "scopeProject": "项目",
+    "scopeApp": "应用",
+    "fast": "快速模式",
+    "fastOff": "快速模式已关闭",
+    "reset": "恢复默认",
+    "fastUltra": "超快速模式"
   },
   "acct": {
     "title": "账号与额度",
@@ -349,6 +410,17 @@
     "creditsDesc": "基于 nocap (MIT) · agent-board",
     "diagnostics": "导出诊断信息",
     "diagnosticsDesc": "不含对话内容 · 仅设置和错误记录",
-    "export": "导出"
+    "export": "导出",
+    "delegate": "自动跨模型委派",
+    "delegateDesc": "Claude Code 和 Codex 会自动把审查和独立任务交给对方（只返回简短答复，选择剩余额度更多的一方）"
+  },
+  "quota": {
+    "title": "套餐用量上限",
+    "all": "查看全部",
+    "five": "5 小时限额",
+    "week": "每周 · 所有模型",
+    "left": "剩余 {pct}",
+    "resetsAt": "{when} 重置",
+    "ringLabel": "{name} 5 小时限额剩余 {pct}，查看详情"
   }
 }

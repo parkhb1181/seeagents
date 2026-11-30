@@ -297,7 +297,57 @@ pub fn cli_command(bin: &Path) -> Command {
         cmd.arg(target);
         return cmd;
     }
+    if let Some(native) = codex_native_binary(bin) {
+        // The npm launcher only re-execs this binary; skipping it avoids depending
+        // on whichever `node` comes first in PATH (some Node releases abort while
+        // reading the launcher's package.json).
+        let mut cmd = Command::new(&native.binary);
+        cmd.env("CODEX_MANAGED_BY_NPM", "1")
+            .env("CODEX_MANAGED_PACKAGE_ROOT", &native.package_root);
+        return cmd;
+    }
     Command::new(bin)
+}
+
+struct CodexNative {
+    binary: PathBuf,
+    package_root: PathBuf,
+}
+
+/// For an npm-installed `codex` (a symlink to `@openai/codex/bin/codex.js`), the
+/// platform binary the launcher would run.
+fn codex_native_binary(bin: &Path) -> Option<CodexNative> {
+    if cfg!(windows) {
+        return None;
+    }
+    let real = std::fs::canonicalize(bin).ok()?;
+    if real.file_name()?.to_str()? != "codex.js" {
+        return None;
+    }
+    let package_root = real.parent()?.parent()?.to_path_buf();
+    let (triple, platform_pkg) = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => ("aarch64-apple-darwin", "codex-darwin-arm64"),
+        ("macos", "x86_64") => ("x86_64-apple-darwin", "codex-darwin-x64"),
+        ("linux", "aarch64") => ("aarch64-unknown-linux-musl", "codex-linux-arm64"),
+        ("linux", "x86_64") => ("x86_64-unknown-linux-musl", "codex-linux-x64"),
+        _ => return None,
+    };
+    let vendor_roots = [
+        package_root
+            .join("node_modules/@openai")
+            .join(platform_pkg)
+            .join("vendor"),
+        package_root.parent()?.join(platform_pkg).join("vendor"),
+        package_root.join("vendor"),
+    ];
+    vendor_roots
+        .iter()
+        .map(|root| root.join(triple).join("bin").join("codex"))
+        .find(|p| p.is_file())
+        .map(|binary| CodexNative {
+            binary,
+            package_root,
+        })
 }
 
 // ------------------------------------------------------------

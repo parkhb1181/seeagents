@@ -101,40 +101,140 @@ export function Wordmark({ size = 15 }: { size?: number }) {
 }
 
 /** Status is always a distinct shape (● ◆ ▲ ○ ✓) — colour is only reinforcement. */
-export function StatusDot({ status, size = 9 }: { status: AgentStatus; size?: number }) {
+/**
+ * Subagent glyph: a thin-lined robot head (one antenna, two eyes), no fill, so it
+ * reads as "agent" without shouting. Coloured by `currentColor`.
+ */
+export function AgentMark({
+  size = 12,
+  label,
+  status,
+}: {
+  size?: number;
+  label?: string;
+  /** Colour the robot by state (subagent rows have no separate status dot). */
+  status?: AgentStatus;
+}) {
+  return (
+    <svg
+      className={`agent-mark${status ? ` agent-st-${status}` : ''}`}
+      width={size}
+      height={size}
+      viewBox="0 0 12 12"
+      fill="none"
+      role={label ? 'img' : undefined}
+      aria-label={label}
+      aria-hidden={label ? undefined : true}
+    >
+      <line x1="6" y1="1" x2="6" y2="3" stroke="currentColor" strokeWidth="1.1" strokeLinecap="round" />
+      <rect x="1.8" y="3.4" width="8.4" height="7" rx="2" stroke="currentColor" strokeWidth="1.1" />
+      <circle cx="4.5" cy="6.8" r="0.8" fill="currentColor" />
+      <circle cx="7.5" cy="6.8" r="0.8" fill="currentColor" />
+    </svg>
+  );
+}
+
+/**
+ * One circle per state, told apart by colour and by shape:
+ * needs (amber, filled, slow blink) · failed (red, filled) · running (lime, filled, pulse)
+ * · done and not yet seen (blue, filled) · done and seen (grey ring) · stopped (grey ring + centre dot).
+ */
+/**
+ * Which agent runs a session: a small glyph in that service's colour (shapes are our
+ * own, not company logos). Claude a clay spark, Codex a white hexagon knot,
+ * Antigravity a blue four-point star.
+ */
+export function ProviderMark({ provider, size = 13, title }: { provider: string; size?: number; title?: string }) {
+  const body =
+    provider === 'claude' ? (
+      <g stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+        <line x1="6" y1="1.2" x2="6" y2="10.8" />
+        <line x1="1.2" y1="6" x2="10.8" y2="6" />
+        <line x1="2.6" y1="2.6" x2="9.4" y2="9.4" />
+        <line x1="2.6" y1="9.4" x2="9.4" y2="2.6" />
+      </g>
+    ) : provider === 'codex' ? (
+      <g fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round">
+        <path d="M6 1.2 10.3 3.6v4.8L6 10.8 1.7 8.4V3.6Z" />
+        <path d="M6 4.1 7.7 5.05v1.9L6 7.9 4.3 6.95v-1.9Z" />
+      </g>
+    ) : (
+      <path d="M6 0.8C6.5 4 8 5.5 11.2 6 8 6.5 6.5 8 6 11.2 5.5 8 4 6.5 0.8 6 4 5.5 5.5 4 6 0.8Z" fill="currentColor" />
+    );
+  return (
+    <svg
+      className={`prov-mark prov-${provider}`}
+      width={size}
+      height={size}
+      viewBox="0 0 12 12"
+      role={title ? 'img' : undefined}
+      aria-label={title}
+      aria-hidden={title ? undefined : true}
+    >
+      {title && <title>{title}</title>}
+      {body}
+    </svg>
+  );
+}
+
+export function StatusDot({
+  status,
+  size = 9,
+  unseen = false,
+  researching = false,
+}: {
+  status: AgentStatus;
+  size?: number;
+  unseen?: boolean;
+  /** Running and looking something up: a small magnifier that sweeps. */
+  researching?: boolean;
+}) {
   const s = size;
-  const common = { 'aria-hidden': true, width: s + 2, height: s + 2, viewBox: '0 0 12 12', className: `dot dot-${status}` } as const;
-  if (status === 'needs') {
+  if (status === 'running' && researching) {
     return (
-      <svg {...common}>
-        <rect x="2.2" y="2.2" width="7.6" height="7.6" transform="rotate(45 6 6)" fill="currentColor" />
+      <svg aria-hidden="true" width={s + 3} height={s + 3} viewBox="0 0 12 12" className="dot dot-running dot-research">
+        <g className="lens">
+          <circle cx="5" cy="5" r="3.1" fill="none" stroke="currentColor" strokeWidth="1.4" />
+          <line x1="7.3" y1="7.3" x2="10.4" y2="10.4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+        </g>
       </svg>
     );
   }
-  if (status === 'failed') {
+  const variant = status === 'done' && unseen ? 'done-new' : status;
+  const common = {
+    'aria-hidden': true,
+    width: s + 2,
+    height: s + 2,
+    viewBox: '0 0 12 12',
+    className: `dot dot-${variant}`,
+  } as const;
+  if (status === 'running') {
+    // A solid dot with a thin ripple spreading out of it: alive and working, not "loading".
+    return (
+      <svg {...common} style={{ overflow: 'visible' }}>
+        <circle cx="6" cy="6" r="2.8" fill="currentColor" />
+        <circle className="ripple" cx="6" cy="6" r="2.8" fill="none" stroke="currentColor" strokeWidth="1" />
+      </svg>
+    );
+  }
+  if (status === 'done' && !unseen) {
     return (
       <svg {...common}>
-        <path d="M6 1.2 11.2 10.6H0.8Z" fill="currentColor" />
+        <circle cx="6" cy="6" r="3.9" fill="none" stroke="currentColor" strokeWidth="1.5" />
       </svg>
     );
   }
   if (status === 'stopped') {
     return (
       <svg {...common}>
-        <circle cx="6" cy="6" r="4.2" fill="none" stroke="currentColor" strokeWidth="1.8" />
-      </svg>
-    );
-  }
-  if (status === 'done') {
-    return (
-      <svg {...common}>
-        <path d="M2 6.4 4.8 9.2 10 3.2" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+        <circle cx="6" cy="6" r="3.9" fill="none" stroke="currentColor" strokeWidth="1.5" />
+        <circle cx="6" cy="6" r="1.4" fill="currentColor" />
       </svg>
     );
   }
   return (
     <svg {...common}>
-      <circle cx="6" cy="6" r="4.6" fill="currentColor" />
+      <circle cx="6" cy="6" r="4.4" fill="currentColor" />
     </svg>
   );
 }

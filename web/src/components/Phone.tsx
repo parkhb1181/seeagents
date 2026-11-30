@@ -171,6 +171,7 @@ export function ApprovalsBar() {
   const { t } = useT();
   const [list, setList] = useState<Approval[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
     const load = () => api.getApprovals().then((a) => live && setList(a), () => {});
@@ -184,7 +185,6 @@ export function ApprovalsBar() {
     };
   }, []);
   if (list.length === 0) return null;
-  const [failed, setFailed] = useState<string | null>(null);
   // An answer that does not reach the computer must not look sent: the card stays and
   // says so. One quiet retry covers a dropped request on a flaky mobile network.
   const answer = (id: string, decision: 'allow' | 'deny') => {

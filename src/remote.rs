@@ -71,6 +71,12 @@ struct Saved {
     enabled: bool,
     #[serde(default)]
     relay_url: Option<String>,
+    /// Pairing and serving phones on the local network over plain HTTP. Off for new
+    /// installs (an on-path attacker on the Wi-Fi can alter the page that handles the
+    /// pairing secret); a `remote.json` from before this switch that already has
+    /// LAN-paired phones keeps it on. `None` only until the first load decides.
+    #[serde(default)]
+    lan_http: Option<bool>,
     #[serde(default)]
     devices: Vec<SavedDevice>,
 }
@@ -131,8 +137,13 @@ impl Saved {
             desktop_secret: pc::b64(&pc::random_bytes::<32>()),
             enabled: false,
             relay_url: None,
+            lan_http: Some(false),
             devices: Vec::new(),
         }
+    }
+
+    fn lan_http(&self) -> bool {
+        self.lan_http.unwrap_or(false)
     }
 }
 
@@ -221,6 +232,8 @@ pub struct RemoteStatus {
     pub address: Option<String>,
     pub relay_url: Option<String>,
     pub relay_connected: bool,
+    /// Phones may pair and connect on the local network (plain HTTP).
+    pub lan_http: bool,
     pub offer_expires_at: Option<DateTime<Utc>>,
     pub devices: Vec<DeviceView>,
     pub max_devices: usize,
@@ -260,6 +273,8 @@ pub enum RemoteError {
     TooManyDevices,
     /// The relay address is not an https URL.
     BadRelay,
+    /// Local-network (plain HTTP) phone access is off and there is no relay.
+    LanOff,
 }
 
 impl RemoteError {
@@ -271,6 +286,7 @@ impl RemoteError {
             RemoteError::Expired => "pairing_code_expired",
             RemoteError::TooManyDevices => "too_many_devices",
             RemoteError::BadRelay => "bad_relay_url",
+            RemoteError::LanOff => "lan_http_off",
         }
     }
 
@@ -280,6 +296,7 @@ impl RemoteError {
             RemoteError::BadCode | RemoteError::Expired => StatusCode::UNAUTHORIZED,
             RemoteError::TooManyDevices => StatusCode::CONFLICT,
             RemoteError::BadRelay => StatusCode::BAD_REQUEST,
+            RemoteError::LanOff => StatusCode::CONFLICT,
         }
     }
 
@@ -293,6 +310,10 @@ impl RemoteError {
             RemoteError::Expired => "The pairing QR expired. Make a new one on the computer.",
             RemoteError::TooManyDevices => "Too many phones are paired. Remove one first.",
             RemoteError::BadRelay => "The relay address must start with https://",
+            RemoteError::LanOff => {
+                "Phone access on the local network (plain HTTP) is off. Set a relay, or turn \
+                 on local-network access in Settings → Phone."
+            }
         }
     }
 
@@ -380,6 +401,13 @@ impl Remote {
             .ok()
             .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
             .filter(|s| valid_id(&s.desktop_id, 'd'))
+            .map(|mut s| {
+                // Decided once for state from before the switch: keep working LAN phones.
+                if s.lan_http.is_none() {
+                    s.lan_http = Some(s.devices.iter().any(|d| d.via == Via::Lan.as_str()));
+                }
+                s
+            })
             .unwrap_or_else(Saved::fresh);
         let remote = Self::build(saved, Some(file));
         remote.persist();
@@ -470,6 +498,7 @@ impl Remote {
             address: inner.lan.as_ref().map(|lan| lan.addr.to_string()),
             relay_url: inner.saved.relay_url.clone(),
             relay_connected: inner.relay_connected,
+            lan_http: inner.saved.lan_http(),
             offer_expires_at: inner
                 .offer
                 .as_ref()
@@ -498,7 +527,8 @@ impl Remote {
     /// Turn phone access on: LAN listener (when there is a private address), relay
     /// connection (when configured) and the change watcher.
     pub async fn enable(self: &Arc<Self>) -> Result<(), RemoteError> {
-        let lan_ip = lan_address();
+        let lan_on = self.lock().saved.lan_http();
+        let lan_ip = if lan_on { lan_address() } else { None };
         if let Some(ip) = lan_ip {
             self.ensure_lan(ip).await?;
         }
@@ -509,7 +539,11 @@ impl Remote {
         };
         self.persist();
         if lan_ip.is_none() && relay.is_none() {
-            return Err(RemoteError::NoLanAddress);
+            return Err(if lan_on {
+                RemoteError::NoLanAddress
+            } else {
+                RemoteError::LanOff
+            });
         }
         self.ensure_watcher();
         if relay.is_some() {
@@ -541,7 +575,9 @@ impl Remote {
     pub async fn start_pairing(self: &Arc<Self>) -> Result<PairingOffer, RemoteError> {
         self.enable().await.or_else(|e| {
             // A relay alone is enough to pair.
-            if e == RemoteError::NoLanAddress && self.lock().saved.relay_url.is_some() {
+            if matches!(e, RemoteError::NoLanAddress | RemoteError::LanOff)
+                && self.lock().saved.relay_url.is_some()
+            {
                 Ok(())
             } else {
                 Err(e)
@@ -635,6 +671,29 @@ impl Remote {
         self.persist();
         if enabled {
             self.restart_relay();
+        }
+        Ok(())
+    }
+
+    /// Allow (or stop) phone access on the local network over plain HTTP. Turning it
+    /// off closes the LAN listener at once; LAN-paired phones stay paired but cannot
+    /// connect until it is on again.
+    pub async fn set_lan_http(self: &Arc<Self>, on: bool) -> Result<(), RemoteError> {
+        let enabled = {
+            let mut inner = self.lock();
+            inner.saved.lan_http = Some(on);
+            if !on {
+                inner.lan = None;
+                if inner.offer.is_some() && inner.saved.relay_url.is_none() {
+                    inner.offer = None;
+                }
+            }
+            inner.saved.enabled
+        };
+        self.persist();
+        tracing::info!(on, "phone access on the local network changed");
+        if on && enabled && let Some(ip) = lan_address() {
+            self.ensure_lan(ip).await?;
         }
         Ok(())
     }
@@ -2004,6 +2063,38 @@ mod tests {
             0,
             "nothing reached the send route"
         );
+    }
+
+    #[test]
+    fn lan_http_is_off_for_new_state_and_kept_for_existing_lan_phones() {
+        let dir = std::env::temp_dir().join(format!("seeagents-remote-lan-{}", uuid::Uuid::new_v4()));
+        assert!(!Remote::new(&dir).status().lan_http, "new installs: off");
+        // A remote.json from before the switch with a LAN phone keeps working.
+        let mut old = Saved::fresh();
+        old.lan_http = None;
+        old.devices.push(SavedDevice {
+            id: hex_id("p_"),
+            name: "phone".into(),
+            key: pc::b64(&pc::random_bytes::<32>()),
+            paired_at: Utc::now(),
+            last_seen: None,
+            via: "lan".into(),
+        });
+        std::fs::write(dir.join(FILE_NAME), serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(Remote::new(&dir).status().lan_http);
+        // Without LAN phones it stays off.
+        old.lan_http = None;
+        old.devices[0].via = "relay".into();
+        std::fs::write(dir.join(FILE_NAME), serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(!Remote::new(&dir).status().lan_http);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pairing_without_lan_http_or_relay_is_refused() {
+        let remote = Remote::in_memory();
+        assert_eq!(remote.start_pairing().await.unwrap_err(), RemoteError::LanOff);
+        assert!(remote.lock().lan.is_none(), "no plain-http listener was opened");
     }
 
     #[test]

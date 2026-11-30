@@ -24,6 +24,17 @@ execute commands through the API, or make SeeAgents send data off the machine.
   provider that issued them.
 - No telemetry by default.
 
+## Known limits of phone access
+
+- **Same Wi-Fi (LAN) access is plain HTTP and off by default.** An active attacker on that network
+  can alter the phone page and take the pairing secret or device key. Turn it on only on a
+  network you trust.
+- **A relay serves the phone page.** Messages through the relay are end-to-end encrypted, but the
+  page that holds the device key is loaded from the relay's origin, so whoever controls the relay
+  (or its TLS certificate) could ship a modified page and recover the key. Use only a relay you run
+  or trust. Serving the phone client from an independent origin or as a signed app would remove
+  this trust; it is not done yet.
+
 ## Supported versions
 
 Only the latest released version receives security fixes.

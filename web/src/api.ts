@@ -237,6 +237,7 @@ export const api = {
   disableRemote: () => post<RemoteStatus>('/api/remote/disable'),
   removePhone: (id: string) => request<RemoteStatus>(`/api/remote/devices/${enc(id)}`, { method: 'DELETE' }),
   setRelay: (url: string | null) => request<RemoteStatus>('/api/remote/relay', { method: 'PUT', body: { url } }),
+  setLanHttp: (allow: boolean) => request<RemoteStatus>('/api/remote/lan', { method: 'PUT', body: { allow } }),
   // ── permission requests answered from SeeAgents (docs/MOBILE.md stage 4) ──
   getApprovals: () => request<Approval[]>('/api/approvals'),
   /** `answers` (question text → chosen label, several joined by ", ") answers a question. */

@@ -3209,6 +3209,10 @@ body.is-tray {
   color: var(--accent);
 }
 
+.approval-error {
+  font-size: 12px;
+  color: var(--failed);
+}
 .approval-detail {
   max-height: 160px;
   margin: 0;

@@ -467,6 +467,7 @@
     "title": "Permission requests",
     "wants": "waiting to run {tool}",
     "allow": "Allow",
-    "deny": "Deny"
+    "deny": "Deny",
+    "failed": "Could not send the answer. Check the connection and try again."
   }
 }

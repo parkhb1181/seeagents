@@ -58,6 +58,9 @@ keytool -genkeypair -v -keystore seeagents-release.jks -alias seeagents -keyalg 
 ```
 
 키와 비밀번호를 잃으면 같은 앱으로 업데이트할 수 없으니 따로 보관하세요.
+이 저장소 주인의 릴리스 키(`android/seeagents-release.jks`, SHA-256 `46:B9:02:…:08:43`)는 이미 만들어져 있고
+`relay.fcdetox.com`의 `assetlinks.json`에 등록돼 있습니다. 두 파일(`.jks`, `keystore.properties`)은 git에 없으니
+다른 곳에도 백업해 두세요.
 
 ## iOS
 

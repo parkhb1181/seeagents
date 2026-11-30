@@ -460,7 +460,11 @@
     "pushFailed": "手机通知：会话失败",
     "pushDone": "手机通知：会话完成",
     "pushWhenActive": "正在使用这台电脑时也通知手机",
-    "pushWhenActiveDesc": "关闭后，若最近两分钟内在这台电脑上有操作，就不会推送到手机。手机列表里仍会保留。"
+    "pushWhenActiveDesc": "关闭后，若最近两分钟内在这台电脑上有操作，就不会推送到手机。手机列表里仍会保留。",
+    "external": "同时通知到",
+    "externalDesc": "把上面选中的通知也发送到 ntfy 主题或 Webhook。会话标题会离开这台电脑，请使用别人不知道的主题。仅限 https。",
+    "externalOff": "关闭",
+    "externalUrl": "地址"
   },
   "phoneApp": {
     "pairing": "正在连接这部手机",

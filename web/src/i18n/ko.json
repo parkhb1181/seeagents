@@ -460,7 +460,11 @@
     "pushFailed": "폰 알림: 세션 실패",
     "pushDone": "폰 알림: 세션 완료",
     "pushWhenActive": "이 컴퓨터를 쓰는 중에도 폰에 알리기",
-    "pushWhenActiveDesc": "끄면 최근 2분 안에 이 컴퓨터를 만졌을 때는 폰을 울리지 않습니다. 폰 목록에는 그대로 남습니다."
+    "pushWhenActiveDesc": "끄면 최근 2분 안에 이 컴퓨터를 만졌을 때는 폰을 울리지 않습니다. 폰 목록에는 그대로 남습니다.",
+    "external": "다른 곳으로도 알리기",
+    "externalDesc": "위에서 고른 종류의 알림을 ntfy 토픽이나 웹훅으로도 보냅니다. 세션 제목이 이 컴퓨터 밖으로 나가니 남이 모르는 토픽을 쓰세요. https만 됩니다.",
+    "externalOff": "끄기",
+    "externalUrl": "주소"
   },
   "phoneApp": {
     "pairing": "폰 연결 중",

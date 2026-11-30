@@ -105,6 +105,178 @@ pub fn reserve_push(dedupe: &str) -> bool {
     true
 }
 
+/// What the watcher saw in one tick.
+#[derive(Debug, Clone)]
+pub struct Update {
+    /// The board or the pending prompts changed (phones refresh).
+    pub changed: bool,
+    /// New notices (already recorded).
+    pub fresh: Vec<Notice>,
+}
+
+fn channel() -> &'static tokio::sync::broadcast::Sender<Update> {
+    static C: OnceLock<tokio::sync::broadcast::Sender<Update>> = OnceLock::new();
+    C.get_or_init(|| tokio::sync::broadcast::channel(64).0)
+}
+
+/// Board changes and new notices; starts the watcher if it is not running yet.
+pub fn subscribe() -> tokio::sync::broadcast::Receiver<Update> {
+    ensure_watcher();
+    channel().subscribe()
+}
+
+/// One loop per process: watch the board and pending prompts every two seconds,
+/// record notices, tell subscribers (phones), and send them out (ntfy / webhook).
+pub fn ensure_watcher() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    if STARTED.set(()).is_err() || tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    tokio::spawn(async {
+        use crate::desktop::SessionState as S;
+        let mut last_states: HashMap<String, S> = HashMap::new();
+        let mut last_approvals: std::collections::HashSet<String> = Default::default();
+        let mut first = true;
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let mut changed = false;
+            let mut fresh = Vec::new();
+            if let Some(brief) = crate::desktop::board().await {
+                let now: HashMap<String, S> =
+                    brief.sessions.iter().map(|s| (s.key(), s.state)).collect();
+                if now != last_states {
+                    changed = true;
+                    for s in &brief.sessions {
+                        let kind = match s.state {
+                            S::Needs => Kind::Needs,
+                            S::Failed => Kind::Failed,
+                            S::Done => Kind::Done,
+                            _ => continue,
+                        };
+                        let before = last_states.get(&s.key()).copied();
+                        if !first && before.is_some_and(|b| b != s.state) {
+                            fresh.push(record(
+                                kind,
+                                Some(s.key()),
+                                s.project.clone(),
+                                s.title.as_deref().unwrap_or(""),
+                            ));
+                        }
+                    }
+                    last_states = now;
+                }
+            }
+            let pending = crate::approvals::pending();
+            let ids: std::collections::HashSet<String> =
+                pending.iter().map(|a| a.id.clone()).collect();
+            if !first {
+                for a in pending.iter().filter(|a| !last_approvals.contains(&a.id)) {
+                    let what = a
+                        .questions
+                        .as_ref()
+                        .and_then(|q| q.first())
+                        .map(|q| q.question.clone())
+                        .unwrap_or_else(|| format!("{}: {}", a.tool, a.detail));
+                    fresh.push(record(
+                        Kind::Approval,
+                        Some(format!("{}:{}", a.provider, a.session_id)),
+                        a.project.clone(),
+                        &what,
+                    ));
+                }
+            }
+            if ids != last_approvals {
+                changed = true;
+                last_approvals = ids;
+            }
+            first = false;
+            if !fresh.is_empty() {
+                send_external(&fresh).await;
+            }
+            if changed || !fresh.is_empty() {
+                let _ = channel().send(Update { changed, fresh });
+            }
+        }
+    });
+}
+
+/// `ntfy` / `webhook` from the `externalNotify` settings: the notices the user wants,
+/// while away (unless `whenActive`). Errors are logged, never retried.
+async fn send_external(fresh: &[Notice]) {
+    let s = crate::settings::current();
+    let ext = &s.external_notify;
+    if ext.kind == "off" || ext.url.trim().is_empty() {
+        return;
+    }
+    let wanted: Vec<&Notice> = fresh
+        .iter()
+        .filter(|n| wanted(n.kind, &s.phone_notify))
+        .collect();
+    if wanted.is_empty() || !(s.phone_notify.when_active || user_away().await) {
+        return;
+    }
+    let Ok(url) = url::Url::parse(ext.url.trim()) else {
+        return;
+    };
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
+    if url.scheme() != "https" && !(url.scheme() == "http" && local) {
+        return;
+    }
+    let Ok(http) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return;
+    };
+    let label = |k: Kind| match k {
+        Kind::Needs => "needs you",
+        Kind::Approval => "asks for permission",
+        Kind::Failed => "failed",
+        Kind::Done => "finished",
+    };
+    let req = if ext.kind == "ntfy" {
+        let first = wanted[0];
+        let title = format!(
+            "SeeAgents - {} {}",
+            first.project.as_deref().unwrap_or(""),
+            label(first.kind)
+        );
+        // Header values are ASCII: anything else (a Korean folder name) goes RFC 2047-encoded.
+        let title = if title.is_ascii() {
+            title
+        } else {
+            use base64::Engine;
+            format!(
+                "=?UTF-8?B?{}?=",
+                base64::engine::general_purpose::STANDARD.encode(title.trim())
+            )
+        };
+        let mut body = wanted
+            .iter()
+            .map(|n| n.title.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if body.trim().is_empty() {
+            body = label(first.kind).to_owned();
+        }
+        http.post(url)
+            .header("Title", title.trim().to_owned())
+            .header("Tags", "robot")
+            .body(body)
+    } else {
+        http.post(url)
+            .json(&serde_json::json!({ "source": "seeagents", "notices": wanted }))
+    };
+    match req.send().await {
+        Ok(r) if r.status().is_success() => {
+            tracing::info!(n = wanted.len(), "external notification sent")
+        }
+        Ok(r) => tracing::warn!(status = %r.status(), "external notification refused"),
+        Err(e) => tracing::warn!(error = %e.without_url(), "external notification failed"),
+    }
+}
+
 /// Whether the user is away from this computer (no input for two minutes). Unknown
 /// (not macOS) counts as away, so phones are not silenced on other systems.
 pub async fn user_away() -> bool {

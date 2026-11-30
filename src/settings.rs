@@ -47,6 +47,8 @@ pub struct Settings {
     pub phone_approvals: bool,
     /// What wakes a paired phone with a push.
     pub phone_notify: PhoneNotify,
+    /// Also send notices to ntfy or a webhook (same kinds as `phone_notify`).
+    pub external_notify: ExternalNotify,
     pub sessions: SessionSettings,
     pub layout: LayoutSettings,
     pub notifications: NotifySettings,
@@ -72,6 +74,7 @@ impl Default for Settings {
             auto_delegate: true,
             phone_approvals: false,
             phone_notify: PhoneNotify::default(),
+            external_notify: ExternalNotify::default(),
             sessions: SessionSettings::default(),
             layout: LayoutSettings::default(),
             notifications: NotifySettings::default(),
@@ -194,6 +197,25 @@ impl Default for QuietHours {
             enabled: false,
             start: "22:00".into(),
             end: "08:00".into(),
+        }
+    }
+}
+
+/// Notices to ntfy (`kind: ntfy`, a topic URL) or a webhook (`kind: webhook`, JSON POST).
+/// https only (http only to localhost). Off by default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExternalNotify {
+    /// `off` | `ntfy` | `webhook`
+    pub kind: String,
+    pub url: String,
+}
+
+impl Default for ExternalNotify {
+    fn default() -> Self {
+        Self {
+            kind: "off".into(),
+            url: String::new(),
         }
     }
 }
@@ -770,6 +792,7 @@ mod tests {
                 "providers": { "codex": true, "claude": true, "antigravity": true },
                 "credentialVault": true, "autoDelegate": true, "phoneApprovals": false,
                 "phoneNotify": { "needs": true, "approvals": true, "failed": true, "done": false, "whenActive": false },
+                "externalNotify": { "kind": "off", "url": "" },
                 "sessions": {
                     "extraClaudeRoots": [], "extraCodexRoots": [], "claudePath": null, "codexPath": null,
                     "staleMinutes": 30, "doneHideMinutes": 30, "boardHours": 24,

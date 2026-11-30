@@ -384,6 +384,9 @@ fn local_minute_of_day() -> u32 {
 fn spawn_background(state: &Arc<AppState>) -> Vec<JoinHandle<()>> {
     let mut tasks = Vec::new();
 
+    // Notices (needs you / failed / done / prompts) for phones and ntfy / webhooks.
+    crate::notices::ensure_watcher();
+
     // Scheduled sessions: start whatever is due, every 30 seconds.
     tasks.push(tokio::spawn(async {
         loop {

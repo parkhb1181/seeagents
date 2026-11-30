@@ -1037,72 +1037,23 @@ impl Remote {
             return;
         }
         let weak = Arc::downgrade(self);
+        let mut updates = crate::notices::subscribe();
         inner.watcher = Some(tokio::spawn(async move {
-            let mut last_states: HashMap<String, crate::desktop::SessionState> = HashMap::new();
-            let mut last_approvals: HashSet<String> = HashSet::new();
-            let mut first = true;
             loop {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                let update = match updates.recv().await {
+                    Ok(u) => u,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return,
+                };
                 let Some(me) = weak.upgrade() else { return };
-                let mut changed = false;
-                let mut fresh: Vec<crate::notices::Notice> = Vec::new();
-                if let Some(brief) = crate::desktop::board().await {
-                    let now: HashMap<String, crate::desktop::SessionState> =
-                        brief.sessions.iter().map(|s| (s.key(), s.state)).collect();
-                    if now != last_states {
-                        changed = true;
-                        for s in &brief.sessions {
-                            use crate::desktop::SessionState as S;
-                            use crate::notices::Kind;
-                            let before = last_states.get(&s.key()).copied();
-                            let kind = match s.state {
-                                S::Needs => Kind::Needs,
-                                S::Failed => Kind::Failed,
-                                S::Done => Kind::Done,
-                                _ => continue,
-                            };
-                            if !first && before.is_some_and(|b| b != s.state) {
-                                fresh.push(crate::notices::record(
-                                    kind,
-                                    Some(s.key()),
-                                    s.project.clone(),
-                                    s.title.as_deref().unwrap_or(""),
-                                ));
-                            }
-                        }
-                        last_states = now;
-                    }
-                }
-                let pending = crate::approvals::pending();
-                let approvals: HashSet<String> = pending.iter().map(|a| a.id.clone()).collect();
-                if !first {
-                    for a in pending.iter().filter(|a| !last_approvals.contains(&a.id)) {
-                        let what = a
-                            .questions
-                            .as_ref()
-                            .and_then(|q| q.first())
-                            .map(|q| q.question.clone())
-                            .unwrap_or_else(|| format!("{}: {}", a.tool, a.detail));
-                        fresh.push(crate::notices::record(
-                            crate::notices::Kind::Approval,
-                            Some(format!("{}:{}", a.provider, a.session_id)),
-                            a.project.clone(),
-                            &what,
-                        ));
-                    }
-                }
-                if approvals != last_approvals {
-                    changed = true;
-                    last_approvals = approvals;
-                }
-                first = false;
-                if changed {
+                if update.changed {
                     me.notify(PhoneEvent {
                         kind: "board",
                         data: Value::Null,
                         push: false,
                     });
                 }
+                let fresh = update.fresh;
                 if !fresh.is_empty() {
                     // Push only what the user asked for, not while they are at the computer
                     // (unless asked), and not the same session twice within seconds.

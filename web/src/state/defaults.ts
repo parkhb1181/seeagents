@@ -13,6 +13,7 @@ export const DEFAULT_SETTINGS: Settings = {
   autoDelegate: true,
   phoneApprovals: false,
   phoneNotify: { needs: true, approvals: true, failed: true, done: false, whenActive: false },
+  externalNotify: { kind: 'off', url: '' },
   sessions: {
     extraClaudeRoots: [],
     extraCodexRoots: [],

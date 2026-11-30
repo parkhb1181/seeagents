@@ -460,7 +460,11 @@
     "pushFailed": "Phone notification: a session failed",
     "pushDone": "Phone notification: a session finished",
     "pushWhenActive": "Notify the phone while I use this computer",
-    "pushWhenActiveDesc": "Off: nothing pushes while there was input here in the last two minutes. The phone still lists everything."
+    "pushWhenActiveDesc": "Off: nothing pushes while there was input here in the last two minutes. The phone still lists everything.",
+    "external": "Also notify through",
+    "externalDesc": "Sends the same notices (kinds above) to an ntfy topic or a webhook. Session titles leave this computer: use a private topic. https only.",
+    "externalOff": "Off",
+    "externalUrl": "Address"
   },
   "phoneApp": {
     "pairing": "Connecting this phone",

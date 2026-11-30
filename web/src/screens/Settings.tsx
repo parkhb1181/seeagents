@@ -212,6 +212,29 @@ export function Settings() {
     { kind: 'toggle', label: t('phone.pushApprovals'), value: s.phoneNotify.approvals, set: (v) => patch({ phoneNotify: { approvals: v } }) },
     { kind: 'toggle', label: t('phone.pushFailed'), value: s.phoneNotify.failed, set: (v) => patch({ phoneNotify: { failed: v } }) },
     { kind: 'toggle', label: t('phone.pushDone'), value: s.phoneNotify.done, set: (v) => patch({ phoneNotify: { done: v } }) },
+    {
+      kind: 'select',
+      label: t('phone.external'),
+      desc: t('phone.externalDesc'),
+      value: s.externalNotify.kind,
+      options: [
+        { value: 'off', label: t('phone.externalOff') },
+        { value: 'ntfy', label: 'ntfy' },
+        { value: 'webhook', label: 'Webhook (JSON)' },
+      ],
+      set: (v) => patch({ externalNotify: { kind: v as 'off' | 'ntfy' | 'webhook' } }),
+    },
+    ...(s.externalNotify.kind !== 'off'
+      ? [
+          {
+            kind: 'text',
+            label: t('phone.externalUrl'),
+            value: s.externalNotify.url,
+            placeholder: s.externalNotify.kind === 'ntfy' ? 'https://ntfy.sh/your-secret-topic' : 'https://example.com/hook',
+            set: (v: string) => patch({ externalNotify: { url: v.trim() } }),
+          } as Row,
+        ]
+      : []),
     { kind: 'toggle', label: t('phone.pushWhenActive'), desc: t('phone.pushWhenActiveDesc'), value: s.phoneNotify.whenActive, set: (v) => patch({ phoneNotify: { whenActive: v } }) },
     { kind: 'button', label: t('phone.pair'), desc: phoneError ?? t('phone.pairDesc'), action: t('phone.pairAction'), primary: true, onClick: pairPhone },
     ...(remote?.devices ?? []).map(

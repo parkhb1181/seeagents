@@ -449,7 +449,13 @@
     "lanHttp": "Allow on the same Wi-Fi (plain HTTP)",
     "lanHttpDesc": "The phone app is loaded over unencrypted HTTP on the local network, so someone on the same network could alter it and take over the pairing. Turn on only on a network you trust; a relay (https) is safer.",
     "approvals": "Answer permission prompts from the phone",
-    "approvalsDesc": "While you are away (no input for 2 minutes), Claude Code permission prompts go to your phone to allow or deny. Turning this on adds a hook to ~/.claude/settings.json."
+    "approvalsDesc": "While you are away (no input for 2 minutes), Claude Code permission prompts go to your phone to allow or deny. Turning this on adds a hook to ~/.claude/settings.json.",
+    "pushNeeds": "Phone notification: a session needs you",
+    "pushApprovals": "Phone notification: permission prompts and questions",
+    "pushFailed": "Phone notification: a session failed",
+    "pushDone": "Phone notification: a session finished",
+    "pushWhenActive": "Notify the phone while I use this computer",
+    "pushWhenActiveDesc": "Off: nothing pushes while there was input here in the last two minutes. The phone still lists everything."
   },
   "phoneApp": {
     "pairing": "Connecting this phone",
@@ -574,5 +580,15 @@
     "firstMessagePlaceholder": "What should the agent do? (⌘/Ctrl + Enter to start)",
     "start": "Start",
     "started": "Started. It shows up in the list as soon as the agent writes its first message."
+  },
+  "notices": {
+    "title": "While you were away",
+    "clear": "Mark all seen",
+    "kind": {
+      "needs": "Needs you",
+      "approval": "Permission",
+      "failed": "Failed",
+      "done": "Done"
+    }
   }
 }

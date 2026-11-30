@@ -1,6 +1,7 @@
-//! Web Push without a payload: a VAPID-signed empty POST to the phone's push service.
-//! The phone's service worker shows a fixed "something needs you" notice, so nothing about
-//! the desktop ever passes through the push service either.
+//! Web Push to the phone's push service, VAPID-signed. The body, when there is one, is the
+//! desktop's envelope sealed with the device key (the relay cannot read it), encrypted once
+//! more for the push service (RFC 8291 `aes128gcm`). Without one the phone shows a fixed
+//! "something needs you" notice.
 
 use std::future::Future;
 use std::path::Path;
@@ -23,10 +24,14 @@ pub enum PushOutcome {
 
 pub type PushFuture = Pin<Box<dyn Future<Output = PushOutcome> + Send>>;
 
-/// Sends one payload-less push. Behind a trait so tests never reach the internet.
+/// Sends one push (`payload`: the opaque bytes to deliver, if any). Behind a trait so
+/// tests never reach the internet.
 pub trait PushSender: Send + Sync + 'static {
-    fn send(&self, subscription: SubscriptionInfo) -> PushFuture;
+    fn send(&self, subscription: SubscriptionInfo, payload: Option<Vec<u8>>) -> PushFuture;
 }
+
+/// Largest payload passed on (push services accept about 4 KiB after encryption).
+pub const MAX_PAYLOAD: usize = 3000;
 
 /// The VAPID key pair the relay signs with.
 #[derive(Clone)]
@@ -119,7 +124,13 @@ impl WebPushSender {
 }
 
 impl PushSender for WebPushSender {
-    fn send(&self, subscription: SubscriptionInfo) -> PushFuture {
+    fn send(&self, subscription: SubscriptionInfo, payload: Option<Vec<u8>>) -> PushFuture {
+        // RFC 8291 encryption for the push service; the VAPID header is added below.
+        let body = payload.filter(|p| p.len() <= MAX_PAYLOAD).and_then(|p| {
+            let mut b = web_push::WebPushMessageBuilder::new(&subscription);
+            b.set_payload(web_push::ContentEncoding::Aes128Gcm, &p);
+            b.build().ok().and_then(|m| m.payload).map(|p| p.content)
+        });
         let signed = {
             let mut b = self.keys.builder.clone().add_sub_info(&subscription);
             b.add_claim("sub", self.subject.as_str());
@@ -132,14 +143,19 @@ impl PushSender for WebPushSender {
                 Err(e) => return PushOutcome::Failed(format!("vapid: {e}")),
             };
             let auth = format!("vapid t={}, k={}", sig.auth_t, B64.encode(&sig.auth_k));
-            let res = http
+            let req = http
                 .post(&subscription.endpoint)
                 .header("TTL", "600")
                 .header("Urgency", "high")
-                .header("Authorization", auth)
-                .header("Content-Length", "0")
-                .send()
-                .await;
+                .header("Authorization", auth);
+            let req = match body {
+                Some(bytes) => req
+                    .header("Content-Encoding", "aes128gcm")
+                    .header("Content-Type", "application/octet-stream")
+                    .body(bytes),
+                None => req.header("Content-Length", "0"),
+            };
+            let res = req.send().await;
             match res {
                 Ok(r) if r.status().is_success() => PushOutcome::Sent,
                 Ok(r) if r.status().as_u16() == 404 || r.status().as_u16() == 410 => {

@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, ApiError } from '../api';
 import { useT } from '../i18n';
-import { enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe } from '../lib/phone';
+import { enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerKey } from '../lib/phone';
 import { useData } from '../state/app';
-import type { Approval, ApprovalQuestion } from '../types';
+import type { Approval, ApprovalQuestion, Notice, PaneRef } from '../types';
 import { Mark, StateCard } from './ui';
 
 /** Fired whenever the desktop says something changed (board, approvals). */
@@ -123,9 +123,12 @@ function PhoneBridge() {
     if (window.isSecureContext && 'serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js').catch(() => {});
     }
+    const creds = loadCreds();
+    if (creds) void workerKey(creds.key);
     const stop = subscribe((e) => {
       refresh.current();
       window.dispatchEvent(new Event(CHANGED));
+      if (e.type === 'notice') window.dispatchEvent(new Event(NOTICES));
       if (e.type === 'notice' && document.hidden && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
         new Notification('SeeAgents', { body: t('phoneApp.noticeBody'), tag: 'seeagents' });
       }
@@ -313,5 +316,76 @@ function QuestionForm({
         </button>
       </div>
     </div>
+  );
+}
+
+/** Fired when a notice arrives over the encrypted channel. */
+const NOTICES = 'seeagents:notices';
+const SEEN = 'seeagents.noticesSeen';
+
+/** Missed notifications on the phone: what happened since the user last looked. */
+export function NoticesBar({ onOpen }: { onOpen: (ref: PaneRef) => void }) {
+  const { t, lang } = useT();
+  const [list, setList] = useState<Notice[]>([]);
+  const [last, setLast] = useState(0);
+  useEffect(() => {
+    let live = true;
+    const load = () => {
+      const seen = Number(localStorage.getItem(SEEN) ?? '0') || 0;
+      api.getNotices(seen).then((page) => {
+        if (!live) return;
+        // The desktop restarted (its numbers start over): show everything it has.
+        if (page.last < seen) localStorage.setItem(SEEN, '0');
+        setList(page.notices.slice(-10).reverse());
+        setLast(page.last);
+      }, () => {});
+    };
+    load();
+    window.addEventListener(NOTICES, load);
+    return () => {
+      live = false;
+      window.removeEventListener(NOTICES, load);
+    };
+  }, []);
+  if (list.length === 0) return null;
+  const fmt = new Intl.DateTimeFormat(lang, { hour: '2-digit', minute: '2-digit' });
+  const clear = () => {
+    localStorage.setItem(SEEN, String(last));
+    setList([]);
+  };
+  return (
+    <section className="notices" aria-label={t('notices.title')}>
+      <header className="notices-head">
+        <span className="approval-title">{t('notices.title')}</span>
+        <span className="grow" />
+        <button type="button" className="link-btn small" onClick={clear}>
+          {t('notices.clear')}
+        </button>
+      </header>
+      <ul className="library-list">
+        {list.map((n) => {
+          const at = n.key ? n.key.indexOf(':') : -1;
+          const ref = n.key && at > 0 ? { provider: n.key.slice(0, at), id: n.key.slice(at + 1) } : null;
+          return (
+            <li key={n.seq}>
+              <button
+                type="button"
+                className={`library-row notice notice-${n.kind}`}
+                disabled={!ref || (ref.provider !== 'claude' && ref.provider !== 'codex')}
+                onClick={() => ref && onOpen(ref as PaneRef)}
+              >
+                <span className="library-row-top">
+                  <span className={`tag tag-${n.kind}`}>{t(`notices.kind.${n.kind}` as const)}</span>
+                  <span className="library-title">{n.title || n.project || 'SeeAgents'}</span>
+                  <span className="grow" />
+                  <span className="muted small">{fmt.format(new Date(n.at))}</span>
+                </span>
+                {n.project && <span className="muted small">{n.project}</span>}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 }

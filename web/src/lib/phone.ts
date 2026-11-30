@@ -92,6 +92,30 @@ export function loadCreds(): PhoneCreds | null {
 
 export function forgetCreds() {
   localStorage.removeItem(STORE);
+  void workerKey(null);
+}
+
+/**
+ * Give the service worker the device key (IndexedDB is the storage both can reach),
+ * so it can open the sealed text of a push. `null` removes it.
+ */
+export function workerKey(key: string | null): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof indexedDB === 'undefined') return resolve();
+    const req = indexedDB.open('seeagents', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('kv');
+    req.onerror = () => resolve();
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction('kv', 'readwrite');
+      if (key) tx.objectStore('kv').put(key, 'device_key');
+      else tx.objectStore('kv').delete('device_key');
+      tx.oncomplete = tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    };
+  });
 }
 
 /** Phone mode: on a phone origin with a pairing. */
@@ -144,6 +168,7 @@ export async function pair(secret: Uint8Array, desktop: string, relay: string | 
   if (!inner) throw new Error('bad_pairing_answer');
   const creds: PhoneCreds = { desktop, device: body.device_id, key: inner.device_key, via: relay ?? 'lan', name };
   localStorage.setItem(STORE, JSON.stringify(creds));
+  void workerKey(creds.key);
   return creds;
 }
 

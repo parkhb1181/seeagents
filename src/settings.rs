@@ -45,6 +45,8 @@ pub struct Settings {
     /// Ask paired phones about Claude Code permission prompts while the user is away
     /// (installs a `PermissionRequest` hook into `~/.claude/settings.json`).
     pub phone_approvals: bool,
+    /// What wakes a paired phone with a push.
+    pub phone_notify: PhoneNotify,
     pub sessions: SessionSettings,
     pub layout: LayoutSettings,
     pub notifications: NotifySettings,
@@ -69,6 +71,7 @@ impl Default for Settings {
             credential_vault: true,
             auto_delegate: true,
             phone_approvals: false,
+            phone_notify: PhoneNotify::default(),
             sessions: SessionSettings::default(),
             layout: LayoutSettings::default(),
             notifications: NotifySettings::default(),
@@ -191,6 +194,32 @@ impl Default for QuietHours {
             enabled: false,
             start: "22:00".into(),
             end: "08:00".into(),
+        }
+    }
+}
+
+/// Which events wake a paired phone with a push (the phone lists all of them anyway).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PhoneNotify {
+    /// A session waits for the user.
+    pub needs: bool,
+    /// A permission prompt or question waits in SeeAgents.
+    pub approvals: bool,
+    pub failed: bool,
+    pub done: bool,
+    /// Also push while the user is at the computer (input within two minutes).
+    pub when_active: bool,
+}
+
+impl Default for PhoneNotify {
+    fn default() -> Self {
+        Self {
+            needs: true,
+            approvals: true,
+            failed: true,
+            done: false,
+            when_active: false,
         }
     }
 }
@@ -740,6 +769,7 @@ mod tests {
                 "defaultView": "split", "trayIcon": "faceAndPercent", "clock": "24h",
                 "providers": { "codex": true, "claude": true, "antigravity": true },
                 "credentialVault": true, "autoDelegate": true, "phoneApprovals": false,
+                "phoneNotify": { "needs": true, "approvals": true, "failed": true, "done": false, "whenActive": false },
                 "sessions": {
                     "extraClaudeRoots": [], "extraCodexRoots": [], "claudePath": null, "codexPath": null,
                     "staleMinutes": 30, "doneHideMinutes": 30, "boardHours": 24,

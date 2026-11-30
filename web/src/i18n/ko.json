@@ -449,7 +449,13 @@
     "lanHttp": "같은 Wi-Fi에서 연결 허용 (암호화 안 된 HTTP)",
     "lanHttpDesc": "휴대폰 앱이 로컬 네트워크에서 암호화되지 않은 HTTP로 전달되어, 같은 네트워크의 누군가가 앱을 바꿔치기해 페어링을 가로챌 수 있습니다. 믿을 수 있는 네트워크에서만 켜세요. 중계 서버(https)가 더 안전합니다.",
     "approvals": "폰에서 권한 요청 승인",
-    "approvalsDesc": "자리를 비웠을 때(2분 이상 입력 없음) Claude Code의 권한 요청을 폰으로 보내 허용·거절합니다. 켜면 ~/.claude/settings.json에 훅을 추가합니다."
+    "approvalsDesc": "자리를 비웠을 때(2분 이상 입력 없음) Claude Code의 권한 요청을 폰으로 보내 허용·거절합니다. 켜면 ~/.claude/settings.json에 훅을 추가합니다.",
+    "pushNeeds": "폰 알림: 세션이 응답을 기다림",
+    "pushApprovals": "폰 알림: 권한 요청과 질문",
+    "pushFailed": "폰 알림: 세션 실패",
+    "pushDone": "폰 알림: 세션 완료",
+    "pushWhenActive": "이 컴퓨터를 쓰는 중에도 폰에 알리기",
+    "pushWhenActiveDesc": "끄면 최근 2분 안에 이 컴퓨터를 만졌을 때는 폰을 울리지 않습니다. 폰 목록에는 그대로 남습니다."
   },
   "phoneApp": {
     "pairing": "폰 연결 중",
@@ -574,5 +580,15 @@
     "firstMessagePlaceholder": "에이전트에게 무엇을 시킬까요? (⌘/Ctrl + Enter로 시작)",
     "start": "시작",
     "started": "시작했습니다. 에이전트가 첫 답을 쓰면 목록에 나타납니다."
+  },
+  "notices": {
+    "title": "자리 비운 사이",
+    "clear": "모두 확인",
+    "kind": {
+      "needs": "응답 필요",
+      "approval": "허락 요청",
+      "failed": "실패",
+      "done": "완료"
+    }
   }
 }

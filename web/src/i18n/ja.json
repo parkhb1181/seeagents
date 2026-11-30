@@ -449,7 +449,13 @@
     "lanHttp": "同じ Wi-Fi での接続を許可(暗号化されない HTTP)",
     "lanHttpDesc": "スマホ用アプリがローカルネットワーク上で暗号化されない HTTP で届くため、同じネットワークの誰かが書き換えてペアリングを乗っ取れます。信頼できるネットワークでのみオンにしてください。中継サーバー(https)の方が安全です。",
     "approvals": "スマホで権限リクエストに答える",
-    "approvalsDesc": "離席中(2 分以上操作なし)は Claude Code の権限リクエストをスマホに送り、許可・拒否できます。オンにすると ~/.claude/settings.json にフックを追加します。"
+    "approvalsDesc": "離席中(2 分以上操作なし)は Claude Code の権限リクエストをスマホに送り、許可・拒否できます。オンにすると ~/.claude/settings.json にフックを追加します。",
+    "pushNeeds": "スマホ通知：セッションが応答待ち",
+    "pushApprovals": "スマホ通知：許可の確認と質問",
+    "pushFailed": "スマホ通知：セッション失敗",
+    "pushDone": "スマホ通知：セッション完了",
+    "pushWhenActive": "このコンピューターを使っている間もスマホに通知",
+    "pushWhenActiveDesc": "オフにすると、直近2分以内にこのコンピューターを操作していればスマホは鳴りません。スマホの一覧には残ります。"
   },
   "phoneApp": {
     "pairing": "スマホを接続中",
@@ -574,5 +580,15 @@
     "firstMessagePlaceholder": "エージェントに何をさせますか？（⌘/Ctrl + Enter で開始）",
     "start": "開始",
     "started": "開始しました。エージェントが最初の返答を書くと一覧に表示されます。"
+  },
+  "notices": {
+    "title": "離れている間に",
+    "clear": "すべて確認済み",
+    "kind": {
+      "needs": "応答待ち",
+      "approval": "許可待ち",
+      "failed": "失敗",
+      "done": "完了"
+    }
   }
 }

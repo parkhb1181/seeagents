@@ -275,16 +275,19 @@ export function subscribe(onEvent: (e: PhoneEvent) => void): () => void {
   };
 }
 
-/** Ask for Web Push through the relay (secure origins only). Returns whether it is on. */
+/**
+ * Ask for Web Push through the relay (secure origins only). Returns whether it is on.
+ * Each call hands the relay a new subscription: the relay drops one the push service
+ * reports gone, and an old one kept in the browser would be sent back dead.
+ */
 export async function enablePush(): Promise<boolean> {
   const creds = loadCreds();
   if (!creds || creds.via === 'lan' || !('serviceWorker' in navigator) || !('PushManager' in window)) return false;
   if ((await Notification.requestPermission()) !== 'granted') return false;
   const reg = await navigator.serviceWorker.ready;
   const { public_key } = (await (await fetch(`${creds.via}/v1/vapid`)).json()) as { public_key: string };
-  const sub =
-    (await reg.pushManager.getSubscription()) ??
-    (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64(public_key) }));
+  await (await reg.pushManager.getSubscription())?.unsubscribe().catch(() => false);
+  const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64(public_key) });
   const res = await fetch(`${creds.via}/v1/push/${creds.desktop}`, {
     method: 'POST',
     headers: relayHeaders(creds, keyOf(creds)),

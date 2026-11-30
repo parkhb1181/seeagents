@@ -125,6 +125,11 @@ function PhoneBridge() {
     }
     const creds = loadCreds();
     if (creds) void workerKey(creds.key);
+    // Already allowed: register again on every start, so a new pairing or a subscription
+    // the push service dropped does not leave the phone silently without pushes.
+    if (creds && creds.via !== 'lan' && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      enablePush().then((ok) => !ok && setPush('off'), () => setPush('off'));
+    }
     const stop = subscribe((e) => {
       refresh.current();
       window.dispatchEvent(new Event(CHANGED));

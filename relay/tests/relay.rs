@@ -958,6 +958,8 @@ async fn healthz_static_and_headers() {
     let web = tempfile::tempdir().unwrap();
     std::fs::write(web.path().join("index.html"), "<p>app</p>").unwrap();
     std::fs::write(web.path().join("app.js"), "console.log(1)").unwrap();
+    std::fs::create_dir(web.path().join("assets")).unwrap();
+    std::fs::write(web.path().join("assets/index-abc.js"), "1").unwrap();
     let settings = Settings {
         hsts: true,
         static_dir: Some(web.path().to_path_buf()),
@@ -980,14 +982,26 @@ async fn healthz_static_and_headers() {
             && csp.ends_with("frame-ancestors 'none'")
     );
     assert_eq!(r.headers()["cross-origin-resource-policy"], "same-origin");
+    assert_eq!(r.headers()["cache-control"], "no-cache");
     assert_eq!(r.text().await.unwrap(), "console.log(1)");
+    let r = get("/assets/index-abc.js").await.unwrap();
+    assert_eq!(
+        r.headers()["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
     let r = get("/m/some/route").await.unwrap();
     assert_eq!(r.status(), 200);
     assert!(r.headers().get("content-security-policy").is_some());
+    assert_eq!(
+        r.headers()["cache-control"],
+        "no-cache",
+        "the page is never kept stale"
+    );
     assert_eq!(r.text().await.unwrap(), "<p>app</p>");
     let r = get("/v1/nothing").await.unwrap();
     assert_eq!(r.status(), 404);
     assert!(r.headers().get("content-security-policy").is_none());
+    assert!(r.headers().get("cache-control").is_none());
 }
 
 #[tokio::test]

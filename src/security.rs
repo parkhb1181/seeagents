@@ -126,6 +126,9 @@ fn token_exempt(path: &str) -> bool {
     matches!(
         path,
         "/api/health" | "/api/oauth/google/callback" | "/api/auth/exchange"
+        // A WebSocket cannot carry the token: it needs a single-use ticket instead
+        // (`POST /api/sessions/{provider}/{id}/terminal`, token-checked).
+        | "/api/terminal/ws"
     )
 }
 

@@ -631,5 +631,13 @@
     "scheduled": "{at}에 이어서 합니다 (예약됨).",
     "otherAccount": "계정·한도 보기",
     "scheduleName": "이어서 하기: {title}"
+  },
+  "terminal": {
+    "title": "이 폴더에서 터미널",
+    "open": "세션 폴더의 셸",
+    "connecting": "여는 중…",
+    "closed": "터미널이 닫혔습니다.",
+    "resume": "이 세션을 여기서 이어 하기",
+    "reopen": "다시 열기"
   }
 }

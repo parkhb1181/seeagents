@@ -117,6 +117,8 @@ export const api = {
   search: (q: string, limit = 40) => request<SearchPage>(`/api/search?q=${enc(q)}&limit=${limit}`),
   getArtifacts: (days = 14) => request<Artifact[]>(`/api/artifacts?days=${days}`),
   getExtensions: () => request<Extension[]>('/api/extensions'),
+  terminalTicket: (provider: string, id: string) =>
+    post<{ ticket: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/terminal`),
   getReview: (provider: string, id: string) =>
     request<ReviewResp>(`/api/sessions/${enc(provider)}/${enc(id)}/diff`),
   getPorts: () => request<Listening[]>('/api/ports'),

@@ -631,5 +631,13 @@
     "scheduled": "{at}に続けます（予約済み）。",
     "otherAccount": "アカウントと上限",
     "scheduleName": "続き：{title}"
+  },
+  "terminal": {
+    "title": "このフォルダーでターミナル",
+    "open": "セッションのフォルダーのシェル",
+    "connecting": "開いています…",
+    "closed": "ターミナルが閉じました。",
+    "resume": "このセッションをここで再開",
+    "reopen": "もう一度開く"
   }
 }

@@ -631,5 +631,13 @@
     "scheduled": "将在 {at} 继续（已计划）。",
     "otherAccount": "账户与额度",
     "scheduleName": "继续：{title}"
+  },
+  "terminal": {
+    "title": "在此文件夹打开终端",
+    "open": "会话文件夹中的 shell",
+    "connecting": "正在打开…",
+    "closed": "终端已关闭。",
+    "resume": "在这里继续此会话",
+    "reopen": "重新打开"
   }
 }

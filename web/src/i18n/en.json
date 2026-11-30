@@ -631,5 +631,13 @@
     "scheduled": "Will continue at {at} (Scheduled).",
     "otherAccount": "Accounts and limits",
     "scheduleName": "Continue: {title}"
+  },
+  "terminal": {
+    "title": "Terminal in this folder",
+    "open": "Shell in the session's folder",
+    "connecting": "Opening…",
+    "closed": "The terminal closed.",
+    "resume": "Resume this session here",
+    "reopen": "Open again"
   }
 }

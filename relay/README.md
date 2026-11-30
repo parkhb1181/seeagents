@@ -44,6 +44,8 @@ Caddy는 WebSocket 업그레이드를 그대로 넘기므로 추가 설정이 �
 nginx를 쓴다면 `/v1/desktop/`에 `proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade";`,
 `/v1/events/`에 `proxy_buffering off; proxy_read_timeout 1h;`가 필요합니다.
 
+> **프록시 접근 로그:** 폰의 이벤트 연결(`/v1/events/…?token=…`)은 기기 토큰을 주소에 싣습니다. 중계 서버 자체는 주소를 기록하지 않지만, 프록시가 쿼리 문자열까지 접근 로그에 남기면 토큰이 로그에 쌓입니다. `/v1/events/`는 접근 로그를 끄거나(nginx `access_log off;`, Caddy는 해당 경로를 `log_skip`) 쿼리를 빼고 기록하세요. 토큰만으로는 요청을 만들거나 내용을 읽을 수 없지만, 이벤트·알림 구독은 할 수 있습니다.
+
 ## Docker
 
 ```sh

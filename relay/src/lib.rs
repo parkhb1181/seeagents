@@ -330,6 +330,13 @@ impl Relay {
                     count = devices.len(),
                     "device list updated"
                 );
+                // Open event streams of devices that left the list end now: dropping
+                // the only sender closes every receiver of that stream.
+                let prefix = format!("{desktop}/");
+                self.events.lock().unwrap().retain(|k, _| {
+                    k.strip_prefix(&prefix)
+                        .is_none_or(|id| devices.iter().any(|d| d.id == id))
+                });
                 self.store.set_devices(desktop, devices);
             }
             "push" => {

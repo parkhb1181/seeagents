@@ -639,5 +639,19 @@
     "closed": "ターミナルが閉じました。",
     "resume": "このセッションをここで再開",
     "reopen": "もう一度開く"
+  },
+  "git": {
+    "passed": "{n}件成功",
+    "pending": "{n}件実行中",
+    "failed": "{n}件失敗",
+    "sendLog": "{name} を直す：ログを入力欄へ",
+    "fixPrompt": "CI チェック「{name}」が失敗しました。ログの末尾です。原因を見つけて直してください：",
+    "commit": "すべてコミット",
+    "commitPlaceholder": "コミットメッセージ",
+    "committed": "{sha} でコミットしました。",
+    "push": "プッシュ",
+    "pushed": "プッシュしました。",
+    "openPr": "プッシュして PR を開く",
+    "prOpened": "PR を開きました：{url}"
   }
 }

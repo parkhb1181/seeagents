@@ -5,6 +5,7 @@ import { useT } from '../i18n';
 import { notesPrompt, parseDiff, type DiffFile, type DiffLine, type LineNote } from '../lib/diff';
 import type { PaneRef, ReviewResp } from '../types';
 import { Skeleton, StateCard } from './ui';
+import { GitBar } from './GitBar';
 
 const noteKey = (path: string, l: DiffLine) => `${path}:${l.kind === 'del' ? `-${l.old}` : l.new}`;
 
@@ -12,7 +13,7 @@ const noteKey = (path: string, l: DiffLine) => `${path}:${l.kind === 'del' ? `-$
  * "Review changes": what the session changed in its folder, file by file. Click a line to
  * leave a note; the notes go into the message box as one message for the agent.
  */
-export function ReviewPanel({ pane, onInsert }: { pane: PaneRef; onInsert: (text: string) => void }) {
+export function ReviewPanel({ pane, title, onInsert }: { pane: PaneRef; title: string; onInsert: (text: string) => void }) {
   const { t } = useT();
   const [data, setData] = useState<ReviewResp | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -94,6 +95,7 @@ export function ReviewPanel({ pane, onInsert }: { pane: PaneRef; onInsert: (text
           <RefreshCw size={14} aria-hidden="true" />
         </button>
       </header>
+      <GitBar pane={pane} title={title} dirty={files.length > 0} onInsert={onInsert} onChanged={load} />
       {files.length === 0 && <div className="review-pad"><StateCard title={t('review.clean')} body={t('review.cleanBody')} /></div>}
       {data.truncated && <p className="muted small review-pad">{t('review.truncated')}</p>}
       <div className="review-files">

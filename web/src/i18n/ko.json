@@ -639,5 +639,19 @@
     "closed": "터미널이 닫혔습니다.",
     "resume": "이 세션을 여기서 이어 하기",
     "reopen": "다시 열기"
+  },
+  "git": {
+    "passed": "{n}개 통과",
+    "pending": "{n}개 진행 중",
+    "failed": "{n}개 실패",
+    "sendLog": "{name} 고치기: 로그를 입력창에 넣기",
+    "fixPrompt": "CI 검사 “{name}”이(가) 실패했습니다. 로그 끝부분입니다. 원인을 찾아 고쳐 주세요:",
+    "commit": "전부 커밋",
+    "commitPlaceholder": "커밋 메시지",
+    "committed": "{sha}로 커밋했습니다.",
+    "push": "푸시",
+    "pushed": "푸시했습니다.",
+    "openPr": "푸시하고 PR 열기",
+    "prOpened": "PR을 열었습니다: {url}"
   }
 }

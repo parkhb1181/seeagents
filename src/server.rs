@@ -547,6 +547,17 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         )
         .route("/sessions/{provider}/{id}/events", get(get_session_events))
         .route("/sessions/{provider}/{id}/diff", get(get_session_diff))
+        .route("/sessions/{provider}/{id}/git", get(get_session_git))
+        .route(
+            "/sessions/{provider}/{id}/git/failed-log",
+            get(get_failed_log),
+        )
+        .route(
+            "/sessions/{provider}/{id}/git/commit",
+            post(post_git_commit),
+        )
+        .route("/sessions/{provider}/{id}/git/push", post(post_git_push))
+        .route("/sessions/{provider}/{id}/git/pr", post(post_git_pr))
         .route(
             "/sessions/{provider}/{id}/terminal",
             post(post_terminal_ticket),
@@ -2316,6 +2327,91 @@ struct EventsQuery {
 
 /// One page (newest first request, then `?before=`) of a session's own transcript as
 /// redacted events: what a workspace pane renders.
+/// Branch, pull request and CI checks of the session's folder.
+async fn get_session_git(Path((provider, id)): Path<(String, String)>) -> axum::response::Response {
+    match crate::review::git_status(&provider.to_ascii_lowercase(), &id).await {
+        Ok(s) => Json(s).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct FailedLogQuery {
+    run: String,
+}
+
+/// The end of a failed CI run's log, to hand to the agent.
+async fn get_failed_log(
+    Path((provider, id)): Path<(String, String)>,
+    Query(q): Query<FailedLogQuery>,
+) -> axum::response::Response {
+    match crate::review::failed_log(&provider.to_ascii_lowercase(), &id, &q.run).await {
+        Ok(log) => Json(serde_json::json!({ "log": log })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CommitReq {
+    message: String,
+}
+
+fn git_result<T: serde::Serialize>(r: std::result::Result<T, String>) -> axum::response::Response {
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_git_commit(
+    Path((provider, id)): Path<(String, String)>,
+    Json(req): Json<CommitReq>,
+) -> axum::response::Response {
+    git_result(
+        crate::review::commit(&provider.to_ascii_lowercase(), &id, &req.message)
+            .await
+            .map(|sha| serde_json::json!({ "commit": sha })),
+    )
+}
+
+async fn post_git_push(Path((provider, id)): Path<(String, String)>) -> axum::response::Response {
+    git_result(
+        crate::review::push(&provider.to_ascii_lowercase(), &id)
+            .await
+            .map(|()| serde_json::json!({ "ok": true })),
+    )
+}
+
+#[derive(Deserialize)]
+struct PrReq {
+    title: String,
+    #[serde(default)]
+    body: String,
+}
+
+async fn post_git_pr(
+    Path((provider, id)): Path<(String, String)>,
+    Json(req): Json<PrReq>,
+) -> axum::response::Response {
+    git_result(
+        crate::review::create_pr(&provider.to_ascii_lowercase(), &id, &req.title, &req.body)
+            .await
+            .map(|url| serde_json::json!({ "url": url })),
+    )
+}
+
 /// A single-use ticket for a terminal in the session's folder.
 async fn post_terminal_ticket(
     Path((provider, id)): Path<(String, String)>,

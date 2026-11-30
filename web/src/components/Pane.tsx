@@ -739,6 +739,7 @@ export function Pane({
           ) : review ? (
             <ReviewPanel
               pane={paneRef}
+              title={title}
               onInsert={(text) => setInsert((cur) => ({ text, seq: (cur?.seq ?? 0) + 1 }))}
             />
           ) : (

@@ -639,5 +639,19 @@
     "closed": "终端已关闭。",
     "resume": "在这里继续此会话",
     "reopen": "重新打开"
+  },
+  "git": {
+    "passed": "{n} 项通过",
+    "pending": "{n} 项运行中",
+    "failed": "{n} 项失败",
+    "sendLog": "修复 {name}：把日志放进输入框",
+    "fixPrompt": "CI 检查“{name}”失败了。以下是日志末尾，请找出原因并修复：",
+    "commit": "全部提交",
+    "commitPlaceholder": "提交说明",
+    "committed": "已提交 {sha}。",
+    "push": "推送",
+    "pushed": "已推送。",
+    "openPr": "推送并创建 PR",
+    "prOpened": "已创建 PR：{url}"
   }
 }

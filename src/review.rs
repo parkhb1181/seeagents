@@ -174,6 +174,237 @@ pub async fn review_session(provider: &str, id: &str) -> Result<Review, String> 
     review_dir(&cwd).await
 }
 
+// ── branch, pull request and CI checks (gh) ──────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Check {
+    pub name: String,
+    /// `pass` | `fail` | `pending` | `skipping` | `cancel`
+    pub bucket: String,
+    pub link: String,
+    /// The Actions run id from the link, when it is one (for the failed log).
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct PullRequest {
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub url: String,
+    pub checks: Vec<Check>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct GitStatus {
+    pub branch: Option<String>,
+    /// Commits ahead / behind the upstream branch.
+    pub ahead: u32,
+    pub behind: u32,
+    /// The GitHub CLI is installed and signed in for this repository.
+    pub gh: bool,
+    pub pr: Option<PullRequest>,
+}
+
+async fn gh(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let bin = crate::platform::find_cli_binary("gh").ok_or("no_gh")?;
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.current_dir(cwd)
+        .args(args)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+        .await
+        .map_err(|_| "gh_timeout")?
+        .map_err(|e| format!("gh: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr)
+            .trim()
+            .chars()
+            .take(200)
+            .collect());
+    }
+    Ok(out.stdout)
+}
+
+/// `…/actions/runs/123/job/456` → `123`.
+pub fn run_id_of(link: &str) -> Option<String> {
+    let rest = link.split("/actions/runs/").nth(1)?;
+    let id: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    (!id.is_empty()).then_some(id)
+}
+
+pub async fn git_status_dir(cwd: &str) -> Result<GitStatus, String> {
+    let dir = Path::new(cwd);
+    let branch = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .await
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+        .filter(|b| !b.is_empty() && b != "HEAD");
+    let (ahead, behind) = git(
+        dir,
+        &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+    )
+    .await
+    .ok()
+    .and_then(|o| {
+        let t = String::from_utf8_lossy(&o).into_owned();
+        let mut it = t.split_whitespace().map(|n| n.parse::<u32>().unwrap_or(0));
+        Some((it.next()?, it.next()?))
+    })
+    .unwrap_or((0, 0));
+    let mut status = GitStatus {
+        branch,
+        ahead,
+        behind,
+        gh: false,
+        pr: None,
+    };
+    let Ok(raw) = gh(dir, &["pr", "view", "--json", "number,title,state,url"]).await else {
+        status.gh = gh(dir, &["auth", "status"]).await.is_ok();
+        return Ok(status);
+    };
+    status.gh = true;
+    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let checks = gh(dir, &["pr", "checks", "--json", "name,bucket,link"])
+        .await
+        .ok()
+        .and_then(|c| serde_json::from_slice::<Vec<serde_json::Value>>(&c).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| {
+            let s = |k: &str| c.get(k).and_then(|x| x.as_str()).unwrap_or("").to_owned();
+            let link = s("link");
+            Check {
+                name: crate::board::redact::summary(&s("name"), 80),
+                bucket: s("bucket"),
+                run_id: run_id_of(&link),
+                link,
+            }
+        })
+        .collect();
+    status.pr = Some(PullRequest {
+        number: v.get("number").and_then(|n| n.as_u64()).unwrap_or(0),
+        title: crate::board::redact::summary(
+            v.get("title").and_then(|t| t.as_str()).unwrap_or(""),
+            120,
+        ),
+        state: v
+            .get("state")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_owned(),
+        url: v
+            .get("url")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_owned(),
+        checks,
+    });
+    Ok(status)
+}
+
+/// `GET /api/sessions/{provider}/{id}/git`
+pub async fn git_status(provider: &str, id: &str) -> Result<GitStatus, String> {
+    let cwd = crate::remote::board_cwd(provider, id)
+        .await
+        .ok_or("not_found")?;
+    git_status_dir(&cwd).await
+}
+
+/// The end of a failed CI run's log (`gh run view <id> --log-failed`), redacted.
+pub async fn failed_log(provider: &str, id: &str, run: &str) -> Result<String, String> {
+    if run.is_empty() || run.len() > 20 || !run.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("bad_run".into());
+    }
+    let cwd = crate::remote::board_cwd(provider, id)
+        .await
+        .ok_or("not_found")?;
+    let raw = gh(Path::new(&cwd), &["run", "view", run, "--log-failed"]).await?;
+    let text = String::from_utf8_lossy(&raw);
+    let lines: Vec<&str> = text.lines().collect();
+    let tail = lines[lines.len().saturating_sub(150)..].join("\n");
+    Ok(crate::board::redact::redact(&tail))
+}
+
+/// Commit everything in the session's folder (`git add -A` + `git commit -m`).
+/// The repository's own hooks run as they would for the user.
+pub async fn commit(provider: &str, id: &str, message: &str) -> Result<String, String> {
+    let msg = message.trim();
+    if msg.is_empty() || msg.len() > 5000 {
+        return Err("bad_message".into());
+    }
+    let cwd = crate::remote::board_cwd(provider, id)
+        .await
+        .ok_or("not_found")?;
+    let dir = Path::new(&cwd);
+    git_plain(dir, &["add", "-A", "--", "."]).await?;
+    git_plain(dir, &["commit", "-m", msg]).await?;
+    let head = git(dir, &["rev-parse", "--short", "HEAD"]).await?;
+    Ok(String::from_utf8_lossy(&head).trim().to_owned())
+}
+
+/// Push the current branch (sets the upstream the first time).
+pub async fn push(provider: &str, id: &str) -> Result<(), String> {
+    let cwd = crate::remote::board_cwd(provider, id)
+        .await
+        .ok_or("not_found")?;
+    git_plain(Path::new(&cwd), &["push", "-u", "origin", "HEAD"])
+        .await
+        .map(|_| ())
+}
+
+/// Open a pull request for the current branch with `gh`.
+pub async fn create_pr(
+    provider: &str,
+    id: &str,
+    title: &str,
+    body: &str,
+) -> Result<String, String> {
+    let title = title.trim();
+    if title.is_empty() || title.len() > 300 || body.len() > 20_000 {
+        return Err("bad_title".into());
+    }
+    let cwd = crate::remote::board_cwd(provider, id)
+        .await
+        .ok_or("not_found")?;
+    let out = gh(
+        Path::new(&cwd),
+        &["pr", "create", "--title", title, "--body", body],
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&out)
+        .lines()
+        .last()
+        .unwrap_or("")
+        .trim()
+        .to_owned())
+}
+
+/// Git as the user runs it (hooks on), for commit and push.
+async fn git_plain(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.current_dir(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| "git_timeout")?
+        .map_err(|e| format!("git: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let outp = String::from_utf8_lossy(&out.stdout);
+        let text = if err.trim().is_empty() { outp } else { err };
+        return Err(text.trim().chars().take(300).collect());
+    }
+    Ok(out.stdout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +422,21 @@ mod tests {
             .status
             .success();
         assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn run_ids_come_from_actions_links() {
+        assert_eq!(
+            run_id_of("https://github.com/o/r/actions/runs/123456/job/789").as_deref(),
+            Some("123456")
+        );
+        assert_eq!(run_id_of("https://ci.example/build/1"), None);
+    }
+
+    #[tokio::test]
+    async fn branch_and_upstream_counts() {
+        let s = git_status_dir(env!("CARGO_MANIFEST_DIR")).await.unwrap();
+        assert!(s.branch.is_some(), "this repository has a branch");
     }
 
     #[tokio::test]

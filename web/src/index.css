@@ -3892,3 +3892,43 @@ body.is-tray {
 .terminal-host .xterm {
   height: 100%;
 }
+
+/* Branch, PR and CI checks above the review. */
+.git-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.git-branch,
+.git-pr {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  text-decoration: none;
+}
+.git-pr:hover {
+  text-decoration: underline;
+}
+.git-checks,
+.git-commit {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.git-commit .input {
+  width: min(280px, 40vw);
+  height: 28px;
+  font-size: 12px;
+}
+.git-bar .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}

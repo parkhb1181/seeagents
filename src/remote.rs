@@ -1832,6 +1832,9 @@ mod tests {
             ("GET", "/api/extensions"),
             ("GET", "/api/search?q=a"),
             ("GET", "/api/ports"),
+            ("POST", "/api/sessions/claude/abc/git/commit"),
+            ("POST", "/api/sessions/claude/abc/git/push"),
+            ("POST", "/api/sessions/claude/abc/terminal"),
             ("POST", "/api/attachments?x=1"),
         ] {
             assert!(!phone_may_call(m, p), "{m} {p}");

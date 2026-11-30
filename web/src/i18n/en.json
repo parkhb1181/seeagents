@@ -578,13 +578,19 @@
       "time": "Pick a time.",
       "days": "Pick at least one day.",
       "interval": "Hours must be between 1 and 168.",
-      "tooMany": "You can keep up to 50 schedules."
+      "tooMany": "You can keep up to 50 schedules.",
+      "worktreeName": "Use letters, digits and . _ / - for the branch name.",
+      "worktreeExists": "That worktree already exists.",
+      "notRepo": "This folder is not in a git repository."
     },
     "newSession": "New session",
     "firstMessage": "First message",
     "firstMessagePlaceholder": "What should the agent do? (⌘/Ctrl + Enter to start)",
     "start": "Start",
-    "started": "Started. It shows up in the list as soon as the agent writes its first message."
+    "started": "Started. It shows up in the list as soon as the agent writes its first message.",
+    "worktree": "Start in a new git worktree",
+    "worktreeHint": "its own branch and folder, so parallel agents don't collide",
+    "branch": "Branch name"
   },
   "notices": {
     "title": "While you were away",
@@ -617,5 +623,13 @@
       "modified": "Edited",
       "renamed": "Renamed"
     }
+  },
+  "limit": {
+    "stopped": "Stopped: usage limit reached.",
+    "stoppedUntil": "Stopped: usage limit reached, resets {at}.",
+    "continueLater": "Continue when it resets",
+    "scheduled": "Will continue at {at} (Scheduled).",
+    "otherAccount": "Accounts and limits",
+    "scheduleName": "Continue: {title}"
   }
 }

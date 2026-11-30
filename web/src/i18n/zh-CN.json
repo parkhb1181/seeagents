@@ -578,13 +578,19 @@
       "time": "请选择时间。",
       "days": "请至少选择一天。",
       "interval": "请设为 1 到 168 小时之间。",
-      "tooMany": "最多可以保留 50 个计划。"
+      "tooMany": "最多可以保留 50 个计划。",
+      "worktreeName": "分支名只能使用字母、数字和 . _ / -。",
+      "worktreeExists": "同名的 worktree 已存在。",
+      "notRepo": "这个文件夹不在 git 仓库中。"
     },
     "newSession": "新会话",
     "firstMessage": "第一条消息",
     "firstMessagePlaceholder": "要让智能体做什么？（⌘/Ctrl + Enter 开始）",
     "start": "开始",
-    "started": "已开始。智能体写出第一条回复后会出现在列表中。"
+    "started": "已开始。智能体写出第一条回复后会出现在列表中。",
+    "worktree": "在新的 git worktree 中开始",
+    "worktreeHint": "单独的分支和文件夹，并行的智能体互不干扰",
+    "branch": "分支名"
   },
   "notices": {
     "title": "离开期间",
@@ -617,5 +623,13 @@
       "modified": "修改",
       "renamed": "重命名"
     }
+  },
+  "limit": {
+    "stopped": "已因用量上限停止。",
+    "stoppedUntil": "已因用量上限停止，{at} 解除。",
+    "continueLater": "解除后继续",
+    "scheduled": "将在 {at} 继续（已计划）。",
+    "otherAccount": "账户与额度",
+    "scheduleName": "继续：{title}"
   }
 }

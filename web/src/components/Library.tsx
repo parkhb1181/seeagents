@@ -684,11 +684,23 @@ export function NewSessionDialog({ folders, onClose }: { folders: string[]; onCl
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [started, setStarted] = useState(false);
+  const [useWorktree, setUseWorktree] = useState(false);
+  const [branch, setBranch] = useState('');
+  // A branch name from the first words of the message until the user types one.
+  const suggested = useMemo(() => slugBranch(prompt), [prompt]);
   const start = () => {
     setBusy(true);
     setError(null);
+    const worktree = useWorktree ? (branch.trim() || suggested) : '';
     api
-      .newSession({ provider: provider as BoardProvider, cwd: cwd || null, prompt, ...(model ? { model } : {}), ...(effort ? { effort } : {}) })
+      .newSession({
+        provider: provider as BoardProvider,
+        cwd: cwd || null,
+        prompt,
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+        ...(worktree ? { worktree } : {}),
+      })
       .then(
         () => setStarted(true),
         (e) => setError(errText(e)),
@@ -725,7 +737,20 @@ export function NewSessionDialog({ folders, onClose }: { folders: string[]; onCl
             />
           </label>
           <ModelFields models={models} provider={provider} model={model} effort={effort} onChange={(n) => { if (n.model !== undefined) setModel(n.model); if (n.effort !== undefined) setEffort(n.effort); }} />
-          {error && <p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p>}
+          <label className="check-row">
+            <input type="checkbox" checked={useWorktree} onChange={(e) => setUseWorktree(e.target.checked)} />
+            <span>
+              {t('library.worktree')}
+              <span className="muted small"> — {t('library.worktreeHint')}</span>
+            </span>
+          </label>
+          {useWorktree && (
+            <label className="field">
+              <span>{t('library.branch')}</span>
+              <input className="input" value={branch} placeholder={suggested || 'feature/x'} onChange={(e) => setBranch(e.target.value)} />
+            </label>
+          )}
+          {error && <p className="inline-error" role="alert">{t('common.failed', { msg: WT_ERR[error] ? t(WT_ERR[error]) : error })}</p>}
           <div className="btn-row">
             <button type="button" className="btn btn-primary" disabled={busy || !prompt.trim()} onClick={start}>
               {t('library.start')}
@@ -738,4 +763,24 @@ export function NewSessionDialog({ folders, onClose }: { folders: string[]; onCl
       )}
     </Dialog>
   );
+}
+
+const WT_ERR: Record<string, TKey> = {
+  bad_worktree_name: 'library.err.worktreeName',
+  worktree_exists: 'library.err.worktreeExists',
+  not_a_repo: 'library.err.notRepo',
+};
+
+/** `fix the login page` → `seeagents/fix-the-login-page` (empty when nothing usable). */
+export function slugBranch(text: string): string {
+  const words = text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 5)
+    .join('-')
+    .slice(0, 40)
+    .replace(/-+$/, '');
+  return words ? `seeagents/${words}` : `seeagents/task-${Date.now().toString(36)}`;
 }

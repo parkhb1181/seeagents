@@ -44,6 +44,9 @@ pub struct Schedule {
     pub effort: Option<String>,
     pub when: When,
     pub enabled: bool,
+    /// Continue this session instead of starting a new one (e.g. when a limit resets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Resume>,
     pub created_at: DateTime<Utc>,
     #[serde(default)]
     pub last_run: Option<DateTime<Utc>>,
@@ -51,6 +54,12 @@ pub struct Schedule {
     pub last_error: Option<String>,
     #[serde(default)]
     pub runs: u32,
+}
+
+/// An existing session a schedule continues.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resume {
+    pub session_id: String,
 }
 
 /// A schedule as the UI sees it: with its next run.
@@ -75,6 +84,8 @@ pub struct ScheduleInput {
     pub when: When,
     #[serde(default = "yes")]
     pub enabled: bool,
+    #[serde(default)]
+    pub resume: Option<Resume>,
 }
 
 fn yes() -> bool {
@@ -244,6 +255,11 @@ fn validate(input: &ScheduleInput) -> Result<(), String> {
     if input.name.trim().is_empty() || input.name.chars().count() > 120 {
         return Err("bad_name".into());
     }
+    if let Some(r) = &input.resume
+        && !crate::sessions::is_session_id(&r.session_id)
+    {
+        return Err("bad_session".into());
+    }
     let cwd = input.cwd.trim();
     if cwd.is_empty() || !Path::new(&crate::sessions::expand_dir(cwd)).is_dir() {
         return Err("bad_folder".into());
@@ -267,6 +283,7 @@ pub fn create(input: ScheduleInput) -> Result<ScheduleView, String> {
             effort: input.effort.filter(|e| !e.trim().is_empty()),
             when: input.when,
             enabled: input.enabled,
+            resume: input.resume,
             created_at: Utc::now(),
             last_run: None,
             last_error: None,
@@ -290,6 +307,7 @@ pub fn update(id: &str, input: ScheduleInput) -> Result<ScheduleView, String> {
         s.effort = input.effort.filter(|e| !e.trim().is_empty());
         s.when = input.when;
         s.enabled = input.enabled;
+        s.resume = input.resume;
         if timing_changed {
             // A new timing counts from now: editing must not fire it immediately.
             s.created_at = Utc::now();
@@ -350,6 +368,28 @@ fn record_error(id: &str, error: String) {
 }
 
 async fn start(s: Schedule) {
+    if let Some(r) = &s.resume {
+        let req = crate::sessions::SendSessionPromptReq {
+            provider: s.provider,
+            session_id: r.session_id.clone(),
+            resume_id: None,
+            cwd: Some(s.cwd.clone()),
+            prompt: s.prompt.clone(),
+            auto_send: true,
+            model: s.model.clone(),
+            effort: s.effort.clone(),
+            fast: None,
+            route: None,
+        };
+        match crate::sessions::send_prompt_to_session(req).await {
+            Ok(_) => tracing::info!(schedule = %s.name, "scheduled continue sent"),
+            Err(e) => {
+                tracing::warn!(schedule = %s.name, error = %e, "scheduled continue failed");
+                record_error(&s.id, e);
+            }
+        }
+        return;
+    }
     let req = crate::sessions::StartNewSessionReq {
         provider: s.provider,
         cwd: Some(s.cwd.clone()),
@@ -357,6 +397,7 @@ async fn start(s: Schedule) {
         model: s.model.clone(),
         effort: s.effort.clone(),
         fast: None,
+        worktree: None,
     };
     match crate::sessions::start_new_session(req).await {
         Ok(_) => tracing::info!(schedule = %s.name, "scheduled session started"),
@@ -415,6 +456,7 @@ mod tests {
             effort: None,
             when,
             enabled: true,
+            resume: None,
             created_at: created,
             last_run: None,
             last_error: None,
@@ -546,6 +588,7 @@ mod tests {
             effort: None,
             when,
             enabled: true,
+            resume: None,
         };
         assert_eq!(
             create(ScheduleInput {

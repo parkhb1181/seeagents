@@ -197,7 +197,7 @@ export const api = {
     post<{ ok: boolean; moved: number }>('/api/sessions/trash', { provider, id }),
   stopRun: (provider: BoardProvider, sessionId: string) =>
     post<{ ok: boolean; stopped: boolean }>('/api/sessions/stop', { provider, session_id: sessionId }),
-  newSession: (payload: { provider: BoardProvider; cwd?: string | null; prompt: string; model?: string; effort?: string; fast?: string }) =>
+  newSession: (payload: { provider: BoardProvider; cwd?: string | null; prompt: string; model?: string; effort?: string; fast?: string; worktree?: string }) =>
     post<{ ok: boolean; provider: ProviderKind; cwd: string; hint: string | null }>(
       '/api/sessions/new',
       payload,

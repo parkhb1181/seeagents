@@ -115,6 +115,8 @@ pub struct TailState {
     pub pending_tool: String,
     /// Its main argument: the command line or file path (redacted, at most 200 chars).
     pub pending_hint: String,
+    /// The error that ended the turn says a usage limit was hit (`Some(reset)` when known).
+    pub limit: Option<Option<chrono::DateTime<chrono::Utc>>>,
     /// An outstanding call looks something up: web search or fetch, code or file search.
     pub researching: bool,
 }
@@ -214,6 +216,8 @@ pub fn has_final_response(items: &[(u64, Value)]) -> bool {
 pub fn tail_state(items: &[(u64, Value)]) -> TailState {
     let mut final_response = false;
     let mut ended_with_error = false;
+    let mut limit: Option<Option<chrono::DateTime<chrono::Utc>>> = None;
+    let now = chrono::Utc::now();
     let mut outstanding: Vec<Outstanding> = Vec::new();
     // Codex `approval_policy: never` means a pending call can not be waiting for approval.
     let mut approvals_off = false;
@@ -264,6 +268,11 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
                 "error" | "stream_error" => {
                     final_response = false;
                     ended_with_error = true;
+                    let text = payload
+                        .get("message")
+                        .map(text_or_display)
+                        .unwrap_or_default();
+                    limit = super::limits::limit_reset(&text, now);
                 }
                 // Event names from the Codex protocol. They were NOT present in the local
                 // rollouts inspected while writing this (Codex persists few event_msg kinds),
@@ -377,6 +386,11 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
                     if is_true(record.get("isApiErrorMessage")) || truthy_field(record, "error") {
                         final_response = false;
                         ended_with_error = true;
+                        let text = message
+                            .get("content")
+                            .map(text_or_display)
+                            .unwrap_or_default();
+                        limit = super::limits::limit_reset(&text, now);
                         continue;
                     }
                     ended_with_error = false;
@@ -394,10 +408,13 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
         }
     }
 
+    // A limit only matters while the turn is still stopped by that error.
+    let limit = limit.filter(|_| ended_with_error);
     if final_response {
         return TailState {
             final_response,
             ended_with_error,
+            limit,
             ..TailState::default()
         };
     }
@@ -425,6 +442,7 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
         researching: outstanding.iter().any(|call| is_research_tool(&call.tool)),
         pending_tool,
         pending_hint,
+        limit,
     }
 }
 

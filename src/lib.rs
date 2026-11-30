@@ -48,6 +48,7 @@ pub mod settings;
 mod setup;
 mod store;
 mod updater;
+mod worktree;
 
 pub use server::{DEFAULT_PORT, ServerError, ServerHandle, ServerOptions, run};
 pub use settings::Settings;

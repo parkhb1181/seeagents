@@ -530,6 +530,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/artifacts", get(get_artifacts))
         .route("/extensions", get(get_extensions))
         .route("/files/open", post(post_open_file))
+        .route("/open-url", post(post_open_url))
         .route("/schedules", get(get_schedules).post(post_schedule))
         .route("/schedules/{id}", put(put_schedule).delete(delete_schedule))
         .route("/schedules/{id}/enabled", post(post_schedule_enabled))
@@ -1678,6 +1679,33 @@ struct OpenFileReq {
 /// Open (or show in Finder) a file the artifacts / plugins lists returned.
 async fn post_open_file(Json(req): Json<OpenFileReq>) -> axum::response::Response {
     match crate::library::open_listed(&req.path, req.reveal) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenUrlReq {
+    url: String,
+}
+
+/// Open a web address an agent mentioned in the default browser (http/https only).
+async fn post_open_url(Json(req): Json<OpenUrlReq>) -> axum::response::Response {
+    let ok = req.url.len() <= 2048
+        && url::Url::parse(&req.url)
+            .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
+    if !ok {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "bad_url" })),
+        )
+            .into_response();
+    }
+    match platform::open_url(&req.url) {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,

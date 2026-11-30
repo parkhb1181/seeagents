@@ -96,7 +96,9 @@
     "following": "실시간 추적 중",
     "newActivity": "새 기록",
     "showMore": "더 보기",
-    "showLess": "접기"
+    "showLess": "접기",
+    "openLink": "열기",
+    "openLinkFailed": "링크를 열지 못했습니다."
   },
   "ev": {
     "user": "요청",

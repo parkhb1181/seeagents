@@ -1,9 +1,10 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown } from 'lucide-react';
+import { ArrowDown, ExternalLink, Globe, Monitor } from 'lucide-react';
 import { phoneMode } from '../lib/phone';
 import { api } from '../api';
 import { useT } from '../i18n';
 import { buildBlocks, firstLine, mergeEvents, type Block } from '../lib/blocks';
+import { findLinks } from '../lib/links';
 import { usePoll } from '../lib/poll';
 import type { ChatEvent, PaneRef } from '../types';
 import { RichText, Skeleton } from './ui';
@@ -144,6 +145,42 @@ export function shortPath(path: string, keep = 3): string {
   return parts.length <= keep ? path : `…/${parts.slice(-keep).join('/')}`;
 }
 
+/** "Open" buttons for web addresses in an agent's message (dev servers first-class). */
+function LinkButtons({ text }: { text: string }) {
+  const { t } = useT();
+  const onPhone = phoneMode();
+  // A phone cannot reach this computer's localhost.
+  const links = useMemo(() => findLinks(text).filter((l) => !(onPhone && l.local)), [text, onPhone]);
+  const [failed, setFailed] = useState<string | null>(null);
+  if (links.length === 0) return null;
+  const open = (url: string) => {
+    setFailed(null);
+    if (onPhone) {
+      window.open(url, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    api.openUrl(url).catch(() => {
+      // Plain browsers can still open it themselves.
+      if (!window.open(url, '_blank', 'noopener,noreferrer')) setFailed(url);
+    });
+  };
+  return (
+    <div className="link-buttons">
+      {links.map((l) => (
+        <button key={l.url} type="button" className="link-card" title={l.url} onClick={() => open(l.url)}>
+          {l.local ? <Monitor size={14} aria-hidden="true" /> : <Globe size={14} aria-hidden="true" />}
+          <span className="link-card-label">{l.label}</span>
+          <span className="link-card-open">
+            {t('tx.openLink')}
+            <ExternalLink size={12} aria-hidden="true" />
+          </span>
+        </button>
+      ))}
+      {failed && <span className="inline-error small">{t('tx.openLinkFailed')}</span>}
+    </div>
+  );
+}
+
 const BlockView = memo(function BlockView({ block }: { block: Block }) {
   const { t } = useT();
   switch (block.kind) {
@@ -159,6 +196,7 @@ const BlockView = memo(function BlockView({ block }: { block: Block }) {
           }
         >
           <Markdown text={block.text} />
+          <LinkButtons text={block.text} />
         </Suspense>
       );
     case 'error':

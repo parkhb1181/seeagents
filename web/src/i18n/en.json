@@ -96,7 +96,9 @@
     "following": "Following live",
     "newActivity": "New activity",
     "showMore": "Show more",
-    "showLess": "Show less"
+    "showLess": "Show less",
+    "openLink": "Open",
+    "openLinkFailed": "Could not open the link."
   },
   "ev": {
     "user": "Request",

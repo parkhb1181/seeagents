@@ -18,6 +18,7 @@
 
 mod advisor;
 mod advisor_text;
+mod approvals;
 mod board;
 pub mod cli;
 pub mod delegate;
@@ -30,6 +31,7 @@ mod models;
 mod news;
 mod notifier;
 mod oauth;
+mod phone_crypto;
 mod platform;
 mod providers;
 pub mod remote;

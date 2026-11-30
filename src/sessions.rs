@@ -1667,7 +1667,9 @@ async fn try_codex_queue_fallback(
     if let Some(dir) = cwd.filter(|c| Path::new(c).is_dir()) {
         qcmd.current_dir(dir);
     }
-    qcmd.args(["queue", "--thread", resume_id, "--message", prompt]);
+    qcmd.arg("queue")
+        .arg(format!("--thread={resume_id}"))
+        .arg(format!("--message={prompt}"));
     let out = qcmd
         .output()
         .await
@@ -1803,6 +1805,15 @@ pub async fn send_prompt_to_session(
     if prompt.is_empty() {
         return Err("Prompt is empty".into());
     }
+    // Ids become CLI arguments: never anything an option parser could take as a flag.
+    if !is_session_id(&req.session_id)
+        || req
+            .resume_id
+            .as_deref()
+            .is_some_and(|r| !r.trim().is_empty() && !is_session_id(r.trim()))
+    {
+        return Err("Invalid session id".into());
+    }
     if req.route.as_deref() == Some("live") {
         return send_to_live_session(&req, &prompt).await;
     }
@@ -1898,17 +1909,18 @@ pub async fn send_prompt_to_session(
                         req.effort.as_deref(),
                         req.fast.as_deref(),
                     ));
-                    cmd.args([&resume_owned, &prompt]);
+                    // `--`: the id and the prompt are data, even if they start with `-`.
+                    cmd.args(["--", &resume_owned, &prompt]);
                 }
                 ProviderKind::Claude => {
-                    cmd.args(["--resume", &resume_owned]);
+                    cmd.arg(format!("--resume={resume_owned}"));
                     cmd.args(model_args(
                         provider,
                         req.model.as_deref(),
                         req.effort.as_deref(),
                         req.fast.as_deref(),
                     ));
-                    cmd.args(["-p", &prompt]);
+                    cmd.args(["-p", "--", &prompt]);
                 }
                 ProviderKind::Antigravity => unreachable!(),
             }
@@ -2234,7 +2246,7 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
                     req.effort.as_deref(),
                     req.fast.as_deref(),
                 ));
-                cmd.arg(&prompt);
+                cmd.args(["--", &prompt]);
             }
             ProviderKind::Claude => {
                 cmd.args(model_args(
@@ -2243,7 +2255,7 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
                     req.effort.as_deref(),
                     req.fast.as_deref(),
                 ));
-                cmd.args(["-p", &prompt]);
+                cmd.args(["-p", "--", &prompt]);
             }
             ProviderKind::Antigravity => unreachable!(),
         }
@@ -2858,5 +2870,49 @@ mod slash_tests {
         assert_eq!((review.kind, review.scope), ("skill", "project"));
         assert_eq!(list[0].kind, "app");
         fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// A session id as Claude Code and Codex write them: letters, digits, `-`, `_`, not
+/// starting with `-` (so it can never read as a command-line option).
+pub fn is_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[cfg(test)]
+mod session_id_tests {
+    use super::*;
+
+    #[test]
+    fn ids_cannot_be_options() {
+        assert!(is_session_id("6b4efa94-3e00-4cc3-b36a-b8adcef41c4d"));
+        for bad in ["", "--version", "-x", "a b", "a/b", "x;rm", "--settings={}"] {
+            assert!(!is_session_id(bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn send_refuses_option_like_ids() {
+        let req = SendSessionPromptReq {
+            provider: ProviderKind::Claude,
+            session_id: "abc".into(),
+            resume_id: Some("--dangerously-skip-permissions".into()),
+            cwd: None,
+            prompt: "hi".into(),
+            auto_send: true,
+            model: None,
+            effort: None,
+            fast: None,
+            route: None,
+        };
+        assert_eq!(
+            send_prompt_to_session(req).await.unwrap_err(),
+            "Invalid session id"
+        );
     }
 }

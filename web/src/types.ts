@@ -316,6 +316,9 @@ export interface PhoneDevice {
 export interface RemoteStatus {
   enabled: boolean;
   address: string | null;
+  /** Relay that lets the phone reach this computer away from home. */
+  relay_url: string | null;
+  relay_connected: boolean;
   offer_expires_at: string | null;
   devices: PhoneDevice[];
   max_devices: number;
@@ -326,4 +329,6 @@ export interface PairingOffer {
   qr_svg: string;
   address: string;
   expires_at: string;
+  /** Where the QR points: the local network or the relay. */
+  via: 'lan' | 'relay';
 }

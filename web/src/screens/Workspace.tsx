@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type CSS
 import { AddAccountDialog, useDiscover } from '../components/AccountDialogs';
 import { DropTarget, Pane, type DropZone, type PaneAccount } from '../components/Pane';
 import { Sidebar } from '../components/Sidebar';
+import { ApprovalsBar } from '../components/Phone';
 import { Splitter, drawnSizes } from '../components/Splitter';
 import { Mark, Skeleton, StateCard } from '../components/ui';
 import { useT } from '../i18n';
@@ -199,6 +200,8 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       if (suppressClick.current) return;
       expectArrival(ref);
       dispatch({ type: 'open', ref });
+      // On a phone-sized screen the list covers the pane: get it out of the way.
+      if (window.matchMedia('(max-width: 760px)').matches) dispatch({ type: 'sidebar', open: false });
     },
     [expectArrival],
   );
@@ -517,8 +520,9 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
             onDragStart={onDragStart}
           />
         )}
-        <main id="main" className="panes">
-          {main}
+        <main id="main" className="panes-wrap">
+          <ApprovalsBar />
+          <div className="panes">{main}</div>
         </main>
       </div>
       <div className="sr-only" aria-live="polite" role="status">

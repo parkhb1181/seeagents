@@ -154,6 +154,8 @@ export interface Settings {
   clock: '24h' | '12h';
   providers: { codex: boolean; claude: boolean; antigravity: boolean };
   credentialVault: boolean;
+  /** Ask paired phones about Claude Code permission prompts while you are away. */
+  phoneApprovals: boolean;
   /** Let Claude Code and Codex hand work to each other (installs the delegate skill). */
   autoDelegate: boolean;
   /** Per-session choices made in this app (`provider:id` → meta). Only kept here, never written to transcripts. */
@@ -272,4 +274,15 @@ export interface ShellResp {
   truncated: boolean;
   timed_out: boolean;
   cwd: string;
+}
+
+/** A permission request waiting for an answer (`GET /api/approvals`). */
+export interface Approval {
+  id: string;
+  provider: string;
+  session_id: string;
+  tool: string;
+  detail: string;
+  project: string | null;
+  created_at: string;
 }

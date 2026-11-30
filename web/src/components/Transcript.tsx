@@ -1,5 +1,6 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown } from 'lucide-react';
+import { phoneMode } from '../lib/phone';
 import { api } from '../api';
 import { useT } from '../i18n';
 import { buildBlocks, firstLine, mergeEvents, type Block } from '../lib/blocks';
@@ -27,7 +28,9 @@ export interface SessionEventsState {
 /** Newest page polled (fast for the focused pane), older pages fetched on demand and merged in. */
 export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean): SessionEventsState {
   const { provider, id } = ref;
-  const poll = usePoll(() => api.getSessionEvents(provider, id), fast ? 1000 : 4000, {
+  // A phone goes through the relay (60 requests a minute): slower, live events fill in.
+  const phone = phoneMode();
+  const poll = usePoll(() => api.getSessionEvents(provider, id), fast ? (phone ? 4000 : 1000) : phone ? 20_000 : 4000, {
     key: `${provider}:${id}`,
     enabled,
   });

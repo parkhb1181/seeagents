@@ -1,0 +1,129 @@
+# SeeAgents phone protocol (v1)
+
+How a paired phone talks to the desktop app, directly on the local network (LAN) or
+through a relay on the internet. The same encrypted envelope is used on both paths, so
+the relay only ever sees ciphertext and routing ids.
+
+## Ids and keys
+
+| Name | What | Where it lives |
+| --- | --- | --- |
+| `desktop_id` | `d_` + 32 hex chars, random, per SeeAgents install | desktop `remote.json`; in the QR; in relay URLs |
+| `desktop_secret` | 32 random bytes, base64url | desktop `remote.json`; the relay keeps only `sha256` (first use registers it) |
+| `pair_secret` | 32 random bytes, base64url, single use, 5 minutes | desktop memory; **only in the QR fragment** (never sent over the network) |
+| `device_id` | `p_` + 32 hex chars | desktop `remote.json`; phone `localStorage` |
+| `device_key` | 32 random bytes | desktop `remote.json` (file mode 0600); phone `localStorage` |
+
+## Envelope
+
+NaCl `secretbox` (XSalsa20-Poly1305), 24-byte random nonce, key = `device_key`.
+
+```json
+{ "n": "<base64url nonce>", "c": "<base64url ciphertext>" }
+```
+
+Plaintext is UTF-8 JSON.
+
+- Request: `{ "ts": <unix ms>, "rid": "<random>", "method": "GET|POST", "path": "/api/...", "body": <json|null> }`
+- Response: `{ "rid": "<same>", "status": <http status>, "body": <json|null> }`
+- Event: `{ "ts": <unix ms>, "type": "board" | "notice", ... }`
+
+The desktop rejects a request whose `ts` is more than 120 s away from its clock, or whose
+`rid` it has seen in the last 10 minutes (replay).
+
+## Pairing
+
+The QR holds `<origin>/m/#p=<pair_secret>&d=<desktop_id>[&r=<relay origin>]`.
+
+1. Phone computes `proof = base64url(sha256("seeagents-pair-proof" || pair_secret))` and
+   `wrap = sha256("seeagents-pair-wrap" || pair_secret)` (32 bytes).
+2. Phone sends `{ "proof": proof, "name": "<device name>" }` to the desktop
+   (LAN: `POST /m/api/pair`; relay: `POST /v1/pair/<desktop_id>`).
+3. Desktop checks `proof` (single use, 5 minutes, 5 wrong tries), creates `device_id` and
+   `device_key`, and answers `{ "device_id": ..., "box": { "n", "c" } }` where `box` is
+   `secretbox({ "device_key": "<base64url>" }, key = wrap)`.
+
+Someone who sees the pairing traffic sees a one-time proof and a box they cannot open:
+`pair_secret` only travels optically, in the QR.
+
+## LAN transport (desktop's phone listener, `http://<private ip>:<port>`)
+
+- `GET  /m/…` the web app (static files of `web/dist`).
+- `POST /m/api/pair` pairing (above).
+- `POST /m/api/rpc` body `{ "device": "<device_id>", "env": { n, c } }` → `{ "env": { n, c } }`.
+- `GET  /m/api/events?device=<device_id>` server-sent events, each `data:` line is an envelope JSON.
+
+Every request must come from a private/link-local/loopback peer with `Host: <advertised ip:port>`;
+non-GET requests carry `X-SeeAgents: 1`.
+
+## Relay transport (`https://<relay>`)
+
+Desktop side, one WebSocket: `GET /v1/desktop/<desktop_id>` with
+`Authorization: Bearer <desktop_secret>`. The first successful connection for an id
+registers `sha256(desktop_secret)`; later connections must match (401 otherwise). A new valid
+connection replaces the old one. Text frames, JSON:
+
+| Direction | Frame |
+| --- | --- |
+| relay → desktop | `{ "type": "rpc", "rid": "<relay id>", "device": "<device_id>", "env": {…} }` |
+| desktop → relay | `{ "type": "rpc_reply", "rid": "<relay id>", "env": {…} }` |
+| relay → desktop | `{ "type": "pair", "rid": "…", "proof": "…", "name": "…" }` |
+| desktop → relay | `{ "type": "pair_reply", "rid": "…", "status": 200, "body": {…} }` |
+| desktop → relay | `{ "type": "event", "device": "<device_id>", "env": {…} }` |
+| desktop → relay | `{ "type": "push", "device": "<device_id>" }` |
+| desktop → relay | `{ "type": "devices", "devices": ["<device_id>", …] }` |
+| both | `{ "type": "ping" }` / `{ "type": "pong" }` |
+
+`devices` is the desktop's current list of paired device ids (at most 256). The desktop sends it
+right after connecting and again whenever the list changes — in particular **before** its
+`pair_reply` for a new device, so the phone's first SSE / push subscription is accepted. The relay
+binds devices to the desktop with it: SSE and push subscriptions are only accepted for listed
+devices, a `push` frame only reaches the sender's own listed devices, and subscriptions of devices
+that leave the list are dropped. The relay pings every 25 s and closes a socket silent for 75 s.
+
+Phone side (HTTPS):
+
+- `GET  /` … the same web app (static files).
+- `POST /v1/pair/<desktop_id>` `{ proof, name }` → forwarded as `pair`; answers the desktop's `body` with its `status`.
+- `POST /v1/rpc/<desktop_id>` `{ "device", "env" }` → forwarded as `rpc`; `200 { "env" }`, `503` desktop offline, `504` no reply in 30 s.
+- `GET  /v1/events/<desktop_id>?device=<device_id>` SSE of that device's `event` envelopes;
+  `404` if the device is not in that desktop's `devices` list.
+- `GET  /v1/vapid` → `{ "public_key": "<base64url>" }`
+- `POST /v1/push/<desktop_id>` `{ "device", "subscription": <PushSubscription JSON> }` → `204`; stores
+  one subscription per (desktop, device), replacing an older one; a desktop `push` frame sends a
+  Web Push with **no payload** (TTL 600, urgency high) to it (the phone's service worker shows
+  "SeeAgents: something needs you"). `404` if the device is not listed, `413` if the subscription
+  JSON is over 4 KiB, `400` unless the endpoint is `https` on port 443 at `fcm.googleapis.com`,
+  `*.push.apple.com`, `web.push.apple.com`, `updates.push.services.mozilla.com`,
+  `*.notify.windows.com` or `*.wns.windows.com`. A 404/410 from the push service drops it.
+
+Relay limits (`429` when exceeded, `400` for bad ids, `413` for big bodies):
+
+- body ≤ 256 KiB; ids must match `^[dp]_[0-9a-f]{32}$`;
+- rpc: 60/min per device; rpc + pair + push-subscribe: 120/min per client IP;
+- pair: 10 attempts/min per client IP and 10/min per desktop;
+- new desktop registrations: 10/hour per client IP;
+- SSE: 5 concurrent streams per (desktop, device), 10 per client IP.
+
+The client IP is the TCP peer (IPv6 grouped by /64); `X-Forwarded-For` (last hop) is used only
+with `--trust-proxy`. Every response carries `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and `Cross-Origin-Resource-Policy: same-origin`
+(plus HSTS with `--hsts`); non-API responses (the web app) also carry a strict
+`Content-Security-Policy` (`default-src 'none'`, `'self'` for scripts, styles, images, fonts,
+connections, manifest and workers, `frame-ancestors 'none'`). No CORS headers.
+
+The relay stores nothing but, per desktop, `sha256(desktop_secret)`, its `devices` list and a
+last-seen time (registrations not seen for 90 days are forgotten), and one push subscription per
+(desktop, device).
+
+## What a paired phone may call (allow-list)
+
+`GET`: `/api/health`, `/api/meta`, `/api/board`, `/api/dashboard`, `/api/settings`, `/api/models`,
+`/api/history`, `/api/commands`, `/api/approvals`, `/api/sessions/{provider}/{id}/events`,
+`/api/sessions/{provider}/{id}/subagents/{agent}`.
+
+`POST`: `/api/sessions/send` (no `cwd` from the phone: the desktop uses the board's),
+`/api/sessions/stop`, `/api/approvals/{id}`.
+
+Never: shell commands, Trash, new sessions, settings changes, accounts, OAuth, updates, quit,
+windows, phone management.

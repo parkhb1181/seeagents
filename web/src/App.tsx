@@ -6,6 +6,7 @@ import { Accounts } from './screens/Accounts';
 import { Settings } from './screens/Settings';
 import { Tray } from './screens/Tray';
 import { Workspace } from './screens/Workspace';
+import { PhoneGate } from './components/Phone';
 import { AppProviders, useSettings } from './state/app';
 
 function useRoute(): Route {
@@ -80,10 +81,12 @@ function Shell() {
         {t('common.skip')}
       </a>
       {MOCK && route.name !== 'tray' && <div className="mock-flag">{t('state.mock')}</div>}
+      <PhoneGate>
       {route.name === 'accounts' && <Accounts />}
       {route.name === 'settings' && <Settings />}
       {route.name === 'tray' && <Tray />}
       {route.name === 'workspace' && <Workspace key={route.solo ?? 'main'} openParam={route.open} solo={route.solo} />}
+      </PhoneGate>
     </ErrorBoundary>
   );
 }

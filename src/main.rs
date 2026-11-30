@@ -120,6 +120,7 @@ async fn main() -> ExitCode {
             cli::cook(task, full, refresh, &lang).await;
         }
         "delegate" => return cli::delegate(&args[1..]).await,
+        "approve-hook" => return cli::approve_hook().await,
         "open" => {
             if let Err(message) = cli::open_dashboard() {
                 eprintln!("seeagents: {message}");

@@ -42,6 +42,9 @@ pub struct Settings {
     /// Install the `seeagents-delegate` skill into Claude Code and Codex so they hand
     /// work to each other on their own (and remove it when turned off).
     pub auto_delegate: bool,
+    /// Ask paired phones about Claude Code permission prompts while the user is away
+    /// (installs a `PermissionRequest` hook into `~/.claude/settings.json`).
+    pub phone_approvals: bool,
     pub sessions: SessionSettings,
     pub layout: LayoutSettings,
     pub notifications: NotifySettings,
@@ -65,6 +68,7 @@ impl Default for Settings {
             providers: ProviderToggles::default(),
             credential_vault: true,
             auto_delegate: true,
+            phone_approvals: false,
             sessions: SessionSettings::default(),
             layout: LayoutSettings::default(),
             notifications: NotifySettings::default(),
@@ -735,7 +739,7 @@ mod tests {
                 "language": "system", "theme": "system", "launchAtLogin": false,
                 "defaultView": "split", "trayIcon": "faceAndPercent", "clock": "24h",
                 "providers": { "codex": true, "claude": true, "antigravity": true },
-                "credentialVault": true, "autoDelegate": true,
+                "credentialVault": true, "autoDelegate": true, "phoneApprovals": false,
                 "sessions": {
                     "extraClaudeRoots": [], "extraCodexRoots": [], "claudePath": null, "codexPath": null,
                     "staleMinutes": 30, "doneHideMinutes": 30, "boardHours": 24,

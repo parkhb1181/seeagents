@@ -23,8 +23,8 @@ let accounts: PublicAccount[] = EMPTY ? [] : buildAccounts();
 const oauth = new Map<string, { view: OAuthSessionView; polls: number }>();
 
 // Phone access: an in-memory stand-in with one fake phone after the first QR.
-let remote: RemoteStatus = { enabled: false, address: null, offer_expires_at: null, devices: [], max_devices: 5 };
-function mockRemote(method: string, seg: string[]): unknown {
+let remote: RemoteStatus = { enabled: false, address: null, relay_url: null, relay_connected: false, offer_expires_at: null, devices: [], max_devices: 5 };
+function mockRemote(method: string, seg: string[], body?: unknown): unknown {
   if (seg[1] === 'pair') {
     const expires = new Date(Date.now() + 5 * 60_000).toISOString();
     remote = {
@@ -35,10 +35,11 @@ function mockRemote(method: string, seg: string[]): unknown {
       devices: remote.devices.length ? remote.devices : [{ id: 'p1', name: 'iPhone', paired_at: new Date().toISOString(), last_seen: null }],
     };
     const qr = '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240"><rect width="240" height="240" fill="#fff"/><rect x="20" y="20" width="60" height="60"/><rect x="160" y="20" width="60" height="60"/><rect x="20" y="160" width="60" height="60"/></svg>';
-    const offer: PairingOffer = { url: 'http://192.168.0.10:4748/m#pair=demo', qr_svg: qr, address: remote.address ?? '', expires_at: expires };
+    const offer: PairingOffer = { url: 'http://192.168.0.10:4748/#p=demo&d=d_00000000000000000000000000000000', qr_svg: qr, address: remote.address ?? '', expires_at: expires, via: 'lan' };
     return offer;
   }
-  if (seg[1] === 'disable') remote = { ...remote, enabled: false, address: null, offer_expires_at: null, devices: [] };
+  if (seg[1] === 'disable') remote = { ...remote, enabled: false, address: null, offer_expires_at: null };
+  if (seg[1] === 'relay' && method === 'PUT') remote = { ...remote, relay_url: ((body as { url?: string } | undefined)?.url ?? null) || null };
   if (seg[1] === 'devices' && method === 'DELETE') remote = { ...remote, devices: remote.devices.filter((d) => d.id !== seg[2]) };
   return remote;
 }
@@ -92,7 +93,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
     return EMPTY ? { ...board, groups: { running: [], needs: [], failed: [], stopped: [], done: [] }, hidden_done: 0 } : board;
   }
   if (seg[0] === 'meta') return META;
-  if (seg[0] === 'remote') return mockRemote(method, seg);
+  if (seg[0] === 'remote') return mockRemote(method, seg, data);
   if (seg[0] === 'settings') {
     if (method === 'PATCH') settings = deepMerge(settings, body as DeepPartial<Settings>);
     return settings;

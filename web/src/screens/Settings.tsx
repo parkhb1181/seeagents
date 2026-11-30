@@ -186,8 +186,21 @@ export function Settings() {
       kind: 'info',
       label: t('phone.status'),
       desc: t('phone.firewall'),
-      value: remote?.enabled ? t('phone.statusOn', { address: remote.address ?? '' }) : t('phone.statusOff'),
+      value: remote?.enabled
+        ? [remote.address && t('phone.statusOn', { address: remote.address }), remote.relay_url && (remote.relay_connected ? t('phone.relayOn') : t('phone.relayConnecting'))]
+            .filter(Boolean)
+            .join(' · ') || t('phone.statusOnRelay')
+        : t('phone.statusOff'),
     },
+    {
+      kind: 'text',
+      label: t('phone.relay'),
+      desc: t('phone.relayDesc'),
+      value: remote?.relay_url ?? '',
+      placeholder: 'https://relay.example.com',
+      set: (v) => api.setRelay(v.trim() || null).then(setRemote, (e: unknown) => setPhoneError(errorText(e))),
+    },
+    { kind: 'toggle', label: t('phone.approvals'), desc: t('phone.approvalsDesc'), value: s.phoneApprovals, set: (v) => patch({ phoneApprovals: v }) },
     { kind: 'button', label: t('phone.pair'), desc: phoneError ?? t('phone.pairDesc'), action: t('phone.pairAction'), primary: true, onClick: pairPhone },
     ...(remote?.devices ?? []).map(
       (d): Row => ({

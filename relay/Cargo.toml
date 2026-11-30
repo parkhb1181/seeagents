@@ -1,0 +1,43 @@
+[package]
+name = "seeagents-relay"
+version = "0.1.0"
+edition = "2024"
+description = "SeeAgents relay: routes end-to-end encrypted envelopes between phones and desktops"
+license = "MIT"
+publish = false
+
+# Its own workspace root: never a member of the app crate in the repository root.
+[workspace]
+
+[[bin]]
+name = "seeagents-relay"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+hex = "0.4"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower-http = { version = "0.6", features = ["fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+web-push = { version = "0.11", default-features = false }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+tempfile = "3"
+tokio-tungstenite = "0.27"
+
+[profile.release]
+strip = true
+lto = "thin"

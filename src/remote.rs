@@ -55,6 +55,10 @@ const CLOCK_SKEW_MS: i64 = 120_000;
 const REPLAY_WINDOW: Duration = Duration::from_secs(600);
 /// Largest phone request accepted (envelope included).
 const MAX_BODY: usize = 256 * 1024;
+/// Open LAN event streams: per phone, per peer address, and in total.
+const MAX_LAN_STREAMS_PER_DEVICE: usize = 3;
+const MAX_LAN_STREAMS_PER_PEER: usize = 4;
+const MAX_LAN_STREAMS: usize = 16;
 
 const FILE_NAME: &str = "remote.json";
 
@@ -153,6 +157,28 @@ pub struct Remote {
     web_dist: OnceLock<Option<PathBuf>>,
     events: broadcast::Sender<PhoneEvent>,
     seen: Mutex<HashMap<String, Instant>>,
+    /// `dev:<id>` / `ip:<peer>` / `all` → open LAN event streams.
+    lan_streams: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+/// A slot in [`Remote::lan_streams`], released when the stream ends.
+struct StreamSlot {
+    counts: Arc<Mutex<HashMap<String, usize>>>,
+    keys: [String; 3],
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        for key in &self.keys {
+            if let Some(n) = counts.get_mut(key) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    counts.remove(key);
+                }
+            }
+        }
+    }
 }
 
 struct Inner {
@@ -381,6 +407,7 @@ impl Remote {
             web_dist: OnceLock::new(),
             events,
             seen: Mutex::new(HashMap::new()),
+            lan_streams: Arc::default(),
         })
     }
 
@@ -746,6 +773,62 @@ impl Remote {
         }
     }
 
+    /// `rid` was not used by `device` within the replay window (and is now).
+    fn fresh_rid(&self, device: &str, rid: &str) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.retain(|_, at| at.elapsed() < REPLAY_WINDOW);
+        seen.insert(format!("{device}:{rid}"), Instant::now())
+            .is_none()
+    }
+
+    /// Check a LAN event-stream proof: `{ts, rid, purpose: "events"}` sealed with the
+    /// device key (so a device id seen on the network is not enough). Single use.
+    fn check_stream_proof(&self, device: &str, env: &Envelope) -> Option<Key> {
+        #[derive(Deserialize)]
+        struct Proof {
+            ts: i64,
+            rid: String,
+            purpose: String,
+        }
+        let key = self.device_key_on(device, Via::Lan)?;
+        let proof: Proof = pc::open_json(&key, env)?;
+        let now = Utc::now().timestamp_millis();
+        if proof.purpose != "events"
+            || (now - proof.ts).abs() > CLOCK_SKEW_MS
+            || proof.rid.is_empty()
+            || proof.rid.len() > 64
+            || !self.fresh_rid(device, &format!("ev:{}", proof.rid))
+        {
+            return None;
+        }
+        Some(key)
+    }
+
+    /// Take a slot for a LAN event stream, or `None` when a limit is reached.
+    fn open_stream_slot(&self, device: &str, peer: IpAddr) -> Option<StreamSlot> {
+        let keys = [format!("dev:{device}"), format!("ip:{peer}"), "all".to_owned()];
+        let limits = [
+            MAX_LAN_STREAMS_PER_DEVICE,
+            MAX_LAN_STREAMS_PER_PEER,
+            MAX_LAN_STREAMS,
+        ];
+        let mut counts = self.lan_streams.lock().unwrap_or_else(|e| e.into_inner());
+        if keys
+            .iter()
+            .zip(limits)
+            .any(|(k, max)| counts.get(k).copied().unwrap_or(0) >= max)
+        {
+            return None;
+        }
+        for k in &keys {
+            *counts.entry(k.clone()).or_insert(0) += 1;
+        }
+        Some(StreamSlot {
+            counts: Arc::clone(&self.lan_streams),
+            keys,
+        })
+    }
+
     /// Decrypt, check and run one phone request; returns the sealed response.
     pub async fn handle_rpc(
         &self,
@@ -761,15 +844,8 @@ impl Remote {
         if (now - req.ts).abs() > CLOCK_SKEW_MS || req.rid.is_empty() || req.rid.len() > 64 {
             return Err(StatusCode::UNAUTHORIZED);
         }
-        {
-            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-            seen.retain(|_, at| at.elapsed() < REPLAY_WINDOW);
-            if seen
-                .insert(format!("{device}:{}", req.rid), Instant::now())
-                .is_some()
-            {
-                return Err(StatusCode::UNAUTHORIZED);
-            }
+        if !self.fresh_rid(device, &req.rid) {
+            return Err(StatusCode::UNAUTHORIZED);
         }
         self.touch(device);
         let (status, body) = if phone_may_call(&req.method, &req.path) {
@@ -1462,17 +1538,36 @@ async fn lan_rpc(State(state): State<LanState>, body: Bytes) -> Response {
 #[derive(Deserialize)]
 struct EventsQuery {
     device: String,
+    /// The stream proof (an [`Envelope`]), as `n` and `c`.
+    #[serde(default)]
+    n: String,
+    #[serde(default)]
+    c: String,
 }
 
 /// Server-sent events for one phone: each `data:` is an envelope sealed with its key.
-async fn lan_events(State(state): State<LanState>, Query(q): Query<EventsQuery>) -> Response {
+/// Opening one needs a fresh proof sealed with the device key, and the number of open
+/// streams is capped per phone, per peer and in total.
+async fn lan_events(
+    State(state): State<LanState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(q): Query<EventsQuery>,
+) -> Response {
     let Some(remote) = state.remote.upgrade() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let Some(key) = remote.device_key_on(&q.device, Via::Lan) else {
+    let proof = Envelope { n: q.n, c: q.c };
+    let Some(key) = remote.check_stream_proof(&q.device, &proof) else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "unpaired" })),
+        )
+            .into_response();
+    };
+    let Some(slot) = remote.open_stream_slot(&q.device, peer.ip()) else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "too_many_streams" })),
         )
             .into_response();
     };
@@ -1483,6 +1578,8 @@ async fn lan_events(State(state): State<LanState>, Query(q): Query<EventsQuery>)
     let stream = futures_util::stream::unfold(rx, move |mut rx| {
         let weak = weak.clone();
         let device = device.clone();
+        // Held for as long as the stream lives (dropped with it).
+        let _slot = &slot;
         async move {
             loop {
                 match rx.recv().await {
@@ -2015,6 +2112,59 @@ mod tests {
             pc::open_json(&key, &serde_json::from_value(v["env"].clone()).unwrap()).unwrap();
         assert_eq!(out["status"], 200);
         assert!(out["body"]["groups"].is_object());
+
+        // Event streams need a fresh proof sealed with the device key.
+        let proof = |rid: &str, purpose: &str| {
+            let env = pc::seal_json(
+                &key,
+                &json!({ "ts": Utc::now().timestamp_millis(), "rid": rid, "purpose": purpose }),
+            );
+            format!(
+                "{base}/m/api/events?device={device}&n={}&c={}",
+                env.n, env.c
+            )
+        };
+        let r = http
+            .get(format!("{base}/m/api/events?device={device}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401, "a device id alone is not enough");
+        let wrong_key = pc::seal_json(
+            &pc::random_bytes::<32>(),
+            &json!({ "ts": Utc::now().timestamp_millis(), "rid": "w", "purpose": "events" }),
+        );
+        let r = http
+            .get(format!(
+                "{base}/m/api/events?device={device}&n={}&c={}",
+                wrong_key.n, wrong_key.c
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+        let r = http.get(proof("e0", "rpc")).send().await.unwrap();
+        assert_eq!(r.status(), 401, "wrong purpose");
+        let first_url = proof("e1", "events");
+        let mut open = Vec::new();
+        let r = http.get(&first_url).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        open.push(r);
+        let r = http.get(&first_url).send().await.unwrap();
+        assert_eq!(r.status(), 401, "a proof works once");
+        for i in 2..=MAX_LAN_STREAMS_PER_DEVICE {
+            let r = http.get(proof(&format!("e{i}"), "events")).send().await.unwrap();
+            assert_eq!(r.status(), 200);
+            open.push(r);
+        }
+        let r = http.get(proof("over", "events")).send().await.unwrap();
+        assert_eq!(r.status(), 429, "streams per phone are capped");
+        drop(open.pop());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let r = http.get(proof("again", "events")).send().await.unwrap();
+        assert_eq!(r.status(), 200, "a closed stream frees its slot");
+        drop(r);
+        drop(open);
 
         // Nothing of the loopback API is reachable here.
         for path in [

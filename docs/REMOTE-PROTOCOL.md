@@ -51,7 +51,11 @@ Someone who sees the pairing traffic sees a one-time proof and a box they cannot
 - `GET  /m/…` the web app (static files of `web/dist`).
 - `POST /m/api/pair` pairing (above).
 - `POST /m/api/rpc` body `{ "device": "<device_id>", "env": { n, c } }` → `{ "env": { n, c } }`.
-- `GET  /m/api/events?device=<device_id>` server-sent events, each `data:` line is an envelope JSON.
+- `GET  /m/api/events?device=<device_id>&n=<n>&c=<c>` server-sent events, each `data:` line is an
+  envelope JSON. `n`/`c` are an envelope sealed with the device key holding
+  `{ts, rid, purpose: "events"}` (same clock and replay rules as rpc; each proof opens one stream,
+  so the phone reconnects with a new one). Open streams are capped at 3 per phone, 4 per peer
+  address and 16 in total (`429`).
 
 Every request must come from a private/link-local/loopback peer with `Host: <advertised ip:port>`;
 non-GET requests carry `X-SeeAgents: 1`.

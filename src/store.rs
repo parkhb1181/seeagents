@@ -37,12 +37,10 @@ fn migrate_legacy_store(config_base: &std::path::Path, target: &std::path::Path)
     }
     for legacy_dir in ["nocap", "token-radar"] {
         let legacy = config_base.join(legacy_dir).join("store.json");
-        if legacy.exists() && std::fs::copy(&legacy, target).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600));
-            }
+        // Read and re-create owner-only (a plain copy would keep the old file's mode).
+        if let Ok(bytes) = std::fs::read(&legacy)
+            && write_private(target, &bytes).is_ok()
+        {
             return true;
         }
     }
@@ -60,7 +58,7 @@ fn read_store(path: &Path) -> PersistedStore {
         Err(_) => {
             let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
             let backup = path.with_extension(format!("json.corrupt-{stamp}"));
-            let kept = std::fs::copy(path, &backup).is_ok();
+            let kept = write_private(&backup, raw.as_bytes()).is_ok();
             tracing::warn!(
                 backup_written = kept,
                 "store.json could not be parsed; starting with an empty store"
@@ -70,25 +68,61 @@ fn read_store(path: &Path) -> PersistedStore {
     }
 }
 
-fn write_store(path: &Path, json: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+/// Write `bytes` to `path` atomically, readable by the owner only from the first byte:
+/// a fresh, unpredictable temporary file is created exclusively with mode 0600
+/// (never an existing file or symlink), written, synced and renamed over `path`.
+/// The data directory itself is kept at 0700. Errors are returned, never ignored.
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_private_dir(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options.open(&tmp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    });
+    let result = written.and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// `create_dir_all`, then owner-only (0700) on Unix. A failure to restrict is an error.
+pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        let mode = std::fs::metadata(dir)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
     }
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    Ok(())
+}
+
+fn write_store(path: &Path, json: &str) -> Result<(), String> {
+    write_private(path, json.as_bytes()).map_err(|e| e.to_string())
 }
 
 impl Store {
     /// The store in the default data directory (with the one-time legacy migration).
     pub fn load() -> Self {
         let dir = default_data_dir();
-        let _ = std::fs::create_dir_all(&dir);
+        let _ = create_private_dir(&dir);
         let path = dir.join("store.json");
         // Only the default location inherits a nocap store; an explicit data directory
         // (tests, portable installs) starts empty.
@@ -101,7 +135,7 @@ impl Store {
 
     /// The store in an explicit directory (the desktop shell, tests). No legacy migration.
     pub fn load_from(dir: &Path) -> Self {
-        let _ = std::fs::create_dir_all(dir);
+        let _ = create_private_dir(dir);
         Self::open(dir.join("store.json"))
     }
 
@@ -255,6 +289,51 @@ mod tests {
         let empty = base.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         assert!(!migrate_legacy_store(&empty, &empty.join("store.json")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn credentials_are_owner_only_from_the_first_byte() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("perms");
+        let store = Store::load_from(&dir);
+        store
+            .update_settings(&json!({ "theme": "dark" }))
+            .await
+            .unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(store.store_path()), 0o600);
+        assert_eq!(mode(&dir), 0o700);
+        // No temporary file is left behind, and a planted symlink at the old fixed
+        // temporary name is never written through.
+        let decoy = dir.join("decoy");
+        std::fs::write(&decoy, "x").unwrap();
+        std::os::unix::fs::symlink(&decoy, dir.join("store.json.tmp")).unwrap();
+        store
+            .update_settings(&json!({ "theme": "light" }))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "x");
+        let leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp") && e.file_name() != "store.json.tmp")
+            .count();
+        assert_eq!(leftovers, 0);
+        // Migrated and backup copies are owner-only too.
+        let base = temp_dir("perms-migrate");
+        std::fs::create_dir_all(base.join("nocap")).unwrap();
+        std::fs::write(base.join("nocap/store.json"), "{}").unwrap();
+        std::fs::set_permissions(
+            base.join("nocap/store.json"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let target = base.join("seeagents/store.json");
+        assert!(migrate_legacy_store(&base, &target));
+        assert_eq!(mode(&target), 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&base);
     }
 

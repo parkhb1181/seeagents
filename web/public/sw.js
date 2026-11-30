@@ -44,6 +44,8 @@ async function contents(event) {
     const plain = self.nacl.secretbox.open(unb64(env.c), unb64(env.n), unb64(key));
     if (!plain) return null;
     const msg = JSON.parse(new TextDecoder().decode(plain));
+    // A push replayed later than 15 minutes is not shown as news.
+    if (typeof msg.ts !== 'number' || Math.abs(Date.now() - msg.ts) > 15 * 60 * 1000) return null;
     return Array.isArray(msg.notices) && msg.notices.length ? msg.notices : null;
   } catch {
     return null;

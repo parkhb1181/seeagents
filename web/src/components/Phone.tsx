@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { api } from '../api';
+import { api, ApiError } from '../api';
 import { useT } from '../i18n';
 import { enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe } from '../lib/phone';
 import { useData } from '../state/app';
@@ -184,13 +184,26 @@ export function ApprovalsBar() {
     };
   }, []);
   if (list.length === 0) return null;
+  const [failed, setFailed] = useState<string | null>(null);
+  // An answer that does not reach the computer must not look sent: the card stays and
+  // says so. One quiet retry covers a dropped request on a flaky mobile network.
   const answer = (id: string, decision: 'allow' | 'deny') => {
     setBusy(id);
-    api
-      .answerApproval(id, decision)
+    setFailed(null);
+    // 404: already answered (a retry after a lost reply) or expired — nothing left to send.
+    const send = () =>
+      api.answerApproval(id, decision).then(
+        () => undefined,
+        (e: unknown) => {
+          if (e instanceof ApiError && e.status === 404) return;
+          throw e;
+        },
+      );
+    send()
+      .catch(() => new Promise((r) => setTimeout(r, 800)).then(send))
       .then(
         () => setList((l) => l.filter((a) => a.id !== id)),
-        () => setList((l) => l.filter((a) => a.id !== id)),
+        () => setFailed(id),
       )
       .finally(() => setBusy(null));
   };
@@ -204,6 +217,11 @@ export function ApprovalsBar() {
               {t('approvals.wants', { tool: a.tool })}
             </span>
             <pre className="approval-detail">{a.detail}</pre>
+            {failed === a.id && (
+              <span className="approval-error" role="alert">
+                {t('approvals.failed')}
+              </span>
+            )}
           </div>
           <div className="approval-actions">
             <button type="button" className="btn btn-danger-quiet" disabled={busy === a.id} onClick={() => answer(a.id, 'deny')}>

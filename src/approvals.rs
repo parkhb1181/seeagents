@@ -177,6 +177,9 @@ pub async fn request(req: HookRequest, has_phone: bool) -> (Decision, Option<App
         created_at: chrono::Utc::now(),
     };
     let (tx, rx) = oneshot::channel();
+    // Removed from the list however this ends — answered, timed out, or the hook gave up
+    // (its HTTP request dropped this future): nobody may answer a request no one waits for.
+    let _listed = Listed(approval.id.clone());
     if let Ok(mut t) = table().lock() {
         t.retain(|_, p| p.created.elapsed() < MAX_WAIT * 2);
         t.insert(
@@ -193,10 +196,18 @@ pub async fn request(req: HookRequest, has_phone: bool) -> (Decision, Option<App
         .ok()
         .and_then(Result::ok)
         .unwrap_or(Decision::None);
-    if let Ok(mut t) = table().lock() {
-        t.remove(&approval.id);
-    }
     (decision, Some(approval))
+}
+
+/// Takes a request off the list when its waiter ends.
+struct Listed(String);
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        if let Ok(mut t) = table().lock() {
+            t.remove(&self.0);
+        }
+    }
 }
 
 /// Requests waiting for an answer, oldest first.
@@ -274,6 +285,32 @@ mod tests {
         let (decision, _) = waiting.await.unwrap();
         assert_eq!(decision, Decision::Deny);
         assert!(pending().iter().all(|a| a.id != id));
+    }
+
+    #[tokio::test]
+    async fn a_waiter_that_gives_up_leaves_the_list() {
+        let req = HookRequest {
+            provider: "claude".into(),
+            session_id: "s4".into(),
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({ "command": "ls" }),
+            cwd: None,
+            force_wait: true,
+        };
+        let waiting = tokio::spawn(request(req, true));
+        let mut id = None;
+        for _ in 0..50 {
+            if let Some(a) = pending().into_iter().find(|a| a.session_id == "s4") {
+                id = Some(a.id);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let id = id.expect("listed");
+        waiting.abort();
+        let _ = waiting.await;
+        assert!(pending().iter().all(|a| a.id != id), "gone with its waiter");
+        assert!(!answer(&id, Decision::Deny));
     }
 
     #[tokio::test]

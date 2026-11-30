@@ -66,6 +66,20 @@ pub fn parse_netstat(text: &str) -> Vec<(u32, String, u16)> {
         .collect()
 }
 
+/// The agents themselves and SeeAgents listen for their own reasons.
+fn is_agent(command: &str) -> bool {
+    let c = command.to_ascii_lowercase();
+    [
+        "claude",
+        "codex",
+        "seeagents",
+        "antigravity",
+        "language_server",
+    ]
+    .iter()
+    .any(|a| c == *a || c.starts_with(&format!("{a} ")) || c.starts_with(&format!("{a}-")))
+}
+
 fn loopback(addr: &str) -> bool {
     let a = addr.trim_matches(['[', ']']);
     a.starts_with("127.") || a == "::1" || a == "localhost"
@@ -104,7 +118,9 @@ fn probe() -> Vec<Listening> {
     );
     let mut by_port: HashMap<(u32, u16), Listening> = HashMap::new();
     for (pid, cmd, addr, port) in rows {
-        if pid == me {
+        // Not dev servers: our own sockets, the agents' own (IDE bridges, MCP), and
+        // ephemeral ports the system hands out.
+        if pid == me || port >= 49152 {
             continue;
         }
         let proc_ = sys.process(sysinfo::Pid::from_u32(pid));
@@ -119,6 +135,9 @@ fn probe() -> Vec<Listening> {
         } else {
             cmd
         };
+        if is_agent(&command) {
+            continue;
+        }
         let e = by_port.entry((pid, port)).or_insert(Listening {
             port,
             pid,
@@ -187,9 +206,10 @@ mod tests {
     fn finds_a_real_listener_with_its_folder() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        // Our own process is skipped on purpose; a child process stands in for a dev server.
+        // Our own process is skipped on purpose; a child process stands in for a dev server
+        // (on a fixed-range port: ephemeral ones are left out).
         let Ok(mut child) = std::process::Command::new("python3")
-            .args(["-c", "import socket,time;s=socket.socket();s.bind(('127.0.0.1',0));s.listen();print(s.getsockname()[1],flush=True);time.sleep(20)"])
+            .args(["-c", "import socket,time,random\ns=socket.socket()\nfor p in random.sample(range(30000,45000),200):\n  try:\n    s.bind(('127.0.0.1',p));break\n  except OSError: pass\ns.listen();print(s.getsockname()[1],flush=True);time.sleep(20)"])
             .current_dir(std::env::temp_dir())
             .stdout(std::process::Stdio::piped())
             .spawn()

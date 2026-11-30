@@ -292,8 +292,13 @@ struct RpcRequest {
 
 /// Which routes a paired phone may reach (docs/REMOTE-PROTOCOL.md).
 pub fn phone_may_call(method: &str, path: &str) -> bool {
-    let path = path.split('?').next().unwrap_or("");
+    let (path, query) = split_query(path);
     if path.contains("..") || path.contains("//") || !path.starts_with("/api/") {
+        return false;
+    }
+    // Writes take everything from the (checked) body: a query string there would only
+    // be a way to make this path differ from the one the dispatcher checks.
+    if method != "GET" && query.is_some() {
         return false;
     }
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
@@ -327,6 +332,17 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
         ("POST", ["api", "sessions", "send" | "stop"]) => true,
         ("POST", ["api", "approvals", id]) => safe(id) && *id != "request",
         _ => false,
+    }
+}
+
+/// `(path, query)` of a phone request target. A fragment is never valid.
+fn split_query(target: &str) -> (&str, Option<&str>) {
+    if target.contains('#') {
+        return ("", None);
+    }
+    match target.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (target, None),
     }
 }
 
@@ -774,8 +790,13 @@ impl Remote {
         let Some((router, port)) = self.dispatch.get().cloned() else {
             return (503, json!({ "error": "not_ready" }));
         };
+        // The same parse as the allow-list: every check below looks at the route itself.
+        let (route, query) = split_query(path);
+        if method != "GET" && query.is_some() {
+            return (403, json!({ "error": "not_allowed" }));
+        }
         let mut path = path.to_owned();
-        if path == "/api/sessions/send" {
+        if route == "/api/sessions/send" {
             // Only to a session on the board, resuming that same session, in the folder
             // the board knows; and never a `!` message (Claude Code would run it as a
             // shell command when it is pasted into the terminal).
@@ -811,7 +832,7 @@ impl Remote {
             };
             obj.insert("cwd".into(), Value::String(cwd));
         }
-        if path.starts_with("/api/commands") {
+        if route == "/api/commands" {
             // A phone may only ask about a folder one of the board's sessions uses.
             let query: HashMap<String, String> = url::form_urlencoded::parse(
                 path.split_once('?')
@@ -1563,6 +1584,7 @@ mod tests {
             ("POST", "/api/sessions/stop"),
             ("POST", "/api/approvals/x-1"),
             ("GET", "/api/approvals"),
+            ("GET", "/api/history?q=a&limit=5"),
         ] {
             assert!(phone_may_call(m, p), "{m} {p}");
         }
@@ -1584,6 +1606,9 @@ mod tests {
             ("POST", "/api/approvals/request"),
             ("POST", "/api/oauth/start"),
             ("POST", "/api/update/apply"),
+            ("POST", "/api/sessions/send?x=1"),
+            ("POST", "/api/approvals/x-1?a=b"),
+            ("GET", "/api/board#x"),
         ] {
             assert!(!phone_may_call(m, p), "{m} {p}");
         }
@@ -1829,12 +1854,30 @@ mod tests {
                 .unwrap_err(),
             StatusCode::UNAUTHORIZED
         );
-        let send = |rid: &str, body: Value| {
+        let send_to = |rid: &str, path: &str, body: Value| {
             pc::seal_json(
                 &key,
-                &json!({ "ts": now, "rid": rid, "method": "POST", "path": "/api/sessions/send", "body": body }),
+                &json!({ "ts": now, "rid": rid, "method": "POST", "path": path, "body": body }),
             )
         };
+        // A query string must not route around the send checks (same URI for both).
+        for (rid, path) in [
+            ("q1", "/api/sessions/send?x=1"),
+            ("q2", "/api/sessions/send?"),
+            ("q3", "/api/sessions/send#x"),
+        ] {
+            let reply = remote
+                .handle_rpc(
+                    &id,
+                    &send_to(rid, path, json!({ "provider": "claude", "session_id": "not-on-board", "cwd": "/", "prompt": "hi" })),
+                    Via::Relay,
+                )
+                .await
+                .unwrap();
+            let out: Value = pc::open_json(&key, &reply).unwrap();
+            assert_eq!(out["status"], 403, "{path}");
+        }
+        let send = |rid: &str, body: Value| send_to(rid, "/api/sessions/send", body);
         for (rid, body, want) in [
             (
                 "s1",

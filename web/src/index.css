@@ -3606,3 +3606,81 @@ body.is-tray {
   font-weight: 600;
   white-space: nowrap;
 }
+
+/* Images attached to the next message. */
+.attach-strip {
+  list-style: none;
+  display: flex;
+  gap: 6px;
+  margin: 0 0 6px;
+  padding: 0;
+  overflow-x: auto;
+}
+.attach-strip li {
+  position: relative;
+  flex: 0 0 auto;
+  width: 56px;
+  height: 56px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--surface-2);
+}
+.attach-strip img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.attach-remove {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgb(0 0 0 / 0.6);
+  color: #fff;
+  cursor: pointer;
+}
+.attach-pending {
+  animation: attach-pulse 1s ease-in-out infinite alternate;
+}
+@keyframes attach-pulse {
+  from { opacity: 0.4; }
+  to { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .attach-pending { animation: none; }
+}
+/* Dev servers of this session, in the pane header. */
+.port-links {
+  display: inline-flex;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+.port-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--running);
+  font: inherit;
+  font-family: var(--mono);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.port-link:hover {
+  background: var(--surface-2);
+}

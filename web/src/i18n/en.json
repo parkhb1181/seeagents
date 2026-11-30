@@ -75,7 +75,8 @@
     "close": "Close pane {n}",
     "resize": "Resize panes {a} and {b} (drag, arrow keys; double-click to reset)",
     "missingTitle": "Session not in list",
-    "missingBody": "Ended a while ago or log moved · pick another session"
+    "missingBody": "Ended a while ago or log moved · pick another session",
+    "portTitle": "{command} is serving {url}: open"
   },
   "tx": {
     "hidden": "hidden",
@@ -185,7 +186,11 @@
     "fast": "Fast mode",
     "fastOff": "Fast mode off",
     "reset": "Back to default",
-    "fastUltra": "Ultra fast mode"
+    "fastUltra": "Ultra fast mode",
+    "attach": "Attach images",
+    "attachFailed": "Could not attach the image: {msg}",
+    "imageAlt": "Attached image",
+    "removeImage": "Remove image"
   },
   "acct": {
     "title": "Accounts & limits",

@@ -75,7 +75,8 @@
     "close": "칸 {n} 닫기",
     "resize": "칸 {a}와 {b} 너비 조절 (끌기·화살표 키, 두 번 클릭하면 같은 너비)",
     "missingTitle": "목록에 없는 세션",
-    "missingBody": "종료 후 시간 경과 또는 기록 파일 이동 · 다른 세션 선택"
+    "missingBody": "종료 후 시간 경과 또는 기록 파일 이동 · 다른 세션 선택",
+    "portTitle": "{command}이(가) {url}에서 실행 중: 열기"
   },
   "tx": {
     "hidden": "가림",
@@ -185,7 +186,11 @@
     "fast": "고속 모드",
     "fastOff": "고속 모드 꺼짐",
     "reset": "기본값으로",
-    "fastUltra": "초고속 모드"
+    "fastUltra": "초고속 모드",
+    "attach": "이미지 첨부",
+    "attachFailed": "이미지를 첨부하지 못했습니다: {msg}",
+    "imageAlt": "첨부한 이미지",
+    "removeImage": "이미지 빼기"
   },
   "acct": {
     "title": "계정과 한도",

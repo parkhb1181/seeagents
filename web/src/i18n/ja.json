@@ -75,7 +75,8 @@
     "close": "ペイン {n} を閉じる",
     "resize": "ペイン {a} と {b} の幅を調整（ドラッグ・矢印キー、ダブルクリックで均等）",
     "missingTitle": "一覧にないセッション",
-    "missingBody": "終了後の時間経過またはログ移動 · 別のセッションを選択"
+    "missingBody": "終了後の時間経過またはログ移動 · 別のセッションを選択",
+    "portTitle": "{command} が {url} で動作中：開く"
   },
   "tx": {
     "hidden": "非表示",
@@ -185,7 +186,11 @@
     "fast": "高速モード",
     "fastOff": "高速モードはオフ",
     "reset": "既定に戻す",
-    "fastUltra": "超高速モード"
+    "fastUltra": "超高速モード",
+    "attach": "画像を添付",
+    "attachFailed": "画像を添付できませんでした：{msg}",
+    "imageAlt": "添付した画像",
+    "removeImage": "画像を外す"
   },
   "acct": {
     "title": "アカウントと上限",

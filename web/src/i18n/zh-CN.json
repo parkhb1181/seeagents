@@ -75,7 +75,8 @@
     "close": "关闭窗格 {n}",
     "resize": "调整窗格 {a} 和 {b} 的宽度（拖动或方向键，双击恢复等宽）",
     "missingTitle": "会话不在列表中",
-    "missingBody": "已结束较久或日志已移动 · 请选择其他会话"
+    "missingBody": "已结束较久或日志已移动 · 请选择其他会话",
+    "portTitle": "{command} 正在 {url} 运行：打开"
   },
   "tx": {
     "hidden": "已隐藏",
@@ -185,7 +186,11 @@
     "fast": "快速模式",
     "fastOff": "快速模式已关闭",
     "reset": "恢复默认",
-    "fastUltra": "超快速模式"
+    "fastUltra": "超快速模式",
+    "attach": "附加图片",
+    "attachFailed": "无法附加图片：{msg}",
+    "imageAlt": "附加的图片",
+    "removeImage": "移除图片"
   },
   "acct": {
     "title": "账号与额度",

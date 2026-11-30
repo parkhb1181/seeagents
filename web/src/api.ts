@@ -199,6 +199,8 @@ export const api = {
     fast?: string;
     /** `live`: into the program that has the session open. Default: resume here. */
     route?: 'live';
+    /** Claude: continue as a new branch of the conversation. */
+    fork?: boolean;
   }) =>
     post<SendSessionPromptResp>('/api/sessions/send', {
       ...payload,

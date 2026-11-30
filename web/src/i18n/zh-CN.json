@@ -178,7 +178,8 @@
       "model": "更改后续消息使用的模型",
       "effort": "更改后续消息使用的推理强度",
       "new": "在此文件夹新建会话",
-      "stop": "停止从这里启动的运行"
+      "stop": "停止从这里启动的运行",
+      "fork": "把下一条消息作为此对话的新分支发送"
     },
     "scopeUser": "我的",
     "scopeProject": "项目",
@@ -190,7 +191,9 @@
     "attach": "附加图片",
     "attachFailed": "无法附加图片：{msg}",
     "imageAlt": "附加的图片",
-    "removeImage": "移除图片"
+    "removeImage": "移除图片",
+    "fork": "新分支",
+    "forkOff": "改为正常发送"
   },
   "acct": {
     "title": "账号与额度",

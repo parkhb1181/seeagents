@@ -546,6 +546,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
             get(get_subagent_events),
         )
         .route("/sessions/{provider}/{id}/events", get(get_session_events))
+        .route("/sessions/{provider}/{id}/diff", get(get_session_diff))
         .route("/sessions/open", post(post_open_native_app))
         .route("/sessions/focus", post(post_focus_session))
         .route("/sessions/send", post(post_send_session_prompt))
@@ -2310,6 +2311,25 @@ struct EventsQuery {
 
 /// One page (newest first request, then `?before=`) of a session's own transcript as
 /// redacted events: what a workspace pane renders.
+/// What a session changed in its folder (`git diff HEAD` + new files).
+async fn get_session_diff(
+    Path((provider, id)): Path<(String, String)>,
+) -> axum::response::Response {
+    match crate::review::review_session(&provider.to_ascii_lowercase(), &id).await {
+        Ok(r) => Json(r).into_response(),
+        Err(e) if e == "not_found" => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
 async fn get_session_events(
     Path((provider, id)): Path<(String, String)>,
     Query(q): Query<EventsQuery>,

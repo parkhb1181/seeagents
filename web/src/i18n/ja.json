@@ -595,5 +595,27 @@
       "failed": "失敗",
       "done": "完了"
     }
+  },
+  "review": {
+    "title": "変更をレビュー",
+    "summary": "{n}ファイル変更",
+    "refresh": "更新",
+    "sendNotes": "メモ{n}件を入力欄に入れる",
+    "clearNotes": "メモを消す",
+    "promptIntro": "変更へのレビューメモです。一つずつ対応してください：",
+    "noRepo": "git リポジトリではありません",
+    "noRepoBody": "git で管理しているフォルダーだけ変更を表示します。",
+    "clean": "変更はありません",
+    "cleanBody": "最後のコミットと同じです。",
+    "truncated": "diff が長いため先頭だけ表示しています。",
+    "binary": "バイナリファイル",
+    "addNote": "この行にメモを残す",
+    "notePlaceholder": "ここで何を直しますか？（⌘/Ctrl + Enter で保存）",
+    "status": {
+      "added": "新規",
+      "deleted": "削除",
+      "modified": "変更",
+      "renamed": "名前変更"
+    }
   }
 }

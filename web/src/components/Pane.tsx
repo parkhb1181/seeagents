@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
-import { ArrowUp, ChevronDown, FileDiff, ImagePlus, Plus, Square, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
+import { ArrowUp, ChevronDown, FileDiff, GitCompare, ImagePlus, Plus, Square, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
 import { imageForUpload, imageLines, PHONE_MAX_BYTES } from '../lib/attach';
 import { PortLinks } from './PortLinks';
+import { ReviewPanel } from './Review';
 import { useT, type TKey } from '../i18n';
 import { fmtDuration } from '../lib/format';
 import { folderOf, sessionKey } from '../lib/status';
@@ -144,12 +145,15 @@ function Composer({
   activeRun,
   title,
   onSent,
+  insert,
 }: {
   session: BoardSession;
   account: PaneAccount | null;
   activeRun: boolean;
   title: string;
   onSent: () => void;
+  /** Text handed in from elsewhere in the pane (review notes); `seq` changes each time. */
+  insert?: { text: string; seq: number } | null;
 }) {
   const { t } = useT();
   const [text, setText] = useState('');
@@ -158,6 +162,13 @@ function Composer({
   const [runs, setRuns] = useState<ShellRun[]>([]);
   const [images, setImages] = useState<{ path: string; preview: string }[]>([]);
   const [attaching, setAttaching] = useState(0);
+  useEffect(() => {
+    if (!insert) return;
+    setText((cur) => (cur.trim() ? `${cur.trimEnd()}\n\n${insert.text}` : insert.text));
+    input.current?.focus();
+    // `input` is a ref; only a new insert should run this.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [insert?.seq]);
   const fileInput = useRef<HTMLInputElement>(null);
   const [cardOpen, setCardOpen] = useState(0);
   const [commands, setCommands] = useState<SlashCommand[] | null>(null);
@@ -581,6 +592,8 @@ export function Pane({
   const { t, lang } = useT();
   const [menu, setMenu] = useState(false);
   const [changesOnly, setChangesOnly] = useState(false);
+  const [review, setReview] = useState(false);
+  const [insert, setInsert] = useState<{ text: string; seq: number } | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
   const state = useSessionEvents(paneRef, focused, Boolean(session));
   const n = index + 1;
@@ -668,6 +681,17 @@ export function Pane({
         >
           <FileDiff size={16} aria-hidden="true" />
         </button>
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label={t('review.title')}
+          title={t('review.title')}
+          aria-pressed={review}
+          disabled={!session}
+          onClick={() => setReview((v) => !v)}
+        >
+          <GitCompare size={16} aria-hidden="true" />
+        </button>
         {!phoneMode() && (
           <button type="button" className="icon-btn" aria-label={t('pane.goWindow')} title={t('pane.goWindow')} disabled={!session} onClick={focusWindow}>
             <SquareTerminal size={16} aria-hidden="true" />
@@ -687,11 +711,18 @@ export function Pane({
 
       {session ? (
         <>
-          <Transcript state={state} live={session.status === 'running'} changesOnly={changesOnly} />
+          {review ? (
+            <ReviewPanel
+              pane={paneRef}
+              onInsert={(text) => setInsert((cur) => ({ text, seq: (cur?.seq ?? 0) + 1 }))}
+            />
+          ) : (
+            <Transcript state={state} live={session.status === 'running'} changesOnly={changesOnly} />
+          )}
           {showDock && session.subagents.length > 0 && (
             <SubagentDock provider={session.provider} sessionId={session.id} subs={session.subagents} />
           )}
-          <Composer session={session} account={account} activeRun={state.activeRun} title={title} onSent={state.refresh} />
+          <Composer session={session} account={account} activeRun={state.activeRun} title={title} onSent={state.refresh} insert={insert} />
         </>
       ) : (
         <div className="pane-missing">

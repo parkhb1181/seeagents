@@ -364,7 +364,7 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
                 | "commands" | "approvals" | "notices",
             ],
         ) => true,
-        ("GET", ["api", "sessions", "claude" | "codex", id, "events"]) => safe(id),
+        ("GET", ["api", "sessions", "claude" | "codex", id, "events" | "diff"]) => safe(id),
         (
             "GET",
             [
@@ -1230,7 +1230,7 @@ async fn board_cwds() -> HashSet<String> {
 }
 
 /// The working folder the board has for a session.
-async fn board_cwd(provider: &str, id: &str) -> Option<String> {
+pub(crate) async fn board_cwd(provider: &str, id: &str) -> Option<String> {
     let body = crate::server::cached_board().await?;
     let board: Value = serde_json::from_slice(&body).ok()?;
     let groups = board.get("groups")?.as_object()?;
@@ -1797,6 +1797,7 @@ mod tests {
             ("GET", "/api/approvals"),
             ("GET", "/api/history?q=a&limit=5"),
             ("GET", "/api/notices?since=3"),
+            ("GET", "/api/sessions/claude/abc-1/diff"),
             ("POST", "/api/attachments"),
         ] {
             assert!(phone_may_call(m, p), "{m} {p}");

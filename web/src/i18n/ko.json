@@ -595,5 +595,27 @@
       "failed": "실패",
       "done": "완료"
     }
+  },
+  "review": {
+    "title": "변경 사항 리뷰",
+    "summary": "파일 {n}개 바뀜",
+    "refresh": "새로고침",
+    "sendNotes": "메모 {n}개 입력창에 넣기",
+    "clearNotes": "메모 지우기",
+    "promptIntro": "변경 사항에 대한 리뷰 메모입니다. 하나씩 반영해 주세요:",
+    "noRepo": "git 저장소가 아닙니다",
+    "noRepoBody": "git으로 관리하는 폴더에서만 변경 사항을 보여 줍니다.",
+    "clean": "바뀐 것이 없습니다",
+    "cleanBody": "마지막 커밋과 같습니다.",
+    "truncated": "diff가 길어 앞부분만 보여 줍니다.",
+    "binary": "바이너리 파일",
+    "addNote": "이 줄에 메모 남기기",
+    "notePlaceholder": "여기서 무엇을 고칠까요? (⌘/Ctrl + Enter로 저장)",
+    "status": {
+      "added": "새 파일",
+      "deleted": "삭제",
+      "modified": "수정",
+      "renamed": "이름 바뀜"
+    }
   }
 }

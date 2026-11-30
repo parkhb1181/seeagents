@@ -595,5 +595,27 @@
       "failed": "失败",
       "done": "完成"
     }
+  },
+  "review": {
+    "title": "审查改动",
+    "summary": "{n} 个文件有改动",
+    "refresh": "刷新",
+    "sendNotes": "把 {n} 条备注放进输入框",
+    "clearNotes": "清除备注",
+    "promptIntro": "这是对你改动的审查备注，请逐条处理：",
+    "noRepo": "不是 git 仓库",
+    "noRepoBody": "只显示 git 管理的文件夹中的改动。",
+    "clean": "没有改动",
+    "cleanBody": "与最后一次提交相同。",
+    "truncated": "diff 太长，只显示前面一部分。",
+    "binary": "二进制文件",
+    "addNote": "在这一行添加备注",
+    "notePlaceholder": "这里要改什么？（⌘/Ctrl + Enter 保存）",
+    "status": {
+      "added": "新文件",
+      "deleted": "删除",
+      "modified": "修改",
+      "renamed": "重命名"
+    }
   }
 }

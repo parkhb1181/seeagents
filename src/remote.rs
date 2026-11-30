@@ -376,7 +376,7 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
                 agent,
             ],
         ) => safe(id) && safe(agent),
-        ("POST", ["api", "sessions", "send" | "stop"]) => true,
+        ("POST", ["api", "sessions", "send" | "stop" | "new"]) => true,
         // Photos for a message: images only, saved under a server-chosen name.
         ("POST", ["api", "attachments"]) => true,
         ("POST", ["api", "approvals", id]) => safe(id) && *id != "request",
@@ -975,6 +975,33 @@ impl Remote {
                 return (404, json!({ "error": "session_not_on_board" }));
             };
             obj.insert("cwd".into(), Value::String(cwd));
+        }
+        if route == "/api/sessions/new" {
+            // A new session only in a folder one of the board's sessions already uses,
+            // never a `!` message, and no worktree from a phone.
+            let Some(obj) = body.as_object_mut() else {
+                return (400, json!({ "error": "bad_request" }));
+            };
+            let cwd = obj
+                .get("cwd")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let prompt = obj
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim_start()
+                .to_owned();
+            if prompt.is_empty()
+                || prompt.starts_with('!')
+                || obj.get("worktree").is_some_and(|w| !w.is_null())
+            {
+                return (403, json!({ "error": "not_allowed" }));
+            }
+            if cwd.is_empty() || !board_cwds().await.contains(&cwd) {
+                return (403, json!({ "error": "folder_not_on_board" }));
+            }
         }
         if route == "/api/commands" {
             // A phone may only ask about a folder one of the board's sessions uses.
@@ -1750,13 +1777,13 @@ mod tests {
             ("GET", "/api/notices?since=3"),
             ("GET", "/api/sessions/claude/abc-1/diff"),
             ("POST", "/api/attachments"),
+            ("POST", "/api/sessions/new"),
         ] {
             assert!(phone_may_call(m, p), "{m} {p}");
         }
         for (m, p) in [
             ("POST", "/api/sessions/shell"),
             ("POST", "/api/sessions/trash"),
-            ("POST", "/api/sessions/new"),
             ("PATCH", "/api/settings"),
             ("POST", "/api/settings"),
             ("POST", "/api/app/quit"),
@@ -2079,6 +2106,30 @@ mod tests {
                 .unwrap();
             let out: Value = pc::open_json(&key, &reply).unwrap();
             assert_eq!(out["status"], want, "{rid}");
+        }
+        // New sessions from a phone: a board folder only, no `!`, no worktree.
+        let new = |rid: &str, body: Value| send_to(rid, "/api/sessions/new", body);
+        for (rid, body) in [
+            (
+                "n1",
+                json!({ "provider": "claude", "cwd": "/etc", "prompt": "hi" }),
+            ),
+            (
+                "n2",
+                json!({ "provider": "claude", "cwd": "/w/app", "prompt": "!id" }),
+            ),
+            (
+                "n3",
+                json!({ "provider": "claude", "cwd": "/w/app", "prompt": "hi", "worktree": "x" }),
+            ),
+            ("n4", json!({ "provider": "claude", "prompt": "hi" })),
+        ] {
+            let reply = remote
+                .handle_rpc(&id, &new(rid, body), Via::Relay)
+                .await
+                .unwrap();
+            let out: Value = pc::open_json(&key, &reply).unwrap();
+            assert_eq!(out["status"], 403, "{rid}");
         }
         assert_eq!(
             hits.load(std::sync::atomic::Ordering::SeqCst),

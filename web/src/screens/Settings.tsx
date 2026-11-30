@@ -200,6 +200,13 @@ export function Settings() {
       placeholder: 'https://relay.example.com',
       set: (v) => api.setRelay(v.trim() || null).then(setRemote, (e: unknown) => setPhoneError(errorText(e))),
     },
+    {
+      kind: 'toggle',
+      label: t('phone.lanHttp'),
+      desc: t('phone.lanHttpDesc'),
+      value: remote?.lan_http ?? false,
+      set: (v) => api.setLanHttp(v).then(setRemote, (e: unknown) => setPhoneError(errorText(e))),
+    },
     { kind: 'toggle', label: t('phone.approvals'), desc: t('phone.approvalsDesc'), value: s.phoneApprovals, set: (v) => patch({ phoneApprovals: v }) },
     { kind: 'button', label: t('phone.pair'), desc: phoneError ?? t('phone.pairDesc'), action: t('phone.pairAction'), primary: true, onClick: pairPhone },
     ...(remote?.devices ?? []).map(

@@ -564,6 +564,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/remote/disable", post(post_remote_disable))
         .route("/remote/devices/{id}", delete(delete_remote_device))
         .route("/remote/relay", put(put_remote_relay))
+        .route("/remote/lan", put(put_remote_lan))
         .route("/approvals", get(get_approvals))
         .route("/approvals/request", post(post_approval_request))
         .route("/approvals/{id}", post(post_approval_answer))
@@ -881,6 +882,22 @@ async fn put_remote_relay(
     Json(req): Json<RelayReq>,
 ) -> axum::response::Response {
     match state.remote.set_relay(req.url) {
+        Ok(()) => Json(state.remote.status()).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LanReq {
+    allow: bool,
+}
+
+/// Allow or stop phone access on the local network (plain HTTP; off by default).
+async fn put_remote_lan(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LanReq>,
+) -> axum::response::Response {
+    match state.remote.set_lan_http(req.allow).await {
         Ok(()) => Json(state.remote.status()).into_response(),
         Err(e) => e.into_response(),
     }
@@ -2445,7 +2462,29 @@ mod tests {
         let http = authed(&server);
         let status = json_of(http.get(format!("{url}/api/remote")).send().await.unwrap()).await;
         assert_eq!(status["enabled"], false);
+        assert_eq!(status["lan_http"], false, "plain-http LAN access is opt-in");
         assert_eq!(status["devices"].as_array().map(Vec::len), Some(0));
+        // Without a relay and without opting in, nothing listens on the network.
+        let refused = http
+            .post(format!("{url}/api/remote/pair"))
+            .header("x-seeagents", "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), 409);
+        assert_eq!(json_of(refused).await["error"], "lan_http_off");
+        let status = json_of(http.get(format!("{url}/api/remote")).send().await.unwrap()).await;
+        assert_eq!(status["address"], Value::Null);
+        let opted = http
+            .put(format!("{url}/api/remote/lan"))
+            .header("x-seeagents", "1")
+            .json(&json!({ "allow": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(opted.status(), 200);
+        assert_eq!(json_of(opted).await["lan_http"], false);
+        let _ = http.post(format!("{url}/api/remote/disable")).header("x-seeagents", "1").send().await;
 
         let unmarked = http
             .post(format!("{url}/api/remote/pair"))

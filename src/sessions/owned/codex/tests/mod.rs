@@ -21,10 +21,14 @@ struct FakeServer {
     received: Lines<BufReader<pipe::Receiver>>,
 }
 
-// The production connection is process-wide. Tear it down on the same runtime
-// even when an assertion fails, before allowing the next scenario to start.
+/// The production connection is process-wide: one scenario at a time.
+static SERVER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+// Tear the connection down on the same runtime even when an assertion fails,
+// before allowing the next scenario to start.
 async fn with_server(test: impl AsyncFnOnce(&mut FakeServer)) {
-    let _guard = crate::sessions::owned::TEST_PROCESSES.lock().await;
+    let _serial = SERVER.lock().await;
+    let _slot = crate::sessions::owned::test_gate::slot().await;
     let mut server = FakeServer::new().await;
     let result = std::panic::AssertUnwindSafe(test(&mut server))
         .catch_unwind()

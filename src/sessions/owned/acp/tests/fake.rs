@@ -1,16 +1,14 @@
 use super::*;
+use crate::sessions::owned::test_gate::{self, Slot};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
-
-// Parallel protocol scenarios must not evict each other's idle processes.
-static SLOTS: Semaphore = Semaphore::const_new(3);
 
 pub(super) struct FakeAgy {
     pub(super) id: String,
     dir: PathBuf,
     bin: PathBuf,
-    slot: OnceCell<SemaphorePermit<'static>>,
+    /// Held while the process may run (see `owned::test_gate`).
+    slot: std::sync::Mutex<Option<Slot>>,
 }
 
 impl FakeAgy {
@@ -42,14 +40,15 @@ impl FakeAgy {
             id,
             dir,
             bin,
-            slot: OnceCell::new(),
+            slot: std::sync::Mutex::new(None),
         }
     }
 
     pub(super) async fn start(&self, prompt: &str) -> Result<String, String> {
-        self.slot
-            .get_or_init(|| async { SLOTS.acquire().await.unwrap() })
-            .await;
+        if self.slot.lock().unwrap().is_none() {
+            let slot = test_gate::slot().await;
+            *self.slot.lock().unwrap() = Some(slot);
+        }
         // Unit-test processes have no previous ownership journal to reconcile.
         registry::mark_reconciled();
         start(&self.bin, &self.dir, prompt, &Choice::default()).await
@@ -82,6 +81,7 @@ impl FakeAgy {
                 .any(|r| r.cwd.as_deref() == cwd && r.state.live())
         })
         .await;
+        self.slot.lock().unwrap().take();
     }
 }
 

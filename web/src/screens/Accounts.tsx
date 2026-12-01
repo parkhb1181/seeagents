@@ -251,7 +251,7 @@ export function Accounts() {
               {forecast?.prob_24h !== null && forecast?.prob_24h !== undefined && (
                 <div className="forecast">
                   <span>{t('acct.forecast')}</span>
-                  <b>{fmtPercent(forecast.prob_24h * 100)}</b>
+                  <b>{fmtPercent(forecast.prob_24h)}</b>
                 </div>
               )}
               {data.news.feed_items.length === 0 ? (

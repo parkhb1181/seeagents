@@ -1154,6 +1154,9 @@ async fn merge_discovered(state: &AppState, discovered: Vec<AccountRecord>) -> (
             acc.enabled = prev.enabled;
             let _ = state.store.upsert_account(acc).await;
             updated += 1;
+        } else if crate::models::is_duplicate_login(&acc, &existing.accounts) {
+            // Already connected another way (OAuth, manual): not a second account.
+            continue;
         } else {
             let _ = state.store.upsert_account(acc).await;
             added += 1;

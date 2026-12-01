@@ -588,8 +588,8 @@ export function buildDashboard(accounts: PublicAccount[], lang: string): Dashboa
       fetched_at: iso(-20 * 60_000),
       codex_forecast: {
         updated_at: iso(-HOUR),
-        prob_24h: 0.22,
-        prob_48h: 0.41,
+        prob_24h: 22,
+        prob_48h: 41,
         last_reset_at: iso(-5 * DAY),
         age_days: 5,
         recent_median_days: 7,

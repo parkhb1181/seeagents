@@ -2270,6 +2270,19 @@ body.is-tray {
   align-items: center;
   gap: 4px;
 }
+.group-chev {
+  flex: 0 0 auto;
+  color: var(--text-2);
+  transition: transform 0.15s;
+}
+[aria-expanded='true'] > .group-chev {
+  transform: rotate(90deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .group-chev {
+    transition: none;
+  }
+}
 .prov-tag {
   flex: 0 0 auto;
   display: inline-grid;

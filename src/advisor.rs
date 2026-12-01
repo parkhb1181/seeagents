@@ -335,7 +335,11 @@ pub fn build_dashboard(
             && (item.text.to_lowercase().contains("banked reset") || item.is_reset_signal)
     });
 
-    for acc in &store.accounts {
+    for acc in store
+        .accounts
+        .iter()
+        .filter(|a| !is_duplicate_login(a, &store.accounts))
+    {
         let mut banked: Vec<BankedResetCredit> = acc
             .api_banked_resets
             .iter()
@@ -919,6 +923,26 @@ mod tests {
             enabled: true,
             credentials: None,
         }
+    }
+
+    #[test]
+    fn a_login_added_twice_is_ranked_once() {
+        let mut local = account("claude-local", 50.0, 100, &[]);
+        local.source = AccountSource::LocalAuto;
+        local.email = Some("Me@Example.com".into());
+        let mut oauth = account("claude-oauth", 50.0, 100, &[]);
+        oauth.email = Some("me@example.com".into());
+        let mut other = account("other-local", 50.0, 100, &[]);
+        other.source = AccountSource::LocalAuto;
+        other.email = Some("someone@example.com".into());
+        let store = PersistedStore {
+            accounts: vec![local, oauth, other],
+            ..PersistedStore::default()
+        };
+        let dash = build_dashboard(&store, NewsSnapshot::default(), "en");
+        let ids: Vec<&str> = dash.accounts.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["claude-oauth", "other-local"]);
+        assert_eq!(dash.recommendations.len(), 2);
     }
 
     #[test]

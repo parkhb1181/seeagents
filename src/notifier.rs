@@ -193,7 +193,10 @@ pub fn clock_alerts(
     lang: Lang,
 ) -> Vec<ClockAlert> {
     let mut out = Vec::new();
-    for acc in accounts.iter().filter(|a| a.enabled) {
+    for acc in accounts
+        .iter()
+        .filter(|a| a.enabled && !crate::models::is_duplicate_login(a, accounts))
+    {
         for w in acc.windows.iter().filter(|w| is_weekly(w) || is_session(w)) {
             let (Some(reset), Some(left)) = (w.resets_at, w.remaining_percent) else {
                 continue;

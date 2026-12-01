@@ -360,3 +360,22 @@ pub struct PersistedStore {
     /// damaged settings block can never make the account vault unreadable.
     pub settings: serde_json::Value,
 }
+
+/// Provider and lower-cased email: one person's login, however it was added.
+fn login_key(a: &AccountRecord) -> Option<(ProviderKind, String)> {
+    let email = a.email.as_deref().filter(|e| e.contains('@'))?;
+    Some((a.provider, email.trim().to_lowercase()))
+}
+
+/// Whether `acc` is a locally detected copy of a login that was also added another
+/// way (OAuth, manual): that one is kept, the copy is not shown, ranked or alerted on twice.
+pub fn is_duplicate_login(acc: &AccountRecord, all: &[AccountRecord]) -> bool {
+    acc.source == AccountSource::LocalAuto
+        && login_key(acc).is_some_and(|key| {
+            all.iter().any(|o| {
+                o.id != acc.id
+                    && o.source != AccountSource::LocalAuto
+                    && login_key(o).as_ref() == Some(&key)
+            })
+        })
+}

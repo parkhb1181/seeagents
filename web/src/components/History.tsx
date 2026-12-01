@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { History as HistoryIcon } from 'lucide-react';
+import { ChevronRight, History as HistoryIcon } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
 import { useSessionMeta } from '../state/app';
@@ -61,9 +61,10 @@ export function PastSessions({
     <section className="group group-history">
       <h2>
         <button type="button" aria-expanded={show} title={t('sidebar.historyHint')} onClick={() => setOpen((v) => !v)}>
-          <HistoryIcon size={12} aria-hidden="true" /> {t('sidebar.history')}
+          <HistoryIcon size={12} aria-hidden="true" />
+          <span className="group-title">{t('sidebar.history')}</span>
           {items && <span className="count">{rows.length < total ? total : rows.length}</span>}
-          <span aria-hidden="true">{show ? ' ⌄' : ' ›'}</span>
+          <ChevronRight size={12} className="group-chev" aria-hidden="true" />
         </button>
       </h2>
       {show && (

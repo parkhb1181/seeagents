@@ -361,6 +361,9 @@ struct Parsed {
     model: String,
     effort: String,
     request: String,
+    /// The first prompt's lines (redacted, trimmed, capped), to tell apart sessions
+    /// whose prompts start with the same line.
+    request_lines: Vec<String>,
     assistant: String,
     custom_title: String,
     timestamp: String,
@@ -485,23 +488,77 @@ fn apply_record(parsed: &mut Parsed, kind: LogKind, record: &Value) {
         let line = plain_request(&redact(&request));
         if !line.is_empty() {
             parsed.request = redact(&line);
+            parsed.request_lines = request_lines(&redact(&request));
         }
     }
 }
 
-fn title_cache() -> &'static Mutex<HashMap<PathBuf, String>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+/// Lines of a prompt worth showing: tag blocks and markup removed, at most 60 lines
+/// of at most 160 characters.
+fn request_lines(text: &str) -> Vec<String> {
+    let stripped = TAG_BLOCK.replace_all(text, "");
+    stripped
+        .lines()
+        .map(|l| l.trim().trim_start_matches(['#', '-', '*', '>']).trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('<'))
+        .take(60)
+        .map(|l| summary(l, 160))
+        .collect()
+}
+
+/// Sessions in one folder whose titles are the same (a script started several with
+/// one prompt header) get the first line of their own prompt that the others lack.
+fn disambiguate_titles(sessions: &mut [&mut BoardSession], lines: &HashMap<String, Vec<String>>) {
+    let mut same: HashMap<(Option<String>, String), Vec<usize>> = HashMap::new();
+    for (i, s) in sessions.iter().enumerate() {
+        if !s.title.is_empty() {
+            same.entry((s.cwd.clone(), s.title.clone()))
+                .or_default()
+                .push(i);
+        }
+    }
+    for members in same.values().filter(|m| m.len() > 1) {
+        let hints: Vec<Option<String>> = members
+            .iter()
+            .map(|&i| {
+                let own = lines.get(&sessions[i].id)?;
+                own.iter()
+                    .skip(1)
+                    .find(|line| {
+                        members.iter().filter(|&&j| j != i).all(|&j| {
+                            lines
+                                .get(&sessions[j].id)
+                                .is_none_or(|other| !other.contains(line))
+                        })
+                    })
+                    .cloned()
+            })
+            .collect();
+        for (&i, hint) in members.iter().zip(hints) {
+            if let Some(hint) = hint {
+                let title = format!("{} · {hint}", sessions[i].title);
+                sessions[i].title = summary(&title, 160);
+            }
+        }
+    }
+}
+
+/// First request per file: its title line and its prompt lines (both redacted).
+type FirstRequest = (String, Vec<String>);
+
+fn title_cache() -> &'static Mutex<HashMap<PathBuf, FirstRequest>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, FirstRequest>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// The first prompt may sit between the head and tail windows. Scan forward for
 /// it with a 16 MiB budget, skipping oversized records. Only the redacted first
 /// request line is cached, never conversation content.
-fn first_request(path: &Path, kind: LogKind) -> String {
+fn first_request(path: &Path, kind: LogKind) -> FirstRequest {
     if let Some(hit) = title_cache().lock().ok().and_then(|g| g.get(path).cloned()) {
         return hit;
     }
-    let mut found = String::new();
+    let mut found: FirstRequest = (String::new(), Vec::new());
     if let Ok(file) = File::open(path) {
         let mut reader = BufReader::with_capacity(256 * 1024, file);
         let mut consumed: u64 = 0;
@@ -524,12 +581,12 @@ fn first_request(path: &Path, kind: LogKind) -> String {
             let mut scratch = Parsed::default();
             apply_record(&mut scratch, kind, &record);
             if !scratch.request.is_empty() {
-                found = scratch.request;
+                found = (scratch.request, scratch.request_lines);
                 break;
             }
         }
     }
-    if !found.is_empty()
+    if !found.0.is_empty()
         && let Ok(mut guard) = title_cache().lock()
     {
         if guard.len() > 4096 {
@@ -602,7 +659,7 @@ fn parse_session_uncached(kind: LogKind, path: &Path) -> Option<Parsed> {
         return None;
     }
     if parsed.request.is_empty() {
-        parsed.request = first_request(path, kind);
+        (parsed.request, parsed.request_lines) = first_request(path, kind);
     }
     Some(parsed)
 }
@@ -722,7 +779,9 @@ fn title_of(roots: &Roots, kind: LogKind, parsed: &Parsed) -> String {
         .or_else(|| Some(parsed.request.clone()).filter(|t| !t.is_empty()))
         .or_else(|| Some(parsed.assistant.clone()).filter(|t| !t.is_empty()))
         .unwrap_or_default();
-    summary(&title, 120)
+    // A prompt that opens with a Markdown heading: the words, not the `#`.
+    let title = title.trim_start_matches('#').trim_start();
+    summary(title, 120)
 }
 
 fn codex_subagent_summary(
@@ -809,6 +868,7 @@ pub fn build_board_from(
 
     let mut groups = BoardGroups::default();
     let mut counts = StatusCounts::default();
+    let mut prompt_lines: HashMap<String, Vec<String>> = HashMap::new();
     let (mut hidden_done, mut total_subagents) = (0usize, 0usize);
 
     for (i, candidate) in candidates.iter().enumerate() {
@@ -903,6 +963,9 @@ pub fn build_board_from(
             candidate.activity
         };
         let lines = feed(&parsed.events, 6);
+        if !parsed.request_lines.is_empty() {
+            prompt_lines.insert(parsed.id.clone(), parsed.request_lines.clone());
+        }
 
         let session = BoardSession {
             id: parsed.id.clone(),
@@ -948,6 +1011,18 @@ pub fn build_board_from(
             Status::Stopped => groups.stopped.push(session),
             Status::Done => groups.done.push(session),
         }
+    }
+
+    {
+        let mut all: Vec<&mut BoardSession> = groups
+            .running
+            .iter_mut()
+            .chain(groups.needs.iter_mut())
+            .chain(groups.failed.iter_mut())
+            .chain(groups.stopped.iter_mut())
+            .chain(groups.done.iter_mut())
+            .collect();
+        disambiguate_titles(&mut all, &prompt_lines);
     }
 
     for group in [
@@ -1543,6 +1618,66 @@ mod tests {
         assert_eq!(plain_request("<local-command-stdout>x"), "");
         assert_eq!(first_sentence("버전 1.2 확인"), "버전 1.2 확인");
         assert_eq!(first_sentence("Done! Next"), "Done!");
+    }
+
+    #[test]
+    fn same_prompt_header_sessions_get_their_own_line_in_the_title() {
+        let (base, roots) = temp_roots("same-title");
+        let codex = roots.codex_sessions.clone().unwrap();
+        let rollout = |id: &str, group: &str| {
+            vec![
+                json!({"type": "session_meta", "payload": {"id": id, "cwd": "/work/.fixes", "timestamp": "2026-12-01T01:00:00Z"}}),
+                json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": format!("# Round 2: fix the failed items\n## Where\n- folder /work/.fixes\n## Your group\n- {group}\n")}]}}),
+            ]
+        };
+        for (id, group) in [
+            ("t-a", "W1 payroll export"),
+            ("t-b", "W2 login lockout"),
+            ("t-c", "W3 photo storage"),
+        ] {
+            write(
+                &codex.join(format!("2026/12/01/rollout-{id}.jsonl")),
+                &rollout(id, group),
+                0,
+            );
+        }
+        // Same header in another folder: left alone.
+        let mut other = rollout("t-d", "W9 elsewhere");
+        other[0]["payload"]["cwd"] = json!("/work/other");
+        write(&codex.join("2026/12/01/rollout-t-d.jsonl"), &other, 0);
+
+        let board = build_board_from(
+            &roots,
+            SystemTime::now(),
+            &ProcessSnapshot::reliable_empty(),
+            false,
+        );
+        let title = |id: &str| {
+            all(&board)
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap()
+                .title
+                .clone()
+        };
+        assert_eq!(
+            title("t-a"),
+            "Round 2: fix the failed items · W1 payroll export"
+        );
+        assert_eq!(
+            title("t-b"),
+            "Round 2: fix the failed items · W2 login lockout"
+        );
+        assert_eq!(
+            title("t-c"),
+            "Round 2: fix the failed items · W3 photo storage"
+        );
+        assert_eq!(
+            title("t-d"),
+            "Round 2: fix the failed items",
+            "no twin in its folder, no heading marker"
+        );
+        let _ = std::fs::remove_dir_all(base);
     }
 
     // Ported from test_sessions.py::test_sessions_models_names_feeds_children_and_expiry

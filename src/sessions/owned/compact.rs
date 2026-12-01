@@ -73,7 +73,7 @@ pub(super) async fn sweep() {
         }
         if !context_blocking(ProviderKind::Claude, id)
             .await
-            .is_some_and(|c| c.used >= min)
+            .is_some_and(|c| big_enough(c, min))
         {
             continue;
         }
@@ -90,7 +90,7 @@ pub(super) async fn sweep() {
         }
         if !context_blocking(ProviderKind::Codex, &thread)
             .await
-            .is_some_and(|c| c.used >= min)
+            .is_some_and(|c| big_enough(c, min))
         {
             continue;
         }
@@ -100,6 +100,19 @@ pub(super) async fn sweep() {
             Err(e) => tracing::warn!(key = %k, error = %e, "could not summarise"),
         }
     }
+}
+
+/// Worth a summary: at least `min` in use, or 60% of a smaller window (a 200k
+/// Claude window compacts itself near its end, so 200k would never be reached),
+/// never under `FLOOR`.
+fn big_enough(c: ContextUse, min: u64) -> bool {
+    let of_window = c.window.saturating_mul(6) / 10;
+    let need = if of_window > 0 {
+        min.min(of_window)
+    } else {
+        min
+    };
+    c.used >= need.max(FLOOR)
 }
 
 /// `context_of` off the async runtime (it reads and walks files).
@@ -178,5 +191,18 @@ mod tests {
         assert_eq!(find_rollout(&base, "abc-123", 4), Some(f));
         assert_eq!(find_rollout(&base, "zzz", 4), None);
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn threshold_follows_the_window() {
+        let c = |used, window| ContextUse { used, window };
+        // 200k window: 60% = 120k is enough, though the setting says 200k.
+        assert!(big_enough(c(130_000, 200_000), 200_000));
+        assert!(!big_enough(c(110_000, 200_000), 200_000));
+        // 1M window: the setting applies.
+        assert!(!big_enough(c(150_000, 1_000_000), 200_000));
+        assert!(big_enough(c(210_000, 1_000_000), 200_000));
+        // Never under the floor.
+        assert!(!big_enough(c(90_000, 120_000), 100_000));
     }
 }

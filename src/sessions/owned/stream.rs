@@ -4,22 +4,30 @@
 //! messages sent while a turn is running wait their turn in the CLI itself.
 //!
 //! - Claude: `claude -p --input-format stream-json --output-format stream-json
-//!   --verbose --permission-prompt-tool stdio --resume=<id>`; a `{"type":"result"}`
-//!   line ends a turn. Permission checks and `AskUserQuestion` arrive on stdout as
+//!   --verbose --permission-prompt-tool stdio --resume=<id>`, with
+//!   `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1`: `system/session_state_changed`
+//!   says when a turn runs and when Claude is idle again (a message sent mid-turn is
+//!   folded into the running turn, so there is not one `result` per message). Without
+//!   those events the `result` lines settle the messages they name (`uuid` on every
+//!   line we write). Permission checks and `AskUserQuestion` arrive on stdout as
 //!   `can_use_tool` control requests, are listed in `approvals` and answered with a
-//!   `control_response` on stdin (the approval hook steps aside for owned processes).
+//!   `control_response` on stdin (the approval hook steps aside for owned processes);
+//!   they stay until Claude withdraws them, the turn is stopped or the process ends
+//!   (a background subagent asks after its parent's `result`).
 //!   Antigravity's stream-json has no approval channel.
 //! - Antigravity (only when ACP cannot be used, see `acp`): `agy --input-format
 //!   stream-json --output-format stream-json [--conversation <id>]`; a
 //!   `{"event":"result"}` line ends a turn, and a new conversation names itself in its
 //!   `init` / `result` events.
+//!
+//! Protocol flow follows Orca (stablyai/orca, MIT): src/main/claude/
 
 use super::registry::{self, Record, Role};
 use super::{clear_error, is_busy, key, live, set_busy, set_error, terminate};
 use crate::models::ProviderKind;
 use crate::sessions::{enriched_path, run_tracker};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -29,6 +37,92 @@ use tokio::process::ChildStdin;
 
 /// How long a Claude interrupt may take before the process is ended instead.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
+
+/// How long output is still read after the process exited: a descendant holding the
+/// pipe open must not keep the session waiting for an end of file.
+/// Follows Orca (stablyai/orca, MIT): src/main/claude/claude-stream-json-connection.ts (CLAUDE_READER_DRAIN_AFTER_EXIT_MS)
+const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
+
+/// Makes Claude report `system/session_state_changed` (running / requires_action / idle).
+/// Follows Orca (stablyai/orca, MIT): src/main/claude/structured/launch/claude-structured-launch-resolution.ts
+const SESSION_STATE_EVENTS_ENV: &str = "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS";
+
+/// The `init` capability that lets one interrupt also drop the queued messages.
+/// Follows Orca (stablyai/orca, MIT): src/main/claude/structured/turns/claude-structured-control-actions.ts
+const INTERRUPT_CANCEL_QUEUED: &str = "interrupt_cancel_queued_v1";
+
+/// A launching Claude or Codex task's identity, messaging access and runtime selection
+/// do not belong to the processes SeeAgents starts (SeeAgents itself may run under one).
+/// Follows Orca (stablyai/orca, MIT): src/shared/agent-launch/startup/parent-agent-session-env.ts
+const PARENT_SESSION_ENV: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_BRIDGE_SESSION_ID",
+    "CLAUDE_CODE_HOST_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_DESKTOP_APP_VERSION",
+    "CLAUDE_EFFORT",
+    "CLAUDE_PID",
+    "CLAUDE_AGENT_SDK_VERSION",
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+    "CODEX_TOOL_CALL_ID",
+    "CODEX_VERSION",
+    "CODEX_CI",
+    "CODEX_PERMISSION_PROFILE",
+    "CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS",
+    "CODEX_PLUGIN_METRICS_OUTPUT",
+    "CODEX_WINDOWS_REGISTERED_CORE",
+];
+
+/// Credentials in the environment override the login Claude keeps itself.
+/// Follows Orca (stablyai/orca, MIT): src/main/claude-accounts/runtime-auth/environment.ts (CLAUDE_AUTH_ENV_VARS),
+/// src/main/claude/child-process/claude-child-process-environment.ts
+const CLAUDE_AUTH_ENV: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+];
+
+/// What a Claude session shows when its login is rejected.
+const SIGN_IN_FAILED: &str =
+    "Claude sign-in failed — run `claude auth login` in a terminal, then send the message again";
+
+/// The environment variables a CLI must not inherit (`env`: the app's own).
+fn stripped_env(cli: Cli, env: impl IntoIterator<Item = (String, String)>) -> Vec<String> {
+    let norm = |k: &str| {
+        if cfg!(windows) {
+            k.to_ascii_uppercase()
+        } else {
+            k.to_owned()
+        }
+    };
+    env.into_iter()
+        .filter(|(k, v)| {
+            let k = norm(k);
+            PARENT_SESSION_ENV.contains(&k.as_str())
+                || (cli == Cli::Claude
+                    && (CLAUDE_AUTH_ENV.contains(&k.as_str())
+                        || (k == "ANTHROPIC_CUSTOM_HEADERS" && auth_like_headers(v))))
+        })
+        .map(|(k, _)| k)
+        .collect()
+}
+
+/// Custom headers that carry a credential.
+/// Follows Orca (stablyai/orca, MIT): src/main/claude-accounts/runtime-auth/environment.ts (isAuthLikeCustomHeaders)
+fn auth_like_headers(v: &str) -> bool {
+    let v = v.to_ascii_lowercase();
+    ["authorization", "x-api-key", "api-key", "bearer"]
+        .iter()
+        .any(|w| v.contains(w))
+}
 
 /// Which stream-json CLI a process runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,11 +147,15 @@ impl Cli {
         }
     }
 
-    /// One user message as the CLI's stream-json input expects it.
-    fn user_line(self, prompt: &str) -> String {
+    /// One user message as the CLI's stream-json input expects it. Claude's carries
+    /// `uuid`, which its `result` lists once the message is answered.
+    /// Follows Orca (stablyai/orca, MIT): src/main/claude/structured/dispatch/claude-structured-dispatch.ts
+    fn user_line(self, prompt: &str, uuid: &str) -> String {
         let v = match self {
             Cli::Claude => json!({
                 "type": "user",
+                "uuid": uuid,
+                "parent_tool_use_id": null,
                 "message": { "role": "user", "content": [{ "type": "text", "text": prompt }] }
             }),
             Cli::Agy => json!({
@@ -71,13 +169,23 @@ impl Cli {
     }
 }
 
+fn new_uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 /// What one stdout line tells us.
 #[derive(Debug, Default, PartialEq)]
 struct Seen {
     /// The conversation id it names (Antigravity `init` / `result`).
     id: Option<String>,
-    /// The turn ended: `Some(None)` fine, `Some(Some(msg))` failed.
+    /// A turn ended: `Some(None)` fine, `Some(Some(msg))` failed.
     end: Option<Option<String>>,
+    /// The messages that `result` answered (Claude `user_message_uuids`).
+    answered: Vec<String>,
+    /// Claude's own turn state (`session_state_changed`).
+    state: Option<String>,
+    /// Claude wrote model output of the main conversation.
+    output: bool,
 }
 
 fn parse_line(cli: Cli, line: &str) -> Seen {
@@ -87,17 +195,38 @@ fn parse_line(cli: Cli, line: &str) -> Seen {
     let short = |s: &str| s.chars().take(400).collect::<String>();
     match cli {
         Cli::Claude => {
-            if v.get("type").and_then(Value::as_str) != Some("result") {
+            // A subagent's frames never start or end the conversation's turn.
+            // Follows Orca (stablyai/orca, MIT): src/main/claude/structured/turns/claude-turn-opening.ts
+            if !live::claude_root(&v) {
                 return Seen::default();
             }
-            let failed = v.get("is_error").and_then(Value::as_bool) == Some(true);
-            let msg = v
-                .get("result")
-                .and_then(Value::as_str)
-                .unwrap_or("The turn failed");
-            Seen {
-                id: None,
-                end: Some(failed.then(|| short(msg))),
+            match v.get("type").and_then(Value::as_str) {
+                Some("result") => {
+                    let failed = v.get("is_error").and_then(Value::as_bool) == Some(true);
+                    let msg = v
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .unwrap_or("The turn failed");
+                    Seen {
+                        end: Some(failed.then(|| short(msg))),
+                        answered: answered_uuids(&v),
+                        ..Seen::default()
+                    }
+                }
+                Some("system")
+                    if v.get("subtype").and_then(Value::as_str)
+                        == Some("session_state_changed") =>
+                {
+                    Seen {
+                        state: v.get("state").and_then(Value::as_str).map(str::to_owned),
+                        ..Seen::default()
+                    }
+                }
+                Some("assistant" | "stream_event") => Seen {
+                    output: true,
+                    ..Seen::default()
+                },
+                _ => Seen::default(),
             }
         }
         Cli::Agy => {
@@ -126,8 +255,53 @@ fn parse_line(cli: Cli, line: &str) -> Seen {
                     None
                 }
             });
-            Seen { id, end }
+            Seen {
+                id,
+                end,
+                ..Seen::default()
+            }
         }
+    }
+}
+
+/// The user messages a Claude `result` answered (several when one was folded in).
+/// Follows Orca (stablyai/orca, MIT): src/main/claude/structured/journal/claude-result-journaling.ts
+fn answered_uuids(v: &Value) -> Vec<String> {
+    let mut out: Vec<String> = v
+        .get("user_message_uuids")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if let Some(one) = v.get("user_message_uuid").and_then(Value::as_str)
+        && !one.is_empty()
+        && !out.iter().any(|u| u == one)
+    {
+        out.push(one.to_owned());
+    }
+    out
+}
+
+/// A root `api_retry` for a credential no retry will fix: a 403, or a 401 still
+/// retried at the third attempt (Claude refreshes a rejected login before its second,
+/// so this is its blind retry loop, which never clears).
+/// Follows Orca (stablyai/orca, MIT): src/main/claude/structured/journal/claude-assistant-failures.ts
+fn auth_retry_status(v: &Value) -> Option<u16> {
+    if v.get("type").and_then(Value::as_str) != Some("system")
+        || v.get("subtype").and_then(Value::as_str) != Some("api_retry")
+        || !live::claude_root(v)
+    {
+        return None;
+    }
+    let status = v.get("error_status").and_then(Value::as_u64);
+    let attempt = v.get("attempt").and_then(Value::as_u64).unwrap_or(0);
+    match status {
+        Some(403) => Some(403),
+        Some(401) if attempt >= 3 => Some(401),
+        _ => None,
     }
 }
 
@@ -148,48 +322,191 @@ pub(super) struct Owned {
     cwd: Option<std::path::PathBuf>,
     /// `--model` / `--effort` / fast it was started with: a different choice restarts it.
     args: Vec<String>,
+    /// The last message or answer SeeAgents wrote (see `last_active` for its output).
     last_used: Instant,
-    /// A turn is running in this process (cleared by its end line).
+    /// Whether a turn runs in this process.
     in_turn: Arc<Turns>,
 }
 
-/// Turns written to a process and not finished yet. A message sent while a turn
-/// runs is queued by the CLI, so this counts (a flag would read "idle" after the
-/// first `result` although the queued turn is running). `sent` numbers every
-/// message, so a timer can tell whether a newer turn began meanwhile.
-#[derive(Default)]
+impl Owned {
+    /// The last time this process was written to or wrote anything.
+    fn last_active(&self) -> Instant {
+        self.last_used.max(self.in_turn.last_output())
+    }
+}
+
+/// Whether a turn runs in a process, shared by the session entry and its reader.
+/// `sent` numbers every message, so a timer can tell whether a newer turn began meanwhile.
 pub(super) struct Turns {
-    pending: AtomicU64,
+    state: std::sync::Mutex<TurnState>,
     sent: AtomicU64,
 }
 
-impl Turns {
-    fn started() -> Self {
+/// What we know of a process's turns. The pure part of `Turns`.
+#[derive(Debug)]
+struct TurnState {
+    /// Claude's own word (`session_state_changed`), once it sent one: `true` while it
+    /// runs or waits on an answer, `false` when idle. It then decides alone.
+    reported: Option<bool>,
+    /// Messages written and not answered by a `result` yet, oldest first (the Claude
+    /// `uuid`; empty for Antigravity, whose results name none).
+    pending: VecDeque<String>,
+    /// Claude runs a turn it started on its own (a background task woke it).
+    own: bool,
+    /// Claude's `init` offers `interrupt_cancel_queued_v1`.
+    cancel_queued: bool,
+    /// Our interrupt requests waiting for their receipt.
+    interrupts: HashSet<String>,
+    /// `cancel_async_message` request id → the message it withdraws.
+    withdrawals: HashMap<String, String>,
+    /// The last line the process wrote.
+    output_at: Instant,
+}
+
+impl TurnState {
+    fn new(first: String) -> Self {
         Self {
-            pending: AtomicU64::new(1),
+            reported: None,
+            pending: VecDeque::from([first]),
+            own: false,
+            cancel_queued: false,
+            interrupts: HashSet::new(),
+            withdrawals: HashMap::new(),
+            output_at: Instant::now(),
+        }
+    }
+
+    fn busy(&self) -> bool {
+        match self.reported {
+            Some(busy) => busy,
+            None => !self.pending.is_empty() || self.own,
+        }
+    }
+
+    fn sent(&mut self, uuid: String) {
+        self.pending.push_back(uuid);
+        // Claude says `running` in a moment; until then the message counts.
+        if self.reported.is_some() {
+            self.reported = Some(true);
+        }
+    }
+
+    /// `session_state_changed`: idle means nothing runs and nothing waits in its queue.
+    fn state(&mut self, state: &str) {
+        let busy = state != "idle";
+        self.reported = Some(busy);
+        if !busy {
+            self.pending.clear();
+            self.own = false;
+        }
+    }
+
+    /// A root `result`: it settles the messages it names. One naming none answers the
+    /// turn Claude started itself, or (an older CLI, Antigravity) the oldest message.
+    fn result(&mut self, answered: &[String]) {
+        let own = std::mem::take(&mut self.own);
+        if answered.is_empty() {
+            if !own {
+                self.pending.pop_front();
+            }
+        } else {
+            self.pending.retain(|u| !answered.contains(u));
+        }
+    }
+
+    /// Model output of the main conversation: with nothing of ours pending (and no
+    /// state reported), Claude started this turn itself. `true` when that is news.
+    fn output(&mut self) -> bool {
+        if self.reported.is_none() && self.pending.is_empty() && !self.own {
+            self.own = true;
+            return true;
+        }
+        false
+    }
+
+    /// The messages an interrupt may leave queued are withdrawn through its receipt.
+    fn interrupted(&mut self, request_id: &str) {
+        self.interrupts.insert(request_id.to_owned());
+    }
+
+    /// A `control_response` to one of our requests. Returns the `cancel_async_message`
+    /// lines to write for messages the interrupt left queued.
+    /// Follows Orca (stablyai/orca, MIT): src/main/claude/structured/turns/claude-structured-control-actions.ts
+    fn answer(&mut self, request_id: &str, ok: bool, response: &Value) -> Vec<String> {
+        let strings = |k: &str| -> Vec<String> {
+            response
+                .get(k)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        };
+        if self.interrupts.remove(request_id) {
+            if !ok {
+                return Vec::new();
+            }
+            let cancelled = strings("cancelled");
+            self.pending.retain(|u| !cancelled.contains(u));
+            if response.get("still_queued").is_none() && response.get("cancelled").is_none() {
+                // An older CLI without a receipt drops its queue with the interrupt;
+                // the interrupted turn's own `result` still comes.
+                self.pending.clear();
+                self.own = true;
+                return Vec::new();
+            }
+            return strings("still_queued")
+                .into_iter()
+                .map(|uuid| {
+                    let (id, line) = control_line(json!({
+                        "subtype": "cancel_async_message",
+                        "message_uuid": uuid,
+                    }));
+                    self.withdrawals.insert(id, uuid);
+                    line
+                })
+                .collect();
+        }
+        if let Some(uuid) = self.withdrawals.remove(request_id)
+            && ok
+            && response.get("cancelled").and_then(Value::as_bool) != Some(false)
+        {
+            self.pending.retain(|u| *u != uuid);
+        }
+        Vec::new()
+    }
+}
+
+impl Turns {
+    fn started(first: String) -> Self {
+        Self {
+            state: std::sync::Mutex::new(TurnState::new(first)),
             sent: AtomicU64::new(1),
         }
     }
-    fn start(&self) {
-        self.pending.fetch_add(1, Ordering::SeqCst);
+    fn with<T>(&self, f: impl FnOnce(&mut TurnState) -> T) -> T {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut g)
+    }
+    fn start(&self, uuid: String) {
+        self.with(|t| t.sent(uuid));
         self.sent.fetch_add(1, Ordering::SeqCst);
     }
-    fn end(&self) {
-        let _ = self
-            .pending
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                Some(n.saturating_sub(1))
-            });
-    }
-    /// An interrupt ends the running turn and drops the ones queued behind it.
-    fn clear(&self) {
-        self.pending.store(0, Ordering::SeqCst);
-    }
     fn busy(&self) -> bool {
-        self.pending.load(Ordering::SeqCst) > 0
+        self.with(|t| t.busy())
+    }
+    fn reported(&self) -> bool {
+        self.with(|t| t.reported.is_some())
     }
     fn epoch(&self) -> u64 {
         self.sent.load(Ordering::SeqCst)
+    }
+    fn touch(&self) {
+        self.with(|t| t.output_at = Instant::now());
+    }
+    fn last_output(&self) -> Instant {
+        self.with(|t| t.output_at)
     }
 }
 
@@ -199,6 +516,11 @@ pub(super) static OWNED: LazyLock<tokio::sync::Mutex<HashMap<String, Owned>>> =
 pub struct Sent {
     /// The session the message went to: the same id, or the new one of a fork.
     pub session_id: String,
+}
+
+async fn write_line(stdin: &mut ChildStdin, line: &str) -> std::io::Result<()> {
+    stdin.write_all(line.as_bytes()).await?;
+    stdin.flush().await
 }
 
 /// Send `prompt` to session `id`, starting (or, with `fork`, branching into a new id;
@@ -215,40 +537,43 @@ pub async fn send(
 ) -> Result<Sent, String> {
     let provider = cli.provider();
     let fork = fork && cli == Cli::Claude;
+    let k = key(provider, id);
     let mut owned = OWNED.lock().await;
 
-    if !fork && let Some(run) = owned.get_mut(&key(provider, id)) {
+    if !fork && let Some(run) = owned.get_mut(&k) {
         // A different model or effort needs a new process; a turn in flight keeps
         // the old one (the message then runs with the settings it already has).
         let busy = run.in_turn.busy() || is_busy(provider, id);
         // Folders found later (`--add-dir`) never restart a running process.
         if same_choice(&run.args, &args) || busy {
-            run.stdin
-                .write_all(cli.user_line(prompt).as_bytes())
-                .await
-                .map_err(|e| format!("could not reach the session: {e}"))?;
-            run.stdin.flush().await.map_err(|e| e.to_string())?;
-            run.last_used = Instant::now();
-            run.in_turn.start();
-            registry::touch(&key(provider, id));
-            live::sent(provider, id, prompt);
-            clear_error(provider, id);
-            set_busy(provider, id, true);
-            return Ok(Sent {
-                session_id: id.to_owned(),
-            });
+            let uuid = new_uuid();
+            match write_line(&mut run.stdin, &cli.user_line(prompt, &uuid)).await {
+                Ok(()) => {
+                    run.last_used = Instant::now();
+                    run.in_turn.start(uuid);
+                    registry::touch(&k);
+                    live::sent(provider, id, prompt);
+                    clear_error(provider, id);
+                    set_busy(provider, id, true);
+                    return Ok(Sent {
+                        session_id: id.to_owned(),
+                    });
+                }
+                // The process is gone, or only a descendant still holds its output:
+                // let it go and resume the session in a new one (below), once.
+                // Follows Orca (stablyai/orca, MIT): src/main/claude/claude-stream-json-connection.ts
+                Err(e) => {
+                    tracing::warn!(key = %k, "owned session stdin failed ({e}); restarting it")
+                }
+            }
         }
-        if let Some(old) = owned.remove(&key(provider, id)) {
+        if let Some(old) = owned.remove(&k) {
             terminate(old.pid).await;
         }
     }
     super::make_room(Some(&mut owned)).await?;
 
-    let target = if fork {
-        uuid::Uuid::new_v4().to_string()
-    } else {
-        id.to_owned()
-    };
+    let target = if fork { new_uuid() } else { id.to_owned() };
     live::sent(provider, &target, prompt);
     let run = spawn(
         cli,
@@ -359,6 +684,9 @@ async fn spawn(
 ) -> Result<Option<Owned>, String> {
     let provider = cli.provider();
     let mut cmd = crate::platform::cli_command(bin);
+    for k in stripped_env(cli, std::env::vars()) {
+        cmd.env_remove(k);
+    }
     cmd.env("PATH", enriched_path())
         .env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
@@ -369,6 +697,8 @@ async fn spawn(
     let token = super::own(&mut cmd);
     match cli {
         Cli::Claude => {
+            // Claude says itself when a turn runs and when it is idle again.
+            cmd.env(SESSION_STATE_EVENTS_ENV, "1");
             cmd.args([
                 "-p",
                 "--input-format",
@@ -424,13 +754,15 @@ async fn spawn(
         .map_err(|e| format!("could not start {name}: {e}"))?;
     let pid = child.id().ok_or_else(|| format!("{name} exited at once"))?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
-    stdin
-        .write_all(cli.user_line(prompt).as_bytes())
+    let first = match cli {
+        Cli::Claude => new_uuid(),
+        Cli::Agy => String::new(),
+    };
+    write_line(&mut stdin, &cli.user_line(prompt, &first))
         .await
         .map_err(|e| format!("could not reach {name}: {e}"))?;
-    stdin.flush().await.map_err(|e| e.to_string())?;
 
-    let in_turn = Arc::new(Turns::started());
+    let in_turn = Arc::new(Turns::started(first));
     let run = Owned {
         stdin,
         pid,
@@ -443,7 +775,7 @@ async fn spawn(
     // Known now (resume / fork), or learned from the output (a new conversation):
     // then the reader holds the process until the id arrives and registers it.
     let known = fork_to.cloned().or_else(|| resume.map(str::to_owned));
-    let (run, mut unnamed) = match known {
+    let (run, unnamed) = match known {
         Some(_) => (Some(run), None),
         None => {
             // Counted against the cap (and cleaned after a crash) before it has a name.
@@ -477,75 +809,57 @@ async fn spawn(
             }
         })
     });
-    let mut watched = known;
-    let cwd_text = cwd.map(|d| d.display().to_string());
+    let mut reader = Reader {
+        cli,
+        provider,
+        pid,
+        cwd: cwd.map(|d| d.display().to_string()),
+        watched: known,
+        unnamed,
+        asks: HashMap::new(),
+        in_turn,
+        auth_stopped: false,
+    };
     tokio::spawn(async move {
-        // Claude control request id → approval id, while it waits.
-        let mut asks: HashMap<String, String> = HashMap::new();
+        // The process's exit is watched apart from its output: once it exited, what is
+        // left is read for a moment, not until a descendant lets go of the pipe.
+        // Follows Orca (stablyai/orca, MIT): src/main/claude/claude-stream-json-connection.ts
+        let mut status = None;
         if let Some(out) = stdout {
             let mut lines = BufReader::new(out).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if cli == Cli::Claude
-                    && let Some(id) = watched.as_deref()
-                    && let Ok(v) = serde_json::from_str::<Value>(&line)
-                {
-                    if let Some(ask) = can_use_tool(&v) {
-                        let approval = list_ask(id, pid, &ask, cwd_text.as_deref());
-                        asks.insert(ask.request_id, approval);
+            let mut drain_until: Option<tokio::time::Instant> = None;
+            loop {
+                let next = tokio::select! {
+                    l = lines.next_line() => l,
+                    s = child.wait(), if status.is_none() => {
+                        status = Some(s);
+                        drain_until = Some(tokio::time::Instant::now() + DRAIN_AFTER_EXIT);
                         continue;
                     }
-                    if let Some(req) = cancel_of(&v) {
-                        if let Some(a) = asks.remove(&req) {
-                            crate::approvals::close_owned(&a);
-                        }
-                        continue;
-                    }
-                }
-                let seen = parse_line(cli, &line);
-                if watched.is_none()
-                    && let Some(id) = seen.id
-                    && let Some(run) = unnamed.take()
-                {
-                    register(&mut *OWNED.lock().await, cli, &id, run);
-                    watched = Some(id);
-                }
-                if let Some(id) = watched.as_deref()
-                    && let Some(ev) = live_event(cli, &line)
-                {
-                    live::apply(provider, id, ev);
-                }
-                if let Some(end) = seen.end {
-                    in_turn.end();
-                    if let Some(id) = watched.as_deref() {
-                        // Nothing asked in the turn can be answered after it.
-                        asks.clear();
-                        crate::approvals::clear_owned(provider_name(provider), Some(id));
-                        // A queued message's turn may already be running.
-                        set_busy(provider, id, in_turn.busy());
-                        let cancelled = run_tracker()
-                            .lock()
-                            .map(|g| g.cancelled.contains_key(&key(provider, id)))
-                            .unwrap_or(false);
-                        if let Some(msg) = end
-                            && !cancelled
-                        {
-                            set_error(provider, id, &msg);
-                        }
-                    }
+                    () = tokio::time::sleep_until(
+                        drain_until.unwrap_or_else(tokio::time::Instant::now),
+                    ), if drain_until.is_some() => break,
+                };
+                match next {
+                    Ok(Some(line)) => reader.line(&line).await,
+                    _ => break,
                 }
             }
         }
         // A conversation that never named itself is let go with its stdin.
-        drop(unnamed);
-        let status = child.wait().await;
+        drop(reader.unnamed.take());
+        let status = match status {
+            Some(s) => s,
+            None => child.wait().await,
+        };
         if let Some(drain) = stderr {
-            let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+            let _ = tokio::time::timeout(DRAIN_AFTER_EXIT, drain).await;
         }
         let err = stderr_tail
             .lock()
             .map(|t| String::from_utf8_lossy(&t).trim().to_owned())
             .unwrap_or_default();
-        let Some(id) = watched else {
+        let Some(id) = reader.watched else {
             registry::remove(&pending_key(&token));
             return;
         };
@@ -585,6 +899,148 @@ async fn spawn(
     Ok(run)
 }
 
+/// Reads one process's output.
+struct Reader {
+    cli: Cli,
+    provider: ProviderKind,
+    pid: u32,
+    cwd: Option<String>,
+    /// The session the process holds, once known.
+    watched: Option<String>,
+    /// A new Antigravity conversation, held until it names itself.
+    unnamed: Option<Owned>,
+    /// Claude control request id → approval id, while it waits.
+    asks: HashMap<String, String>,
+    in_turn: Arc<Turns>,
+    /// This turn was already stopped for a rejected login.
+    auth_stopped: bool,
+}
+
+impl Reader {
+    async fn line(&mut self, line: &str) {
+        let (cli, provider) = (self.cli, self.provider);
+        // Output counts as use: the idle sweep never lets go of a process at work.
+        self.in_turn.touch();
+        if cli == Cli::Claude
+            && let Some(id) = self.watched.clone()
+            && let Ok(v) = serde_json::from_str::<Value>(line)
+            && self.claude_control(&id, &v).await
+        {
+            return;
+        }
+        let seen = parse_line(cli, line);
+        if self.watched.is_none()
+            && let Some(id) = seen.id
+            && let Some(run) = self.unnamed.take()
+        {
+            register(&mut *OWNED.lock().await, cli, &id, run);
+            self.watched = Some(id);
+        }
+        let Some(id) = self.watched.clone() else {
+            return;
+        };
+        if let Some(ev) = live_event(cli, line) {
+            live::apply(provider, &id, ev);
+        }
+        if let Some(state) = &seen.state {
+            self.in_turn.with(|t| t.state(state));
+            let busy = self.in_turn.busy();
+            set_busy(provider, &id, busy);
+            if !busy {
+                self.auth_stopped = false;
+            }
+        }
+        if seen.output && self.in_turn.with(TurnState::output) {
+            // Claude resumed on its own (no state events to say so).
+            set_busy(provider, &id, true);
+            live::apply(provider, &id, live::Ev::Running);
+        }
+        if let Some(end) = seen.end {
+            self.in_turn.with(|t| t.result(&seen.answered));
+            // A queued message's turn may already be running.
+            let busy = self.in_turn.busy();
+            set_busy(provider, &id, busy);
+            if !busy {
+                self.auth_stopped = false;
+                // Claude's idle state ends the live turn when it reports one.
+                if cli == Cli::Claude && !self.in_turn.reported() {
+                    live::apply(provider, &id, live::Ev::End);
+                }
+            }
+            let cancelled = run_tracker()
+                .lock()
+                .map(|g| g.cancelled.contains_key(&key(provider, &id)))
+                .unwrap_or(false);
+            if let Some(msg) = end
+                && !cancelled
+            {
+                set_error(provider, &id, &msg);
+            }
+        }
+    }
+
+    /// Claude's control traffic and the frames that need an action, not a view.
+    /// `true` when the line is handled.
+    async fn claude_control(&mut self, id: &str, v: &Value) -> bool {
+        let provider = self.provider;
+        match control_of(v) {
+            Some(Control::Ask(ask)) => {
+                let approval = list_ask(id, self.pid, &ask, self.cwd.as_deref());
+                self.asks.insert(ask.request_id, approval);
+                return true;
+            }
+            Some(Control::Silent) => return true,
+            Some(Control::Reply(line)) => {
+                write_to(key(provider, id), self.pid, line).await;
+                return true;
+            }
+            None => {}
+        }
+        if let Some(req) = cancel_of(v) {
+            if let Some(a) = self.asks.remove(&req) {
+                crate::approvals::close_owned(&a);
+            }
+            return true;
+        }
+        if v.get("type").and_then(Value::as_str) == Some("control_response") {
+            let r = v.get("response").cloned().unwrap_or(Value::Null);
+            let request_id = r.get("request_id").and_then(Value::as_str).unwrap_or("");
+            let ok = r.get("subtype").and_then(Value::as_str) == Some("success");
+            let body = r.get("response").cloned().unwrap_or(Value::Null);
+            let lines = self.in_turn.with(|t| t.answer(request_id, ok, &body));
+            for line in lines {
+                write_to(key(provider, id), self.pid, line).await;
+            }
+            let busy = self.in_turn.busy();
+            set_busy(provider, id, busy);
+            return true;
+        }
+        if v.get("type").and_then(Value::as_str) == Some("system")
+            && v.get("subtype").and_then(Value::as_str) == Some("init")
+        {
+            let can = v
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .is_some_and(|c| {
+                    c.iter()
+                        .any(|x| x.as_str() == Some(INTERRUPT_CANCEL_QUEUED))
+                });
+            self.in_turn.with(|t| t.cancel_queued = can);
+        }
+        // A rejected login retries forever: stop the turn once and say so.
+        // Follows Orca (stablyai/orca, MIT): src/main/claude/structured/lifecycle/claude-structured-event-delivery.ts
+        if let Some(status) = auth_retry_status(v)
+            && !self.auth_stopped
+        {
+            self.auth_stopped = true;
+            tracing::warn!(session = %id, status, "Claude rejected its login; stopping the turn");
+            stop(provider, id).await;
+            set_error(provider, id, SIGN_IN_FAILED);
+        }
+        false
+    }
+}
+
 fn provider_name(provider: ProviderKind) -> &'static str {
     match provider {
         ProviderKind::Claude => "claude",
@@ -600,21 +1056,90 @@ struct ToolAsk {
     request_id: String,
     tool: String,
     input: Value,
+    /// Echoed in the answer, as the SDK does.
+    tool_use_id: Option<String>,
 }
 
-fn can_use_tool(v: &Value) -> Option<ToolAsk> {
+/// What to do with a Claude `control_request`.
+#[derive(Debug, PartialEq)]
+enum Control {
+    /// A tool check or question for the user.
+    Ask(ToolAsk),
+    /// Nothing to answer (the SDK stays silent on these too).
+    Silent,
+    /// Answer at once with this line.
+    Reply(String),
+}
+
+/// Requests the SDK leaves unanswered when nobody handles them.
+/// Follows Orca (stablyai/orca, MIT): src/main/claude/relay/claude-kept-agent-responder.ts (SILENT_SUBTYPES)
+const SILENT_CONTROLS: &[&str] = &[
+    "remote_tool_call",
+    "remote_plumbing_call",
+    "remote_tools_probe",
+    "remote_tools_reannounce",
+    "request_user_dialog",
+];
+
+/// Classify a control request. Every one gets an answer, or Claude waits forever:
+/// an MCP elicitation is declined, a malformed tool check denied, anything else
+/// refused with an error.
+/// Follows Orca (stablyai/orca, MIT): src/main/claude/relay/claude-kept-agent-responder.ts,
+/// src/main/claude/structured/permissions/claude-structured-inbound-control.ts
+fn control_of(v: &Value) -> Option<Control> {
     if v.get("type").and_then(Value::as_str) != Some("control_request") {
         return None;
     }
-    let req = v.get("request")?;
-    if req.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
-        return None;
+    let Some(request_id) = v.get("request_id").and_then(Value::as_str) else {
+        return Some(Control::Silent);
+    };
+    let req = v.get("request").cloned().unwrap_or(Value::Null);
+    let tool_use_id = req
+        .get("tool_use_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    match req.get("subtype").and_then(Value::as_str) {
+        Some("can_use_tool") => Some(
+            match req
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+            {
+                Some(tool) => Control::Ask(ToolAsk {
+                    request_id: request_id.to_owned(),
+                    tool: tool.to_owned(),
+                    input: req
+                        .get("input")
+                        .filter(|i| i.is_object())
+                        .cloned()
+                        .unwrap_or_else(|| json!({})),
+                    tool_use_id,
+                }),
+                None => Control::Reply(success_line(
+                    request_id,
+                    with_tool_use_id(
+                        json!({
+                            "behavior": "deny",
+                            "message": "SeeAgents could not decode this permission request.",
+                        }),
+                        tool_use_id.as_deref(),
+                    ),
+                )),
+            },
+        ),
+        Some(s) if SILENT_CONTROLS.contains(&s) => Some(Control::Silent),
+        Some("elicitation") => Some(Control::Reply(success_line(
+            request_id,
+            json!({ "action": "decline" }),
+        ))),
+        other => Some(Control::Reply(error_line(
+            request_id,
+            &format!(
+                "Unsupported control request subtype: {}",
+                other.unwrap_or("undefined")
+            ),
+        ))),
     }
-    Some(ToolAsk {
-        request_id: v.get("request_id")?.as_str()?.to_owned(),
-        tool: req.get("tool_name")?.as_str()?.to_owned(),
-        input: req.get("input").cloned().unwrap_or_else(|| json!({})),
-    })
 }
 
 /// The request id Claude withdraws (`control_cancel_request`).
@@ -624,19 +1149,49 @@ fn cancel_of(v: &Value) -> Option<String> {
         .flatten()
 }
 
+fn with_tool_use_id(mut result: Value, tool_use_id: Option<&str>) -> Value {
+    if let Some(t) = tool_use_id {
+        result["toolUseID"] = json!(t);
+    }
+    result
+}
+
+/// A `control_response` line answering request `request_id` with `response`.
+fn success_line(request_id: &str, response: Value) -> String {
+    let mut line = json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": request_id, "response": response }
+    })
+    .to_string();
+    line.push('\n');
+    line
+}
+
+/// A `control_response` line refusing request `request_id`.
+fn error_line(request_id: &str, error: &str) -> String {
+    let mut line = json!({
+        "type": "control_response",
+        "response": { "subtype": "error", "request_id": request_id, "error": error }
+    })
+    .to_string();
+    line.push('\n');
+    line
+}
+
 /// The `control_response` line answering a `can_use_tool` request. Allow hands the
-/// input back (with `answers` for a question); anything else denies.
-/// Protocol flow follows Orca (stablyai/orca, MIT): src/main/claude/claude-stream-json-connection.ts
+/// input back (with `answers` for a question); anything else denies. Both echo the
+/// tool use id. A skipped question or plan tells Claude to end its turn and wait.
+/// Protocol flow follows Orca (stablyai/orca, MIT): src/main/claude/relay/claude-kept-agent-responder.ts,
+/// src/main/claude/structured/journal/claude-structured-prompt-replies.ts
 fn permission_reply_line(
     request_id: &str,
-    tool: &str,
-    input: &Value,
+    ask: &ToolAsk,
     reply: &crate::approvals::Reply,
 ) -> String {
     use crate::approvals::Decision;
     let result = match reply.decision {
         Decision::Allow => {
-            let mut updated = input.clone();
+            let mut updated = ask.input.clone();
             if let Some(answers) = &reply.answers
                 && updated.is_object()
             {
@@ -646,26 +1201,32 @@ fn permission_reply_line(
         }
         _ => json!({
             "behavior": "deny",
-            "message": if tool == crate::approvals::ASK_TOOL {
-                "The user skipped this question in SeeAgents"
-            } else {
-                "The user denied this in SeeAgents"
+            "message": match ask.tool.as_str() {
+                crate::approvals::ASK_TOOL => {
+                    "The user dismissed these questions without answering. End your turn and wait for them."
+                }
+                "ExitPlanMode" => {
+                    "The user dismissed this plan without approving it. End your turn and wait for them to say what to change."
+                }
+                _ => "The user denied this in SeeAgents",
             },
         }),
     };
-    let mut line = json!({
-        "type": "control_response",
-        "response": { "subtype": "success", "request_id": request_id, "response": result }
-    })
-    .to_string();
-    line.push('\n');
-    line
+    success_line(
+        request_id,
+        with_tool_use_id(result, ask.tool_use_id.as_deref()),
+    )
 }
 
 /// List a Claude ask; its answer goes back to process `pid` of session `id`.
 fn list_ask(id: &str, pid: u32, ask: &ToolAsk, cwd: Option<&str>) -> String {
-    let (request_id, tool, input) = (ask.request_id.clone(), ask.tool.clone(), ask.input.clone());
     let k = key(ProviderKind::Claude, id);
+    let held = ToolAsk {
+        request_id: ask.request_id.clone(),
+        tool: ask.tool.clone(),
+        input: ask.input.clone(),
+        tool_use_id: ask.tool_use_id.clone(),
+    };
     crate::approvals::open_owned(
         crate::approvals::Ask {
             provider: "claude",
@@ -677,7 +1238,7 @@ fn list_ask(id: &str, pid: u32, ask: &ToolAsk, cwd: Option<&str>) -> String {
             cwd,
         },
         Box::new(move |reply| {
-            let line = permission_reply_line(&request_id, &tool, &input, &reply);
+            let line = permission_reply_line(&held.request_id, &held, &reply);
             tokio::spawn(write_to(k, pid, line));
             true
         }),
@@ -685,13 +1246,20 @@ fn list_ask(id: &str, pid: u32, ask: &ToolAsk, cwd: Option<&str>) -> String {
 }
 
 /// Write a line to the stdin of process `pid` holding session `k` (if it still does).
+/// A process that cannot take it any more is let go: the next message starts another.
 async fn write_to(k: String, pid: u32, line: String) {
     let mut owned = OWNED.lock().await;
-    if let Some(run) = owned.get_mut(&k).filter(|r| r.pid == pid) {
-        let _ = run.stdin.write_all(line.as_bytes()).await;
-        let _ = run.stdin.flush().await;
-        run.last_used = Instant::now();
+    let Some(run) = owned.get_mut(&k).filter(|r| r.pid == pid) else {
+        return;
+    };
+    if let Err(e) = write_line(&mut run.stdin, &line).await {
+        tracing::warn!(key = %k, "owned session stdin failed ({e}); letting it go");
+        if let Some(old) = owned.remove(&k) {
+            terminate(old.pid).await;
+        }
+        return;
     }
+    run.last_used = Instant::now();
 }
 
 /// Whether a stream-json process holds this session now.
@@ -707,7 +1275,8 @@ async fn forget(provider: ProviderKind, id: &str, pid: u32) {
     }
 }
 
-/// Whether the process may be let go now: no turn runs in it.
+/// Whether the process may be let go now: no turn runs in it, including one Claude
+/// started on its own, and nothing waits on an answer.
 fn idle(k: &str, run: &Owned) -> bool {
     let busy = run_tracker()
         .lock()
@@ -726,7 +1295,7 @@ pub(super) async fn idle_sessions() -> Vec<(String, Duration)> {
         .await
         .iter()
         .filter(|(k, run)| k.starts_with("claude:") && idle(k, run))
-        .map(|(k, run)| (k.clone(), run.last_used.elapsed()))
+        .map(|(k, run)| (k.clone(), run.last_active().elapsed()))
         .collect()
 }
 
@@ -742,12 +1311,14 @@ pub(super) async fn compact(id: &str, auto: bool) -> Result<(), String> {
     if !idle(&k, run) {
         return Err("the session is busy".into());
     }
-    run.stdin
-        .write_all(Cli::Claude.user_line("/compact").as_bytes())
-        .await
-        .map_err(|e| format!("could not reach the session: {e}"))?;
-    run.stdin.flush().await.map_err(|e| e.to_string())?;
-    run.in_turn.start();
+    let uuid = new_uuid();
+    if let Err(e) = write_line(&mut run.stdin, &Cli::Claude.user_line("/compact", &uuid)).await {
+        if let Some(old) = owned.remove(&k) {
+            terminate(old.pid).await;
+        }
+        return Err(format!("could not reach the session: {e}"));
+    }
+    run.in_turn.start(uuid);
     set_busy(provider, id, true);
     live::compacting(provider, id, auto);
     Ok(())
@@ -761,12 +1332,13 @@ pub(super) fn release(owned: &mut HashMap<String, Owned>, k: &str) {
     }
 }
 
-/// Let go of sessions idle past `limit` and not in a turn.
+/// Let go of sessions idle past `limit` and not in a turn. Output counts as use, so
+/// background work Claude carries on with never looks idle.
 pub(super) async fn sweep(limit: Duration) {
     let mut owned = OWNED.lock().await;
     let stale: Vec<String> = owned
         .iter()
-        .filter(|(k, run)| run.last_used.elapsed() >= limit && idle(k, run))
+        .filter(|(k, run)| run.last_active().elapsed() >= limit && idle(k, run))
         .map(|(k, _)| k.clone())
         .collect();
     for k in stale {
@@ -775,63 +1347,87 @@ pub(super) async fn sweep(limit: Duration) {
     }
 }
 
-/// Claude's stream-json control message that stops the running turn but keeps the
-/// session open.
-/// Protocol flow follows Orca (stablyai/orca, MIT): src/main/claude/claude-stream-json-connection.ts
-fn interrupt_line() -> String {
+/// A control request line of ours, with its request id.
+fn control_line(request: Value) -> (String, String) {
+    let id = format!("seeagents-{}", uuid::Uuid::new_v4());
     let mut line = json!({
         "type": "control_request",
-        "request_id": format!("seeagents-{}", uuid::Uuid::new_v4()),
-        "request": { "subtype": "interrupt" }
+        "request_id": id,
+        "request": request,
     })
     .to_string();
     line.push('\n');
-    line
+    (id, line)
+}
+
+/// Claude's stream-json control message that stops the running turn but keeps the
+/// session open. `cancel_queued`: also drop the messages waiting behind it (when
+/// `init` offers it; otherwise its receipt names them, see `TurnState::answer`).
+/// Protocol flow follows Orca (stablyai/orca, MIT): src/main/claude/structured/turns/claude-structured-control-actions.ts,
+/// src/main/claude/relay/claude-kept-agent-query.ts
+fn interrupt_line(cancel_queued: bool) -> (String, String) {
+    let mut request = json!({ "subtype": "interrupt" });
+    if cancel_queued {
+        request["cancel_queued"] = json!(true);
+    }
+    control_line(request)
 }
 
 /// Stop the current turn of an owned session. Claude is asked to interrupt (the
-/// process stays for the next message) and ended if it does not within a few
-/// seconds; Antigravity has no interrupt, so its process ends (the next message
+/// process stays for the next message, and the messages queued behind the turn are
+/// cancelled) and ended if it does not within a few seconds; nothing is sent when
+/// no turn runs. Antigravity has no interrupt, so its process ends (the next message
 /// starts it again). `false` when it is not ours.
 pub async fn stop(provider: ProviderKind, id: &str) -> bool {
     let Some(cli) = Cli::of(provider) else {
         return false;
     };
+    let k = key(provider, id);
     let mut owned = OWNED.lock().await;
-    let Some(run) = owned.get_mut(&key(provider, id)) else {
+    let Some(run) = owned.get_mut(&k) else {
         return false;
     };
-    if let Ok(mut g) = run_tracker().lock() {
-        g.cancelled.insert(key(provider, id), true);
-        g.running.insert(key(provider, id), false);
-    }
-    if cli == Cli::Claude
-        && run
-            .stdin
-            .write_all(interrupt_line().as_bytes())
-            .await
-            .is_ok()
-        && run.stdin.flush().await.is_ok()
-    {
-        let (pid, in_turn) = (run.pid, run.in_turn.clone());
-        // Queued messages are dropped with the interrupt; the timer below only
-        // ends the process if no message was sent after the stop.
-        in_turn.clear();
-        in_turn.start();
-        let epoch = in_turn.epoch();
-        let id = id.to_owned();
-        tokio::spawn(async move {
-            tokio::time::sleep(INTERRUPT_GRACE).await;
-            if in_turn.busy() && in_turn.epoch() == epoch {
-                terminate(pid).await;
-            } else if let Ok(mut g) = run_tracker().lock() {
-                // The turn ended by the interrupt: the next turn's errors count again.
-                g.cancelled.remove(&key(ProviderKind::Claude, &id));
+    if cli == Cli::Claude {
+        let in_turn = run.in_turn.clone();
+        let asking = crate::approvals::waiting(provider_name(provider), id);
+        if !in_turn.busy() && !asking {
+            // Nothing runs: an interrupt would do nothing, and its timer could end an
+            // idle process.
+            set_busy(provider, id, false);
+            live::ended(provider, id);
+            return true;
+        }
+        let (req, line) = interrupt_line(in_turn.with(|t| t.cancel_queued));
+        if write_line(&mut run.stdin, &line).await.is_ok() {
+            if let Ok(mut g) = run_tracker().lock() {
+                g.cancelled.insert(k.clone(), true);
+                g.running.insert(k.clone(), false);
             }
-        });
-        return true;
+            registry::set_busy(&k, false);
+            in_turn.with(|t| t.interrupted(&req));
+            // Nothing asked in the turn can be answered after it.
+            crate::approvals::clear_owned(provider_name(provider), Some(id));
+            let (pid, epoch) = (run.pid, in_turn.epoch());
+            let id = id.to_owned();
+            // The process ends only if the turn is still running and no message was
+            // sent after the stop.
+            tokio::spawn(async move {
+                tokio::time::sleep(INTERRUPT_GRACE).await;
+                if in_turn.busy() && in_turn.epoch() == epoch {
+                    terminate(pid).await;
+                } else if let Ok(mut g) = run_tracker().lock() {
+                    // The turn ended by the interrupt: the next turn's errors count again.
+                    g.cancelled.remove(&key(ProviderKind::Claude, &id));
+                }
+            });
+            return true;
+        }
     }
-    if let Some(run) = owned.remove(&key(provider, id)) {
+    if let Ok(mut g) = run_tracker().lock() {
+        g.cancelled.insert(k.clone(), true);
+        g.running.insert(k.clone(), false);
+    }
+    if let Some(run) = owned.remove(&k) {
         terminate(run.pid).await;
     }
     true
@@ -844,8 +1440,8 @@ pub(super) async fn close_all() -> Vec<u32> {
     let mut pids = Vec::new();
     for (k, mut run) in runs {
         if k.starts_with("claude:") && run.in_turn.busy() {
-            let _ = run.stdin.write_all(interrupt_line().as_bytes()).await;
-            let _ = run.stdin.flush().await;
+            let (_, line) = interrupt_line(run.in_turn.with(|t| t.cancel_queued));
+            let _ = write_line(&mut run.stdin, &line).await;
         }
         pids.push(run.pid);
     }
@@ -867,17 +1463,19 @@ mod tests {
 
     #[test]
     fn claude_user_message_is_one_stream_json_line() {
-        let line = Cli::Claude.user_line("hi \"there\"\nnext");
+        let line = Cli::Claude.user_line("hi \"there\"\nnext", "u-1");
         assert!(line.ends_with('\n') && line.matches('\n').count() == 1);
         let v: Value = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(v["type"], "user");
+        assert_eq!(v["uuid"], "u-1");
+        assert_eq!(v["parent_tool_use_id"], Value::Null);
         assert_eq!(v["message"]["role"], "user");
         assert_eq!(v["message"]["content"][0]["text"], "hi \"there\"\nnext");
     }
 
     #[test]
     fn agy_user_message_is_one_event_line() {
-        let line = Cli::Agy.user_line("two\nlines");
+        let line = Cli::Agy.user_line("two\nlines", "");
         assert!(line.ends_with('\n') && line.matches('\n').count() == 1);
         let v: Value = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(v["event"], "user");
@@ -897,11 +1495,49 @@ mod tests {
             r#"{"type":"result","is_error":true,"result":"boom"}"#,
         );
         assert_eq!(bad.end, Some(Some("boom".into())));
-        assert_eq!(
-            parse_line(Cli::Claude, r#"{"type":"assistant"}"#),
-            Seen::default()
-        );
         assert_eq!(parse_line(Cli::Claude, "not json"), Seen::default());
+        assert!(
+            parse_line(
+                Cli::Claude,
+                r#"{"type":"assistant","parent_tool_use_id":null}"#
+            )
+            .output
+        );
+    }
+
+    #[test]
+    fn subagent_frames_never_settle_the_turn() {
+        // From a background subagent's run (Orca's claude-subagent-permission-frames.json).
+        let sub = parse_line(
+            Cli::Claude,
+            r#"{"type":"result","is_error":true,"result":"x","parent_tool_use_id":"toolu_1"}"#,
+        );
+        assert_eq!(sub, Seen::default());
+        let sub = parse_line(
+            Cli::Claude,
+            r#"{"type":"assistant","parent_tool_use_id":"toolu_0113"}"#,
+        );
+        assert!(!sub.output);
+    }
+
+    #[test]
+    fn a_result_names_the_messages_it_answered() {
+        // A message sent mid-turn was folded in: one result for both (Orca's fold capture).
+        let fold = parse_line(
+            Cli::Claude,
+            r#"{"type":"result","subtype":"success","is_error":false,"num_turns":3,"user_message_uuid":"A","user_message_uuids":["A","B"]}"#,
+        );
+        assert_eq!(fold.answered, vec!["A".to_owned(), "B".to_owned()]);
+        let one = parse_line(
+            Cli::Claude,
+            r#"{"type":"result","is_error":false,"user_message_uuid":"C"}"#,
+        );
+        assert_eq!(one.answered, vec!["C".to_owned()]);
+        let state = parse_line(
+            Cli::Claude,
+            r#"{"type":"system","subtype":"session_state_changed","state":"requires_action"}"#,
+        );
+        assert_eq!(state.state.as_deref(), Some("requires_action"));
     }
 
     #[test]
@@ -943,12 +1579,14 @@ mod tests {
             r#"{"type":"control_request","request_id":"8c38","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"touch b.txt"},"permission_suggestions":[],"tool_use_id":"toolu_1"}}"#,
         )
         .unwrap();
-        let ask = can_use_tool(&v).unwrap();
+        let Some(Control::Ask(ask)) = control_of(&v) else {
+            panic!("an ask")
+        };
         assert_eq!(ask.request_id, "8c38");
         assert_eq!(ask.tool, "Bash");
+        assert_eq!(ask.tool_use_id.as_deref(), Some("toolu_1"));
         assert_eq!(ask.input["command"], "touch b.txt");
-        assert!(can_use_tool(&json!({"type":"control_request","request_id":"x","request":{"subtype":"interrupt"}})).is_none());
-        assert!(can_use_tool(&json!({"type":"assistant"})).is_none());
+        assert_eq!(control_of(&json!({"type":"assistant"})), None);
         assert_eq!(
             cancel_of(&json!({"type":"control_cancel_request","request_id":"8c38"})).as_deref(),
             Some("8c38")
@@ -957,17 +1595,63 @@ mod tests {
     }
 
     #[test]
+    fn every_other_control_request_gets_an_answer() {
+        let reply = |v: Value| -> Value {
+            let Some(Control::Reply(line)) = control_of(&v) else {
+                panic!("a reply for {v}")
+            };
+            assert!(line.ends_with('\n') && line.matches('\n').count() == 1);
+            serde_json::from_str(line.trim()).unwrap()
+        };
+        let e = reply(
+            json!({"type":"control_request","request_id":"e1","request":{"subtype":"elicitation","message":"?"}}),
+        );
+        assert_eq!(e["response"]["subtype"], "success");
+        assert_eq!(e["response"]["request_id"], "e1");
+        assert_eq!(e["response"]["response"]["action"], "decline");
+        let u = reply(
+            json!({"type":"control_request","request_id":"u1","request":{"subtype":"hook_callback","callback_id":"x"}}),
+        );
+        assert_eq!(u["response"]["subtype"], "error");
+        assert_eq!(u["response"]["request_id"], "u1");
+        assert!(
+            u["response"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("hook_callback")
+        );
+        // A tool check without a tool is denied, not dropped.
+        let bad = reply(
+            json!({"type":"control_request","request_id":"b1","request":{"subtype":"can_use_tool","tool_use_id":"toolu_9","input":{}}}),
+        );
+        assert_eq!(bad["response"]["subtype"], "success");
+        assert_eq!(bad["response"]["response"]["behavior"], "deny");
+        assert_eq!(bad["response"]["response"]["toolUseID"], "toolu_9");
+        assert_eq!(
+            control_of(
+                &json!({"type":"control_request","request_id":"s1","request":{"subtype":"remote_tools_probe"}})
+            ),
+            Some(Control::Silent)
+        );
+    }
+
+    #[test]
     fn answers_go_back_as_control_responses() {
         use crate::approvals::{Decision, Reply};
         let input = json!({ "command": "touch b.txt" });
+        let ask = |tool: &str, input: &Value| ToolAsk {
+            request_id: "r".into(),
+            tool: tool.into(),
+            input: input.clone(),
+            tool_use_id: Some("toolu_1".into()),
+        };
         let parse = |l: String| -> Value {
             assert!(l.ends_with('\n') && l.matches('\n').count() == 1);
             serde_json::from_str(l.trim()).unwrap()
         };
         let allow = parse(permission_reply_line(
             "r1",
-            "Bash",
-            &input,
+            &ask("Bash", &input),
             &Reply {
                 decision: Decision::Allow,
                 answers: None,
@@ -978,8 +1662,14 @@ mod tests {
         assert_eq!(allow["response"]["request_id"], "r1");
         assert_eq!(allow["response"]["response"]["behavior"], "allow");
         assert_eq!(allow["response"]["response"]["updatedInput"], input);
-        let deny = parse(permission_reply_line("r2", "Bash", &input, &Reply::NONE));
+        assert_eq!(allow["response"]["response"]["toolUseID"], "toolu_1");
+        let deny = parse(permission_reply_line(
+            "r2",
+            &ask("Bash", &input),
+            &Reply::NONE,
+        ));
         assert_eq!(deny["response"]["response"]["behavior"], "deny");
+        assert_eq!(deny["response"]["response"]["toolUseID"], "toolu_1");
         assert!(
             deny["response"]["response"]["message"]
                 .as_str()
@@ -987,10 +1677,20 @@ mod tests {
                 .contains("denied")
         );
         let q = json!({ "questions": [{ "question": "Color?", "options": [] }] });
+        let skipped = parse(permission_reply_line(
+            "r4",
+            &ask(crate::approvals::ASK_TOOL, &q),
+            &Reply::NONE,
+        ));
+        assert!(
+            skipped["response"]["response"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("End your turn and wait")
+        );
         let answered = parse(permission_reply_line(
             "r3",
-            crate::approvals::ASK_TOOL,
-            &q,
+            &ask(crate::approvals::ASK_TOOL, &q),
             &Reply {
                 decision: Decision::Allow,
                 answers: Some([("Color?".to_owned(), "Blue".to_owned())].into()),
@@ -1003,10 +1703,16 @@ mod tests {
 
     #[test]
     fn interrupt_is_a_control_request() {
-        let v: Value = serde_json::from_str(interrupt_line().trim()).unwrap();
+        let (id, line) = interrupt_line(false);
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(v["type"], "control_request");
         assert_eq!(v["request"]["subtype"], "interrupt");
-        assert!(v["request_id"].as_str().unwrap().starts_with("seeagents-"));
+        assert_eq!(v["request_id"], id.as_str());
+        assert!(id.starts_with("seeagents-"));
+        assert!(v["request"].get("cancel_queued").is_none());
+        let (_, line) = interrupt_line(true);
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(v["request"]["cancel_queued"], true);
     }
 
     #[test]
@@ -1018,20 +1724,314 @@ mod tests {
     }
 
     #[test]
-    fn queued_turns_keep_the_process_busy() {
-        let t = Turns::started();
-        t.start(); // a message queued behind the first turn
-        t.end(); // the first turn's result
+    fn a_folded_message_settles_with_the_turn() {
+        // Without state events: A runs, B is sent mid-turn and folded in.
+        let mut t = TurnState::new("A".into());
+        t.sent("B".into());
+        assert!(t.busy());
+        t.result(&["A".into(), "B".into()]);
+        assert!(!t.busy(), "one result answered both");
+        // B queued behind A as its own turn.
+        let mut t = TurnState::new("A".into());
+        t.sent("B".into());
+        t.result(&["A".into()]);
         assert!(t.busy(), "the queued turn is running now");
-        t.end();
+        t.result(&["B".into()]);
         assert!(!t.busy());
-        t.end(); // a stray result never goes below zero
+        // An older CLI (or Antigravity) names nothing: one result, one message.
+        let mut t = TurnState::new(String::new());
+        t.sent(String::new());
+        t.result(&[]);
+        assert!(t.busy());
+        t.result(&[]);
+        t.result(&[]); // a stray result never goes below zero
         assert!(!t.busy());
-        // A stop's timer only acts when no message came after it.
-        t.clear();
-        t.start();
-        let at_stop = t.epoch();
-        t.start();
-        assert_ne!(t.epoch(), at_stop);
+    }
+
+    #[test]
+    fn claude_state_decides_when_it_reports_one() {
+        let mut t = TurnState::new("A".into());
+        t.state("running");
+        t.sent("B".into());
+        t.result(&["A".into(), "B".into()]);
+        assert!(t.busy(), "busy until Claude says idle");
+        t.state("idle");
+        assert!(!t.busy() && t.pending.is_empty());
+        // A background subagent asks after the parent's result.
+        t.state("requires_action");
+        assert!(t.busy());
+        t.result(&[]);
+        assert!(t.busy());
+        t.state("idle");
+        // A message written while idle counts until Claude says `running`.
+        t.sent("C".into());
+        assert!(t.busy());
+    }
+
+    #[test]
+    fn a_turn_claude_starts_itself_is_busy() {
+        let mut t = TurnState::new("A".into());
+        t.result(&["A".into()]);
+        assert!(!t.busy());
+        assert!(t.output(), "a background task woke Claude");
+        assert!(t.busy());
+        assert!(!t.output());
+        t.result(&[]);
+        assert!(!t.busy());
+        // Output of a turn we started is not news.
+        t.sent("B".into());
+        assert!(!t.output());
+    }
+
+    #[test]
+    fn a_stop_cancels_the_queued_messages() {
+        // `interrupt_cancel_queued_v1`: the receipt lists what it cancelled.
+        let mut t = TurnState::new("A".into());
+        t.sent("B".into());
+        t.interrupted("i1");
+        let more = t.answer("i1", true, &json!({"still_queued":[],"cancelled":["B"]}));
+        assert!(more.is_empty());
+        assert_eq!(t.pending, VecDeque::from(["A".to_owned()]));
+        t.result(&["A".into()]);
+        assert!(!t.busy());
+        // Otherwise each message still queued is withdrawn on its own.
+        let mut t = TurnState::new("A".into());
+        t.sent("B".into());
+        t.interrupted("i2");
+        let more = t.answer("i2", true, &json!({"still_queued":["B"]}));
+        assert_eq!(more.len(), 1);
+        let v: Value = serde_json::from_str(more[0].trim()).unwrap();
+        assert_eq!(v["request"]["subtype"], "cancel_async_message");
+        assert_eq!(v["request"]["message_uuid"], "B");
+        let req = v["request_id"].as_str().unwrap().to_owned();
+        t.answer(&req, true, &json!({"cancelled": true}));
+        t.result(&["A".into()]);
+        assert!(!t.busy());
+        // An older CLI with no receipt drops its queue; the turn's result ends it.
+        let mut t = TurnState::new("A".into());
+        t.sent("B".into());
+        t.interrupted("i3");
+        t.answer("i3", true, &json!({}));
+        assert!(t.busy());
+        t.result(&[]);
+        assert!(!t.busy());
+        // Answers to requests we never sent change nothing.
+        let mut t = TurnState::new("A".into());
+        assert!(t.answer("x", true, &json!({"cancelled":["A"]})).is_empty());
+        assert!(t.busy());
+    }
+
+    #[test]
+    fn a_rejected_login_stops_retrying() {
+        let retry = |status: u64, attempt: u64| {
+            json!({"type":"system","subtype":"api_retry","attempt":attempt,"max_retries":10,
+                "error_status":status,"error":"authentication_failed"})
+        };
+        assert_eq!(auth_retry_status(&retry(403, 1)), Some(403));
+        assert_eq!(
+            auth_retry_status(&retry(401, 2)),
+            None,
+            "Claude refreshes first"
+        );
+        assert_eq!(auth_retry_status(&retry(401, 3)), Some(401));
+        assert_eq!(auth_retry_status(&retry(529, 5)), None);
+        let mut sub = retry(403, 1);
+        sub["parent_tool_use_id"] = json!("toolu_1");
+        assert_eq!(auth_retry_status(&sub), None);
+    }
+
+    #[test]
+    fn inherited_agent_identity_is_not_passed_on() {
+        let env = [
+            ("CLAUDECODE", "1"),
+            ("CLAUDE_CODE_SESSION_ID", "x"),
+            ("CLAUDE_CODE_ENTRYPOINT", "sdk-ts"),
+            ("CLAUDE_CODE_MESSAGING_SOCKET", "/s"),
+            ("CODEX_THREAD_ID", "t"),
+            ("ANTHROPIC_API_KEY", "k"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "o"),
+            ("ANTHROPIC_CUSTOM_HEADERS", "Authorization: Bearer z"),
+            ("PATH", "/bin"),
+            ("HOME", "/h"),
+            ("CLAUDE_CONFIG_DIR", "/c"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()));
+        let claude = stripped_env(Cli::Claude, env.clone());
+        for k in [
+            "CLAUDECODE",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_MESSAGING_SOCKET",
+            "CODEX_THREAD_ID",
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_CUSTOM_HEADERS",
+        ] {
+            assert!(claude.iter().any(|x| x == k), "{k}");
+        }
+        for k in ["PATH", "HOME", "CLAUDE_CONFIG_DIR"] {
+            assert!(!claude.iter().any(|x| x == k), "{k}");
+        }
+        // Antigravity keeps Anthropic credentials (they are not its own).
+        let agy = stripped_env(Cli::Agy, env);
+        assert!(agy.iter().any(|x| x == "CLAUDECODE"));
+        assert!(!agy.iter().any(|x| x == "ANTHROPIC_API_KEY"));
+        assert!(!auth_like_headers("X-Trace: 1"));
+    }
+
+    /// Drives a real `claude --model haiku` in a temp folder: a message sent mid-turn,
+    /// a stop with a message queued, and a denied tool. Run with
+    /// `SEEAGENTS_LIVE_CLAUDE=$(which claude) cargo test --lib live_claude -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "starts a real Claude Code process"]
+    async fn live_claude() {
+        let Some(bin) = std::env::var_os("SEEAGENTS_LIVE_CLAUDE") else {
+            return;
+        };
+        let bin = std::path::PathBuf::from(bin);
+        // No journal here (no data folder): nothing from a last run to decide.
+        registry::mark_reconciled();
+        let dir = std::path::PathBuf::from(format!("/private/tmp/seeagents-live-{}", new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = || vec!["--model=haiku".to_owned()];
+        let p = ProviderKind::Claude;
+        let turns = |id: &str| {
+            let id = id.to_owned();
+            async move {
+                OWNED
+                    .lock()
+                    .await
+                    .get(&key(ProviderKind::Claude, &id))
+                    .map(|r| r.in_turn.clone())
+            }
+        };
+        let wait_idle = |id: &str, secs: u64| {
+            let id = id.to_owned();
+            async move {
+                for _ in 0..secs * 10 {
+                    let t = OWNED
+                        .lock()
+                        .await
+                        .get(&key(ProviderKind::Claude, &id))
+                        .map(|r| r.in_turn.busy());
+                    if t == Some(false) && !is_busy(ProviderKind::Claude, &id) {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                false
+            }
+        };
+        let long = "Reply with text only, no tools. Write the numbers from one to one hundred \
+                    in English words, one per line.";
+
+        // 1. A message sent mid-turn: busy clears once Claude is idle.
+        let id = new_uuid();
+        start_claude(&bin, &dir, &id, long, args()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        send(
+            Cli::Claude,
+            &bin,
+            Some(&dir),
+            &id,
+            "Also end your reply with the word banana.",
+            args(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            wait_idle(&id, 120).await,
+            "busy never cleared after a mid-turn message"
+        );
+        let t = turns(&id).await.unwrap();
+        eprintln!(
+            "1: idle; state events: {}; pending {:?}",
+            t.reported(),
+            t.with(|t| t.pending.clone())
+        );
+        assert!(t.reported(), "Claude reports its session state");
+        assert!(!live::subscribe(p, &id).borrow().running);
+
+        // 2. Stop with a message queued: the process stays, nothing runs after it.
+        send(Cli::Claude, &bin, Some(&dir), &id, long, args(), false)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        send(
+            Cli::Claude,
+            &bin,
+            Some(&dir),
+            &id,
+            "Reply with exactly: B-DONE",
+            args(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(stop(p, &id).await);
+        assert!(wait_idle(&id, 10).await, "the stop did not end the turn");
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(
+            holds(p, &id).await,
+            "the process was ended instead of interrupted"
+        );
+        let t = turns(&id).await.unwrap();
+        eprintln!(
+            "2: stopped; cancel_queued {}; busy {}",
+            t.with(|t| t.cancel_queued),
+            t.busy()
+        );
+        assert!(!t.busy(), "the queued message ran after the stop");
+        // Stop while idle sends nothing and keeps the process.
+        assert!(stop(p, &id).await);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(holds(p, &id).await);
+
+        // 3. A tool the user denies.
+        send(
+            Cli::Claude,
+            &bin,
+            Some(&dir),
+            &id,
+            "Use the Bash tool to run exactly: touch probe.txt",
+            args(),
+            false,
+        )
+        .await
+        .unwrap();
+        let mut asked = None;
+        for _ in 0..600 {
+            if let Some(a) = crate::approvals::owned_for("claude", &id)
+                .into_iter()
+                .next()
+            {
+                asked = Some(a);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let asked = asked.expect("Claude asked to run Bash");
+        eprintln!("3: asked {} {}", asked.tool, asked.detail);
+        assert!(crate::approvals::answer(
+            &asked.id,
+            crate::approvals::Reply {
+                decision: crate::approvals::Decision::Deny,
+                answers: None,
+            },
+        ));
+        assert!(
+            wait_idle(&id, 120).await,
+            "busy never cleared after the denial"
+        );
+        assert!(!dir.join("probe.txt").exists(), "the denied command ran");
+        eprintln!(
+            "3: denied; error {:?}",
+            run_tracker().lock().unwrap().last_error.get(&key(p, &id))
+        );
+
+        for pid in close_all().await {
+            terminate(pid).await;
+        }
     }
 }

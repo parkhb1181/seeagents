@@ -46,6 +46,17 @@ const CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// Errors with this prefix mean ACP could not be used at all (the caller may fall
 /// back to stream-json).
 const UNAVAILABLE: &str = "agy acp: ";
+/// How long agy may stay quiet after work it resumed on its own before that work
+/// counts as finished.
+const WAKE_QUIET: Duration = Duration::from_secs(4);
+/// agy's JSON-RPC code for "sign in first" (ACP `auth_required`).
+/// Follows Orca (stablyai/orca, MIT): src/main/acp/protocol/acp-session-setup.ts
+const AUTH_REQUIRED: i64 = -32000;
+const SIGN_IN: &str = "Sign in to Antigravity (run agy once) and try again";
+/// agy lost the model key of a conversation; it cannot go on.
+/// Follows Orca (stablyai/orca, MIT): src/main/acp/acp-dialects/antigravity-executor-error.ts
+const POISONED_MODEL: &str = "unknown model key MODEL_PLACEHOLDER_";
+const POISONED: &str = "Antigravity lost the model setting of this conversation and cannot continue it; start a new conversation.";
 
 /// Model and thinking level of a conversation (already checked by `clean_choice`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -136,6 +147,9 @@ fn classify(raw: &str) -> Frame {
                 return Frame::Other;
             };
             let result = match v.get("error") {
+                Some(e) if e.get("code").and_then(Value::as_i64) == Some(AUTH_REQUIRED) => {
+                    Err(format!("{SIGN_IN} ({})", error_text(e)))
+                }
                 Some(e) => Err(error_text(e)),
                 None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
             };
@@ -172,15 +186,46 @@ fn prompt_params(id: &str, text: &str) -> Value {
     json!({ "sessionId": id, "prompt": [{ "type": "text", "text": text }] })
 }
 
-/// `session/set_config_option` calls for a choice (agy: `model`, `thought_level`).
-fn config_params(id: &str, choice: &Choice) -> Vec<Value> {
-    [("model", &choice.model), ("thought_level", &choice.effort)]
-        .into_iter()
-        .filter_map(|(k, v)| {
-            v.as_ref()
-                .map(|v| json!({ "sessionId": id, "configId": k, "value": v }))
+/// The id of the session's config option of `category` (agy 1.4+: `model` is
+/// `model`, `thought_level` is `thinking_level`), else `fallback`.
+/// Follows Orca (stablyai/orca, MIT): src/main/acp/options/acp-structured-options.ts
+fn option_id(options: &[Value], category: &str, fallback: &str) -> String {
+    options
+        .iter()
+        .find(|o| {
+            o.get("category").and_then(Value::as_str) == Some(category)
+                || (category == "model" && o.get("id").and_then(Value::as_str) == Some("model"))
         })
-        .collect()
+        .and_then(|o| s(o, "id"))
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+/// `session/set_config_option` calls for a choice, ids looked up in the session's
+/// `configOptions` by category.
+fn config_params(id: &str, choice: &Choice, options: &[Value]) -> Vec<Value> {
+    [
+        (option_id(options, "model", "model"), &choice.model),
+        (
+            option_id(options, "thought_level", "thinking_level"),
+            &choice.effort,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| {
+        v.as_ref()
+            .map(|v| json!({ "sessionId": id, "configId": k, "value": v }))
+    })
+    .collect()
+}
+
+/// The `configOptions` of a `session/new` or `session/load` reply.
+fn config_options(result: &Value) -> Vec<Value> {
+    result
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
 }
 
 // ---- session updates (pure) ----
@@ -209,6 +254,10 @@ fn failure_notice(text: &str) -> Option<String> {
         "API key not valid.",
         "Agent execution error: failed to create Gemini client:",
         "Agent connection was lost and could not be re-established:",
+        // Quota notices (Orca: src/main/acp/acp-dialects/antigravity-quota-notice.ts).
+        "\u{26a0} Individual quota reached",
+        "\u{26a0} You have exhausted your quota on this model",
+        "\u{26a0} You have exhausted your capacity on this model",
     ]
     .iter()
     .any(|p| t.starts_with(p));
@@ -270,10 +319,46 @@ fn turn_failure(result: &Result<Value, String>) -> Option<String> {
     }
 }
 
+/// agy lost the conversation's model key (a load or prompt fails with it from then on).
+fn poisoned(text: &str) -> bool {
+    text.contains(POISONED_MODEL)
+}
+
 /// agy lost the session (a prompt then finds nothing): the process is let go so the
 /// next message loads it again.
 fn session_lost(err: &str) -> bool {
-    err.contains("Session not found") || err.contains("Failed to rebuild agent")
+    err.contains("Session not found") || err.contains("Failed to rebuild agent") || poisoned(err)
+}
+
+/// A reply notice after which the session is gone although the prompt ended normally.
+/// Follows Orca (stablyai/orca, MIT): antigravity-dialect.ts `sessionLostNotice`.
+fn notice_lost(notice: &str) -> bool {
+    notice.contains("Failed to rebuild agent: ")
+        || notice.starts_with("Agent connection was lost")
+        || poisoned(notice)
+}
+
+/// What the user is told about a failure: a lost model key in plain words.
+fn shown_failure(msg: String) -> String {
+    if poisoned(&msg) {
+        POISONED.to_owned()
+    } else {
+        msg
+    }
+}
+
+/// Updates that mean agy is working (on its own when no prompt is open).
+fn is_work(update: &Value) -> bool {
+    matches!(
+        update.get("sessionUpdate").and_then(Value::as_str),
+        Some(
+            "agent_message_chunk"
+                | "agent_thought_chunk"
+                | "tool_call"
+                | "tool_call_update"
+                | "plan"
+        )
+    )
 }
 
 // ---- requests from agy (pure) ----
@@ -297,6 +382,8 @@ struct Field {
     key: String,
     /// Where typed text goes (`<key>_other`), when the form takes it.
     other_key: Option<String>,
+    /// The field lists an `other` choice (hidden): typed text also sends it.
+    other_choice: bool,
     /// (value, label) per choice; empty for a text field.
     choices: Vec<(String, String)>,
     multi: bool,
@@ -447,7 +534,8 @@ fn permission_ask(params: &Value) -> Option<AgyAsk> {
     })
 }
 
-const FORM_OTHER_SUFFIXES: [&str; 3] = ["_other", "__other", "_custom"];
+const FORM_OTHER_SUFFIXES: [&str; 3] = ["__other", "_custom", "_other"];
+const OTHER_CHOICE: &str = "other";
 
 /// `elicitation/create` in form mode → question cards. `None` for anything we cannot
 /// show (it is declined).
@@ -473,21 +561,59 @@ fn form_ask(params: &Value) -> Option<AgyAsk> {
             && p.get("enum").is_none()
             && p.get("oneOf").is_none()
     };
-    let companion = |k: &str| {
-        FORM_OTHER_SUFFIXES
-            .iter()
-            .map(|x| format!("{k}{x}"))
-            .find(|o| props.get(o).is_some_and(is_text) && !required.contains(&o.as_str()))
+    // An optional text field (`<key>_other`) that takes a choice field's typed answer.
+    let is_companion = |o: &str| {
+        props
+            .get(o)
+            .is_some_and(|p| is_text(p) && p.get("format").is_none())
+            && !required.contains(&o)
     };
-    let companions: Vec<String> = props
+    let lists_other = |p: &Value| {
+        let list = p
+            .get("oneOf")
+            .or_else(|| p.get("enum"))
+            .or_else(|| p.pointer("/items/anyOf"))
+            .or_else(|| p.pointer("/items/enum"));
+        list.and_then(Value::as_array).is_some_and(|l| {
+            l.iter().any(|c| {
+                c.as_str()
+                    .or_else(|| c.get("const").and_then(Value::as_str))
+                    == Some(OTHER_CHOICE)
+            })
+        })
+    };
+    // Choice field → (its text companion, whether it lists an `other` choice). A field
+    // with an `other` choice pairs with `<key>_other` even when required (the text
+    // stands in for that choice); otherwise only an optional choice field pairs.
+    // Follows Orca (stablyai/orca, MIT): src/main/acp/requests/acp-form-elicitation.ts
+    let pairs: HashMap<&str, (String, bool)> = props
         .iter()
-        .filter(|(_, p)| !is_text(p))
-        .filter_map(|(k, _)| companion(k))
+        .filter_map(|(k, p)| {
+            let other = format!("{k}_other");
+            if lists_other(p) && is_companion(&other) {
+                return Some((k.as_str(), (other, true)));
+            }
+            let ty = p.get("type").and_then(Value::as_str);
+            let choice = match ty {
+                Some("string") => !is_text(p),
+                Some("array") => true,
+                _ => false,
+            };
+            if !choice || required.contains(&k.as_str()) {
+                return None;
+            }
+            FORM_OTHER_SUFFIXES
+                .iter()
+                .map(|x| format!("{k}{x}"))
+                .find(|o| is_companion(o))
+                .map(|o| (k.as_str(), (o, false)))
+        })
         .collect();
+    let companions: Vec<&String> = pairs.values().map(|(o, _)| o).collect();
     let mut fields = Vec::new();
     let mut questions = Vec::new();
     for (k, p) in props {
-        if companions.contains(k) {
+        if companions.contains(&k) {
             continue;
         }
         let ty = p.get("type").and_then(Value::as_str)?;
@@ -528,7 +654,15 @@ fn form_ask(params: &Value) -> Option<AgyAsk> {
             ),
             _ => return None,
         };
-        let other_key = (!choices.is_empty()).then(|| companion(k)).flatten();
+        let (other_key, other_choice) = match pairs.get(k.as_str()) {
+            Some((o, c)) if !choices.is_empty() => (Some(o.clone()), *c),
+            _ => (None, false),
+        };
+        // The listed `other` choice is the text box.
+        let choices: Vec<(String, String)> = choices
+            .into_iter()
+            .filter(|(v, _)| !other_choice || v != OTHER_CHOICE)
+            .collect();
         let own = [s(p, "title"), s(p, "description")]
             .into_iter()
             .flatten()
@@ -580,6 +714,7 @@ fn form_ask(params: &Value) -> Option<AgyAsk> {
         fields.push(Field {
             key: k.clone(),
             other_key,
+            other_choice,
             choices,
             multi,
             boolean,
@@ -663,6 +798,9 @@ fn reply_for(kind: &AskKind, reply: &Reply) -> Value {
                 }
                 if let (Some(o), false) = (&f.other_key, typed.is_empty()) {
                     content.insert(o.clone(), json!(typed.join(", ")));
+                    if f.other_choice {
+                        values.push(OTHER_CHOICE.to_owned());
+                    }
                 }
                 if f.multi {
                     content.insert(f.key.clone(), json!(values));
@@ -696,6 +834,28 @@ struct Peer {
     /// A failure notice seen in this turn's reply.
     notice: Mutex<Option<String>>,
     tail: Mutex<String>,
+    /// Request id of the open `session/prompt`; 0 when none.
+    prompt: AtomicU64,
+    /// Messages sent and not finished yet (the running turn and those waiting).
+    turns: Arc<AtomicUsize>,
+    /// Work agy resumed on its own after a turn ended.
+    wake: Mutex<Wake>,
+    /// `configOptions` of the open session (`session/new`, `session/load`, updates).
+    options: Mutex<Vec<Value>>,
+}
+
+/// agy goes on after `end_turn` (commands past their wait, subagents, schedules) and
+/// sends `session/update`s with no prompt open: that work keeps the session busy.
+/// Follows Orca (stablyai/orca, MIT): antigravity-dialect.ts `reactiveWakeups`,
+/// src/main/acp/timeline/acp-agent-turns.ts.
+#[derive(Debug, Default)]
+struct Wake {
+    /// Such work runs (the live view shows it and the process is kept).
+    active: bool,
+    /// Its last update.
+    last: Option<Instant>,
+    /// When Stop was pressed: updates trailing it are not new work.
+    stopped: Option<Instant>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -712,6 +872,9 @@ impl Peer {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (wtx, wrx) = oneshot::channel();
         lock(&self.pending).insert(id, wtx);
+        if method == "session/prompt" {
+            self.prompt.store(id, Ordering::SeqCst);
+        }
         if self.tx.send(request_line(id, method, &params)).is_err() {
             lock(&self.pending).remove(&id);
             return Err("agy acp is not running".into());
@@ -744,6 +907,76 @@ impl Peer {
             let _ = self.tx.send(result_line(&id, cancelled_reply(&kind)));
         }
     }
+
+    /// Work agy resumed on its own is running.
+    fn woke(&self) -> bool {
+        lock(&self.wake).active
+    }
+}
+
+/// An update arrived with no prompt open: agy works on its own. The session is busy
+/// (not let go by the cap or the sweep) until it has been quiet for `WAKE_QUIET`.
+fn wake(peer: &Arc<Peer>, id: &str) {
+    let first = {
+        let mut w = lock(&peer.wake);
+        if w.stopped.is_some_and(|t| t.elapsed() < CANCEL_GRACE) {
+            return;
+        }
+        w.last = Some(Instant::now());
+        !std::mem::replace(&mut w.active, true)
+    };
+    if !first {
+        return;
+    }
+    set_busy(AGY, id, true);
+    registry::touch(&key(AGY, id));
+    let (peer, id) = (peer.clone(), id.to_owned());
+    tokio::spawn(async move {
+        loop {
+            // An ask agy waits on keeps it working.
+            let asking = crate::approvals::waiting("antigravity", &id);
+            let wait = {
+                let mut w = lock(&peer.wake);
+                if !w.active {
+                    // A prompt or Stop took over.
+                    return;
+                }
+                let left = WAKE_QUIET.saturating_sub(w.last.map_or(WAKE_QUIET, |t| t.elapsed()));
+                match (left.is_zero(), asking) {
+                    (true, false) => {
+                        w.active = false;
+                        None
+                    }
+                    (true, true) => Some(WAKE_QUIET),
+                    (false, _) => Some(left),
+                }
+            };
+            match wait {
+                Some(d) => tokio::time::sleep(d).await,
+                None => break,
+            }
+        }
+        if peer.prompt.load(Ordering::SeqCst) == 0 && peer.turns.load(Ordering::SeqCst) == 0 {
+            live::apply(AGY, &id, live::Ev::End);
+            set_busy(AGY, &id, false);
+        }
+    });
+}
+
+/// Read one line (lossy UTF-8, so a stray byte never ends the reader); `None` at the end.
+async fn next_line<R: tokio::io::AsyncRead + Unpin>(
+    r: &mut BufReader<R>,
+    buf: &mut Vec<u8>,
+) -> Option<String> {
+    buf.clear();
+    match r.read_until(b'\n', buf).await {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(
+            String::from_utf8_lossy(buf)
+                .trim_end_matches(['\n', '\r'])
+                .to_owned(),
+        ),
+    }
 }
 
 struct Queued {
@@ -753,6 +986,8 @@ struct Queued {
 
 pub(super) struct Session {
     peer: Arc<Peer>,
+    /// A model choice agy did not take, shown once the message is queued.
+    note: Option<String>,
     prompts: mpsc::UnboundedSender<Queued>,
     pid: u32,
     token: String,
@@ -779,6 +1014,8 @@ fn pending_key(token: &str) -> String {
 async fn spawn(bin: &Path, cwd: &Path) -> Result<(Arc<Peer>, u32, String), String> {
     let mut cmd = crate::platform::cli_command(bin);
     cmd.env("PATH", enriched_path())
+        // Orca (stablyai/orca, MIT): antigravity-acp-launch-spec.ts.
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
         .arg("acp")
@@ -794,8 +1031,14 @@ async fn spawn(bin: &Path, cwd: &Path) -> Result<(Arc<Peer>, u32, String), Strin
     let pid = child
         .id()
         .ok_or_else(|| format!("{UNAVAILABLE}exited at once"))?;
-    let mut stdin = child.stdin.take().ok_or("no stdin")?;
-    let stdout = child.stdout.take().ok_or("no stdout")?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| format!("{UNAVAILABLE}no stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{UNAVAILABLE}no stdout"))?;
     let stderr = child.stderr.take();
     // Counted against the cap (and cleaned after a crash) before it has a name.
     let mut rec = Record::new(AGY, "pending", Role::Session)
@@ -822,12 +1065,16 @@ async fn spawn(bin: &Path, cwd: &Path) -> Result<(Arc<Peer>, u32, String), Strin
         session: Mutex::new(None),
         notice: Mutex::new(None),
         tail: Mutex::new(String::new()),
+        prompt: AtomicU64::new(0),
+        turns: Arc::new(AtomicUsize::new(0)),
+        wake: Mutex::new(Wake::default()),
+        options: Mutex::new(Vec::new()),
     });
     if let Some(err) = stderr {
         let peer = peer.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(l)) = lines.next_line().await {
+            let (mut r, mut buf) = (BufReader::new(err), Vec::new());
+            while let Some(l) = next_line(&mut r, &mut buf).await {
                 if !l.trim().is_empty() {
                     *lock(&peer.tail) = l.chars().take(400).collect();
                 }
@@ -853,10 +1100,14 @@ async fn read(
     token: String,
 ) {
     let mut seg = Segments::default();
-    let mut lines = BufReader::new(stdout).lines();
-    while let Ok(Some(raw)) = lines.next_line().await {
+    let (mut r, mut buf) = (BufReader::new(stdout), Vec::new());
+    while let Some(raw) = next_line(&mut r, &mut buf).await {
         match classify(&raw) {
             Frame::Response { id, result } => {
+                // The prompt is over: updates from here on are agy's own work.
+                let _ = peer
+                    .prompt
+                    .compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
                 if let Some(w) = lock(&peer.pending).remove(&id) {
                     let _ = w.send(result);
                 }
@@ -898,6 +1149,15 @@ async fn read(
                 else {
                     continue;
                 };
+                if update.get("sessionUpdate").and_then(Value::as_str)
+                    == Some("config_option_update")
+                    && let Some(o) = update.get("configOptions").and_then(Value::as_array)
+                {
+                    *lock(&peer.options) = o.clone();
+                }
+                if peer.prompt.load(Ordering::SeqCst) == 0 && is_work(update) {
+                    wake(&peer, id);
+                }
                 if update.get("sessionUpdate").and_then(Value::as_str)
                     == Some("agent_message_chunk")
                     && let Some(n) = update
@@ -1012,7 +1272,7 @@ async fn open(
                 )
                 .await;
             peer.replaying.store(false, Ordering::SeqCst);
-            r.map(|_| id.to_owned())
+            r.map(|r| (id.to_owned(), config_options(&r)))
         }
         None => peer
             .call("session/new", session_params(None, cwd), Some(OPEN_TIMEOUT))
@@ -1020,21 +1280,30 @@ async fn open(
             .and_then(|r| {
                 s(&r, "sessionId")
                     .filter(|i| crate::sessions::is_session_id(i))
-                    .map(str::to_owned)
+                    .map(|i| (i.to_owned(), config_options(&r)))
                     .ok_or_else(|| "no session id".to_owned())
             }),
     };
+    // agy runs but would not open it (sign-in, a lost session, a lost model key):
+    // not `unavailable`, the stream-json CLI would fail the same way.
     let id = match opened {
-        Ok(id) => id,
+        Ok((id, options)) => {
+            *lock(&peer.options) = options;
+            id
+        }
         Err(e) => {
             terminate(pid).await;
-            return Err(format!("{UNAVAILABLE}could not open the conversation: {e}"));
+            return Err(if poisoned(&e) {
+                POISONED.to_owned()
+            } else {
+                format!("Antigravity could not open the conversation: {e}")
+            });
         }
     };
     *lock(&peer.session) = Some(id.clone());
-    apply_choice(&peer, &id, choice).await;
+    let note = apply_choice(&peer, &id, choice).await;
 
-    let turns = Arc::new(AtomicUsize::new(0));
+    let turns = peer.turns.clone();
     let epoch = Arc::new(AtomicU64::new(0));
     let current = Arc::new(AtomicU64::new(0));
     let (ptx, prx) = mpsc::unbounded_channel();
@@ -1050,6 +1319,7 @@ async fn open(
         id,
         Session {
             peer,
+            note,
             prompts: ptx,
             pid,
             token,
@@ -1063,11 +1333,14 @@ async fn open(
     ))
 }
 
-/// Set the model and thinking level; a value agy does not take is noted, the
-/// message still goes.
-async fn apply_choice(peer: &Peer, id: &str, choice: &Choice) {
-    for p in config_params(id, choice) {
-        if let Err(e) = peer
+/// Set the model and thinking level. A value agy does not take is returned, to be
+/// shown once the message is queued (queuing clears the last error); the message
+/// still goes.
+async fn apply_choice(peer: &Peer, id: &str, choice: &Choice) -> Option<String> {
+    let options = lock(&peer.options).clone();
+    let mut notes = Vec::new();
+    for p in config_params(id, choice, &options) {
+        match peer
             .call(
                 "session/set_config_option",
                 p.clone(),
@@ -1075,18 +1348,24 @@ async fn apply_choice(peer: &Peer, id: &str, choice: &Choice) {
             )
             .await
         {
-            tracing::warn!(error = %e, "agy acp did not take a model choice");
-            set_error(
-                AGY,
-                id,
-                &format!(
+            Ok(r) => {
+                // The reply lists the options as they now are.
+                let now = config_options(&r);
+                if !now.is_empty() {
+                    *lock(&peer.options) = now;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "agy acp did not take a model choice");
+                notes.push(format!(
                     "Antigravity did not take {} {}: {e}",
                     p["configId"].as_str().unwrap_or(""),
                     p["value"].as_str().unwrap_or("")
-                ),
-            );
+                ));
+            }
         }
     }
+    (!notes.is_empty()).then(|| notes.join("\n"))
 }
 
 /// Runs the conversation's messages one after the other.
@@ -1104,6 +1383,8 @@ async fn drive(
             finish_turn(&peer, &id, &turns, None);
             continue;
         }
+        // The turn takes over from work agy was doing on its own.
+        lock(&peer.wake).active = false;
         set_busy(AGY, &id, true);
         registry::touch(&key(AGY, &id));
         *lock(&peer.notice) = None;
@@ -1111,9 +1392,14 @@ async fn drive(
         let result = peer
             .call("session/prompt", prompt_params(&id, &q.text), None)
             .await;
+        peer.prompt.store(0, Ordering::SeqCst);
         current.store(0, Ordering::SeqCst);
-        let failure = turn_failure(&result).or_else(|| lock(&peer.notice).take());
-        let lost = result.as_ref().err().is_some_and(|e| session_lost(e));
+        let notice = lock(&peer.notice).take();
+        // A rebuild failure or a lost model key comes as a notice and the prompt
+        // still ends normally: the session is gone all the same.
+        let lost = result.as_ref().err().is_some_and(|e| session_lost(e))
+            || notice.as_deref().is_some_and(notice_lost);
+        let failure = turn_failure(&result).or(notice).map(shown_failure);
         finish_turn(&peer, &id, &turns, failure);
         if lost
             || result
@@ -1185,6 +1471,10 @@ fn register(owned: &mut HashMap<String, Session>, id: &str, run: Session) {
 /// Queue a message in a held conversation.
 fn queue(run: &mut Session, id: &str, prompt: &str) -> Result<(), String> {
     clear_error(AGY, id);
+    // A model choice agy did not take stays visible.
+    if let Some(n) = run.note.take() {
+        set_error(AGY, id, &n);
+    }
     live::sent(AGY, id, prompt);
     run.turns.fetch_add(1, Ordering::SeqCst);
     run.last_used = Instant::now();
@@ -1240,10 +1530,11 @@ pub async fn send(
             }
         };
         if let Some(peer) = change {
-            apply_choice(&peer, id, choice).await;
+            let note = apply_choice(&peer, id, choice).await;
             let mut owned = OWNED.lock().await;
             if let Some(run) = owned.get_mut(&key(AGY, id)).filter(|r| alive(r)) {
                 run.choice = choice.clone();
+                run.note = note;
                 return queue(run, id, prompt);
             }
         }
@@ -1298,7 +1589,24 @@ pub async fn stop(id: &str) -> bool {
     let Some(run) = owned.get(&key(AGY, id)) else {
         return false;
     };
+    // Work agy resumed on its own stops too; updates trailing Stop are not new work.
+    let woke = {
+        let mut w = lock(&run.peer.wake);
+        w.stopped = Some(Instant::now());
+        std::mem::replace(&mut w.active, false)
+    };
     if run.turns.load(Ordering::SeqCst) == 0 {
+        // No message of ours runs, but agy may still be at work: cancel it anyway.
+        run.peer.cancel_asks();
+        crate::approvals::clear_owned("antigravity", Some(id));
+        let _ = run.peer.tx.send(notification_line(
+            "session/cancel",
+            &json!({ "sessionId": id }),
+        ));
+        if woke {
+            live::apply(AGY, id, live::Ev::End);
+        }
+        set_busy(AGY, id, false);
         return true;
     }
     if let Ok(mut g) = run_tracker().lock() {
@@ -1324,9 +1632,18 @@ pub async fn stop(id: &str) -> bool {
     true
 }
 
-/// Whether a process may be let go now: no turn runs or waits, nothing is asked.
+/// Whether a process may be let go now: no turn runs or waits, agy does no work of
+/// its own, nothing is asked.
 fn idle(id: &str, run: &Session) -> bool {
-    run.turns.load(Ordering::SeqCst) == 0 && !crate::approvals::waiting("antigravity", id)
+    run.turns.load(Ordering::SeqCst) == 0
+        && !run.peer.woke()
+        && !crate::approvals::waiting("antigravity", id)
+}
+
+/// How long a conversation has been left alone (by the user and by agy's own work).
+fn quiet_for(run: &Session) -> Duration {
+    let own = lock(&run.peer.wake).last.map(|t| t.elapsed());
+    own.map_or(run.last_used.elapsed(), |o| o.min(run.last_used.elapsed()))
 }
 
 /// Let go of one conversation (the cap): its process is ended, its reader records
@@ -1347,7 +1664,7 @@ pub(super) async fn sweep(limit: Duration) {
     let stale: Vec<String> = owned
         .iter()
         .filter(|(k, run)| {
-            run.last_used.elapsed() >= limit && idle(k.trim_start_matches("antigravity:"), run)
+            quiet_for(run) >= limit && idle(k.trim_start_matches("antigravity:"), run)
         })
         .map(|(k, _)| k.clone())
         .collect();
@@ -1373,7 +1690,7 @@ pub(super) async fn close_all() -> Vec<u32> {
     let runs: Vec<(String, Session)> = OWNED.lock().await.drain().collect();
     let mut pids = Vec::new();
     for (k, run) in runs {
-        if run.turns.load(Ordering::SeqCst) > 0 {
+        if run.turns.load(Ordering::SeqCst) > 0 || run.peer.woke() {
             let id = k.trim_start_matches("antigravity:");
             let _ = run.peer.tx.send(notification_line(
                 "session/cancel",
@@ -1492,19 +1809,130 @@ mod tests {
                 .get("sessionId")
                 .is_none()
         );
-        let c = config_params(
-            "s",
-            &Choice {
-                model: Some("gemini-4-neon".into()),
-                effort: Some("low".into()),
-            },
-        );
+        let choice = Choice {
+            model: Some("gemini-4-neon".into()),
+            effort: Some("low".into()),
+        };
+        // Without a listing: agy's own ids.
+        let c = config_params("s", &choice, &[]);
         assert_eq!(c[0]["configId"], "model");
         assert_eq!(
             c[1],
-            json!({ "sessionId": "s", "configId": "thought_level", "value": "low" })
+            json!({ "sessionId": "s", "configId": "thinking_level", "value": "low" })
         );
-        assert!(config_params("s", &Choice::default()).is_empty());
+        assert!(config_params("s", &Choice::default(), &[]).is_empty());
+        // Ids are looked up by category (agy 1.4.3's `session/new` reply, cut down).
+        let reply = json!({ "sessionId": "s", "configOptions": [
+            { "id": "model", "category": "model", "type": "select", "currentValue": "gemini-3.8-flash" },
+            { "id": "thinking_level", "name": "Thinking Level", "category": "thought_level", "type": "select" },
+            { "id": "mode", "category": "mode", "type": "select" }
+        ]});
+        let c = config_params("s", &choice, &config_options(&reply));
+        assert_eq!(c[0]["configId"], "model");
+        assert_eq!(c[1]["configId"], "thinking_level");
+        let renamed = [
+            json!({ "id": "effort", "category": "thought_level" }),
+            json!({ "id": "llm", "category": "model" }),
+        ];
+        let c = config_params("s", &choice, &renamed);
+        assert_eq!(c[0]["configId"], "llm");
+        assert_eq!(c[1]["configId"], "effort");
+    }
+
+    #[test]
+    fn sign_in_errors_say_so() {
+        let Frame::Response { result, .. } = classify(
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}"#,
+        ) else {
+            panic!()
+        };
+        let e = result.unwrap_err();
+        assert!(e.starts_with(SIGN_IN), "{e}");
+        assert!(!unavailable(&e));
+    }
+
+    #[test]
+    fn lost_sessions_and_model_keys() {
+        let poison = "agent executor error: unknown model key MODEL_PLACEHOLDER_M26";
+        assert!(session_lost(poison));
+        assert!(notice_lost(poison));
+        assert_eq!(shown_failure(poison.into()), POISONED);
+        assert_eq!(shown_failure("other".into()), "other");
+        let rebuild = failure_notice(
+            "Agent connection was lost and could not be re-established: Failed to rebuild agent: boom",
+        )
+        .unwrap();
+        assert!(notice_lost(&rebuild));
+        assert!(!notice_lost("agent executor error: Error 500"));
+        assert!(is_work(&json!({ "sessionUpdate": "tool_call_update" })));
+        assert!(!is_work(
+            &json!({ "sessionUpdate": "available_commands_update" })
+        ));
+    }
+
+    #[test]
+    fn quota_notices_fail_the_turn() {
+        for n in [
+            "\u{26a0} Individual quota reached. Please upgrade your subscription. Resets in 2h30m0s.",
+            "\u{26a0} You have exhausted your quota on this model.",
+            "\u{26a0} You have exhausted your capacity on this model.",
+        ] {
+            let f = failure_notice(n).unwrap();
+            assert!(!f.starts_with('\u{26a0}'), "{f}");
+            assert!(update_event(
+                &json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": n } }),
+                &mut Segments::default()
+            )
+            .is_none());
+        }
+        assert_eq!(failure_notice("Your quota is fine"), None);
+    }
+
+    #[tokio::test]
+    async fn lines_survive_invalid_utf8() {
+        let data: &[u8] = b"one\n\xff\xfetwo\r\nthree";
+        let (mut r, mut buf) = (BufReader::new(data), Vec::new());
+        assert_eq!(next_line(&mut r, &mut buf).await.as_deref(), Some("one"));
+        assert_eq!(
+            next_line(&mut r, &mut buf).await.as_deref(),
+            Some("\u{fffd}\u{fffd}two")
+        );
+        assert_eq!(next_line(&mut r, &mut buf).await.as_deref(), Some("three"));
+        assert_eq!(next_line(&mut r, &mut buf).await, None);
+    }
+
+    #[test]
+    fn other_choices_and_required_fields() {
+        // A listed `other` choice is hidden; typed text sends it plus the text, even
+        // when the field is required.
+        let params = json!({
+            "sessionId": "s", "mode": "form", "message": "The agent has a question.",
+            "requestedSchema": { "type": "object", "required": ["q1", "q2"], "properties": {
+                "q1": { "type": "string", "title": "Color?", "oneOf": [
+                    { "const": "red", "title": "Red" }, { "const": "other", "title": "Other" } ] },
+                "q1_other": { "type": "string", "title": "Other color" },
+                "q2": { "type": "string", "title": "Size?", "enum": ["s", "m"] },
+                "q2_other": { "type": "string", "title": "Size note" }
+            }}
+        });
+        let ask = form_ask(&params).unwrap();
+        let qs = ask.questions.clone().unwrap();
+        // q2 is required without an `other` choice: its text field is its own question.
+        assert_eq!(qs.len(), 3);
+        let color = qs.iter().find(|q| q.question == "Color?").unwrap();
+        assert_eq!(color.options.len(), 1, "the other choice is the text box");
+        assert!(color.other);
+        let size = qs.iter().find(|q| q.question == "Size?").unwrap();
+        assert!(!size.other);
+        assert!(qs.iter().any(|q| q.question == "Size note"));
+        assert_eq!(
+            reply_for(&ask.kind, &answers(&[("Color?", "Teal"), ("Size?", "m")])),
+            json!({ "action": "accept", "content": { "q1": "other", "q1_other": "Teal", "q2": "m" } })
+        );
+        assert_eq!(
+            reply_for(&ask.kind, &answers(&[("Color?", "Red")])),
+            json!({ "action": "accept", "content": { "q1": "red" } })
+        );
     }
 
     #[test]

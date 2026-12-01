@@ -10,10 +10,10 @@
 //! write them again.
 //!
 //! Approvals are answered in SeeAgents: threads open with `approvalPolicy:
-//! on-request`, and command / file-change approvals and `requestUserInput` questions
-//! are listed in `approvals` until the user answers (or the turn or server ends);
-//! the answer goes back as the reply to the server's request. Anything else the
-//! server asks gets the schema's safe decline.
+//! on-request`, and command / file-change / MCP tool-call approvals and
+//! `requestUserInput` questions are listed in `approvals` until the user answers (or
+//! the turn or server ends); the answer goes back as the reply to the server's
+//! request. Anything else the server asks gets the schema's safe decline.
 //!
 //! Protocol flow follows Orca (stablyai/orca, MIT):
 //! src/main/codex/structured/threads/codex-structured-thread-open.ts,
@@ -25,7 +25,7 @@ use super::{clear_error, key, live, set_busy, set_error, terminate};
 use crate::models::ProviderKind;
 use crate::sessions::{enriched_path, run_tracker};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -36,13 +36,39 @@ const CODEX: ProviderKind = ProviderKind::Codex;
 /// Opening a thread loads its history and MCP servers: give it time.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Ended turn ids remembered per thread, to ignore late replies naming them.
+const ENDED_KEPT: usize = 16;
 
 /// Model, effort and service tier for a turn (already checked by `clean_choice`).
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct Choice {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub service_tier: Option<String>,
+}
+
+/// Whether `new` asks for something the running turn does not use. A field left
+/// unset keeps what the thread has, so only a set field that differs counts.
+/// Follows Orca (stablyai/orca, MIT): src/main/codex/structured/turns/codex-structured-turn-steer.ts
+/// ("overrides wait for a start").
+fn choice_differs(new: &Choice, applied: &Choice) -> bool {
+    let differs = |n: &Option<String>, a: &Option<String>| n.is_some() && n != a;
+    differs(&new.model, &applied.model)
+        || differs(&new.effort, &applied.effort)
+        || differs(&new.service_tier, &applied.service_tier)
+}
+
+/// Codex keeps a turn's overrides for the turns after it: fold them in.
+fn merge_choice(applied: &mut Choice, new: &Choice) {
+    for (a, n) in [
+        (&mut applied.model, &new.model),
+        (&mut applied.effort, &new.effort),
+        (&mut applied.service_tier, &new.service_tier),
+    ] {
+        if n.is_some() {
+            a.clone_from(n);
+        }
+    }
 }
 
 struct Conn {
@@ -51,8 +77,27 @@ struct Conn {
     generation: u64,
 }
 
+/// Why a request got no result.
+#[derive(Debug, PartialEq)]
+enum CallError {
+    /// Codex answered with a JSON-RPC error: the request was refused.
+    Rpc(String),
+    /// No answer in time: Codex may still have acted on it.
+    Timeout(String),
+    /// The server is not running or exited.
+    Gone(String),
+}
+
+impl From<CallError> for String {
+    fn from(e: CallError) -> String {
+        match e {
+            CallError::Rpc(s) | CallError::Timeout(s) | CallError::Gone(s) => s,
+        }
+    }
+}
+
 struct Waiter {
-    tx: oneshot::Sender<Result<Value, String>>,
+    tx: oneshot::Sender<Result<Value, CallError>>,
     /// Set for `turn/start`: the reply names the turn now running in this thread.
     starts_turn_of: Option<String>,
 }
@@ -60,6 +105,86 @@ struct Waiter {
 struct Thread {
     turn: Option<String>,
     last_used: Instant,
+    /// The turn `turn/started` was seen for (an unopened turn may end with a bare
+    /// `error`).
+    opened: Option<String>,
+    /// A turn whose `turn/interrupt` was acknowledged and whose end has not come yet:
+    /// it takes no steer.
+    /// Follows Orca (stablyai/orca, MIT): src/main/codex/structured/turns/codex-structured-turn-cancellation.ts
+    aborted: Option<String>,
+    /// Recently ended turns: a `turn/start` reply read after its turn ended is stale.
+    /// Follows Orca (stablyai/orca, MIT): src/main/codex/structured/turns/codex-structured-turn-start.ts
+    ended: VecDeque<String>,
+    /// `turn/start` requests waiting for their reply.
+    starting: u32,
+    /// A `turn/start` or `turn/steer` went unanswered: a turn may run that we have
+    /// not seen yet.
+    unsure: bool,
+    /// Model / effort / tier the thread's turns run with, as far as we set them.
+    applied: Choice,
+    /// Messages whose choice differs from the running turn's: started in order once
+    /// it ends.
+    queued: VecDeque<(String, Choice)>,
+}
+
+impl Thread {
+    fn new() -> Self {
+        Thread {
+            turn: None,
+            last_used: Instant::now(),
+            opened: None,
+            aborted: None,
+            ended: VecDeque::new(),
+            starting: 0,
+            unsure: false,
+            applied: Choice::default(),
+            queued: VecDeque::new(),
+        }
+    }
+
+    /// Something of ours may be running in the thread.
+    fn active(&self) -> bool {
+        self.turn.is_some() || self.starting > 0 || self.unsure || !self.queued.is_empty()
+    }
+
+    /// The end of turn `turn` (`None`: whatever runs). `true` when it ends what the
+    /// thread is doing now; `false` for an end already settled or of a turn a newer
+    /// one replaced (an interrupted turn ending after the message sent past it).
+    fn settle(&mut self, turn: Option<&str>) -> bool {
+        if let Some(id) = turn {
+            if self.ended.iter().any(|e| e == id) {
+                return false;
+            }
+            if self.ended.len() >= ENDED_KEPT {
+                self.ended.pop_front();
+            }
+            self.ended.push_back(id.to_owned());
+        }
+        let superseded = turn.is_some_and(|id| {
+            self.turn.as_deref().is_some_and(|t| t != id)
+                || (self.starting > 0 && self.aborted.as_deref() == Some(id))
+        });
+        if turn.is_some() && self.aborted.as_deref() == turn {
+            self.aborted = None;
+        }
+        if superseded {
+            return false;
+        }
+        self.turn = None;
+        self.opened = None;
+        self.unsure = false;
+        self.last_used = Instant::now();
+        true
+    }
+
+    /// A `turn/start` reply or `turn/started` naming `turn`; ignored for a turn that
+    /// already ended.
+    fn running(&mut self, turn: &str) {
+        if !self.ended.iter().any(|e| e == turn) {
+            self.turn = Some(turn.to_owned());
+            self.unsure = false;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -79,6 +204,10 @@ struct State {
 
 static CONN: LazyLock<tokio::sync::Mutex<Option<Conn>>> =
     LazyLock::new(|| tokio::sync::Mutex::new(None));
+/// Sends hold it shared from `holds`/resume to the turn's request; letting go of
+/// threads or of the server holds it alone, so neither cuts off a send in between.
+/// Follows Orca (stablyai/orca, MIT): src/main/runtime/agent-session/termination/structured-agent-session-idle-sweep.ts
+static OPS: LazyLock<tokio::sync::RwLock<()>> = LazyLock::new(|| tokio::sync::RwLock::new(()));
 static STATE: LazyLock<std::sync::Mutex<State>> =
     LazyLock::new(|| std::sync::Mutex::new(State::default()));
 
@@ -211,11 +340,37 @@ fn answer(method: &str, params: &Value) -> (Result<Value, (i64, String)>, Option
     }
 }
 
+/// An MCP tool-call approval: an elicitation Codex marks `mcp_tool_call` with no form
+/// fields to fill (the same test as Codex's own TUI), raised in a turn. Turn-less
+/// ones escape turn stop and cleanup, so they keep the safe decline.
+/// Follows Orca (stablyai/orca, MIT): src/main/codex/structured/prompts/codex-mcp-tool-approval.ts,
+/// src/main/codex/structured/prompts/codex-prompt-registry.ts
+fn mcp_tool_approval(params: &Value) -> bool {
+    if str_at(params, "/_meta/codex_approval_kind") != Some("mcp_tool_call")
+        || str_at(params, "/turnId").is_none()
+    {
+        return false;
+    }
+    if params.get("mode").is_some_and(|m| m != "form") {
+        return false;
+    }
+    match params.get("requestedSchema") {
+        None | Some(Value::Null) => true,
+        Some(s) => {
+            s.get("type").and_then(Value::as_str) == Some("object")
+                && s.get("properties")
+                    .and_then(Value::as_object)
+                    .is_some_and(|p| p.is_empty())
+        }
+    }
+}
+
 /// A server request the user answers in SeeAgents.
 #[derive(Debug, PartialEq)]
 enum AskKind {
     Command,
     FileChange,
+    McpTool,
     /// `requestUserInput`: question text → question id, to key the reply.
     Input(Vec<(String, String)>),
 }
@@ -254,6 +409,16 @@ fn codex_ask(method: &str, params: &Value, file: Option<&str>) -> Option<CodexAs
             detail: join(file.or(str_at(params, "/grantRoot")), reason),
             questions: None,
         }),
+        "mcpServer/elicitation/request" if mcp_tool_approval(params) => {
+            let server = str_at(params, "/serverName").map(|s| format!("MCP server: {s}"));
+            Some(CodexAsk {
+                thread,
+                kind: AskKind::McpTool,
+                tool: "mcp_tool_call",
+                detail: join(str_at(params, "/message"), server.as_deref()),
+                questions: None,
+            })
+        }
         "item/tool/requestUserInput" => {
             let list = params.get("questions")?.as_array()?;
             if list.is_empty() {
@@ -307,12 +472,20 @@ fn codex_ask(method: &str, params: &Value, file: Option<&str>) -> Option<CodexAs
 }
 
 /// The reply to an ask once the user answered.
+/// MCP tool-call replies mirror Codex's own TUI; Orca (stablyai/orca, MIT):
+/// src/main/codex/structured/prompts/codex-structured-prompt-replies.ts
 fn codex_reply(kind: &AskKind, reply: &crate::approvals::Reply) -> Value {
     let allow = reply.decision == crate::approvals::Decision::Allow;
     match kind {
         AskKind::Command | AskKind::FileChange => {
             json!({ "decision": if allow { "accept" } else { "decline" } })
         }
+        AskKind::McpTool if allow => json!({ "action": "accept", "content": null, "_meta": null }),
+        AskKind::McpTool => json!({
+            "action": "cancel",
+            "content": null,
+            "_meta": { "codex_approval_cancellation_reason": "user" },
+        }),
         AskKind::Input(ids) => {
             let mut answers = serde_json::Map::new();
             if allow && let Some(given) = &reply.answers {
@@ -360,7 +533,26 @@ enum TurnEvent {
     },
     Completed {
         thread: String,
+        turn: Option<String>,
         error: Option<String>,
+    },
+    /// `thread/status/changed` to idle or systemError: nothing runs any more.
+    /// Follows Orca (stablyai/orca, MIT): src/main/codex/app-server/codex-structured-thread-facts.ts
+    Stopped {
+        thread: String,
+        error: Option<String>,
+    },
+    /// A final `error` (`willRetry: false`): ends a turn that never opened.
+    /// Follows Orca (stablyai/orca, MIT): src/main/codex/structured/turns/codex-structured-turn-end-settlement.ts
+    Failed {
+        thread: String,
+        turn: String,
+        error: String,
+    },
+    /// `thread/closed`: the server let go of the thread.
+    /// Follows Orca (stablyai/orca, MIT): src/main/codex/app-server/codex-app-server-relay.ts
+    Closed {
+        thread: String,
     },
 }
 
@@ -378,8 +570,33 @@ fn turn_event(method: &str, params: &Value) -> Option<TurnEvent> {
                     .unwrap_or("The turn failed")
                     .to_owned()
             });
-            Some(TurnEvent::Completed { thread, error })
+            Some(TurnEvent::Completed {
+                thread,
+                turn: str_at(params, "/turn/id").map(str::to_owned),
+                error,
+            })
         }
+        "thread/status/changed" => match str_at(params, "/status/type")? {
+            "idle" => Some(TurnEvent::Stopped {
+                thread,
+                error: None,
+            }),
+            "systemError" => Some(TurnEvent::Stopped {
+                thread,
+                error: Some("Codex stopped the thread with a system error".to_owned()),
+            }),
+            _ => None,
+        },
+        "error" if params.get("willRetry").and_then(Value::as_bool) == Some(false) => {
+            Some(TurnEvent::Failed {
+                thread,
+                turn: str_at(params, "/turnId")?.to_owned(),
+                error: str_at(params, "/error/message")
+                    .unwrap_or("The turn failed")
+                    .to_owned(),
+            })
+        }
+        "thread/closed" => Some(TurnEvent::Closed { thread }),
         _ => None,
     }
 }
@@ -506,6 +723,7 @@ async fn ensure(bin: &Path) -> Result<(), String> {
     )
     .await;
     if let Err(e) = init {
+        let e = String::from(e);
         state().generation += 1;
         terminate(pid).await;
         registry::exited(CODEX_SERVER, pid, Some(e.clone()));
@@ -527,7 +745,7 @@ async fn call(
     params: Value,
     starts_turn_of: Option<&str>,
     timeout: Duration,
-) -> Result<Value, String> {
+) -> Result<Value, CallError> {
     let (wtx, wrx) = oneshot::channel();
     let id = {
         let mut st = state();
@@ -543,16 +761,33 @@ async fn call(
         id
     };
     if tx.send(request_line(id, method, &params)).is_err() {
-        state().pending.remove(&id);
-        return Err("codex app-server is not running".into());
+        let mut st = state();
+        if let Some(w) = st.pending.remove(&id) {
+            answered(&mut st, &w);
+        }
+        return Err(CallError::Gone("codex app-server is not running".into()));
     }
     match tokio::time::timeout(timeout, wrx).await {
         Ok(Ok(r)) => r,
-        Ok(Err(_)) => Err("codex app-server exited".into()),
+        Ok(Err(_)) => Err(CallError::Gone("codex app-server exited".into())),
         Err(_) => {
-            state().pending.remove(&id);
-            Err(format!("codex app-server {method} timed out"))
+            let mut st = state();
+            if let Some(w) = st.pending.remove(&id) {
+                answered(&mut st, &w);
+            }
+            Err(CallError::Timeout(format!(
+                "codex app-server {method} timed out"
+            )))
         }
+    }
+}
+
+/// A `turn/start` waiter is gone (answered, timed out or never sent).
+fn answered(st: &mut State, w: &Waiter) {
+    if let Some(thread) = &w.starts_turn_of
+        && let Some(t) = st.threads.get_mut(thread)
+    {
+        t.starting = t.starting.saturating_sub(1);
     }
 }
 
@@ -562,13 +797,13 @@ async fn request(
     params: Value,
     starts_turn_of: Option<&str>,
     timeout: Duration,
-) -> Result<Value, String> {
+) -> Result<Value, CallError> {
     let tx = CONN
         .lock()
         .await
         .as_ref()
         .map(|c| c.tx.clone())
-        .ok_or("codex app-server is not running")?;
+        .ok_or_else(|| CallError::Gone("codex app-server is not running".into()))?;
     call(&tx, method, params, starts_turn_of, timeout).await
 }
 
@@ -580,24 +815,35 @@ async fn read(
     tail: std::sync::Arc<std::sync::Mutex<String>>,
 ) {
     let pid = child.id();
-    let mut lines = BufReader::new(stdout).lines();
-    while let Ok(Some(raw)) = lines.next_line().await {
-        match classify(&raw) {
+    // Bytes, not `lines()`: invalid UTF-8 from the child must not end the reader
+    // while the server runs.
+    let mut out = BufReader::new(stdout);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match out.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let raw = String::from_utf8_lossy(&buf);
+        match classify(raw.trim_end()) {
             Frame::Response { id, result } => {
                 let mut st = state();
                 let Some(w) = st.pending.remove(&id) else {
                     continue;
                 };
+                answered(&mut st, &w);
                 // Noted before anything later on the wire is read, so a quick
-                // `turn/completed` still clears it.
+                // `turn/completed` still clears it; a reply naming a turn that
+                // already ended is settled by that end.
                 if let (Some(thread), Ok(r)) = (&w.starts_turn_of, &result)
                     && let Some(turn) = str_at(r, "/turn/id")
                     && let Some(t) = st.threads.get_mut(thread)
                 {
-                    t.turn = Some(turn.to_owned());
+                    t.running(turn);
                 }
                 drop(st);
-                let _ = w.tx.send(result);
+                let _ = w.tx.send(result.map_err(CallError::Rpc));
             }
             Frame::Request { id, method, params } => {
                 let file = str_at(&params, "/itemId").and_then(|i| state().files.remove(i));
@@ -639,30 +885,52 @@ async fn read(
                 }
                 Some(TurnEvent::Started { thread, turn }) => {
                     if let Some(t) = state().threads.get_mut(&thread) {
-                        t.turn = Some(turn);
+                        t.running(&turn);
+                        t.opened = Some(turn);
                     }
                     registry::touch(CODEX_SERVER);
                     set_busy(CODEX, &thread, true);
                 }
-                Some(TurnEvent::Completed { thread, error }) => {
-                    if let Some(t) = state().threads.get_mut(&thread) {
-                        t.turn = None;
-                        t.last_used = Instant::now();
+                Some(TurnEvent::Completed {
+                    thread,
+                    turn,
+                    error,
+                }) => finish(&thread, turn.as_deref(), error),
+                Some(TurnEvent::Stopped { thread, error }) => {
+                    // Not while a new turn is being started (the idle of the turn
+                    // before it may still be on the way).
+                    let turn = state()
+                        .threads
+                        .get(&thread)
+                        .filter(|t| t.starting == 0 && stopped_ends(t, error.is_some()))
+                        .map(|t| t.turn.clone());
+                    if let Some(turn) = turn {
+                        finish(&thread, turn.as_deref(), error);
                     }
-                    // Nothing asked in the turn can be answered after it.
-                    crate::approvals::clear_owned("codex", Some(&thread));
-                    set_busy(CODEX, &thread, false);
-                    live::apply(CODEX, &thread, live::Ev::End);
-                    let cancelled = run_tracker()
-                        .lock()
-                        .map(|mut g| g.cancelled.remove(&key(CODEX, &thread)))
-                        .ok()
-                        .flatten()
-                        .unwrap_or(false);
-                    if let Some(e) = error
-                        && !cancelled
-                    {
-                        set_error(CODEX, &thread, &e);
+                }
+                Some(TurnEvent::Failed {
+                    thread,
+                    turn,
+                    error,
+                }) => {
+                    // An opened turn still sends `turn/completed`.
+                    let ends = state().threads.get(&thread).is_some_and(|t| {
+                        t.opened.as_deref() != Some(turn.as_str())
+                            && (t.turn.as_deref() == Some(turn.as_str())
+                                || t.starting > 0
+                                || t.unsure)
+                    });
+                    if ends {
+                        finish(&thread, Some(&turn), Some(error));
+                    }
+                }
+                Some(TurnEvent::Closed { thread }) => {
+                    // The next send resumes it.
+                    if state().threads.remove(&thread).is_some() {
+                        crate::approvals::clear_owned("codex", Some(&thread));
+                        set_busy(CODEX, &thread, false);
+                        registry::remove(&key(CODEX, &thread));
+                        live::ended(CODEX, &thread);
                     }
                 }
             },
@@ -687,11 +955,11 @@ async fn read(
         crate::approvals::clear_owned("codex", None);
     }
     for w in pending {
-        let _ = w.tx.send(Err(if reason.is_empty() {
+        let _ = w.tx.send(Err(CallError::Gone(if reason.is_empty() {
             "codex app-server exited".into()
         } else {
             format!("codex app-server exited: {reason}")
-        }));
+        })));
     }
     for t in threads {
         set_busy(CODEX, &t, false);
@@ -710,12 +978,65 @@ async fn read(
     }
 }
 
+/// Whether the thread going idle (or into a system error) ends what runs in it.
+/// Codex reports idle just before an opened turn's `turn/completed` (seen with codex
+/// 0.169): that end, with its error, is left to `turn/completed`, so idle only ends a
+/// turn that never opened or one we lost track of. A system error always ends it.
+fn stopped_ends(t: &Thread, system_error: bool) -> bool {
+    match &t.turn {
+        Some(id) => system_error || t.opened.as_deref() != Some(id.as_str()),
+        None => t.unsure,
+    }
+}
+
+/// The end of a turn (or of whatever runs in `thread`): busy off, the live view
+/// ended, asks dropped, a failure noted; then the next queued message starts.
+fn finish(thread: &str, turn: Option<&str>, error: Option<String>) {
+    let (current, next) = {
+        let mut st = state();
+        match st.threads.get_mut(thread) {
+            Some(t) => {
+                let current = t.settle(turn);
+                (current, current.then(|| t.queued.pop_front()).flatten())
+            }
+            None => (true, None),
+        }
+    };
+    if !current {
+        return;
+    }
+    // Nothing asked in the turn can be answered after it.
+    crate::approvals::clear_owned("codex", Some(thread));
+    set_busy(CODEX, thread, false);
+    live::apply(CODEX, thread, live::Ev::End);
+    let cancelled = run_tracker()
+        .lock()
+        .map(|mut g| g.cancelled.remove(&key(CODEX, thread)))
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    if let Some(e) = error
+        && !cancelled
+    {
+        set_error(CODEX, thread, &e);
+    }
+    if let Some((prompt, choice)) = next {
+        let thread = thread.to_owned();
+        tokio::spawn(async move {
+            let _ops = OPS.read().await;
+            if holds(&thread) {
+                let _ = start_turn(&thread, &prompt, &choice, true).await;
+            }
+        });
+    }
+}
+
 /// Threads held now with no turn and nothing asked, with how long they have idled.
 pub(super) fn idle_threads() -> Vec<(String, Duration)> {
     state()
         .threads
         .iter()
-        .filter(|(id, t)| t.turn.is_none() && !crate::approvals::waiting("codex", id))
+        .filter(|(id, t)| !t.active() && !crate::approvals::waiting("codex", id))
         .map(|(id, t)| (id.clone(), t.last_used.elapsed()))
         .collect()
 }
@@ -726,7 +1047,7 @@ pub(super) async fn compact(thread: &str, auto: bool) -> Result<(), String> {
     let idle = state()
         .threads
         .get(thread)
-        .map(|t| t.turn.is_none())
+        .map(|t| !t.active())
         .ok_or("SeeAgents is not running this thread")?;
     if !idle {
         return Err("the thread is busy".into());
@@ -744,15 +1065,18 @@ pub(super) async fn compact(thread: &str, auto: bool) -> Result<(), String> {
 }
 
 /// Lets go of threads idle past `limit` (no turn running), and of the server once it
-/// has held none for that long.
+/// has held none for that long. Holds `OPS` alone throughout, so a send never
+/// resumes a thread between its removal and its `thread/unsubscribe`, nor starts a
+/// turn on a server about to be closed.
 pub(super) async fn sweep(limit: Duration) {
-    let (idle, stop_server) = {
+    let _ops = OPS.write().await;
+    let idle: Vec<String> = {
         let mut st = state();
         let idle: Vec<String> = st
             .threads
             .iter()
             .filter(|(id, t)| {
-                t.turn.is_none()
+                !t.active()
                     && t.last_used.elapsed() >= limit
                     && !crate::approvals::waiting("codex", id)
             })
@@ -761,13 +1085,7 @@ pub(super) async fn sweep(limit: Duration) {
         for k in &idle {
             st.threads.remove(k);
         }
-        if !st.threads.is_empty() {
-            st.empty_since = None;
-        } else if st.empty_since.is_none() {
-            st.empty_since = Some(Instant::now());
-        }
-        let stop = st.empty_since.is_some_and(|t| t.elapsed() >= limit);
-        (idle, stop)
+        idle
     };
     for t in idle {
         tracing::info!(thread = %t, "letting go of an idle codex thread");
@@ -780,6 +1098,18 @@ pub(super) async fn sweep(limit: Duration) {
         )
         .await;
     }
+    // Decided now, after the unsubscribes, from what holds at this moment.
+    let stop_server = {
+        let mut st = state();
+        if !st.threads.is_empty() {
+            st.empty_since = None;
+        } else if st.empty_since.is_none() {
+            st.empty_since = Some(Instant::now());
+        }
+        st.threads.is_empty()
+            && st.asks.is_empty()
+            && st.empty_since.is_some_and(|t| t.elapsed() >= limit)
+    };
     if stop_server && CONN.lock().await.is_some() {
         tracing::info!("letting go of the idle codex app-server");
         shutdown().await;
@@ -814,10 +1144,7 @@ fn hold(thread: &str) {
         let mut st = state();
         st.threads
             .entry(thread.to_owned())
-            .or_insert(Thread {
-                turn: None,
-                last_used: Instant::now(),
-            })
+            .or_insert_with(Thread::new)
             .last_used = Instant::now();
         st.empty_since = None;
     }
@@ -841,7 +1168,7 @@ fn holds(thread: &str) -> bool {
 async fn resume(thread: &str, cwd: Option<&Path>) -> Result<(), String> {
     let params = open_params(Some(thread), cwd);
     let opened = match request("thread/resume", params.clone(), None, OPEN_TIMEOUT).await {
-        Err(e) if e.contains("is archived") => {
+        Err(CallError::Rpc(e)) if e.contains("is archived") => {
             let _ = request(
                 "thread/unarchive",
                 json!({ "threadId": thread }),
@@ -860,36 +1187,129 @@ async fn resume(thread: &str, cwd: Option<&Path>) -> Result<(), String> {
     }
 }
 
-/// Start a turn, or join the running one with `turn/steer`.
+/// How a message reaches a thread.
+#[derive(Debug, PartialEq)]
+enum Plan {
+    /// Join the running turn.
+    Steer(String),
+    /// Wait for the running turn to end (it runs with another model / effort / tier,
+    /// or messages already wait).
+    Queue,
+    /// A new turn.
+    Start,
+}
+
+/// Steer only a running turn that was not interrupted and runs with what the
+/// message asks for.
+/// Follows Orca (stablyai/orca, MIT): src/main/codex/structured/turns/codex-structured-turn-start.ts
+fn plan(t: &Thread, choice: &Choice) -> Plan {
+    let running = t
+        .turn
+        .clone()
+        .filter(|id| t.aborted.as_deref() != Some(id.as_str()));
+    let busy = running.is_some() || t.starting > 0 || t.unsure;
+    if busy && (!t.queued.is_empty() || choice_differs(choice, &t.applied)) {
+        return Plan::Queue;
+    }
+    match running {
+        Some(id) => Plan::Steer(id),
+        None => Plan::Start,
+    }
+}
+
+/// Start a turn, join the running one with `turn/steer`, or queue the message
+/// behind it.
 async fn turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), String> {
     clear_error(CODEX, thread);
+    let plan = {
+        let mut st = state();
+        match st.threads.get_mut(thread) {
+            None => Plan::Start,
+            Some(t) => {
+                let p = plan(t, choice);
+                match &p {
+                    Plan::Queue => t.queued.push_back((prompt.to_owned(), choice.clone())),
+                    // An interrupted turn still ending is not what runs any more.
+                    Plan::Start if t.turn.is_some() && t.turn == t.aborted => t.turn = None,
+                    _ => {}
+                }
+                p
+            }
+        }
+    };
+    let turn_id = match plan {
+        Plan::Queue => {
+            set_busy(CODEX, thread, true);
+            return Ok(());
+        }
+        Plan::Start => return start_turn(thread, prompt, choice, true).await,
+        Plan::Steer(id) => id,
+    };
     live::sent(CODEX, thread, prompt);
-    let running = state().threads.get(thread).and_then(|t| t.turn.clone());
-    if let Some(turn_id) = running
-        && request(
-            "turn/steer",
-            steer_params(thread, &turn_id, prompt),
-            None,
-            REQUEST_TIMEOUT,
-        )
-        .await
-        .is_ok()
-    {
-        set_busy(CODEX, thread, true);
-        return Ok(());
-    }
-    // The steer missed (that turn just ended): a new turn instead.
-    set_busy(CODEX, thread, true);
     match request(
+        "turn/steer",
+        steer_params(thread, &turn_id, prompt),
+        None,
+        REQUEST_TIMEOUT,
+    )
+    .await
+    {
+        Ok(_) => {
+            set_busy(CODEX, thread, true);
+            Ok(())
+        }
+        // Refused (that turn just ended): a new turn instead.
+        // Follows Orca (stablyai/orca, MIT): src/main/codex/structured/turns/codex-structured-turn-steer.ts
+        Err(CallError::Rpc(_)) => start_turn(thread, prompt, choice, false).await,
+        // No answer: Codex may have taken it, so it is not sent again; the turn's
+        // own notifications settle the thread.
+        Err(CallError::Timeout(e)) => {
+            tracing::warn!(thread, "codex turn/steer unanswered: {e}");
+            if let Some(t) = state().threads.get_mut(thread) {
+                t.unsure = true;
+            }
+            set_busy(CODEX, thread, true);
+            Ok(())
+        }
+        // The server is gone; its reader ended the thread's live view.
+        Err(e @ CallError::Gone(_)) => Err(e.into()),
+    }
+}
+
+/// `turn/start` with the message (`show`: not yet in the live view).
+async fn start_turn(thread: &str, prompt: &str, choice: &Choice, show: bool) -> Result<(), String> {
+    if show {
+        live::sent(CODEX, thread, prompt);
+    }
+    set_busy(CODEX, thread, true);
+    if let Some(t) = state().threads.get_mut(thread) {
+        t.starting += 1;
+    }
+    let r = request(
         "turn/start",
         turn_params(thread, prompt, choice),
         Some(thread),
         REQUEST_TIMEOUT,
     )
-    .await
+    .await;
+    if !matches!(r, Err(CallError::Rpc(_)) | Err(CallError::Gone(_)))
+        && let Some(t) = state().threads.get_mut(thread)
     {
+        merge_choice(&mut t.applied, choice);
+    }
+    match r {
         Ok(_) => Ok(()),
+        // No answer: the turn may be running; its notifications (or the thread
+        // going idle) settle it.
+        Err(CallError::Timeout(e)) => {
+            tracing::warn!(thread, "codex turn/start unanswered: {e}");
+            if let Some(t) = state().threads.get_mut(thread) {
+                t.unsure = true;
+            }
+            Ok(())
+        }
         Err(e) => {
+            let e = String::from(e);
             set_busy(CODEX, thread, false);
             live::ended(CODEX, thread);
             set_error(CODEX, thread, &e);
@@ -915,6 +1335,7 @@ pub async fn send(
     choice: &Choice,
     fork: bool,
 ) -> Result<String, String> {
+    let _ops = OPS.read().await;
     ensure(bin).await?;
     let target = if fork {
         let r = request(
@@ -945,6 +1366,7 @@ pub async fn start(
     prompt: &str,
     choice: &Choice,
 ) -> Result<String, String> {
+    let _ops = OPS.read().await;
     ensure(bin).await?;
     let mut params = open_params(None, Some(cwd));
     if let Some(m) = &choice.model {
@@ -959,7 +1381,8 @@ pub async fn start(
     Ok(id)
 }
 
-/// Interrupt the turn running in an owned thread. `false` when nothing of ours runs.
+/// Interrupt the turn running in an owned thread. `false` when nothing of ours runs
+/// or Codex refused (the error is noted on the thread).
 pub async fn stop(thread: &str) -> bool {
     let Some(turn_id) = state().threads.get(thread).and_then(|t| t.turn.clone()) else {
         return false;
@@ -967,15 +1390,36 @@ pub async fn stop(thread: &str) -> bool {
     if let Ok(mut g) = run_tracker().lock() {
         g.cancelled.insert(key(CODEX, thread), true);
     }
-    set_busy(CODEX, thread, false);
-    request(
+    match request(
         "turn/interrupt",
         json!({ "threadId": thread, "turnId": turn_id }),
         None,
         REQUEST_TIMEOUT,
     )
     .await
-    .is_ok()
+    {
+        Ok(_) => {
+            // Acknowledged: the turn takes no steer while its end is on the way, so
+            // a message sent now starts a new turn.
+            // Follows Orca (stablyai/orca, MIT): src/main/codex/structured/turns/codex-structured-turn-cancellation.ts
+            if let Some(t) = state().threads.get_mut(thread)
+                && t.turn.as_deref() == Some(turn_id.as_str())
+            {
+                t.aborted = Some(turn_id);
+            }
+            set_busy(CODEX, thread, false);
+            true
+        }
+        Err(e) => {
+            if let Ok(mut g) = run_tracker().lock() {
+                g.cancelled.remove(&key(CODEX, thread));
+            }
+            let e = String::from(e);
+            tracing::warn!(thread, "codex turn/interrupt failed: {e}");
+            set_error(CODEX, thread, &format!("Could not stop the turn: {e}"));
+            false
+        }
+    }
 }
 
 /// End the shared server (cap, or nothing held for a long while).
@@ -983,10 +1427,44 @@ pub async fn shutdown() {
     close().await;
 }
 
+/// Close the shared server only when nothing would be cut off: no send or sweep in
+/// progress, the server done with its handshake, no turn running or starting in any
+/// thread, no message queued and nothing asked. Returns whether it closed.
+pub(super) async fn close_if_idle() -> bool {
+    let Ok(_ops) = OPS.try_write() else {
+        return false;
+    };
+    // `ensure` holds the connection lock until `initialize` is answered.
+    let Ok(mut conn) = CONN.try_lock() else {
+        return false;
+    };
+    if conn.is_none() {
+        return false;
+    }
+    let busy = {
+        let st = state();
+        !st.asks.is_empty()
+            || st
+                .threads
+                .iter()
+                .any(|(id, t)| t.active() || crate::approvals::waiting("codex", id))
+    };
+    if busy {
+        return false;
+    }
+    let taken = conn.take();
+    drop(conn);
+    forget(taken).await.is_some()
+}
+
 /// Forget the shared server and its threads and SIGTERM it (the app-server's own
 /// way to stop). Returns its pid to wait for.
 pub(super) async fn close() -> Option<u32> {
     let conn = CONN.lock().await.take();
+    forget(conn).await
+}
+
+async fn forget(conn: Option<Conn>) -> Option<u32> {
     let threads: Vec<String> = {
         let mut st = state();
         st.generation += 1;
@@ -1227,6 +1705,7 @@ mod tests {
             ),
             Some(TurnEvent::Completed {
                 thread: "t".into(),
+                turn: Some("u".into()),
                 error: None
             })
         );
@@ -1237,6 +1716,7 @@ mod tests {
             ),
             Some(TurnEvent::Completed {
                 thread: "t".into(),
+                turn: Some("u".into()),
                 error: Some("limit".into())
             })
         );
@@ -1244,5 +1724,227 @@ mod tests {
             turn_event("item/started", &json!({ "threadId": "t" })),
             None
         );
+    }
+
+    #[test]
+    fn mcp_tool_call_elicitations_become_approvals() {
+        use crate::approvals::{Decision, Reply};
+        let p = json!({ "threadId": "t1", "turnId": "u", "serverName": "github",
+            "mode": "form", "message": "Allow the github MCP server to run tool \"create_issue\"?",
+            "requestedSchema": { "type": "object", "properties": {} },
+            "_meta": { "codex_approval_kind": "mcp_tool_call", "persist": ["session"] } });
+        let ask = codex_ask("mcpServer/elicitation/request", &p, None).unwrap();
+        assert_eq!(ask.kind, AskKind::McpTool);
+        assert_eq!(ask.thread, "t1");
+        assert!(ask.detail.contains("create_issue") && ask.detail.contains("github"));
+        let allow = Reply {
+            decision: Decision::Allow,
+            answers: None,
+        };
+        let deny = Reply {
+            decision: Decision::Deny,
+            answers: None,
+        };
+        assert_eq!(
+            codex_reply(&ask.kind, &allow),
+            json!({ "action": "accept", "content": null, "_meta": null })
+        );
+        assert_eq!(
+            codex_reply(&ask.kind, &deny),
+            json!({ "action": "cancel", "content": null,
+                "_meta": { "codex_approval_cancellation_reason": "user" } })
+        );
+        // No schema at all is still an approval.
+        let mut bare = p.clone();
+        bare.as_object_mut().unwrap().remove("requestedSchema");
+        bare.as_object_mut().unwrap().remove("mode");
+        assert!(mcp_tool_approval(&bare));
+        // No turn, a real form, another mode or another kind: the safe decline.
+        let mut no_turn = p.clone();
+        no_turn["turnId"] = Value::Null;
+        let mut form = p.clone();
+        form["requestedSchema"]["properties"] = json!({ "name": { "type": "string" } });
+        let mut url = p.clone();
+        url["mode"] = json!("url");
+        let mut other = p.clone();
+        other["_meta"]["codex_approval_kind"] = json!("something");
+        for q in [no_turn, form, url, other] {
+            assert!(codex_ask("mcpServer/elicitation/request", &q, None).is_none());
+            let (r, _) = answer("mcpServer/elicitation/request", &q);
+            assert_eq!(r.unwrap()["action"], "decline");
+        }
+    }
+
+    #[test]
+    fn thread_ends_are_recognised() {
+        let idle = json!({ "threadId": "t", "status": { "type": "idle" } });
+        assert_eq!(
+            turn_event("thread/status/changed", &idle),
+            Some(TurnEvent::Stopped {
+                thread: "t".into(),
+                error: None
+            })
+        );
+        let broken = json!({ "threadId": "t", "status": { "type": "systemError" } });
+        assert!(matches!(
+            turn_event("thread/status/changed", &broken),
+            Some(TurnEvent::Stopped { error: Some(_), .. })
+        ));
+        for status in [
+            json!({ "type": "active", "activeFlags": [] }),
+            json!({ "type": "notLoaded" }),
+        ] {
+            let p = json!({ "threadId": "t", "status": status });
+            assert_eq!(turn_event("thread/status/changed", &p), None);
+        }
+        let err = |retry: bool| {
+            json!({ "threadId": "t", "turnId": "u", "willRetry": retry,
+                "error": { "message": "usage limit reached" } })
+        };
+        assert_eq!(
+            turn_event("error", &err(false)),
+            Some(TurnEvent::Failed {
+                thread: "t".into(),
+                turn: "u".into(),
+                error: "usage limit reached".into()
+            })
+        );
+        assert_eq!(turn_event("error", &err(true)), None);
+        assert_eq!(
+            turn_event("thread/closed", &json!({ "threadId": "t" })),
+            Some(TurnEvent::Closed { thread: "t".into() })
+        );
+        assert_eq!(
+            turn_event(
+                "turn/completed",
+                &json!({ "threadId": "t", "turn": { "id": "u", "status": "interrupted" } })
+            ),
+            Some(TurnEvent::Completed {
+                thread: "t".into(),
+                turn: Some("u".into()),
+                error: None
+            })
+        );
+    }
+
+    #[test]
+    fn idle_ends_only_turns_without_their_own_end() {
+        let mut t = Thread::new();
+        assert!(!stopped_ends(&t, false), "nothing runs");
+        t.unsure = true;
+        assert!(stopped_ends(&t, false), "a turn/start went unanswered");
+        t.unsure = false;
+        t.running("u");
+        assert!(
+            stopped_ends(&t, false),
+            "never opened: no turn/completed comes"
+        );
+        t.opened = Some("u".into());
+        assert!(
+            !stopped_ends(&t, false),
+            "turn/completed follows with its error"
+        );
+        assert!(stopped_ends(&t, true));
+    }
+
+    #[test]
+    fn turn_ends_settle_once_and_late_replies_are_ignored() {
+        let mut t = Thread::new();
+        t.running("u1");
+        assert!(t.settle(Some("u1")));
+        assert_eq!(t.turn, None);
+        // A second end of the same turn (error, then turn/completed) changes nothing.
+        t.running("u2");
+        assert!(!t.settle(Some("u1")));
+        assert_eq!(t.turn.as_deref(), Some("u2"));
+        assert!(t.settle(Some("u2")));
+        // A turn/start reply read after its turn ended does not mark it running.
+        t.running("u2");
+        assert_eq!(t.turn, None);
+        // The memory stays bounded.
+        for i in 0..40 {
+            t.settle(Some(&format!("x{i}")));
+        }
+        assert_eq!(t.ended.len(), ENDED_KEPT);
+    }
+
+    #[test]
+    fn interrupted_turns_are_not_steered() {
+        let mut t = Thread::new();
+        t.running("u1");
+        assert_eq!(plan(&t, &Choice::default()), Plan::Steer("u1".into()));
+        t.aborted = Some("u1".into());
+        assert_eq!(plan(&t, &Choice::default()), Plan::Start);
+        // The new turn is being started when the interrupted one ends: that end
+        // leaves the new turn alone.
+        t.turn = None;
+        t.starting = 1;
+        assert!(!t.settle(Some("u1")));
+        assert_eq!(t.aborted, None);
+        t.starting = 0;
+        t.running("u2");
+        assert!(t.settle(Some("u2")));
+        // Or it ends after the new turn's reply.
+        let mut t = Thread::new();
+        t.running("u1");
+        t.aborted = Some("u1".into());
+        t.turn = None;
+        t.running("u2");
+        assert!(!t.settle(Some("u1")));
+        assert_eq!(t.turn.as_deref(), Some("u2"));
+    }
+
+    #[test]
+    fn a_changed_choice_waits_for_a_new_turn() {
+        let mut t = Thread::new();
+        merge_choice(
+            &mut t.applied,
+            &Choice {
+                model: Some("gpt-5.5".into()),
+                effort: Some("high".into()),
+                service_tier: None,
+            },
+        );
+        t.running("u1");
+        let same = Choice {
+            model: Some("gpt-5.5".into()),
+            ..Choice::default()
+        };
+        assert_eq!(plan(&t, &same), Plan::Steer("u1".into()));
+        assert_eq!(plan(&t, &Choice::default()), Plan::Steer("u1".into()));
+        let other = Choice {
+            effort: Some("low".into()),
+            ..Choice::default()
+        };
+        assert!(choice_differs(&other, &t.applied));
+        assert_eq!(plan(&t, &other), Plan::Queue);
+        let fast = Choice {
+            service_tier: Some("priority".into()),
+            ..Choice::default()
+        };
+        assert_eq!(plan(&t, &fast), Plan::Queue);
+        // Once something waits, later messages wait behind it.
+        t.queued.push_back(("x".into(), other.clone()));
+        assert_eq!(plan(&t, &same), Plan::Queue);
+        assert!(t.active());
+        // Nothing running: a new turn whatever the choice.
+        let mut idle = Thread::new();
+        idle.applied = t.applied.clone();
+        assert_eq!(plan(&idle, &other), Plan::Start);
+        merge_choice(&mut idle.applied, &other);
+        assert_eq!(idle.applied.model.as_deref(), Some("gpt-5.5"));
+        assert_eq!(idle.applied.effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn call_errors_keep_their_message() {
+        assert_eq!(String::from(CallError::Rpc("no".into())), "no");
+        assert_eq!(
+            String::from(CallError::Timeout(
+                "codex app-server turn/start timed out".into()
+            )),
+            "codex app-server turn/start timed out"
+        );
+        assert_eq!(String::from(CallError::Gone("gone".into())), "gone");
     }
 }

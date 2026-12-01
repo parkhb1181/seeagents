@@ -52,6 +52,7 @@ const WAKE_QUIET: Duration = Duration::from_secs(4);
 /// agy's JSON-RPC code for "sign in first" (ACP `auth_required`).
 /// Follows Orca (stablyai/orca, MIT): src/main/acp/protocol/acp-session-setup.ts
 const AUTH_REQUIRED: i64 = -32000;
+const UNSENT: &str = "Antigravity stopped before this message was sent; send it again.";
 const SIGN_IN: &str = "Sign in to Antigravity (run agy once) and try again";
 /// agy lost the model key of a conversation; it cannot go on.
 /// Follows Orca (stablyai/orca, MIT): src/main/acp/acp-dialects/antigravity-executor-error.ts
@@ -90,10 +91,29 @@ fn error_line(id: &Value, code: i64, message: &str) -> String {
 }
 
 #[derive(Debug, PartialEq)]
+enum CallError {
+    AuthRequired(String),
+    Disconnected(String),
+    Other(String),
+}
+
+impl CallError {
+    fn message(self) -> String {
+        match self {
+            Self::AuthRequired(detail) => format!("{SIGN_IN} ({detail})"),
+            Self::Disconnected(message) | Self::Other(message) => message,
+        }
+    }
+}
+
+type CallResult = Result<Value, CallError>;
+type PendingCalls = HashMap<u64, oneshot::Sender<CallResult>>;
+
+#[derive(Debug, PartialEq)]
 enum Frame {
     Response {
         id: u64,
-        result: Result<Value, String>,
+        result: CallResult,
     },
     Request {
         id: Value,
@@ -148,9 +168,9 @@ fn classify(raw: &str) -> Frame {
             };
             let result = match v.get("error") {
                 Some(e) if e.get("code").and_then(Value::as_i64) == Some(AUTH_REQUIRED) => {
-                    Err(format!("{SIGN_IN} ({})", error_text(e)))
+                    Err(CallError::AuthRequired(error_text(e)))
                 }
-                Some(e) => Err(error_text(e)),
+                Some(e) => Err(CallError::Other(error_text(e))),
                 None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
             };
             Frame::Response { id, result }
@@ -792,7 +812,7 @@ fn reply_for(kind: &AskKind, reply: &Reply) -> Value {
                         None => {}
                     }
                 }
-                if f.choices.is_empty() {
+                if f.choices.is_empty() && f.other_key.is_none() {
                     content.insert(f.key.clone(), json!(picked));
                     continue;
                 }
@@ -824,7 +844,8 @@ fn reply_for(kind: &AskKind, reply: &Reply) -> Value {
 struct Peer {
     tx: mpsc::UnboundedSender<String>,
     next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
+    /// Taken at EOF, so calls made after the last response cannot wait forever.
+    pending: Mutex<Option<PendingCalls>>,
     /// Agy request id (JSON text) → (approval id, request id, kind), while it waits.
     asks: Mutex<HashMap<String, (String, Value, AskKind)>>,
     /// `session/load` replays the history: none of it is shown live.
@@ -842,6 +863,13 @@ struct Peer {
     wake: Mutex<Wake>,
     /// `configOptions` of the open session (`session/new`, `session/load`, updates).
     options: Mutex<Vec<Value>>,
+    /// Held by Stop while it bumps the epoch and writes `session/cancel`, and by the
+    /// turn driver while it checks the epoch and writes `session/prompt`: a message
+    /// Stop dropped never reaches agy after the cancel.
+    gate: Mutex<()>,
+    /// Why the driver gave up on the conversation (a lost session, unsent messages):
+    /// kept over the exit status, which says less.
+    fatal: Mutex<Option<String>>,
 }
 
 /// agy goes on after `end_turn` (commands past their wait, subagents, schedules) and
@@ -863,40 +891,74 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Peer {
-    async fn call(
+    fn is_closed(&self) -> bool {
+        lock(&self.pending).is_none()
+    }
+
+    fn take_call(&self, id: u64) -> Option<oneshot::Sender<CallResult>> {
+        lock(&self.pending).as_mut()?.remove(&id)
+    }
+
+    fn disconnected(&self) -> CallError {
+        let tail = lock(&self.tail);
+        CallError::Disconnected(if tail.is_empty() {
+            "agy acp exited".into()
+        } else {
+            format!("agy acp exited: {tail}")
+        })
+    }
+
+    /// The connection is gone: every waiting call fails now and none can be made.
+    fn close(&self) {
+        lock(&self.pending).take();
+    }
+
+    /// Write a request (no await, so it can run under `gate`); its reply comes on
+    /// the returned receiver.
+    fn request(
         &self,
         method: &str,
-        params: Value,
-        timeout: Option<Duration>,
-    ) -> Result<Value, String> {
+        params: &Value,
+    ) -> Result<(u64, oneshot::Receiver<CallResult>), CallError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (wtx, wrx) = oneshot::channel();
-        lock(&self.pending).insert(id, wtx);
+        lock(&self.pending)
+            .as_mut()
+            .ok_or_else(|| self.disconnected())?
+            .insert(id, wtx);
         if method == "session/prompt" {
             self.prompt.store(id, Ordering::SeqCst);
         }
-        if self.tx.send(request_line(id, method, &params)).is_err() {
-            lock(&self.pending).remove(&id);
-            return Err("agy acp is not running".into());
+        if self.tx.send(request_line(id, method, params)).is_err() {
+            self.take_call(id);
+            return Err(self.disconnected());
         }
+        Ok((id, wrx))
+    }
+
+    async fn call(&self, method: &str, params: Value, timeout: Option<Duration>) -> CallResult {
+        let (id, wrx) = self.request(method, &params)?;
+        self.reply(method, id, wrx, timeout).await
+    }
+
+    async fn reply(
+        &self,
+        method: &str,
+        id: u64,
+        wrx: oneshot::Receiver<CallResult>,
+        timeout: Option<Duration>,
+    ) -> CallResult {
         let got = match timeout {
             Some(t) => match tokio::time::timeout(t, wrx).await {
                 Ok(r) => r,
                 Err(_) => {
-                    lock(&self.pending).remove(&id);
-                    return Err(format!("agy acp {method} timed out"));
+                    self.take_call(id);
+                    return Err(CallError::Other(format!("agy acp {method} timed out")));
                 }
             },
             None => wrx.await,
         };
-        got.unwrap_or_else(|_| {
-            let tail = lock(&self.tail).clone();
-            Err(if tail.is_empty() {
-                "agy acp exited".into()
-            } else {
-                format!("agy acp exited: {tail}")
-            })
-        })
+        got.unwrap_or_else(|_| Err(self.disconnected()))
     }
 
     /// Answer every waiting ask `cancelled` and take it off the list.
@@ -916,17 +978,18 @@ impl Peer {
 
 /// An update arrived with no prompt open: agy works on its own. The session is busy
 /// (not let go by the cap or the sweep) until it has been quiet for `WAKE_QUIET`.
-fn wake(peer: &Arc<Peer>, id: &str) {
+/// Returns false for updates trailing Stop, which would reopen the live turn.
+fn wake(peer: &Arc<Peer>, id: &str) -> bool {
     let first = {
         let mut w = lock(&peer.wake);
         if w.stopped.is_some_and(|t| t.elapsed() < CANCEL_GRACE) {
-            return;
+            return false;
         }
         w.last = Some(Instant::now());
         !std::mem::replace(&mut w.active, true)
     };
     if !first {
-        return;
+        return true;
     }
     set_busy(AGY, id, true);
     registry::touch(&key(AGY, id));
@@ -961,6 +1024,7 @@ fn wake(peer: &Arc<Peer>, id: &str) {
             set_busy(AGY, &id, false);
         }
     });
+    true
 }
 
 /// Read one line (lossy UTF-8, so a stray byte never ends the reader); `None` at the end.
@@ -1047,19 +1111,11 @@ async fn spawn(bin: &Path, cwd: &Path) -> Result<(Arc<Peer>, u32, String), Strin
     rec.key = pending_key(&token);
     registry::put(rec);
 
-    // One writer, so requests and replies from any task never interleave.
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    tokio::spawn(async move {
-        while let Some(l) = rx.recv().await {
-            if stdin.write_all(l.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
-                break;
-            }
-        }
-    });
     let peer = Arc::new(Peer {
         tx,
         next_id: AtomicU64::new(0),
-        pending: Mutex::new(HashMap::new()),
+        pending: Mutex::new(Some(HashMap::new())),
         asks: Mutex::new(HashMap::new()),
         replaying: AtomicBool::new(false),
         session: Mutex::new(None),
@@ -1069,6 +1125,22 @@ async fn spawn(bin: &Path, cwd: &Path) -> Result<(Arc<Peer>, u32, String), Strin
         turns: Arc::new(AtomicUsize::new(0)),
         wake: Mutex::new(Wake::default()),
         options: Mutex::new(Vec::new()),
+        gate: Mutex::new(()),
+        fatal: Mutex::new(None),
+    });
+    // One writer, so requests and replies from any task never interleave.
+    let to = Arc::downgrade(&peer);
+    tokio::spawn(async move {
+        while let Some(l) = rx.recv().await {
+            if stdin.write_all(l.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                // A request that never got written is never answered, even while
+                // stdout stays open: fail it (and every later one) now.
+                if let Some(peer) = to.upgrade() {
+                    peer.close();
+                }
+                break;
+            }
+        }
     });
     if let Some(err) = stderr {
         let peer = peer.clone();
@@ -1087,7 +1159,10 @@ async fn spawn(bin: &Path, cwd: &Path) -> Result<(Arc<Peer>, u32, String), Strin
         .await
     {
         terminate(pid).await;
-        return Err(format!("{UNAVAILABLE}did not start: {e}"));
+        return Err(match e {
+            CallError::AuthRequired(_) => e.message(),
+            other => format!("{UNAVAILABLE}did not start: {}", other.message()),
+        });
     }
     Ok((peer, pid, token))
 }
@@ -1108,7 +1183,7 @@ async fn read(
                 let _ = peer
                     .prompt
                     .compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
-                if let Some(w) = lock(&peer.pending).remove(&id) {
+                if let Some(w) = peer.take_call(id) {
                     let _ = w.send(result);
                 }
             }
@@ -1155,8 +1230,8 @@ async fn read(
                 {
                     *lock(&peer.options) = o.clone();
                 }
-                if peer.prompt.load(Ordering::SeqCst) == 0 && is_work(update) {
-                    wake(&peer, id);
+                if peer.prompt.load(Ordering::SeqCst) == 0 && is_work(update) && !wake(&peer, id) {
+                    continue;
                 }
                 if update.get("sessionUpdate").and_then(Value::as_str)
                     == Some("agent_message_chunk")
@@ -1175,39 +1250,37 @@ async fn read(
         }
     }
     // The process is gone: nothing it was asked can be answered any more.
-    let waiting: Vec<_> = lock(&peer.pending).drain().map(|(_, w)| w).collect();
-    let tail = lock(&peer.tail).clone();
-    for w in waiting {
-        let _ = w.send(Err(if tail.is_empty() {
-            "agy acp exited".into()
-        } else {
-            format!("agy acp exited: {tail}")
-        }));
-    }
+    peer.close();
     let asks: Vec<String> = lock(&peer.asks).drain().map(|(_, a)| a.0).collect();
     for a in asks {
         crate::approvals::close_owned(&a);
     }
     let status = child.wait().await;
-    let session = lock(&peer.session).clone();
-    let Some(id) = session else {
-        registry::remove(&pending_key(&token));
+    registry::remove(&pending_key(&token));
+    let Some(id) = lock(&peer.session).clone() else {
         return;
     };
+    let k = key(AGY, &id);
+    let mut owned = OWNED.lock().await;
+    // A losing concurrent load can exit after another process takes over.
+    if owned.get(&k).is_some_and(|run| run.pid != pid) {
+        return;
+    }
+    owned.remove(&k);
     live::ended(AGY, &id);
     crate::approvals::clear_owned("antigravity", Some(&id));
-    forget(&id, pid).await;
+    let tail = lock(&peer.tail).clone();
     let failed = status.as_ref().is_ok_and(|s| !s.success()) && !tail.is_empty();
-    registry::exited(&key(AGY, &id), pid, failed.then(|| tail.clone()));
-    if let Ok(mut g) = run_tracker().lock() {
-        g.running.insert(key(AGY, &id), false);
-        if g.pids.get(&key(AGY, &id)) == Some(&pid) {
-            g.pids.remove(&key(AGY, &id));
-        }
-        let cancelled = g.cancelled.remove(&key(AGY, &id)).unwrap_or(false);
-        if !cancelled && failed {
-            g.last_error.insert(key(AGY, &id), tail);
-        }
+    let mut tracker = lock(run_tracker());
+    tracker.running.insert(k.clone(), false);
+    tracker.pids.remove(&k);
+    let cancelled = tracker.cancelled.remove(&k).unwrap_or(false);
+    // The turn driver may already have said why the conversation ended (a lost
+    // session, messages to resend): that stays over the exit status.
+    let error = lock(&peer.fatal).clone().or(failed.then_some(tail));
+    registry::exited(&k, pid, error.clone());
+    if !cancelled && let Some(error) = error {
+        tracker.last_error.insert(k, error);
     }
 }
 
@@ -1226,6 +1299,8 @@ fn list_ask(peer: &Arc<Peer>, id: Value, ask: AgyAsk, params: &Value) {
         });
     let answer_to = Arc::downgrade(peer);
     let (rpc, kind, slot) = (id.clone(), ask.kind.clone(), wire.clone());
+    // An answer or Stop can arrive as soon as open_owned publishes the card.
+    let mut asks = lock(&peer.asks);
     let approval = crate::approvals::open_owned(
         crate::approvals::Ask {
             provider: "antigravity",
@@ -1249,7 +1324,7 @@ fn list_ask(peer: &Arc<Peer>, id: Value, ask: AgyAsk, params: &Value) {
                 .is_ok()
         }),
     );
-    lock(&peer.asks).insert(wire, (approval, id, ask.kind));
+    asks.insert(wire, (approval, id, ask.kind));
 }
 
 /// Open a conversation in a new process: `session/load` for `resume`, else
@@ -1273,10 +1348,12 @@ async fn open(
                 .await;
             peer.replaying.store(false, Ordering::SeqCst);
             r.map(|r| (id.to_owned(), config_options(&r)))
+                .map_err(CallError::message)
         }
         None => peer
             .call("session/new", session_params(None, cwd), Some(OPEN_TIMEOUT))
             .await
+            .map_err(CallError::message)
             .and_then(|r| {
                 s(&r, "sessionId")
                     .filter(|i| crate::sessions::is_session_id(i))
@@ -1356,6 +1433,7 @@ async fn apply_choice(peer: &Peer, id: &str, choice: &Choice) -> Option<String> 
                 }
             }
             Err(e) => {
+                let e = e.message();
                 tracing::warn!(error = %e, "agy acp did not take a model choice");
                 notes.push(format!(
                     "Antigravity did not take {} {}: {e}",
@@ -1378,20 +1456,33 @@ async fn drive(
     (epoch, current): (Arc<AtomicU64>, Arc<AtomicU64>),
 ) {
     while let Some(q) = prompts.recv().await {
-        if q.epoch < epoch.load(Ordering::SeqCst) {
+        let sent = {
+            // Under the gate, Stop either drops this message here or cancels it
+            // after it was written: never cancel first and prompt after.
+            let _gate = lock(&peer.gate);
+            if q.epoch < epoch.load(Ordering::SeqCst) {
+                None
+            } else {
+                // The turn takes over from work agy was doing on its own.
+                *lock(&peer.wake) = Wake::default();
+                *lock(&peer.notice) = None;
+                current.store(q.epoch + 1, Ordering::SeqCst);
+                Some(peer.request("session/prompt", &prompt_params(&id, &q.text)))
+            }
+        };
+        let Some(sent) = sent else {
             // Stopped before it began.
             finish_turn(&peer, &id, &turns, None);
             continue;
-        }
-        // The turn takes over from work agy was doing on its own.
-        lock(&peer.wake).active = false;
+        };
         set_busy(AGY, &id, true);
         registry::touch(&key(AGY, &id));
-        *lock(&peer.notice) = None;
-        current.store(q.epoch + 1, Ordering::SeqCst);
-        let result = peer
-            .call("session/prompt", prompt_params(&id, &q.text), None)
-            .await;
+        let result = match sent {
+            Ok((rpc, wrx)) => peer.reply("session/prompt", rpc, wrx, None).await,
+            Err(e) => Err(e),
+        };
+        let disconnected = matches!(result, Err(CallError::Disconnected(_)));
+        let result = result.map_err(CallError::message);
         peer.prompt.store(0, Ordering::SeqCst);
         current.store(0, Ordering::SeqCst);
         let notice = lock(&peer.notice).take();
@@ -1400,25 +1491,24 @@ async fn drive(
         let lost = result.as_ref().err().is_some_and(|e| session_lost(e))
             || notice.as_deref().is_some_and(notice_lost);
         let failure = turn_failure(&result).or(notice).map(shown_failure);
-        finish_turn(&peer, &id, &turns, failure);
-        if lost
-            || result
-                .as_ref()
-                .err()
-                .is_some_and(|e| e.starts_with("agy acp exited"))
-        {
+        finish_turn(&peer, &id, &turns, failure.clone());
+        if lost || disconnected || peer.is_closed() {
+            // Messages still queued behind it never reach Antigravity: say so,
+            // after (not instead of) what ended a lost conversation.
+            let ended = failure.filter(|_| lost);
+            let unsent = match &ended {
+                Some(f) => format!("{f}\n{UNSENT}"),
+                None => UNSENT.to_owned(),
+            };
+            prompts.close();
+            let mut dropped = false;
+            while prompts.try_recv().is_ok() {
+                dropped = true;
+                finish_turn(&peer, &id, &turns, Some(unsent.clone()));
+            }
+            *lock(&peer.fatal) = if dropped { Some(unsent) } else { ended };
             if lost {
                 terminate(pid).await;
-            }
-            // Messages still queued behind it never reach Antigravity: say so.
-            prompts.close();
-            while prompts.try_recv().is_ok() {
-                finish_turn(
-                    &peer,
-                    &id,
-                    &turns,
-                    Some("Antigravity stopped before this message was sent; send it again.".into()),
-                );
             }
             break;
         }
@@ -1469,7 +1559,11 @@ fn register(owned: &mut HashMap<String, Session>, id: &str, run: Session) {
 }
 
 /// Queue a message in a held conversation.
-fn queue(run: &mut Session, id: &str, prompt: &str) -> Result<(), String> {
+/// `epoch`: read when the message was sent, so a Stop since then drops it.
+fn queue(run: &mut Session, id: &str, prompt: &str, epoch: u64) -> Result<(), String> {
+    if run.peer.is_closed() {
+        return Err(run.peer.disconnected().message());
+    }
     clear_error(AGY, id);
     // A model choice agy did not take stays visible.
     if let Some(n) = run.note.take() {
@@ -1483,7 +1577,7 @@ fn queue(run: &mut Session, id: &str, prompt: &str) -> Result<(), String> {
     run.prompts
         .send(Queued {
             text: prompt.to_owned(),
-            epoch: run.epoch.load(Ordering::SeqCst),
+            epoch,
         })
         .map_err(|_| {
             run.turns.fetch_sub(1, Ordering::SeqCst);
@@ -1521,21 +1615,31 @@ pub async fn send(
         let change = {
             let mut owned = OWNED.lock().await;
             match owned.get_mut(&key(AGY, id)).filter(|r| alive(r)) {
-                Some(run) if run.choice == *choice => return queue(run, id, prompt),
-                Some(run) => Some(run.peer.clone()),
+                Some(run) if run.choice == *choice => {
+                    let epoch = run.epoch.load(Ordering::SeqCst);
+                    return queue(run, id, prompt, epoch);
+                }
+                Some(run) => Some((run.peer.clone(), run.epoch.load(Ordering::SeqCst))),
                 None => {
                     owned.remove(&key(AGY, id));
                     None
                 }
             }
         };
-        if let Some(peer) = change {
+        if let Some((peer, epoch)) = change {
             let note = apply_choice(&peer, id, choice).await;
             let mut owned = OWNED.lock().await;
-            if let Some(run) = owned.get_mut(&key(AGY, id)).filter(|r| alive(r)) {
-                run.choice = choice.clone();
+            if let Some(run) = owned
+                .get_mut(&key(AGY, id))
+                .filter(|r| alive(r) && Arc::ptr_eq(&r.peer, &peer))
+            {
+                // A choice agy refused is not remembered as applied: the next
+                // message with it asks again.
+                if note.is_none() {
+                    run.choice = choice.clone();
+                }
                 run.note = note;
-                return queue(run, id, prompt);
+                return queue(run, id, prompt, epoch);
             }
         }
     }
@@ -1548,9 +1652,10 @@ pub async fn send(
         let pid = run.pid;
         drop(run);
         terminate(pid).await;
-        return queue(other, id, prompt);
+        let epoch = other.epoch.load(Ordering::SeqCst);
+        return queue(other, id, prompt, epoch);
     }
-    queue(&mut run, &opened, prompt)?;
+    queue(&mut run, &opened, prompt, 0)?;
     register(&mut owned, &opened, run);
     Ok(())
 }
@@ -1565,7 +1670,7 @@ pub async fn start(
     super::make_room(None).await?;
     let (id, mut run) = open(bin, cwd, None, choice).await?;
     let mut owned = OWNED.lock().await;
-    queue(&mut run, &id, prompt)?;
+    queue(&mut run, &id, prompt, 0)?;
     register(&mut owned, &id, run);
     Ok(id)
 }
@@ -1595,6 +1700,9 @@ pub async fn stop(id: &str) -> bool {
         w.stopped = Some(Instant::now());
         std::mem::replace(&mut w.active, false)
     };
+    // Messages sent before Stop are dropped, also one still setting its model.
+    let _gate = lock(&run.peer.gate);
+    let stopped = run.epoch.fetch_add(1, Ordering::SeqCst) + 1;
     if run.turns.load(Ordering::SeqCst) == 0 {
         // No message of ours runs, but agy may still be at work: cancel it anyway.
         run.peer.cancel_asks();
@@ -1613,7 +1721,6 @@ pub async fn stop(id: &str) -> bool {
         g.cancelled.insert(key(AGY, id), true);
         g.running.insert(key(AGY, id), false);
     }
-    let stopped = run.epoch.fetch_add(1, Ordering::SeqCst) + 1;
     run.peer.cancel_asks();
     crate::approvals::clear_owned("antigravity", Some(id));
     let _ = run.peer.tx.send(notification_line(
@@ -1676,14 +1783,6 @@ pub(super) async fn sweep(limit: Duration) {
     }
 }
 
-/// Drop the conversation's entry unless a newer process took its place.
-async fn forget(id: &str, pid: u32) {
-    let mut owned = OWNED.lock().await;
-    if owned.get(&key(AGY, id)).is_some_and(|r| r.pid == pid) {
-        owned.remove(&key(AGY, id));
-    }
-}
-
 /// App shutdown: cancel running turns and SIGTERM every process. Returns the pids
 /// to wait for (unnamed ones are in the registry; `stream::close_all` lists those).
 pub(super) async fn close_all() -> Vec<u32> {
@@ -1708,6 +1807,17 @@ pub(super) async fn close_all() -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    mod fake;
+    #[cfg(unix)]
+    use fake::{FakeAgy, wait_until};
+    #[cfg(unix)]
+    mod asks;
+    #[cfg(unix)]
+    mod errors;
+    #[cfg(unix)]
+    mod stop;
 
     // Captured from `agy acp` 1.5.20.
     const PERMISSION: &str = r#"{"jsonrpc":"2.0","method":"session/request_permission","params":{"sessionId":"d8d1042e-1624-459f-b69c-addd7630ac0e","toolCall":{"sessionUpdate":"tool_call","toolCallId":"call_10439073753300675262","name":"run_command","args":{"CommandLine":"touch /tmp/x/outside-denied.txt","WaitMsBeforeAsync":5000,"toolSummary":"Touch file outside workspace"},"status":"pending","kind":"execute","title":"touch /tmp/x/outside-denied.txt","rawInput":{"CommandLine":"touch /tmp/x/outside-denied.txt","WaitMsBeforeAsync":5000,"toolSummary":"Touch file outside workspace"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]},"id":"1"}"#;
@@ -1784,7 +1894,9 @@ mod tests {
             err,
             Frame::Response {
                 id: 4,
-                result: Err("Internal error: Session not found: abc".into())
+                result: Err(CallError::Other(
+                    "Internal error: Session not found: abc".into()
+                ))
             }
         );
         assert!(session_lost("Internal error: Session not found: abc"));
@@ -1846,7 +1958,7 @@ mod tests {
         ) else {
             panic!()
         };
-        let e = result.unwrap_err();
+        let e = result.unwrap_err().message();
         assert!(e.starts_with(SIGN_IN), "{e}");
         assert!(!unavailable(&e));
     }
@@ -2131,7 +2243,7 @@ mod tests {
         let Frame::Response { result, .. } = classify(DONE) else {
             panic!()
         };
-        assert_eq!(turn_failure(&result), None);
+        assert_eq!(turn_failure(&result.map_err(CallError::message)), None);
         assert_eq!(
             turn_failure(&Ok(json!({ "stopReason": "cancelled" }))),
             None

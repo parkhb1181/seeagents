@@ -211,6 +211,46 @@ impl Text {
         )
     }
 
+    pub fn weekly_reset_soon(self, days: f64, remaining: &str) -> String {
+        self.t(
+            [
+                "주간 리셋 {0}일 남음 · {1} 증발 임박",
+                "Weekly reset in {0}d · {1} expiring soon",
+                "週次リセットまで{0}日 · {1} がまもなく失効",
+                "距每周重置还有 {0} 天 · {1} 即将作废",
+            ],
+            &[&n1(days), &remaining],
+        )
+    }
+
+    pub fn weekly_reset_soon_action(
+        self,
+        tier: &str,
+        remaining: &str,
+        days: f64,
+    ) -> (String, String) {
+        (
+            self.t(
+                [
+                    "{0} — 잔여 {1}가 {2}일 뒤 초기화됩니다",
+                    "{0} — {1} resets in {2}d",
+                    "{0} — 残り {1} が{2}日後にリセットされます",
+                    "{0} — 剩余 {1} 将在 {2} 天后重置",
+                ],
+                &[&tier, &remaining, &n1(days)],
+            ),
+            self.t(
+                [
+                    "곧 주간 한도가 리셋되므로 다른 여유 계정보다 먼저 소진하세요.",
+                    "Your weekly quota resets soon — burn this before fresher accounts.",
+                    "まもなく週次枠がリセットされます。余裕のある他のアカウントより先に使い切ってください。",
+                    "每周额度即将重置，请先于其他宽裕账户用完。",
+                ],
+                &[],
+            ),
+        )
+    }
+
     pub fn session_window(self, hours: f64, percent: f64) -> String {
         self.t(
             [

@@ -254,6 +254,10 @@ pub struct NotifySettings {
     pub done: bool,
     pub limit_low: bool,
     pub banked_expiry: bool,
+    /// A used-up 5h or weekly limit: 15, 5 and 1 minutes before it comes back, and when it does.
+    pub reset_countdown: bool,
+    /// Quota left unused shortly before its window resets.
+    pub quota_evaporation: bool,
     pub quiet_hours: QuietHours,
 }
 
@@ -265,6 +269,8 @@ impl Default for NotifySettings {
             done: false,
             limit_low: true,
             banked_expiry: true,
+            reset_countdown: true,
+            quota_evaporation: true,
             quiet_hours: QuietHours::default(),
         }
     }
@@ -800,7 +806,7 @@ mod tests {
                 },
                 "layout": { "view": "split", "panes": [], "focus": 0, "sidebarOpen": true },
                 "notifications": {
-                    "needsInput": true, "failed": true, "done": false, "limitLow": true, "bankedExpiry": true,
+                    "needsInput": true, "failed": true, "done": false, "limitLow": true, "bankedExpiry": true, "resetCountdown": true, "quotaEvaporation": true,
                     "quietHours": { "enabled": false, "start": "22:00", "end": "08:00" }
                 },
                 "refresh": { "quota": "adaptive" },

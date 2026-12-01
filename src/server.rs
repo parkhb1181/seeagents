@@ -471,6 +471,24 @@ fn spawn_background(state: &Arc<AppState>) -> Vec<JoinHandle<()>> {
             loop {
                 tokio::time::sleep(Duration::from_secs(15)).await;
                 let current = settings::current();
+                // Reset clock: from stored reset times, every tick, no network.
+                let n = &current.notifications;
+                if (n.reset_countdown || n.quota_evaporation)
+                    && !current.in_quiet_hours(local_minute_of_day())
+                {
+                    let persisted = st.store.snapshot().await;
+                    if persisted.notifications.enabled {
+                        st.notifier
+                            .quota_clock(
+                                &persisted.accounts,
+                                chrono::Utc::now(),
+                                n.reset_countdown,
+                                n.quota_evaporation,
+                                crate::desktop::language(),
+                            )
+                            .await;
+                    }
+                }
                 let ui_active = st.guard.active_within(600);
                 if last_quota.elapsed() < current.quota_interval(ui_active) {
                     continue;

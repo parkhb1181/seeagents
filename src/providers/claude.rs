@@ -8,7 +8,8 @@ use tokio::process::Command;
 
 pub const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 pub const CLAUDE_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
-const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+// `cedar_ember=1` adds the account's banked resets (`cedar_ember.grants`) to the answer.
+const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1";
 const PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 const USER_AGENT: &str = "claude-code/2.1.0";
 
@@ -207,6 +208,7 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
     };
 
     account.windows = parse_windows(&usage_val)?;
+    account.api_banked_resets = parse_banked_resets(&usage_val, Utc::now());
     // Parse Claude Extra Usage / Usage Credits (`extra_usage`) if enabled on the account
     if let Some(eu) = usage_val.get("extra_usage").and_then(Value::as_object) {
         let enabled = eu
@@ -425,4 +427,109 @@ fn parse_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
     }
 
     Ok(windows)
+}
+
+/// Claude banked resets: `cedar_ember.grants[]`, each with `resets_left`, an optional
+/// `ends_at` and the windows it `clears`. One credit per reset left; paused, used up or
+/// expired grants are skipped.
+fn parse_banked_resets(value: &Value, now: DateTime<Utc>) -> Vec<BankedResetCredit> {
+    let Some(grants) = value
+        .get("cedar_ember")
+        .and_then(|c| c.get("grants"))
+        .and_then(Value::as_array)
+    else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for (g, grant) in grants.iter().enumerate() {
+        if grant
+            .get("paused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let left = grant
+            .get("resets_left")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(10) as usize;
+        let expires_at = grant
+            .get("ends_at")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc));
+        if left == 0 || expires_at.is_some_and(|e| e <= now) {
+            continue;
+        }
+        let id = grant
+            .get("id")
+            .or_else(|| grant.get("grant_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("grant-{g}"));
+        let clears: Vec<&str> = grant
+            .get("clears")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|k| match k {
+                        "five_hour" => "5h",
+                        "seven_day" => "Weekly",
+                        "seven_day_opus" => "Opus",
+                        "seven_day_sonnet" => "Sonnet",
+                        other => other,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let label = if clears.is_empty() {
+            "Claude Banked Reset".to_owned()
+        } else {
+            format!("Claude Banked Reset ({})", clears.join(" · "))
+        };
+        for i in 0..left {
+            out.push(BankedResetCredit {
+                id: format!("claude-br-{id}-{i}"),
+                label: label.clone(),
+                expires_at,
+                source: "claude_api".into(),
+            });
+        }
+    }
+    out.sort_by_key(|c| c.expires_at);
+    out
+}
+
+#[cfg(test)]
+mod banked_tests {
+    use super::*;
+
+    #[test]
+    fn banked_resets_from_cedar_ember_grants() {
+        let now = Utc::now();
+        let later = (now + chrono::Duration::days(3)).to_rfc3339();
+        let past = (now - chrono::Duration::hours(1)).to_rfc3339();
+        let usage = json!({ "cedar_ember": { "grants": [
+            { "id": "g1", "resets_left": 2, "ends_at": later, "clears": ["five_hour", "seven_day"] },
+            { "id": "g2", "resets_left": 1, "paused": true },
+            { "id": "g3", "resets_left": 0 },
+            { "id": "g4", "resets_left": 1, "ends_at": past },
+            { "resets_left": 1 }
+        ]}});
+        let got = parse_banked_resets(&usage, now);
+        assert_eq!(got.len(), 3);
+        let g1: Vec<_> = got
+            .iter()
+            .filter(|c| c.id.starts_with("claude-br-g1-"))
+            .collect();
+        assert_eq!(g1.len(), 2, "one credit per reset left");
+        assert_eq!(g1[0].label, "Claude Banked Reset (5h · Weekly)");
+        assert_eq!(g1[0].source, "claude_api");
+        assert!(got.iter().any(|c| c.id.starts_with("claude-br-grant-4")));
+        assert!(parse_banked_resets(&json!({}), now).is_empty());
+    }
 }

@@ -1,4 +1,5 @@
-use crate::models::{DashboardResponse, NotificationSettings};
+use crate::i18n::Lang;
+use crate::models::{AccountRecord, DashboardResponse, NotificationSettings, QuotaWindow};
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 #[cfg(target_os = "macos")]
@@ -134,6 +135,23 @@ impl Notifier {
         }
     }
 
+    /// Reset clock: run every few seconds from stored reset times (no network). Sends
+    /// what [`clock_alerts`] finds, each alert key once.
+    pub async fn quota_clock(
+        &self,
+        accounts: &[AccountRecord],
+        now: DateTime<Utc>,
+        countdown: bool,
+        evaporation: bool,
+        lang: Lang,
+    ) {
+        for alert in clock_alerts(accounts, now, countdown, evaporation, lang) {
+            if self.should_fire(&alert.key, now, 24 * 8).await {
+                let _ = send_macos_notification(&alert.title, &alert.body).await;
+            }
+        }
+    }
+
     async fn should_fire(&self, key: &str, now: DateTime<Utc>, cooldown_hours: i64) -> bool {
         let mut guard = self.sent.lock().await;
         if let Some(last) = guard.get(key)
@@ -144,6 +162,148 @@ impl Notifier {
         guard.insert(key.to_owned(), now);
         true
     }
+}
+
+/// One alert of the reset clock. `key` names the window, its reset and the step, so
+/// each step is sent once per window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClockAlert {
+    pub key: String,
+    pub title: String,
+    pub body: String,
+}
+
+fn is_weekly(w: &QuotaWindow) -> bool {
+    w.window_seconds.is_some_and(|s| s >= 6 * 24 * 3600)
+        || w.label.to_lowercase().contains("weekly")
+}
+
+fn is_session(w: &QuotaWindow) -> bool {
+    w.window_seconds == Some(5 * 3600) || w.label.to_lowercase().contains("5h")
+}
+
+/// Countdown steps before a used-up window comes back, in minutes (0 = it is back).
+const COUNTDOWN: [i64; 4] = [15, 5, 1, 0];
+
+pub fn clock_alerts(
+    accounts: &[AccountRecord],
+    now: DateTime<Utc>,
+    countdown: bool,
+    evaporation: bool,
+    lang: Lang,
+) -> Vec<ClockAlert> {
+    let mut out = Vec::new();
+    for acc in accounts.iter().filter(|a| a.enabled) {
+        for w in acc.windows.iter().filter(|w| is_weekly(w) || is_session(w)) {
+            let (Some(reset), Some(left)) = (w.resets_at, w.remaining_percent) else {
+                continue;
+            };
+            let mins = (reset - now).num_seconds() as f64 / 60.0;
+            let window = if is_weekly(w) {
+                lang.fill(["주간 한도", "Weekly limit", "週次枠", "每周额度"], &[])
+            } else {
+                lang.fill(["5시간 한도", "5h limit", "5時間枠", "5 小时额度"], &[])
+            };
+            let base = format!("{}:{}:{}", acc.id, w.id, reset.timestamp());
+            // Used up: count down to the moment it is back. The stored reading predates
+            // the reset, so "back" is announced from the clock, within 10 minutes after.
+            if countdown && left <= 5.0 {
+                let step = COUNTDOWN.iter().copied().find(|&m| {
+                    if m == 0 {
+                        (-10.0..=0.0).contains(&mins)
+                    } else {
+                        mins > 0.0 && mins <= m as f64 && mins > next_step(m) as f64
+                    }
+                });
+                if let Some(m) = step {
+                    let body = if m == 0 {
+                        lang.fill(
+                            [
+                                "{0}의 {1}가 다시 찼습니다. 지금 쓸 수 있습니다.",
+                                "{0}: {1} is back. You can use it now.",
+                                "{0} の{1}が戻りました。今すぐ使えます。",
+                                "{0} 的{1}已恢复，现在可以使用。",
+                            ],
+                            &[&acc.label, &window],
+                        )
+                    } else {
+                        lang.fill(
+                            [
+                                "{0}의 {1}가 {2}분 뒤 다시 찹니다.",
+                                "{0}: {1} is back in {2} min.",
+                                "{0} の{1}は{2}分後に戻ります。",
+                                "{0} 的{1}将在 {2} 分钟后恢复。",
+                            ],
+                            &[&acc.label, &window, &m],
+                        )
+                    };
+                    out.push(ClockAlert {
+                        key: format!("countdown:{base}:{m}"),
+                        title: lang.fill(
+                            ["한도 리셋", "Limit reset", "枠のリセット", "额度重置"],
+                            &[],
+                        ),
+                        body,
+                    });
+                }
+            }
+            // Left unused shortly before it resets.
+            if evaporation && mins > 0.0 {
+                let step = if is_weekly(w) {
+                    if left >= 30.0 && mins <= 3.0 * 60.0 {
+                        Some("3h")
+                    } else if left >= 30.0 && mins <= 24.0 * 60.0 {
+                        Some("24h")
+                    } else {
+                        None
+                    }
+                } else if left >= 50.0 && mins <= 30.0 {
+                    Some("30m")
+                } else {
+                    None
+                };
+                if let Some(step) = step {
+                    let when = if mins >= 90.0 {
+                        lang.fill(
+                            ["{0}시간", "{0}h", "{0}時間", "{0} 小时"],
+                            &[&format!("{:.0}", mins / 60.0)],
+                        )
+                    } else {
+                        lang.fill(
+                            ["{0}분", "{0} min", "{0}分", "{0} 分钟"],
+                            &[&format!("{:.0}", mins.max(1.0))],
+                        )
+                    };
+                    out.push(ClockAlert {
+                        key: format!("evaporate:{base}:{step}"),
+                        title: lang.fill(
+                            [
+                                "안 쓴 한도 증발 임박",
+                                "Unused quota about to reset",
+                                "未使用の枠がまもなく失効",
+                                "未用额度即将作废",
+                            ],
+                            &[],
+                        ),
+                        body: lang.fill(
+                            [
+                                "{0}의 {1} {2}%가 {3} 뒤 초기화됩니다. 먼저 쓰세요.",
+                                "{0}: {2}% of the {1} resets in {3}. Use it first.",
+                                "{0} の{1}の {2}% が{3}後にリセットされます。先に使ってください。",
+                                "{0} 的{1}还剩 {2}%，将在 {3}后重置，请先使用。",
+                            ],
+                            &[&acc.label, &window, &format!("{left:.0}"), &when],
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn next_step(m: i64) -> i64 {
+    COUNTDOWN.iter().copied().find(|&s| s < m).unwrap_or(0)
 }
 
 pub async fn send_macos_notification(title: &str, message: &str) -> Result<(), String> {
@@ -170,5 +330,130 @@ pub async fn send_macos_notification(title: &str, message: &str) -> Result<(), S
     {
         let _ = (title, message);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AccountSource, BillingInfo, ProviderKind};
+    use chrono::Duration;
+
+    fn acc(windows: Vec<QuotaWindow>) -> AccountRecord {
+        AccountRecord {
+            id: "a1".into(),
+            provider: ProviderKind::Claude,
+            source: AccountSource::OAuth,
+            label: "Max".into(),
+            email: None,
+            plan: None,
+            native_app_note: None,
+            task_tags: vec![],
+            billing: BillingInfo::default(),
+            manual_banked_resets: vec![],
+            api_banked_resets: vec![],
+            windows,
+            extra_credits_balance: None,
+            profile_stats: None,
+            last_synced_at: None,
+            last_error: None,
+            enabled: true,
+            credentials: None,
+        }
+    }
+
+    fn win(id: &str, secs: u64, left: f64, reset: DateTime<Utc>) -> QuotaWindow {
+        QuotaWindow {
+            id: id.into(),
+            label: if secs == 18000 {
+                "5h".into()
+            } else {
+                "Weekly".into()
+            },
+            remaining_percent: Some(left),
+            used_percent: Some(100.0 - left),
+            window_seconds: Some(secs),
+            resets_at: Some(reset),
+            extra_note: None,
+        }
+    }
+
+    fn keys(a: &[ClockAlert]) -> Vec<String> {
+        a.iter()
+            .map(|x| x.key.rsplit(':').next().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn used_up_window_counts_down_to_its_reset() {
+        let now = Utc::now();
+        let at = |mins: i64| {
+            vec![acc(vec![win(
+                "five_hour",
+                18000,
+                0.0,
+                now + Duration::minutes(mins),
+            )])]
+        };
+        let run = |mins| keys(&clock_alerts(&at(mins), now, true, true, Lang::Ko));
+        assert_eq!(run(40), Vec::<String>::new());
+        assert_eq!(run(14), vec!["15"]);
+        assert_eq!(run(4), vec!["5"]);
+        assert_eq!(run(1), vec!["1"]);
+        assert_eq!(run(-2), vec!["0"]);
+        assert_eq!(
+            run(-30),
+            Vec::<String>::new(),
+            "a stale reading long after the reset says nothing"
+        );
+        assert!(
+            clock_alerts(&at(14), now, false, true, Lang::Ko).is_empty(),
+            "off in settings"
+        );
+        let back = clock_alerts(&at(-2), now, true, true, Lang::Ko);
+        assert!(back[0].body.contains("다시 찼습니다"), "{:?}", back);
+    }
+
+    #[test]
+    fn unused_quota_warns_before_it_resets() {
+        let now = Utc::now();
+        let weekly = |left, hours| {
+            vec![acc(vec![win(
+                "seven_day",
+                7 * 24 * 3600,
+                left,
+                now + Duration::hours(hours),
+            )])]
+        };
+        assert_eq!(
+            keys(&clock_alerts(&weekly(60.0, 20), now, true, true, Lang::En)),
+            vec!["24h"]
+        );
+        assert_eq!(
+            keys(&clock_alerts(&weekly(60.0, 2), now, true, true, Lang::En)),
+            vec!["3h"]
+        );
+        assert!(
+            clock_alerts(&weekly(10.0, 2), now, true, true, Lang::En).is_empty(),
+            "little left: nothing to lose"
+        );
+        assert!(clock_alerts(&weekly(60.0, 30), now, true, true, Lang::En).is_empty());
+        assert!(
+            clock_alerts(&weekly(60.0, 2), now, true, false, Lang::En).is_empty(),
+            "off in settings"
+        );
+        let five = vec![acc(vec![win(
+            "five_hour",
+            18000,
+            70.0,
+            now + Duration::minutes(20),
+        )])];
+        let a = clock_alerts(&five, now, true, true, Lang::En);
+        assert_eq!(keys(&a), vec!["30m"]);
+        assert!(
+            a[0].body.contains("70%") && a[0].body.contains("20 min"),
+            "{}",
+            a[0].body
+        );
     }
 }

@@ -383,6 +383,8 @@ export function Settings() {
         { kind: 'toggle', label: t('status.done'), desc: t('set.nDoneDesc'), value: s.notifications.done, set: (v) => patch({ notifications: { done: v } }) },
         { kind: 'toggle', label: t('set.nLimit'), desc: t('set.nLimitDesc'), value: s.notifications.limitLow, set: (v) => patch({ notifications: { limitLow: v } }) },
         { kind: 'toggle', label: t('set.nBank'), desc: t('set.nBankDesc'), value: s.notifications.bankedExpiry, set: (v) => patch({ notifications: { bankedExpiry: v } }) },
+        { kind: 'toggle', label: t('set.nReset'), desc: t('set.nResetDesc'), value: s.notifications.resetCountdown, set: (v) => patch({ notifications: { resetCountdown: v } }) },
+        { kind: 'toggle', label: t('set.nEvaporate'), desc: t('set.nEvaporateDesc'), value: s.notifications.quotaEvaporation, set: (v) => patch({ notifications: { quotaEvaporation: v } }) },
         { kind: 'toggle', label: t('set.quiet'), desc: t('set.quietDesc'), value: s.notifications.quietHours.enabled, set: (v) => patch({ notifications: { quietHours: { enabled: v } } }) },
         {
           kind: 'time',

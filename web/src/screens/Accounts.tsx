@@ -74,10 +74,12 @@ function AccountCard({ account, onEdit }: { account: PublicAccount; onEdit: () =
         {account.plan && <span className="tag">{account.plan}</span>}
         {!account.enabled && <span className="tag">{t('acct.disabled')}</span>}
       </header>
-      <div className="account-window">
-        <QuotaBar thick label={t('acct.five')} remaining={five?.remaining_percent} />
-        <ResetLine window={five} />
-      </div>
+      {(five || !week) && (
+        <div className="account-window">
+          <QuotaBar thick label={t('acct.five')} remaining={five?.remaining_percent} />
+          <ResetLine window={five} />
+        </div>
+      )}
       <div className="account-window">
         <QuotaBar thick label={t('acct.week')} remaining={week?.remaining_percent} />
         <ResetLine window={week} />

@@ -454,7 +454,9 @@
     "week": "每周 · 所有模型",
     "left": "剩余 {pct}",
     "resetsAt": "{when} 重置",
-    "ringLabel": "{name} 5 小时限额剩余 {pct}，查看详情"
+    "ringLabel": "{name} 5 小时限额剩余 {pct}，查看详情",
+    "weekShort": "周",
+    "weeklyOnly": "此套餐无 5 小时限额 · 显示每周剩余"
   },
   "phone": {
     "title": "手机",

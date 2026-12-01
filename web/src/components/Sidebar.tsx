@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
 import { BarChart3, ChevronRight, CornerDownLeft, Eye, EyeOff, Folder, Gauge, MoreHorizontal, PanelLeft, Pin, Rows2, Search, Settings as Gear } from 'lucide-react';
 import { useT } from '../i18n';
-import { fmtDuration, fmtPercent, maskEmails, modelName, pickWindows, quotaLevel, rankedAccounts } from '../lib/format';
+import { fmtDuration, fmtPercent, maskEmails, modelName, quotaLevel, rankedAccounts, headlineWindow } from '../lib/format';
 import { displayTitle, sameTitle } from '../lib/title';
 import { expressionFor, folderOf, groupByProject, isUnseen, orderSubagents, providerOfModel, sessionKey } from '../lib/status';
 import { useData, useSessionMeta, useSettings } from '../state/app';
@@ -80,7 +80,8 @@ function SidebarFoot({ compact, usageOn, onUsage }: { compact: boolean; usageOn:
       {accounts.length > 0 && (
         <ul className="foot-quota" aria-label={t('top.quota5h')}>
           {accounts.map((a) => {
-            const five = pickWindows(a.windows).five?.remaining_percent ?? null;
+            const head = headlineWindow(a.windows);
+            const five = head.win?.remaining_percent ?? null;
             const level = quotaLevel(five);
             return (
               <li key={a.id} className={`lv-${level}${a.id === top ? ' foot-top' : ''}`}>
@@ -89,6 +90,7 @@ function SidebarFoot({ compact, usageOn, onUsage }: { compact: boolean; usageOn:
                   <span style={{ width: `${Math.max(0, Math.min(100, five ?? 0))}%` }} />
                 </span>
                 <b>{fmtPercent(five)}</b>
+                {head.weekly && <span className="foot-weekly" title={t('quota.weeklyOnly')}>{t('quota.weekShort')}</span>}
               </li>
             );
           })}

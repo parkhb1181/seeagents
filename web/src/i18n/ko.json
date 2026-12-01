@@ -454,7 +454,9 @@
     "week": "주간 · 모든 모델",
     "left": "{pct} 남음",
     "resetsAt": "{when}에 초기화",
-    "ringLabel": "{name} 5시간 한도 {pct} 남음, 자세히 보기"
+    "ringLabel": "{name} 5시간 한도 {pct} 남음, 자세히 보기",
+    "weekShort": "주간",
+    "weeklyOnly": "5시간 한도가 없는 요금제 · 주간 남은 양"
   },
   "phone": {
     "title": "폰 연결",

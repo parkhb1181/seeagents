@@ -2,7 +2,7 @@ use crate::models::ProviderKind;
 
 mod owned;
 use chrono::{DateTime, Utc};
-pub(crate) use owned::owns as owns_claude_session;
+pub(crate) use owned::owns as owns_session;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -152,6 +152,19 @@ fn model_args(
         }
     }
     out
+}
+
+/// Model, effort and service tier of a Codex app-server turn, checked like `model_args`.
+fn codex_choice(
+    model: &Option<String>,
+    effort: &Option<String>,
+    fast: &Option<String>,
+) -> owned::codex::Choice {
+    owned::codex::Choice {
+        model: clean_choice(model.as_deref()),
+        effort: clean_choice(effort.as_deref()),
+        service_tier: clean_choice(fast.as_deref()),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1867,12 +1880,11 @@ async fn paste_into_session_window(
     Err("Message copied and its window brought forward · paste it there".into())
 }
 
-/// Send a follow-up prompt directly into the EXACT session & project via the official native CLI
-/// (`codex exec resume <UUID>` / `claude --resume <UUID> -p`) — zero focus bugs, zero wrong-project paste!
-/// When a Codex thread already has an active writer (e.g., open in Codex Desktop), automatically falls back
-/// to `codex queue --thread <UUID> --message <PROMPT>` so the active writer receives it seamlessly.
-/// Antigravity conversations continue with `agy -p --conversation <id>`. Without the CLI
-/// it falls back to native GUI app activation + safe copy.
+/// Send a follow-up prompt into the exact session. Claude, Antigravity and Codex go to
+/// the process SeeAgents holds for them (`owned`); a Codex thread another program is
+/// writing (Codex Desktop) gets it through `codex queue`. Without an app-server Codex
+/// uses `codex exec resume`; without the CLI it falls back to native GUI app
+/// activation + safe copy.
 pub async fn send_prompt_to_session(
     req: SendSessionPromptReq,
 ) -> Result<SendSessionPromptResp, String> {
@@ -1910,21 +1922,25 @@ pub async fn send_prompt_to_session(
             .or_else(|| {
                 (req.provider == ProviderKind::Antigravity).then_some(req.session_id.as_str())
             });
-        // Claude: SeeAgents keeps the session running itself (see `owned`).
-        if req.provider == ProviderKind::Claude
+        // Claude and Antigravity: SeeAgents keeps the session running itself (see `owned`).
+        if let Some(cli) = owned::stream::Cli::of(req.provider)
             && let (Some(bin), Some(resume_id)) = (find_cli_binary(bin_name), resume_id)
         {
             let cwd = req.cwd.as_deref().map(Path::new).filter(|c| c.is_dir());
-            let sent = owned::send(
+            let fast = (req.provider == ProviderKind::Claude)
+                .then_some(req.fast.as_deref())
+                .flatten();
+            let sent = owned::stream::send(
+                cli,
                 &bin,
                 cwd,
                 resume_id,
                 &prompt,
                 model_args(
-                    ProviderKind::Claude,
+                    req.provider,
                     req.model.as_deref(),
                     req.effort.as_deref(),
-                    req.fast.as_deref(),
+                    fast,
                 ),
                 req.fork,
             )
@@ -1938,6 +1954,76 @@ pub async fn send_prompt_to_session(
                 hint: None,
                 session_id: forked.then_some(sent.session_id),
             });
+        }
+        // Codex: the shared app-server SeeAgents holds. A thread another program is
+        // writing (Codex Desktop) gets the message through `codex queue` instead.
+        if req.provider == ProviderKind::Codex
+            && let (Some(bin), Some(resume_id)) = (find_cli_binary(bin_name), resume_id)
+        {
+            let cwd = req.cwd.as_deref().map(Path::new).filter(|c| c.is_dir());
+            match owned::codex::send(
+                &bin,
+                cwd,
+                resume_id,
+                &prompt,
+                &codex_choice(&req.model, &req.effort, &req.fast),
+                req.fork,
+            )
+            .await
+            {
+                Ok(thread) => {
+                    return Ok(SendSessionPromptResp {
+                        ok: true,
+                        mode: "owned".into(),
+                        target: req.provider.display_name().to_owned(),
+                        auto_sent: true,
+                        hint: None,
+                        session_id: (thread != resume_id).then_some(thread),
+                    });
+                }
+                Err(e) if is_codex_writer_conflict(&e) && !req.fork => {
+                    let tracker_key = format!("codex:{}", req.session_id);
+                    let dir = cwd.map(|c| c.display().to_string());
+                    return match try_codex_queue_fallback(
+                        &bin,
+                        &enriched_path(),
+                        dir.as_deref(),
+                        resume_id,
+                        &prompt,
+                    )
+                    .await
+                    {
+                        Ok(_) => {
+                            if let Ok(mut g) = run_tracker().lock() {
+                                g.last_error.remove(&tracker_key);
+                            }
+                            Ok(SendSessionPromptResp {
+                                ok: true,
+                                mode: "native_cli_queued".into(),
+                                target: req.provider.display_name().to_owned(),
+                                auto_sent: true,
+                                hint: Some(
+                                    "Thread is currently open in Codex Desktop — queued your prompt directly into that live thread."
+                                        .into(),
+                                ),
+                                session_id: None,
+                            })
+                        }
+                        Err(qerr) => {
+                            let msg = format!(
+                                "CODEX_ACTIVE_WRITER: This Codex thread is currently open in Codex Desktop (queue fallback failed: {qerr})."
+                            );
+                            if let Ok(mut g) = run_tracker().lock() {
+                                g.last_error.insert(tracker_key, msg.clone());
+                            }
+                            Err(msg)
+                        }
+                    };
+                }
+                // No app-server (an older Codex): `codex exec resume` below.
+                Err(e) if owned::codex::unavailable(&e) => {}
+                Err(e) => return Err(e),
+            }
         }
         if let (Some(bin), Some(resume_id)) = (find_cli_binary(bin_name), resume_id) {
             let tracker_key = format!("{prov_key}:{}", req.session_id);
@@ -2285,7 +2371,7 @@ pub async fn stop_session_run(req: StopSessionRunReq) -> StopSessionRunResp {
         ProviderKind::Claude => "claude",
         ProviderKind::Antigravity => "antigravity",
     };
-    if req.provider == ProviderKind::Claude && owned::stop(&req.session_id).await {
+    if owned::stop(req.provider, &req.session_id).await {
         return StopSessionRunResp {
             ok: true,
             stopped: true,
@@ -2370,6 +2456,28 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
     let path_env = enriched_path();
 
     tokio::spawn(async move {
+        // Codex and Antigravity: a session SeeAgents holds (see `owned`); the board
+        // finds it in the provider's own records. The CLI run below only when that
+        // could not start.
+        match provider {
+            ProviderKind::Codex => {
+                let choice = codex_choice(&req.model, &req.effort, &req.fast);
+                match owned::codex::start(&bin, &dir, &prompt, &choice).await {
+                    Err(e) if owned::codex::unavailable(&e) => {}
+                    _ => return,
+                }
+            }
+            ProviderKind::Antigravity => {
+                let args = model_args(provider, req.model.as_deref(), req.effort.as_deref(), None);
+                if owned::stream::start(owned::stream::Cli::Agy, &bin, &dir, &prompt, args)
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            ProviderKind::Claude => {}
+        }
         let mut cmd = crate::platform::cli_command(&bin);
         cmd.env("PATH", &path_env)
             .env("LANG", "en_US.UTF-8")

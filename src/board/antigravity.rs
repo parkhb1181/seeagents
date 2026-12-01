@@ -672,7 +672,10 @@ pub(super) fn board_sessions(
             subagents: Vec::new(),
             subagent_counts,
             orphan_subagent: false,
-            managed: false,
+            managed: crate::sessions::owns_session(
+                crate::models::ProviderKind::Antigravity,
+                &conversation.id,
+            ),
             limit: None,
         };
         out.push((session, scan.request_lines.clone()));

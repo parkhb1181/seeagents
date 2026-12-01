@@ -147,6 +147,9 @@ impl Snapshot {
     }
 }
 
+/// How long a finished summary keeps a quiet session's snapshot.
+const COMPACTED_KEPT_MS: i64 = 60 * 60 * 1000;
+
 static LIVE: LazyLock<Mutex<HashMap<String, watch::Sender<Snapshot>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -159,8 +162,14 @@ fn with(provider: ProviderKind, id: &str, f: impl FnOnce(&mut Snapshot)) {
 }
 
 /// What the session now waits on (`approvals::open_owned` and friends). `k`: `provider:id`.
+/// The list is read again under this lock: two changes reported at once must not
+/// leave the older list in the snapshot (an ask Claude waits on would vanish).
 pub fn set_approvals(k: &str, list: Vec<crate::approvals::Approval>) {
     let Ok(mut map) = LIVE.lock() else { return };
+    let list = match k.split_once(':') {
+        Some((provider, id)) => crate::approvals::owned_for(provider, id),
+        None => list,
+    };
     if list.is_empty() && !map.contains_key(k) {
         return;
     }
@@ -214,12 +223,22 @@ pub fn ended(provider: ProviderKind, id: &str) {
 /// seen yet, so a pane can wait on a session before its first message).
 pub fn subscribe(provider: ProviderKind, id: &str) -> watch::Receiver<Snapshot> {
     let mut map = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    // Let go of quiet sessions nobody watches, so the map stays small.
-    map.retain(|_, tx| {
+    let k = key(provider, id);
+    let now = chrono::Utc::now().timestamp_millis();
+    // Let go of quiet sessions nobody watches, so the map stays small; never the one
+    // asked for (a pane coming back wants its last reply), and a finished summary
+    // only for a while.
+    map.retain(|other, tx| {
         let s = tx.borrow();
-        tx.receiver_count() > 0 || s.running || !s.approvals.is_empty() || s.compacted.is_some()
+        *other == k
+            || tx.receiver_count() > 0
+            || s.running
+            || !s.approvals.is_empty()
+            || s.compacted
+                .as_ref()
+                .is_some_and(|c| c.at == 0 || now - c.at < COMPACTED_KEPT_MS)
     });
-    map.entry(key(provider, id))
+    map.entry(k)
         .or_insert_with(|| watch::channel(Snapshot::default()).0)
         .subscribe()
 }
@@ -561,5 +580,51 @@ mod tests {
                 after: None
             })
         );
+    }
+
+    #[test]
+    fn a_pane_coming_back_still_gets_the_last_reply() {
+        let p = ProviderKind::Claude;
+        let id = "live-test-reconnect";
+        sent(p, id, "hello");
+        apply(
+            p,
+            id,
+            Ev::Append {
+                seg: None,
+                text: "the reply".into(),
+            },
+        );
+        ended(p, id);
+        // Nobody watched while the turn ended; the session is quiet now.
+        let rx = subscribe(p, id);
+        let s = rx.borrow();
+        assert!(s.done && !s.running);
+        assert_eq!(s.text, "the reply");
+    }
+
+    #[test]
+    fn approvals_shown_are_the_current_ones() {
+        // A stale list handed in late never replaces what the table holds now.
+        let (k, id) = ("claude:live-test-approvals", "live-test-approvals");
+        let rx = subscribe(ProviderKind::Claude, id);
+        let input = json!({"file_path": "a.txt"});
+        let ask = crate::approvals::open_owned(
+            crate::approvals::Ask {
+                provider: "claude",
+                session_id: id,
+                tool: "Read",
+                detail: None,
+                input: &input,
+                questions: None,
+                cwd: None,
+            },
+            Box::new(|_| true),
+        );
+        let stale = crate::approvals::owned_for("claude", id);
+        assert_eq!(rx.borrow().approvals, stale);
+        crate::approvals::close_owned(&ask);
+        set_approvals(k, stale);
+        assert!(rx.borrow().approvals.is_empty());
     }
 }

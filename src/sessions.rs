@@ -1792,12 +1792,16 @@ async fn paste_into_session_window(
             "Its window wasn't found · the message is copied, paste it there with ⌘V".into(),
         );
     }
-    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    // The deep link switches the app to the session first: paste only once that is
+    // done, and give the message box time to take a long paste before Return (pressed
+    // after 0.25 s it was lost, leaving the message unsent in the box).
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
     let script = concat!(
         "tell application \"System Events\"\n",
         "  key code 9 using command down\n",
-        "  delay 0.25\n",
+        "  delay 0.7\n",
         "  key code 36\n",
+        "  delay 0.3\n",
         "end tell"
     );
     let out = Command::new("/usr/bin/osascript")

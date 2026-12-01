@@ -484,7 +484,9 @@
     "pushOn": "开启通知",
     "replaceTitle": "连接到另一台电脑？",
     "replaceBody": "这部手机已经连接了一台电脑。如果不是你自己扫描的二维码，请取消。",
-    "replaceOk": "连接"
+    "replaceOk": "连接",
+    "installApp": "使用 Android 应用更方便。安装后会以当前连接打开。",
+    "installAction": "安装应用 (APK)"
   },
   "approvals": {
     "title": "权限请求",
@@ -676,5 +678,26 @@
     "byProject": "项目",
     "empty": "还没有用量",
     "emptyBody": "这个时间范围内的会话会显示在这里。"
+  },
+  "mobile": {
+    "title": "移动端连接",
+    "subtitle": "用手机扫一个二维码，即可获取应用并连接到这台电脑。",
+    "qrLabel": "配对二维码",
+    "used": "已有手机通过此二维码连接。要连接其他手机，请显示新的二维码。",
+    "expired": "二维码已过期。",
+    "newQr": "新二维码",
+    "lanOnly": "未设置中继服务器，只能在同一 Wi-Fi 下连接。在设置中填写中继地址即可随处连接。",
+    "stepsLabel": "连接方法",
+    "step1": "1. 用手机相机扫描二维码",
+    "step1Body": "打开的页面会立即连接到这台电脑。二维码只能使用一次。",
+    "step2": "2. 作为应用使用",
+    "step2Android": "Android：点按页面顶部的“安装应用”下载 APK 并安装。打开应用时已处于连接状态。",
+    "step2Iphone": "iPhone：Safari 分享按钮 →“添加到主屏幕”。",
+    "apkLink": "直接下载 Android APK",
+    "step3": "3. 开启通知",
+    "step3Body": "在应用中点按“开启通知”，智能体等待你或完成时会通知手机。",
+    "phones": "已连接的手机",
+    "noPhones": "还没有连接的手机。",
+    "more": "通知、中继服务器等详细设置 →"
   }
 }

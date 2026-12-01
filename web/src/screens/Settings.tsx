@@ -88,7 +88,7 @@ export function Settings() {
   const { t } = useT();
   const { settings: s, meta, patch, saveError } = useSettings();
   const { dashboard } = useData();
-  const [tab, setTab] = useState<SectionId>('general');
+  const [tab, setTab] = useState<SectionId>(() => (new URLSearchParams(location.hash.split('?')[1] ?? '').get('tab') === 'phone' ? 'phone' : 'general'));
   const [query, setQuery] = useState('');
   const [adding, setAdding] = useState(false);
   const [update, setUpdate] = useState<string | null>(null);

@@ -119,6 +119,9 @@ export function workerKey(key: string | null): Promise<void> {
 }
 
 /** Phone mode: on a phone origin with a pairing. */
+/** Where the Android app is published (a GitHub release asset of this repository). */
+export const APK_URL = 'https://github.com/parkhb1181/seeagents/releases/latest/download/seeagents-android.apk';
+
 export const phoneMode = (): boolean => isPhoneOrigin() && loadCreds() !== null;
 
 /** The `#p=…&d=…&r=…` part of a pairing QR, when this page was opened from one. */

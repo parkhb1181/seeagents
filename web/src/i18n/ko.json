@@ -484,7 +484,9 @@
     "pushOn": "알림 켜기",
     "replaceTitle": "다른 컴퓨터에 연결할까요?",
     "replaceBody": "이 폰은 이미 컴퓨터 하나와 연결되어 있습니다. 직접 찍은 QR이 아니라면 취소하세요.",
-    "replaceOk": "새로 연결"
+    "replaceOk": "새로 연결",
+    "installApp": "Android 앱으로 쓰면 더 편합니다. 설치하면 이 연결 그대로 열립니다.",
+    "installAction": "앱 설치 (APK)"
   },
   "approvals": {
     "title": "권한 요청",
@@ -676,5 +678,26 @@
     "byProject": "프로젝트",
     "empty": "아직 사용량이 없습니다",
     "emptyBody": "이 기간의 세션이 생기면 여기에 보입니다."
+  },
+  "mobile": {
+    "title": "모바일 연결",
+    "subtitle": "폰으로 QR 하나만 찍으면 앱을 받고 이 컴퓨터와 연결됩니다.",
+    "qrLabel": "연결 QR",
+    "used": "이 QR로 폰이 연결됐습니다. 다른 폰을 연결하려면 새 QR을 띄우세요.",
+    "expired": "QR이 만료됐습니다.",
+    "newQr": "새 QR",
+    "lanOnly": "중계 서버가 없어서 같은 Wi-Fi에서만 연결됩니다. 설정에서 중계 주소를 넣으면 어디서든 연결됩니다.",
+    "stepsLabel": "연결 방법",
+    "step1": "1. 폰 카메라로 QR 찍기",
+    "step1Body": "열린 페이지가 이 컴퓨터와 바로 연결합니다. QR은 한 번만 쓸 수 있습니다.",
+    "step2": "2. 앱으로 쓰기",
+    "step2Android": "Android: 페이지 위의 \"앱 설치\"를 눌러 APK를 받아 설치하세요. 앱을 열면 이미 연결돼 있습니다.",
+    "step2Iphone": "iPhone: Safari 공유 버튼 → \"홈 화면에 추가\".",
+    "apkLink": "Android APK 직접 받기",
+    "step3": "3. 알림 켜기",
+    "step3Body": "앱에서 \"알림 켜기\"를 누르면 에이전트가 기다리거나 끝났을 때 폰으로 알려 줍니다.",
+    "phones": "연결된 폰",
+    "noPhones": "아직 연결된 폰이 없습니다.",
+    "more": "알림·중계 서버 등 자세한 설정 →"
   }
 }

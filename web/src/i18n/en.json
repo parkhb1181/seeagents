@@ -484,7 +484,9 @@
     "pushOn": "Turn on",
     "replaceTitle": "Connect to another computer?",
     "replaceBody": "This phone is already connected to a computer. Cancel unless you scanned this QR yourself.",
-    "replaceOk": "Connect"
+    "replaceOk": "Connect",
+    "installApp": "The Android app is handier. Once installed it opens with this connection.",
+    "installAction": "Install app (APK)"
   },
   "approvals": {
     "title": "Permission requests",
@@ -676,5 +678,26 @@
     "byProject": "Project",
     "empty": "No usage yet",
     "emptyBody": "Sessions in this range will show up here."
+  },
+  "mobile": {
+    "title": "Mobile",
+    "subtitle": "Scan one QR with your phone to get the app and connect it to this computer.",
+    "qrLabel": "Pairing QR",
+    "used": "A phone connected with this QR. Show a new one to connect another phone.",
+    "expired": "This QR has expired.",
+    "newQr": "New QR",
+    "lanOnly": "No relay is set, so this works on the same Wi-Fi only. Add a relay address in Settings to connect from anywhere.",
+    "stepsLabel": "How to connect",
+    "step1": "1. Scan the QR with your phone camera",
+    "step1Body": "The page it opens connects to this computer right away. The QR works once.",
+    "step2": "2. Use it as an app",
+    "step2Android": "Android: tap \"Install app\" at the top of the page to get the APK. The app opens already connected.",
+    "step2Iphone": "iPhone: Safari Share button → \"Add to Home Screen\".",
+    "apkLink": "Download the Android APK",
+    "step3": "3. Turn on notifications",
+    "step3Body": "Tap \"Turn on\" in the app to be told when an agent waits for you or finishes.",
+    "phones": "Connected phones",
+    "noPhones": "No phone connected yet.",
+    "more": "Notifications, relay and more in Settings →"
   }
 }

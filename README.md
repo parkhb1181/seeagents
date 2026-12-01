@@ -33,7 +33,9 @@ their local session logs and shows you, live:
 - **A tray icon with a face** — its expression tells you the most urgent state at a glance: idle, working,
   needs input (!), done (^^) or failed (××).
 
-- **On your phone** — Settings → Phone shows a QR; scan it and the phone (as a home-screen app) gets the same
+- **On your phone** — open **Mobile** in the sidebar and scan the QR. The page it opens pairs the phone; on
+  Android it also offers the app ([APK](https://github.com/parkhb1181/seeagents/releases/latest/download/seeagents-android.apk),
+  no store needed), on iPhone add it to the home screen. The phone gets the same
   view: read sessions, send messages, stop runs, and answer permission prompts while you are away. Directly on the
   same Wi-Fi, or through a relay you run (`relay/`); everything is encrypted so only the phone and this computer can
   read it. Details: [docs/MOBILE.md](docs/MOBILE.md).

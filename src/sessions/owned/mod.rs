@@ -22,7 +22,16 @@ pub mod stream;
 use super::run_tracker;
 use crate::models::ProviderKind;
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Set while `stop_all` runs: no owned process is spawned meanwhile.
+static CLOSING: AtomicBool = AtomicBool::new(false);
+
+/// Tests that drive an owned process take it, and so does `stop_all` (other tests
+/// start and shut down servers in the same process), so neither cuts off the other.
+#[cfg(test)]
+pub(crate) static TEST_PROCESSES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Run-tracker key of a session, the same one `send_prompt_to_session` uses.
 fn key(provider: ProviderKind, id: &str) -> String {
@@ -101,6 +110,9 @@ fn max_owned() -> usize {
 async fn make_room(
     held: Option<&mut std::collections::HashMap<String, stream::Owned>>,
 ) -> Result<(), String> {
+    if CLOSING.load(Ordering::SeqCst) {
+        return Err("SeeAgents is shutting down".into());
+    }
     // Never spawn while the last run's processes are undecided: one of them may
     // still be writing the session about to be resumed.
     if !registry::wait_reconciled(Duration::from_secs(20)).await {
@@ -179,15 +191,42 @@ pub async fn sweep() {
 /// Ends every owned process (app shutdown), gracefully and within about 3 seconds:
 /// Claude turns are interrupted and every stream-json stdin closed, Antigravity turns
 /// cancelled and the `agy acp` processes and the Codex server get SIGTERM; whatever still
-/// runs after a grace period is signalled, then killed.
+/// runs after a grace period is signalled, then killed. No owned process is spawned
+/// once this has begun, and only the records of processes seen to end are forgotten:
+/// one still running (or not reached before the caller gave up) is left in the
+/// journal for the next run to end.
 pub async fn stop_all() {
+    #[cfg(test)]
+    let _serial = TEST_PROCESSES.lock().await;
+    // Open again once this is done (or given up on): a server started later in
+    // the same process may spawn.
+    struct Closing;
+    impl Drop for Closing {
+        fn drop(&mut self) {
+            CLOSING.store(false, Ordering::SeqCst);
+        }
+    }
+    CLOSING.store(true, Ordering::SeqCst);
+    let _closing = Closing;
     let before = registry::list();
     let mut pids = stream::close_all().await;
     pids.extend(acp::close_all().await);
     if let Some(pid) = codex::close().await {
         pids.push(pid);
     }
-    let left = wait_gone(pids, Duration::from_millis(1500)).await;
+    // A spawn admitted just before the shutdown began that registered after its
+    // provider was closed: no provider let go of it, so it is signalled here.
+    let late: Vec<u32> = registry::list()
+        .iter()
+        .filter(|r| r.role != registry::Role::Thread)
+        .filter_map(|r| r.pid)
+        .filter(|p| !pids.contains(p))
+        .collect();
+    for &pid in &late {
+        terminate(pid).await;
+    }
+    pids.extend(late);
+    let left = wait_gone(pids.clone(), Duration::from_millis(1500)).await;
     for &pid in &left {
         terminate(pid).await;
     }
@@ -198,12 +237,15 @@ pub async fn stop_all() {
     }
     // What the agents started and left behind in their groups (dev servers,
     // MCP servers) once the agents themselves are gone.
+    let mut groups = before;
+    groups.extend(registry::list());
     let _ = tokio::time::timeout(
         Duration::from_millis(1500),
-        tokio::task::spawn_blocking(move || registry::end_leftover_groups(&before)),
+        tokio::task::spawn_blocking(move || registry::end_leftover_groups(&groups)),
     )
     .await;
-    registry::clear();
+    let running = wait_gone(pids, Duration::ZERO).await;
+    registry::clear_except(&running);
 }
 
 /// The pids still running after `grace`.

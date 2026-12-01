@@ -312,6 +312,8 @@ pub fn remove(key: &str) {
 }
 
 /// The process `pid` behind `key` ended. A newer process under the same key is kept.
+/// Its group is kept: only the leader is known to be gone, and what it started may
+/// still run there (`end_leftover_groups` checks before ending any of it).
 pub fn exited(key: &str, pid: u32, error: Option<String>) {
     change(|m| {
         if let Some(rec) = m.get_mut(key).filter(|r| r.pid == Some(pid)) {
@@ -322,7 +324,17 @@ pub fn exited(key: &str, pid: u32, error: Option<String>) {
             };
             rec.last_error = error;
             rec.pid = None;
-            rec.pgid = None;
+        }
+    });
+}
+
+/// The process `pid` behind `key` was told to end but may still run: it no longer
+/// counts as held (nor against the cap), and its identity stays in the journal until
+/// `exited`, so a crash meanwhile still leaves it to the next run to end.
+pub fn ending(key: &str, pid: u32) {
+    change(|m| {
+        if let Some(rec) = m.get_mut(key).filter(|r| r.pid == Some(pid)) {
+            rec.state = State::Exited;
         }
     });
 }
@@ -359,9 +371,10 @@ pub fn touch(key: &str) {
     });
 }
 
-/// Forget everything (every owned process was ended).
-pub fn clear() {
-    change(|m| m.clear());
+/// Forget every record but those of processes in `running` (app shutdown): what
+/// could not be seen to end stays in the journal for the next run to end.
+pub fn clear_except(running: &[u32]) {
+    change(|m| m.retain(|_, r| r.pid.is_some_and(|p| running.contains(&p))));
 }
 
 pub fn get(key: &str) -> Option<Record> {
@@ -601,24 +614,31 @@ pub fn group_is_ours(_pgid: u32, _token: &str, _started: u64) -> bool {
     false
 }
 
-/// End a whole process group: TERM, a short wait, then KILL.
-pub fn end_group(pgid: u32) {
-    signal(pgid, true, "TERM");
-    std::thread::sleep(std::time::Duration::from_millis(800));
-    signal(pgid, true, "KILL");
-}
-
-/// Groups of `records` whose members outlived their leader, verified ours.
+/// Groups of `records` whose members outlived their leader, verified ours: all are
+/// sent TERM together, then after one grace period KILL goes to those still verified
+/// ours (a group emptied meanwhile is not signalled again).
 pub fn end_leftover_groups(records: &[Record]) {
+    let mut groups: Vec<(u32, &str, u64)> = Vec::new();
     for r in records {
         if let (Some(pgid), Some(token), Some(started)) =
             (r.pgid, r.spawn_token.as_deref(), r.process_started_at)
             && pgid > 1
             && !token.is_empty()
+            && !groups.iter().any(|g| g.0 == pgid)
             && group_is_ours(pgid, token, started)
         {
             tracing::info!(key = %r.key, pgid, "ending what was left of an owned process group");
-            end_group(pgid);
+            signal(pgid, true, "TERM");
+            groups.push((pgid, token, started));
+        }
+    }
+    if groups.is_empty() {
+        return;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    for (pgid, token, started) in groups {
+        if group_is_ours(pgid, token, started) {
+            signal(pgid, true, "KILL");
         }
     }
 }
@@ -647,14 +667,18 @@ pub fn reconcile(previous: Journal) -> Vec<(Record, Decision)> {
             if alive(pid) {
                 signal(pid, group, "KILL");
             }
+            // The leader may have ended on TERM while what it started did not.
+            if group {
+                end_leftover_groups(std::slice::from_ref(&rec));
+            }
             tracing::info!(key = %rec.key, pid, group, "ended an orphaned owned process");
         } else if let Decision::Drop(reason) = decision
-            && rec.pid.is_some()
+            && (rec.pid.is_some() || rec.pgid.is_some())
         {
             tracing::info!(key = %rec.key, reason, "owned record dropped");
-            // The agent exited on its own (stdin closed with us), but what it
-            // started may still run in its group.
-            if reason == "gone" {
+            // The agent exited (on its own, or before the last run ended), but what
+            // it started may still run in its group.
+            if reason == "gone" || rec.pid.is_none() {
                 end_leftover_groups(std::slice::from_ref(&rec));
             }
         }
@@ -788,5 +812,24 @@ mod tests {
         thread.state = State::Idle;
         let list = vec![server, thread, rec("a", State::Idle, 50)];
         assert_eq!(room(&list, 2), Room::Evict(CODEX_SERVER.into()));
+    }
+
+    #[test]
+    fn an_ending_process_keeps_its_identity_and_an_exited_one_its_group() {
+        let key = format!("claude:ending-{}", new_token());
+        let mut r = Record::new(ProviderKind::Claude, &key[7..], Role::Session);
+        r.pid = Some(4242);
+        r.pgid = Some(4242);
+        r.state = State::Idle;
+        put(r);
+        ending(&key, 4242);
+        let r = get(&key).unwrap();
+        // No longer held nor counted, but still in the journal for the next run.
+        assert!(!r.state.live() && !r.is_process());
+        assert_eq!((r.pid, r.pgid), (Some(4242), Some(4242)));
+        exited(&key, 4242, None);
+        let r = get(&key).unwrap();
+        assert_eq!((r.pid, r.pgid), (None, Some(4242)));
+        remove(&key);
     }
 }

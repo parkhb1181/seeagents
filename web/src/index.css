@@ -445,9 +445,6 @@
 .switch[aria-checked='true'] {
   background: #111111;
 }
-:root[data-theme='dark'] .switch[aria-checked='true'] {
-  background: #f4f4f5;
-}
 .switch[aria-checked='true'] span {
   transform: translateX(18px);
   background: var(--accent);
@@ -455,6 +452,27 @@
 }
 .switch:focus-visible {
   border-radius: 999px;
+}
+/* Dark mode: no white track. Off is a quiet dark pill with a grey knob; on is
+   a dark lime-tinted track whose knob glows faintly. */
+:root[data-theme='dark'] .switch {
+  background: #262d29;
+  box-shadow: 0 0 0 1px var(--border-strong) inset;
+  transition: background 0.2s, box-shadow 0.2s;
+}
+:root[data-theme='dark'] .switch span {
+  background: #8a948e;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), background 0.2s, box-shadow 0.2s;
+}
+:root[data-theme='dark'] .switch[aria-checked='true'] {
+  background: color-mix(in srgb, var(--accent) 20%, #161b18);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent) inset;
+}
+:root[data-theme='dark'] .switch[aria-checked='true'] span {
+  background: var(--accent);
+  box-shadow:
+    0 0 6px color-mix(in srgb, var(--accent) 55%, transparent),
+    0 0 1px rgba(0, 0, 0, 0.6);
 }
 .card {
   border: 1px solid var(--border);

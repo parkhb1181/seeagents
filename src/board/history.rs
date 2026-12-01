@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
-    io::{BufRead, BufReader},
+    io::BufReader,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::SystemTime,
@@ -70,17 +70,19 @@ fn read_light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> {
     let mut consumed: u64 = 0;
     let mut line = Vec::new();
     while consumed < HEAD_BUDGET {
-        line.clear();
-        let Ok(read) = reader.read_until(b'\n', &mut line) else {
-            break;
+        // Records over the cap are stepped over without being buffered.
+        let read = match super::transcript::read_line_capped(&mut reader, &mut line, RECORD_CAP) {
+            Ok(Some(
+                super::transcript::CappedLine::Complete(read)
+                | super::transcript::CappedLine::Partial { read, over: false },
+            )) => read,
+            Ok(Some(super::transcript::CappedLine::Oversized(read))) => {
+                consumed += read as u64;
+                continue;
+            }
+            _ => break,
         };
-        if read == 0 {
-            break;
-        }
         consumed += read as u64;
-        if read > RECORD_CAP {
-            continue;
-        }
         let Ok(record) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };

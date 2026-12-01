@@ -9,13 +9,14 @@ use super::status::{
     NEEDS_QUIET_REGISTRY_SECONDS, Probe, Reported, STALE_SECONDS, Status, TailState, Writer,
     classify, tail_state,
 };
-use super::tokens::{ClaudeUsage, LogKind, TokenUsage, scan_file_cached};
-use super::transcript::{bounded_records, feed, json_events};
+use super::tokens::{ClaudeUsage, LogKind, TokenUsage, scan_file_cached_at};
+use super::transcript::{bounded_records_at_size, feed, json_events};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::HashMap,
+    fs::{File, Metadata},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::SystemTime,
@@ -242,17 +243,16 @@ pub fn clear_cache() {
     }
 }
 
-fn tail_view_cached(transcript: &Path) -> Option<TailView> {
+fn tail_view_cached(transcript: &Path, file: &mut File, meta: &Metadata) -> Option<TailView> {
     let cache = tail_cache();
 
-    let meta = std::fs::metadata(transcript).ok()?;
     let signature = (meta.len(), meta.modified().ok());
     if let Some((len, modified, view)) = cache.lock().ok().and_then(|g| g.get(transcript).cloned())
         && (len, modified) == signature
     {
         return Some(view);
     }
-    let items = bounded_records(transcript).ok()?;
+    let items = bounded_records_at_size(file, meta.len()).ok()?;
     let events = json_events(&items);
     let view = TailView {
         tail: tail_state(&items),
@@ -287,12 +287,26 @@ pub fn summarize_claude_subagent(
     now: SystemTime,
     parent: impl Into<ParentCtx>,
 ) -> Option<(SubagentSummary, ClaudeUsage)> {
+    let file = File::open(transcript).ok()?;
+    let snapshot = file.metadata().ok()?;
+    summarize_at(transcript, now, parent.into(), file, &snapshot)
+}
+
+// The timestamps, activity and usage on a card must describe the same prefix,
+// even when the writer appends a final response between the two scans.
+fn summarize_at(
+    transcript: &Path,
+    now: SystemTime,
+    parent: ParentCtx,
+    mut file: File,
+    snapshot: &Metadata,
+) -> Option<(SubagentSummary, ClaudeUsage)> {
     let agent_id = agent_id_of(transcript)?;
-    let modified = std::fs::metadata(transcript).ok()?.modified().ok()?;
+    let modified = snapshot.modified().ok()?;
     let meta = read_meta(transcript).unwrap_or_default();
-    let tail_view = tail_view_cached(transcript)?;
+    let tail_view = tail_view_cached(transcript, &mut file, snapshot)?;
     let tail = &tail_view.tail;
-    let stats = scan_file_cached(LogKind::Claude, transcript);
+    let stats = scan_file_cached_at(LogKind::Claude, transcript, file, snapshot);
 
     let age = seconds_between(now, modified);
     let status = subagent_status(&meta, age, parent, tail);
@@ -341,6 +355,7 @@ pub fn list_claude_subagents(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::Write;
     use std::time::Duration;
 
     fn write_jsonl(path: &Path, rows: &[Value], age_seconds: u64) {
@@ -400,6 +415,124 @@ mod tests {
         let empty = parse_meta(&json!({}));
         assert_eq!((empty.depth, empty.finished), (1, false));
         assert_eq!(empty.agent_type, None);
+    }
+
+    #[test]
+    fn growing_subagent_summary_publishes_only_complete_records() {
+        let root = std::env::temp_dir().join(format!("seeagents-sub-{}", uuid::Uuid::new_v4()));
+        let path = root.join("agent-child.jsonl");
+        write_jsonl(&path, &[], 0);
+        let summarize = || {
+            // Observe each snapshot after the active-write grace period.
+            let now =
+                std::fs::metadata(&path).unwrap().modified().unwrap() + Duration::from_secs(300);
+            summarize_claude_subagent(&path, now, Writer::Alive)
+                .unwrap()
+                .0
+        };
+        let empty = summarize();
+        assert!(empty.now_doing.is_empty());
+        assert_eq!(empty.model, None);
+        assert_eq!((empty.tokens.requests, empty.tool_calls), (0, 0));
+
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let rows = child_rows("child", true);
+        for row in &rows[..4] {
+            writeln!(writer, "{row}").unwrap();
+        }
+        writer
+            .write_all(b"{broken\n{\"type\":\"user\",\"message\":{\"content\":\"\xff\"}}\n")
+            .unwrap();
+        let pending = summarize();
+        assert_eq!(pending.status, Status::Needs);
+        assert_eq!(pending.now_doing, "3 matches");
+        assert_eq!((pending.tool_calls, pending.tokens.requests), (2, 1));
+
+        writeln!(writer, "{}", rows[4]).unwrap();
+        let answer = rows[5].to_string();
+        let cut = answer.find('조').unwrap() + 1;
+        writer.write_all(&answer.as_bytes()[..cut]).unwrap();
+        let unfinished = summarize();
+        assert_eq!(unfinished.status, Status::Running);
+        assert_eq!(unfinished.now_doing, "ok");
+        assert_eq!(unfinished.tokens.total, 180);
+        writer.write_all(&answer.as_bytes()[cut..]).unwrap();
+
+        // Finish the line after the summary captured the length. Both parsers
+        // must use the old length even though the descriptor can read the newline.
+        let reader = File::open(&path).unwrap();
+        let snapshot = reader.metadata().unwrap();
+        writer.write_all(b"\n").unwrap();
+        let now = snapshot.modified().unwrap() + Duration::from_secs(300);
+        let (old, _) = summarize_at(&path, now, Writer::Alive.into(), reader, &snapshot).unwrap();
+        assert_eq!(old.status, Status::Running);
+        assert_eq!(old.now_doing, "ok");
+        assert_eq!((old.tokens.requests, old.tokens.total), (1, 180));
+        for _ in 0..2 {
+            let complete = summarize();
+            assert_eq!(complete.status, Status::Done);
+            assert_eq!(complete.now_doing, "조사 완료: 문제 없음");
+            assert_eq!(
+                (
+                    complete.tool_calls,
+                    complete.tokens.requests,
+                    complete.tokens.total
+                ),
+                (2, 2, 295)
+            );
+        }
+        drop(writer);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn large_subagent_summary_counts_usage_outside_its_display_window() {
+        let root = std::env::temp_dir().join(format!("seeagents-sub-{}", uuid::Uuid::new_v4()));
+        let path = root.join("agent-child.jsonl");
+        let rows = child_rows("child", true);
+        write_jsonl(&path, &rows[..1], 0);
+        let mut writer = std::io::BufWriter::new(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap(),
+        );
+        for _ in 0..30_000 {
+            writer.write_all(b"{\"type\":\"metadata\"}\n").unwrap();
+        }
+        // These usage and tool records lie outside both the head and the tail.
+        for row in &rows[1..3] {
+            writeln!(writer, "{row}").unwrap();
+        }
+        writeln!(
+            writer,
+            "{{\"attachment\":\"{}\"}}",
+            "x".repeat(3 * 1024 * 1024)
+        )
+        .unwrap();
+        for row in &rows[3..] {
+            writeln!(writer, "{row}").unwrap();
+        }
+        writer.flush().unwrap();
+        drop(writer);
+        let now = std::fs::metadata(&path).unwrap().modified().unwrap() + Duration::from_secs(300);
+        let (summary, usage) = summarize_claude_subagent(&path, now, Writer::Absent).unwrap();
+        assert_eq!(summary.status, Status::Done);
+        assert_eq!(summary.now_doing, "조사 완료: 문제 없음");
+        assert_eq!(summary.started_at.as_deref(), Some("2033-05-18T03:30:00Z"));
+        assert_eq!(
+            (
+                summary.tool_calls,
+                summary.tokens.requests,
+                summary.tokens.total
+            ),
+            (2, 2, 295)
+        );
+        assert_eq!(usage.total(), summary.tokens);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

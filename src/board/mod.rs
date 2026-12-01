@@ -1013,8 +1013,13 @@ pub fn build_board_from(
             subagents: children,
             subagent_counts,
             orphan_subagent: candidate.parsed.codex_subagent,
-            managed: candidate.kind == LogKind::Claude
-                && crate::sessions::owns_claude_session(&parsed.id),
+            managed: crate::sessions::owns_session(
+                match candidate.kind {
+                    LogKind::Claude => crate::models::ProviderKind::Claude,
+                    LogKind::Codex => crate::models::ProviderKind::Codex,
+                },
+                &parsed.id,
+            ),
             limit: (status == Status::Failed)
                 .then(|| {
                     parsed.tail.limit.map(|r| LimitInfo {

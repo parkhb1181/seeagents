@@ -1,0 +1,869 @@
+//! Codex threads SeeAgents drives itself: one shared `codex app-server` child speaking
+//! JSON-RPC over stdio (one JSON object per line, `{"id","method","params"}` without a
+//! `"jsonrpc"` field), holding every thread SeeAgents opened.
+//!
+//! Flow: `initialize` + `initialized` once; per thread `thread/resume` (or
+//! `thread/start` / `thread/fork`) once; then `turn/start` per message, or
+//! `turn/steer` while a turn runs so the message joins it. `turn/started` /
+//! `turn/completed` keep the busy flag; Stop is `turn/interrupt`. Threads idle for
+//! 30 minutes are let go (`thread/unsubscribe`) so Codex Desktop can write them again.
+//!
+//! Approvals are never granted from here: threads open with `approvalPolicy: never`
+//! as `codex exec` runs, and any request that still comes is declined with a note
+//! on the session.
+//!
+//! Protocol flow follows Orca (stablyai/orca, MIT):
+//! src/main/codex/structured/threads/codex-structured-thread-open.ts,
+//! src/main/codex/structured/turns/codex-structured-turn-steer.ts,
+//! src/main/codex/app-server/shared-servers/codex-shared-server-lease-requests.ts.
+
+use super::{clear_error, mark, set_busy, set_error, unmark};
+use crate::models::ProviderKind;
+use crate::sessions::{enriched_path, run_tracker};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot};
+
+const CODEX: ProviderKind = ProviderKind::Codex;
+/// Opening a thread loads its history and MCP servers: give it time.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const IDLE: Duration = Duration::from_secs(30 * 60);
+
+/// Model, effort and service tier for a turn (already checked by `clean_choice`).
+#[derive(Debug, Default, Clone)]
+pub struct Choice {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub service_tier: Option<String>,
+}
+
+struct Conn {
+    tx: mpsc::UnboundedSender<String>,
+    pid: u32,
+    generation: u64,
+}
+
+struct Waiter {
+    tx: oneshot::Sender<Result<Value, String>>,
+    /// Set for `turn/start`: the reply names the turn now running in this thread.
+    starts_turn_of: Option<String>,
+}
+
+struct Thread {
+    turn: Option<String>,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+struct State {
+    next_id: u64,
+    generation: u64,
+    pending: HashMap<u64, Waiter>,
+    /// Threads the running server holds, with the turn in progress in each.
+    threads: HashMap<String, Thread>,
+}
+
+static CONN: LazyLock<tokio::sync::Mutex<Option<Conn>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(None));
+static STATE: LazyLock<std::sync::Mutex<State>> =
+    LazyLock::new(|| std::sync::Mutex::new(State::default()));
+
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---- framing (pure) ----
+
+fn line(v: Value) -> String {
+    let mut s = v.to_string();
+    s.push('\n');
+    s
+}
+
+fn request_line(id: u64, method: &str, params: &Value) -> String {
+    line(json!({ "id": id, "method": method, "params": params }))
+}
+
+fn notification_line(method: &str) -> String {
+    line(json!({ "method": method }))
+}
+
+fn result_line(id: &Value, result: Value) -> String {
+    line(json!({ "id": id, "result": result }))
+}
+
+fn error_line(id: &Value, code: i64, message: &str) -> String {
+    line(json!({ "id": id, "error": { "code": code, "message": message } }))
+}
+
+#[derive(Debug, PartialEq)]
+enum Frame {
+    Response {
+        id: u64,
+        result: Result<Value, String>,
+    },
+    Request {
+        id: Value,
+        method: String,
+        params: Value,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
+    Other,
+}
+
+fn classify(raw: &str) -> Frame {
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return Frame::Other;
+    };
+    let method = v.get("method").and_then(Value::as_str).map(str::to_owned);
+    let params = v.get("params").cloned().unwrap_or(Value::Null);
+    match (v.get("id"), method) {
+        (Some(id), Some(method)) => Frame::Request {
+            id: id.clone(),
+            method,
+            params,
+        },
+        (None, Some(method)) => Frame::Notification { method, params },
+        (Some(id), None) => {
+            let Some(id) = id.as_u64() else {
+                return Frame::Other;
+            };
+            let result = match v.get("error") {
+                Some(e) => Err(e
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| e.to_string())),
+                None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
+            };
+            Frame::Response { id, result }
+        }
+        (None, None) => Frame::Other,
+    }
+}
+
+fn str_at<'a>(v: &'a Value, path: &str) -> Option<&'a str> {
+    v.pointer(path)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// The thread a frame belongs to.
+fn thread_of(params: &Value) -> Option<String> {
+    str_at(params, "/threadId")
+        .or_else(|| str_at(params, "/conversationId"))
+        .or_else(|| str_at(params, "/thread/id"))
+        .map(str::to_owned)
+}
+
+const NEEDS_CODEX: &str = "Codex asked for approval, which SeeAgents does not give · open this thread in Codex to allow it";
+
+/// The reply to a request from the server. Nothing is ever approved from here: each
+/// gets the schema's own decline (or an error where there is none), and approval
+/// asks leave a note on the thread.
+/// Protocol flow follows Orca (stablyai/orca, MIT): src/main/codex/structured/prompts/codex-server-request-disposition.ts
+fn answer(method: &str, params: &Value) -> (Result<Value, (i64, String)>, Option<String>) {
+    let note = |r| (r, thread_of(params));
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            note(Ok(json!({ "decision": "decline" })))
+        }
+        "applyPatchApproval" | "execCommandApproval" => note(Ok(json!({ "decision": "abort" }))),
+        "item/permissions/requestApproval" => note(Ok(
+            json!({ "permissions": {}, "scope": "turn", "strictAutoReview": true }),
+        )),
+        "mcpServer/elicitation/request" => note(Ok(
+            json!({ "action": "decline", "content": null, "_meta": null }),
+        )),
+        "item/tool/requestUserInput" => note(Err((
+            -32001,
+            "SeeAgents cannot answer questions; open the thread in Codex".to_owned(),
+        ))),
+        "item/tool/call" => (Ok(json!({ "contentItems": [], "success": false })), None),
+        "account/chatgptAuthTokens/refresh" | "attestation/generate" => (
+            Err((-32001, format!("SeeAgents does not handle {method}"))),
+            None,
+        ),
+        _ => (
+            Err((
+                -32000,
+                format!("SeeAgents rejected unrecognized request {method}"),
+            )),
+            None,
+        ),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum TurnEvent {
+    Started {
+        thread: String,
+        turn: String,
+    },
+    Completed {
+        thread: String,
+        error: Option<String>,
+    },
+}
+
+fn turn_event(method: &str, params: &Value) -> Option<TurnEvent> {
+    let thread = thread_of(params)?;
+    match method {
+        "turn/started" => Some(TurnEvent::Started {
+            thread,
+            turn: str_at(params, "/turn/id")?.to_owned(),
+        }),
+        "turn/completed" => {
+            let failed = str_at(params, "/turn/status") == Some("failed");
+            let error = failed.then(|| {
+                str_at(params, "/turn/error/message")
+                    .unwrap_or("The turn failed")
+                    .to_owned()
+            });
+            Some(TurnEvent::Completed { thread, error })
+        }
+        _ => None,
+    }
+}
+
+fn input(prompt: &str) -> Value {
+    json!([{ "type": "text", "text": prompt, "text_elements": [] }])
+}
+
+/// `thread/resume` / `thread/fork` (with `thread`) or `thread/start` parameters. The
+/// model is left to the turn, so a resumed thread keeps its own.
+fn open_params(thread: Option<&str>, cwd: Option<&Path>) -> Value {
+    let mut p = json!({ "approvalPolicy": "never" });
+    match thread {
+        Some(id) => {
+            p["threadId"] = json!(id);
+            p["excludeTurns"] = json!(true);
+        }
+        None => p["threadSource"] = json!("user"),
+    }
+    if let Some(dir) = cwd {
+        p["cwd"] = json!(dir.display().to_string());
+    }
+    p
+}
+
+fn turn_params(thread: &str, prompt: &str, choice: &Choice) -> Value {
+    let mut p = json!({ "threadId": thread, "input": input(prompt) });
+    if let Some(m) = &choice.model {
+        p["model"] = json!(m);
+    }
+    if let Some(e) = &choice.effort {
+        p["effort"] = json!(e);
+    }
+    if let Some(t) = &choice.service_tier {
+        p["serviceTier"] = json!(t);
+    }
+    p
+}
+
+fn steer_params(thread: &str, turn: &str, prompt: &str) -> Value {
+    json!({ "threadId": thread, "expectedTurnId": turn, "input": input(prompt) })
+}
+
+// ---- connection ----
+
+/// Start the shared app-server when it is not running.
+async fn ensure(bin: &Path) -> Result<(), String> {
+    let mut conn = CONN.lock().await;
+    if conn.is_some() {
+        return Ok(());
+    }
+    let mut cmd = crate::platform::cli_command(bin);
+    cmd.env("PATH", enriched_path())
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_ALL", "en_US.UTF-8")
+        .arg("app-server")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(false);
+    if let Some(home) = dirs::home_dir() {
+        cmd.current_dir(home);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("could not start codex app-server: {e}"))?;
+    let pid = child.id().ok_or("codex app-server exited at once")?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+    let stderr = child.stderr.take();
+    let generation = {
+        let mut st = state();
+        st.generation += 1;
+        st.generation
+    };
+
+    // One writer, so requests and replies from any task never interleave.
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        while let Some(l) = rx.recv().await {
+            if stdin.write_all(l.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    let tail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(err) = stderr {
+        let tail = tail.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(err).lines();
+            while let Ok(Some(l)) = lines.next_line().await {
+                if let Ok(mut t) = tail.lock() {
+                    *t = l.chars().take(400).collect();
+                }
+            }
+        });
+    }
+    tokio::spawn(read(generation, stdout, tx.clone(), child, tail));
+    tokio::spawn(reaper(generation));
+
+    // Nothing else is sent before the handshake: the lock is held until it is done.
+    let init = call(
+        &tx,
+        "initialize",
+        json!({ "clientInfo": {
+            "name": "seeagents",
+            "title": "SeeAgents",
+            "version": env!("CARGO_PKG_VERSION"),
+        }}),
+        None,
+        Duration::from_secs(30),
+    )
+    .await;
+    if let Err(e) = init {
+        state().generation += 1;
+        let _ = crate::platform::terminate_pid(pid).await;
+        return Err(format!("codex app-server did not start: {e}"));
+    }
+    let _ = tx.send(notification_line("initialized"));
+    *conn = Some(Conn {
+        tx,
+        pid,
+        generation,
+    });
+    Ok(())
+}
+
+async fn call(
+    tx: &mpsc::UnboundedSender<String>,
+    method: &str,
+    params: Value,
+    starts_turn_of: Option<&str>,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let (wtx, wrx) = oneshot::channel();
+    let id = {
+        let mut st = state();
+        st.next_id += 1;
+        let id = st.next_id;
+        st.pending.insert(
+            id,
+            Waiter {
+                tx: wtx,
+                starts_turn_of: starts_turn_of.map(str::to_owned),
+            },
+        );
+        id
+    };
+    if tx.send(request_line(id, method, &params)).is_err() {
+        state().pending.remove(&id);
+        return Err("codex app-server is not running".into());
+    }
+    match tokio::time::timeout(timeout, wrx).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => Err("codex app-server exited".into()),
+        Err(_) => {
+            state().pending.remove(&id);
+            Err(format!("codex app-server {method} timed out"))
+        }
+    }
+}
+
+/// A request on the running server (none running: an error, nothing is started).
+async fn request(
+    method: &str,
+    params: Value,
+    starts_turn_of: Option<&str>,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let tx = CONN
+        .lock()
+        .await
+        .as_ref()
+        .map(|c| c.tx.clone())
+        .ok_or("codex app-server is not running")?;
+    call(&tx, method, params, starts_turn_of, timeout).await
+}
+
+async fn read(
+    generation: u64,
+    stdout: tokio::process::ChildStdout,
+    tx: mpsc::UnboundedSender<String>,
+    mut child: tokio::process::Child,
+    tail: std::sync::Arc<std::sync::Mutex<String>>,
+) {
+    let mut lines = BufReader::new(stdout).lines();
+    while let Ok(Some(raw)) = lines.next_line().await {
+        match classify(&raw) {
+            Frame::Response { id, result } => {
+                let mut st = state();
+                let Some(w) = st.pending.remove(&id) else {
+                    continue;
+                };
+                // Noted before anything later on the wire is read, so a quick
+                // `turn/completed` still clears it.
+                if let (Some(thread), Ok(r)) = (&w.starts_turn_of, &result)
+                    && let Some(turn) = str_at(r, "/turn/id")
+                    && let Some(t) = st.threads.get_mut(thread)
+                {
+                    t.turn = Some(turn.to_owned());
+                }
+                drop(st);
+                let _ = w.tx.send(result);
+            }
+            Frame::Request { id, method, params } => {
+                let (reply, note) = answer(&method, &params);
+                let _ = tx.send(match reply {
+                    Ok(v) => result_line(&id, v),
+                    Err((code, msg)) => error_line(&id, code, &msg),
+                });
+                if let Some(thread) = note {
+                    set_error(CODEX, &thread, NEEDS_CODEX);
+                }
+            }
+            Frame::Notification { method, params } => match turn_event(&method, &params) {
+                Some(TurnEvent::Started { thread, turn }) => {
+                    if let Some(t) = state().threads.get_mut(&thread) {
+                        t.turn = Some(turn);
+                    }
+                    set_busy(CODEX, &thread, true);
+                }
+                Some(TurnEvent::Completed { thread, error }) => {
+                    if let Some(t) = state().threads.get_mut(&thread) {
+                        t.turn = None;
+                        t.last_used = Instant::now();
+                    }
+                    set_busy(CODEX, &thread, false);
+                    let cancelled = run_tracker()
+                        .lock()
+                        .map(|mut g| g.cancelled.remove(&super::key(CODEX, &thread)))
+                        .ok()
+                        .flatten()
+                        .unwrap_or(false);
+                    if let Some(e) = error
+                        && !cancelled
+                    {
+                        set_error(CODEX, &thread, &e);
+                    }
+                }
+                None => {}
+            },
+            Frame::Other => {}
+        }
+    }
+    // The server is gone: its threads are not ours any more and nothing runs in them.
+    let reason = tail.lock().map(|t| t.clone()).unwrap_or_default();
+    let (threads, pending) = {
+        let mut st = state();
+        if st.generation != generation {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                st.threads.drain().map(|(k, _)| k).collect::<Vec<_>>(),
+                st.pending.drain().map(|(_, w)| w).collect::<Vec<_>>(),
+            )
+        }
+    };
+    for w in pending {
+        let _ = w.tx.send(Err(if reason.is_empty() {
+            "codex app-server exited".into()
+        } else {
+            format!("codex app-server exited: {reason}")
+        }));
+    }
+    for t in threads {
+        unmark(CODEX, &t);
+        set_busy(CODEX, &t, false);
+    }
+    let mut conn = CONN.lock().await;
+    if conn.as_ref().is_some_and(|c| c.generation == generation) {
+        *conn = None;
+    }
+    drop(conn);
+    let _ = child.wait().await;
+}
+
+/// Lets go of threads idle past `IDLE`, and of the server once it holds none.
+async fn reaper(generation: u64) {
+    let mut empty_since = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let (idle, empty) = {
+            let mut st = state();
+            if st.generation != generation {
+                return;
+            }
+            let idle: Vec<String> = st
+                .threads
+                .iter()
+                .filter(|(_, t)| t.turn.is_none() && t.last_used.elapsed() >= IDLE)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in &idle {
+                st.threads.remove(k);
+            }
+            (idle, st.threads.is_empty())
+        };
+        for t in idle {
+            unmark(CODEX, &t);
+            let _ = request(
+                "thread/unsubscribe",
+                json!({ "threadId": t }),
+                None,
+                REQUEST_TIMEOUT,
+            )
+            .await;
+        }
+        if !empty {
+            empty_since = Instant::now();
+        } else if empty_since.elapsed() >= IDLE {
+            shutdown().await;
+            return;
+        }
+    }
+}
+
+fn hold(thread: &str) {
+    state()
+        .threads
+        .entry(thread.to_owned())
+        .or_insert(Thread {
+            turn: None,
+            last_used: Instant::now(),
+        })
+        .last_used = Instant::now();
+    mark(CODEX, thread);
+}
+
+fn holds(thread: &str) -> bool {
+    state().threads.contains_key(thread)
+}
+
+/// `thread/resume`, unarchiving first when Codex says the thread is archived.
+async fn resume(thread: &str, cwd: Option<&Path>) -> Result<(), String> {
+    let params = open_params(Some(thread), cwd);
+    let opened = match request("thread/resume", params.clone(), None, OPEN_TIMEOUT).await {
+        Err(e) if e.contains("is archived") => {
+            let _ = request(
+                "thread/unarchive",
+                json!({ "threadId": thread }),
+                None,
+                REQUEST_TIMEOUT,
+            )
+            .await;
+            request("thread/resume", params, None, OPEN_TIMEOUT).await?
+        }
+        other => other?,
+    };
+    match str_at(&opened, "/thread/id") {
+        Some(id) if id == thread => Ok(()),
+        Some(id) => Err(format!("codex app-server resumed {id} instead of {thread}")),
+        None => Err("codex app-server did not name the thread it opened".into()),
+    }
+}
+
+/// Start a turn, or join the running one with `turn/steer`.
+async fn turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), String> {
+    clear_error(CODEX, thread);
+    let running = state().threads.get(thread).and_then(|t| t.turn.clone());
+    if let Some(turn_id) = running
+        && request(
+            "turn/steer",
+            steer_params(thread, &turn_id, prompt),
+            None,
+            REQUEST_TIMEOUT,
+        )
+        .await
+        .is_ok()
+    {
+        set_busy(CODEX, thread, true);
+        return Ok(());
+    }
+    // The steer missed (that turn just ended): a new turn instead.
+    set_busy(CODEX, thread, true);
+    match request(
+        "turn/start",
+        turn_params(thread, prompt, choice),
+        Some(thread),
+        REQUEST_TIMEOUT,
+    )
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            set_busy(CODEX, thread, false);
+            set_error(CODEX, thread, &e);
+            Err(e)
+        }
+    }
+}
+
+/// The app-server could not be started at all (an older Codex, say): the caller
+/// may use `codex exec` instead.
+pub fn unavailable(err: &str) -> bool {
+    err.starts_with("could not start codex app-server")
+        || err.starts_with("codex app-server did not start")
+}
+
+/// Send `prompt` to Codex thread `thread` through the shared app-server (with
+/// `fork`, to a new branch of it). Returns the thread the message went to.
+pub async fn send(
+    bin: &Path,
+    cwd: Option<&Path>,
+    thread: &str,
+    prompt: &str,
+    choice: &Choice,
+    fork: bool,
+) -> Result<String, String> {
+    ensure(bin).await?;
+    let target = if fork {
+        let r = request(
+            "thread/fork",
+            open_params(Some(thread), cwd),
+            None,
+            OPEN_TIMEOUT,
+        )
+        .await?;
+        str_at(&r, "/thread/id")
+            .ok_or("codex app-server did not name the fork")?
+            .to_owned()
+    } else {
+        if !holds(thread) {
+            resume(thread, cwd).await?;
+        }
+        thread.to_owned()
+    };
+    hold(&target);
+    turn(&target, prompt, choice).await?;
+    Ok(target)
+}
+
+/// Start a new Codex thread in `cwd` and send it `prompt`. Returns its id.
+pub async fn start(
+    bin: &Path,
+    cwd: &Path,
+    prompt: &str,
+    choice: &Choice,
+) -> Result<String, String> {
+    ensure(bin).await?;
+    let mut params = open_params(None, Some(cwd));
+    if let Some(m) = &choice.model {
+        params["model"] = json!(m);
+    }
+    let r = request("thread/start", params, None, OPEN_TIMEOUT).await?;
+    let id = str_at(&r, "/thread/id")
+        .ok_or("codex app-server did not name the thread it started")?
+        .to_owned();
+    hold(&id);
+    turn(&id, prompt, choice).await?;
+    Ok(id)
+}
+
+/// Interrupt the turn running in an owned thread. `false` when nothing of ours runs.
+pub async fn stop(thread: &str) -> bool {
+    let Some(turn_id) = state().threads.get(thread).and_then(|t| t.turn.clone()) else {
+        return false;
+    };
+    if let Ok(mut g) = run_tracker().lock() {
+        g.cancelled.insert(super::key(CODEX, thread), true);
+    }
+    set_busy(CODEX, thread, false);
+    request(
+        "turn/interrupt",
+        json!({ "threadId": thread, "turnId": turn_id }),
+        None,
+        REQUEST_TIMEOUT,
+    )
+    .await
+    .is_ok()
+}
+
+/// End the shared server (app shutdown, or nothing held for a long while).
+pub async fn shutdown() {
+    let conn = CONN.lock().await.take();
+    let threads: Vec<String> = {
+        let mut st = state();
+        st.generation += 1;
+        st.pending.clear();
+        st.threads.drain().map(|(k, _)| k).collect()
+    };
+    for t in threads {
+        unmark(CODEX, &t);
+        set_busy(CODEX, &t, false);
+    }
+    if let Some(c) = conn {
+        let _ = crate::platform::terminate_pid(c.pid).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_single_json_lines() {
+        let l = request_line(
+            7,
+            "turn/start",
+            &turn_params("t1", "a\nb", &Choice::default()),
+        );
+        assert!(l.ends_with('\n') && l.matches('\n').count() == 1);
+        let v: Value = serde_json::from_str(l.trim()).unwrap();
+        assert_eq!(v["id"], 7);
+        assert_eq!(v["method"], "turn/start");
+        assert!(v.get("jsonrpc").is_none());
+        assert_eq!(v["params"]["threadId"], "t1");
+        assert_eq!(v["params"]["input"][0]["type"], "text");
+        assert_eq!(v["params"]["input"][0]["text"], "a\nb");
+        assert!(v["params"].get("model").is_none());
+        let n: Value = serde_json::from_str(notification_line("initialized").trim()).unwrap();
+        assert_eq!(n, json!({ "method": "initialized" }));
+    }
+
+    #[test]
+    fn turn_params_carry_the_choice() {
+        let c = Choice {
+            model: Some("gpt-5.5".into()),
+            effort: Some("high".into()),
+            service_tier: Some("priority".into()),
+        };
+        let p = turn_params("t", "x", &c);
+        assert_eq!(p["model"], "gpt-5.5");
+        assert_eq!(p["effort"], "high");
+        assert_eq!(p["serviceTier"], "priority");
+        let s = steer_params("t", "turn-1", "y");
+        assert_eq!(s["expectedTurnId"], "turn-1");
+        assert_eq!(s["input"][0]["text"], "y");
+    }
+
+    #[test]
+    fn threads_open_without_approvals() {
+        let r = open_params(Some("t"), Some(Path::new("/w")));
+        assert_eq!(r["approvalPolicy"], "never");
+        assert_eq!(r["threadId"], "t");
+        assert_eq!(r["excludeTurns"], true);
+        assert_eq!(r["cwd"], "/w");
+        assert!(r.get("model").is_none());
+        let s = open_params(None, None);
+        assert_eq!(s["approvalPolicy"], "never");
+        assert_eq!(s["threadSource"], "user");
+        assert!(s.get("threadId").is_none());
+    }
+
+    #[test]
+    fn frames_are_told_apart() {
+        assert_eq!(
+            classify(r#"{"id":3,"result":{"turn":{"id":"u"}}}"#),
+            Frame::Response {
+                id: 3,
+                result: Ok(json!({"turn":{"id":"u"}}))
+            }
+        );
+        assert_eq!(
+            classify(
+                r#"{"id":4,"error":{"code":-32600,"message":"thread x already has an active writer"}}"#
+            ),
+            Frame::Response {
+                id: 4,
+                result: Err("thread x already has an active writer".into())
+            }
+        );
+        assert!(matches!(
+            classify(r#"{"id":0,"method":"item/commandExecution/requestApproval","params":{}}"#),
+            Frame::Request { .. }
+        ));
+        assert!(matches!(
+            classify(r#"{"method":"turn/started","params":{}}"#),
+            Frame::Notification { .. }
+        ));
+        assert_eq!(classify("garbage"), Frame::Other);
+    }
+
+    #[test]
+    fn approvals_are_declined_and_noted() {
+        let p = json!({ "threadId": "t1", "turnId": "u", "itemId": "i" });
+        let (r, note) = answer("item/commandExecution/requestApproval", &p);
+        assert_eq!(r.unwrap(), json!({ "decision": "decline" }));
+        assert_eq!(note.as_deref(), Some("t1"));
+        let (r, _) = answer("item/fileChange/requestApproval", &p);
+        assert_eq!(r.unwrap()["decision"], "decline");
+        let (r, note) = answer("applyPatchApproval", &json!({ "conversationId": "c1" }));
+        assert_eq!(r.unwrap()["decision"], "abort");
+        assert_eq!(note.as_deref(), Some("c1"));
+        let (r, _) = answer("item/permissions/requestApproval", &p);
+        assert_eq!(r.unwrap()["permissions"], json!({}));
+        let (r, _) = answer("mcpServer/elicitation/request", &p);
+        assert_eq!(r.unwrap()["action"], "decline");
+        assert!(answer("item/tool/requestUserInput", &p).0.is_err());
+        assert!(answer("something/new", &p).0.is_err());
+        // Line shapes of the replies.
+        let ok: Value =
+            serde_json::from_str(result_line(&json!(5), json!({"a":1})).trim()).unwrap();
+        assert_eq!(ok, json!({ "id": 5, "result": { "a": 1 } }));
+        let err: Value =
+            serde_json::from_str(error_line(&json!("s"), -32000, "no").trim()).unwrap();
+        assert_eq!(err["error"]["code"], -32000);
+        assert_eq!(err["id"], "s");
+    }
+
+    #[test]
+    fn turn_notifications_track_the_running_turn() {
+        assert_eq!(
+            turn_event(
+                "turn/started",
+                &json!({ "threadId": "t", "turn": { "id": "u", "status": "inProgress" } })
+            ),
+            Some(TurnEvent::Started {
+                thread: "t".into(),
+                turn: "u".into()
+            })
+        );
+        assert_eq!(
+            turn_event(
+                "turn/completed",
+                &json!({ "threadId": "t", "turn": { "id": "u", "status": "completed" } })
+            ),
+            Some(TurnEvent::Completed {
+                thread: "t".into(),
+                error: None
+            })
+        );
+        assert_eq!(
+            turn_event(
+                "turn/completed",
+                &json!({ "threadId": "t", "turn": { "id": "u", "status": "failed", "error": { "message": "limit" } } })
+            ),
+            Some(TurnEvent::Completed {
+                thread: "t".into(),
+                error: Some("limit".into())
+            })
+        );
+        assert_eq!(
+            turn_event("item/started", &json!({ "threadId": "t" })),
+            None
+        );
+    }
+}

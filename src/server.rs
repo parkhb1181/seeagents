@@ -337,10 +337,15 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
                     .filter(|(_, d)| matches!(d, owned::registry::Decision::Kill { .. }))
                     .count();
                 tracing::info!(killed, "owned sessions from the last run reconciled");
+                // Only now may a session be resumed: its old process is gone.
+                owned::registry::mark_reconciled();
             });
+        } else {
+            owned::registry::mark_reconciled();
         }
         spawn_background(&state)
     } else {
+        owned::registry::mark_reconciled();
         Vec::new()
     };
 

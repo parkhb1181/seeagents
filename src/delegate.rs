@@ -422,6 +422,9 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
         // Claude Code refuses to start inside another Claude Code session otherwise.
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        // Run from an owned session, the delegate is not one: its approval hook must
+        // not step aside (the token stays, so its process group is still ours).
+        .env_remove(crate::sessions::owned::registry::OWNED_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

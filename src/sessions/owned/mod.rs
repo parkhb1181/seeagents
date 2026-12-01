@@ -101,29 +101,51 @@ fn max_owned() -> usize {
 async fn make_room(
     held: Option<&mut std::collections::HashMap<String, stream::Owned>>,
 ) -> Result<(), String> {
+    // Never spawn while the last run's processes are undecided: one of them may
+    // still be writing the session about to be resumed.
+    if !registry::wait_reconciled(Duration::from_secs(20)).await {
+        return Err(
+            "SeeAgents is still cleaning up after its last run; try again in a moment".into(),
+        );
+    }
     let max = max_owned();
-    match registry::room(&registry::list(), max) {
-        registry::Room::Free => Ok(()),
-        registry::Room::Full => Err(registry::full_error(max)),
-        registry::Room::Evict(k) if k == registry::CODEX_SERVER => {
-            tracing::info!("owned cap reached; letting go of the idle codex app-server");
-            codex::shutdown().await;
-            Ok(())
-        }
-        registry::Room::Evict(k) => {
-            tracing::info!(key = %k, "owned cap reached; letting go of an idle session");
-            if let Some(id) = k.strip_prefix("antigravity:")
-                && acp::holds(id).await
-            {
-                acp::release(&k).await;
+    let mut held = held;
+    // One eviction, then a fresh look: a let-go that did not happen (the session
+    // became busy meanwhile) must not count as room.
+    for _ in 0..2 {
+        match registry::room_with(&registry::list(), max, registry::reserved()) {
+            registry::Room::Free => {
+                registry::reserve();
                 return Ok(());
             }
-            match held {
-                Some(map) => stream::release(map, &k),
-                None => stream::release(&mut *stream::OWNED.lock().await, &k),
+            registry::Room::Full => return Err(registry::full_error(max)),
+            registry::Room::Evict(k) if k == registry::CODEX_SERVER => {
+                tracing::info!("owned cap reached; letting go of the idle codex app-server");
+                if !codex::close_if_idle().await {
+                    return Err(registry::full_error(max));
+                }
             }
+            registry::Room::Evict(k) => {
+                tracing::info!(key = %k, "owned cap reached; letting go of an idle session");
+                if let Some(id) = k.strip_prefix("antigravity:")
+                    && acp::holds(id).await
+                {
+                    acp::release(&k).await;
+                } else {
+                    match held.as_deref_mut() {
+                        Some(map) => stream::release(map, &k),
+                        None => stream::release(&mut *stream::OWNED.lock().await, &k),
+                    }
+                }
+            }
+        }
+    }
+    match registry::room_with(&registry::list(), max, registry::reserved()) {
+        registry::Room::Free => {
+            registry::reserve();
             Ok(())
         }
+        _ => Err(registry::full_error(max)),
     }
 }
 
@@ -159,6 +181,7 @@ pub async fn sweep() {
 /// cancelled and the `agy acp` processes and the Codex server get SIGTERM; whatever still
 /// runs after a grace period is signalled, then killed.
 pub async fn stop_all() {
+    let before = registry::list();
     let mut pids = stream::close_all().await;
     pids.extend(acp::close_all().await);
     if let Some(pid) = codex::close().await {
@@ -173,6 +196,13 @@ pub async fn stop_all() {
         let _ =
             tokio::task::spawn_blocking(move || registry::signal(pid, cfg!(unix), "KILL")).await;
     }
+    // What the agents started and left behind in their groups (dev servers,
+    // MCP servers) once the agents themselves are gone.
+    let _ = tokio::time::timeout(
+        Duration::from_millis(1500),
+        tokio::task::spawn_blocking(move || registry::end_leftover_groups(&before)),
+    )
+    .await;
     registry::clear();
 }
 

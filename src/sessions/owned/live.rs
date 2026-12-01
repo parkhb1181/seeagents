@@ -68,6 +68,8 @@ pub enum Ev {
     Replace { seg: Option<String>, text: String },
     /// The turn ended.
     End,
+    /// A turn runs, maybe one the agent started on its own (a background task woke it).
+    Running,
     /// The conversation was summarised.
     Compacted {
         before: Option<u64>,
@@ -91,6 +93,12 @@ impl Snapshot {
                 self.running = false;
                 self.done = true;
                 self.compacting = false;
+            }
+            Ev::Running => {
+                if !self.running {
+                    self.new_segment(None);
+                    self.running = true;
+                }
             }
             Ev::Compacted { before, after } => {
                 let auto = self.compacted.as_ref().is_some_and(|c| c.at == 0 && c.auto);
@@ -218,8 +226,17 @@ pub fn subscribe(provider: ProviderKind, id: &str) -> watch::Receiver<Snapshot> 
 
 // ---- reading the agents' output (pure) ----
 
-/// Claude `stream-json` with `--include-partial-messages`.
+/// Claude `stream-json` with `--include-partial-messages`. Only root frames count:
+/// a subagent's output (`parent_tool_use_id`) is not the reply. Turns start and end
+/// with `session_state_changed` (`CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS`); a `result`
+/// alone does not end one (a message sent mid-turn folds into it, and a background
+/// task can wake Claude after it), so `stream` decides that when the state is missing.
+/// Follows Orca (stablyai/orca, MIT): src/main/claude/structured/turns/claude-turn-opening.ts,
+/// src/main/claude/structured/turns/claude-session-state-turn-over.ts
 pub fn claude_event(v: &Value) -> Option<Ev> {
+    if !claude_root(v) {
+        return None;
+    }
     match v.get("type").and_then(Value::as_str)? {
         "stream_event" => {
             let e = v.get("event")?;
@@ -241,17 +258,31 @@ pub fn claude_event(v: &Value) -> Option<Ev> {
                 _ => None,
             }
         }
-        "system" if v.get("subtype").and_then(Value::as_str) == Some("compact_boundary") => {
-            let m = v.get("compact_metadata");
-            let n = |k: &str| m.and_then(|m| m.get(k)).and_then(Value::as_u64);
-            Some(Ev::Compacted {
-                before: n("pre_tokens"),
-                after: n("post_tokens"),
-            })
-        }
-        "result" => Some(Ev::End),
+        "system" => match v.get("subtype").and_then(Value::as_str)? {
+            "compact_boundary" => {
+                let m = v.get("compact_metadata");
+                let n = |k: &str| m.and_then(|m| m.get(k)).and_then(Value::as_u64);
+                Some(Ev::Compacted {
+                    before: n("pre_tokens"),
+                    after: n("post_tokens"),
+                })
+            }
+            "session_state_changed" => match v.get("state").and_then(Value::as_str)? {
+                "idle" => Some(Ev::End),
+                // `requires_action`: still in the turn, waiting on an answer.
+                _ => Some(Ev::Running),
+            },
+            _ => None,
+        },
         _ => None,
     }
+}
+
+/// A frame of the main conversation, not of a subagent. An omitted parent counts as
+/// root (older builds).
+/// Follows Orca (stablyai/orca, MIT): src/main/claude/structured/turns/claude-turn-opening.ts (isRootClaudeFrame)
+pub fn claude_root(v: &Value) -> bool {
+    !v.get("parent_tool_use_id").is_some_and(Value::is_string)
 }
 
 /// Antigravity `step_update` of the agent's answer step: `text_delta` adds to it (what
@@ -342,10 +373,54 @@ mod tests {
             seg: None,
             text: "done".into(),
         });
-        s.apply(claude_event(&json!({"type":"result","is_error":false})).unwrap());
+        assert_eq!(
+            claude_event(&json!({"type":"result","is_error":false})),
+            None,
+            "a result alone does not end the turn"
+        );
+        s.apply(
+            claude_event(
+                &json!({"type":"system","subtype":"session_state_changed","state":"idle"}),
+            )
+            .unwrap(),
+        );
         assert_eq!(s.text, "done");
         assert!(!s.running && s.done);
         assert_eq!(s.segment, 2);
+    }
+
+    #[test]
+    fn subagent_frames_are_not_the_reply() {
+        let sub = json!({"type":"stream_event","parent_tool_use_id":"toolu_1",
+            "event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"sub"}}});
+        assert_eq!(claude_event(&sub), None);
+        let root = json!({"type":"stream_event","parent_tool_use_id":null,
+            "event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}}});
+        assert!(claude_event(&root).is_some());
+        assert!(claude_root(&json!({"type":"result"})));
+        assert!(!claude_root(
+            &json!({"type":"result","parent_tool_use_id":""})
+        ));
+    }
+
+    #[test]
+    fn a_turn_claude_starts_itself_shows_as_running() {
+        let state = |s: &str| json!({"type":"system","subtype":"session_state_changed","state":s});
+        let mut s = run(vec![
+            Ev::Append {
+                seg: None,
+                text: "old".into(),
+            },
+            Ev::End,
+        ]);
+        // A background task finished and woke Claude: no message of ours.
+        s.apply(claude_event(&state("running")).unwrap());
+        assert!(s.running && !s.done && s.text.is_empty());
+        let seg = s.segment;
+        s.apply(claude_event(&state("requires_action")).unwrap());
+        assert_eq!(s.segment, seg, "still the same turn");
+        s.apply(claude_event(&state("idle")).unwrap());
+        assert!(!s.running && s.done);
     }
 
     #[test]

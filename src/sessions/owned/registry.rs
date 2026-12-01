@@ -167,12 +167,70 @@ fn records() -> std::sync::MutexGuard<'static, BTreeMap<String, Record>> {
 /// Where the registry is kept, and what the previous run left there. Called once at
 /// server start, before any owned process is spawned.
 pub fn init(data_dir: &Path) -> Option<Journal> {
-    let path = data_dir.join(FILE);
-    let previous = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Journal>(&raw).ok());
+    let main = data_dir.join(FILE);
+    let read = |p: &Path| {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Journal>(&raw).ok())
+    };
+    // Another SeeAgents (a CLI server next to the app) that still runs keeps its
+    // journal: this one writes its own, so neither overwrites the other's records.
+    let previous = read(&main);
+    let path = if previous.as_ref().is_some_and(owner_alive) {
+        data_dir.join(format!("owned-{}.json", std::process::id()))
+    } else {
+        main.clone()
+    };
+    // Journals of other instances that are gone now: theirs to reconcile too.
+    let mut all = previous.filter(|j| !owner_alive(j)).unwrap_or_default();
+    if let Ok(dir) = std::fs::read_dir(data_dir) {
+        for e in dir.flatten() {
+            let p = e.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("owned-")
+                && name.ends_with(".json")
+                && p != path
+                && let Some(j) = read(&p)
+                && !owner_alive(&j)
+            {
+                all.records.extend(j.records);
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
     let _ = PATH.set(path);
-    previous
+    // Kept in the journal until reconciliation decides them, so a crash before
+    // then does not lose them.
+    if let Ok(mut prev) = PREVIOUS.lock() {
+        *prev = all.records.clone();
+    }
+    (!all.records.is_empty()).then_some(all)
+}
+
+/// Records the last run left, until `reconcile` has decided them.
+static PREVIOUS: LazyLock<Mutex<Vec<Record>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Set once the last run's processes are decided; spawning waits for it, so a
+/// session is never resumed while its old process may still write it.
+/// Follows Orca (stablyai/orca, MIT): src/main/runtime/agent-session/ownership/agent-session-lease-adjudication.ts
+static RECONCILED: LazyLock<tokio::sync::watch::Sender<bool>> =
+    LazyLock::new(|| tokio::sync::watch::channel(false).0);
+
+/// The last run's processes are decided (or there were none).
+pub fn mark_reconciled() {
+    if let Ok(mut prev) = PREVIOUS.lock() {
+        prev.clear();
+    }
+    RECONCILED.send_replace(true);
+    persist(&records());
+}
+
+/// Wait (at most `limit`) until `mark_reconciled`.
+pub async fn wait_reconciled(limit: std::time::Duration) -> bool {
+    let mut rx = RECONCILED.subscribe();
+    tokio::time::timeout(limit, rx.wait_for(|done| *done))
+        .await
+        .is_ok_and(|r| r.is_ok())
 }
 
 /// SeeAgents' data folder, once the server has set the registry up.
@@ -187,7 +245,13 @@ fn persist(map: &BTreeMap<String, Record>) {
         version: 1,
         owner_pid: Some(me),
         owner_started_at: start_time(me),
-        records: map.values().cloned().collect(),
+        records: {
+            let mut all: Vec<Record> = map.values().cloned().collect();
+            if let Ok(prev) = PREVIOUS.lock() {
+                all.extend(prev.iter().filter(|r| !map.contains_key(&r.key)).cloned());
+            }
+            all
+        },
     };
     let Ok(text) = serde_json::to_string_pretty(&journal) else {
         return;
@@ -208,11 +272,37 @@ fn change<T>(f: impl FnOnce(&mut BTreeMap<String, Record>) -> T) -> T {
     out
 }
 
-/// Add or replace a record.
+/// Add or replace a record. A process record uses up one reservation.
 pub fn put(rec: Record) {
+    if rec.is_process()
+        && let Ok(mut r) = RESERVED.lock()
+    {
+        r.pop();
+    }
     change(|m| {
         m.insert(rec.key.clone(), rec);
     });
+}
+
+/// Room promised to spawns that have not registered yet (they expire after a
+/// minute, for a spawn that failed), so concurrent starts cannot all see room.
+/// Follows Orca (stablyai/orca, MIT): src/main/daemon/admission/terminal-spawn-gate.ts (tryReserve)
+static RESERVED: LazyLock<Mutex<Vec<std::time::Instant>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Live reservations.
+pub fn reserved() -> usize {
+    RESERVED.lock().map_or(0, |mut r| {
+        r.retain(|t| t.elapsed() < std::time::Duration::from_secs(60));
+        r.len()
+    })
+}
+
+/// Promise room to one spawn.
+pub fn reserve() {
+    if let Ok(mut r) = RESERVED.lock() {
+        r.push(std::time::Instant::now());
+    }
 }
 
 pub fn remove(key: &str) {
@@ -310,15 +400,26 @@ pub enum Room {
 /// Whether one more owned process fits under `max`; if not, the least recently used
 /// process with no turn running (a server counts as busy while any of its threads is).
 /// Follows Orca (stablyai/orca, MIT): src/main/daemon/admission/terminal-spawn-gate.ts
+#[cfg(test)]
 pub fn room(records: &[Record], max: usize) -> Room {
+    room_with(records, max, 0)
+}
+
+/// `room` with `pending` spawns already promised room.
+pub fn room_with(records: &[Record], max: usize, pending: usize) -> Room {
     let procs: Vec<&Record> = records.iter().filter(|r| r.is_process()).collect();
-    if procs.len() < max {
+    if procs.len() + pending < max {
         return Room::Free;
     }
     let busy = |r: &Record| match r.role {
-        Role::Server => records
-            .iter()
-            .any(|t| t.host.as_deref() == Some(r.key.as_str()) && t.state == State::Running),
+        // A server still starting (its handshake) is never evicted from under the
+        // send that started it.
+        Role::Server => {
+            r.state == State::Starting
+                || records
+                    .iter()
+                    .any(|t| t.host.as_deref() == Some(r.key.as_str()) && t.state == State::Running)
+        }
         _ => r.state == State::Running || r.state == State::Starting,
     };
     procs
@@ -474,6 +575,54 @@ pub fn signal(pid: u32, group: bool, sig: &str) -> bool {
     }
 }
 
+/// Processes still in process group `pgid` after its leader is gone (a background
+/// dev server, an MCP server, a wrapper's native child). The group counts as ours
+/// only when one member started no earlier than our process and carries our spawn
+/// token (system binaries such as /bin/sh do not show their environment on macOS,
+/// the agents' own binaries do).
+/// Follows Orca (stablyai/orca, MIT): src/main/provider-process/provider-group-orphan-guard.ts
+#[cfg(unix)]
+pub fn group_is_ours(pgid: u32, token: &str, started: u64) -> bool {
+    let Ok(out) = std::process::Command::new("pgrep")
+        .args(["-g", &pgid.to_string()])
+        .output()
+    else {
+        return false;
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .filter_map(|pid| observe(pid, token))
+        .any(|o| o.has_token && o.start_time + 1 >= started)
+}
+
+#[cfg(not(unix))]
+pub fn group_is_ours(_pgid: u32, _token: &str, _started: u64) -> bool {
+    false
+}
+
+/// End a whole process group: TERM, a short wait, then KILL.
+pub fn end_group(pgid: u32) {
+    signal(pgid, true, "TERM");
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    signal(pgid, true, "KILL");
+}
+
+/// Groups of `records` whose members outlived their leader, verified ours.
+pub fn end_leftover_groups(records: &[Record]) {
+    for r in records {
+        if let (Some(pgid), Some(token), Some(started)) =
+            (r.pgid, r.spawn_token.as_deref(), r.process_started_at)
+            && pgid > 1
+            && !token.is_empty()
+            && group_is_ours(pgid, token, started)
+        {
+            tracing::info!(key = %r.key, pgid, "ending what was left of an owned process group");
+            end_group(pgid);
+        }
+    }
+}
+
 /// End the processes the previous run left behind, verified one by one; everything
 /// else is only forgotten. Blocking (up to a few seconds per survivor of SIGTERM).
 /// Follows Orca (stablyai/orca, MIT): src/main/runtime/agent-session/ownership/agent-session-restart-reconciliation.ts
@@ -503,6 +652,11 @@ pub fn reconcile(previous: Journal) -> Vec<(Record, Decision)> {
             && rec.pid.is_some()
         {
             tracing::info!(key = %rec.key, reason, "owned record dropped");
+            // The agent exited on its own (stdin closed with us), but what it
+            // started may still run in its group.
+            if reason == "gone" {
+                end_leftover_groups(std::slice::from_ref(&rec));
+            }
         }
         out.push((rec, decision));
     }

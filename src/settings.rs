@@ -499,6 +499,14 @@ impl Settings {
             5,
             240,
         )?;
+        // A session let go first is never summarised.
+        if s.auto_compact && s.compact_idle_minutes >= s.owned_idle_minutes {
+            return Err(FieldError::new(
+                "sessions.compactIdleMinutes",
+                "out_of_range",
+                "must be shorter than sessions.ownedIdleMinutes",
+            ));
+        }
         in_range(
             "sessions.compactMinTokens",
             s.compact_min_tokens,

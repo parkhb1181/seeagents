@@ -50,18 +50,22 @@
     "markRead": "标为已读",
     "rename": "重命名",
     "renameLabel": "会话名称",
-    "archive": "归档",
-    "unarchive": "取消归档",
-    "archived": "已归档",
+    "archive": "隐藏",
+    "unarchive": "重新显示",
+    "archived": "已隐藏的会话",
     "trash": "移到废纸篓",
     "trashTitle": "将此会话移到废纸篓？",
     "trashBody": "“{title}”的记录文件将移到废纸篓，可以从那里恢复。",
     "trashConfirm": "移到废纸篓",
     "agent": "智能体",
-    "moreAgents": "还有 {n} 个智能体",
     "openWindow": "在新窗口中打开",
     "splitBelow": "{title} — 在下方分屏打开",
-    "moreAgents_one": "还有 1 个智能体"
+    "showHidden": "显示 {n} 个已隐藏的会话",
+    "showHidden_one": "显示 1 个已隐藏的会话",
+    "hideHidden": "收起已隐藏的会话",
+    "pinDrop": "拖到这里以固定",
+    "searchAll": "在对话内容中搜索“{q}”",
+    "subToggle": "{title} 的子智能体"
   },
   "pane": {
     "label": "窗格 {n}",
@@ -134,7 +138,9 @@
     "done": "已完成 {n}",
     "allDone": "全部完成",
     "collapse": "收起",
-    "expand": "展开"
+    "expand": "展开",
+    "waiting": "等待 {n}",
+    "failed": "失败 {n}"
   },
   "composer": {
     "label": "{title} 输入",

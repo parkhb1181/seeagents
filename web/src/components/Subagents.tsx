@@ -7,6 +7,7 @@ import { fmtCompact, fmtDuration } from '../lib/format';
 import { usePoll } from '../lib/poll';
 import { orderSubagents } from '../lib/status';
 import type { BoardProvider, ChatEvent, SubagentSummary } from '../types';
+import { SubagentTally } from './SubagentTally';
 import { RichText, Skeleton, StatusDot } from './ui';
 
 const EVENT_KINDS = ['user', 'assistant', 'command', 'tool', 'result', 'diff'] as const;
@@ -118,9 +119,9 @@ export function SubagentDock({ provider, sessionId, subs }: { provider: BoardPro
         </div>
       )}
       <button type="button" className="dock-bar" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <StatusDot status={running.length ? 'running' : 'done'} size={8} />
-        <span className="dock-count">{t('dock.running', { n: running.length })}</span>
-        <span className="muted">{t('dock.done', { n: ordered.length - running.length })}</span>
+        <span className="dock-count">
+          <SubagentTally subs={ordered} />
+        </span>
         <span className="dock-now">
           {first ? (
             <RichText text={[first.agent_type, first.description, first.now_doing].filter(Boolean).join(' · ')} />

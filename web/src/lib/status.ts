@@ -188,7 +188,12 @@ export function groupByProject(
       const wait = (g: ProjectGroup) => (g.top === 'needs' || g.top === 'failed' ? 0 : 1);
       return wait(a) - wait(b) || newest(b.sessions) - newest(a.sessions) || a.title.localeCompare(b.title);
     });
-  if (pinned.length) groups.unshift({ key: 'pinned', title: '', sessions: order(pinned), top: URGENCY[rank(pinned)] });
+  if (pinned.length) {
+    // Pinned sessions keep the order the user dragged them into.
+    const place = (s: BoardSession) => meta[sessionKey(s)]?.pinOrder ?? Number.POSITIVE_INFINITY;
+    const list = order(pinned).sort((a, b) => place(a) - place(b));
+    groups.unshift({ key: 'pinned', title: '', sessions: list, top: URGENCY[rank(pinned)] });
+  }
   return { groups, archived };
 }
 
@@ -216,4 +221,24 @@ export function providerOfModel(model: string | null | undefined, fallback: stri
   if (/gpt|codex|^o\d/.test(m)) return 'codex';
   if (/gemini|antigravity/.test(m)) return 'antigravity';
   return fallback;
+}
+
+export interface SubagentTally {
+  running: number;
+  done: number;
+  /** Waiting for an approval or an answer. */
+  needs: number;
+  failed: number;
+}
+
+/** Subagents by state, for the one-line summaries: stopped ones count as finished. */
+export function tallySubagents(subs: Pick<SubagentSummary, 'status'>[]): SubagentTally {
+  const out: SubagentTally = { running: 0, done: 0, needs: 0, failed: 0 };
+  for (const s of subs) {
+    if (s.status === 'running') out.running += 1;
+    else if (s.status === 'needs') out.needs += 1;
+    else if (s.status === 'failed') out.failed += 1;
+    else out.done += 1;
+  }
+  return out;
 }

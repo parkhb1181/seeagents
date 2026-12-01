@@ -27,7 +27,7 @@ import type {
 import { Dialog, ProviderMark, Skeleton, StateCard, Switch } from './ui';
 import { UsageView } from './UsageView';
 
-import type { LibraryView } from './LibraryNav';
+import { takeSearchSeed, type LibraryView } from './LibraryNav';
 
 export type { LibraryView } from './LibraryNav';
 
@@ -101,7 +101,7 @@ export function LibraryPanel({
 function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }) {
   const { t } = useT();
   const fmt = useDateFmt();
-  const [q, setQ] = useState('');
+  const [q, setQ] = useState(takeSearchSeed);
   const [hits, setHits] = useState<SearchHit[] | null>(null);
   const [partial, setPartial] = useState(false);
   const [busy, setBusy] = useState(false);

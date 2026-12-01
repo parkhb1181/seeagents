@@ -162,6 +162,7 @@ export const SESSIONS: MockSession[] = [
         sub('sub-b', 'Explore', 'Map the board data model', 'running', 123, 21, 88_000, 'Reading agentboard/limits.py'),
         sub('sub-b1', 'Explore', 'Find the lsof call sites', 'running', 31, 4, 9_000, 'grep -rn lsof agentboard/', 'sub-b'),
         sub('sub-c', 'web-fetch', 'Read the 60-30-10 colour article', 'done', 38, 3, 19_000, ''),
+        sub('sub-d', 'general-purpose', 'Run the visual check on the canvas', 'needs', 54, 5, 12_000, 'Waiting for permission to run npx playwright'),
       ],
     }),
     ageSeconds: 2,
@@ -327,6 +328,43 @@ export const SESSIONS: MockSession[] = [
       ],
       0,
       15 * 60_000,
+    ),
+    subEvents: {},
+  },
+  {
+    // A long first request with a [tag] and an absolute path, as the list gets them.
+    session: session(8, 'antigravity', 'seeagents', '[SeeAgents] 먼저 /Users/demo/project/seeagents/web 에서 사이드바 가독성을 점검하고 고쳐 줘', 'running', {
+      model: 'gemini-demo-pro',
+      doing: 'Reading Sidebar.tsx',
+      elapsed_seconds: 540,
+      tool_calls: 12,
+      subagents: [
+        // Antigravity repeats the session's own request as an agent: left out of the list.
+        sub('ag-1', 'agent', '[SeeAgents] 먼저 /Users/demo/project/seeagents/web 에서 사이드바 가독성을 점검하고 고쳐 줘', 'running', 540, 12, 80_000, 'Reading Sidebar.tsx'),
+        sub('ag-2', 'browser', 'Take before and after screenshots', 'running', 120, 4, 20_000, 'Opening http://localhost:5174'),
+      ],
+    }),
+    ageSeconds: 3,
+    base: events([
+      ['user', '[SeeAgents] 먼저 /Users/demo/project/seeagents/web 에서 사이드바 가독성을 점검하고 고쳐 줘'],
+      ['assistant', 'Sidebar.tsx 와 index.css 를 읽는 중입니다.'],
+    ]),
+    subEvents: {},
+  },
+  {
+    session: session(9, 'claude', 'seeagents', '[조사 대상] Orca 하나만 깊게: 세션 목록 구조와 상태 표시를 비교해 줘', 'done', {
+      doing: 'Summary written',
+      elapsed_seconds: 1300,
+      tool_calls: 40,
+    }),
+    ageSeconds: 30 * 60,
+    base: events(
+      [
+        ['user', '[조사 대상] Orca 하나만 깊게: 세션 목록 구조와 상태 표시를 비교해 줘'],
+        ['assistant', 'Orca 의 세션 목록은 폴더별로 묶고 상태를 점 하나로 보여 줍니다.'],
+      ],
+      0,
+      40 * 60_000,
     ),
     subEvents: {},
   },

@@ -79,6 +79,9 @@ struct Saved {
     lan_http: Option<bool>,
     #[serde(default)]
     devices: Vec<SavedDevice>,
+    /// Accepted writes, kept until their signed timestamp is too old to dispatch.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    writes: HashMap<String, i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +142,7 @@ impl Saved {
             relay_url: None,
             lan_http: Some(false),
             devices: Vec::new(),
+            writes: HashMap::new(),
         }
     }
 
@@ -158,13 +162,13 @@ pub struct PhoneEvent {
     pub push: bool,
 }
 
-type Dispatch = (Router, u16);
+type Dispatch = (Router, SocketAddr);
 
 /// Phone-access state of one server.
 pub struct Remote {
     inner: Mutex<Inner>,
     file: Option<PathBuf>,
-    dispatch: OnceLock<Dispatch>,
+    storage_failed: bool,
     web_dist: OnceLock<Option<PathBuf>>,
     events: broadcast::Sender<PhoneEvent>,
     seen: Mutex<HashMap<String, Instant>>,
@@ -194,6 +198,9 @@ impl Drop for StreamSlot {
 
 struct Inner {
     saved: Saved,
+    dispatch: Option<Dispatch>,
+    closed: bool,
+    lan_revision: u64,
     lan: Option<Lan>,
     offer: Option<Offer>,
     relay: Option<JoinHandle<()>>,
@@ -201,9 +208,34 @@ struct Inner {
     watcher: Option<JoinHandle<()>>,
 }
 
+impl Inner {
+    fn stop_transports(&mut self) {
+        self.lan_revision += 1;
+        self.lan = None;
+        self.offer = None;
+        self.relay_connected = false;
+        for task in [self.relay.take(), self.watcher.take()]
+            .into_iter()
+            .flatten()
+        {
+            task.abort();
+        }
+    }
+
+    fn active(&self, via: Via) -> bool {
+        !self.closed
+            && self.saved.enabled
+            && match via {
+                Via::Lan => self.saved.lan_http() && self.lan.is_some(),
+                Via::Relay => self.saved.relay_url.is_some(),
+            }
+    }
+}
+
 struct Lan {
     addr: SocketAddr,
     shutdown: Option<oneshot::Sender<()>>,
+    _lifetime: tokio::sync::watch::Sender<()>,
     task: JoinHandle<()>,
 }
 
@@ -222,12 +254,16 @@ struct Offer {
     expires: Instant,
     expires_at: DateTime<Utc>,
     failures: u8,
+    via: Via,
+    relay_url: Option<String>,
 }
 
 /// What the desktop UI shows (`GET /api/remote`). Never contains a secret.
 #[derive(Debug, Serialize)]
 pub struct RemoteStatus {
     pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'static str>,
     /// `ip:port` the phone dials on the LAN, while enabled.
     pub address: Option<String>,
     pub relay_url: Option<String>,
@@ -275,11 +311,15 @@ pub enum RemoteError {
     BadRelay,
     /// Local-network (plain HTTP) phone access is off and there is no relay.
     LanOff,
+    Storage,
+    Closed,
 }
 
 impl RemoteError {
     pub fn code(self) -> &'static str {
         match self {
+            RemoteError::Storage => "remote_storage_error",
+            RemoteError::Closed => "remote_closed",
             RemoteError::NoLanAddress => "no_lan_address",
             RemoteError::Bind => "lan_bind_failed",
             RemoteError::BadCode => "bad_pairing_code",
@@ -292,6 +332,7 @@ impl RemoteError {
 
     pub fn status(self) -> StatusCode {
         match self {
+            RemoteError::Storage | RemoteError::Closed => StatusCode::SERVICE_UNAVAILABLE,
             RemoteError::NoLanAddress | RemoteError::Bind => StatusCode::SERVICE_UNAVAILABLE,
             RemoteError::BadCode | RemoteError::Expired => StatusCode::UNAUTHORIZED,
             RemoteError::TooManyDevices => StatusCode::CONFLICT,
@@ -302,6 +343,8 @@ impl RemoteError {
 
     fn message(self) -> &'static str {
         match self {
+            RemoteError::Storage => "Phone state could not be read or saved.",
+            RemoteError::Closed => "The server has stopped.",
             RemoteError::NoLanAddress => {
                 "This computer has no private network address to offer a phone."
             }
@@ -365,6 +408,8 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
             ],
         ) => true,
         ("GET", ["api", "sessions", "claude" | "codex", id, "events" | "diff"]) => safe(id),
+        // The board lists Antigravity sessions too; their transcript is readable.
+        ("GET", ["api", "sessions", "antigravity", id, "events"]) => safe(id),
         (
             "GET",
             [
@@ -399,33 +444,50 @@ impl Remote {
     /// Phone access with its state in `<data_dir>/remote.json`.
     pub fn new(data_dir: &std::path::Path) -> Arc<Self> {
         let file = data_dir.join(FILE_NAME);
-        let saved = std::fs::read(&file)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
-            .filter(|s| valid_id(&s.desktop_id, 'd'))
-            .map(|mut s| {
-                // Decided once for state from before the switch: keep working LAN phones.
-                if s.lan_http.is_none() {
-                    s.lan_http = Some(s.devices.iter().any(|d| d.via == Via::Lan.as_str()));
+        let load = || -> std::io::Result<Saved> {
+            let mut saved = match std::fs::read(&file) {
+                Ok(bytes) => serde_json::from_slice::<Saved>(&bytes)?,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && std::fs::symlink_metadata(&file)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    let saved = Saved::fresh();
+                    Self::write_file(&file, &saved)?;
+                    return Ok(saved);
                 }
-                s
-            })
-            .unwrap_or_else(Saved::fresh);
-        let remote = Self::build(saved, Some(file));
-        remote.persist();
-        remote
+                Err(e) => return Err(e),
+            };
+            if !valid_id(&saved.desktop_id, 'd') {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            if saved.lan_http.is_none() {
+                saved.lan_http = Some(saved.devices.iter().any(|d| d.via == Via::Lan.as_str()));
+            }
+            Ok(saved)
+        };
+        match load() {
+            Ok(saved) => Self::build(saved, Some(file), false),
+            Err(e) => {
+                tracing::warn!(kind = ?e.kind(), "phone state unavailable");
+                Self::build(Saved::fresh(), Some(file), true)
+            }
+        }
     }
 
     #[cfg(test)]
     fn in_memory() -> Arc<Self> {
-        Self::build(Saved::fresh(), None)
+        Self::build(Saved::fresh(), None, false)
     }
 
-    fn build(saved: Saved, file: Option<PathBuf>) -> Arc<Self> {
+    fn build(saved: Saved, file: Option<PathBuf>, storage_failed: bool) -> Arc<Self> {
         let (events, _) = broadcast::channel(64);
         Arc::new(Self {
             inner: Mutex::new(Inner {
                 saved,
+                dispatch: None,
+                closed: false,
+                lan_revision: 0,
                 lan: None,
                 offer: None,
                 relay: None,
@@ -433,7 +495,7 @@ impl Remote {
                 watcher: None,
             }),
             file,
-            dispatch: OnceLock::new(),
+            storage_failed,
             web_dist: OnceLock::new(),
             events,
             seen: Mutex::new(HashMap::new()),
@@ -445,18 +507,34 @@ impl Remote {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Write `remote.json` (0600). Holds device keys, so never world-readable.
-    fn persist(&self) {
-        let Some(file) = &self.file else { return };
-        let saved = self.lock().saved.clone();
-        let Ok(bytes) = serde_json::to_vec_pretty(&saved) else {
-            return;
-        };
-        if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
+    // Callers hold the state lock until the latest change is committed.
+    fn update_saved(
+        &self,
+        inner: &mut Inner,
+        change: impl FnOnce(&mut Saved),
+    ) -> Result<(), RemoteError> {
+        if self.storage_failed {
+            return Err(RemoteError::Storage);
         }
-        let tmp = file.with_extension("json.tmp");
-        let _ = std::fs::remove_file(&tmp);
+        if inner.closed {
+            return Err(RemoteError::Closed);
+        }
+        let mut next = inner.saved.clone();
+        change(&mut next);
+        if let Some(file) = &self.file {
+            Self::write_file(file, &next).map_err(|_| RemoteError::Storage)?;
+        }
+        inner.saved = next;
+        Ok(())
+    }
+
+    /// Write the private replacement before atomically publishing it.
+    fn write_file(file: &std::path::Path, saved: &Saved) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(saved)?;
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = file.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -465,28 +543,30 @@ impl Remote {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let written = options.open(&tmp).and_then(|mut f| {
+        let mut f = options.open(&tmp)?;
+        let result = (|| {
             use std::io::Write;
             f.write_all(&bytes)?;
-            f.sync_all()
-        });
-        if written.is_ok() {
-            let _ = std::fs::rename(&tmp, file);
-        } else {
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, file)
+        })();
+        if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
+        result
     }
 
-    /// Called once the local API router exists: phone requests are dispatched to it.
-    /// Resumes phone access if it was on when the app last quit.
-    pub fn attach(self: &Arc<Self>, router: Router, port: u16, web_dist: Option<PathBuf>) {
-        let _ = self.dispatch.set((router, port));
+    /// Called once the local API router exists. Resume configured phone access.
+    pub fn attach(self: &Arc<Self>, router: Router, addr: SocketAddr, web_dist: Option<PathBuf>) {
         let _ = self.web_dist.set(web_dist);
-        let resume = self.lock().saved.enabled;
-        if resume {
+        let mut inner = self.lock();
+        inner.dispatch = Some((router, addr));
+        if inner.saved.enabled {
+            let revision = inner.lan_revision;
             let me = Arc::clone(self);
             tokio::spawn(async move {
-                if let Err(e) = me.enable().await {
+                if let Err(e) = me.enable_at(revision).await {
                     tracing::warn!(error = e.code(), "could not resume phone access");
                 }
             });
@@ -497,6 +577,7 @@ impl Remote {
         let inner = self.lock();
         RemoteStatus {
             enabled: inner.saved.enabled,
+            error: self.storage_failed.then_some(RemoteError::Storage.code()),
             address: inner.lan.as_ref().map(|lan| lan.addr.to_string()),
             relay_url: inner.saved.relay_url.clone(),
             relay_connected: inner.relay_connected,
@@ -529,62 +610,53 @@ impl Remote {
     /// Turn phone access on: LAN listener (when there is a private address), relay
     /// connection (when configured) and the change watcher.
     pub async fn enable(self: &Arc<Self>) -> Result<(), RemoteError> {
-        let lan_on = self.lock().saved.lan_http();
-        let lan_ip = if lan_on { lan_address() } else { None };
-        if let Some(ip) = lan_ip {
-            self.ensure_lan(ip).await?;
-        }
-        let relay = {
-            let mut inner = self.lock();
-            inner.saved.enabled = true;
-            inner.saved.relay_url.clone()
-        };
-        self.persist();
-        if lan_ip.is_none() && relay.is_none() {
-            return Err(if lan_on {
-                RemoteError::NoLanAddress
-            } else {
-                RemoteError::LanOff
-            });
-        }
-        self.ensure_watcher();
-        if relay.is_some() {
-            self.restart_relay();
-        }
-        Ok(())
+        let revision = self.lock().lan_revision;
+        self.enable_at(revision).await
     }
 
-    async fn ensure_lan(self: &Arc<Self>, ip: IpAddr) -> Result<SocketAddr, RemoteError> {
-        if !peer_allowed(ip) || ip.is_unspecified() {
-            return Err(RemoteError::NoLanAddress);
-        }
-        if let Some(addr) = self.lock().lan.as_ref().map(|l| l.addr) {
-            return Ok(addr);
-        }
-        let lan = self.listen(ip).await?;
-        let addr = lan.addr;
-        let mut inner = self.lock();
-        Ok(match &inner.lan {
-            Some(existing) => existing.addr,
-            None => {
-                inner.lan = Some(lan);
-                addr
+    async fn enable_at(self: &Arc<Self>, revision: u64) -> Result<(), RemoteError> {
+        let (lan_on, needs_listener) = {
+            let inner = self.lock();
+            (inner.saved.lan_http(), inner.lan.is_none())
+        };
+        let lan = if lan_on
+            && needs_listener
+            && let Some(ip) = lan_address()
+        {
+            Some(self.listen(ip).await?)
+        } else {
+            None
+        };
+        {
+            let mut inner = self.lock();
+            if self.storage_failed {
+                return Err(RemoteError::Storage);
             }
-        })
+            if inner.closed || revision != inner.lan_revision {
+                return Err(RemoteError::Closed);
+            }
+            if inner.lan.is_none() && lan.is_none() && inner.saved.relay_url.is_none() {
+                return Err(if inner.saved.lan_http() {
+                    RemoteError::NoLanAddress
+                } else {
+                    RemoteError::LanOff
+                });
+            }
+            if !inner.saved.enabled {
+                self.update_saved(&mut inner, |s| s.enabled = true)?;
+            }
+            if inner.lan.is_none() {
+                inner.lan = lan;
+            }
+        }
+        self.ensure_watcher();
+        self.restart_relay();
+        Ok(())
     }
 
     /// Start (if needed) and make a new pairing QR. Any earlier, unused QR stops working.
     pub async fn start_pairing(self: &Arc<Self>) -> Result<PairingOffer, RemoteError> {
-        self.enable().await.or_else(|e| {
-            // A relay alone is enough to pair.
-            if matches!(e, RemoteError::NoLanAddress | RemoteError::LanOff)
-                && self.lock().saved.relay_url.is_some()
-            {
-                Ok(())
-            } else {
-                Err(e)
-            }
-        })?;
+        self.enable().await?;
         self.make_offer()
     }
 
@@ -594,8 +666,13 @@ impl Remote {
         self: &Arc<Self>,
         ip: IpAddr,
     ) -> Result<PairingOffer, RemoteError> {
-        self.ensure_lan(ip).await?;
-        self.lock().saved.enabled = true;
+        let lan = self.listen(ip).await?;
+        {
+            let mut inner = self.lock();
+            inner.saved.lan_http = Some(true);
+            inner.saved.enabled = true;
+            inner.lan = Some(lan);
+        }
         self.make_offer()
     }
 
@@ -603,13 +680,9 @@ impl Remote {
         let secret: [u8; 32] = pc::random_bytes();
         let expires_at = Utc::now() + chrono::Duration::from_std(OFFER_TTL).unwrap_or_default();
         let mut inner = self.lock();
-        inner.offer = Some(Offer {
-            proof: pc::pair_proof(&secret),
-            wrap: pc::pair_wrap(&secret),
-            expires: Instant::now() + OFFER_TTL,
-            expires_at,
-            failures: 0,
-        });
+        if inner.closed || !inner.saved.enabled {
+            return Err(RemoteError::Closed);
+        }
         let fragment = format!("p={}&d={}", pc::b64(&secret), inner.saved.desktop_id);
         // Prefer the relay when it is up: the phone then works away from home too.
         let (url, address, via) = match (&inner.saved.relay_url, inner.relay_connected, &inner.lan)
@@ -617,27 +690,37 @@ impl Remote {
             (Some(relay), true, _) => (
                 format!("{relay}/#{fragment}&r={}", urlencode(relay)),
                 relay.clone(),
-                "relay",
+                Via::Relay,
             ),
             (_, _, Some(lan)) => (
                 format!("http://{}/#{fragment}", lan.addr),
                 lan.addr.to_string(),
-                "lan",
+                Via::Lan,
             ),
             (Some(relay), false, None) => (
                 format!("{relay}/#{fragment}&r={}", urlencode(relay)),
                 relay.clone(),
-                "relay",
+                Via::Relay,
             ),
             (None, _, None) => return Err(RemoteError::NoLanAddress),
         };
-        tracing::info!(via, "phone pairing offer created");
+        let relay_url = inner.saved.relay_url.clone().filter(|_| via == Via::Relay);
+        inner.offer = Some(Offer {
+            proof: pc::pair_proof(&secret),
+            wrap: pc::pair_wrap(&secret),
+            expires: Instant::now() + OFFER_TTL,
+            expires_at,
+            failures: 0,
+            via,
+            relay_url,
+        });
+        tracing::info!(via = via.as_str(), "phone pairing offer created");
         Ok(PairingOffer {
             qr_svg: qr_svg(&url),
             url,
             address,
             expires_at,
-            via,
+            via: via.as_str(),
         })
     }
 
@@ -663,14 +746,17 @@ impl Remote {
         };
         let enabled = {
             let mut inner = self.lock();
-            inner.saved.relay_url = url;
+            let changed = inner.saved.relay_url != url;
+            self.update_saved(&mut inner, |s| s.relay_url = url)?;
+            if changed && inner.offer.as_ref().is_some_and(|o| o.via == Via::Relay) {
+                inner.offer = None;
+            }
             inner.relay_connected = false;
             if let Some(task) = inner.relay.take() {
                 task.abort();
             }
             inner.saved.enabled
         };
-        self.persist();
         if enabled {
             self.restart_relay();
         }
@@ -681,74 +767,77 @@ impl Remote {
     /// off closes the LAN listener at once; LAN-paired phones stay paired but cannot
     /// connect until it is on again.
     pub async fn set_lan_http(self: &Arc<Self>, on: bool) -> Result<(), RemoteError> {
-        let enabled = {
+        let (enabled, revision) = {
             let mut inner = self.lock();
-            inner.saved.lan_http = Some(on);
+            self.update_saved(&mut inner, |s| s.lan_http = Some(on))?;
+            inner.lan_revision += 1;
             if !on {
                 inner.lan = None;
-                if inner.offer.is_some() && inner.saved.relay_url.is_none() {
+                if inner.offer.as_ref().is_some_and(|o| o.via == Via::Lan) {
                     inner.offer = None;
                 }
             }
-            inner.saved.enabled
+            (inner.saved.enabled, inner.lan_revision)
         };
-        self.persist();
-        tracing::info!(on, "phone access on the local network changed");
-        if on
-            && enabled
-            && let Some(ip) = lan_address()
-        {
-            self.ensure_lan(ip).await?;
+        if on && enabled {
+            self.enable_at(revision).await?;
         }
         Ok(())
     }
 
-    /// Stop listening (LAN and relay). Paired phones are kept for next time.
-    pub fn disable(&self) {
+    /// Stop serving without changing the user's preference for the next launch.
+    pub fn shutdown(&self) {
         let mut inner = self.lock();
-        inner.saved.enabled = false;
-        inner.lan = None;
-        inner.offer = None;
-        inner.relay_connected = false;
-        for task in [inner.relay.take(), inner.watcher.take()]
-            .into_iter()
-            .flatten()
-        {
-            task.abort();
-        }
-        drop(inner);
-        self.persist();
-        tracing::info!("phone access turned off");
+        inner.closed = true;
+        inner.dispatch.take();
+        inner.stop_transports();
     }
 
-    /// Forget one phone. `false` when there is no such device.
-    pub fn revoke(&self, id: &str) -> bool {
-        let removed = {
-            let mut inner = self.lock();
-            let before = inner.saved.devices.len();
-            inner.saved.devices.retain(|d| d.id != id);
-            inner.saved.devices.len() != before
-        };
-        if removed {
-            self.persist();
-            // Streams of the removed phone check their pairing on the next event.
-            self.notify(PhoneEvent {
-                kind: "board",
-                data: Value::Null,
-                push: false,
-            });
+    pub fn disable(&self) -> Result<(), RemoteError> {
+        let mut inner = self.lock();
+        self.update_saved(&mut inner, |s| s.enabled = false)?;
+        inner.stop_transports();
+        Ok(())
+    }
+
+    /// Success is reported only after the key is removed from disk.
+    pub fn revoke(&self, id: &str) -> Result<bool, RemoteError> {
+        let mut inner = self.lock();
+        if self.storage_failed {
+            return Err(RemoteError::Storage);
         }
-        removed
+        if !inner.saved.devices.iter().any(|d| d.id == id) {
+            return Ok(false);
+        }
+        self.update_saved(&mut inner, |s| s.devices.retain(|d| d.id != id))?;
+        self.notify(PhoneEvent {
+            kind: "board",
+            data: Value::Null,
+            push: false,
+        });
+        Ok(true)
     }
 
     /// Check the pairing proof (single use) and create a device key for the phone.
     /// Returns `(device_id, box)` where `box` holds the key, sealed with the QR's secret.
-    fn redeem(&self, proof: &str, name: &str, via: Via) -> Result<(String, Envelope), RemoteError> {
+    fn redeem(
+        &self,
+        proof: &str,
+        name: &str,
+        via: Via,
+        relay_url: Option<&str>,
+    ) -> Result<(String, Envelope), RemoteError> {
         let result = {
             let mut inner = self.lock();
+            if !inner.active(via) {
+                return Err(RemoteError::BadCode);
+            }
             let Some(offer) = inner.offer.as_mut() else {
                 return Err(RemoteError::BadCode);
             };
+            if offer.via != via || offer.relay_url.as_deref() != relay_url {
+                return Err(RemoteError::BadCode);
+            }
             if offer.expires <= Instant::now() {
                 inner.offer = None;
                 return Err(RemoteError::Expired);
@@ -767,21 +856,22 @@ impl Remote {
             if inner.saved.devices.len() >= MAX_DEVICES {
                 return Err(RemoteError::TooManyDevices);
             }
-            inner.offer = None;
             let key: Key = pc::random_bytes();
             let id = hex_id("p_");
-            inner.saved.devices.push(SavedDevice {
-                id: id.clone(),
-                name: clean_name(name),
-                key: pc::b64(&key),
-                paired_at: Utc::now(),
-                last_seen: None,
-                via: via.as_str().to_owned(),
-            });
+            self.update_saved(&mut inner, |s| {
+                s.devices.push(SavedDevice {
+                    id: id.clone(),
+                    name: clean_name(name),
+                    key: pc::b64(&key),
+                    paired_at: Utc::now(),
+                    last_seen: None,
+                    via: via.as_str().to_owned(),
+                })
+            })?;
+            inner.offer = None;
             let boxed = pc::seal_json(&wrap, &json!({ "device_key": pc::b64(&key) }));
             (id, boxed)
         };
-        self.persist();
         tracing::info!(device = %&result.0[..10], "phone paired");
         Ok(result)
     }
@@ -796,6 +886,9 @@ impl Remote {
     /// The key of a device paired on `via` (and only on that path).
     fn device_key_on(&self, device: &str, via: Via) -> Option<Key> {
         let inner = self.lock();
+        if !inner.active(via) {
+            return None;
+        }
         let d = inner
             .saved
             .devices
@@ -814,7 +907,11 @@ impl Remote {
     }
 
     fn devices_on(&self, via: Via) -> Vec<(String, Key)> {
-        self.lock()
+        let inner = self.lock();
+        if !inner.active(via) {
+            return Vec::new();
+        }
+        inner
             .saved
             .devices
             .iter()
@@ -829,20 +926,44 @@ impl Remote {
             let stale = d
                 .last_seen
                 .is_none_or(|t| (Utc::now() - t).num_seconds() > 60);
-            d.last_seen = Some(Utc::now());
             if stale {
-                drop(inner);
-                self.persist();
+                d.last_seen = Some(Utc::now());
+                if let Some(file) = &self.file {
+                    let _ = Self::write_file(file, &inner.saved);
+                }
             }
         }
     }
 
-    /// `rid` was not used by `device` within the replay window (and is now).
-    fn fresh_rid(&self, device: &str, rid: &str) -> bool {
+    /// Reserve a fresh id before dispatch. Save accepted writes until their signed
+    /// timestamp expires so restarting the server does not reset the replay window.
+    fn claim_rid(&self, device: &str, rid: &str, write_ts: Option<i64>) -> Result<(), StatusCode> {
+        let key = format!("{device}:{rid}");
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         seen.retain(|_, at| at.elapsed() < REPLAY_WINDOW);
-        seen.insert(format!("{device}:{rid}"), Instant::now())
-            .is_none()
+        if seen.contains_key(&key) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if let Some(ts) = write_ts {
+            let now = Utc::now().timestamp_millis();
+            let mut inner = self.lock();
+            if inner
+                .saved
+                .writes
+                .get(&key)
+                .is_some_and(|expires| *expires >= now)
+            {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+            self.update_saved(&mut inner, |s| {
+                s.writes.retain(|_, expires| *expires >= now);
+                s.writes
+                    .insert(key.clone(), ts.saturating_add(CLOCK_SKEW_MS));
+            })
+            .map_err(|e| e.status())?;
+        }
+        seen.insert(key, Instant::now());
+        Ok(())
     }
 
     /// Check a LAN event-stream proof: `{ts, rid, purpose: "events"}` sealed with the
@@ -858,10 +979,12 @@ impl Remote {
         let proof: Proof = pc::open_json(&key, env)?;
         let now = Utc::now().timestamp_millis();
         if proof.purpose != "events"
-            || (now - proof.ts).abs() > CLOCK_SKEW_MS
+            || now.abs_diff(proof.ts) > CLOCK_SKEW_MS as u64
             || proof.rid.is_empty()
             || proof.rid.len() > 64
-            || !self.fresh_rid(device, &format!("ev:{}", proof.rid))
+            || self
+                .claim_rid(device, &format!("ev:{}", proof.rid), None)
+                .is_err()
         {
             return None;
         }
@@ -909,14 +1032,17 @@ impl Remote {
             .ok_or(StatusCode::UNAUTHORIZED)?;
         let req: RpcRequest = pc::open_json(&key, env).ok_or(StatusCode::UNAUTHORIZED)?;
         let now = Utc::now().timestamp_millis();
-        if (now - req.ts).abs() > CLOCK_SKEW_MS || req.rid.is_empty() || req.rid.len() > 64 {
+        if now.abs_diff(req.ts) > CLOCK_SKEW_MS as u64 || req.rid.is_empty() || req.rid.len() > 64 {
             return Err(StatusCode::UNAUTHORIZED);
         }
-        if !self.fresh_rid(device, &req.rid) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
+        let allowed = phone_may_call(&req.method, &req.path);
+        self.claim_rid(
+            device,
+            &req.rid,
+            (allowed && req.method != "GET").then_some(req.ts),
+        )?;
         self.touch(device);
-        let (status, body) = if phone_may_call(&req.method, &req.path) {
+        let (status, body) = if allowed {
             self.dispatch(&req.method, &req.path, req.body).await
         } else {
             tracing::warn!(method = %req.method, "phone request outside the allow-list refused");
@@ -931,7 +1057,7 @@ impl Remote {
     /// Run an allow-listed request against the local API router, in process.
     async fn dispatch(&self, method: &str, path: &str, mut body: Value) -> (u16, Value) {
         use tower::ServiceExt;
-        let Some((router, port)) = self.dispatch.get().cloned() else {
+        let Some((router, addr)) = self.lock().dispatch.clone() else {
             return (503, json!({ "error": "not_ready" }));
         };
         // The same parse as the allow-list: every check below looks at the route itself.
@@ -974,6 +1100,10 @@ impl Remote {
             let Some(cwd) = board_cwd(&provider, &id).await else {
                 return (404, json!({ "error": "session_not_on_board" }));
             };
+            // A moved or deleted project must not turn into a run in another folder.
+            if !std::path::Path::new(&cwd).is_dir() {
+                return (409, json!({ "error": "folder_missing" }));
+            }
             obj.insert("cwd".into(), Value::String(cwd));
         }
         if route == "/api/sessions/new" {
@@ -1002,6 +1132,10 @@ impl Remote {
             if cwd.is_empty() || !board_cwds().await.contains(&cwd) {
                 return (403, json!({ "error": "folder_not_on_board" }));
             }
+            // The board may still list a project that was moved or deleted since.
+            if !std::path::Path::new(&cwd).is_dir() {
+                return (409, json!({ "error": "folder_missing" }));
+            }
         }
         if route == "/api/commands" {
             // A phone may only ask about a folder one of the board's sessions uses.
@@ -1028,7 +1162,7 @@ impl Remote {
         let request = axum::http::Request::builder()
             .method(method)
             .uri(path)
-            .header(header::HOST, format!("127.0.0.1:{port}"))
+            .header(header::HOST, addr.to_string())
             .header(crate::security::CLIENT_HEADER, "1")
             .header(header::CONTENT_TYPE, "application/json")
             // Already authenticated with the device key; the API token is for other callers.
@@ -1048,6 +1182,29 @@ impl Remote {
             .unwrap_or_default();
         let value = serde_json::from_slice::<Value>(&bytes)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        if route == "/api/settings" && status == 200 {
+            // Unknown desktop settings can contain credentials. The phone fills its
+            // defaults for fields that do not apply to its UI.
+            let mut prefs = serde_json::Map::new();
+            for field in [
+                "language",
+                "theme",
+                "clock",
+                "defaultView",
+                "providers",
+                "layout",
+                "notifications",
+                "refresh",
+                "privacy",
+                "phoneNotify",
+                "phoneApprovals",
+            ] {
+                if let Some(v) = value.get(field) {
+                    prefs.insert(field.to_owned(), v.clone());
+                }
+            }
+            return (status, Value::Object(prefs));
+        }
         (status, value)
     }
 
@@ -1060,6 +1217,9 @@ impl Remote {
     /// them (push) when a session needs the user, failed or finished.
     fn ensure_watcher(self: &Arc<Self>) {
         let mut inner = self.lock();
+        if inner.closed || !inner.saved.enabled {
+            return;
+        }
         if inner.watcher.as_ref().is_some_and(|t| !t.is_finished()) {
             return;
         }
@@ -1108,6 +1268,9 @@ impl Remote {
 
     fn restart_relay(self: &Arc<Self>) {
         let mut inner = self.lock();
+        if inner.closed || !inner.saved.enabled {
+            return;
+        }
         if let Some(task) = inner.relay.take() {
             task.abort();
         }
@@ -1137,10 +1300,12 @@ impl Remote {
         };
         let addr = listener.local_addr().map_err(|_| RemoteError::Bind)?;
         let web = self.web_dist.get().cloned().flatten();
+        let (lifetime, closed) = tokio::sync::watch::channel(());
         let app = lan_router(
             LanState {
                 remote: Arc::downgrade(self),
                 advertised: addr,
+                closed,
             },
             web,
         );
@@ -1162,6 +1327,7 @@ impl Remote {
         Ok(Lan {
             addr,
             shutdown: Some(tx),
+            _lifetime: lifetime,
             task,
         })
     }
@@ -1271,7 +1437,7 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
                     let Message::Text(text) = frame else { continue };
                     let Ok(msg) = serde_json::from_str::<Value>(&text) else { continue };
                     let Some(me) = remote.upgrade() else { return };
-                    let reply = relay_frame(&me, &msg).await;
+                    let reply = relay_frame(&me, &msg, &url).await;
                     drop(me);
                     // A frame may answer with several (a pairing sends `devices` first).
                     let frames = match reply {
@@ -1343,7 +1509,7 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
 }
 
 /// Answer one frame from the relay.
-async fn relay_frame(remote: &Arc<Remote>, msg: &Value) -> Option<Value> {
+async fn relay_frame(remote: &Arc<Remote>, msg: &Value, relay_url: &str) -> Option<Value> {
     let kind = msg.get("type")?.as_str()?;
     let rid = msg
         .get("rid")
@@ -1365,20 +1531,22 @@ async fn relay_frame(remote: &Arc<Remote>, msg: &Value) -> Option<Value> {
         "pair" => {
             let proof = msg.get("proof").and_then(Value::as_str).unwrap_or("");
             let name = msg.get("name").and_then(Value::as_str).unwrap_or("");
-            Some(match remote.redeem(proof, name, Via::Relay) {
-                Ok((device_id, boxed)) => {
-                    // The relay must know the new phone before it answers it, or the
-                    // phone's first event stream and push subscription would be refused.
-                    let devices = remote.relay_devices();
-                    json!([
-                        { "type": "devices", "devices": devices },
-                        { "type": "pair_reply", "rid": rid, "status": 200, "body": { "device_id": device_id, "box": boxed } }
-                    ])
-                }
-                Err(e) => {
-                    json!({ "type": "pair_reply", "rid": rid, "status": e.status().as_u16(), "body": { "error": e.code() } })
-                }
-            })
+            Some(
+                match remote.redeem(proof, name, Via::Relay, Some(relay_url)) {
+                    Ok((device_id, boxed)) => {
+                        // The relay must know the new phone before it answers it, or the
+                        // phone's first event stream and push subscription would be refused.
+                        let devices = remote.relay_devices();
+                        json!([
+                            { "type": "devices", "devices": devices },
+                            { "type": "pair_reply", "rid": rid, "status": 200, "body": { "device_id": device_id, "box": boxed } }
+                        ])
+                    }
+                    Err(e) => {
+                        json!({ "type": "pair_reply", "rid": rid, "status": e.status().as_u16(), "body": { "error": e.code() } })
+                    }
+                },
+            )
         }
         _ => None,
     }
@@ -1490,6 +1658,7 @@ pub fn lan_check(
 struct LanState {
     remote: Weak<Remote>,
     advertised: SocketAddr,
+    closed: tokio::sync::watch::Receiver<()>,
 }
 
 /// Content-Security-Policy for the web app as served to phones: only our own files,
@@ -1536,6 +1705,9 @@ async fn lan_guard(
     request: Request,
     next: Next,
 ) -> Response {
+    if state.closed.has_changed().is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let host = request
         .headers()
         .get(header::HOST)
@@ -1596,7 +1768,7 @@ async fn lan_pair(State(state): State<LanState>, body: Bytes) -> Response {
     let Ok(req) = serde_json::from_slice::<PairReq>(&body) else {
         return RemoteError::BadCode.into_response();
     };
-    match remote.redeem(&req.proof, &req.name, Via::Lan) {
+    match remote.redeem(&req.proof, &req.name, Via::Lan, None) {
         Ok((device_id, boxed)) => {
             Json(json!({ "device_id": device_id, "box": boxed })).into_response()
         }
@@ -1667,14 +1839,19 @@ async fn lan_events(
     drop(remote);
     let weak = state.remote.clone();
     let device = q.device.clone();
-    let stream = futures_util::stream::unfold(rx, move |mut rx| {
+    let stream = futures_util::stream::unfold((rx, state.closed), move |(mut rx, mut closed)| {
         let weak = weak.clone();
         let device = device.clone();
         // Held for as long as the stream lives (dropped with it).
         let _slot = &slot;
         async move {
             loop {
-                match rx.recv().await {
+                let event = tokio::select! {
+                    biased;
+                    _ = closed.changed() => return None,
+                    event = rx.recv() => event,
+                };
+                match event {
                     Ok(event) => {
                         // A phone removed on the computer stops hearing anything at once.
                         let still_paired = weak
@@ -1688,7 +1865,10 @@ async fn lan_events(
                             &json!({ "ts": Utc::now().timestamp_millis(), "type": event.kind, "data": event.data }),
                         );
                         let data = serde_json::to_string(&env).unwrap_or_default();
-                        return Some((Ok::<Event, Infallible>(Event::default().data(data)), rx));
+                        return Some((
+                            Ok::<Event, Infallible>(Event::default().data(data)),
+                            (rx, closed),
+                        ));
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => return None,
@@ -1778,6 +1958,7 @@ mod tests {
             ("GET", "/api/sessions/claude/abc-1/diff"),
             ("POST", "/api/attachments"),
             ("POST", "/api/sessions/new"),
+            ("GET", "/api/sessions/antigravity/x/events"),
         ] {
             assert!(phone_may_call(m, p), "{m} {p}");
         }
@@ -1792,7 +1973,7 @@ mod tests {
             ("DELETE", "/api/accounts/x"),
             ("GET", "/api/sessions/claude/../x/events"),
             ("GET", "/api/sessions/claude/a b/events"),
-            ("GET", "/api/sessions/antigravity/x/events"),
+            ("GET", "/api/sessions/antigravity/x/diff"),
             ("GET", "/m/api/board"),
             ("GET", "api/board"),
             ("POST", "/api/approvals/request"),
@@ -1829,7 +2010,12 @@ mod tests {
 
     fn pair(remote: &Remote, offer_secret: &[u8]) -> (String, Key) {
         let (id, boxed) = remote
-            .redeem(&pc::pair_proof(offer_secret), "Test phone", Via::Lan)
+            .redeem(
+                &pc::pair_proof(offer_secret),
+                "Test phone",
+                Via::Relay,
+                Some("https://relay.example"),
+            )
             .unwrap();
         let v: Value = pc::open_json(&pc::pair_wrap(offer_secret), &boxed).unwrap();
         (
@@ -1851,6 +2037,7 @@ mod tests {
     impl Remote {
         fn make_offer_for_tests(&self) -> PairingOffer {
             // Offers need somewhere to point; a fake relay will do.
+            self.lock().saved.enabled = true;
             self.lock().saved.relay_url = Some("https://relay.example".into());
             self.make_offer().unwrap()
         }
@@ -1865,7 +2052,12 @@ mod tests {
         assert_eq!(remote.device_key(&id), Some(key));
         assert_eq!(
             remote
-                .redeem(&pc::pair_proof(&secret), "again", Via::Lan)
+                .redeem(
+                    &pc::pair_proof(&secret),
+                    "again",
+                    Via::Relay,
+                    Some("https://relay.example")
+                )
                 .unwrap_err(),
             RemoteError::BadCode
         );
@@ -1873,14 +2065,21 @@ mod tests {
         let secret = offer_secret(&remote);
         for _ in 0..MAX_FAILURES {
             assert_eq!(
-                remote.redeem("wrong", "x", Via::Lan).unwrap_err(),
+                remote
+                    .redeem("wrong", "x", Via::Relay, Some("https://relay.example"))
+                    .unwrap_err(),
                 RemoteError::BadCode
             );
         }
         // Strangers who know the desktop id cannot throw the QR away.
         assert!(
             remote
-                .redeem(&pc::pair_proof(&secret), "x", Via::Lan)
+                .redeem(
+                    &pc::pair_proof(&secret),
+                    "x",
+                    Via::Relay,
+                    Some("https://relay.example")
+                )
                 .is_ok()
         );
     }
@@ -1892,7 +2091,12 @@ mod tests {
         remote.lock().offer.as_mut().unwrap().expires = Instant::now() - Duration::from_secs(1);
         assert_eq!(
             remote
-                .redeem(&pc::pair_proof(&secret), "x", Via::Lan)
+                .redeem(
+                    &pc::pair_proof(&secret),
+                    "x",
+                    Via::Relay,
+                    Some("https://relay.example")
+                )
                 .unwrap_err(),
             RemoteError::Expired
         );
@@ -1908,7 +2112,12 @@ mod tests {
         let s = offer_secret(&remote);
         assert_eq!(
             remote
-                .redeem(&pc::pair_proof(&s), "x", Via::Lan)
+                .redeem(
+                    &pc::pair_proof(&s),
+                    "x",
+                    Via::Relay,
+                    Some("https://relay.example")
+                )
                 .unwrap_err(),
             RemoteError::TooManyDevices
         );
@@ -1953,13 +2162,13 @@ mod tests {
                 Json(json!({ "ok": true, "host": headers.get("host").and_then(|h| h.to_str().ok()) }))
             }),
         );
-        remote.dispatch.set((router, 4747)).ok();
+        remote.lock().dispatch = Some((router, "127.0.0.1:4747".parse().unwrap()));
         let s = offer_secret(&remote);
         let (id, key) = pair(&remote, &s);
         let now = Utc::now().timestamp_millis();
 
         let reply = remote
-            .handle_rpc(&id, &rpc(&key, "GET", "/api/health", now, "r1"), Via::Lan)
+            .handle_rpc(&id, &rpc(&key, "GET", "/api/health", now, "r1"), Via::Relay)
             .await
             .unwrap();
         let v: Value = pc::open_json(&key, &reply).unwrap();
@@ -1972,7 +2181,7 @@ mod tests {
         // Replay of the same rid.
         assert_eq!(
             remote
-                .handle_rpc(&id, &rpc(&key, "GET", "/api/health", now, "r1"), Via::Lan)
+                .handle_rpc(&id, &rpc(&key, "GET", "/api/health", now, "r1"), Via::Relay)
                 .await
                 .unwrap_err(),
             StatusCode::UNAUTHORIZED
@@ -1983,7 +2192,7 @@ mod tests {
                 .handle_rpc(
                     &id,
                     &rpc(&key, "GET", "/api/health", now - 10 * 60_000, "r2"),
-                    Via::Lan
+                    Via::Relay
                 )
                 .await
                 .unwrap_err(),
@@ -1993,7 +2202,11 @@ mod tests {
         let other: Key = pc::random_bytes();
         assert_eq!(
             remote
-                .handle_rpc(&id, &rpc(&other, "GET", "/api/health", now, "r3"), Via::Lan)
+                .handle_rpc(
+                    &id,
+                    &rpc(&other, "GET", "/api/health", now, "r3"),
+                    Via::Relay
+                )
                 .await
                 .unwrap_err(),
             StatusCode::UNAUTHORIZED
@@ -2003,7 +2216,7 @@ mod tests {
                 .handle_rpc(
                     "p_00",
                     &rpc(&key, "GET", "/api/health", now, "r4"),
-                    Via::Lan
+                    Via::Relay
                 )
                 .await
                 .unwrap_err(),
@@ -2014,17 +2227,17 @@ mod tests {
             .handle_rpc(
                 &id,
                 &rpc(&key, "POST", "/api/sessions/shell", now, "r5"),
-                Via::Lan,
+                Via::Relay,
             )
             .await
             .unwrap();
         let v: Value = pc::open_json(&key, &reply).unwrap();
         assert_eq!(v["status"], 403);
         // Revoked phones are refused.
-        assert!(remote.revoke(&id));
+        assert!(remote.revoke(&id).unwrap());
         assert_eq!(
             remote
-                .handle_rpc(&id, &rpc(&key, "GET", "/api/health", now, "r6"), Via::Lan)
+                .handle_rpc(&id, &rpc(&key, "GET", "/api/health", now, "r6"), Via::Relay)
                 .await
                 .unwrap_err(),
             StatusCode::UNAUTHORIZED
@@ -2043,10 +2256,15 @@ mod tests {
                 async { Json(json!({ "ok": true })) }
             }),
         );
-        remote.dispatch.set((router, 4747)).ok();
+        remote.lock().dispatch = Some((router, "127.0.0.1:4747".parse().unwrap()));
         let secret = offer_secret(&remote);
         let (id, boxed) = remote
-            .redeem(&pc::pair_proof(&secret), "relay phone", Via::Relay)
+            .redeem(
+                &pc::pair_proof(&secret),
+                "relay phone",
+                Via::Relay,
+                Some("https://relay.example"),
+            )
             .unwrap();
         let v: Value = pc::open_json(&pc::pair_wrap(&secret), &boxed).unwrap();
         let key = pc::key_from_b64(v["device_key"].as_str().unwrap()).unwrap();
@@ -2172,7 +2390,7 @@ mod tests {
             RemoteError::LanOff
         );
         assert!(
-            remote.lock().lan.is_none(),
+            !remote.status().enabled && remote.lock().lan.is_none(),
             "no plain-http listener was opened"
         );
     }
@@ -2202,19 +2420,141 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn unreadable_state_is_preserved_and_remains_disabled() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(FILE_NAME), b"invalid").unwrap();
+        let remote = Remote::new(&dir);
+        assert_eq!(remote.status().error, Some(RemoteError::Storage.code()));
+        assert_eq!(remote.set_relay(None), Err(RemoteError::Storage));
+        assert_eq!(std::fs::read(dir.join(FILE_NAME)).unwrap(), b"invalid");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn revocation_can_be_retried_after_a_storage_failure() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let remote = Remote::new(&dir);
+        let (id, _) = pair(&remote, &offer_secret(&remote));
+        let file = dir.join(FILE_NAME);
+        std::fs::rename(&file, dir.join("saved")).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(remote.revoke(&id), Err(RemoteError::Storage));
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(dir.join("saved"), &file).unwrap();
+        assert_eq!(remote.revoke(&id), Ok(true));
+        assert!(Remote::new(&dir).device_key(&id).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn writes_are_reserved_before_dispatch_and_across_restart() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let remote = Remote::new(&dir);
+        let (id, key) = pair(&remote, &offer_secret(&remote));
+        let write = rpc(
+            &key,
+            "POST",
+            "/api/attachments",
+            Utc::now().timestamp_millis(),
+            "write",
+        );
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = hits.clone();
+        let router = Router::new().route(
+            "/api/attachments",
+            post(move || {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { StatusCode::NO_CONTENT }
+            }),
+        );
+        let addr = "127.0.0.1:4747".parse().unwrap();
+        remote.lock().dispatch = Some((router.clone(), addr));
+        let _ = remote.handle_rpc(&id, &write, Via::Relay).await.unwrap();
+        let again = Remote::new(&dir);
+        again.lock().dispatch = Some((router, addr));
+        assert_eq!(
+            again.handle_rpc(&id, &write, Via::Relay).await.unwrap_err(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn settings_only_return_phone_preferences() {
+        let remote = Remote::in_memory();
+        remote.lock().dispatch = Some((Router::new().route("/api/settings", get(|| async {
+            Json(json!({"language":"ko", "theme":"dark", "externalNotify":{"url":"fixture"}, "unknown":"private"}))
+        })), "127.0.0.1:4747".parse().unwrap()));
+        let (code, prefs) = remote
+            .dispatch("GET", "/api/settings?x=1", Value::Null)
+            .await;
+        assert_eq!(code, 200);
+        assert_eq!(prefs, json!({"language":"ko", "theme":"dark"}));
+    }
+
+    #[tokio::test]
+    async fn offers_only_work_on_the_issued_transport_and_relay() {
+        let remote = Remote::in_memory();
+        let secret = offer_secret(&remote);
+        let proof = pc::pair_proof(&secret);
+        // Both paths are available, but this QR named the relay.
+        let lan = remote
+            .listen(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .await
+            .unwrap();
+        remote.lock().saved.lan_http = Some(true);
+        remote.lock().lan = Some(lan);
+        assert_eq!(
+            remote.redeem(&proof, "other", Via::Lan, None).unwrap_err(),
+            RemoteError::BadCode
+        );
+        assert_eq!(
+            remote
+                .redeem(&proof, "other", Via::Relay, Some("https://other.example"))
+                .unwrap_err(),
+            RemoteError::BadCode
+        );
+        assert!(
+            remote
+                .redeem(&proof, "ok", Via::Relay, Some("https://relay.example"))
+                .is_ok()
+        );
+        let offer = remote.make_offer().unwrap();
+        assert_eq!(offer.via, "lan");
+        let secret = pc::unb64(
+            offer
+                .url
+                .split("p=")
+                .nth(1)
+                .unwrap()
+                .split('&')
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        let proof = pc::pair_proof(&secret);
+        assert_eq!(
+            remote
+                .redeem(&proof, "other", Via::Relay, Some("https://relay.example"))
+                .unwrap_err(),
+            RemoteError::BadCode
+        );
+        assert!(remote.redeem(&proof, "ok", Via::Lan, None).is_ok());
+    }
+
     #[tokio::test]
     async fn lan_flow_over_http() {
         let remote = Remote::in_memory();
-        remote
-            .dispatch
-            .set((
-                Router::new().route(
-                    "/api/board",
-                    get(|| async { Json(json!({ "groups": {} })) }),
-                ),
-                4747,
-            ))
-            .ok();
+        remote.lock().dispatch = Some((
+            Router::new().route(
+                "/api/board",
+                get(|| async { Json(json!({ "groups": {} })) }),
+            ),
+            "127.0.0.1:4747".parse().unwrap(),
+        ));
         let offer = remote
             .start_pairing_on("127.0.0.1".parse().unwrap())
             .await
@@ -2362,7 +2702,21 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), 413);
 
-        remote.disable();
+        let mut events = http.get(proof("last", "events")).send().await.unwrap();
+        let revision = remote.lock().lan_revision;
+        remote.set_lan_http(false).await.unwrap();
+        assert!(remote.device_key_on(&device, Via::Lan).is_none());
+        assert_eq!(remote.enable_at(revision).await, Err(RemoteError::Closed));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), events.chunk())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        remote.shutdown();
+        assert!(remote.lock().dispatch.is_none());
+
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
             http.get(format!("{base}/m/api/events?device={device}"))

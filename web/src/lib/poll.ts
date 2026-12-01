@@ -12,7 +12,7 @@ export interface DelayContext {
 /** Polling delay with backoff: errors double it (cap 30s), a hidden tab or no network slows it to ≥10s. */
 export function nextDelay(base: number, ctx: DelayContext): number {
   let delay = base;
-  if (ctx.fails > 0) delay = Math.min(base * 2 ** Math.min(ctx.fails, 6), 30_000);
+  if (ctx.fails > 0) delay = Math.min(base * 2 ** Math.min(ctx.fails, 6), Math.max(base, 30_000));
   if (ctx.hidden) delay = Math.max(delay * 4, ctx.hiddenFloor ?? 10_000);
   if (ctx.offline) delay = Math.max(delay, 10_000);
   return delay;
@@ -60,7 +60,17 @@ export interface PollOptions<T> {
   initial?: () => T | undefined;
 }
 
-export function usePoll<T>(fetcher: () => Promise<T>, intervalMs: number, opts: PollOptions<T> = {}): PollState<T> {
+/** Bound a poll through the last byte of its response body. */
+export async function readPoll<T>(fetcher: (signal: AbortSignal) => Promise<T>, controller: AbortController): Promise<T> {
+  const deadline = setTimeout(() => controller.abort(), 30_000);
+  try {
+    return await fetcher(controller.signal);
+  } finally {
+    clearTimeout(deadline);
+  }
+}
+
+export function usePoll<T>(fetcher: (signal: AbortSignal) => Promise<T>, intervalMs: number, opts: PollOptions<T> = {}): PollState<T> {
   const { enabled = true, key = '', hiddenFloor } = opts;
   const [data, setData] = useState<T | undefined>(() => opts.initial?.());
   const [error, setError] = useState<Error | null>(null);
@@ -95,7 +105,7 @@ export function usePoll<T>(fetcher: () => Promise<T>, intervalMs: number, opts: 
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let fails = 0;
-    let inFlight = false;
+    let inFlight: AbortController | undefined;
     let again = false;
 
     const schedule = () => {
@@ -113,10 +123,11 @@ export function usePoll<T>(fetcher: () => Promise<T>, intervalMs: number, opts: 
         again = true;
         return;
       }
-      inFlight = true;
+      const controller = new AbortController();
+      inFlight = controller;
       clearTimeout(timer);
       try {
-        const value = await fetcherRef.current();
+        const value = await readPoll(fetcherRef.current, controller);
         if (stopped) return;
         fails = 0;
         answered.current = true;
@@ -128,7 +139,7 @@ export function usePoll<T>(fetcher: () => Promise<T>, intervalMs: number, opts: 
         fails += 1;
         setError(e instanceof Error ? e : new Error(String(e)));
       } finally {
-        inFlight = false;
+        inFlight = undefined;
         if (!stopped) {
           setLoading(false);
           if (again) {
@@ -151,6 +162,7 @@ export function usePoll<T>(fetcher: () => Promise<T>, intervalMs: number, opts: 
     window.addEventListener('online', wake);
     return () => {
       stopped = true;
+      inFlight?.abort();
       clearTimeout(timer);
       kick.current = () => {};
       document.removeEventListener('visibilitychange', wake);

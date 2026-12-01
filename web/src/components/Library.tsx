@@ -10,6 +10,8 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { scheduleError, scheduleInput } from '../lib/schedule';
+import { effortLabel } from './ModelCard';
 import { phoneMode } from '../lib/phone';
 import { useT, type TKey } from '../i18n';
 import type {
@@ -19,7 +21,6 @@ import type {
   ModelsResp,
   PaneRef,
   Schedule,
-  ScheduleInput,
   ScheduleWhen,
   SearchHit,
 } from '../types';
@@ -39,16 +40,6 @@ const DAY_KEYS = [
   'library.day.sat',
   'library.day.sun',
 ] as const;
-
-const ERR_KEYS: Record<string, TKey> = {
-  bad_prompt: 'library.err.prompt',
-  bad_name: 'library.err.name',
-  bad_folder: 'library.err.folder',
-  bad_time: 'library.err.time',
-  bad_days: 'library.err.days',
-  bad_interval: 'library.err.interval',
-  too_many: 'library.err.tooMany',
-};
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -121,6 +112,9 @@ function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }
     const query = q.trim();
     if (query.length < 2) {
       setHits(null);
+      setPartial(false);
+      setBusy(false);
+      setError(null);
       return;
     }
     let live = true;
@@ -496,7 +490,7 @@ function ModelFields({
             <option value="">{t('library.defaultModel')}</option>
             {list.efforts.map((x) => (
               <option key={x} value={x}>
-                {x}
+                {effortLabel(t, x)}
               </option>
             ))}
           </select>
@@ -552,7 +546,7 @@ function ScheduleForm({
   const when = (): ScheduleWhen => {
     switch (kind) {
       case 'once':
-        return { kind, at: new Date(at).toISOString() };
+        return { kind, at };
       case 'daily':
         return { kind, time };
       case 'weekly':
@@ -561,22 +555,21 @@ function ScheduleForm({
         return { kind, hours };
     }
   };
+  const input = scheduleInput({
+    name: name.trim() || prompt.trim().slice(0, 40),
+    provider,
+    cwd,
+    prompt,
+    model: model || null,
+    effort: effort || null,
+    when: when(),
+    enabled: true,
+  }, initial);
   const save = () => {
-    const input: ScheduleInput = {
-      name: name.trim() || prompt.trim().slice(0, 40),
-      provider,
-      cwd,
-      prompt,
-      model: model || null,
-      effort: effort || null,
-      when: when(),
-      enabled: initial?.enabled ?? true,
-    };
+    if (!input) return;
     setBusy(true);
     (initial ? api.updateSchedule(initial.id, input) : api.createSchedule(input)).then(onSaved, (e) => {
-      const code = errText(e);
-      const known = ERR_KEYS[code];
-      setError(known ? t(known) : t('common.failed', { msg: code }));
+      setError(scheduleError(t, e));
       setBusy(false);
     });
   };
@@ -587,7 +580,7 @@ function ScheduleForm({
           <span>{t('library.name')}</span>
           <input className="input" value={name} placeholder={t('library.namePlaceholder')} onChange={(e) => setName(e.target.value)} />
         </label>
-        <ProviderField options={['claude', 'codex'] as const} value={provider} onChange={(p) => { setProvider(p); setModel(''); setEffort(''); }} />
+        <ProviderField options={initial?.resume ? [initial.provider] : ['claude', 'codex'] as const} value={provider} onChange={(p) => { setProvider(p); setModel(''); setEffort(''); }} />
         <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />
         <label className="field">
           <span>{t('library.prompt')}</span>
@@ -605,7 +598,8 @@ function ScheduleForm({
         {kind === 'once' && (
           <label className="field">
             <span>{t('library.at')}</span>
-            <input className="input" type="datetime-local" value={at} onChange={(e) => setAt(e.target.value)} />
+            <input className="input" type="datetime-local" required aria-invalid={!input} value={at} onChange={(e) => setAt(e.target.value)} />
+            {!input && <span className="inline-error" role="alert">{t('library.err.time')}</span>}
           </label>
         )}
         {kind === 'weekly' && (
@@ -638,7 +632,7 @@ function ScheduleForm({
         )}
         {error && <p className="inline-error" role="alert">{error}</p>}
         <div className="btn-row">
-          <button type="button" className="btn btn-primary" disabled={busy || !prompt.trim() || !cwd.trim()} onClick={save}>
+          <button type="button" className="btn btn-primary" disabled={busy || !input || !prompt.trim() || !cwd.trim()} onClick={save}>
             {t('common.save')}
           </button>
           <button type="button" className="btn" onClick={onClose}>

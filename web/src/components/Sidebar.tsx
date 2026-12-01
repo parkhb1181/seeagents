@@ -1,9 +1,9 @@
 import { memo, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
 import { Archive, Folder, Gauge, MoreHorizontal, PanelLeft, Pin, Rows2, Search, Settings as Gear } from 'lucide-react';
 import { useT } from '../i18n';
-import { fmtPercent, modelName, pickWindows, quotaLevel, rankedAccounts } from '../lib/format';
+import { fmtPercent, maskEmails, modelName, pickWindows, quotaLevel, rankedAccounts } from '../lib/format';
 import { expressionFor, folderOf, groupByProject, isUnseen, orderSubagents, providerOfModel, sessionKey } from '../lib/status';
-import { useData, useSessionMeta } from '../state/app';
+import { useData, useSessionMeta, useSettings } from '../state/app';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
 import type { BoardSession, PaneRef, SessionMeta, SubagentSummary } from '../types';
@@ -40,6 +40,7 @@ function MenuLabel({ text, keys }: { text: string; keys: string }) {
 function SidebarFoot({ compact }: { compact: boolean }) {
   const { t } = useT();
   const { dashboard } = useData();
+  const { settings } = useSettings();
   const data = dashboard.data;
   const accounts = data ? rankedAccounts(data.accounts, data.recommendations).slice(0, 3) : [];
   const top = data?.recommendations[0]?.account_id;
@@ -64,7 +65,7 @@ function SidebarFoot({ compact }: { compact: boolean }) {
             const level = quotaLevel(five);
             return (
               <li key={a.id} className={`lv-${level}${a.id === top ? ' foot-top' : ''}`}>
-                <span className="foot-name" title={a.email ?? a.label}>{modelName(a, data?.accounts ?? [])}</span>
+                <span className="foot-name" title={maskEmails(a.email ?? a.label, settings.privacy.mask)}>{modelName(a, data?.accounts ?? [], settings.privacy.mask)}</span>
                 <span className="foot-track" aria-hidden="true">
                   <span style={{ width: `${Math.max(0, Math.min(100, five ?? 0))}%` }} />
                 </span>

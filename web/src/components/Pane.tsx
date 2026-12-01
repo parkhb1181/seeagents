@@ -37,6 +37,7 @@ import { shallowEqualProps } from '../lib/share';
 import { autosizeStep } from '../lib/autosize';
 import { RichText, Skeleton, StateCard, StatusDot } from './ui';
 import { copyText, recallStep, resumeCommand, sentHistory } from '../lib/actions';
+import { canStopTurn, deliveredTo, phoneHasTranscript } from '../lib/pane';
 
 /** Text handed to the composer from elsewhere in the pane; `seq` changes each time. */
 export interface ComposerInsert {
@@ -102,9 +103,6 @@ export function DropTarget({
   );
 }
 
-/** Sessions this window has sent to — their writer is our own runner, not an external process. */
-const sentFromHere = new Set<string>();
-
 type Notice = { tone: 'ok' | 'error'; text: string } | null;
 
 /** Messages shown in the transcript from the moment Enter is pressed. */
@@ -113,6 +111,7 @@ interface Outbox {
   add: (text: string) => number;
   /** It went through, to session `key` (a new branch has its own). */
   sent: (id: number, key: string) => void;
+  discard: (id: number) => void;
   /** It did not: keep it on screen, marked, with `retry` behind the Retry button. */
   failed: (id: number, msg: string, retry: () => void) => void;
 }
@@ -279,6 +278,7 @@ const Composer = memo(function Composer({
   const [runs, setRuns] = useState<ShellRun[]>([]);
   const [images, setImages] = useState<{ path: string; preview: string }[]>([]);
   const [forkNext, setForkNext] = useState(false);
+  const [newNext, setNewNext] = useState(false);
   const [attaching, setAttaching] = useState(0);
   const [plusOpen, setPlusOpen] = useState(false);
   const [dropping, setDropping] = useState(false);
@@ -305,7 +305,9 @@ const Composer = memo(function Composer({
   const { meta, update } = useSessionMeta();
   const m = meta[key] ?? {};
 
-  const managed = Boolean(session.managed) || activeRun || sentFromHere.has(key);
+  const managed = Boolean(session.managed) || activeRun;
+  const liveRunning = useLiveSelect(feed, selRunning);
+  const running = canStopTurn(managed, session.status, liveRunning);
   const needs = session.status === 'needs';
   // Another program has the session open: messages go to it (Codex queue, or pasted
   // into the Claude window) unless the user chose to branch off here.
@@ -388,6 +390,8 @@ const Composer = memo(function Composer({
       if (!file.type.startsWith('image/')) continue;
       setAttaching((n) => n + 1);
       imageForUpload(file, onPhone ? PHONE_MAX_BYTES : 8 * 1024 * 1024)
+        // Reading or shrinking it here failed: say so in words, not the browser's.
+        .catch(() => Promise.reject(new Error(t('composer.imageUnreadable'))))
         .then((data) => api.attachImage(data).then((r) => ({ data, path: r.path })))
         .then(
           ({ data, path }) => setImages((l) => [...l, { path, preview: data }].slice(-6)),
@@ -397,6 +401,7 @@ const Composer = memo(function Composer({
     }
   };
   const choice = { model: m.model || undefined, effort: m.effort || undefined, fast: m.fast || undefined };
+  const shellBusy = runs.some((r) => !r.result && r.error === null);
 
   const send = (override?: string) => {
     const raw = (override ?? text).trim();
@@ -404,6 +409,11 @@ const Composer = memo(function Composer({
     if (override === undefined && bash) {
       const command = raw.slice(1).trim();
       if (command) runShell(command);
+      return;
+    }
+    if (shellBusy) return;
+    if (newNext && override === undefined) {
+      startNew();
       return;
     }
     const payload = {
@@ -418,9 +428,15 @@ const Composer = memo(function Composer({
     const pendingId = outbox.add(raw || payload.prompt);
     if (raw) sentHere.current = [...sentHere.current, raw].slice(-50);
     recall.current = -1;
-    if (override === undefined) setText('');
-    setRuns([]);
-    setImages([]);
+    // Antigravity can hand the prompt to the clipboard. Keep the original draft
+    // until the server confirms delivery, including any attached images.
+    const mayNeedPaste = session.provider === 'antigravity';
+    const clearSubmitted = () => {
+      if (override === undefined) setText((current) => current === text ? '' : current);
+      setRuns((current) => current.filter((run) => !runs.includes(run)));
+      setImages((current) => current.filter((image) => !images.includes(image)));
+    };
+    if (!mayNeedPaste) clearSubmitted();
     setForkNext(false);
     setNotice(null);
     const deliver = () => {
@@ -428,15 +444,20 @@ const Composer = memo(function Composer({
       api
         .sendPrompt(payload)
         .then((r) => {
-          if (!live) sentFromHere.add(key);
-          let to = key;
-          if (r.session_id && r.session_id !== session.id) {
-            // Brought over as a new branch: follow it in this pane.
-            to = `${session.provider}:${r.session_id}`;
-            sentFromHere.add(to);
-            onSwitch({ provider: session.provider, id: r.session_id });
+          if (!r.ok) throw new Error(r.hint || t('composer.focusFail'));
+          const target = deliveredTo(session, r);
+          if (!target) {
+            outbox.discard(pendingId);
+            if (override !== undefined) setText((current) => current || raw);
+            setNotice({ tone: 'ok', text: t('composer.manualPaste') });
+            return;
           }
-          outbox.sent(pendingId, to);
+          if (mayNeedPaste) clearSubmitted();
+          if (target.id !== session.id) {
+            // Brought over as a new branch: follow it in this pane.
+            onSwitch(target);
+          }
+          outbox.sent(pendingId, sessionKey(target));
           const done =
             r.session_id && r.session_id !== session.id
               ? t('composer.broughtOver')
@@ -461,18 +482,22 @@ const Composer = memo(function Composer({
 
   const startNew = () => {
     const prompt = text.trim();
-    if (!prompt || bash) {
+    if ((!prompt && images.length === 0) || bash) {
+      setForkNext(false);
+      setNewNext(true);
       setNotice({ tone: 'ok', text: t('composer.newHint') });
       input.current?.focus();
       return;
     }
-    if (busy) return;
+    if (busy || shellBusy || attaching > 0) return;
     setBusy(true);
     api
       .newSession({ provider: session.provider, cwd: session.cwd, prompt: withContext(prompt), ...choice })
       .then((r) => {
-        setText('');
-        setRuns([]);
+        setText((current) => current === text ? '' : current);
+        setRuns((current) => current.filter((run) => !runs.includes(run)));
+        setImages((current) => current.filter((image) => !images.includes(image)));
+        setNewNext(false);
         // Known at once (Claude): show the new conversation here.
         if (r.session_id) onSwitch({ provider: session.provider, id: r.session_id });
         else setNotice({ tone: 'ok', text: t('composer.newStarted') });
@@ -491,9 +516,15 @@ const Composer = memo(function Composer({
     if (c.kind === 'app') {
       setText('');
       if (c.name === 'model' || c.name === 'effort') setCardOpen((n) => n + 1);
-      else if (c.name === 'new') startNew();
+      else if (c.name === 'new') {
+        setNewNext(true);
+        setForkNext(false);
+        setNotice({ tone: 'ok', text: t('composer.newHint') });
+        input.current?.focus();
+      }
       else if (c.name === 'stop') stop();
       else if (c.name === 'fork') {
+        setNewNext(false);
         setForkNext(true);
         input.current?.focus();
       }
@@ -554,7 +585,7 @@ const Composer = memo(function Composer({
     }
   };
 
-  const canStop = managed && session.status === 'running' && images.length === 0;
+  const canStop = running && images.length === 0;
   const prefill = (prefix: string) => {
     setText(prefix);
     requestAnimationFrame(() => {
@@ -565,12 +596,15 @@ const Composer = memo(function Composer({
     });
   };
   const resume = resumeCommand(session.provider, session.id);
-  const canCompact = managed && session.provider !== 'antigravity';
+  const canCompact = !onPhone && managed && session.provider !== 'antigravity';
   const compactNow = () => {
     setNotice(null);
     api.compactSession(session.provider, session.id).then(
       () => setNotice({ tone: 'ok', text: t('ctx.started') }),
-      (e: unknown) => setNotice({ tone: 'error', text: e instanceof Error ? e.message : String(e) }),
+      (e: unknown) => {
+        const msg = e instanceof Error ? e.message : String(e);
+        setNotice({ tone: 'error', text: msg === 'not_compacted' ? t('ctx.notCompacted') : msg });
+      },
     );
   };
   const plusItems: MenuItem[] = [
@@ -579,12 +613,12 @@ const Composer = memo(function Composer({
     ...(onPhone ? [] : [{ key: 'bash', label: <MenuLabel text={t('composer.plusShell')} keys="!" />, shortcut: '!', disabled: locked, onSelect: () => prefill('!') }]),
     ...(list ? [{ key: 'model', label: <MenuLabel text={t('composer.plusModel')} keys="M" />, shortcut: 'm', onSelect: () => setCardOpen((n) => n + 1) }] : []),
     ...(session.provider === 'claude'
-      ? [{ key: 'fork', label: <MenuLabel text={forkNext ? t('composer.forkOff') : t('composer.plusFork')} keys="B" />, shortcut: 'b', disabled: locked, onSelect: () => { setForkNext((v) => !v); input.current?.focus(); } }]
+      ? [{ key: 'fork', label: <MenuLabel text={forkNext ? t('composer.forkOff') : t('composer.plusFork')} keys="B" />, shortcut: 'b', disabled: locked, onSelect: () => { setNewNext(false); setForkNext((v) => !v); input.current?.focus(); } }]
       : []),
     ...(canCompact
       ? [{ key: 'compact', label: <MenuLabel text={t('ctx.compactNow')} keys="C" />, shortcut: 'c', disabled: compacting || session.status === 'running', onSelect: compactNow }]
       : []),
-    { key: 'new', separator: true, label: <MenuLabel text={t('composer.new')} keys="N" />, shortcut: 'n', disabled: busy, onSelect: startNew },
+    { key: 'new', separator: true, label: <MenuLabel text={t('composer.new')} keys="N" />, shortcut: 'n', disabled: busy || shellBusy || attaching > 0, onSelect: startNew },
     ...(resume && !onPhone
       ? [{ key: 'resume', label: <span className="menu-text">{t('act.copyResume')}</span>, onSelect: () => void copyText(resume).then(() => setNotice({ tone: 'ok', text: t('act.copiedResume') }), () => setNotice({ tone: 'error', text: t('act.copyFailed') })) }]
       : []),
@@ -766,14 +800,19 @@ const Composer = memo(function Composer({
           }}
         />
         {bash && <span className="bash-badge">bash</span>}
-        {forkNext && !bash && (
+        {newNext && !bash && (
+          <button type="button" className="bash-badge fork-badge" onClick={() => { setNewNext(false); setNotice(null); }}>
+            {t('composer.new')} ×
+          </button>
+        )}
+        {forkNext && !newNext && !bash && (
           <button type="button" className="bash-badge fork-badge" title={t('composer.forkOff')} onClick={() => setForkNext(false)}>
             {t('composer.fork')} ×
           </button>
         )}
         {/* Working and nothing typed: the send spot stops the turn (as in the Claude app).
             Once there is text, it sends again, and the message waits its turn. */}
-        {managed && session.status === 'running' && !text.trim() && images.length === 0 ? (
+        {canStop && !text.trim() ? (
           <button type="button" className="icon-btn icon-act btn-send btn-stop" aria-label={t('composer.stop')} title={t('composer.stop')} onClick={stop}>
             <Square size={14} fill="currentColor" aria-hidden="true" />
           </button>
@@ -783,7 +822,7 @@ const Composer = memo(function Composer({
             className="icon-btn icon-act btn-send"
             aria-label={session.status === 'running' ? t('composer.queueSend') : t('composer.send')}
             title={session.status === 'running' ? t('composer.queueSend') : t('composer.send')}
-            disabled={locked || busy || attaching > 0 || ((!text.trim() || text.trim() === '!') && images.length === 0)}
+            disabled={locked || busy || attaching > 0 || (shellBusy && !bash) || ((!text.trim() || text.trim() === '!') && images.length === 0)}
             onClick={() => send()}
           >
             <ArrowUp size={18} aria-hidden="true" />
@@ -926,13 +965,14 @@ function PaneView({
   const visible = useDocumentVisible();
   const feed = useLiveStore();
   const liveRunning = useLiveSelect(feed, selRunning);
-  const wantFeed = useLinger(
-    Boolean(session) &&
-      (Boolean(session?.managed) || pendingHere.length > 0 || (sentFromHere.has(here) && (session?.status === 'running' || liveRunning))),
-    FEED_LINGER_MS,
-  );
+  const wantFeed = useLinger(Boolean(session) && (Boolean(session?.managed) || pendingHere.length > 0), FEED_LINGER_MS);
   useFollowLive(feed, paneRef.provider, paneRef.id, wantFeed && visible);
-  const state = useSessionEvents(paneRef, focused, Boolean(session), session?.status === 'running' || liveRunning);
+  const phone = phoneMode();
+  const hasTranscript = !phone || phoneHasTranscript(paneRef.provider);
+  // The phone keeps its layout locally. Opening a past session there does not add
+  // it to the desktop board, but its paged transcript is still available by id.
+  const archive = phone && hasTranscript && !session;
+  const state = useSessionEvents(paneRef, focused, hasTranscript && (Boolean(session) || archive), session?.status === 'running' || liveRunning);
   const userTexts = useMemo(() => state.events.filter((e) => e.kind === 'user').map((e) => e.text), [state.events]);
   const userTextsRef = useRef(userTexts);
   userTextsRef.current = userTexts;
@@ -945,8 +985,13 @@ function PaneView({
     return () => clearInterval(timer);
   }, [waiting, here]);
   const seq = useRef(0);
+  const discard = useCallback((id: number) => {
+    retries.current.delete(id);
+    setPending((l) => l.filter((p) => p.id !== id));
+  }, []);
   const outbox = useMemo<Outbox>(
     () => ({
+      discard,
       add: (text) => {
         const id = ++seq.current;
         setPending((l) => addPending(l, { id, key: here, text, at: Date.now(), state: 'sending' }, userTextsRef.current));
@@ -962,17 +1007,13 @@ function PaneView({
         setPending((l) => l.map((p) => (p.id === id ? { ...p, state: 'failed', error: msg } : p)));
       },
     }),
-    [here, state.refresh],
+    [here, state.refresh, discard],
   );
   const retry = useCallback((id: number) => {
     const again = retries.current.get(id);
     if (!again) return;
     setPending((l) => l.map((p) => (p.id === id ? { ...p, state: 'sending', at: Date.now(), error: undefined } : p)));
     again();
-  }, []);
-  const discard = useCallback((id: number) => {
-    retries.current.delete(id);
-    setPending((l) => l.filter((p) => p.id !== id));
   }, []);
   const n = index + 1;
   const title = session ? `${folderOf(session)} · ${session.title || t('sidebar.untitled')}` : paneRef.id;
@@ -1056,7 +1097,7 @@ function PaneView({
           aria-label={t('pane.changes')}
           title={t('pane.changes')}
           aria-pressed={changesOnly}
-          disabled={!session}
+          disabled={!hasTranscript || (!session && !archive)}
           onClick={() => setChangesOnly((v) => !v)}
         >
           <FileDiff size={16} aria-hidden="true" />
@@ -1067,7 +1108,7 @@ function PaneView({
           aria-label={t('review.title')}
           title={t('review.title')}
           aria-pressed={review}
-          disabled={!session}
+          disabled={!hasTranscript || !session}
           onClick={() => {
             setReview((v) => !v);
             setTerminal(false);
@@ -1139,7 +1180,9 @@ function PaneView({
       {session?.limit && !phoneMode() && <LimitBanner session={session} />}
       {session ? (
         <>
-          {terminal ? (
+          {!hasTranscript ? (
+            <div className="tx-wrap"><StateCard title={t('pane.phoneTranscriptUnavailable')} /></div>
+          ) : terminal ? (
             <Suspense fallback={<div className="tx-wrap"><Skeleton lines={3} /></div>}>
               <TerminalPanel pane={paneRef} />
             </Suspense>
@@ -1159,11 +1202,13 @@ function PaneView({
               prompt={session.status === 'needs' ? undefined : promptActions}
             />
           )}
-          {showDock && session.subagents.length > 0 && (
+          {hasTranscript && showDock && session.subagents.length > 0 && (
             <SubagentDock provider={session.provider} sessionId={session.id} subs={session.subagents} />
           )}
           <Composer session={session} account={account} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} />
         </>
+      ) : archive ? (
+        <Transcript state={state} live={false} changesOnly={changesOnly} />
       ) : (
         <div className="pane-missing">
           {boardReady ? (

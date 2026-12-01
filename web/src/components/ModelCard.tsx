@@ -11,6 +11,13 @@ function fastName(t: TFn, tier: FastTier | undefined): string {
   return t('composer.fast');
 }
 
+/** A reasoning effort by its localized name; one this app does not know keeps the provider's name. */
+export function effortLabel(t: TFn, effort: string): string {
+  const key = `composer.effortLevels.${effort}` as TKey;
+  const name = t(key);
+  return name === key ? effort : name;
+}
+
 export interface ModelPick {
   model: string;
   effort: string;
@@ -55,7 +62,7 @@ export function ModelCard({
   const tiers: FastTier[] = model?.fast.length ? model.fast : list.fast;
   const at = Math.max(0, efforts.indexOf(current.effort));
   const tier = tiers.find((x) => x.id === current.fast);
-  const effortName = (e: string) => (e ? t(`composer.effortLevels.${e}` as TKey) || e : t('composer.modelDefault'));
+  const effortName = (e: string) => (e ? effortLabel(t, e) : t('composer.modelDefault'));
   const modelName = model?.label ?? (current.model || t('composer.modelDefault'));
 
   useEffect(() => {

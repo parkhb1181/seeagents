@@ -1,6 +1,7 @@
 use crate::models::ProviderKind;
 
 pub(crate) mod owned;
+mod workdirs;
 use chrono::{DateTime, Utc};
 pub(crate) use owned::owns as owns_session;
 use serde::{Deserialize, Serialize};
@@ -1967,25 +1968,38 @@ pub async fn send_prompt_to_session(
         if let Some(cli) = owned::stream::Cli::of(req.provider)
             && let (Some(bin), Some(resume_id)) = (find_cli_binary(bin_name), resume_id)
         {
-            let cwd = req.cwd.as_deref().map(Path::new).filter(|c| c.is_dir());
+            let recorded = req.cwd.as_deref().map(Path::new);
+            // A Claude app scratch workspace may be gone by now; the session can
+            // only be resumed from its own folder, so bring the empty folder back.
+            if let Some(dir) = recorded.filter(|d| workdirs::is_scratch(d) && !d.exists()) {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let cwd = recorded.filter(|c| c.is_dir());
             let fast = (req.provider == ProviderKind::Claude)
                 .then_some(req.fast.as_deref())
                 .flatten();
-            let sent = owned::stream::send(
-                cli,
-                &bin,
-                cwd,
-                resume_id,
-                &prompt,
-                model_args(
-                    req.provider,
-                    req.model.as_deref(),
-                    req.effort.as_deref(),
-                    fast,
-                ),
-                req.fork,
-            )
-            .await?;
+            let mut args = model_args(
+                req.provider,
+                req.model.as_deref(),
+                req.effort.as_deref(),
+                fast,
+            );
+            // The projects a scratch-workspace session really worked in, connected
+            // again so the resumed or forked session does not ask for them.
+            if req.provider == ProviderKind::Claude {
+                let id = resume_id.to_owned();
+                let at = cwd.map(Path::to_path_buf);
+                let extra = tokio::task::spawn_blocking(move || {
+                    workdirs::claude_extra_dirs(&id, at.as_deref())
+                })
+                .await
+                .unwrap_or_default();
+                for dir in extra {
+                    args.push(format!("--add-dir={}", dir.display()));
+                }
+            }
+            let sent =
+                owned::stream::send(cli, &bin, cwd, resume_id, &prompt, args, req.fork).await?;
             let forked = sent.session_id != resume_id;
             return Ok(SendSessionPromptResp {
                 ok: true,

@@ -1,0 +1,266 @@
+use super::*;
+use crate::sessions::owned::is_busy;
+
+async fn expect_start(
+    server: &mut FakeServer,
+    thread: &str,
+    prompt: &str,
+    choice: &Choice,
+) -> Value {
+    let frame = server.recv().await;
+    assert_eq!(frame["method"], "turn/start");
+    let params = &frame["params"];
+    assert_eq!(params["threadId"], thread);
+    assert_eq!(params["input"][0]["text"], prompt);
+    assert_eq!(params["model"], json!(choice.model));
+    assert_eq!(params["effort"], json!(choice.effort));
+    frame["id"].clone()
+}
+
+async fn accept_start(
+    server: &mut FakeServer,
+    thread: &str,
+    prompt: &str,
+    choice: &Choice,
+    id: &str,
+) {
+    let rpc = expect_start(server, thread, prompt, choice).await;
+    server
+        .emit(json!({"id":rpc, "result":{"turn":{"id":id}}}))
+        .await;
+}
+
+async fn first_turn(server: &mut FakeServer, thread: &str, choice: &Choice, id: &str) {
+    hold(thread);
+    let (sent, ()) = tokio::join!(
+        turn(thread, "first", choice),
+        accept_start(server, thread, "first", choice, id),
+    );
+    sent.unwrap();
+}
+
+async fn queue_message(thread: &str, prompt: &str, choice: &Choice) {
+    tokio::time::timeout(Duration::from_secs(2), turn(thread, prompt, choice))
+        .await
+        .expect("a queued message does not wait for an RPC reply")
+        .unwrap();
+}
+
+async fn complete(server: &mut FakeServer, thread: &str, id: &str, status: &str) {
+    server.emit(json!({"method":"turn/completed","params":{"threadId":thread, "turn":{"id":id,"status":status}}})).await;
+}
+
+#[tokio::test]
+async fn interrupted_turns_stay_stopped_as_the_next_message_starts() {
+    with_server(async |server| {
+        let thread = "interrupt-test";
+        let choice = Choice::default();
+        first_turn(server, thread, &choice, "old").await;
+        let (stopped, ()) = tokio::join!(stop(thread), async {
+            let frame = server.recv().await;
+            assert_eq!(frame["method"], "turn/interrupt");
+            assert_eq!(frame["params"], json!({"threadId":thread,"turnId":"old"}));
+            server.emit(json!({"id":frame["id"], "result":{}})).await;
+        });
+        assert!(stopped);
+        assert!(!is_busy(CODEX, thread));
+
+        let (sent, ()) = tokio::join!(turn(thread, "next", &choice), async {
+            let rpc = expect_start(server, thread, "next", &choice).await;
+            complete(server, thread, "old", "interrupted").await;
+            server.barrier().await;
+            assert!(is_busy(CODEX, thread));
+            server
+                .emit(json!({"id":rpc,"result":{"turn":{"id":"new"}}}))
+                .await;
+        });
+        sent.unwrap();
+        assert_eq!(state().threads[thread].turn.as_deref(), Some("new"));
+        complete(server, thread, "new", "completed").await;
+        server.barrier().await;
+        assert!(!is_busy(CODEX, thread));
+        assert!(!stop(thread).await);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn late_interrupt_acknowledgement_preserves_the_next_turns_busy_state() {
+    with_server(async |server| {
+        let thread = "late-interrupt-test";
+        let choice = Choice::default();
+        first_turn(server, thread, &choice, "old").await;
+        let (stopped, ()) = tokio::join!(stop(thread), async {
+            let interrupt = server.recv().await;
+            assert_eq!(interrupt["method"], "turn/interrupt");
+            complete(server, thread, "old", "interrupted").await;
+            server.barrier().await;
+            let (sent, ()) = tokio::join!(
+                turn(thread, "next", &choice),
+                accept_start(server, thread, "next", &choice, "new")
+            );
+            sent.unwrap();
+            server
+                .emit(json!({"id":interrupt["id"], "result":{}}))
+                .await;
+        });
+        assert!(stopped);
+        assert!(is_busy(CODEX, thread));
+        assert_eq!(state().threads[thread].turn.as_deref(), Some("new"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn model_and_effort_changes_start_new_turns_in_fifo_order() {
+    with_server(async |server| {
+        let thread = "choice-queue-test";
+        let initial = Choice {
+            model: Some("model-a".into()),
+            effort: Some("low".into()),
+            ..Choice::default()
+        };
+        let model = Choice {
+            model: Some("model-b".into()),
+            ..Choice::default()
+        };
+        let effort = Choice {
+            effort: Some("high".into()),
+            ..Choice::default()
+        };
+        let inherited = Choice::default();
+        first_turn(server, thread, &initial, "one").await;
+
+        queue_message(thread, "switch model", &model).await;
+        server.barrier().await;
+        complete(server, thread, "one", "completed").await;
+        accept_start(server, thread, "switch model", &model, "two").await;
+        server.barrier().await;
+
+        queue_message(thread, "increase effort", &effort).await;
+        queue_message(thread, "follow up", &inherited).await;
+        server.barrier().await;
+        complete(server, thread, "two", "completed").await;
+        accept_start(server, thread, "increase effort", &effort, "three").await;
+        complete(server, thread, "two", "completed").await;
+        server.barrier().await;
+        complete(server, thread, "three", "completed").await;
+        accept_start(server, thread, "follow up", &inherited, "four").await;
+        complete(server, thread, "four", "completed").await;
+        server.barrier().await;
+        assert!(!state().threads[thread].active());
+        assert!(!is_busy(CODEX, thread));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rejected_queued_start_releases_the_following_message() {
+    with_server(async |server| {
+        let thread = "refused-choice-test";
+        let inherited = Choice::default();
+        let unavailable = Choice {
+            model: Some("unavailable-model".into()),
+            ..Choice::default()
+        };
+        first_turn(server, thread, &inherited, "one").await;
+        queue_message(thread, "try unavailable model", &unavailable).await;
+        queue_message(thread, "follow up", &inherited).await;
+        complete(server, thread, "one", "completed").await;
+        let refused = expect_start(server, thread, "try unavailable model", &unavailable).await;
+        server
+            .emit(json!({
+                "id": refused,
+                "error": { "code": -32602, "message": "unknown model" }
+            }))
+            .await;
+        accept_start(server, thread, "follow up", &inherited, "two").await;
+        complete(server, thread, "two", "completed").await;
+        server.barrier().await;
+        assert_eq!(state().threads[thread].applied, inherited);
+        assert!(!state().threads[thread].active());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn stop_cancels_the_messages_queued_behind_the_turn() {
+    with_server(async |server| {
+        let thread = "stop-queue-test";
+        let initial = Choice::default();
+        let other = Choice {
+            model: Some("model-b".into()),
+            ..Choice::default()
+        };
+        first_turn(server, thread, &initial, "one").await;
+        queue_message(thread, "queued", &other).await;
+        let (stopped, ()) = tokio::join!(stop(thread), async {
+            let interrupt = server.recv().await;
+            assert_eq!(interrupt["method"], "turn/interrupt");
+            // The turn ends before the acknowledgement is read.
+            complete(server, thread, "one", "interrupted").await;
+            server
+                .emit(json!({"id":interrupt["id"], "result":{}}))
+                .await;
+        });
+        assert!(stopped);
+        // No turn/start follows the interrupted turn.
+        server.barrier().await;
+        assert!(!state().threads[thread].active());
+        assert!(!is_busy(CODEX, thread));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn refused_interrupt_keeps_the_queue() {
+    with_server(async |server| {
+        let thread = "refused-stop-test";
+        let initial = Choice::default();
+        let other = Choice {
+            model: Some("model-b".into()),
+            ..Choice::default()
+        };
+        first_turn(server, thread, &initial, "one").await;
+        queue_message(thread, "queued", &other).await;
+        let (stopped, ()) = tokio::join!(stop(thread), async {
+            let interrupt = server.recv().await;
+            server
+                .emit(json!({"id":interrupt["id"], "error":{"code":-32600,"message":"no"}}))
+                .await;
+        });
+        assert!(!stopped);
+        complete(server, thread, "one", "completed").await;
+        accept_start(server, thread, "queued", &other, "two").await;
+        complete(server, thread, "two", "completed").await;
+        server.barrier().await;
+        assert!(!state().threads[thread].active());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_message_taken_off_the_queue_keeps_the_thread_held_until_it_starts() {
+    with_server(async |server| {
+        let thread = "handoff-test";
+        let initial = Choice::default();
+        let other = Choice {
+            model: Some("model-b".into()),
+            ..Choice::default()
+        };
+        first_turn(server, thread, &initial, "one").await;
+        queue_message(thread, "queued", &other).await;
+        // The test runtime runs one task at a time: the start spawned by `finish`
+        // has not run yet when it returns.
+        finish(thread, Some("one"), None);
+        assert!(state().threads[thread].active());
+        assert!(is_busy(CODEX, thread));
+        assert!(!close_if_idle().await, "the server must not be let go of");
+        accept_start(server, thread, "queued", &other, "two").await;
+        complete(server, thread, "two", "completed").await;
+        server.barrier().await;
+        assert_eq!(state().threads[thread].starting, 0);
+        assert!(!state().threads[thread].active());
+    })
+    .await;
+}

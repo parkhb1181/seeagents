@@ -8,7 +8,7 @@ metadata:
 
 # seeagents
 
-Use the standalone `seeagents` CLI for quota commands. The link the desktop app creates for automatic delegation points at the desktop executable, which supports only `delegate`, `approve-hook`, `skill` and `--mcp`. If you have only that link, use the `seeagents_cook_order` MCP tool when registered, or the local API example below.
+Use the `seeagents` CLI for quota commands. Both the standalone build and the desktop executable (the link the desktop app creates for automatic delegation) run every command. If no `seeagents` command is on `PATH`, use the `seeagents_cook_order` MCP tool when registered, or the local API example below.
 
 ```bash
 seeagents cook

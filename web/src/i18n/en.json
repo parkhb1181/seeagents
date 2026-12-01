@@ -418,7 +418,11 @@
     "diagnosticsDesc": "Settings and error logs only · no conversations",
     "export": "Export",
     "delegate": "Automatic cross-model delegation",
-    "delegateDesc": "Claude Code and Codex hand reviews and independent tasks to each other on their own (only a short answer comes back; the one with more quota left is picked)"
+    "delegateDesc": "Claude Code and Codex hand reviews and independent tasks to each other on their own (only a short answer comes back; the one with more quota left is picked)",
+    "nReset": "Limit reset countdown",
+    "nResetDesc": "A used-up 5h or weekly limit: 15, 5 and 1 minutes before it is back, and when it is",
+    "nEvaporate": "Unused quota warning",
+    "nEvaporateDesc": "A weekly limit with 30% or more left resets in 24 or 3 hours; a 5h limit with half or more left resets in 30 minutes"
   },
   "quota": {
     "title": "Plan usage limits",

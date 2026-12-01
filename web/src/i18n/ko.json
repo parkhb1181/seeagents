@@ -418,7 +418,11 @@
     "diagnosticsDesc": "대화 내용 제외 · 설정과 오류 기록만",
     "export": "내보내기",
     "delegate": "다른 모델에 자동 위임",
-    "delegateDesc": "Claude Code와 Codex가 검토·독립 작업을 서로에게 알아서 맡김 (짧은 답만 돌려받고, 한도가 많이 남은 쪽으로)"
+    "delegateDesc": "Claude Code와 Codex가 검토·독립 작업을 서로에게 알아서 맡김 (짧은 답만 돌려받고, 한도가 많이 남은 쪽으로)",
+    "nReset": "한도 풀림 카운트다운",
+    "nResetDesc": "다 쓴 5시간·주간 한도가 15분·5분·1분 뒤 풀릴 때와 풀렸을 때",
+    "nEvaporate": "안 쓴 한도 증발 경고",
+    "nEvaporateDesc": "주간 한도가 30% 이상 남은 채 24시간·3시간 뒤 초기화될 때, 5시간 한도가 절반 이상 남은 채 30분 뒤 초기화될 때"
   },
   "quota": {
     "title": "플랜 사용량 한도",

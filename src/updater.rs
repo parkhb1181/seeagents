@@ -160,6 +160,63 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
     }
 }
 
+/// The tag a `/releases/latest` redirect points at (`…/releases/tag/v1.2.3` → `1.2.3`).
+fn tag_from_release_redirect(location: &str) -> Option<String> {
+    let (_, tag) = location.split_once("/releases/tag/")?;
+    let tag = tag.split(['?', '#', '/']).next()?.trim();
+    let version = tag.trim_start_matches(['v', 'V']);
+    (!version.is_empty()
+        && version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+')))
+    .then(|| version.to_owned())
+}
+
+/// Latest release without the GitHub API: (version, release page, macOS zip if present).
+async fn latest_from_release_page(ua: &str) -> Option<(String, String, Option<String>)> {
+    let http = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .ok()?;
+    let resp = http
+        .get(format!("https://github.com/{GITHUB_REPO}/releases/latest"))
+        .header("User-Agent", ua)
+        .send()
+        .await
+        .ok()?;
+    let location = resp.headers().get("location")?.to_str().ok()?.to_owned();
+    let version = tag_from_release_redirect(&location)?;
+    let tag = location.rsplit('/').next()?.to_owned();
+    let names: &[&str] = if cfg!(target_arch = "aarch64") {
+        &[
+            "seeagents-macos-arm64.zip",
+            "seeagents-macos-universal.zip",
+            "seeagents-macos.zip",
+        ]
+    } else {
+        &[
+            "seeagents-macos-x86_64.zip",
+            "seeagents-macos-universal.zip",
+            "seeagents-macos.zip",
+        ]
+    };
+    let mut download = None;
+    if cfg!(target_os = "macos") {
+        for name in names {
+            let url = format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/{name}");
+            // An existing asset answers with a redirect to its storage, a missing one 404.
+            if let Ok(r) = http.head(&url).header("User-Agent", ua).send().await
+                && r.status().is_redirection()
+            {
+                download = Some(url);
+                break;
+            }
+        }
+    }
+    Some((version, location, download))
+}
+
 fn select_macos_asset_url(assets: &[Value]) -> Option<String> {
     let arch_pref = if cfg!(target_arch = "aarch64") {
         [
@@ -326,7 +383,18 @@ impl UpdateManager {
                 }
             }
             Ok(resp) => {
-                last_error = Some(format!("GitHub API HTTP {}", resp.status()));
+                let status = resp.status();
+                last_error = Some(format!("GitHub API HTTP {status}"));
+                // Rate limited (60 an hour without a token, shared by everyone behind one
+                // address): the plain release page redirects to the latest tag, with no limit.
+                if (status.as_u16() == 403 || status.as_u16() == 429)
+                    && let Some((tag, url, download)) = latest_from_release_page(&ua).await
+                {
+                    latest_version = Some(tag);
+                    release_url = Some(url);
+                    download_url = download;
+                    last_error = None;
+                }
             }
             Err(e) => {
                 last_error = Some(format!("Update check failed: {e}"));
@@ -724,5 +792,29 @@ pub async fn run_cli_update(check_only: bool) {
             eprintln!("Update failed: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tag_from_release_redirect;
+
+    #[test]
+    fn version_from_the_latest_release_redirect() {
+        let base = "https://github.com/parkhb1181/seeagents/releases/tag/";
+        assert_eq!(
+            tag_from_release_redirect(&format!("{base}v1.2.3")).as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(
+            tag_from_release_redirect(&format!("{base}1.0.0-beta.2?x=1")).as_deref(),
+            Some("1.0.0-beta.2")
+        );
+        assert_eq!(
+            tag_from_release_redirect("https://github.com/parkhb1181/seeagents/releases"),
+            None
+        );
+        assert_eq!(tag_from_release_redirect(&format!("{base}v")), None);
+        assert_eq!(tag_from_release_redirect(&format!("{base}v1;rm")), None);
     }
 }

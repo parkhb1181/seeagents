@@ -184,6 +184,8 @@ export interface Settings {
     done: boolean;
     limitLow: boolean;
     bankedExpiry: boolean;
+    resetCountdown: boolean;
+    quotaEvaporation: boolean;
     quietHours: { enabled: boolean; start: string; end: string };
   };
   refresh: { quota: QuotaRefresh };

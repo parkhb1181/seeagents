@@ -418,7 +418,11 @@
     "diagnosticsDesc": "不含对话内容 · 仅设置和错误记录",
     "export": "导出",
     "delegate": "自动跨模型委派",
-    "delegateDesc": "Claude Code 和 Codex 会自动把审查和独立任务交给对方（只返回简短答复，选择剩余额度更多的一方）"
+    "delegateDesc": "Claude Code 和 Codex 会自动把审查和独立任务交给对方（只返回简短答复，选择剩余额度更多的一方）",
+    "nReset": "额度恢复倒计时",
+    "nResetDesc": "用完的 5 小时或每周额度在恢复前 15、5、1 分钟以及恢复时提醒",
+    "nEvaporate": "未用额度作废提醒",
+    "nEvaporateDesc": "每周额度剩余 30% 以上且将在 24 或 3 小时后重置时；5 小时额度剩余一半以上且将在 30 分钟后重置时"
   },
   "quota": {
     "title": "套餐用量上限",

@@ -481,8 +481,18 @@ pub fn build_dashboard(
                             &rem_str,
                             token_est.expiring_banked_7d_value_usd,
                         ));
-                    } else {
+                    } else if hrs <= 168.0 {
                         score += (12.0 + banked.len().min(3) as f64 * 2.5) * tier_weight.min(1.25);
+                        let days = (hrs / 24.0).floor();
+                        reasons.push(text.banked_with_days(
+                            banked.len(),
+                            &format_tokens_short(token_est.banked_reset_tokens),
+                            days,
+                        ));
+                    } else {
+                        // A week or more away: it keeps, so it must not outrank a weekly
+                        // quota that is about to reset unused.
+                        score += (5.0 + banked.len().min(3) as f64 * 1.5) * tier_weight.min(1.15);
                         let days = (hrs / 24.0).floor();
                         reasons.push(text.banked_with_days(
                             banked.len(),
@@ -520,8 +530,22 @@ pub fn build_dashboard(
                             hrs_left,
                         ));
                     }
-                } else if hrs_left > 24.0 && hrs_left <= 72.0 && rem >= 35.0 {
-                    score += (rem / 100.0) * 20.0 * tier_weight.min(1.3);
+                } else if hrs_left > 24.0 && hrs_left <= 48.0 && rem >= 20.0 {
+                    // About to evaporate: ahead of a fresher account and of a banked reset
+                    // that is still days away.
+                    let urgency = 28.0 + ((48.0 - hrs_left) / 24.0) * 14.0;
+                    score += (rem / 100.0) * urgency * tier_weight.min(1.3);
+                    reasons.push(text.weekly_reset_soon(hrs_left / 24.0, &rem_tok_str));
+                    if primary_action.is_none() {
+                        primary_action = Some(text.weekly_reset_soon_action(
+                            &token_est.tier_label,
+                            &rem_tok_str,
+                            hrs_left / 24.0,
+                        ));
+                    }
+                } else if hrs_left > 48.0 && hrs_left <= 72.0 && rem >= 35.0 {
+                    let urgency = 14.0 + ((72.0 - hrs_left) / 24.0) * 12.0;
+                    score += (rem / 100.0) * urgency * tier_weight.min(1.25);
                     reasons.push(text.weekly_reset_days(hrs_left / 24.0, &rem_tok_str));
                 }
             }
@@ -848,5 +872,71 @@ pub fn build_dashboard(
         news,
         promo_events: store.promo_events.clone(),
         notifications: store.notifications.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn account(id: &str, weekly_left: f64, weekly_reset_h: i64, banked_h: &[i64]) -> AccountRecord {
+        let now = Utc::now();
+        AccountRecord {
+            id: id.into(),
+            provider: ProviderKind::Claude,
+            source: AccountSource::OAuth,
+            label: id.into(),
+            email: None,
+            plan: Some("max".into()),
+            native_app_note: None,
+            task_tags: vec![],
+            billing: BillingInfo::default(),
+            manual_banked_resets: vec![],
+            api_banked_resets: banked_h
+                .iter()
+                .enumerate()
+                .map(|(i, h)| BankedResetCredit {
+                    id: format!("{id}-br-{i}"),
+                    label: "Banked Reset".into(),
+                    expires_at: Some(now + Duration::hours(*h)),
+                    source: "claude_api".into(),
+                })
+                .collect(),
+            windows: vec![QuotaWindow {
+                id: "seven_day".into(),
+                label: "Weekly".into(),
+                remaining_percent: Some(weekly_left),
+                used_percent: Some(100.0 - weekly_left),
+                window_seconds: Some(7 * 24 * 3600),
+                resets_at: Some(now + Duration::hours(weekly_reset_h)),
+                extra_note: None,
+            }],
+            extra_credits_balance: None,
+            profile_stats: None,
+            last_synced_at: Some(now),
+            last_error: None,
+            enabled: true,
+            credentials: None,
+        }
+    }
+
+    #[test]
+    fn weekly_quota_about_to_reset_beats_a_distant_banked_reset() {
+        let store = PersistedStore {
+            accounts: vec![
+                account("fresh-with-banked", 90.0, 6 * 24, &[200, 200, 200]),
+                account("resets-in-30h", 40.0, 30, &[]),
+            ],
+            ..PersistedStore::default()
+        };
+        let dash = build_dashboard(&store, NewsSnapshot::default(), "ko");
+        let first = &dash.recommendations[0];
+        assert_eq!(first.account_id, "resets-in-30h");
+        assert!(
+            first.reasons.iter().any(|r| r.contains("증발 임박")),
+            "{:?}",
+            first.reasons
+        );
     }
 }

@@ -1,80 +1,113 @@
 # Agent Setup Guide
 
-If a user asked you (Claude Code, OpenAI Codex, Antigravity, Cursor, etc.) to install and connect this app for them, follow these exact steps:
+Use these steps when a user asks you to install SeeAgents and connect their accounts. Run build commands from the repository root.
 
 ## 1. Check & Install Prerequisites
-- **Rust (`cargo` / `rustc`)**: If missing, install via `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y` and source `$HOME/.cargo/env`.
-- **Bun** (or Node.js + npm): If `bun` is missing, either install Bun (`curl -fsSL https://bun.sh/install | bash`) or run `npm install && npm run build` inside `web/`.
-- **Desktop app toolchain**: Windows needs the MSVC build tools and the WebView2 runtime; macOS needs the Xcode Command Line Tools. Only required for building the desktop app (tray + window).
+
+- Both builds require Rust (`cargo` and `rustc`). On macOS or Linux, install it if missing with `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y`, then source `$HOME/.cargo/env`.
+- The desktop build uses Node.js and npm. Windows also needs MSVC build tools and WebView2. macOS needs the Xcode Command Line Tools.
+- For the web server, build the UI with either npm or Bun.
 
 ## 2. Build & Launch
-### Desktop app with tray icon (Recommended; Windows and macOS)
+
+### Desktop app with tray icon (Windows and macOS)
+
 ```bash
 npm ci && npm --prefix web ci
 npm run tauri build        # installers in src-tauri/target/release/bundle/
 ```
-Run the installer it produced (ask the user first), or start the app without installing: `npm run tauri dev`.
-### Or Web Server Only (`http://127.0.0.1:4747`)
+
+Ask the user before running the installer. To run the app from source, use `npm run tauri dev`.
+
+### Web server only
+
 ```bash
-cd web && bun install && bun run build && cd ..
+npm --prefix web ci && npm --prefix web run build
+# Bun alternative for the preceding line: (cd web && bun install && bun run build)
 cargo build --release
 ./target/release/seeagents
 ```
 
-## 3. Connect the User's Accounts Automatically
-Once `http://127.0.0.1:4747/api/health` returns `{"ok":true}`, read this user's API token
-(every `/api` call except `health` needs it; other accounts on the computer do not have it):
+Keep the server running and use a second shell for the next steps.
+
+## 3. Connect the User's Accounts
+
+Use the running server's data directory. `SEEAGENTS_DATA_DIR` overrides the OS default. If the server was started with `--data-dir`, set `SEEAGENTS_DATA_DIR` to the same directory in the client shell. The Windows default is `%APPDATA%\seeagents`.
+
+The Bash examples below use curl and Python 3 on macOS or Linux. This helper reads the recorded port, checks the unauthenticated health response and passes the credential to curl through a file descriptor. Run the calls in the same shell.
+
 ```bash
-# macOS: "$HOME/Library/Application Support/seeagents"  Linux: "$HOME/.config/seeagents"
-# Windows: "%APPDATA%\seeagents"  (or $SEEAGENTS_DATA_DIR when set)
-AUTH="Authorization: Bearer $(cat "$HOME/Library/Application Support/seeagents/api-token")"
+seeagents_api() {
+  local route=$1 dir=${SEEAGENTS_DATA_DIR:-} port base
+  shift
+  if [[ -z $dir ]]; then
+    case $(uname -s) in
+      Darwin) dir="$HOME/Library/Application Support/seeagents" ;;
+      Linux)  dir="${XDG_CONFIG_HOME:-$HOME/.config}/seeagents" ;;
+      *) return 1 ;;
+    esac
+  fi
+  port=$(python3 -c 'import json,sys; print(int(json.load(sys.stdin)["port"]))' < "$dir/server.json") || return 1
+  base="http://127.0.0.1:$port"
+  local -a http=(curl -q --noproxy '*' --fail --silent --show-error)
+  "${http[@]}" "$base/api/health" | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("app") != "seeagents")' || return 1
+  "${http[@]}" -H @<(sed 's/^/Authorization: Bearer /' "$dir/api-token") \
+    -H 'X-SeeAgents: 1' -H 'Content-Type: application/json' "$base/api/$route" "$@"
+}
 ```
 
-1. **Auto-discover local logins (Codex, Antigravity, Claude):**
-   ```bash
-   curl -s -X POST -H "X-SeeAgents: 1" -H "$AUTH" http://127.0.0.1:4747/api/discover \
-     -H "Content-Type: application/json" \
-     -d '{"include_keychain":true}'
-   ```
-   *(On macOS, this may prompt the user once to click "Always Allow" for Keychain access.)*
+1. **Discover local Codex, Antigravity and Claude logins.** `include_keychain` enables OS credential lookup when the `credentialVault` setting allows it. macOS may ask the user to grant Keychain access.
 
-2. **Connect extra accounts (same service, multiple accounts — e.g. 2nd ChatGPT in Firefox, Claude Max, 2nd Google/Antigravity):**
    ```bash
-   # provider: "codex" | "antigravity" | "claude"
-   SID=$(curl -s -X POST -H "X-SeeAgents: 1" -H "$AUTH" http://127.0.0.1:4747/api/oauth/start \
-     -H "Content-Type: application/json" \
-     -d '{"provider":"codex","label":"Codex #2"}' | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
-
-   # browser: "firefox" | "chrome" | "default"
-   curl -s -X POST -H "X-SeeAgents: 1" -H "$AUTH" "http://127.0.0.1:4747/api/oauth/sessions/$SID/open" \
-     -H "Content-Type: application/json" \
-     -d '{"browser":"firefox"}'
-   ```
-   - For **Codex**, **Antigravity** and **Claude**: the browser callback completes automatically after the user approves (Claude comes back to a one-off loopback port).
-   - Only if Claude's session reports `"workflow": "manual_code"` (no loopback port could be opened): ask the user to paste the `code#state` shown by Anthropic, then submit it:
-     ```bash
-     curl -s -X POST -H "X-SeeAgents: 1" -H "$AUTH" "http://127.0.0.1:4747/api/oauth/sessions/$SID/code" \
-       -H "Content-Type: application/json" \
-       -d '{"code":"<PASTE_CODE_HERE>"}'
-     ```
-
-3. **Verify all connected accounts:**
-   ```bash
-   curl -s -X POST -H "X-SeeAgents: 1" -H "$AUTH" http://127.0.0.1:4747/api/refresh
+   seeagents_api discover -d '{"include_keychain":true}' |
+     python3 -c 'import json,sys; r=json.load(sys.stdin); print("Added", r["added"], "Updated", r["updated"])'
    ```
 
-## 4. Connect `seeagents` Directly Inside Your Chat (CLI + Skill — Recommended, Zero Context Overhead)
-Just like `ego-browser`, using a thin `SKILL.md` + local `seeagents` CLI gives instant in-chat answers with **zero permanent MCP schema token overhead** and works across Claude Code, OpenAI Codex, Antigravity, and Cursor with zero restart:
+2. **Connect an extra account.** Choose `codex`, `antigravity` or `claude` and open the login in `firefox`, `chrome` or `default`.
 
-1. **Install the `seeagents` CLI symlink on `PATH`:**
    ```bash
+   SID=$(seeagents_api oauth/start -d '{"provider":"codex","label":"Codex #2"}' |
+     python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+   seeagents_api "oauth/sessions/$SID/open" -d '{"browser":"firefox"}'
+   ```
+
+   After browser approval, check the session. `completed` means the account was connected. Poll again while `waiting` in a browser callback flow.
+
+   ```bash
+   seeagents_api "oauth/sessions/$SID" | python3 -c 'import json,sys; s=json.load(sys.stdin); print(s["provider"], s["workflow"], s["status"], "port 1455 unavailable" if (s.get("error") or "").startswith("Could not bind port 1455") else "")'
+   ```
+
+   Claude usually receives the callback on a one-off loopback port. When it reports `workflow: manual_code`, use Anthropic's `code#state`. A Codex session can report `failed` if port 1455 is busy. In that case use the **full callback URL** from the browser after approval. Antigravity uses its automatic Google callback. For either manual recovery, have the user enter the value at a hidden prompt in their own terminal and send it to the same session.
+
+   ```bash
+   python3 -c 'import getpass,json; print(json.dumps({"code":getpass.getpass("Code or full callback URL: ")}))' |
+     seeagents_api "oauth/sessions/$SID/code" --data-binary @- -o /dev/null
+   ```
+
+3. **Refresh enabled accounts and inspect the connected account count.**
+
+   ```bash
+   seeagents_api refresh -X POST |
+     python3 -c 'import json,sys; print("Connected accounts:", len(json.load(sys.stdin)["accounts"]))'
+   ```
+
+## 4. Connect `seeagents` Inside Chat
+
+1. **Install the standalone CLI.** With `autoDelegate` on (Settings → *Automatic cross-model delegation*) and no `seeagents` command found, the desktop app links `~/.local/bin/seeagents` to its own executable (a copy on Windows). Its CLI entry points are `delegate`, `approve-hook`, `skill` and `--mcp` (also `mcp`). For quota commands such as `cook` or `status`, build the root CLI separately, including after a desktop-only build. On macOS and Linux, put that executable on `PATH` as follows.
+
+   ```bash
+   cargo build --release
    mkdir -p "$HOME/.local/bin"
-   ln -sf "$(pwd)/target/release/seeagents" "$HOME/.local/bin/seeagents"
-   # If /opt/homebrew/bin exists and is writable, also symlink there so non-login shells find it immediately:
-   [ -w /opt/homebrew/bin ] && ln -sf "$(pwd)/target/release/seeagents" /opt/homebrew/bin/seeagents || true
+   ln -sf "$PWD/target/release/seeagents" "$HOME/.local/bin/seeagents"
+   export PATH="$HOME/.local/bin:$PATH"
+   # If /opt/homebrew/bin exists and is writable, also expose the CLI there.
+   [ -w /opt/homebrew/bin ] && ln -sf "$PWD/target/release/seeagents" /opt/homebrew/bin/seeagents || true
    ```
 
-2. **Install the thin `seeagents` Skill into the user's agent(s):**
+   On Windows, add the root `target\release` directory to `PATH` or call `target\release\seeagents.exe` directly.
+
+2. **Install the quota skill for the user's agent(s).**
+
    ```bash
    # Claude Code
    mkdir -p "$HOME/.claude/skills/seeagents" && cp skills/seeagents/SKILL.md "$HOME/.claude/skills/seeagents/SKILL.md"
@@ -84,38 +117,45 @@ Just like `ego-browser`, using a thin `SKILL.md` + local `seeagents` CLI gives i
    [ -d "$HOME/.gemini/config/skills" ] && mkdir -p "$HOME/.gemini/config/skills/seeagents" && cp skills/seeagents/SKILL.md "$HOME/.gemini/config/skills/seeagents/SKILL.md" || true
    ```
 
-3. **Verify instant in-chat CLI:**
+3. **Verify the standalone CLI.**
+
    ```bash
    seeagents cook
    ```
 
-4. *(Optional)* **Built-in stdio MCP Server** (for MCP-only clients like Claude Desktop):
+4. **Optional stdio MCP server.** For example, register the standalone executable with Claude Code.
+
    ```bash
-   claude mcp add seeagents -- "$(pwd)/target/release/seeagents" --mcp
+   claude mcp add seeagents -- "$PWD/target/release/seeagents" --mcp
    ```
-   Exposes `seeagents_cook_order`, `seeagents_status`, and `seeagents_refresh`.
+
+   | MCP tool | Inputs and result |
+   | --- | --- |
+   | `seeagents_cook_order` | Optional `task` and `refresh`. Returns up to three ranked accounts. |
+   | `seeagents_status` | Optional `refresh`. Returns the full account breakdown. |
+   | `seeagents_refresh` | Requests a refresh, then returns the available Cook Order. A failed or timed-out refresh can still return a cached snapshot. |
+   | `seeagents_delegate` | Required `task` and `cwd` (absolute folder). Optional `to` (`auto`, `codex`, `claude`, `agy`), `write` and `fresh`. `to:"agy"` requires `write:true`. Returns the answer with an execution summary. |
+
+   The three quota handlers also accept `lang` (`en`, `ko`, `ja`, `zh-CN`, default `en`). Their advertised input schemas omit it, so schema-driven clients may hide it. The same refresh caveat applies to `refresh:true` on `seeagents_cook_order` and `seeagents_status`.
 
 ## Cross-model delegation (`seeagents delegate`)
-With `autoDelegate` on (the default) the app installs `skills/seeagents-delegate/SKILL.md` into
-`~/.claude/skills` and `~/.codex/skills`, so Claude Code and Codex hand reviews and independent
-subtasks to each other on their own:
+
+With `autoDelegate` on (the default), SeeAgents installs the delegation skill for existing `~/.claude` and `~/.codex` directories. From a SeeAgents checkout, for example, run this read-only review.
+
 ```bash
-seeagents delegate --cd "$PWD" "Review src/auth.rs for bugs. List real problems only."
+seeagents delegate --cd "$PWD" "Review src/security.rs for bugs. List real problems only."
 ```
-`--to auto|codex|claude|agy`, `--write` (default read-only; `agy` cannot be held read-only and needs it), `--fresh`, `--max-chars N`, `--json`.
-Only the capped final answer comes back; the sub-session is resumed per folder for 12 hours;
-a delegated agent cannot delegate again. Also exposed as the MCP tool `seeagents_delegate`.
+
+Use `--to auto|codex|claude|agy`, `--write` (`agy` requires it), `--fresh`, `--max-chars N`, `--timeout SECS` or `--json`. A folder and target can reuse a remembered session for 12 hours. A delegated agent cannot delegate again. The character cap applies to the answer body. Plain text includes an execution summary and, when a truncated answer was saved, its path. For machine-readable output, take `reply` from `--json`.
 
 ## Local API rules
-- The API only answers on loopback and only to `Host: 127.0.0.1:<port>` / `localhost:<port>`.
-- Every request that is not `GET` must carry the header `X-SeeAgents: 1` (the examples above do).
-- Every `/api` request except `GET /api/health` must carry `Authorization: Bearer <token>`, the
-  token being the content of `<data dir>/api-token` (mode 0600). The `seeagents` CLI and MCP
-  server read it themselves; `seeagents open` signs the browser in with a one-time ticket.
-- The port is 4747 unless it was taken at startup; the running port is recorded in
-  `<data dir>/server.json` and reported by `GET /api/health` and `GET /api/meta`.
-- Full route reference: `docs/API.md`.
+
+- The API accepts loopback requests to `Host: 127.0.0.1:<port>` or `localhost:<port>`. Methods other than `GET` and `HEAD` require `X-SeeAgents: 1`.
+- Protected `/api` routes require `Authorization: Bearer <token>` from `<data dir>/api-token` (mode 0600 on Unix). The four exempt routes are `GET /api/health`, `GET /api/oauth/google/callback`, `POST /api/auth/exchange` (single-use browser ticket) and `GET /api/terminal/ws` (separate single-use terminal ticket).
+- The preferred port defaults to 4747. The server records the bound port in `<data dir>/server.json`. `/api/health` and `/api/meta` also return it. The CLI and MCP resolve the data directory themselves. `seeagents open` requests a browser sign-in ticket.
+- See the [full route reference](docs/API.md).
 
 ## Security Rules for Agents
-- Never read, print, or upload `~/Library/Application Support/seeagents/store.json`.
-- Never ask users to paste raw API tokens or cookies into chat; always use the local discovery or OAuth endpoints above.
+
+- Never read, print or upload `<data dir>/store.json`.
+- Keep API tokens, cookies, authorization codes and callback URLs out of chat. Use local discovery, browser login or the local recovery prompt above.

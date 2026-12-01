@@ -8,30 +8,40 @@ metadata:
 
 # seeagents
 
-Run the CLI directly (zero MCP overhead — instant local answer in the user's timezone):
+Use the standalone `seeagents` CLI for quota commands. The link the desktop app creates for automatic delegation points at the desktop executable, which supports only `delegate`, `approve-hook`, `skill` and `--mcp`. If you have only that link, use the `seeagents_cook_order` MCP tool when registered, or the local API example below.
 
 ```bash
 seeagents cook
-# Or in Korean:
 seeagents cook --lang ko
-```
-
-Or filter by task (`coding`, `agent`, `refactoring`, `reasoning`, `writing`):
-
-```bash
 seeagents cook --task coding
 ```
 
-Other commands:
-- `seeagents status [--lang ko|en]` — full quota breakdown across every connected account + 14-day local-TZ deadline agenda + `codex-reset.com` odds
-- `seeagents refresh [--lang ko|en]` — force-sync live provider quotas first, then print updated Cook Order
-- `seeagents skill` — print the full CLI usage guide matching the installed version
+`cook` shows up to three ranked accounts. `--task` filters the Cook Order in `cook` and `refresh`. Available filters are `coding`, `agent`, `refactoring`, `reasoning` and `writing`.
 
-If `seeagents` is not on `PATH` yet, query the local daemon directly:
+- `seeagents status` shows every connected account's available quota windows and up to eight upcoming deadlines from the 14-day timeline. The Cook Order includes reset odds when available. Status always shows all accounts, even if `--task` is supplied.
+- `seeagents refresh` requests a quota refresh, then prints the available Cook Order. A failed or timed-out refresh request can still produce a cached ranking. The `seeagents_refresh` MCP tool has the same behavior.
+- All three commands accept `--lang en|ko|ja|zh-CN`. Japanese and Chinese use English labels around translated recommendations.
+- `seeagents skill` prints the quota and dashboard quick guide. `seeagents --help` lists the standalone CLI commands.
+
+### Query a running server without the standalone CLI
+
+This Bash example uses curl and Python 3 on macOS or Linux. For a custom data directory, set `SEEAGENTS_DATA_DIR` to the directory the server uses. On Windows the default is `%APPDATA%\seeagents`. Read the port from `server.json` and verify `health.app` before sending the authorization header to the same loopback address.
+
 ```bash
-# The API token is this user's <data dir>/api-token (macOS path shown; Linux: ~/.config/seeagents).
-AUTH="Authorization: Bearer $(cat "$HOME/Library/Application Support/seeagents/api-token")"
-curl -s -H "$AUTH" "http://127.0.0.1:4747/api/cook"
-# Korean:
-curl -s -H "$AUTH" "http://127.0.0.1:4747/api/cook?lang=ko"
+(
+  set -e -o pipefail
+  dir=${SEEAGENTS_DATA_DIR:-}
+  if [[ -z $dir ]]; then
+    case $(uname -s) in
+      Darwin) dir="$HOME/Library/Application Support/seeagents" ;;
+      Linux)  dir="${XDG_CONFIG_HOME:-$HOME/.config}/seeagents" ;;
+      *) exit 1 ;;
+    esac
+  fi
+  port=$(python3 -c 'import json,sys; print(int(json.load(sys.stdin)["port"]))' < "$dir/server.json")
+  base="http://127.0.0.1:$port"
+  http=(curl -q --noproxy '*' --fail --silent --show-error)
+  "${http[@]}" "$base/api/health" | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("app") != "seeagents")'
+  sed 's/^/Authorization: Bearer /' "$dir/api-token" | "${http[@]}" -H @- "$base/api/cook?lang=ko"
+)
 ```

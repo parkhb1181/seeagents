@@ -6,6 +6,11 @@
 이 문서는 조사(§1–2), 선택지 비교와 권고(§3–5), API 범위와 페어링 흐름(§6), 단계별 계획(§7),
 이번에 만든 1단계 프로토타입(§8)을 담는다. 작성 2026-11-30.
 
+> 이 문서는 설계 기록이다. §6 표의 `/m/api/board`·`/m/api/sessions/...` 같은 경로는 초기 설계와 1단계 프로토타입의 것이며 지금은 없다.
+> 현재 폰 경로는 `POST /m/api/pair`(`{proof,name?}` → `{device_id,box}`), 암호화된 `POST /m/api/rpc`,
+> `GET /m/api/events` 세 개뿐이고 보드 등은 RPC 안에서 `/api/...` 경로로 읽는다.
+> 기준 문서: [REMOTE-PROTOCOL.md](REMOTE-PROTOCOL.md), [API.md의 Phone access](API.md#phone-access-preview-off-by-default).
+
 ---
 
 ## 1. Orca 조사 (이 컴퓨터에 설치된 버전 1.4.255)

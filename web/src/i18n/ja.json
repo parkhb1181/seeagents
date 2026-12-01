@@ -454,7 +454,9 @@
     "week": "週間 · すべてのモデル",
     "left": "残り {pct}",
     "resetsAt": "{when} にリセット",
-    "ringLabel": "{name} 5 時間上限の残り {pct}、詳細を表示"
+    "ringLabel": "{name} 5 時間上限の残り {pct}、詳細を表示",
+    "weekShort": "週",
+    "weeklyOnly": "5時間枠のないプラン · 週の残り"
   },
   "phone": {
     "title": "スマートフォン",

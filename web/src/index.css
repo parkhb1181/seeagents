@@ -4941,3 +4941,10 @@ body.is-tray {
   flex: 1 1 auto;
   min-width: 0;
 }
+
+/* Accounts whose plan has no 5-hour limit show their weekly figure, marked. */
+.foot-weekly {
+  margin-left: 4px;
+  font-size: 10px;
+  color: var(--text-2);
+}

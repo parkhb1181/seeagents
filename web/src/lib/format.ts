@@ -156,11 +156,19 @@ export function rankedAccounts(accounts: PublicAccount[], recs: BurnRecommendati
     .sort((a, b) => (rank.get(a.id) ?? 999) - (rank.get(b.id) ?? 999));
 }
 
-/** Mean 5h remaining across enabled accounts that report it. */
+/** The window shown where one number stands for an account: the 5-hour one, or
+ *  the weekly one when the plan has no 5-hour limit (Codex above $100). */
+export function headlineWindow(windows: QuotaWindow[]): { win: QuotaWindow | null; weekly: boolean } {
+  const { five, week } = pickWindows(windows);
+  if (five) return { win: five, weekly: false };
+  return { win: week, weekly: week !== null };
+}
+
+/** Mean headline remaining (5h, or weekly where there is no 5h) across enabled accounts. */
 export function overallQuota(accounts: PublicAccount[]): number | null {
   const values = accounts
     .filter((a) => a.enabled)
-    .map((a) => pickWindows(a.windows).five?.remaining_percent)
+    .map((a) => headlineWindow(a.windows).win?.remaining_percent)
     .filter((v): v is number => typeof v === 'number');
   if (values.length === 0) return null;
   return Math.round(values.reduce((s, v) => s + v, 0) / values.length);

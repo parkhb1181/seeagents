@@ -99,7 +99,7 @@ export function QuotaRing({ account }: { account: PaneAccount }) {
             </a>
           </div>
           <div className="qr-name">{account.name}</div>
-          {row(t('quota.five'), five)}
+          {(five || !week) && row(t('quota.five'), five)}
           {row(t('quota.week'), week)}
           {!five && !week && <p className="muted small">{t('acct.noData')}</p>}
         </div>

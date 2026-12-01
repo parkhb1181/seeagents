@@ -13,7 +13,7 @@ import { phoneMode } from '../lib/phone';
 import { Splitter, drawnSizes } from '../components/Splitter';
 import { Mark, Skeleton, StateCard } from '../components/ui';
 import { useT } from '../i18n';
-import { modelName, pickWindows, rankedAccounts } from '../lib/format';
+import { modelName, rankedAccounts, headlineWindow } from '../lib/format';
 import { EMPTY_LAYOUT, MAX_PANES, columnsOf, layoutReducer, paneKey } from '../lib/layout';
 import { parseOpenKey, soloHash } from '../lib/route';
 import { api } from '../api';
@@ -412,7 +412,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       if (out.has(account.provider)) continue;
       out.set(account.provider, {
         name: modelName(account, data.accounts, settings.privacy.mask),
-        five: pickWindows(account.windows).five?.remaining_percent ?? null,
+        five: headlineWindow(account.windows).win?.remaining_percent ?? null,
         plan: account.plan,
         windows: account.windows,
       });

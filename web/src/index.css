@@ -1942,7 +1942,6 @@ html.mask .needs-ask:hover {
 }
 .settings-tabs button[aria-current='page'] {
   background: var(--surface);
-  box-shadow: inset 3px 0 0 var(--accent);
   color: var(--text);
   font-weight: 700;
 }
@@ -2076,7 +2075,6 @@ body.is-tray {
   padding: 12px;
   border-radius: var(--r-card);
   background: var(--chrome);
-  box-shadow: inset 3px 0 0 var(--accent);
   color: var(--text);
 }
 .tray-pick h2 {
@@ -3208,14 +3206,29 @@ body.is-tray {
     width: 100%;
     max-width: none;
   }
-  .panes .splitter,
-  .panes .pane-col:not(:has(.pane.focused)),
-  .pane-col > .pane:not(.focused) {
+  /* One column at a time: the focused one. Two sessions in it show one above the other
+     (top/bottom split); side-by-side columns from the desktop stay hidden. */
+  .panes > .splitter,
+  .panes .pane-col:not(:has(.pane.focused)) {
     display: none;
   }
-  .panes .pane-col,
-  .pane-col > .pane.focused {
+  .panes .pane-col {
     flex: 1 1 auto !important;
+  }
+  .pane-col > .pane:only-child {
+    flex: 1 1 auto !important;
+  }
+  /* In a split only the session being typed to keeps its message box. */
+  .pane-col > .pane:not(:only-child):not(.focused) .composer,
+  .pane-col > .pane:not(:only-child):not(.focused) .dock {
+    display: none;
+  }
+  .splitter-y {
+    flex-basis: 14px;
+    min-height: 14px;
+  }
+  .row-split {
+    flex: 0 0 auto;
   }
   .pane-head {
     padding-top: max(4px, env(safe-area-inset-top));
@@ -3230,12 +3243,36 @@ body.is-tray {
   .quota-card {
     width: min(340px, calc(100vw - 24px));
   }
+  /* A permission request is one compact row: what, then Deny / Allow beside it. */
+  .approvals {
+    max-height: 40vh;
+    overflow-y: auto;
+    padding: 6px 8px;
+    gap: 6px;
+  }
   .approval {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+  }
+  .approval:has(.question-form) {
     flex-direction: column;
     align-items: stretch;
   }
+  .approval-text {
+    min-width: 0;
+  }
+  .approval .approval-detail {
+    max-height: 1.5em;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .approval-actions {
+    flex-shrink: 0;
+  }
   .approval-actions .btn {
-    flex: 1 1 0;
     min-height: 40px;
   }
 }
@@ -4026,4 +4063,40 @@ body.is-tray {
   cursor: pointer;
   font: inherit;
   font-size: 11px;
+}
+
+/* Notices while away, folded to one line of status shapes until opened. */
+.notices-fold {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 12px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: var(--chrome);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.notices-fold .notice-shapes {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+.notices-fold .chev {
+  margin-left: auto;
+  transition: transform 0.15s;
+}
+.notices-fold[aria-expanded='true'] .chev {
+  transform: rotate(180deg);
+}
+.notices .library-list {
+  max-height: 40vh;
+  overflow-y: auto;
 }

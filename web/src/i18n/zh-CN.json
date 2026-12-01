@@ -63,7 +63,8 @@
     "trashConfirm": "移到废纸篓",
     "agent": "智能体",
     "moreAgents": "还有 {n} 个智能体",
-    "openWindow": "在新窗口中打开"
+    "openWindow": "在新窗口中打开",
+    "splitBelow": "{title} — 在下方分屏打开"
   },
   "pane": {
     "label": "窗格 {n}",
@@ -607,7 +608,8 @@
       "approval": "等待许可",
       "failed": "失败",
       "done": "完成"
-    }
+    },
+    "toggle": "离开期间的通知 {n} 条"
   },
   "review": {
     "title": "审查改动",

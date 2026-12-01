@@ -1,13 +1,23 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { api, ApiError } from '../api';
-import { useT } from '../i18n';
-import { enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerKey } from '../lib/phone';
-import { useData } from '../state/app';
-import type { Approval, ApprovalQuestion, Notice, PaneRef } from '../types';
-import { Mark, StateCard } from './ui';
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { api, ApiError } from "../api";
+import { useT } from "../i18n";
+import {
+  enablePush,
+  forgetCreds,
+  isPhoneOrigin,
+  loadCreds,
+  pair,
+  pairingFromHash,
+  subscribe,
+  workerKey,
+} from "../lib/phone";
+import { useData } from "../state/app";
+import type { Approval, ApprovalQuestion, Notice, PaneRef } from "../types";
+import { Mark, StateCard, StatusDot } from "./ui";
+import { ChevronDown } from "lucide-react";
 
 /** Fired whenever the desktop says something changed (board, approvals). */
-export const CHANGED = 'seeagents:changed';
+export const CHANGED = "seeagents:changed";
 
 /**
  * On a phone origin, the app needs a pairing first: opened from the QR it pairs,
@@ -20,8 +30,8 @@ export function PhoneGate({ children }: { children: ReactNode }) {
     const onHash = () => {
       if (pairingFromHash(location.hash)) location.reload();
     };
-    window.addEventListener('hashchange', onHash);
-    return () => window.removeEventListener('hashchange', onHash);
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
   }, []);
   if (!isPhoneOrigin()) return <>{children}</>;
   const offer = pairingFromHash(location.hash);
@@ -53,7 +63,7 @@ function PairScreen({
     pair(offer.secret, offer.desktop, offer.relay).then(
       () => {
         // Drop the one-time secret from the address bar and history, then start the app.
-        history.replaceState(null, '', '/');
+        history.replaceState(null, "", "/");
         location.reload();
       },
       (e: unknown) => setError(e instanceof Error ? e.message : String(e)),
@@ -63,20 +73,27 @@ function PairScreen({
     return (
       <div className="phone-gate">
         <Mark size={48} />
-        <StateCard title={t('phoneApp.replaceTitle')} body={t('phoneApp.replaceBody')} />
+        <StateCard
+          title={t("phoneApp.replaceTitle")}
+          body={t("phoneApp.replaceBody")}
+        />
         <div className="btn-row">
           <button
             type="button"
             className="btn"
             onClick={() => {
-              history.replaceState(null, '', '/');
+              history.replaceState(null, "", "/");
               location.reload();
             }}
           >
-            {t('common.cancel')}
+            {t("common.cancel")}
           </button>
-          <button type="button" className="btn btn-primary" onClick={() => setConfirmed(true)}>
-            {t('phoneApp.replaceOk')}
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setConfirmed(true)}
+          >
+            {t("phoneApp.replaceOk")}
           </button>
         </div>
       </div>
@@ -86,9 +103,16 @@ function PairScreen({
     <div className="phone-gate">
       <Mark size={48} />
       {error ? (
-        <StateCard tone="error" title={t('phoneApp.pairFailed')} body={t('phoneApp.pairFailedBody', { msg: error })} />
+        <StateCard
+          tone="error"
+          title={t("phoneApp.pairFailed")}
+          body={t("phoneApp.pairFailedBody", { msg: error })}
+        />
       ) : (
-        <StateCard title={t('phoneApp.pairing')} body={t('phoneApp.pairingBody')} />
+        <StateCard
+          title={t("phoneApp.pairing")}
+          body={t("phoneApp.pairingBody")}
+        />
       )}
     </div>
   );
@@ -99,7 +123,10 @@ function Unpaired() {
   return (
     <div className="phone-gate">
       <Mark size={48} />
-      <StateCard title={t('phoneApp.unpaired')} body={t('phoneApp.unpairedBody')} />
+      <StateCard
+        title={t("phoneApp.unpaired")}
+        body={t("phoneApp.unpairedBody")}
+      />
     </div>
   );
 }
@@ -110,32 +137,50 @@ function PhoneBridge() {
   const { board } = useData();
   const refresh = useRef(board.refresh);
   refresh.current = board.refresh;
-  const [push, setPush] = useState<'off' | 'on' | 'unsupported'>(() =>
-    typeof Notification === 'undefined' || !window.isSecureContext || loadCreds()?.via === 'lan'
-      ? 'unsupported'
-      : Notification.permission === 'granted'
-        ? 'on'
-        : 'off',
+  const [push, setPush] = useState<"off" | "on" | "unsupported">(() =>
+    typeof Notification === "undefined" ||
+    !window.isSecureContext ||
+    loadCreds()?.via === "lan"
+      ? "unsupported"
+      : Notification.permission === "granted"
+        ? "on"
+        : "off",
   );
   const [lost, setLost] = useState(false);
 
   useEffect(() => {
-    if (window.isSecureContext && 'serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    if (window.isSecureContext && "serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
     }
     const creds = loadCreds();
     if (creds) void workerKey(creds.key);
     // Already allowed: register again on every start, so a new pairing or a subscription
     // the push service dropped does not leave the phone silently without pushes.
-    if (creds && creds.via !== 'lan' && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-      enablePush().then((ok) => !ok && setPush('off'), () => setPush('off'));
+    if (
+      creds &&
+      creds.via !== "lan" &&
+      typeof Notification !== "undefined" &&
+      Notification.permission === "granted"
+    ) {
+      enablePush().then(
+        (ok) => !ok && setPush("off"),
+        () => setPush("off"),
+      );
     }
     const stop = subscribe((e) => {
       refresh.current();
       window.dispatchEvent(new Event(CHANGED));
-      if (e.type === 'notice') window.dispatchEvent(new Event(NOTICES));
-      if (e.type === 'notice' && document.hidden && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-        new Notification('SeeAgents', { body: t('phoneApp.noticeBody'), tag: 'seeagents' });
+      if (e.type === "notice") window.dispatchEvent(new Event(NOTICES));
+      if (
+        e.type === "notice" &&
+        document.hidden &&
+        typeof Notification !== "undefined" &&
+        Notification.permission === "granted"
+      ) {
+        new Notification("SeeAgents", {
+          body: t("phoneApp.noticeBody"),
+          tag: "seeagents",
+        });
       }
     });
     return stop;
@@ -143,13 +188,14 @@ function PhoneBridge() {
 
   // A revoked phone gets 401s: forget the pairing so the next load asks for a QR.
   useEffect(() => {
-    if (board.error && (board.error as { status?: number }).status === 401) setLost(true);
+    if (board.error && (board.error as { status?: number }).status === 401)
+      setLost(true);
   }, [board.error]);
 
   if (lost) {
     return (
       <div className="phone-banner" role="alert">
-        {t('phoneApp.revoked')}{' '}
+        {t("phoneApp.revoked")}{" "}
         <button
           type="button"
           className="link-btn"
@@ -158,17 +204,26 @@ function PhoneBridge() {
             location.reload();
           }}
         >
-          {t('phoneApp.forget')}
+          {t("phoneApp.forget")}
         </button>
       </div>
     );
   }
-  if (push !== 'off') return null;
+  if (push !== "off") return null;
   return (
     <div className="phone-banner">
-      {t('phoneApp.pushOffer')}{' '}
-      <button type="button" className="link-btn" onClick={() => enablePush().then((ok) => setPush(ok ? 'on' : 'unsupported'), () => setPush('unsupported'))}>
-        {t('phoneApp.pushOn')}
+      {t("phoneApp.pushOffer")}{" "}
+      <button
+        type="button"
+        className="link-btn"
+        onClick={() =>
+          enablePush().then(
+            (ok) => setPush(ok ? "on" : "unsupported"),
+            () => setPush("unsupported"),
+          )
+        }
+      >
+        {t("phoneApp.pushOn")}
       </button>
     </div>
   );
@@ -182,7 +237,11 @@ export function ApprovalsBar() {
   const [failed, setFailed] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
-    const load = () => api.getApprovals().then((a) => live && setList(a), () => {});
+    const load = () =>
+      api.getApprovals().then(
+        (a) => live && setList(a),
+        () => {},
+      );
     load();
     const timer = setInterval(load, isPhoneOrigin() ? 15_000 : 3000);
     window.addEventListener(CHANGED, load);
@@ -195,7 +254,11 @@ export function ApprovalsBar() {
   if (list.length === 0) return null;
   // An answer that does not reach the computer must not look sent: the card stays and
   // says so. One quiet retry covers a dropped request on a flaky mobile network.
-  const answer = (id: string, decision: 'allow' | 'deny', answers?: Record<string, string>) => {
+  const answer = (
+    id: string,
+    decision: "allow" | "deny",
+    answers?: Record<string, string>,
+  ) => {
     setBusy(id);
     setFailed(null);
     // 404: already answered (a retry after a lost reply) or expired — nothing left to send.
@@ -216,18 +279,20 @@ export function ApprovalsBar() {
       .finally(() => setBusy(null));
   };
   return (
-    <section className="approvals" aria-label={t('approvals.title')}>
+    <section className="approvals" aria-label={t("approvals.title")}>
       {list.map((a) => (
         <div key={a.id} className="approval">
           <div className="approval-text">
             <span className="approval-title">
-              {a.project ? `${a.project} · ` : ''}
-              {a.questions ? t('approvals.asks') : t('approvals.wants', { tool: a.tool })}
+              {a.project ? `${a.project} · ` : ""}
+              {a.questions
+                ? t("approvals.asks")
+                : t("approvals.wants", { tool: a.tool })}
             </span>
             {!a.questions && <pre className="approval-detail">{a.detail}</pre>}
             {failed === a.id && (
               <span className="approval-error" role="alert">
-                {t('approvals.failed')}
+                {t("approvals.failed")}
               </span>
             )}
           </div>
@@ -235,16 +300,26 @@ export function ApprovalsBar() {
             <QuestionForm
               questions={a.questions}
               busy={busy === a.id}
-              onSend={(answers) => answer(a.id, 'allow', answers)}
-              onSkip={() => answer(a.id, 'deny')}
+              onSend={(answers) => answer(a.id, "allow", answers)}
+              onSkip={() => answer(a.id, "deny")}
             />
           ) : (
             <div className="approval-actions">
-              <button type="button" className="btn btn-danger-quiet" disabled={busy === a.id} onClick={() => answer(a.id, 'deny')}>
-                {t('approvals.deny')}
+              <button
+                type="button"
+                className="btn btn-danger-quiet"
+                disabled={busy === a.id}
+                onClick={() => answer(a.id, "deny")}
+              >
+                {t("approvals.deny")}
               </button>
-              <button type="button" className="btn btn-primary" disabled={busy === a.id} onClick={() => answer(a.id, 'allow')}>
-                {t('approvals.allow')}
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy === a.id}
+                onClick={() => answer(a.id, "allow")}
+              >
+                {t("approvals.allow")}
               </button>
             </div>
           )}
@@ -271,10 +346,16 @@ function QuestionForm({
   const toggle = (q: ApprovalQuestion, label: string) =>
     setPicked((p) => {
       const now = p[q.question] ?? [];
-      const next = q.multiSelect ? (now.includes(label) ? now.filter((l) => l !== label) : [...now, label]) : [label];
+      const next = q.multiSelect
+        ? now.includes(label)
+          ? now.filter((l) => l !== label)
+          : [...now, label]
+        : [label];
       return { ...p, [q.question]: next };
     });
-  const complete = questions.every((q) => (picked[q.question] ?? []).length > 0);
+  const complete = questions.every(
+    (q) => (picked[q.question] ?? []).length > 0,
+  );
   const send = () => {
     const answers: Record<string, string> = {};
     for (const q of questions) {
@@ -282,7 +363,7 @@ function QuestionForm({
       answers[q.question] = q.options
         .map((o) => o.label)
         .filter((l) => picked[q.question]?.includes(l))
-        .join(', ');
+        .join(", ");
     }
     onSend(answers);
   };
@@ -298,26 +379,40 @@ function QuestionForm({
                 <button
                   key={o.label}
                   type="button"
-                  className={`question-option${on ? ' on' : ''}`}
+                  className={`question-option${on ? " on" : ""}`}
                   aria-pressed={on}
                   disabled={busy}
                   onClick={() => toggle(q, o.label)}
                 >
                   <span className="question-label">{o.label}</span>
-                  {o.description && <span className="question-desc">{o.description}</span>}
+                  {o.description && (
+                    <span className="question-desc">{o.description}</span>
+                  )}
                 </button>
               );
             })}
           </div>
-          {q.multiSelect && <span className="question-hint">{t('approvals.several')}</span>}
+          {q.multiSelect && (
+            <span className="question-hint">{t("approvals.several")}</span>
+          )}
         </fieldset>
       ))}
       <div className="approval-actions">
-        <button type="button" className="btn btn-danger-quiet" disabled={busy} onClick={onSkip}>
-          {t('approvals.skip')}
+        <button
+          type="button"
+          className="btn btn-danger-quiet"
+          disabled={busy}
+          onClick={onSkip}
+        >
+          {t("approvals.skip")}
         </button>
-        <button type="button" className="btn btn-primary" disabled={busy || !complete} onClick={send}>
-          {t('approvals.send')}
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={busy || !complete}
+          onClick={send}
+        >
+          {t("approvals.send")}
         </button>
       </div>
     </div>
@@ -325,25 +420,29 @@ function QuestionForm({
 }
 
 /** Fired when a notice arrives over the encrypted channel. */
-const NOTICES = 'seeagents:notices';
-const SEEN = 'seeagents.noticesSeen';
+const NOTICES = "seeagents:notices";
+const SEEN = "seeagents.noticesSeen";
 
 /** Missed notifications on the phone: what happened since the user last looked. */
 export function NoticesBar({ onOpen }: { onOpen: (ref: PaneRef) => void }) {
   const { t, lang } = useT();
   const [list, setList] = useState<Notice[]>([]);
   const [last, setLast] = useState(0);
+  const [open, setOpen] = useState(false);
   useEffect(() => {
     let live = true;
     const load = () => {
-      const seen = Number(localStorage.getItem(SEEN) ?? '0') || 0;
-      api.getNotices(seen).then((page) => {
-        if (!live) return;
-        // The desktop restarted (its numbers start over): show everything it has.
-        if (page.last < seen) localStorage.setItem(SEEN, '0');
-        setList(page.notices.slice(-10).reverse());
-        setLast(page.last);
-      }, () => {});
+      const seen = Number(localStorage.getItem(SEEN) ?? "0") || 0;
+      api.getNotices(seen).then(
+        (page) => {
+          if (!live) return;
+          // The desktop restarted (its numbers start over): show everything it has.
+          if (page.last < seen) localStorage.setItem(SEEN, "0");
+          setList(page.notices.slice(-10).reverse());
+          setLast(page.last);
+        },
+        () => {},
+      );
     };
     load();
     window.addEventListener(NOTICES, load);
@@ -353,44 +452,83 @@ export function NoticesBar({ onOpen }: { onOpen: (ref: PaneRef) => void }) {
     };
   }, []);
   if (list.length === 0) return null;
-  const fmt = new Intl.DateTimeFormat(lang, { hour: '2-digit', minute: '2-digit' });
+  const fmt = new Intl.DateTimeFormat(lang, {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
   const clear = () => {
     localStorage.setItem(SEEN, String(last));
     setList([]);
   };
+  const shape = (k: string) =>
+    k === "failed" ? "failed" : k === "done" ? "done" : "needs";
+  const fold = (
+    <button
+      type="button"
+      className="notices-fold"
+      aria-expanded={open}
+      aria-label={t("notices.toggle", { n: list.length })}
+      onClick={() => setOpen((v) => !v)}
+    >
+      <span aria-hidden="true">{t("notices.title")}</span>
+      <span className="notice-shapes" aria-hidden="true">
+        {list.map((n) => (
+          <StatusDot key={n.seq} status={shape(n.kind)} size={8} />
+        ))}
+      </span>
+      <ChevronDown className="chev" size={14} aria-hidden="true" />
+    </button>
+  );
+  if (!open) return fold;
   return (
-    <section className="notices" aria-label={t('notices.title')}>
-      <header className="notices-head">
-        <span className="approval-title">{t('notices.title')}</span>
-        <span className="grow" />
-        <button type="button" className="link-btn small" onClick={clear}>
-          {t('notices.clear')}
-        </button>
-      </header>
-      <ul className="library-list">
-        {list.map((n) => {
-          const at = n.key ? n.key.indexOf(':') : -1;
-          const ref = n.key && at > 0 ? { provider: n.key.slice(0, at), id: n.key.slice(at + 1) } : null;
-          return (
-            <li key={n.seq}>
-              <button
-                type="button"
-                className={`library-row notice notice-${n.kind}`}
-                disabled={!ref || (ref.provider !== 'claude' && ref.provider !== 'codex')}
-                onClick={() => ref && onOpen(ref as PaneRef)}
-              >
-                <span className="library-row-top">
-                  <span className={`tag tag-${n.kind}`}>{t(`notices.kind.${n.kind}` as const)}</span>
-                  <span className="library-title">{n.title || n.project || 'SeeAgents'}</span>
-                  <span className="grow" />
-                  <span className="muted small">{fmt.format(new Date(n.at))}</span>
-                </span>
-                {n.project && <span className="muted small">{n.project}</span>}
-              </button>
-            </li>
-          );
-        })}
-      </ul>
-    </section>
+    <>
+      {fold}
+      <section className="notices" aria-label={t("notices.title")}>
+        <header className="notices-head">
+          <span className="grow" />
+          <button type="button" className="link-btn small" onClick={clear}>
+            {t("notices.clear")}
+          </button>
+        </header>
+        <ul className="library-list">
+          {list.map((n) => {
+            const at = n.key ? n.key.indexOf(":") : -1;
+            const ref =
+              n.key && at > 0
+                ? { provider: n.key.slice(0, at), id: n.key.slice(at + 1) }
+                : null;
+            return (
+              <li key={n.seq}>
+                <button
+                  type="button"
+                  className={`library-row notice notice-${n.kind}`}
+                  disabled={
+                    !ref ||
+                    (ref.provider !== "claude" && ref.provider !== "codex")
+                  }
+                  onClick={() => ref && onOpen(ref as PaneRef)}
+                >
+                  <span className="library-row-top">
+                    <span className={`tag tag-${n.kind}`}>
+                      {t(`notices.kind.${n.kind}` as const)}
+                    </span>
+                    <span className="library-title">
+                      {n.title || n.project || "SeeAgents"}
+                    </span>
+                    <span className="grow" />
+                    <span className="muted small">
+                      {fmt.format(new Date(n.at))}
+                    </span>
+                  </span>
+                  {n.project && (
+                    <span className="muted small">{n.project}</span>
+                  )}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      </section>
+    </>
   );
 }

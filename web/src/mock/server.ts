@@ -94,6 +94,26 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
     return EMPTY ? { ...board, groups: { running: [], needs: [], failed: [], stopped: [], done: [] }, hidden_done: 0 } : board;
   }
   if (seg[0] === 'meta') return META;
+  if (seg[0] === 'approvals') {
+    if (method === 'POST') return { ok: true };
+    if (EMPTY) return [];
+    return [
+      { id: 'demo-approval', provider: 'claude', session_id: 'demo', tool: 'Bash', detail: 'npm run test -- --watch=false', project: 'web', created_at: new Date().toISOString() },
+    ];
+  }
+  if (seg[0] === 'notices') {
+    if (EMPTY) return { last: 0, notices: [] };
+    const at = (m: number) => new Date(Date.now() - m * 60_000).toISOString();
+    return {
+      last: 4,
+      notices: [
+        { seq: 1, at: at(42), kind: 'done', key: null, project: 'docs', title: 'Write release notes' },
+        { seq: 2, at: at(20), kind: 'failed', key: null, project: 'api', title: 'Migrate billing tables' },
+        { seq: 3, at: at(6), kind: 'needs', key: null, project: 'web', title: 'Which theme should be default?' },
+        { seq: 4, at: at(1), kind: 'approval', key: null, project: 'web', title: 'Bash: npm run test' },
+      ],
+    };
+  }
   if (seg[0] === 'remote') return mockRemote(method, seg, data);
   if (seg[0] === 'settings') {
     if (method === 'PATCH') settings = deepMerge(settings, body as DeepPartial<Settings>);

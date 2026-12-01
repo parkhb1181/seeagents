@@ -199,7 +199,8 @@
     "toAppNote": "{app} 창에 직접 붙여넣어 보냅니다. 그 창이 잠깐 앞으로 나옵니다.",
     "sendToApp": "대신 {app} 창에 보내기",
     "takeoverBack": "SeeAgents로 가져오기",
-    "broughtOver": "SeeAgents로 가져와 이어서 보냈습니다"
+    "broughtOver": "SeeAgents로 가져와 이어서 보냈습니다",
+    "queueSend": "대기열에 추가"
   },
   "acct": {
     "title": "계정과 한도",

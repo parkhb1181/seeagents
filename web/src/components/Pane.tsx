@@ -550,16 +550,24 @@ function Composer({
             {t('composer.fork')} ×
           </button>
         )}
-        <button
-          type="button"
-          className="icon-btn icon-act btn-send"
-          aria-label={t('composer.send')}
-          title={t('composer.send')}
-          disabled={locked || busy || attaching > 0 || ((!text.trim() || text.trim() === '!') && images.length === 0)}
-          onClick={send}
-        >
-          <ArrowUp size={18} aria-hidden="true" />
-        </button>
+        {/* Working and nothing typed: the send spot stops the turn (as in the Claude app).
+            Once there is text, it sends again, and the message waits its turn. */}
+        {managed && session.status === 'running' && !text.trim() && images.length === 0 ? (
+          <button type="button" className="icon-btn icon-act btn-send btn-stop" aria-label={t('composer.stop')} title={t('composer.stop')} onClick={stop}>
+            <Square size={14} fill="currentColor" aria-hidden="true" />
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="icon-btn icon-act btn-send"
+            aria-label={session.status === 'running' ? t('composer.queueSend') : t('composer.send')}
+            title={session.status === 'running' ? t('composer.queueSend') : t('composer.send')}
+            disabled={locked || busy || attaching > 0 || ((!text.trim() || text.trim() === '!') && images.length === 0)}
+            onClick={send}
+          >
+            <ArrowUp size={18} aria-hidden="true" />
+          </button>
+        )}
       </div>
       <div className="composer-foot">
         {list && (
@@ -571,11 +579,6 @@ function Composer({
             onReset={() => update(key, { model: '', effort: '', fast: '' })}
             openSignal={cardOpen}
           />
-        )}
-        {managed && session.status === 'running' && (
-          <button type="button" className="icon-btn icon-stop" aria-label={t('composer.stop')} title={t('composer.stop')} onClick={stop}>
-            <Square size={14} aria-hidden="true" />
-          </button>
         )}
         <span className="grow" />
         {account && <QuotaRing account={account} />}

@@ -710,6 +710,39 @@ async fn read(
     }
 }
 
+/// Threads held now with no turn and nothing asked, with how long they have idled.
+pub(super) fn idle_threads() -> Vec<(String, Duration)> {
+    state()
+        .threads
+        .iter()
+        .filter(|(id, t)| t.turn.is_none() && !crate::approvals::waiting("codex", id))
+        .map(|(id, t)| (id.clone(), t.last_used.elapsed()))
+        .collect()
+}
+
+/// Ask Codex to summarise a held thread (`thread/compact/start`); `thread/compacted`
+/// reports the end.
+pub(super) async fn compact(thread: &str, auto: bool) -> Result<(), String> {
+    let idle = state()
+        .threads
+        .get(thread)
+        .map(|t| t.turn.is_none())
+        .ok_or("SeeAgents is not running this thread")?;
+    if !idle {
+        return Err("the thread is busy".into());
+    }
+    live::compacting(CODEX, thread, auto);
+    request(
+        "thread/compact/start",
+        json!({ "threadId": thread }),
+        None,
+        OPEN_TIMEOUT,
+    )
+    .await
+    .inspect_err(|_| live::apply(CODEX, thread, live::Ev::End))?;
+    Ok(())
+}
+
 /// Lets go of threads idle past `limit` (no turn running), and of the server once it
 /// has held none for that long.
 pub(super) async fn sweep(limit: Duration) {

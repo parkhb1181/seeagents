@@ -23,7 +23,7 @@ pub fn is_scratch(cwd: &Path) -> bool {
 }
 
 /// The transcript of Claude session `id` under `~/.claude/projects`.
-fn transcript(id: &str) -> Option<PathBuf> {
+pub(crate) fn transcript(id: &str) -> Option<PathBuf> {
     let root = dirs::home_dir()?.join(".claude").join("projects");
     let name = format!("{id}.jsonl");
     std::fs::read_dir(&root)

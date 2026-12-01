@@ -761,5 +761,23 @@
     "paste": "이미지 붙여 넣기",
     "rowMenu": "행 메뉴",
     "rename": "이름 바꾸기"
+  },
+  "ctx": {
+    "title": "문맥 사용량",
+    "ring": "문맥 {pct}% · {used} / {size}",
+    "used": "{used} / {size} 토큰",
+    "help": "지금 대화가 모델의 문맥 창을 얼마나 채웠는지입니다. 요약하면 이전 대화를 짧게 줄여 다음 메시지의 토큰을 아낍니다.",
+    "auto": "{minutes}분 동안 쉬고 {tokens} 이상이면 자동으로 요약합니다.",
+    "autoOff": "자동 요약은 꺼져 있습니다.",
+    "compactNow": "지금 요약",
+    "compacting": "대화 요약 중…",
+    "started": "요약을 시작했습니다.",
+    "done": "대화를 요약함{sizes}",
+    "doneAuto": "쉬는 동안 자동 요약함{sizes}",
+    "notOwned": "SeeAgents가 직접 실행하는 세션에서만 요약할 수 있습니다.",
+    "setAuto": "쉬는 대화 자동 요약",
+    "setAutoDesc": "직접 실행하는 Claude·Codex 세션이 오래 쉬고 문맥이 크면 요약 · Antigravity 제외",
+    "setMinutes": "자동 요약까지 쉬는 시간(분)",
+    "setTokens": "자동 요약 최소 문맥(토큰, 최소 100000)"
   }
 }

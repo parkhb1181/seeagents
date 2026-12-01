@@ -113,6 +113,7 @@ function session(
     tool_calls: 6,
     tokens: tokens(180_000),
     own_tokens: tokens(120_000),
+    context: { used: 142_000, window: 200_000 },
     subagents: [],
     orphan_subagent: false,
     managed: false,

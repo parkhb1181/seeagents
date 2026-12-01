@@ -128,6 +128,13 @@ pub struct SessionSettings {
     pub owned_idle_minutes: u32,
     /// At most this many agent processes SeeAgents runs itself at once.
     pub owned_max: u32,
+    /// Summarise (compact) a big conversation SeeAgents runs once it has been idle a
+    /// while, like Claude Code's idle compaction.
+    pub auto_compact: bool,
+    /// Idle this long first.
+    pub compact_idle_minutes: u32,
+    /// And at least this much context in use (100k floor).
+    pub compact_min_tokens: u32,
 }
 
 impl Default for SessionSettings {
@@ -142,8 +149,11 @@ impl Default for SessionSettings {
             board_hours: 24,
             process_probe: true,
             restore_layout: true,
-            owned_idle_minutes: 30,
+            owned_idle_minutes: 60,
             owned_max: 8,
+            auto_compact: true,
+            compact_idle_minutes: 54,
+            compact_min_tokens: 200_000,
         }
     }
 }
@@ -483,6 +493,18 @@ impl Settings {
         in_range("sessions.boardHours", s.board_hours, 1, 720)?;
         in_range("sessions.ownedIdleMinutes", s.owned_idle_minutes, 5, 240)?;
         in_range("sessions.ownedMax", s.owned_max, 1, 32)?;
+        in_range(
+            "sessions.compactIdleMinutes",
+            s.compact_idle_minutes,
+            5,
+            240,
+        )?;
+        in_range(
+            "sessions.compactMinTokens",
+            s.compact_min_tokens,
+            100_000,
+            2_000_000,
+        )?;
 
         let l = &self.layout;
         one_of("layout.view", &l.view, &["split", "single"])?;
@@ -811,7 +833,8 @@ mod tests {
                     "extraClaudeRoots": [], "extraCodexRoots": [], "claudePath": null, "codexPath": null,
                     "staleMinutes": 30, "doneHideMinutes": 30, "boardHours": 24,
                     "processProbe": true, "restoreLayout": true,
-                    "ownedIdleMinutes": 30, "ownedMax": 8
+                    "ownedIdleMinutes": 60, "ownedMax": 8,
+                    "autoCompact": true, "compactIdleMinutes": 54, "compactMinTokens": 200000
                 },
                 "layout": { "view": "split", "panes": [], "focus": 0, "sidebarOpen": true },
                 "notifications": {

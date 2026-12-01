@@ -607,6 +607,10 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         )
         .route("/sessions/{provider}/{id}/events", get(get_session_events))
         .route("/sessions/{provider}/{id}/live", get(get_session_live))
+        .route(
+            "/sessions/{provider}/{id}/compact",
+            post(post_session_compact),
+        )
         .route("/sessions/{provider}/{id}/diff", get(get_session_diff))
         .route("/sessions/{provider}/{id}/git", get(get_session_git))
         .route(
@@ -2028,6 +2032,22 @@ async fn post_trash_session(Json(req): Json<TrashSessionReq>) -> impl IntoRespon
             Json(serde_json::json!({ "error": e })),
         )
             .into_response(),
+    }
+}
+
+/// Summarise (compact) a session SeeAgents runs, now.
+async fn post_session_compact(
+    Path((provider, id)): Path<(String, String)>,
+) -> axum::response::Response {
+    let Some(provider) = parse_provider(&provider) else {
+        return error_json(StatusCode::NOT_FOUND, "not_found", "No such provider.");
+    };
+    if !sessions::is_session_id(&id) {
+        return error_json(StatusCode::BAD_REQUEST, "bad_id", "Invalid session id.");
+    }
+    match sessions::owned::compact::now(provider, &id).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => error_json(StatusCode::CONFLICT, "not_compacted", &e),
     }
 }
 

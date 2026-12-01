@@ -761,5 +761,23 @@
     "paste": "画像を貼り付け",
     "rowMenu": "行メニュー",
     "rename": "名前を変更"
+  },
+  "ctx": {
+    "title": "コンテキスト",
+    "ring": "コンテキスト {pct}% · {used} / {size}",
+    "used": "{used} / {size} トークン",
+    "help": "この会話がモデルのコンテキストウィンドウをどれだけ使っているかです。要約すると履歴が短くなり、次のメッセージのトークンを節約できます。",
+    "auto": "{minutes}分間何もなく {tokens} を超えると自動で要約します。",
+    "autoOff": "自動要約はオフです。",
+    "compactNow": "今すぐ要約",
+    "compacting": "会話を要約中…",
+    "started": "要約を開始しました。",
+    "done": "会話を要約しました{sizes}",
+    "doneAuto": "待機中に自動で要約しました{sizes}",
+    "notOwned": "SeeAgents が直接実行するセッションのみ要約できます。",
+    "setAuto": "待機中の会話を自動要約",
+    "setAutoDesc": "直接実行する Claude・Codex セッションが長く待機しコンテキストが大きいとき · Antigravity は対象外",
+    "setMinutes": "自動要約までの待機時間(分)",
+    "setTokens": "自動要約する最小コンテキスト(トークン、100000以上)"
   }
 }

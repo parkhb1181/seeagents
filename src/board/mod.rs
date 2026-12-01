@@ -242,6 +242,8 @@ pub struct BoardSession {
     pub tokens: TokenUsage,
     /// Estimate for the main transcript alone.
     pub own_tokens: TokenUsage,
+    /// How full the context window is now (latest request), when the log says.
+    pub context: Option<tokens::ContextUse>,
     pub subagents: Vec<SubagentSummary>,
     pub subagent_counts: StatusCounts,
     /// True for a Codex subagent rollout whose parent session is not on the board.
@@ -904,6 +906,7 @@ pub fn build_board_from(
         let reported = reported_status.as_deref().map(Reported::parse);
         let stats = scan_file_cached(candidate.kind, &candidate.path);
         let own_tokens = stats.usage(candidate.kind);
+        let context = stats.context;
         let mut tokens = own_tokens;
         let mut tool_calls = stats.tool_calls;
 
@@ -1010,6 +1013,7 @@ pub fn build_board_from(
             tool_calls,
             tokens,
             own_tokens,
+            context,
             subagents: children,
             subagent_counts,
             orphan_subagent: candidate.parsed.codex_subagent,

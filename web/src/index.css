@@ -4575,3 +4575,61 @@ body.is-tray {
   font-size: 11px;
   padding: 1px 6px;
 }
+
+/* Composer foot: how full the context window is (next to the quota ring). */
+.ctx-ring {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.ctx-ring:hover,
+.ctx-ring[aria-expanded='true'] {
+  background: var(--surface-2);
+}
+.ctx-ring.lv-low {
+  color: var(--needs);
+}
+.ctx-ring.lv-critical {
+  color: var(--failed);
+}
+.ctx-ring.busy svg {
+  animation: spin 1.2s linear infinite;
+}
+.ctx-ring[data-tip]:hover::after {
+  left: auto;
+  right: 0;
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+.ctx-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 300px;
+}
+.ctx-card .qr-head,
+.ctx-card .qr-line {
+  margin: 0;
+}
+.ctx-card .btn {
+  align-self: flex-start;
+}
+.ctx-help {
+  margin: 0;
+  line-height: 1.5;
+}
+.compact-note {
+  margin: 0 0 6px;
+  padding: 0 4px;
+}
+.ctx-ring[aria-expanded='true']::after {
+  display: none;
+}

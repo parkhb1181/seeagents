@@ -1,7 +1,7 @@
 use crate::models::ProviderKind;
 
 pub(crate) mod owned;
-mod workdirs;
+pub(crate) mod workdirs;
 use chrono::{DateTime, Utc};
 pub(crate) use owned::owns as owns_session;
 use serde::{Deserialize, Serialize};

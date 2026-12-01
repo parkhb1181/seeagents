@@ -600,6 +600,40 @@ fn idle(k: &str, run: &Owned) -> bool {
     !run.in_turn.load(Ordering::SeqCst) && !busy && !asking
 }
 
+/// Claude sessions held now and idle (no turn, nothing asked), with how long.
+pub(super) async fn idle_sessions() -> Vec<(String, Duration)> {
+    OWNED
+        .lock()
+        .await
+        .iter()
+        .filter(|(k, run)| k.starts_with("claude:") && idle(k, run))
+        .map(|(k, run)| (k.clone(), run.last_used.elapsed()))
+        .collect()
+}
+
+/// Ask a held Claude session to summarise itself (`/compact`). It runs as a turn;
+/// `last_used` is left alone so the idle clock keeps counting.
+pub(super) async fn compact(id: &str, auto: bool) -> Result<(), String> {
+    let provider = ProviderKind::Claude;
+    let k = key(provider, id);
+    let mut owned = OWNED.lock().await;
+    let run = owned
+        .get_mut(&k)
+        .ok_or("SeeAgents is not running this session")?;
+    if !idle(&k, run) {
+        return Err("the session is busy".into());
+    }
+    run.stdin
+        .write_all(Cli::Claude.user_line("/compact").as_bytes())
+        .await
+        .map_err(|e| format!("could not reach the session: {e}"))?;
+    run.stdin.flush().await.map_err(|e| e.to_string())?;
+    run.in_turn.store(true, Ordering::SeqCst);
+    set_busy(provider, id, true);
+    live::compacting(provider, id, auto);
+    Ok(())
+}
+
 /// Let go of one session: closing its stdin ends the process (its reader then
 /// records the exit).
 pub(super) fn release(owned: &mut HashMap<String, Owned>, k: &str) {

@@ -428,7 +428,7 @@ export function NoticesBar({ onOpen }: { onOpen: (ref: PaneRef) => void }) {
               <button
                 type="button"
                 className={`library-row notice notice-${n.kind}`}
-                disabled={!ref || (ref.provider !== 'claude' && ref.provider !== 'codex')}
+                disabled={!ref || !['claude', 'codex', 'antigravity'].includes(ref.provider)}
                 onClick={() => ref && onOpen(ref as PaneRef)}
               >
                 <span className="library-row-top">

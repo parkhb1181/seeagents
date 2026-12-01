@@ -138,7 +138,15 @@ fn model_args(
                 out.extend(["-c".to_owned(), format!("service_tier=\"{tier}\"")]);
             }
         }
-        ProviderKind::Antigravity => {}
+        // `agy` has no fast mode.
+        ProviderKind::Antigravity => {
+            if let Some(m) = model {
+                out.extend(["--model".to_owned(), m]);
+            }
+            if let Some(e) = effort {
+                out.extend(["--effort".to_owned(), e]);
+            }
+        }
     }
     out
 }
@@ -1619,6 +1627,15 @@ async fn auto_paste_into_app(_app: &str, _auto_send: bool) -> Result<(), String>
     Err("Prompt copied — press Ctrl+V to paste (auto-paste is macOS only).".into())
 }
 
+/// CLI program of a provider.
+fn cli_name(provider: ProviderKind) -> &'static str {
+    match provider {
+        ProviderKind::Codex => "codex",
+        ProviderKind::Claude => "claude",
+        ProviderKind::Antigravity => "agy",
+    }
+}
+
 /// `sessions.claudePath` / `sessions.codexPath` when set (and present), else auto-discovery.
 fn find_cli_binary(name: &str) -> Option<PathBuf> {
     crate::settings::current()
@@ -1804,7 +1821,8 @@ async fn paste_into_session_window(
 /// (`codex exec resume <UUID>` / `claude --resume <UUID> -p`) — zero focus bugs, zero wrong-project paste!
 /// When a Codex thread already has an active writer (e.g., open in Codex Desktop), automatically falls back
 /// to `codex queue --thread <UUID> --message <PROMPT>` so the active writer receives it seamlessly.
-/// Falls back to native GUI app activation + safe copy for GUI-only apps (Antigravity).
+/// Antigravity conversations continue with `agy -p --conversation <id>`. Without the CLI
+/// it falls back to native GUI app activation + safe copy.
 pub async fn send_prompt_to_session(
     req: SendSessionPromptReq,
 ) -> Result<SendSessionPromptResp, String> {
@@ -1831,19 +1849,18 @@ pub async fn send_prompt_to_session(
         ProviderKind::Antigravity => "antigravity",
     };
 
-    if matches!(req.provider, ProviderKind::Codex | ProviderKind::Claude) {
-        let bin_name = match req.provider {
-            ProviderKind::Codex => "codex",
-            ProviderKind::Claude => "claude",
-            ProviderKind::Antigravity => unreachable!(),
-        };
-        if let (Some(bin), Some(resume_id)) = (
-            find_cli_binary(bin_name),
-            req.resume_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        ) {
+    {
+        let bin_name = cli_name(req.provider);
+        // An Antigravity conversation is resumed by its own id.
+        let resume_id = req
+            .resume_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                (req.provider == ProviderKind::Antigravity).then_some(req.session_id.as_str())
+            });
+        if let (Some(bin), Some(resume_id)) = (find_cli_binary(bin_name), resume_id) {
             let tracker_key = format!("{prov_key}:{}", req.session_id);
             let resume_owned = resume_id.to_owned();
             let cwd = req.cwd.clone().filter(|c| Path::new(c).is_dir());
@@ -1932,7 +1949,17 @@ pub async fn send_prompt_to_session(
                     ));
                     cmd.args(["-p", "--", &prompt]);
                 }
-                ProviderKind::Antigravity => unreachable!(),
+                ProviderKind::Antigravity => {
+                    cmd.args(["--output-format", "json", "--conversation"]);
+                    cmd.arg(&resume_owned);
+                    cmd.args(model_args(
+                        provider,
+                        req.model.as_deref(),
+                        req.effort.as_deref(),
+                        None,
+                    ));
+                    cmd.arg(agy_print_arg(&prompt));
+                }
             }
 
             let mut child = match cmd.spawn() {
@@ -2142,7 +2169,7 @@ pub async fn send_prompt_to_session(
         }
     }
 
-    // Safe fallback for Antigravity (no external conversation deep-link): copy to clipboard & focus app ONLY.
+    // Fallback when the CLI is missing (Antigravity without `agy`): copy to clipboard & focus app ONLY.
     // Never auto-paste or press Enter into an unverified conversation window (prevents context pollution).
     let resp = open_native_app(OpenNativeAppReq {
         provider: req.provider,
@@ -2234,15 +2261,7 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
         return Err("Prompt is empty".into());
     }
 
-    if !matches!(req.provider, ProviderKind::Codex | ProviderKind::Claude) {
-        return Err("New CLI chat is supported for Codex and Claude".into());
-    }
-
-    let bin_name = match req.provider {
-        ProviderKind::Codex => "codex",
-        ProviderKind::Claude => "claude",
-        ProviderKind::Antigravity => unreachable!(),
-    };
+    let bin_name = cli_name(req.provider);
     let bin = find_cli_binary(bin_name)
         .ok_or_else(|| format!("'{bin_name}' CLI binary not found on this machine"))?;
 
@@ -2288,7 +2307,17 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
                 ));
                 cmd.args(["-p", "--", &prompt]);
             }
-            ProviderKind::Antigravity => unreachable!(),
+            // The conversation appears on the board through Antigravity's own records.
+            ProviderKind::Antigravity => {
+                cmd.args(["--output-format", "json"]);
+                cmd.args(model_args(
+                    req.provider,
+                    req.model.as_deref(),
+                    req.effort.as_deref(),
+                    None,
+                ));
+                cmd.arg(agy_print_arg(&prompt));
+            }
         }
 
         if let Ok(mut child) = cmd.spawn() {
@@ -2953,4 +2982,11 @@ mod session_id_tests {
             "Invalid session id"
         );
     }
+}
+
+/// `agy`'s `-p` / `--print` takes the prompt as its value (`agy -p --output-format json`
+/// would run "--output-format" as the prompt). Attached with `=`, the prompt is one
+/// argument and never read as a flag, whatever it starts with.
+pub(crate) fn agy_print_arg(prompt: &str) -> String {
+    format!("--print={prompt}")
 }

@@ -77,7 +77,8 @@ export function TerminalPanel({ pane }: { pane: PaneRef }) {
 
   const resumeHere = () => {
     if (!SAFE_ID.test(pane.id)) return;
-    const cmd = pane.provider === 'codex' ? `codex resume ${pane.id}` : `claude --resume ${pane.id}`;
+    const cmd =
+      pane.provider === 'codex' ? `codex resume ${pane.id}` : pane.provider === 'antigravity' ? `agy --conversation ${pane.id}` : `claude --resume ${pane.id}`;
     sock.current?.readyState === WebSocket.OPEN && sock.current.send(JSON.stringify({ t: 'in', d: `${cmd}\r` }));
   };
 

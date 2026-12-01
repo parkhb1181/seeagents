@@ -20,13 +20,13 @@ export function parseHash(hash: string): Route {
 }
 
 /** Split an `open` key into a pane reference; `null` when it is not `claude:<id>` / `codex:<id>`. */
-export function parseOpenKey(key: string | null): { provider: 'claude' | 'codex'; id: string } | null {
+export function parseOpenKey(key: string | null): { provider: 'claude' | 'codex' | 'antigravity'; id: string } | null {
   if (!key) return null;
   const at = key.indexOf(':');
   if (at <= 0) return null;
   const provider = key.slice(0, at);
   const id = key.slice(at + 1);
-  if ((provider !== 'claude' && provider !== 'codex') || !id) return null;
+  if ((provider !== 'claude' && provider !== 'codex' && provider !== 'antigravity') || !id) return null;
   return { provider, id };
 }
 

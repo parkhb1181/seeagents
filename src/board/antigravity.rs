@@ -1,0 +1,1017 @@
+//! Antigravity (Google's agent app and `agy` CLI) conversations on the board.
+//!
+//! Strictly read-only over `~/.gemini/antigravity`: the conversation list comes from
+//! `conversation_summaries.db` (opened read-only), the steps from
+//! `brain/<id>/.system_generated/logs/transcript.jsonl`. When the database cannot be
+//! read, the brain folders are scanned instead. Every string that leaves is redacted.
+
+use super::redact::{redact, summary};
+use super::status::{NeedsSource, RECENT_SECONDS, Status, Writer};
+use super::subagents::{iso, parse_timestamp, seconds_between};
+use super::tokens::TokenUsage;
+use super::transcript::{
+    AGY_NOISE_TOOLS, EventLine, agy_args, agy_questions, agy_result_text, feed, json_events,
+};
+use super::{
+    BoardSession, NeedsInfo, Roots, StatusCounts, doing_line, folder_name, is_safe_id,
+    plain_request, request_lines,
+};
+use serde_json::Value;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs::File,
+    io::{BufRead, BufReader, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::SystemTime,
+};
+
+pub const PROVIDER: &str = "antigravity";
+const IDLE: &str = "CASCADE_RUN_STATUS_IDLE";
+/// Records kept for the card feed (events are built from these only).
+const TAIL_RECORDS: usize = 48;
+/// Distinct paths remembered for working-folder inference.
+const MAX_PATHS: usize = 400;
+
+/// One row of `conversation_summaries`.
+#[derive(Debug, Clone, Default)]
+struct Summary {
+    id: String,
+    title: String,
+    status: String,
+    not_fully_idle: bool,
+    killed: bool,
+    workspace_uris: String,
+    parent: String,
+    modified: Option<SystemTime>,
+}
+
+impl Summary {
+    fn busy(&self) -> bool {
+        (!self.status.is_empty() && self.status != IDLE) || self.not_fully_idle
+    }
+}
+
+/// `brain/<id>/.system_generated/logs/transcript.jsonl`
+pub fn transcript_path(root: &Path, id: &str) -> PathBuf {
+    root.join("brain")
+        .join(id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl")
+}
+
+/// Transcript of a conversation, when the id is safe and the file exists.
+pub fn transcript_of(roots: &Roots, id: &str) -> Option<PathBuf> {
+    if !is_safe_id(id) {
+        return None;
+    }
+    roots
+        .antigravity
+        .iter()
+        .map(|root| transcript_path(root, id))
+        .find(|path| path.is_file())
+}
+
+fn db_bool(value: rusqlite::types::ValueRef<'_>) -> bool {
+    use rusqlite::types::ValueRef;
+    match value {
+        ValueRef::Integer(n) => n != 0,
+        ValueRef::Real(f) => f != 0.0,
+        ValueRef::Text(t) => matches!(t, b"1" | b"true" | b"TRUE" | b"True"),
+        _ => false,
+    }
+}
+
+/// `2026-11-30 23:50:14.166579+00:00` (Go's datetime text) or RFC 3339.
+fn db_time(raw: &str) -> Option<SystemTime> {
+    let raw = raw.trim();
+    chrono::DateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f%:z")
+        .ok()
+        .map(|d| SystemTime::from(d.with_timezone(&chrono::Utc)))
+        .or_else(|| parse_timestamp(raw))
+        .filter(|t| *t > SystemTime::UNIX_EPOCH)
+}
+
+/// Every summary row, or `None` when the database cannot be read. The app writes the
+/// database concurrently in WAL mode: a plain read-only open sees the newest rows;
+/// `immutable` (never touches the WAL) is the fallback when that open fails.
+fn read_summaries(db: &Path) -> Option<Vec<Summary>> {
+    use rusqlite::{Connection, OpenFlags};
+    if !db.is_file() {
+        return None;
+    }
+    let mut uri = url::Url::from_file_path(db).ok()?;
+    for query in ["mode=ro", "mode=ro&immutable=1"] {
+        uri.set_query(Some(query));
+        let Ok(conn) = Connection::open_with_flags(
+            uri.as_str(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            continue;
+        };
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT conversation_id, title, status, not_fully_idle, killed, workspace_uris, \
+             parent_conversation_id, last_modified_time FROM conversation_summaries",
+        ) else {
+            continue;
+        };
+        let rows = stmt.query_map([], |row| {
+            let text = |i: usize| -> String {
+                row.get::<_, Option<String>>(i)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+            };
+            Ok(Summary {
+                id: text(0),
+                title: text(1),
+                status: text(2),
+                not_fully_idle: row.get_ref(3).map(db_bool).unwrap_or(false),
+                killed: row.get_ref(4).map(db_bool).unwrap_or(false),
+                workspace_uris: text(5),
+                parent: text(6),
+                modified: db_time(&text(7)),
+            })
+        });
+        if let Ok(rows) = rows {
+            return Some(rows.flatten().filter(|s| is_safe_id(&s.id)).collect());
+        }
+    }
+    None
+}
+
+/// Conversation folders that have a transcript: (id, transcript, mtime).
+fn brain_transcripts(root: &Path) -> Vec<(String, PathBuf, SystemTime)> {
+    let Ok(entries) = std::fs::read_dir(root.join("brain")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.file_name().to_str()?.to_owned();
+            if !is_safe_id(&id) {
+                return None;
+            }
+            let path = transcript_path(root, &id);
+            let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+            Some((id, path, modified))
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------
+// Transcript scan (incremental: transcripts are append-only)
+// ------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+struct Scan {
+    /// Bytes consumed (always at a line start).
+    offset: u64,
+    request: String,
+    request_lines: Vec<String>,
+    /// A human typed something (`USER_INPUT` from `USER_EXPLICIT`); child agents never do.
+    has_user: bool,
+    model: String,
+    first_ts: String,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    requests: usize,
+    tool_calls: usize,
+    last_tool: String,
+    /// Type of the last USER_INPUT / PLANNER_RESPONSE / GENERIC / ERROR_MESSAGE.
+    last_kind: String,
+    /// Text of an `ask_question` that has not been answered yet.
+    question: Option<String>,
+    /// Absolute paths seen in tool arguments: (count, came from a file tool).
+    paths: HashMap<String, (usize, bool)>,
+    tail: VecDeque<(u64, Value)>,
+    /// Card feed built from `tail` (redacted once per change, not on every poll).
+    lines: Vec<EventLine>,
+}
+
+fn u64_field(record: &Value, key: &str) -> u64 {
+    record.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+impl Scan {
+    fn note_path(&mut self, raw: &str, file_tool: bool) {
+        let path = raw
+            .trim()
+            .trim_matches(['"', '\'', '`', '(', ')', ';', ','])
+            .trim_end_matches('/');
+        if !path.starts_with('/') || path.len() < 2 || path.contains("/.gemini/") {
+            return;
+        }
+        if !self.paths.contains_key(path) && self.paths.len() >= MAX_PATHS {
+            return;
+        }
+        let slot = self.paths.entry(path.to_owned()).or_insert((0, file_tool));
+        slot.0 += 1;
+        slot.1 |= file_tool;
+    }
+
+    fn apply(&mut self, offset: u64, record: Value) {
+        let kind = record.get("type").and_then(Value::as_str).unwrap_or("");
+        if self.first_ts.is_empty()
+            && let Some(ts) = record.get("created_at").and_then(Value::as_str)
+        {
+            self.first_ts = ts.to_owned();
+        }
+        match kind {
+            "USER_INPUT" => {
+                let raw = record.get("content").and_then(Value::as_str).unwrap_or("");
+                if record.get("source").and_then(Value::as_str) == Some("USER_EXPLICIT") {
+                    self.has_user = true;
+                }
+                if self.request.is_empty()
+                    && let Some(visible) = crate::sessions::visible_user_text(raw)
+                {
+                    self.request = plain_request(&visible);
+                    self.request_lines = request_lines(&visible);
+                }
+                self.question = None;
+            }
+            "PLANNER_RESPONSE" => {
+                if let Some(model) = record.get("model").and_then(Value::as_str)
+                    && !model.is_empty()
+                {
+                    model.clone_into(&mut self.model);
+                }
+                self.input += u64_field(&record, "input_tokens");
+                self.output += u64_field(&record, "output_tokens");
+                self.cache_read += u64_field(&record, "cache_read_tokens");
+                self.requests += 1;
+                self.question = None;
+                for call in record
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+                    if name.is_empty() || AGY_NOISE_TOOLS.contains(&name) {
+                        continue;
+                    }
+                    self.tool_calls += 1;
+                    name.clone_into(&mut self.last_tool);
+                    let args = agy_args(call.get("args"));
+                    if let Some(path) = args.get("Path").and_then(Value::as_str) {
+                        self.note_path(path, true);
+                    }
+                    if let Some(line) = args.get("CommandLine").and_then(Value::as_str) {
+                        for word in line.split_whitespace() {
+                            self.note_path(word, false);
+                        }
+                    }
+                    if name == "ask_question" {
+                        self.question = Some(agy_questions(&args));
+                    }
+                }
+            }
+            "GENERIC" => {
+                let content = record.get("content").and_then(Value::as_str).unwrap_or("");
+                // The person's answer comes back as the `ask_question` result ("A1: ...").
+                if agy_result_text(content).starts_with("A1:") {
+                    self.question = None;
+                }
+            }
+            _ => {}
+        }
+        if matches!(
+            kind,
+            "USER_INPUT" | "PLANNER_RESPONSE" | "GENERIC" | "ERROR_MESSAGE"
+        ) {
+            kind.clone_into(&mut self.last_kind);
+            if self.tail.len() >= TAIL_RECORDS {
+                self.tail.pop_front();
+            }
+            self.tail.push_back((offset, record));
+        }
+    }
+
+    /// Read the complete lines after `self.offset`.
+    fn advance(&mut self, path: &Path) -> std::io::Result<()> {
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line)?;
+            // An unfinished last line is left for the next poll.
+            if n == 0 || line.last() != Some(&b'\n') {
+                break;
+            }
+            let start = self.offset;
+            self.offset += n as u64;
+            if let Ok(record) = serde_json::from_slice::<Value>(&line)
+                && record.is_object()
+            {
+                self.apply(start, record);
+            }
+        }
+        Ok(())
+    }
+
+    fn tokens(&self) -> TokenUsage {
+        TokenUsage {
+            input: self.input,
+            output: self.output,
+            cache_creation: 0,
+            cache_read: self.cache_read,
+            total: self.input + self.output + self.cache_read,
+            requests: self.requests,
+            estimated: true,
+        }
+    }
+}
+
+type ScanCache = HashMap<PathBuf, (u64, Option<SystemTime>, Arc<Scan>)>;
+
+fn scan_cache() -> &'static Mutex<ScanCache> {
+    static CACHE: OnceLock<Mutex<ScanCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn clear_cache() {
+    if let Ok(mut guard) = scan_cache().lock() {
+        guard.clear();
+    }
+    if let Ok(mut guard) = git_root_cache().lock() {
+        guard.clear();
+    }
+}
+
+/// The transcript's scan, continued from where the last one stopped when the file
+/// only grew.
+fn scan(path: &Path) -> Option<Arc<Scan>> {
+    let meta = std::fs::metadata(path).ok()?;
+    let signature = (meta.len(), meta.modified().ok());
+    let cached = scan_cache().lock().ok().and_then(|g| g.get(path).cloned());
+    let mut state = match cached {
+        Some((len, modified, state)) if (len, modified) == signature => return Some(state),
+        Some((_, _, state)) if state.offset <= signature.0 => Scan::clone(&state),
+        _ => Scan::default(),
+    };
+    state.advance(path).ok()?;
+    let records: Vec<(u64, Value)> = state.tail.iter().cloned().collect();
+    state.lines = feed(&json_events(&records), 6);
+    let state = Arc::new(state);
+    if let Ok(mut guard) = scan_cache().lock() {
+        if guard.len() > 1024 {
+            guard.clear();
+        }
+        guard.insert(
+            path.to_path_buf(),
+            (signature.0, signature.1, Arc::clone(&state)),
+        );
+    }
+    Some(state)
+}
+
+// ------------------------------------------------------------
+// Working folder
+// ------------------------------------------------------------
+
+fn git_root_cache() -> &'static Mutex<HashMap<PathBuf, Option<PathBuf>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Nearest folder at or above `path` that holds `.git` (the home folder itself and
+/// the filesystem root never count).
+fn git_root(path: &Path) -> Option<PathBuf> {
+    let home = dirs::home_dir();
+    let mut found = None;
+    let mut visited = Vec::new();
+    for dir in path.ancestors() {
+        if let Some(hit) = git_root_cache()
+            .lock()
+            .ok()
+            .and_then(|g| g.get(dir).cloned())
+        {
+            found = hit;
+            break;
+        }
+        visited.push(dir.to_path_buf());
+        if dir.parent().is_none() || home.as_deref() == Some(dir) {
+            break;
+        }
+        if dir.join(".git").exists() {
+            found = Some(dir.to_path_buf());
+            break;
+        }
+    }
+    if let Ok(mut guard) = git_root_cache().lock() {
+        if guard.len() > 8192 {
+            guard.clear();
+        }
+        for dir in visited {
+            guard.insert(dir, found.clone());
+        }
+    }
+    found
+}
+
+/// First `file://` folder of the `workspace_uris` column (a JSON list or a
+/// comma/space separated string).
+fn workspace_dir(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let items: Vec<String> = match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Array(list)) => list
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => raw.split([',', ' ', '\n']).map(str::to_owned).collect(),
+    };
+    items.iter().find_map(|item| {
+        let uri = url::Url::parse(item.trim()).ok()?;
+        (uri.scheme() == "file")
+            .then(|| uri.to_file_path().ok())
+            .flatten()
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+}
+
+/// Best guess of the working folder: the git repository most tool paths fall in,
+/// else the folder most edited/read files live in.
+fn infer_cwd(paths: &HashMap<String, (usize, bool)>) -> Option<String> {
+    let mut repos: HashMap<PathBuf, usize> = HashMap::new();
+    let mut parents: HashMap<PathBuf, usize> = HashMap::new();
+    for (path, (count, file_tool)) in paths {
+        let path = Path::new(path);
+        if let Some(root) = git_root(path) {
+            *repos.entry(root).or_default() += count;
+        } else if *file_tool && let Some(parent) = path.parent().filter(|p| p.parent().is_some()) {
+            *parents.entry(parent.to_path_buf()).or_default() += count;
+        }
+    }
+    let best = |map: HashMap<PathBuf, usize>| {
+        map.into_iter()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(p, _)| p.to_string_lossy().into_owned())
+    };
+    best(repos).or_else(|| best(parents))
+}
+
+// ------------------------------------------------------------
+// Board
+// ------------------------------------------------------------
+
+struct Conversation {
+    summary: Option<Summary>,
+    id: String,
+    path: PathBuf,
+    /// Last write to the transcript.
+    written: SystemTime,
+}
+
+/// Top-level conversations with a transcript, plus child agents by parent id.
+fn conversations(root: &Path) -> (Vec<Conversation>, HashMap<String, Vec<Conversation>>) {
+    let files = brain_transcripts(root);
+    let mut by_id: HashMap<String, (PathBuf, SystemTime)> = files
+        .into_iter()
+        .map(|(id, path, modified)| (id, (path, modified)))
+        .collect();
+    let mut top = Vec::new();
+    let mut children: HashMap<String, Vec<Conversation>> = HashMap::new();
+    let summaries = read_summaries(&root.join("conversation_summaries.db")).unwrap_or_default();
+    let mut listed: HashSet<String> = HashSet::new();
+    for summary in summaries {
+        let Some((path, written)) = by_id.get(&summary.id).cloned() else {
+            continue;
+        };
+        listed.insert(summary.id.clone());
+        let parent = summary.parent.clone();
+        let conversation = Conversation {
+            id: summary.id.clone(),
+            path,
+            written,
+            summary: Some(summary),
+        };
+        if parent.is_empty() {
+            top.push(conversation);
+        } else {
+            children.entry(parent).or_default().push(conversation);
+        }
+    }
+    // Not (yet) in the database, or no database at all: transcripts on their own.
+    by_id.retain(|id, _| !listed.contains(id));
+    for (id, (path, written)) in by_id {
+        top.push(Conversation {
+            summary: None,
+            id,
+            path,
+            written,
+        });
+    }
+    (top, children)
+}
+
+fn activity(conversation: &Conversation) -> SystemTime {
+    conversation
+        .summary
+        .as_ref()
+        .and_then(|s| s.modified)
+        .map_or(conversation.written, |m| m.max(conversation.written))
+}
+
+/// Working right now: the app says the run is not idle and the transcript moved
+/// recently. Without a database row only a very recent write counts.
+fn is_busy(conversation: &Conversation, now: SystemTime, stale_seconds: f64) -> bool {
+    let quiet = seconds_between(now, conversation.written);
+    match &conversation.summary {
+        Some(summary) => summary.busy() && quiet <= stale_seconds,
+        None => quiet <= RECENT_SECONDS,
+    }
+}
+
+fn classify(conversation: &Conversation, scan: &Scan, busy: bool) -> Status {
+    let killed = conversation.summary.as_ref().is_some_and(|s| s.killed);
+    if killed {
+        Status::Failed
+    } else if scan.question.is_some() {
+        Status::Needs
+    } else if busy {
+        Status::Running
+    } else if scan.last_kind == "ERROR_MESSAGE" {
+        Status::Failed
+    } else {
+        Status::Done
+    }
+}
+
+/// One board card per top-level Antigravity conversation inside the board's age
+/// window. Returns the cards with their prompt lines (for title disambiguation),
+/// the number of hidden old "done" cards and the number of child agents counted.
+pub(super) fn board_sessions(
+    roots: &Roots,
+    now: SystemTime,
+    include_old_done: bool,
+) -> (Vec<(BoardSession, Vec<String>)>, usize, usize) {
+    if roots.antigravity.is_empty() {
+        return (Vec::new(), 0, 0);
+    }
+    let thresholds = roots.thresholds;
+    // App and CLI conversations together; ids are unique UUIDs, the first copy wins.
+    let mut top = Vec::new();
+    let mut children: HashMap<String, Vec<Conversation>> = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for root in &roots.antigravity {
+        let (t, c) = conversations(root);
+        top.extend(t.into_iter().filter(|conv| seen.insert(conv.id.clone())));
+        for (parent, kids) in c {
+            children.entry(parent).or_default().extend(kids);
+        }
+    }
+    let mut out = Vec::new();
+    let (mut hidden_done, mut total_children) = (0usize, 0usize);
+    for conversation in top {
+        let kept = roots
+            .keep
+            .contains(&format!("{PROVIDER}:{}", conversation.id));
+        let last = activity(&conversation);
+        if seconds_between(now, last) > thresholds.expire_seconds && !kept {
+            continue;
+        }
+        let Some(scan) = scan(&conversation.path) else {
+            continue;
+        };
+        // Folders found without a database row: only what a person started.
+        if conversation.summary.is_none() && !scan.has_user {
+            continue;
+        }
+
+        let mut subagent_counts = StatusCounts::default();
+        let mut child_running = false;
+        for child in children.get(&conversation.id).into_iter().flatten() {
+            if seconds_between(now, activity(child)) > thresholds.expire_seconds {
+                continue;
+            }
+            let status = if is_busy(child, now, thresholds.stale_seconds) {
+                child_running = true;
+                Status::Running
+            } else {
+                Status::Done
+            };
+            subagent_counts.add(status);
+        }
+
+        let busy = is_busy(&conversation, now, thresholds.stale_seconds) || child_running;
+        let status = classify(&conversation, &scan, busy);
+        let age = seconds_between(now, last);
+        if status == Status::Done
+            && age > thresholds.done_visible_seconds
+            && !include_old_done
+            && !kept
+        {
+            hidden_done += 1;
+            continue;
+        }
+        total_children += subagent_counts.running + subagent_counts.done;
+
+        let lines = scan.lines.clone();
+        let cwd = conversation
+            .summary
+            .as_ref()
+            .and_then(|s| workspace_dir(&s.workspace_uris))
+            .or_else(|| infer_cwd(&scan.paths))
+            .unwrap_or_default();
+        let title = conversation
+            .summary
+            .as_ref()
+            .map(|s| s.title.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| scan.request.clone());
+        let started = parse_timestamp(&scan.first_ts);
+        let end = if status.is_live() { now } else { last };
+        let needs = (status == Status::Needs).then(|| NeedsInfo {
+            source: NeedsSource::QuestionEvent,
+            kind: "question",
+            tool: Some("ask_question".to_owned()),
+            command: scan
+                .question
+                .as_deref()
+                .map(|q| summary(q.lines().next().unwrap_or(""), 200))
+                .filter(|q| !q.is_empty()),
+        });
+        let tokens = scan.tokens();
+        let session = BoardSession {
+            id: conversation.id.clone(),
+            provider: PROVIDER,
+            title: summary(title.trim_start_matches('#').trim_start(), 120),
+            project: folder_name(&cwd).map(|f| redact(&f)),
+            cwd: Some(redact(&cwd)).filter(|c| !c.is_empty()),
+            model: Some(scan.model.clone()).filter(|m| !m.is_empty()),
+            effort: None,
+            status,
+            writer: Writer::Unknown,
+            reported_status: conversation
+                .summary
+                .as_ref()
+                .map(|s| s.status.clone())
+                .filter(|s| !s.is_empty()),
+            needs,
+            doing: doing_line(&lines),
+            researching: status == Status::Running
+                && matches!(scan.last_tool.as_str(), "search_web" | "webview_browser"),
+            events: lines,
+            started_at: started.map(iso),
+            updated_at: iso(last),
+            age_seconds: age as u64,
+            elapsed_seconds: seconds_between(end, started.unwrap_or(last)) as u64,
+            tool_calls: scan.tool_calls,
+            tokens,
+            own_tokens: tokens,
+            subagents: Vec::new(),
+            subagent_counts,
+            orphan_subagent: false,
+            limit: None,
+        };
+        out.push((session, scan.request_lines.clone()));
+    }
+    (out, hidden_done, total_children)
+}
+
+/// Working folder of a conversation (`Some("")` = known conversation, folder unknown).
+pub(super) fn conversation_cwd(roots: &Roots, id: &str) -> Option<String> {
+    let path = transcript_of(roots, id)?;
+    let root = roots
+        .antigravity
+        .iter()
+        .find(|root| transcript_path(root, id) == path)?;
+    let from_db = read_summaries(&root.join("conversation_summaries.db"))
+        .unwrap_or_default()
+        .into_iter()
+        .find(|s| s.id == id)
+        .and_then(|s| workspace_dir(&s.workspace_uris));
+    Some(
+        from_db
+            .or_else(|| scan(&path).and_then(|s| infer_cwd(&s.paths)))
+            .unwrap_or_default(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::process::ProcessSnapshot;
+    use crate::board::{BoardSnapshot, build_board_from};
+    use serde_json::json;
+    use std::time::Duration;
+
+    fn write_transcript(root: &Path, id: &str, rows: &[Value], age_seconds: u64) -> PathBuf {
+        let path = transcript_path(root, id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let data: String = rows.iter().map(|r| format!("{r}\n")).collect();
+        std::fs::write(&path, data).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(age_seconds))
+            .unwrap();
+        path
+    }
+
+    fn create_db(root: &Path, rows: &[(&str, &str, &str, &str, bool)]) {
+        std::fs::create_dir_all(root).unwrap();
+        let conn = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id text, title text NOT NULL DEFAULT '',
+             step_count integer NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL,
+             workspace_uris text NOT NULL, status text NOT NULL DEFAULT '',
+             agent_name text NOT NULL DEFAULT '', parent_conversation_id text NOT NULL DEFAULT '',
+             not_fully_idle numeric NOT NULL DEFAULT false, killed numeric NOT NULL DEFAULT false,
+             PRIMARY KEY (conversation_id));",
+        )
+        .unwrap();
+        let now = chrono::Utc::now()
+            .format("%Y-%m-%d %H:%M:%S%.6f+00:00")
+            .to_string();
+        for (id, title, status, parent, killed) in rows {
+            conn.execute(
+                "INSERT INTO conversation_summaries (conversation_id, title, last_modified_time,
+                 workspace_uris, status, parent_conversation_id, killed) VALUES (?1, ?2, ?3, '', ?4, ?5, ?6)",
+                rusqlite::params![id, title, now, status, parent, killed],
+            )
+            .unwrap();
+        }
+    }
+
+    fn user(step: u64, text: &str) -> Value {
+        json!({"step_index": step, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+            "created_at": "2026-11-30T23:00:00Z", "content": format!("<USER_REQUEST>\n{text}\n</USER_REQUEST>")})
+    }
+
+    fn planner(step: u64, calls: Value, content: Option<&str>) -> Value {
+        let mut row = json!({"step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "status": "DONE", "created_at": "2026-11-30T23:00:05Z", "model": "gemini-test-model",
+            "input_tokens": 100, "cache_read_tokens": 1000, "output_tokens": 10, "tool_calls": calls});
+        if let Some(text) = content {
+            row["content"] = json!(text);
+        }
+        row
+    }
+
+    fn generic(step: u64, content: &str, status: &str) -> Value {
+        json!({"step_index": step, "source": "MODEL", "type": "GENERIC", "status": status,
+            "created_at": "2026-11-30T23:00:06Z",
+            "content": format!("Created At: 2026-12-01T08:00:06+09:00\nCompleted At: 2026-12-01T08:00:07+09:00\n{content}")})
+    }
+
+    fn all(board: &BoardSnapshot) -> Vec<&BoardSession> {
+        let g = &board.groups;
+        g.running
+            .iter()
+            .chain(&g.needs)
+            .chain(&g.failed)
+            .chain(&g.stopped)
+            .chain(&g.done)
+            .collect()
+    }
+
+    fn temp_root(tag: &str) -> (PathBuf, Roots) {
+        let base =
+            std::env::temp_dir().join(format!("seeagents-agy-{tag}-{}", uuid::Uuid::new_v4()));
+        let root = base.join("antigravity");
+        let roots = Roots {
+            antigravity: vec![root],
+            ..Roots::default()
+        };
+        (base, roots)
+    }
+
+    #[test]
+    fn lists_conversations_with_status_title_cwd_and_tokens() {
+        let (base, roots) = temp_root("board");
+        let root = roots.antigravity[0].clone();
+        let repo = base.join("work").join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let file = repo.join("src").join("main.rs");
+        let file = file.to_string_lossy();
+        let repo_s = repo.to_string_lossy();
+
+        create_db(
+            &root,
+            &[
+                (
+                    "conv-run",
+                    "Running task",
+                    "CASCADE_RUN_STATUS_RUNNING",
+                    "",
+                    false,
+                ),
+                ("conv-ask", "", IDLE, "", false),
+                ("conv-done", "Finished task", IDLE, "", false),
+                ("conv-err", "Broken task", IDLE, "", false),
+                ("conv-kill", "Killed task", IDLE, "", true),
+                (
+                    "conv-child",
+                    "",
+                    "CASCADE_RUN_STATUS_RUNNING",
+                    "conv-done",
+                    false,
+                ),
+            ],
+        );
+        let read = json!([
+            {"name": "update_focus", "args": {"focus": "\"x\""}},
+            {"name": "read_file", "args": {"Path": serde_json::to_string(&file).unwrap()}},
+            {"name": "run_command", "args": {"CommandLine": serde_json::to_string(&format!("git -C {repo_s} status")).unwrap()}}
+        ]);
+        write_transcript(
+            &root,
+            "conv-run",
+            &[
+                user(0, "Fix the build. Then test."),
+                planner(1, read.clone(), None),
+            ],
+            0,
+        );
+        write_transcript(
+            &root,
+            "conv-ask",
+            &[
+                user(0, "Pick a design"),
+                planner(
+                    1,
+                    json!([{"name": "ask_question", "args": {"questions":
+                    "[{\"question\":\"Which layout?\",\"options\":[\"A\",\"B\"]}]"}}]),
+                    None,
+                ),
+            ],
+            0,
+        );
+        write_transcript(
+            &root,
+            "conv-done",
+            &[
+                user(0, "Explain"),
+                planner(1, read, None),
+                generic(2, "file text", "DONE"),
+                planner(3, json!([]), Some("All done.")),
+            ],
+            0,
+        );
+        write_transcript(
+            &root,
+            "conv-err",
+            &[
+                user(0, "Do it"),
+                json!({"step_index": 1, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+                    "created_at": "2026-11-30T23:00:09Z", "error": "API error: timed out"}),
+                json!({"step_index": 2, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE",
+                    "created_at": "2026-11-30T23:00:10Z"}),
+            ],
+            0,
+        );
+        write_transcript(&root, "conv-kill", &[user(0, "Stop me")], 0);
+        write_transcript(
+            &root,
+            "conv-child",
+            &[
+                json!({"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+                "created_at": "2026-11-30T23:00:00Z", "content": "child"}),
+            ],
+            0,
+        );
+        // A folder the database does not know yet, started by a person.
+        write_transcript(&root, "conv-new", &[user(0, "Brand new")], 600);
+
+        let board = build_board_from(
+            &roots,
+            SystemTime::now(),
+            &ProcessSnapshot::reliable_empty(),
+            true,
+        );
+        let find = |id: &str| *all(&board).iter().find(|s| s.id == id).unwrap();
+        assert!(all(&board).iter().all(|s| s.provider == PROVIDER));
+        assert!(
+            all(&board).iter().all(|s| s.id != "conv-child"),
+            "child agents are not cards"
+        );
+
+        let run = find("conv-run");
+        assert_eq!(run.status, Status::Running);
+        assert_eq!(run.title, "Running task");
+        assert_eq!(run.cwd.as_deref(), Some(repo_s.as_ref()));
+        assert_eq!(run.project.as_deref(), Some("repo"));
+        assert_eq!(run.model.as_deref(), Some("gemini-test-model"));
+        assert_eq!(run.tool_calls, 2, "progress-UI calls are not counted");
+        assert_eq!(run.tokens.input, 100);
+        assert_eq!(run.tokens.cache_read, 1000);
+        assert_eq!(run.tokens.output, 10);
+        assert_eq!(run.tokens.total, 1110);
+        assert_eq!(run.tokens.requests, 1);
+        assert_eq!(run.writer, Writer::Unknown);
+        assert_eq!(
+            run.events.last().unwrap().kind,
+            "command",
+            "the card shows the last command"
+        );
+        assert!(run.events.last().unwrap().text.starts_with("$ git -C "));
+
+        let ask = find("conv-ask");
+        assert_eq!(ask.status, Status::Needs);
+        assert_eq!(
+            ask.title, "Pick a design",
+            "falls back to the first request"
+        );
+        let needs = ask.needs.as_ref().unwrap();
+        assert_eq!(needs.kind, "question");
+        assert_eq!(needs.command.as_deref(), Some("Which layout?"));
+
+        let done = find("conv-done");
+        assert_eq!(
+            done.status,
+            Status::Running,
+            "a working child agent keeps it running"
+        );
+        assert_eq!(done.subagent_counts.running, 1);
+        assert_eq!(done.doing, "All done.");
+        assert_eq!(done.tokens.requests, 2);
+
+        assert_eq!(find("conv-err").status, Status::Failed);
+        assert_eq!(find("conv-kill").status, Status::Failed);
+        let fresh = find("conv-new");
+        assert_eq!(fresh.status, Status::Done);
+        assert_eq!(fresh.title, "Brand new");
+        assert_eq!(board.total_subagents, 1);
+
+        // Old "done" cards are hidden unless asked for.
+        let board = build_board_from(
+            &roots,
+            SystemTime::now() + Duration::from_secs(3600),
+            &ProcessSnapshot::reliable_empty(),
+            false,
+        );
+        assert!(all(&board).iter().all(|s| s.id != "conv-new"));
+        assert!(board.hidden_done >= 1);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn falls_back_to_brain_folders_without_a_database() {
+        let (base, roots) = temp_root("nodb");
+        let root = roots.antigravity[0].clone();
+        write_transcript(&root, "conv-a", &[user(0, "Hello there")], 0);
+        write_transcript(
+            &root,
+            "conv-child",
+            &[
+                json!({"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+                "status": "DONE", "created_at": "2026-11-30T23:00:00Z", "content": "x"}),
+            ],
+            0,
+        );
+        let board = build_board_from(
+            &roots,
+            SystemTime::now(),
+            &ProcessSnapshot::reliable_empty(),
+            true,
+        );
+        let ids: Vec<&str> = all(&board).iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["conv-a"]);
+        assert_eq!(all(&board)[0].status, Status::Running, "just written");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn scan_continues_after_appends() {
+        let (base, roots) = temp_root("append");
+        let root = roots.antigravity[0].clone();
+        let path = write_transcript(&root, "conv-a", &[user(0, "First")], 0);
+        let first = scan(&path).unwrap();
+        assert_eq!(first.requests, 0);
+        let mut more = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        use std::io::Write;
+        writeln!(more, "{}", planner(1, json!([]), Some("Answer"))).unwrap();
+        write!(more, "{{\"step_index\": 2, \"type\": \"GEN").unwrap();
+        drop(more);
+        let second = scan(&path).unwrap();
+        assert_eq!(second.requests, 1);
+        assert_eq!(second.request, "First");
+        assert_eq!(second.last_kind, "PLANNER_RESPONSE");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn workspace_uris_and_db_times_parse() {
+        assert_eq!(
+            workspace_dir("file:///Users/x/my%20repo").as_deref(),
+            Some("/Users/x/my repo")
+        );
+        assert_eq!(workspace_dir("[\"file:///a/b\"]").as_deref(), Some("/a/b"));
+        assert_eq!(workspace_dir(""), None);
+        assert!(db_time("2026-11-30 23:50:14.166579+00:00").is_some());
+        assert!(db_time("0001-01-01 00:00:00+00:00").is_none());
+    }
+}

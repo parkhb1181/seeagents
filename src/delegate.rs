@@ -458,11 +458,11 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
             cmd.arg(&prompt);
         }
         Target::Agy => {
-            cmd.args(["-p", "--output-format", "json"]);
+            cmd.args(["--output-format", "json"]);
             if let Some(id) = &resume {
                 cmd.args(["--conversation", id]);
             }
-            cmd.arg(&prompt);
+            cmd.arg(crate::sessions::agy_print_arg(&prompt));
         }
     }
 

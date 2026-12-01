@@ -185,7 +185,7 @@ export function normalizeLayout(input: Partial<LayoutState> | null | undefined):
   const raw = Array.isArray(input?.panes) ? input.panes : [];
   for (const p of raw) {
     if (!p || typeof p.id !== 'string' || !p.id) continue;
-    if (p.provider !== 'claude' && p.provider !== 'codex') continue;
+    if (p.provider !== 'claude' && p.provider !== 'codex' && p.provider !== 'antigravity') continue;
     if (indexOf(panes, p) >= 0) continue;
     if (panes.length >= MAX_PANES) break;
     panes.push(pick(p));

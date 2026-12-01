@@ -288,6 +288,7 @@ pub fn json_events(items: &[(u64, Value)]) -> Vec<ChatEvent> {
             offset: *offset,
             timestamp: record
                 .get("timestamp")
+                .or_else(|| record.get("created_at"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned(),
@@ -296,7 +297,11 @@ pub fn json_events(items: &[(u64, Value)]) -> Vec<ChatEvent> {
         };
         let record_type = record.get("type").and_then(Value::as_str).unwrap_or("");
         let payload = record.get("payload").filter(|p| p.is_object());
+        // Antigravity steps carry `step_index` and an uppercase `type`; Claude and
+        // Codex records never have that field.
+        let antigravity = record.get("step_index").is_some();
         match (record_type, payload) {
+            _ if antigravity => antigravity_record(&mut emit, record_type, record),
             ("response_item", Some(payload)) => {
                 match payload.get("type").and_then(Value::as_str).unwrap_or("") {
                     "message" => {
@@ -400,6 +405,123 @@ pub fn json_events(items: &[(u64, Value)]) -> Vec<ChatEvent> {
         }
     }
     events
+}
+
+/// Antigravity tool calls whose only effect is the app's own progress UI.
+pub const AGY_NOISE_TOOLS: [&str; 2] = ["update_focus", "update_steps"];
+
+/// Antigravity tool arguments are JSON-encoded strings (`{"Path": "\"/a/b\""}`):
+/// decode each value, keeping the raw string when it is not JSON.
+pub fn agy_args(args: Option<&Value>) -> serde_json::Map<String, Value> {
+    let Some(map) = args.and_then(Value::as_object) else {
+        return serde_json::Map::new();
+    };
+    map.iter()
+        .map(|(key, value)| {
+            let decoded = match value {
+                Value::String(raw) => serde_json::from_str::<Value>(raw)
+                    .unwrap_or_else(|_| Value::String(raw.clone())),
+                other => other.clone(),
+            };
+            (key.clone(), decoded)
+        })
+        .collect()
+}
+
+/// Questions of an `ask_question` call as plain text (question, then its options).
+pub fn agy_questions(args: &serde_json::Map<String, Value>) -> String {
+    let Some(Value::Array(questions)) = args.get("questions") else {
+        return String::new();
+    };
+    let mut lines = Vec::new();
+    for q in questions {
+        if let Some(text) = q.get("question").and_then(Value::as_str) {
+            lines.push(text.to_owned());
+        }
+        if let Some(Value::Array(options)) = q.get("options") {
+            lines.extend(
+                options
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|o| format!("- {o}")),
+            );
+        }
+    }
+    lines.join("\n")
+}
+
+/// Tool output without the "Created At: / Completed At:" header lines the app adds.
+pub fn agy_result_text(content: &str) -> String {
+    content
+        .lines()
+        .skip_while(|l| l.starts_with("Created At:") || l.starts_with("Completed At:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
+fn antigravity_record(emit: &mut Emitter, record_type: &str, record: &Value) {
+    let text = |key: &str| record.get(key).and_then(Value::as_str).unwrap_or("");
+    match record_type {
+        "USER_INPUT" => emit.add("user", text("content"), "", false),
+        "PLANNER_RESPONSE" => {
+            emit.add("assistant", text("content"), "", false);
+            for call in record
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let name = call.get("name").and_then(Value::as_str).unwrap_or("tool");
+                if AGY_NOISE_TOOLS.contains(&name) {
+                    continue;
+                }
+                let args = agy_args(call.get("args"));
+                let arg = |key: &str| args.get(key).map(display).unwrap_or_default();
+                emit.tool = name.to_owned();
+                match name {
+                    "run_command" => emit.add("command", &arg("CommandLine"), "", false),
+                    "write_file" => {
+                        let body = arg("Content")
+                            .lines()
+                            .map(|l| format!("+{l}"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        emit.add("diff", &body, &arg("Path"), false);
+                    }
+                    "edit_file" => {
+                        let body = arg("Target")
+                            .lines()
+                            .map(|l| format!("-{l}"))
+                            .chain(arg("Replacement").lines().map(|l| format!("+{l}")))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        emit.add("diff", &body, &arg("Path"), false);
+                    }
+                    // The question is what the person has to answer: show it as a message.
+                    "ask_question" => emit.add("assistant", &agy_questions(&args), "", false),
+                    _ => emit.add(TOOL_RUN, name, &arg("Path"), false),
+                }
+                emit.tool.clear();
+            }
+        }
+        "GENERIC" => {
+            let error = text("error");
+            let mut body = agy_result_text(text("content"));
+            if body.is_empty() {
+                body = error.to_owned();
+            }
+            // Progress-UI calls answer a bare "OK"; it says nothing on the card.
+            if body == "OK" {
+                return;
+            }
+            let failed = text("status") == "ERROR" || !error.is_empty();
+            emit.add("result", &body, "", failed);
+        }
+        "ERROR_MESSAGE" => emit.add("result", text("error"), "", true),
+        _ => {}
+    }
 }
 
 /// Events from a plain Codex stdout log (`user` / `codex` / `exec` marker lines).
@@ -745,6 +867,82 @@ pub(crate) mod tests {
         assert_eq!(events[1].text, "-before\n+after");
         assert_eq!(events[2].timestamp, "2033-05-18T03:31:00Z");
         assert_eq!(events[1].key(), "0:1");
+    }
+
+    #[test]
+    fn antigravity_steps_become_events() {
+        let rows = vec![
+            json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                "created_at": "2026-11-30T23:00:00Z", "content": "<USER_REQUEST>\nFix the header\n</USER_REQUEST>"}),
+            json!({"step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+                "created_at": "2026-11-30T23:00:01Z", "content": "The following is a <SYSTEM_MESSAGE> x"}),
+            json!({"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": "2026-11-30T23:00:02Z", "model": "m", "content": "Looking.",
+            "tool_calls": [
+                {"name": "update_focus", "args": {"focus": "\"Reading\""}},
+                {"name": "run_command", "args": {"CommandLine": "\"git status\"", "WaitMsBeforeAsync": "5000"}},
+                {"name": "read_file", "args": {"Path": "\"/w/app.js\""}},
+                {"name": "edit_file", "args": {"Path": "\"/w/app.js\"", "Target": "\"old\"", "Replacement": "\"new\""}},
+                {"name": "write_file", "args": {"Path": "\"/w/b.txt\"", "Content": "\"a\\nb\"", "Overwrite": "true"}},
+                {"name": "ask_question", "args": {"questions": "[{\"question\":\"Which?\",\"options\":[\"A\"]}]"}}
+            ]}),
+            json!({"step_index": 3, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+                "created_at": "2026-11-30T23:00:03Z", "content": "Created At: x\nCompleted At: y\nOK"}),
+            json!({"step_index": 4, "source": "MODEL", "type": "GENERIC", "status": "DONE",
+                "created_at": "2026-11-30T23:00:04Z", "content": "Created At: x\nCompleted At: y\nOn branch main"}),
+            json!({"step_index": 5, "source": "MODEL", "type": "GENERIC", "status": "ERROR",
+                "created_at": "2026-11-30T23:00:05Z", "error": "permission denied", "content": "Created At: x\n"}),
+            json!({"step_index": 6, "source": "SYSTEM", "type": "ERROR_MESSAGE", "status": "DONE",
+                "created_at": "2026-11-30T23:00:06Z", "error": "API error: timed out"}),
+        ];
+        let events = json_events(&records(&jsonl(&rows), 0));
+        let kinds: Vec<_> = events.iter().map(|e| (e.kind, e.tool.as_str())).collect();
+        assert_eq!(
+            kinds,
+            [
+                ("user", ""),
+                ("assistant", ""),
+                ("command", "run_command"),
+                ("tool", "read_file"),
+                ("diff", "edit_file"),
+                ("diff", "write_file"),
+                ("assistant", ""),
+                ("result", ""),
+                ("result", ""),
+                ("result", ""),
+            ]
+        );
+        assert_eq!(events[0].text, "Fix the header");
+        assert_eq!(events[0].timestamp, "2026-11-30T23:00:00Z");
+        assert_eq!(events[2].text, "git status");
+        assert_eq!(
+            (events[3].text.as_str(), events[3].file.as_str()),
+            ("read_file", "/w/app.js")
+        );
+        assert_eq!(
+            (events[4].text.as_str(), events[4].file.as_str()),
+            ("-old\n+new", "/w/app.js")
+        );
+        assert_eq!(events[5].text, "+a\n+b");
+        assert_eq!(events[6].text, "Which?\n- A");
+        assert_eq!(
+            (events[7].text.as_str(), events[7].failed),
+            ("On branch main", false)
+        );
+        assert_eq!(
+            (events[8].text.as_str(), events[8].failed),
+            ("permission denied", true)
+        );
+        assert_eq!(
+            (events[9].text.as_str(), events[9].failed),
+            ("API error: timed out", true)
+        );
+        let lines = feed(&events, 20);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.kind == "command" && l.text == "$ git status")
+        );
     }
 
     #[test]

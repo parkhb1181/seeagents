@@ -82,6 +82,26 @@ pub(crate) fn transcript(id: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// The working folder recorded in Claude session `id`'s transcript (the latest).
+pub fn transcript_cwd(id: &str) -> Option<PathBuf> {
+    let file = transcript(id)?;
+    let f = std::fs::File::open(file).ok()?;
+    let mut last = None;
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        if let Some(i) = line.find("\"cwd\":\"") {
+            let rest = &line[i + 7..];
+            if let Some(end) = rest.find('"') {
+                let dir = PathBuf::from(rest[..end].replace("\\\\", "\\"));
+                // A run that landed in `/` (no folder known) is never the answer.
+                if dir.parent().is_some() && dir.is_dir() {
+                    last = Some(dir);
+                }
+            }
+        }
+    }
+    last
+}
+
 /// Folders (project roots) session `id` worked in, most used first. Empty unless
 /// the session lives in a scratch workspace.
 pub fn claude_extra_dirs(id: &str, cwd: Option<&Path>) -> Vec<PathBuf> {

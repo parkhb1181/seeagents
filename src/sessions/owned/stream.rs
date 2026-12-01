@@ -371,7 +371,8 @@ async fn spawn(
         }
     }
     cmd.args(&args);
-    if let Some(dir) = cwd {
+    // Never the app's own folder (`/` when opened from Finder).
+    if let Some(dir) = cwd.map(Path::to_path_buf).or_else(dirs::home_dir) {
         cmd.current_dir(dir);
     }
     let name = match cli {

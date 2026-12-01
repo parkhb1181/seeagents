@@ -1971,7 +1971,15 @@ pub async fn send_prompt_to_session(
         if let Some(cli) = owned::stream::Cli::of(req.provider)
             && let (Some(bin), Some(resume_id)) = (find_cli_binary(bin_name), resume_id)
         {
-            let recorded = req.cwd.as_deref().map(Path::new);
+            // The page may only have a masked path (temp folders are redacted on the
+            // board): then the transcript says where the session lives. Never `/`.
+            let from_log = (req.provider == ProviderKind::Claude
+                && !req.cwd.as_deref().is_some_and(|c| Path::new(c).is_dir()))
+            .then(|| workdirs::transcript_cwd(resume_id))
+            .flatten();
+            let recorded = from_log
+                .as_deref()
+                .or_else(|| req.cwd.as_deref().map(Path::new));
             // A Claude app scratch workspace may be gone by now; the session can
             // only be resumed from its own folder, so bring the empty folder back.
             if let Some(dir) = recorded.filter(|d| workdirs::is_scratch(d) && !d.exists()) {

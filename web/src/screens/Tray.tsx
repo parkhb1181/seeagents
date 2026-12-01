@@ -5,7 +5,7 @@ import { Mark, QuotaBar, Skeleton, StatusDot, Wordmark } from '../components/ui'
 import { useT } from '../i18n';
 import { fmtDate, modelName, fmtPercent, fmtRelative, overallQuota, pickWindows, rankedAccounts } from '../lib/format';
 import { allSessions, byUrgency, countStatuses, expressionFor, folderOf, sessionKey } from '../lib/status';
-import { useData } from '../state/app';
+import { useData, useSettings } from '../state/app';
 
 /** The tray lives in its own small window; links target the named main window. */
 const MAIN_WINDOW = 'seeagents-main';
@@ -14,6 +14,7 @@ const MAIN_WINDOW = 'seeagents-main';
 export function Tray() {
   const { t, lang } = useT();
   const { board, dashboard } = useData();
+  const { settings } = useSettings();
   const [syncing, setSyncing] = useState(false);
   const data = dashboard.data;
   const sessions = allSessions(board.data);
@@ -123,7 +124,7 @@ export function Tray() {
                 return (
                   <li key={a.id}>
                     <span className="tray-acct">
-                      {modelName(a, data?.accounts ?? [])}
+                      {modelName(a, data?.accounts ?? [], settings.privacy.mask)}
                       {banked && <span className="muted small"> · {t('acct.banked', { n: a.banked_resets.length, when: fmtDate(banked, lang) })}</span>}
                     </span>
                     <QuotaBar label={t('acct.fiveShort')} remaining={five?.remaining_percent} />

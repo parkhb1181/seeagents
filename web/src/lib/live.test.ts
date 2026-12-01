@@ -13,6 +13,20 @@ describe('pending messages', () => {
     expect(sameMessage(`${'x'.repeat(200)}… [truncated]`, long)).toBe(true);
   });
 
+  it('match the masked transcript copy of a message holding a secret', () => {
+    const typed = 'use api_key=sk-live-1234567890abcdef for the deploy';
+    expect(sameMessage('use api_key=[REDACTED] for the deploy', typed)).toBe(true);
+    // Shell output in front, a secret at the very end, a clipped copy, image paths after.
+    expect(sameMessage('$ env\nok\n\nuse api_key=[REDACTED] for the deploy', typed)).toBe(true);
+    expect(sameMessage('token: [REDACTED]', 'token: abc123')).toBe(true);
+    expect(sameMessage('use api_key=[REDACTED] for th\n…', typed)).toBe(true);
+    expect(sameMessage('token: [REDACTED] now\n\n[Image: /tmp/a.png]', 'token: abc123 now')).toBe(true);
+    // Different text around the masked spot is another message.
+    expect(sameMessage('use api_key=[REDACTED] for the review', typed)).toBe(false);
+    expect(sameMessage('token: [REDACTED]', 'password: hunter2')).toBe(false);
+    expect(sameMessage('[REDACTED] hi', 'hello')).toBe(false);
+  });
+
   it('stay until the transcript shows one more copy than when sent', () => {
     let list: Pending[] = [];
     list = addPending(list, { ...base, id: 1, text: 'continue' }, ['continue']);
@@ -98,6 +112,15 @@ describe('live reply', () => {
     // Older pages loaded in front keep the same place.
     expect(sinceIndex([{ key: 'old' }, ...blocks], 'b')).toBe(3);
     expect(sinceIndex(blocks, 'gone')).toBe(-1);
+  });
+
+  it('keeps streaming consecutive replies which share a long prefix before a path', () => {
+    const previous = '수정할 파일은 /alpha';
+    const current = '수정할 파일은 /beta';
+    const turn = [{ kind: 'user', text: 'q' }, { kind: 'say', text: previous }];
+    expect(caughtUp(current, turn, false, { since: 2, previous })).toBe(false);
+    expect(caughtUp(current, turn, false, { since: 1, previous })).toBe(false);
+    expect(caughtUp(current, [...turn, { kind: 'say', text: current }], false, { since: 1, previous })).toBe(true);
   });
 
   it('reveals bursts quickly and small deltas evenly', () => {

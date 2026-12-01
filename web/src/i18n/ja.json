@@ -30,10 +30,6 @@
     "search": "セッション検索",
     "empty": "セッションなし",
     "noMatch": "「{q}」の結果なし",
-    "groupNeeds": "入力待ち",
-    "groupRunning": "実行中",
-    "groupAttention": "要確認",
-    "groupDone": "完了",
     "untitled": "無題",
     "paneBadge": "ペイン {n}",
     "rowMenu": "{title} のメニュー",
@@ -64,7 +60,8 @@
     "agent": "エージェント",
     "moreAgents": "ほか {n} 件のエージェント",
     "openWindow": "新しいウィンドウで開く",
-    "splitBelow": "{title} — 下に分割して開く"
+    "splitBelow": "{title} — 下に分割して開く",
+    "moreAgents_one": "ほか 1 件のエージェント"
   },
   "pane": {
     "label": "ペイン {n}",
@@ -74,7 +71,8 @@
     "changes": "ファイル変更のみ",
     "goWindow": "ウィンドウへ移動",
     "close": "ペイン {n} を閉じる",
-    "resize": "ペイン {a} と {b} の幅を調整（ドラッグ・矢印キー、ダブルクリックで均等）",
+    "resize": "ペイン {a} と {b} のサイズを調整（ドラッグ・矢印キー、ダブルクリックで均等に分割）",
+    "phoneTranscriptUnavailable": "Antigravity の会話履歴はデスクトップで確認できます。",
     "missingTitle": "一覧にないセッション",
     "missingBody": "終了後の時間経過またはログ移動 · 別のセッションを選択",
     "portTitle": "{command} が {url} で動作中：開く",
@@ -97,7 +95,6 @@
     "noChanges": "ファイル変更なし",
     "empty": "記録なし",
     "following": "リアルタイム追従中",
-    "newActivity": "新しい記録",
     "showMore": "もっと見る",
     "showLess": "折りたたむ",
     "openLink": "開く",
@@ -118,7 +115,8 @@
     "command": "コマンド",
     "result": "結果",
     "diff": "編集",
-    "error": "エラー"
+    "error": "エラー",
+    "tool": "ツール呼び出し"
   },
   "dock": {
     "label": "サブエージェント",
@@ -136,11 +134,7 @@
     "done": "完了 {n}",
     "allDone": "すべて完了",
     "collapse": "折りたたむ",
-    "expand": "展開",
-    "onlyRunning": "実行中のみ",
-    "none": "サブエージェントなし",
-    "hiddenDone": "+ 完了 {n} 個を非表示",
-    "hiddenDone_one": "+ 完了 1 個を非表示"
+    "expand": "展開"
   },
   "composer": {
     "label": "{title} への入力",
@@ -150,19 +144,19 @@
     "send": "送信",
     "stop": "停止",
     "new": "このフォルダーで新規セッション",
-    "newHint": "最初のメッセージ入力後 + → このフォルダーで新規セッション",
+    "newHint": "最初のメッセージを入力して送信すると、新しいセッションが始まります。",
+    "manualPaste": "対象の会話にコピーしたメッセージを貼り付けてください。",
     "newStarted": "新規セッション開始",
-    "sent": "送信完了",
     "queued": "キューに追加 · 現在の処理後に実行",
     "sendError": "送信失敗: {msg}",
     "stopped": "停止済み",
     "notRunning": "実行中の処理なし",
     "needsTitle": "入力待ち",
-    "needsHelp": "許可リクエストへの応答は該当ウィンドウでのみ可能",
+    "needsHelp": "許可リクエストが一覧にあればここで、なければ元のウィンドウで回答してください。",
     "needsOwnedHelp": "SeeAgents でここから答えられる応答を待っています",
     "goWindow": "ウィンドウへ移動",
     "liveQueued": "実行中の Codex の会話に追加",
-    "livePasted": "{app} に送信",
+    "livePasted": "{app}に送信",
     "appTerminal": "ターミナル",
     "appDesktop": "デスクトップアプリ",
     "appOther": "別のウィンドウ",
@@ -207,16 +201,17 @@
     "fork": "新しい分岐",
     "forkOff": "通常どおり送る",
     "takeoverNote": "{app} で開いている会話です。送信するとこの会話を SeeAgents に持ってきて（コピー）続けます。ウィンドウは開きません。",
-    "toAppNote": "{app} のウィンドウに貼り付けて送ります。そのウィンドウが一瞬前に出ます。",
-    "sendToApp": "代わりに {app} のウィンドウへ送る",
+    "toAppNote": "{app}に貼り付けて送ります。そのウィンドウが一瞬前に出ます。",
+    "sendToApp": "代わりに{app}へ送信",
     "takeoverBack": "SeeAgents に持ってくる",
     "broughtOver": "SeeAgents に持ってきて送信しました",
     "queueSend": "キューに追加",
     "plus": "追加",
     "plusCommands": "コマンド",
     "plusShell": "シェルコマンドを実行",
-    "plusModel": "モデルと effort",
-    "plusFork": "次のメッセージを新しい分岐で送る"
+    "plusModel": "モデルと推論の強度",
+    "plusFork": "次のメッセージを新しい分岐で送る",
+    "imageUnreadable": "この画像を読み込めませんでした。"
   },
   "acct": {
     "title": "アカウントと上限",
@@ -238,7 +233,7 @@
     "resetIn": "リセットまで {time} · {when}",
     "resetSoon": "まもなくリセット",
     "noReset": "リセット時刻不明",
-    "banked": "バンクリセット {n} 個 · {when} 失効",
+    "banked": "バンクリセット {n} 個 · 最も早い失効 {when}",
     "banked_one": "バンクリセット 1 個 · {when} 失効",
     "noBanked": "バンクリセットなし",
     "disabled": "一時停止",
@@ -254,7 +249,7 @@
     "tlBanked": "{name} バンクリセット失効",
     "tlRenewal": "{name} 支払い更新",
     "tlPromo": "{name} プロモーション終了",
-    "atRisk": "失効リスク",
+    "atRisk": "要確認",
     "news": "リセット情報",
     "forecast": "24 時間以内の Codex リセット確率",
     "newsEmpty": "コミュニティの兆候・公式情報の表示欄",
@@ -296,7 +291,7 @@
     "readsTitle": "SeeAgents が読み取るもの",
     "reads1": "このコンピューターのセッションログ · 読み取り専用",
     "reads2": "各サービスの公式使用状況ページ · 上限の取得用",
-    "reads3": "それ以外の送信なし · 会話・トークン・ログイン情報はこのコンピューター内のみ"
+    "reads3": "会話・トークン・ログイン情報はこのコンピューターに保存 · 外部通知をオンにすると、セッション名が指定した通知先に送信されます"
   },
   "state": {
     "emptyTitle": "実行中のエージェントなし",
@@ -363,7 +358,7 @@
     "claudeRoots": "追加の Claude ログフォルダー",
     "claudeRootsDesc": "既定以外の追加フォルダー · カンマ区切り",
     "codexRoots": "追加の Codex ログフォルダー",
-    "codexRootsDesc": "CODEX_HOME は自動で含む · カンマ区切り",
+    "codexRootsDesc": "追加の Codex ホームフォルダーをカンマで区切って入力してください。",
     "claudePath": "claude 実行ファイル",
     "codexPath": "codex 実行ファイル",
     "pathDesc": "空欄で自動検出",
@@ -393,13 +388,13 @@
     "nBank": "バンクリセット失効間近",
     "nBankDesc": "失効の 24 時間前",
     "quiet": "おやすみ時間",
-    "quietDesc": "この時間帯の通知は無音で保留",
+    "quietDesc": "この時間帯はセッションのデスクトップ通知を表示しません(後から表示されません)",
     "quietHours": "開始 – 終了",
     "quietStart": "おやすみ時間の開始時刻",
     "quietEnd": "おやすみ時間の終了時刻",
     "privacy": "プライバシー",
-    "privacyDesc": "すべてのデータはこのコンピューター内のみ",
-    "privacyNote": "会話の記録: 読み取り専用、外部送信なし · 上限の取得: 各サービスの公式 API のみ",
+    "privacyDesc": "データはこのコンピューターに保存 · 外部通知はオンにした場合のみ送信",
+    "privacyNote": "会話の記録: 読み取り専用、このコンピューターに保存(外部通知をオンにすると、セッション名のみ指定した通知先に送信) · 上限の取得: 各サービスの公式 API のみ",
     "mask": "画面を隠すモード",
     "maskDesc": "メールアドレスを隠す · 会話をぼかす（スクリーンショット用）",
     "redact": "秘密の値を自動で隠す",
@@ -421,7 +416,7 @@
     "updates": "アップデート",
     "updatesDesc": "新バージョンの受け取り方",
     "autoUpdate": "自動アップデート",
-    "autoUpdateDesc": "新バージョンを事前ダウンロード · 次回起動時に適用",
+    "autoUpdateDesc": "新しいバージョンを事前にダウンロードします。デスクトップのトレイメニューから更新用の再起動を選ぶとインストールされます。",
     "channel": "チャンネル",
     "stable": "安定版",
     "preview": "プレビュー",
@@ -437,7 +432,7 @@
     "credits": "クレジット",
     "creditsDesc": "nocap (MIT) · agent-board ベース",
     "diagnostics": "診断情報を書き出す",
-    "diagnosticsDesc": "会話内容は除外 · 設定とエラー記録のみ",
+    "diagnosticsDesc": "アプリのバージョン、表示設定、最後の設定保存が失敗したかどうかを含みます。",
     "export": "書き出す",
     "delegate": "他のモデルへの自動委任",
     "delegateDesc": "Claude Code と Codex がレビューや独立した作業を互いに自動で任せます（短い回答のみ返り、残り枠が多い方を選択）",
@@ -480,7 +475,7 @@
     "relayOn": "中継に接続済み",
     "relayConnecting": "中継に接続中",
     "relay": "中継サーバーのアドレス",
-    "relayDesc": "外出先からつなぐには中継サーバーのアドレス(https)を入力します。中継は暗号文を渡すだけです。空なら同じ Wi-Fi のみ。",
+    "relayDesc": "外出先からつなぐには中継サーバーのアドレス(https)を入力します。中継は暗号文を渡すだけです。空の場合は、下の同じ Wi-Fi での接続を許可したときのみ接続できます。",
     "lanHttp": "同じ Wi-Fi での接続を許可(暗号化されない HTTP)",
     "lanHttpDesc": "スマホ用アプリがローカルネットワーク上で暗号化されない HTTP で届くため、同じネットワークの誰かが書き換えてペアリングを乗っ取れます。信頼できるネットワークでのみオンにしてください。中継サーバー(https)の方が安全です。",
     "approvals": "スマホで権限リクエストに答える",
@@ -494,7 +489,14 @@
     "external": "ほかにも通知",
     "externalDesc": "上で選んだ種類の通知を ntfy トピックや Webhook にも送ります。セッション名がこのコンピューターの外に出るので、他人に知られないトピックを使ってください。https のみ。",
     "externalOff": "オフ",
-    "externalUrl": "アドレス"
+    "externalUrl": "アドレス",
+    "errors": {
+      "lanOff": "中継サーバーを設定するか、信頼できる Wi-Fi で同じ Wi-Fi での接続を許可してください。",
+      "noLan": "このコンピューターのローカルネットワークのアドレスを使えません。Wi-Fi 接続を確認するか、中継サーバーを設定してください。",
+      "tooMany": "ペアリングできるスマートフォンの上限に達しました。使っていない端末を一覧から削除してから、もう一度お試しください。",
+      "badRelay": "中継サーバーのアドレスが正しくありません。https のアドレスを入力してください。",
+      "expired": "QR の有効期限が切れました。新しい QR を作成してください。"
+    }
   },
   "phoneApp": {
     "pairing": "スマホを接続中",
@@ -502,7 +504,7 @@
     "pairFailed": "接続できませんでした",
     "pairFailedBody": "{msg} · コンピューターで新しい QR を表示して、もう一度読み取ってください。",
     "unpaired": "このスマホはまだ接続されていません",
-    "unpairedBody": "コンピューターの SeeAgents で 設定 → スマホ接続 → QR を表示 を開き、このスマホのカメラで読み取ってください。",
+    "unpairedBody": "コンピューターの SeeAgents で 設定 → スマートフォン → QR を表示 を開き、このスマートフォンのカメラで読み取ってください。",
     "noticeBody": "エージェントが待っているか、作業を終えました。",
     "revoked": "このスマホはコンピューター側で接続解除されました。",
     "forget": "もう一度接続",
@@ -578,7 +580,8 @@
       "onceAt": "1回、{at}",
       "dailyAt": "毎日 {time}",
       "weeklyAt": "{days} {time}",
-      "everyHours": "{n}時間ごと"
+      "everyHours": "{n}時間ごと",
+      "everyHours_one": "1時間ごと"
     },
     "day": {
       "mon": "月",
@@ -605,11 +608,11 @@
     "time": "時刻",
     "hours": "何時間ごと",
     "model": "モデル",
-    "effort": "エフォート",
+    "effort": "推論の強度",
     "defaultModel": "既定",
     "agentLabel": "エージェント",
     "err": {
-      "prompt": "プロンプトを入力してください。",
+      "prompt": "プロンプトを 1〜20,000 文字で入力してください。",
       "name": "名前が長すぎます。",
       "folder": "このコンピューターにないフォルダーです。",
       "time": "時刻を選んでください。",
@@ -639,7 +642,8 @@
       "failed": "失敗",
       "done": "完了"
     },
-    "toggle": "離席中の通知 {n}件"
+    "toggle": "離席中の通知 {n}件",
+    "toggle_one": "離席中の通知 1件"
   },
   "review": {
     "title": "変更をレビュー",
@@ -661,7 +665,9 @@
       "deleted": "削除",
       "modified": "変更",
       "renamed": "名前変更"
-    }
+    },
+    "summary_one": "1ファイル変更",
+    "sendNotes_one": "メモ1件を入力欄に入れる"
   },
   "limit": {
     "stopped": "使用上限で止まりました。",
@@ -691,7 +697,12 @@
     "push": "プッシュ",
     "pushed": "プッシュしました。",
     "openPr": "プッシュして PR を開く",
-    "prOpened": "PR を開きました：{url}"
+    "prOpened": "PR を開きました：{url}",
+    "prState": {
+      "open": "オープン",
+      "merged": "マージ済み",
+      "closed": "クローズ済み"
+    }
   },
   "usage": {
     "title": "使用量",
@@ -699,7 +710,7 @@
     "days": "{n}日",
     "tokens": "トークン",
     "cost": "API 換算コスト",
-    "unpriced": "Codex モデルは対象外",
+    "unpriced": "単価が未登録のモデルは費用の試算対象外です",
     "costNote": "このコンピューターの記録から数えます。コストは同じトークンを Anthropic API 定価で使った場合の金額で、サブスクリプションの請求とは異なります。",
     "perDay": "日別トークン",
     "byModel": "モデル",
@@ -724,8 +735,8 @@
     "apkLink": "Android APKを直接ダウンロード",
     "step3": "3. 通知をオンにする",
     "step3Body": "アプリで「通知をオン」を押すと、エージェントが待っているときや終わったときにスマホへ知らせます。",
-    "phones": "接続中のスマホ",
-    "noPhones": "接続中のスマホはまだありません。",
+    "phones": "ペアリング済みのスマートフォン",
+    "noPhones": "ペアリング済みのスマートフォンはまだありません。",
     "more": "通知・中継サーバーなどの詳細設定 →"
   },
   "act": {
@@ -779,6 +790,7 @@
     "setAuto": "待機中の会話を自動要約",
     "setAutoDesc": "直接実行する Claude・Codex セッションが長く待機しコンテキストが大きいとき · Antigravity は対象外",
     "setMinutes": "自動要約までの待機時間(分)",
-    "setTokens": "自動要約する最小コンテキスト(トークン、100000以上)"
+    "setTokens": "自動要約する最小コンテキスト(トークン、100000以上)",
+    "notCompacted": "今は要約できません。進行中の処理が終わってから、もう一度お試しください。"
   }
 }

@@ -40,3 +40,16 @@ describe('formatters', () => {
     expect(fmtTime('2026-01-01T10:05:00Z', 'en', '24h')).toMatch(/\d{2}:05/);
   });
 });
+
+describe('protected account labels', () => {
+  it('masks the distinguishing address and fallback label', () => {
+    const address = ['privateuser', 'example.test'].join('@');
+    const a = acct('1', 'codex', address);
+    const b = acct('2', 'codex', null);
+    const display = modelName(a, [a, b], true);
+    expect(display).toContain('p•••');
+    expect(display).not.toContain(address);
+    const fallback = { ...b, provider_name: '', label: address };
+    expect(modelName(fallback, [fallback], true)).not.toContain(address);
+  });
+});

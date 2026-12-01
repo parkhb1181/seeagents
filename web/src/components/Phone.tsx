@@ -380,20 +380,26 @@ export function QuestionForm({
 const NOTICES = 'seeagents:notices';
 const SEEN = 'seeagents.noticesSeen';
 
+/** A restarted desktop numbers notices from zero again. */
+export async function unreadNotices(seen: number, load = api.getNotices) {
+  const page = await load(seen);
+  return page.last < seen ? { reset: true, page: await load(0) } : { reset: false, page };
+}
+
 /** Missed notifications on the phone: what happened since the user last looked. */
 export function NoticesBar({ onOpen }: { onOpen: (ref: PaneRef) => void }) {
   const { t, lang } = useT();
   const [list, setList] = useState<Notice[]>([]);
   const [last, setLast] = useState(0);
   const [open, setOpen] = useState(false);
+  const requestId = useRef(0);
   useEffect(() => {
-    let live = true;
     const load = () => {
+      const request = ++requestId.current;
       const seen = Number(localStorage.getItem(SEEN) ?? '0') || 0;
-      api.getNotices(seen).then((page) => {
-        if (!live) return;
-        // The desktop restarted (its numbers start over): show everything it has.
-        if (page.last < seen) localStorage.setItem(SEEN, '0');
+      unreadNotices(seen).then(({ page, reset }) => {
+        if (request !== requestId.current) return;
+        if (reset) localStorage.setItem(SEEN, '0');
         setList(page.notices.slice(-10).reverse());
         setLast(page.last);
       }, () => {});
@@ -401,13 +407,14 @@ export function NoticesBar({ onOpen }: { onOpen: (ref: PaneRef) => void }) {
     load();
     window.addEventListener(NOTICES, load);
     return () => {
-      live = false;
+      requestId.current++;
       window.removeEventListener(NOTICES, load);
     };
   }, []);
   if (list.length === 0) return null;
   const fmt = dateFormat(lang, { hour: '2-digit', minute: '2-digit' });
   const clear = () => {
+    requestId.current++;
     localStorage.setItem(SEEN, String(last));
     setList([]);
   };

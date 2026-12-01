@@ -49,10 +49,17 @@ export class ApiError extends Error {
   constructor(
     public status: number,
     message: string,
+    public field?: string,
   ) {
     super(message);
     this.name = 'ApiError';
   }
+}
+
+function responseError(status: number, body: unknown): ApiError {
+  const err = body as { error?: unknown; field?: unknown } | null | undefined;
+  return new ApiError(status, typeof err?.error === 'string' ? err.error : `HTTP ${status}`,
+    typeof err?.field === 'string' ? err.field : undefined);
 }
 
 export const PAGE_SIZE = 400;
@@ -64,6 +71,11 @@ interface Remembered {
   value: unknown;
 }
 const remembered = new Lru<string, Remembered>(32);
+
+/** Drop every remembered answer, so the next read neither revalidates nor reuses one. */
+export function forgetRemembered(): void {
+  remembered.clear();
+}
 
 /** The parsed body of `text`, or the remembered object when the bytes did not change. */
 function reuse(path: string, text: string, etag: string | null, parse: () => unknown): unknown {
@@ -77,7 +89,7 @@ function reuse(path: string, text: string, etag: string | null, parse: () => unk
   return value;
 }
 
-async function request<T>(path: string, init: { method?: string; body?: unknown; remember?: boolean } = {}): Promise<T> {
+async function request<T>(path: string, init: { method?: string; body?: unknown; remember?: boolean; signal?: AbortSignal } = {}): Promise<T> {
   const method = init.method ?? 'GET';
   const remember = init.remember === true && method === 'GET';
   if (MOCK) {
@@ -88,8 +100,8 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
   if (phoneMode()) {
     // On a paired phone: sealed and sent to the desktop (LAN or relay).
     try {
-      const { status, body } = await phoneRequest(method, path, init.body);
-      if (status >= 400) throw new ApiError(status, (body as { error?: string } | null)?.error ?? `HTTP ${status}`);
+      const { status, body } = await phoneRequest(method, path, init.body, init.signal);
+      if (status >= 400) throw responseError(status, body);
       return (remember ? reuse(path, JSON.stringify(body), null, () => body) : body) as T;
     } catch (e) {
       if (e instanceof ApiError) throw e;
@@ -112,6 +124,7 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
     res = await fetch(path, {
       method,
       headers,
+      signal: init.signal,
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
       // Remembered answers are revalidated by hand, never served from the HTTP cache.
       ...(remember ? { cache: 'no-store' as RequestCache } : {}),
@@ -128,10 +141,7 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
       return undefined;
     }
   };
-  if (!res.ok) {
-    const msg = (parse() as { error?: string } | undefined)?.error ?? `HTTP ${res.status}`;
-    throw new ApiError(res.status, msg);
-  }
+  if (!res.ok) throw responseError(res.status, parse());
   return (remember ? reuse(path, text, res.headers.get('ETag'), parse) : parse()) as T;
 }
 
@@ -183,7 +193,7 @@ let eventsRouteMissing = false;
 
 export const api = {
   // ── workspace ──
-  getBoard: () => request<BoardSnapshot>('/api/board'),
+  getBoard: (signal?: AbortSignal) => request<BoardSnapshot>('/api/board', { signal }),
   /** Past sessions of any age, newest first, matching every word of `q`. */
   getHistory: (q: string, limit = 60) => request<HistoryPage>(`/api/history?q=${enc(q)}&limit=${limit}`),
   // ── library: search, artifacts, skills and plugins, schedules ──
@@ -215,26 +225,27 @@ export const api = {
   deleteSchedule: (id: string) => request<{ ok: boolean }>(`/api/schedules/${enc(id)}`, { method: 'DELETE' }),
   setScheduleEnabled: (id: string, enabled: boolean) => post<Schedule>(`/api/schedules/${enc(id)}/enabled`, { enabled }),
   runSchedule: (id: string) => post<Schedule>(`/api/schedules/${enc(id)}/run`),
-  getSubagent: (provider: BoardProvider, id: string, agentId: string) =>
-    request<SubagentDetail>(`/api/sessions/${enc(provider)}/${enc(id)}/subagents/${enc(agentId)}`),
+  getSubagent: (provider: BoardProvider, id: string, agentId: string, signal?: AbortSignal) =>
+    request<SubagentDetail>(`/api/sessions/${enc(provider)}/${enc(id)}/subagents/${enc(agentId)}`, { signal }),
   /**
    * Newest page of events, or the page before `before` (a ChatEvent offset).
    * Falls back to the legacy message-only detail route when the paged route does not exist.
    */
-  async getSessionEvents(provider: BoardProvider, id: string, before?: number): Promise<SessionEvents> {
+  async getSessionEvents(provider: BoardProvider, id: string, before?: number, signal?: AbortSignal): Promise<SessionEvents> {
     const base = `/api/sessions/${enc(provider)}/${enc(id)}`;
     let missing: ApiError | null = null;
-    if (!eventsRouteMissing) {
+    if (!eventsRouteMissing || phoneMode()) {
       try {
         const q = before === undefined ? '' : `&before=${before}`;
-        return await request<SessionEvents>(`${base}/events?limit=${PAGE_SIZE}${q}`, { remember: before === undefined });
+        return await request<SessionEvents>(`${base}/events?limit=${PAGE_SIZE}${q}`, { remember: before === undefined, signal });
       } catch (e) {
-        if (!(e instanceof ApiError) || (e.status !== 404 && e.status !== 405)) throw e;
+        // Phones are allowed to read the events route, but not legacy detail.
+        if (phoneMode() || !(e instanceof ApiError) || (e.status !== 404 && e.status !== 405)) throw e;
         missing = e;
       }
     }
     if (before !== undefined) return { events: [], has_older: false, partial: true };
-    const detail = await request<SessionDetail>(base);
+    const detail = await request<SessionDetail>(base, { signal });
     // The session exists but the paged route answered 404: the route itself is missing.
     if (missing) eventsRouteMissing = true;
     return {
@@ -304,7 +315,7 @@ export const api = {
   getMeta: () => request<Meta>('/api/meta'),
 
   // ── accounts ──
-  getDashboard: (lang: Lang) => request<DashboardResponse>(`/api/dashboard?lang=${enc(lang)}`),
+  getDashboard: (lang: Lang, signal?: AbortSignal) => request<DashboardResponse>(`/api/dashboard?lang=${enc(lang)}`, { signal }),
   refreshAll: (lang: Lang) => post<DashboardResponse>(`/api/refresh?lang=${enc(lang)}`),
   refreshOne: (id: string, lang: Lang) =>
     post<DashboardResponse>(`/api/accounts/${enc(id)}/refresh?lang=${enc(lang)}`),

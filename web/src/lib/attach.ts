@@ -1,7 +1,8 @@
 /** Images attached to a message: shrunk in the browser, then saved on the computer. */
 
-/** Through the relay a request is at most 256 KiB, base64 included. */
-export const PHONE_MAX_BYTES = 170 * 1024;
+// Both the data URL and the sealed RPC are base64-encoded. Reserve 1 KiB of the
+// 256 KiB wire limit for the two JSON wrappers, the nonce and the secretbox tag.
+export const PHONE_MAX_BYTES = Math.floor((256 * 1024 - 1024) * 9 / 16);
 const MAX_SIDE = 1920;
 
 function readAsDataUrl(blob: Blob): Promise<string> {
@@ -40,15 +41,17 @@ export async function imageForUpload(file: Blob, maxBytes: number): Promise<stri
       canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
       canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
       const ctx = canvas.getContext('2d');
-      if (!ctx) return original;
+      if (!ctx) throw new Error('Cannot resize image');
       ctx.fillStyle = '#fff'; // transparent PNGs on white, not black
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
       const data = canvas.toDataURL('image/jpeg', quality);
       // base64 is 4/3 of the bytes.
-      if ((data.length - data.indexOf(',') - 1) * 0.75 <= maxBytes || side <= 480) return data;
+      if (!data.startsWith('data:image/jpeg;base64,')) throw new Error('Cannot encode image');
+      if ((data.length - data.indexOf(',') - 1) * 0.75 <= maxBytes) return data;
+      if (side === 1) throw new Error('Image exceeds the upload limit');
       if (quality > 0.55) quality -= 0.15;
-      else side = Math.round(side * 0.75);
+      else side = Math.max(1, Math.floor(side * 0.75));
     }
   } finally {
     URL.revokeObjectURL(url);

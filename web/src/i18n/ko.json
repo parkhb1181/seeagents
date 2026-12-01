@@ -30,10 +30,6 @@
     "search": "세션 검색",
     "empty": "세션 없음",
     "noMatch": "“{q}” 결과 없음",
-    "groupNeeds": "응답 필요",
-    "groupRunning": "작업 중",
-    "groupAttention": "확인 필요",
-    "groupDone": "완료",
     "untitled": "제목 없음",
     "paneBadge": "칸 {n}",
     "rowMenu": "{title} 메뉴",
@@ -64,7 +60,8 @@
     "agent": "에이전트",
     "moreAgents": "에이전트 {n}개 더",
     "openWindow": "새 창에서 열기",
-    "splitBelow": "{title} — 아래에 분할로 열기"
+    "splitBelow": "{title} — 아래에 분할로 열기",
+    "moreAgents_one": "에이전트 1개 더"
   },
   "pane": {
     "label": "칸 {n}",
@@ -74,7 +71,8 @@
     "changes": "파일 변경만",
     "goWindow": "창으로 이동",
     "close": "칸 {n} 닫기",
-    "resize": "칸 {a}와 {b} 너비 조절 (끌기·화살표 키, 두 번 클릭하면 같은 너비)",
+    "resize": "칸 {a}와 {b} 크기 조절 (끌기·화살표 키, 두 번 클릭하면 균등 분할)",
+    "phoneTranscriptUnavailable": "Antigravity 대화 기록은 데스크톱에서 확인할 수 있습니다.",
     "missingTitle": "목록에 없는 세션",
     "missingBody": "종료 후 시간 경과 또는 기록 파일 이동 · 다른 세션 선택",
     "portTitle": "{command}이(가) {url}에서 실행 중: 열기",
@@ -97,7 +95,6 @@
     "noChanges": "파일 변경 없음",
     "empty": "기록 없음",
     "following": "실시간 추적 중",
-    "newActivity": "새 기록",
     "showMore": "더 보기",
     "showLess": "접기",
     "openLink": "열기",
@@ -118,7 +115,8 @@
     "command": "명령",
     "result": "결과",
     "diff": "수정",
-    "error": "오류"
+    "error": "오류",
+    "tool": "도구 호출"
   },
   "dock": {
     "label": "하위 에이전트",
@@ -136,11 +134,7 @@
     "done": "완료 {n}",
     "allDone": "모두 완료",
     "collapse": "접기",
-    "expand": "펼치기",
-    "onlyRunning": "작업 중만",
-    "none": "하위 에이전트 없음",
-    "hiddenDone": "+ 완료 {n}개 숨김",
-    "hiddenDone_one": "+ 완료 1개 숨김"
+    "expand": "펼치기"
   },
   "composer": {
     "label": "{title} 입력",
@@ -150,19 +144,19 @@
     "send": "전송",
     "stop": "중지",
     "new": "이 폴더에서 새 세션",
-    "newHint": "첫 메시지 입력 후 + → 이 폴더에서 새 세션",
+    "newHint": "첫 메시지를 입력하고 전송하면 새 세션을 시작합니다.",
+    "manualPaste": "해당 대화에 복사된 메시지를 붙여넣어 주세요.",
     "newStarted": "새 세션 시작됨",
-    "sent": "전송 완료",
     "queued": "대기열 추가 · 현재 작업 후 실행",
     "sendError": "전송 실패: {msg}",
     "stopped": "중지됨",
     "notRunning": "실행 중 작업 없음",
     "needsTitle": "입력 대기",
-    "needsHelp": "권한 요청 응답은 해당 창에서만 가능",
+    "needsHelp": "승인 목록에 요청이 있으면 여기서 답하세요. 목록에 없으면 원래 창에서 답하세요.",
     "needsOwnedHelp": "SeeAgents에서 답할 요청을 기다리는 중입니다",
     "goWindow": "창으로 이동",
     "liveQueued": "실행 중인 Codex 대화에 넣음",
-    "livePasted": "{app} 창에 보냄",
+    "livePasted": "{app}에 보냄",
     "appTerminal": "터미널",
     "appDesktop": "데스크톱 앱",
     "appOther": "다른 창",
@@ -207,16 +201,17 @@
     "fork": "새 갈래",
     "forkOff": "평소처럼 보내기",
     "takeoverNote": "{app}에서 열려 있는 대화입니다. 보내면 SeeAgents로 가져와(복사본) 이어서 씁니다. 창은 뜨지 않습니다.",
-    "toAppNote": "{app} 창에 직접 붙여넣어 보냅니다. 그 창이 잠깐 앞으로 나옵니다.",
-    "sendToApp": "대신 {app} 창에 보내기",
+    "toAppNote": "{app}에 직접 붙여넣어 보냅니다. 그 창이 잠깐 앞으로 나옵니다.",
+    "sendToApp": "대신 {app}에 보내기",
     "takeoverBack": "SeeAgents로 가져오기",
     "broughtOver": "SeeAgents로 가져와 이어서 보냈습니다",
     "queueSend": "대기열에 추가",
     "plus": "추가",
     "plusCommands": "명령",
     "plusShell": "셸 명령 실행",
-    "plusModel": "모델과 effort",
-    "plusFork": "다음 메시지를 새 갈래로 보내기"
+    "plusModel": "모델과 추론 강도",
+    "plusFork": "다음 메시지를 새 갈래로 보내기",
+    "imageUnreadable": "이 이미지를 읽을 수 없습니다."
   },
   "acct": {
     "title": "계정과 한도",
@@ -238,7 +233,7 @@
     "resetIn": "리셋 {time} 뒤 · {when}",
     "resetSoon": "곧 리셋",
     "noReset": "리셋 시각 알 수 없음",
-    "banked": "뱅크 리셋 {n}개 · {when} 만료",
+    "banked": "뱅크 리셋 {n}개 · 가장 빠른 만료 {when}",
     "banked_one": "뱅크 리셋 1개 · {when} 만료",
     "noBanked": "뱅크 리셋 없음",
     "disabled": "일시 중지",
@@ -254,7 +249,7 @@
     "tlBanked": "{name} 뱅크 리셋 만료",
     "tlRenewal": "{name} 결제 갱신",
     "tlPromo": "{name} 프로모션 종료",
-    "atRisk": "소멸 위험",
+    "atRisk": "확인 필요",
     "news": "리셋 소식",
     "forecast": "24시간 안에 Codex가 리셋될 확률",
     "newsEmpty": "커뮤니티 신호·공식 소식 표시 영역",
@@ -296,7 +291,7 @@
     "readsTitle": "SeeAgents가 읽는 것",
     "reads1": "이 컴퓨터의 세션 기록 · 읽기 전용",
     "reads2": "각 서비스 공식 사용량 페이지 · 한도 조회용",
-    "reads3": "그 외 전송 없음 · 대화·토큰·로그인 정보는 이 컴퓨터에만 보관"
+    "reads3": "대화·토큰·로그인 정보는 이 컴퓨터에 보관 · 외부 알림을 켜면 세션 제목이 지정한 알림 주소로 전송"
   },
   "state": {
     "emptyTitle": "실행 중 에이전트 없음",
@@ -363,7 +358,7 @@
     "claudeRoots": "추가 Claude 기록 폴더",
     "claudeRootsDesc": "기본값 외 추가 폴더 · 쉼표로 구분",
     "codexRoots": "추가 Codex 기록 폴더",
-    "codexRootsDesc": "CODEX_HOME 자동 포함 · 쉼표로 구분",
+    "codexRootsDesc": "추가로 사용할 Codex 홈 폴더를 쉼표로 구분해 입력하세요.",
     "claudePath": "claude 실행 파일",
     "codexPath": "codex 실행 파일",
     "pathDesc": "비우면 자동 탐색",
@@ -393,13 +388,13 @@
     "nBank": "뱅크 리셋 만료 임박",
     "nBankDesc": "만료 24시간 전",
     "quiet": "방해 금지 시간",
-    "quietDesc": "이 시간대 알림은 무음 보관",
+    "quietDesc": "이 시간대에는 세션 데스크톱 알림을 띄우지 않음 (나중에 다시 보내지 않음)",
     "quietHours": "시작 – 끝",
     "quietStart": "방해 금지 시작 시각",
     "quietEnd": "방해 금지 끝 시각",
     "privacy": "개인정보",
-    "privacyDesc": "모든 데이터는 이 컴퓨터에만 보관",
-    "privacyNote": "대화 기록: 읽기 전용, 외부 전송 없음 · 한도 조회: 각 서비스 공식 API만 사용",
+    "privacyDesc": "데이터는 이 컴퓨터에 보관 · 외부 알림은 켠 경우에만 전송",
+    "privacyNote": "대화 기록: 읽기 전용, 이 컴퓨터에 보관 (외부 알림을 켜면 세션 제목만 지정한 주소로 전송) · 한도 조회: 각 서비스 공식 API만 사용",
     "mask": "화면 가리기 모드",
     "maskDesc": "이메일 가림 · 대화 흐림 (스크린샷용)",
     "redact": "비밀값 자동 가리기",
@@ -421,7 +416,7 @@
     "updates": "업데이트",
     "updatesDesc": "새 버전 수신 방식",
     "autoUpdate": "자동 업데이트",
-    "autoUpdateDesc": "새 버전 미리 받기 · 다음 실행 시 적용",
+    "autoUpdateDesc": "새 버전을 미리 받습니다. 데스크톱 트레이 메뉴에서 업데이트 재시작을 선택하면 설치됩니다.",
     "channel": "채널",
     "stable": "안정판",
     "preview": "미리보기",
@@ -437,7 +432,7 @@
     "credits": "크레딧",
     "creditsDesc": "nocap (MIT) · agent-board 기반",
     "diagnostics": "진단 정보 내보내기",
-    "diagnosticsDesc": "대화 내용 제외 · 설정과 오류 기록만",
+    "diagnosticsDesc": "앱 버전, 표시 설정, 마지막 설정 저장의 실패 여부를 포함합니다.",
     "export": "내보내기",
     "delegate": "다른 모델에 자동 위임",
     "delegateDesc": "Claude Code와 Codex가 검토·독립 작업을 서로에게 알아서 맡김 (짧은 답만 돌려받고, 한도가 많이 남은 쪽으로)",
@@ -480,7 +475,7 @@
     "relayOn": "중계 서버 연결됨",
     "relayConnecting": "중계 서버 연결 중",
     "relay": "중계 서버 주소",
-    "relayDesc": "밖에서도 폰으로 연결하려면 중계 서버 주소(https)를 넣으세요. 중계 서버는 암호문만 전달합니다. 비워 두면 같은 Wi-Fi에서만 연결됩니다.",
+    "relayDesc": "밖에서도 폰으로 연결하려면 중계 서버 주소(https)를 넣으세요. 중계 서버는 암호문만 전달합니다. 비워 두면 아래의 같은 Wi-Fi 연결을 켠 경우에만 연결됩니다.",
     "lanHttp": "같은 Wi-Fi에서 연결 허용 (암호화 안 된 HTTP)",
     "lanHttpDesc": "휴대폰 앱이 로컬 네트워크에서 암호화되지 않은 HTTP로 전달되어, 같은 네트워크의 누군가가 앱을 바꿔치기해 페어링을 가로챌 수 있습니다. 믿을 수 있는 네트워크에서만 켜세요. 중계 서버(https)가 더 안전합니다.",
     "approvals": "폰에서 권한 요청 승인",
@@ -494,7 +489,14 @@
     "external": "다른 곳으로도 알리기",
     "externalDesc": "위에서 고른 종류의 알림을 ntfy 토픽이나 웹훅으로도 보냅니다. 세션 제목이 이 컴퓨터 밖으로 나가니 남이 모르는 토픽을 쓰세요. https만 됩니다.",
     "externalOff": "끄기",
-    "externalUrl": "주소"
+    "externalUrl": "주소",
+    "errors": {
+      "lanOff": "중계 서버를 설정하거나, 믿을 수 있는 Wi-Fi에서 같은 Wi-Fi 연결을 허용하세요.",
+      "noLan": "이 컴퓨터의 로컬 네트워크 주소를 쓸 수 없습니다. Wi-Fi 연결을 확인하거나 중계 서버를 설정하세요.",
+      "tooMany": "연결할 수 있는 폰 수를 넘었습니다. 쓰지 않는 폰을 목록에서 지운 뒤 다시 시도하세요.",
+      "badRelay": "중계 서버 주소가 올바르지 않습니다. https 주소를 넣으세요.",
+      "expired": "QR이 만료되었습니다. 새 QR을 만드세요."
+    }
   },
   "phoneApp": {
     "pairing": "폰 연결 중",
@@ -578,7 +580,8 @@
       "onceAt": "한 번, {at}",
       "dailyAt": "매일 {time}",
       "weeklyAt": "{days} {time}",
-      "everyHours": "{n}시간마다"
+      "everyHours": "{n}시간마다",
+      "everyHours_one": "1시간마다"
     },
     "day": {
       "mon": "월",
@@ -605,11 +608,11 @@
     "time": "시각",
     "hours": "몇 시간마다",
     "model": "모델",
-    "effort": "에포트",
+    "effort": "추론 강도",
     "defaultModel": "기본값",
     "agentLabel": "에이전트",
     "err": {
-      "prompt": "프롬프트를 써 주세요.",
+      "prompt": "프롬프트를 1~20,000자로 써 주세요.",
       "name": "이름이 너무 깁니다.",
       "folder": "이 컴퓨터에 없는 폴더입니다.",
       "time": "시각을 골라 주세요.",
@@ -639,7 +642,8 @@
       "failed": "실패",
       "done": "완료"
     },
-    "toggle": "자리 비운 사이 알림 {n}건"
+    "toggle": "자리 비운 사이 알림 {n}건",
+    "toggle_one": "자리 비운 사이 알림 1건"
   },
   "review": {
     "title": "변경 사항 리뷰",
@@ -661,7 +665,9 @@
       "deleted": "삭제",
       "modified": "수정",
       "renamed": "이름 바뀜"
-    }
+    },
+    "summary_one": "파일 1개 바뀜",
+    "sendNotes_one": "메모 1개 입력창에 넣기"
   },
   "limit": {
     "stopped": "사용 한도에 걸려 멈췄습니다.",
@@ -691,7 +697,12 @@
     "push": "푸시",
     "pushed": "푸시했습니다.",
     "openPr": "푸시하고 PR 열기",
-    "prOpened": "PR을 열었습니다: {url}"
+    "prOpened": "PR을 열었습니다: {url}",
+    "prState": {
+      "open": "열림",
+      "merged": "병합됨",
+      "closed": "닫힘"
+    }
   },
   "usage": {
     "title": "사용량",
@@ -699,7 +710,7 @@
     "days": "{n}일",
     "tokens": "토큰",
     "cost": "API 환산 비용",
-    "unpriced": "Codex 모델은 비용 제외",
+    "unpriced": "단가가 없는 모델은 비용 추정에서 제외",
     "costNote": "이 컴퓨터의 기록으로 셉니다. 비용은 같은 토큰을 Anthropic API 정가로 썼을 때의 금액이며, 구독 요금과는 다릅니다.",
     "perDay": "일별 토큰",
     "byModel": "모델",
@@ -724,8 +735,8 @@
     "apkLink": "Android APK 직접 받기",
     "step3": "3. 알림 켜기",
     "step3Body": "앱에서 \"알림 켜기\"를 누르면 에이전트가 기다리거나 끝났을 때 폰으로 알려 줍니다.",
-    "phones": "연결된 폰",
-    "noPhones": "아직 연결된 폰이 없습니다.",
+    "phones": "연결해 둔 폰",
+    "noPhones": "아직 연결해 둔 폰이 없습니다.",
     "more": "알림·중계 서버 등 자세한 설정 →"
   },
   "act": {
@@ -779,6 +790,7 @@
     "setAuto": "쉬는 대화 자동 요약",
     "setAutoDesc": "직접 실행하는 Claude·Codex 세션이 오래 쉬고 문맥이 크면 요약 · Antigravity 제외",
     "setMinutes": "자동 요약까지 쉬는 시간(분)",
-    "setTokens": "자동 요약 최소 문맥(토큰, 최소 100000)"
+    "setTokens": "자동 요약 최소 문맥(토큰, 최소 100000)",
+    "notCompacted": "지금은 요약할 수 없습니다. 진행 중인 작업이 끝난 뒤 다시 시도하세요."
   }
 }

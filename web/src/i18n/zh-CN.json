@@ -30,10 +30,6 @@
     "search": "搜索会话",
     "empty": "无会话",
     "noMatch": "无“{q}”相关结果",
-    "groupNeeds": "等待输入",
-    "groupRunning": "运行中",
-    "groupAttention": "需查看",
-    "groupDone": "已完成",
     "untitled": "未命名",
     "paneBadge": "窗格 {n}",
     "rowMenu": "{title} 菜单",
@@ -64,7 +60,8 @@
     "agent": "智能体",
     "moreAgents": "还有 {n} 个智能体",
     "openWindow": "在新窗口中打开",
-    "splitBelow": "{title} — 在下方分屏打开"
+    "splitBelow": "{title} — 在下方分屏打开",
+    "moreAgents_one": "还有 1 个智能体"
   },
   "pane": {
     "label": "窗格 {n}",
@@ -74,7 +71,8 @@
     "changes": "仅文件改动",
     "goWindow": "前往窗口",
     "close": "关闭窗格 {n}",
-    "resize": "调整窗格 {a} 和 {b} 的宽度（拖动或方向键，双击恢复等宽）",
+    "resize": "调整窗格 {a} 和 {b} 的大小（拖动或方向键，双击平均分配）",
+    "phoneTranscriptUnavailable": "请在桌面端查看 Antigravity 的对话记录。",
     "missingTitle": "会话不在列表中",
     "missingBody": "已结束较久或日志已移动 · 请选择其他会话",
     "portTitle": "{command} 正在 {url} 运行：打开",
@@ -97,7 +95,6 @@
     "noChanges": "无文件改动",
     "empty": "无记录",
     "following": "实时跟随中",
-    "newActivity": "新记录",
     "showMore": "展开",
     "showLess": "收起",
     "openLink": "打开",
@@ -118,7 +115,8 @@
     "command": "命令",
     "result": "结果",
     "diff": "修改",
-    "error": "错误"
+    "error": "错误",
+    "tool": "工具调用"
   },
   "dock": {
     "label": "子代理",
@@ -136,11 +134,7 @@
     "done": "已完成 {n}",
     "allDone": "全部完成",
     "collapse": "收起",
-    "expand": "展开",
-    "onlyRunning": "仅运行中",
-    "none": "无子代理",
-    "hiddenDone": "+ 已隐藏 {n} 个已完成",
-    "hiddenDone_one": "+ 已隐藏 1 个已完成"
+    "expand": "展开"
   },
   "composer": {
     "label": "{title} 输入",
@@ -150,19 +144,19 @@
     "send": "发送",
     "stop": "停止",
     "new": "在此文件夹新建会话",
-    "newHint": "输入首条消息后按 + → 在此文件夹新建会话",
+    "newHint": "输入并发送第一条消息即可开始新会话。",
+    "manualPaste": "请将已复制的消息粘贴到对应的对话中。",
     "newStarted": "已新建会话",
-    "sent": "已发送",
     "queued": "已加入队列 · 当前任务后执行",
     "sendError": "发送失败：{msg}",
     "stopped": "已停止",
     "notRunning": "无运行中任务",
     "needsTitle": "等待输入",
-    "needsHelp": "权限请求仅可在对应窗口中回应",
+    "needsHelp": "请在权限请求列表中答复。如果找不到该请求，请回到原窗口。",
     "needsOwnedHelp": "正在等待你在 SeeAgents 中直接回答",
     "goWindow": "前往窗口",
     "liveQueued": "已加入正在运行的 Codex 对话",
-    "livePasted": "已发送到 {app}",
+    "livePasted": "已发送到{app}",
     "appTerminal": "终端",
     "appDesktop": "桌面应用",
     "appOther": "其他窗口",
@@ -207,16 +201,17 @@
     "fork": "新分支",
     "forkOff": "改为正常发送",
     "takeoverNote": "此对话在 {app} 中打开。发送后会把对话带到 SeeAgents（副本）并在这里继续，不会弹出窗口。",
-    "toAppNote": "粘贴到 {app} 窗口发送，该窗口会短暂置前。",
-    "sendToApp": "改为发送到 {app} 窗口",
+    "toAppNote": "粘贴到{app}发送，该窗口会短暂置前。",
+    "sendToApp": "改为发送到{app}",
     "takeoverBack": "带到 SeeAgents",
     "broughtOver": "已带到 SeeAgents 并发送",
     "queueSend": "加入队列",
     "plus": "添加",
     "plusCommands": "命令",
     "plusShell": "运行 Shell 命令",
-    "plusModel": "模型与 effort",
-    "plusFork": "下一条消息作为新分支发送"
+    "plusModel": "模型与推理强度",
+    "plusFork": "下一条消息作为新分支发送",
+    "imageUnreadable": "无法读取此图片。"
   },
   "acct": {
     "title": "账号与额度",
@@ -238,7 +233,7 @@
     "resetIn": "{time}后重置 · {when}",
     "resetSoon": "即将重置",
     "noReset": "重置时间未知",
-    "banked": "{n} 个储备重置 · {when} 失效",
+    "banked": "{n} 个储备重置 · 最早于 {when} 到期",
     "banked_one": "1 个储备重置 · {when} 失效",
     "noBanked": "无储备重置",
     "disabled": "已暂停",
@@ -254,7 +249,7 @@
     "tlBanked": "{name} 储备重置失效",
     "tlRenewal": "{name} 续费",
     "tlPromo": "{name} 优惠结束",
-    "atRisk": "即将失效",
+    "atRisk": "需留意",
     "news": "重置动态",
     "forecast": "24 小时内 Codex 重置概率",
     "newsEmpty": "社区信号 · 官方动态显示区",
@@ -296,7 +291,7 @@
     "readsTitle": "SeeAgents 读取的内容",
     "reads1": "本机会话记录 · 只读",
     "reads2": "各服务商官方用量页面 · 用于查询额度",
-    "reads3": "不向外发送 · 对话、令牌和登录信息仅保存在本机"
+    "reads3": "对话、令牌和登录信息保存在本机 · 开启外部通知后，会话标题会发送到指定的接收端"
   },
   "state": {
     "emptyTitle": "无运行中的代理",
@@ -363,7 +358,7 @@
     "claudeRoots": "额外的 Claude 日志文件夹",
     "claudeRootsDesc": "默认之外的文件夹 · 逗号分隔",
     "codexRoots": "额外的 Codex 日志文件夹",
-    "codexRootsDesc": "自动包含 CODEX_HOME · 逗号分隔",
+    "codexRootsDesc": "输入额外的 Codex 主目录，多个目录用逗号分隔。",
     "claudePath": "claude 可执行文件",
     "codexPath": "codex 可执行文件",
     "pathDesc": "留空则自动查找",
@@ -393,13 +388,13 @@
     "nBank": "储备重置即将失效",
     "nBankDesc": "失效前 24 小时",
     "quiet": "勿扰时段",
-    "quietDesc": "此时段通知静默保留",
+    "quietDesc": "此时段不显示会话桌面通知（之后也不会补发）",
     "quietHours": "开始 – 结束",
     "quietStart": "勿扰开始时间",
     "quietEnd": "勿扰结束时间",
     "privacy": "隐私",
-    "privacyDesc": "所有数据仅保存在本机",
-    "privacyNote": "对话记录：只读，不外传 · 额度查询：仅用各服务官方 API",
+    "privacyDesc": "数据保存在本机 · 仅在开启外部通知时发送",
+    "privacyNote": "对话记录：只读，保存在本机（开启外部通知后，仅会话标题发送到指定的接收端）· 额度查询：仅用各服务官方 API",
     "mask": "屏幕遮挡模式",
     "maskDesc": "隐藏邮箱 · 模糊对话（用于截图）",
     "redact": "自动隐藏敏感值",
@@ -421,7 +416,7 @@
     "updates": "更新",
     "updatesDesc": "新版本获取方式",
     "autoUpdate": "自动更新",
-    "autoUpdateDesc": "预先下载新版本 · 下次启动时应用",
+    "autoUpdateDesc": "预先下载新版本。在桌面托盘菜单中选择重启更新即可安装。",
     "channel": "渠道",
     "stable": "稳定版",
     "preview": "预览版",
@@ -437,7 +432,7 @@
     "credits": "致谢",
     "creditsDesc": "基于 nocap (MIT) · agent-board",
     "diagnostics": "导出诊断信息",
-    "diagnosticsDesc": "不含对话内容 · 仅设置和错误记录",
+    "diagnosticsDesc": "包括应用版本、显示设置以及上次保存设置是否失败。",
     "export": "导出",
     "delegate": "自动跨模型委派",
     "delegateDesc": "Claude Code 和 Codex 会自动把审查和独立任务交给对方（只返回简短答复，选择剩余额度更多的一方）",
@@ -480,7 +475,7 @@
     "relayOn": "已连接中继",
     "relayConnecting": "正在连接中继",
     "relay": "中继服务器地址",
-    "relayDesc": "若要在外面也能连接，请填写中继服务器地址（https）。中继只转发密文。留空则仅限同一 Wi-Fi。",
+    "relayDesc": "若要在外面也能连接，请填写中继服务器地址（https）。中继只转发密文。留空时，仅在下方允许同一 Wi-Fi 连接后才能连接。",
     "lanHttp": "允许在同一 Wi-Fi 下连接（未加密的 HTTP）",
     "lanHttpDesc": "手机端应用在局域网内通过未加密的 HTTP 传输，同一网络中的人可以篡改它并劫持配对。请仅在可信网络中开启；使用中继服务器（https）更安全。",
     "approvals": "在手机上答复权限请求",
@@ -494,7 +489,14 @@
     "external": "同时通知到",
     "externalDesc": "把上面选中的通知也发送到 ntfy 主题或 Webhook。会话标题会离开这台电脑，请使用别人不知道的主题。仅限 https。",
     "externalOff": "关闭",
-    "externalUrl": "地址"
+    "externalUrl": "地址",
+    "errors": {
+      "lanOff": "请设置中继服务器，或在可信的 Wi-Fi 下允许同一 Wi-Fi 连接。",
+      "noLan": "无法使用本机的局域网地址。请检查 Wi-Fi 连接，或设置中继服务器。",
+      "tooMany": "已配对的手机数量已达上限。请先移除不再使用的手机，然后重试。",
+      "badRelay": "中继服务器地址无效。请输入 https 地址。",
+      "expired": "二维码已过期。请生成新的二维码。"
+    }
   },
   "phoneApp": {
     "pairing": "正在连接这部手机",
@@ -502,7 +504,7 @@
     "pairFailed": "无法连接",
     "pairFailedBody": "{msg} · 请在电脑上显示新的二维码后重新扫描。",
     "unpaired": "这部手机还未连接",
-    "unpairedBody": "在电脑上打开 SeeAgents → 设置 → 手机连接 → 显示二维码，然后用这部手机的相机扫描。",
+    "unpairedBody": "在电脑上打开 SeeAgents → 设置 → 手机 → 显示二维码，然后用这部手机的相机扫描。",
     "noticeBody": "有智能体在等你或已完成工作。",
     "revoked": "这部手机已在电脑上断开连接。",
     "forget": "重新连接",
@@ -578,7 +580,8 @@
       "onceAt": "一次，{at}",
       "dailyAt": "每天 {time}",
       "weeklyAt": "{days} {time}",
-      "everyHours": "每 {n} 小时"
+      "everyHours": "每 {n} 小时",
+      "everyHours_one": "每小时"
     },
     "day": {
       "mon": "周一",
@@ -605,11 +608,11 @@
     "time": "时间",
     "hours": "每隔几小时",
     "model": "模型",
-    "effort": "努力程度",
+    "effort": "推理强度",
     "defaultModel": "默认",
     "agentLabel": "智能体",
     "err": {
-      "prompt": "请填写提示词。",
+      "prompt": "请填写不超过 20,000 个字符的提示词。",
       "name": "名称太长。",
       "folder": "这台电脑上没有这个文件夹。",
       "time": "请选择时间。",
@@ -639,7 +642,8 @@
       "failed": "失败",
       "done": "完成"
     },
-    "toggle": "离开期间的通知 {n} 条"
+    "toggle": "离开期间的通知 {n} 条",
+    "toggle_one": "离开期间的通知 1 条"
   },
   "review": {
     "title": "审查改动",
@@ -661,7 +665,9 @@
       "deleted": "删除",
       "modified": "修改",
       "renamed": "重命名"
-    }
+    },
+    "summary_one": "1 个文件有改动",
+    "sendNotes_one": "把 1 条备注放进输入框"
   },
   "limit": {
     "stopped": "已因用量上限停止。",
@@ -691,7 +697,12 @@
     "push": "推送",
     "pushed": "已推送。",
     "openPr": "推送并创建 PR",
-    "prOpened": "已创建 PR：{url}"
+    "prOpened": "已创建 PR：{url}",
+    "prState": {
+      "open": "进行中",
+      "merged": "已合并",
+      "closed": "已关闭"
+    }
   },
   "usage": {
     "title": "用量",
@@ -699,7 +710,7 @@
     "days": "{n} 天",
     "tokens": "Token",
     "cost": "API 折算费用",
-    "unpriced": "Codex 模型未计费",
+    "unpriced": "未收录单价的模型不计入费用估算",
     "costNote": "按这台电脑的日志统计。费用是同样的 token 按 Anthropic API 标价计算的金额，不是订阅账单。",
     "perDay": "每日 token",
     "byModel": "模型",
@@ -724,8 +735,8 @@
     "apkLink": "直接下载 Android APK",
     "step3": "3. 开启通知",
     "step3Body": "在应用中点按“开启通知”，智能体等待你或完成时会通知手机。",
-    "phones": "已连接的手机",
-    "noPhones": "还没有连接的手机。",
+    "phones": "已配对的手机",
+    "noPhones": "还没有已配对的手机。",
     "more": "通知、中继服务器等详细设置 →"
   },
   "act": {
@@ -779,6 +790,7 @@
     "setAuto": "自动压缩空闲对话",
     "setAutoDesc": "SeeAgents 运行的 Claude、Codex 会话空闲较久且上下文较大时 · 不含 Antigravity",
     "setMinutes": "空闲多少分钟后压缩",
-    "setTokens": "压缩的最小上下文(词元，至少 100000)"
+    "setTokens": "压缩的最小上下文(词元，至少 100000)",
+    "notCompacted": "现在无法摘要。请在当前一轮结束后重试。"
   }
 }

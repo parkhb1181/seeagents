@@ -25,6 +25,12 @@ function group(rows: UsageRow[], key: (r: UsageRow) => string) {
   return [...m.entries()].sort((a, b) => b[1].tokens - a[1].tokens);
 }
 
+/** Quote CSV delimiters and keep spreadsheet formulas in text cells inert. */
+export function csvText(value: string): string {
+  const text = /^[\t\r\n]|^\s*[=+@-]/u.test(value) ? `'${value}` : value;
+  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
 /** Tokens and API-equivalent cost from local logs, per day, model and project. */
 export function UsageView() {
   const { t, lang } = useT();
@@ -33,8 +39,14 @@ export function UsageView() {
   const [error, setError] = useState<string | null>(null);
   const [hover, setHover] = useState<string | null>(null);
   useEffect(() => {
+    let active = true;
     setRows(null);
-    api.getUsage(days).then(setRows, (e: unknown) => setError(e instanceof Error ? e.message : String(e)));
+    setError(null);
+    api.getUsage(days).then(
+      (data) => { if (active) setRows(data); },
+      (e: unknown) => { if (active) setError(e instanceof Error ? e.message : String(e)); },
+    );
+    return () => { active = false; };
   }, [days]);
   const money = useMemo(() => new Intl.NumberFormat(lang, { style: 'currency', currency: 'USD', maximumFractionDigits: 2 }), [lang]);
   const byDay = useMemo(() => {
@@ -51,9 +63,24 @@ export function UsageView() {
     return out;
   }, [rows, days]);
 
-  if (error) return <p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p>;
-  if (!rows) return <Skeleton lines={6} />;
-  if (rows.length === 0) return <StateCard title={t('usage.empty')} body={t('usage.emptyBody')} />;
+  const range = (
+    <div className="segmented field" role="group" aria-label={t('usage.range')}>
+      {[7, 30, 90].map((n) => (
+        <button key={n} type="button" className={`seg${days === n ? ' on' : ''}`} aria-pressed={days === n} onClick={() => setDays(n)}>
+          {t('usage.days', { n })}
+        </button>
+      ))}
+    </div>
+  );
+  if (error || !rows?.length) {
+    return (
+      <>
+        <div className="library-toolbar">{range}</div>
+        {error ? <p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p>
+          : rows ? <StateCard title={t('usage.empty')} body={t('usage.emptyBody')} /> : <Skeleton lines={6} />}
+      </>
+    );
+  }
 
   const total = rows.reduce((a, r) => a + tokensOf(r), 0);
   const cost = rows.reduce((a, r) => a + (r.cost ?? 0), 0);
@@ -63,9 +90,8 @@ export function UsageView() {
   const projects = group(rows, (r) => r.project);
   const csv = () => {
     const head = 'day,provider,model,project,input,output,cache_write,cache_read,cost_usd';
-    const esc = (s: string) => (/[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
     const body = rows.map((r) =>
-      [r.day, r.provider, esc(r.model), esc(r.project), r.input, r.output, r.cache_write, r.cache_read, r.cost?.toFixed(4) ?? ''].join(','),
+      [csvText(r.day), csvText(r.provider), csvText(r.model), csvText(r.project), r.input, r.output, r.cache_write, r.cache_read, r.cost?.toFixed(4) ?? ''].join(','),
     );
     const blob = new Blob([[head, ...body].join('\n')], { type: 'text/csv' });
     const a = document.createElement('a');
@@ -79,13 +105,7 @@ export function UsageView() {
   return (
     <>
       <div className="library-toolbar">
-        <div className="segmented field" role="group" aria-label={t('usage.range')}>
-          {[7, 30, 90].map((n) => (
-            <button key={n} type="button" className={`seg${days === n ? ' on' : ''}`} aria-pressed={days === n} onClick={() => setDays(n)}>
-              {t('usage.days', { n })}
-            </button>
-          ))}
-        </div>
+        {range}
         <span className="grow" />
         <button type="button" className="btn" onClick={csv}>
           <Download size={14} aria-hidden="true" /> CSV

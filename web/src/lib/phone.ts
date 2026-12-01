@@ -201,7 +201,7 @@ export class PhoneError extends Error {
 }
 
 /** One sealed request to the desktop; resolves with `{ status, body }`. */
-export async function phoneRequest(method: string, path: string, body?: unknown): Promise<{ status: number; body: unknown }> {
+export async function phoneRequest(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<{ status: number; body: unknown }> {
   const creds = loadCreds();
   if (!creds) throw new PhoneError(401, 'unpaired');
   const key = keyOf(creds);
@@ -211,6 +211,7 @@ export async function phoneRequest(method: string, path: string, body?: unknown)
   try {
     res = await fetch(rpcUrl(creds), {
       method: 'POST',
+      signal,
       headers: relayHeaders(creds, key),
       body: JSON.stringify({ device: creds.device, env }),
     });

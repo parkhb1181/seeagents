@@ -288,7 +288,8 @@ impl UpdateManager {
         } else {
             "binary"
         };
-        let can_self_update = cfg!(target_os = "macos") && (app.is_some() || repo.is_some());
+        let can_self_update =
+            UPDATES_ENABLED && cfg!(target_os = "macos") && (app.is_some() || repo.is_some());
         let prefs = load_prefs();
 
         Self {
@@ -500,7 +501,7 @@ impl UpdateManager {
                 .map(|v| format!("v{v}"))
                 .or_else(|| st.latest_commit.clone())
                 .unwrap_or_else(|| "latest".into());
-            let _ = notifier::send_macos_notification(
+            let _ = notifier::send_desktop_notification(
                 &format!("seeagents {ver} available"),
                 "Open seeagents and click Update to install the latest version.",
             )
@@ -751,6 +752,10 @@ fn schedule_relaunch(app_path: &Path) -> Result<(), String> {
 
 /// CLI helper: `seeagents update [--check]`
 pub async fn run_cli_update(check_only: bool) {
+    if !UPDATES_ENABLED {
+        eprintln!("CLI update checks are disabled in this build. Releases: {RELEASES_URL}");
+        std::process::exit(1);
+    }
     let http = crate::providers::build_http_client();
     let mgr = Arc::new(UpdateManager::new());
     let st = mgr.check_for_updates(&http, true).await;
@@ -763,6 +768,18 @@ pub async fn run_cli_update(check_only: bool) {
         st.latest_commit.as_deref().unwrap_or("—")
     );
     if !st.update_available {
+        if let Some(error) = st.last_error {
+            eprintln!("Could not confirm the latest version: {error}");
+            std::process::exit(1);
+        }
+        let Some(latest) = &st.latest_version else {
+            eprintln!("The latest version is unknown.");
+            std::process::exit(1);
+        };
+        if is_newer_version(latest, CURRENT_VERSION) {
+            println!("A newer release is available at {RELEASES_URL}");
+            return;
+        }
         println!("Already up to date!");
         return;
     }

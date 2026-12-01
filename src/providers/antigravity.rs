@@ -66,7 +66,7 @@ pub async fn discover_local_rpc(_client: &Client) -> Option<AccountRecord> {
 
     // Antigravity's language server on 127.0.0.1 uses a self-signed certificate that is
     // not published anywhere to pin against. The port belongs to the checked process
-    // (lsof -p), and redirects are never followed, so the CSRF token cannot be sent on
+    // (lsof -a -p), and redirects are never followed, so the CSRF token cannot be sent on
     // to another host.
     let local_client = Client::builder()
         .no_proxy()
@@ -78,19 +78,12 @@ pub async fn discover_local_rpc(_client: &Client) -> Option<AccountRecord> {
 
     for (pid, csrf) in candidates {
         let lsof = Command::new("/usr/sbin/lsof")
-            .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-Fn", "-p", &pid])
+            .args(["-a", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn", "-p", &pid])
             .output()
             .await
             .ok()?;
         let lsof_text = String::from_utf8_lossy(&lsof.stdout);
-        let mut ports: Vec<u16> = lsof_text
-            .lines()
-            .filter_map(|l| l.strip_prefix('n')?.rsplit_once(':')?.1.parse::<u16>().ok())
-            .collect();
-        ports.sort_unstable();
-        ports.dedup();
-
-        for port in ports.into_iter().take(4) {
+        for port in loopback_listeners(&lsof_text, &pid).into_iter().take(4) {
             for scheme in ["https", "http"] {
                 if let Ok(acc) = probe_local_rpc(&local_client, scheme, port, &csrf).await {
                     return Some(acc);
@@ -99,6 +92,27 @@ pub async fn discover_local_rpc(_client: &Client) -> Option<AccountRecord> {
         }
     }
     None
+}
+
+fn loopback_listeners(output: &str, pid: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    let mut owned = false;
+    for line in output.lines() {
+        if let Some(owner) = line.strip_prefix('p') {
+            owned = owner == pid;
+        } else if owned
+            && let Some((address, port)) = line
+                .strip_prefix('n')
+                .and_then(|name| name.rsplit_once(':'))
+            && matches!(address, "*" | "127.0.0.1")
+            && let Ok(port) = port.parse()
+        {
+            ports.push(port);
+        }
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    ports
 }
 
 async fn rpc_call(
@@ -181,6 +195,7 @@ pub async fn discover_keychain() -> Option<AccountRecord> {
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(20),
         Command::new("/usr/bin/security")
+            .kill_on_drop(true)
             .args([
                 "find-generic-password",
                 "-s",
@@ -615,6 +630,12 @@ pub fn sanitize_id(input: &str) -> String {
 mod plan_tests {
     use super::plan_of;
     use serde_json::json;
+
+    #[test]
+    fn rpc_ports_belong_to_the_process_and_accept_loopback() {
+        let sockets = "p10\nn*:8\np22\nn127.0.0.1:9\nn192.0.2.1:10\nn*:11\np31\nn*:12";
+        assert_eq!(super::loopback_listeners(sockets, "22"), [9, 11]);
+    }
 
     #[test]
     fn plan_name_from_any_known_field() {

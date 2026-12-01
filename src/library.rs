@@ -25,6 +25,42 @@ use std::{
 /// Lines above this size (pasted files, images) are not searched.
 const LINE_CAP: usize = 512 * 1024;
 
+/// Read JSONL without ever storing more than one capped record. Poll the deadline
+/// between buffer fills, including while discarding the rest of a large attachment.
+pub(crate) fn transcript_lines<R: BufRead>(
+    mut reader: R,
+    cap: usize,
+    mut expired: impl FnMut() -> bool,
+) -> impl Iterator<Item = Vec<u8>> {
+    std::iter::from_fn(move || {
+        let mut line = Vec::new();
+        let mut oversized = false;
+        loop {
+            if expired() {
+                return None;
+            }
+            let buf = reader.fill_buf().ok()?;
+            if buf.is_empty() {
+                return (!oversized && !line.is_empty()).then_some(line);
+            }
+            let newline = buf.iter().position(|&b| b == b'\n');
+            let n = newline.unwrap_or(buf.len());
+            oversized |= n > cap - line.len();
+            if !oversized {
+                line.extend_from_slice(&buf[..n]);
+            }
+            reader.consume(n + usize::from(newline.is_some()));
+            if newline.is_some() {
+                if !oversized {
+                    return Some(line);
+                }
+                line.clear();
+                oversized = false;
+            }
+        }
+    })
+}
+
 fn provider_name(kind: LogKind) -> &'static str {
     match kind {
         LogKind::Claude => "claude",
@@ -68,10 +104,10 @@ fn message_texts(v: &Value) -> Vec<(&'static str, String)> {
         Some("response_item") => {
             let p = &v["payload"];
             if p.get("type").and_then(|t| t.as_str()) == Some("message") {
-                let role = if p.get("role").and_then(|r| r.as_str()) == Some("user") {
-                    "user"
-                } else {
-                    "assistant"
+                let role = match p.get("role").and_then(Value::as_str) {
+                    Some("user") => "user",
+                    Some("assistant") => "assistant",
+                    _ => return out,
                 };
                 if let Some(c) = p.get("content") {
                     push_content(&mut out, role, c);
@@ -110,14 +146,16 @@ pub struct SearchPage {
 /// Around the first word's match: up to `width` characters, one line.
 fn snippet_of(text: &str, first_word: &str, width: usize) -> String {
     let lower = text.to_lowercase();
-    let flat: String = text
-        .chars()
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .collect();
     let at_byte = lower.find(first_word).unwrap_or(0);
-    // `to_lowercase` can change byte lengths; work in characters from here on.
-    let at = lower[..at_byte.min(lower.len())].chars().count();
-    let chars: Vec<char> = flat.chars().collect();
+    let mut bytes = 0;
+    let at = text
+        .chars()
+        .take_while(|c| {
+            bytes += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+            bytes <= at_byte
+        })
+        .count();
+    let chars: Vec<char> = text.chars().collect();
     let start = at.saturating_sub(width / 3);
     let end = (start + width).min(chars.len());
     let mut s: String = chars[start..end].iter().collect();
@@ -169,15 +207,18 @@ pub fn search_from(roots: &Roots, query: &str, limit: usize, budget: Duration) -
         };
         let mut first: Option<(&'static str, String)> = None;
         let mut count = 0usize;
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
-            if line.len() > LINE_CAP {
+        for line in transcript_lines(BufReader::new(file), LINE_CAP, || {
+            partial = started.elapsed() > budget;
+            partial
+        }) {
+            let Ok(line) = std::str::from_utf8(&line) else {
                 continue;
-            }
+            };
             let lower = line.to_lowercase();
             if !words.iter().all(|w| lower.contains(w.as_str())) {
                 continue;
             }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
             for (role, text) in message_texts(&v) {
@@ -229,92 +270,148 @@ pub struct Artifact {
     pub at: String,
 }
 
-/// Paths a record writes: Claude's Write/Edit/MultiEdit/NotebookEdit tool calls and
-/// Codex `apply_patch` (paths relative to `cwd`).
-fn written_paths(v: &Value, cwd: &str) -> Vec<(String, &'static str)> {
+type Change = (String, &'static str);
+
+/// Paths named by a Codex patch, relative to the session working directory.
+fn patch_paths(p: &Value, cwd: &str) -> Vec<Change> {
     let mut out = Vec::new();
-    if v.get("type").and_then(|t| t.as_str()) == Some("assistant")
-        && let Some(parts) = v
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_array())
-    {
-        for p in parts {
-            if p.get("type").and_then(|t| t.as_str()) != Some("tool_use") {
-                continue;
-            }
-            let action = match p.get("name").and_then(|n| n.as_str()) {
-                Some("Write") => "created",
-                Some("Edit") | Some("MultiEdit") | Some("NotebookEdit") => "edited",
-                _ => continue,
-            };
-            let input = &p["input"];
-            if let Some(path) = input
-                .get("file_path")
-                .or_else(|| input.get("notebook_path"))
-                .and_then(|f| f.as_str())
-            {
-                out.push((path.to_owned(), action));
-            }
-        }
-    }
-    if v.get("type").and_then(|t| t.as_str()) == Some("response_item") {
-        let p = &v["payload"];
-        let name = p.get("name").and_then(|n| n.as_str());
-        if name == Some("apply_patch") {
-            let patch = p
-                .get("input")
-                .and_then(|i| i.as_str())
-                .map(str::to_owned)
-                .or_else(|| {
-                    p.get("arguments")
-                        .and_then(|a| a.as_str())
-                        .and_then(|a| serde_json::from_str::<Value>(a).ok())
-                        .and_then(|a| a.get("input").and_then(|i| i.as_str()).map(str::to_owned))
-                })
-                .unwrap_or_default();
-            for line in patch.lines() {
-                let (rest, action) = if let Some(r) = line.strip_prefix("*** Add File: ") {
-                    (r, "created")
-                } else if let Some(r) = line.strip_prefix("*** Update File: ") {
-                    (r, "edited")
-                } else if let Some(r) = line.strip_prefix("*** Delete File: ") {
-                    (r, "deleted")
-                } else {
-                    continue;
-                };
-                let rel = Path::new(rest.trim());
-                let full = if rel.is_absolute() || cwd.is_empty() {
-                    rel.to_path_buf()
-                } else {
-                    Path::new(cwd).join(rel)
-                };
-                out.push((full.display().to_string(), action));
-            }
-        }
+    let arguments = p
+        .get("arguments")
+        .and_then(Value::as_str)
+        .and_then(|a| serde_json::from_str::<Value>(a).ok());
+    let patch = p
+        .get("input")
+        .or_else(|| arguments.as_ref()?.get("input"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    for line in patch.lines() {
+        let (rest, action) = if let Some(r) = line.strip_prefix("*** Add File: ") {
+            (r, "created")
+        } else if let Some(r) = line.strip_prefix("*** Update File: ") {
+            (r, "edited")
+        } else if let Some(r) = line.strip_prefix("*** Delete File: ") {
+            (r, "deleted")
+        } else {
+            continue;
+        };
+        out.push((
+            Path::new(cwd).join(rest.trim()).display().to_string(),
+            action,
+        ));
     }
     out
 }
 
-fn allowed() -> &'static Mutex<HashSet<PathBuf>> {
-    static A: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    A.get_or_init(|| Mutex::new(HashSet::new()))
+/// Successful apply_patch outputs in Codex transcripts are either text or a JSON
+/// envelope carrying the process exit code and output.
+fn patch_succeeded(output: &Value) -> bool {
+    if let Some(code) = output
+        .pointer("/metadata/exit_code")
+        .or_else(|| output.get("exit_code"))
+        .and_then(Value::as_i64)
+    {
+        return code == 0;
+    }
+    if let Some(items) = output.as_array() {
+        return items
+            .iter()
+            .filter_map(|v| v.get("text"))
+            .any(patch_succeeded);
+    }
+    let Some(s) = output
+        .as_str()
+        .or_else(|| output.get("output").and_then(Value::as_str))
+    else {
+        return false;
+    };
+    let s = s.trim_start();
+    if s.starts_with(['{', '[']) {
+        return serde_json::from_str::<Value>(s).is_ok_and(|v| patch_succeeded(&v));
+    }
+    s.starts_with("Success. Updated the following files:")
 }
 
-fn allow_paths<'a>(paths: impl Iterator<Item = &'a str>) {
-    if let Ok(mut a) = allowed().lock() {
-        if a.len() > 20_000 {
-            a.clear();
+/// Keep proposed writes private until the matching tool result confirms success.
+fn confirmed_writes(
+    v: &Value,
+    cwd: &str,
+    pending: &mut HashMap<String, Vec<Change>>,
+) -> Vec<Change> {
+    let mut confirmed = Vec::new();
+    match v["type"].as_str() {
+        Some("assistant" | "user") => {
+            let Some(parts) = v.pointer("/message/content").and_then(Value::as_array) else {
+                return confirmed;
+            };
+            for p in parts {
+                match p["type"].as_str() {
+                    Some("tool_use") => {
+                        let action = match p["name"].as_str() {
+                            Some("Write") => "created",
+                            Some("Edit" | "MultiEdit" | "NotebookEdit") => "edited",
+                            _ => continue,
+                        };
+                        if let (Some(id), Some(path)) = (
+                            p["id"].as_str(),
+                            p.pointer("/input/file_path")
+                                .or_else(|| p.pointer("/input/notebook_path"))
+                                .and_then(Value::as_str),
+                        ) {
+                            pending.insert(id.to_owned(), vec![(path.to_owned(), action)]);
+                        }
+                    }
+                    Some("tool_result") => {
+                        if let Some(paths) =
+                            p["tool_use_id"].as_str().and_then(|id| pending.remove(id))
+                            && p["is_error"] != true
+                        {
+                            confirmed.extend(paths);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
-        a.extend(paths.map(PathBuf::from));
+        Some("response_item" | "event_msg") => {
+            let p = &v["payload"];
+            let Some(id) = p["call_id"].as_str() else {
+                return confirmed;
+            };
+            match p["type"].as_str() {
+                Some("custom_tool_call" | "function_call") if p["name"] == "apply_patch" => {
+                    pending.insert(id.to_owned(), patch_paths(p, cwd));
+                }
+                Some("patch_apply_end" | "custom_tool_call_output" | "function_call_output") => {
+                    if let Some(paths) = pending.remove(id)
+                        && (p["success"] == true || patch_succeeded(&p["output"]))
+                    {
+                        confirmed.extend(paths);
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
     }
+    confirmed
+}
+
+#[derive(Default)]
+struct ListedPaths {
+    artifacts: HashSet<PathBuf>,
+    extensions: HashSet<PathBuf>,
+}
+
+fn allowed() -> &'static Mutex<ListedPaths> {
+    static A: OnceLock<Mutex<ListedPaths>> = OnceLock::new();
+    A.get_or_init(Default::default)
 }
 
 /// Files agents wrote in sessions changed within `days`, newest first, one row per path.
 pub fn artifacts_from(roots: &Roots, days: u64, limit: usize) -> Vec<Artifact> {
     let since = SystemTime::now() - Duration::from_secs(days.clamp(1, 90) * 86_400);
     let limit = limit.clamp(1, 1000);
-    let mut latest: HashMap<String, Artifact> = HashMap::new();
+    let mut latest: HashMap<String, (chrono::DateTime<chrono::Utc>, Artifact)> = HashMap::new();
     for (files, (kind, path, modified)) in all_files(roots).into_iter().enumerate() {
         if modified < since || files >= 400 {
             break;
@@ -325,22 +422,31 @@ pub fn artifacts_from(roots: &Roots, days: u64, limit: usize) -> Vec<Artifact> {
         let Ok(file) = File::open(&path) else {
             continue;
         };
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
-            if line.len() > LINE_CAP
-                || !(line.contains("\"tool_use\"") || line.contains("apply_patch"))
-            {
+        let mut pending = HashMap::new();
+        for line in transcript_lines(BufReader::new(file), LINE_CAP, || false) {
+            // Only tool calls and their results can matter; skip parsing the rest.
+            let mentions = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
+            if !(mentions(b"\"tool_use") || mentions(b"call_id")) {
                 continue;
             }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            let Ok(v) = serde_json::from_slice::<Value>(&line) else {
                 continue;
             };
-            let at = v
+            let changes = confirmed_writes(&v, &info.cwd, &mut pending);
+            if changes.is_empty() {
+                continue;
+            }
+            let (instant, at) = v
                 .get("timestamp")
-                .and_then(|t| t.as_str())
-                .map(str::to_owned)
-                .unwrap_or_else(|| rfc3339(modified));
-            for (p, action) in written_paths(&v, &info.cwd) {
-                let newer = latest.get(&p).is_none_or(|a| a.at <= at);
+                .and_then(Value::as_str)
+                .and_then(|s| {
+                    chrono::DateTime::parse_from_rfc3339(s)
+                        .ok()
+                        .map(|t| (t.to_utc(), s.to_owned()))
+                })
+                .unwrap_or_else(|| (chrono::DateTime::from(modified), rfc3339(modified)));
+            for (p, action) in changes {
+                let newer = latest.get(&p).is_none_or(|(t, _)| *t <= instant);
                 if !newer {
                     continue;
                 }
@@ -350,35 +456,50 @@ pub fn artifacts_from(roots: &Roots, days: u64, limit: usize) -> Vec<Artifact> {
                     .unwrap_or_else(|| p.clone());
                 latest.insert(
                     p.clone(),
-                    Artifact {
-                        exists: false,
-                        name,
-                        path: p,
-                        action,
-                        provider: provider_name(kind),
-                        session_id: info.id.clone(),
-                        session_title: summary(&info.title, 80),
-                        cwd: info.cwd.clone(),
-                        at: at.clone(),
-                    },
+                    (
+                        instant,
+                        Artifact {
+                            exists: false,
+                            name,
+                            path: p,
+                            action,
+                            provider: provider_name(kind),
+                            session_id: info.id.clone(),
+                            session_title: summary(&info.title, 80),
+                            cwd: info.cwd.clone(),
+                            at: at.clone(),
+                        },
+                    ),
                 );
             }
         }
     }
-    let mut list: Vec<Artifact> = latest.into_values().collect();
-    list.sort_by(|a, b| b.at.cmp(&a.at));
+    let mut list: Vec<_> = latest.into_values().collect();
+    list.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
     list.truncate(limit);
-    for a in &mut list {
-        a.exists = Path::new(&a.path).is_file();
-    }
-    list
+    list.into_iter()
+        .map(|(_, mut a)| {
+            a.exists = Path::new(&a.path).is_file();
+            a
+        })
+        .collect()
 }
 
 /// `GET /api/artifacts`
 pub fn artifacts(days: u64, limit: usize) -> Vec<Artifact> {
     let roots = Roots::from_settings(&crate::settings::current());
-    let list = artifacts_from(&roots, days, limit);
-    allow_paths(list.iter().filter(|a| a.exists).map(|a| a.path.as_str()));
+    listed_artifacts(&roots, days, limit)
+}
+
+fn listed_artifacts(roots: &Roots, days: u64, limit: usize) -> Vec<Artifact> {
+    let list = artifacts_from(roots, days, limit);
+    if let Ok(mut allowed) = allowed().lock() {
+        allowed.artifacts = list
+            .iter()
+            .filter(|a| a.exists)
+            .map(|a| PathBuf::from(&a.path))
+            .collect();
+    }
     list
 }
 
@@ -530,11 +651,12 @@ pub fn extensions_in(home: &Path) -> Vec<Extension> {
 
 /// `GET /api/extensions`
 pub fn extensions() -> Vec<Extension> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
-    let list = extensions_in(&home);
-    allow_paths(list.iter().map(|e| e.path.as_str()));
+    let list = dirs::home_dir()
+        .map(|home| extensions_in(&home))
+        .unwrap_or_default();
+    if let Ok(mut allowed) = allowed().lock() {
+        allowed.extensions = list.iter().map(|e| PathBuf::from(&e.path)).collect();
+    }
     list
 }
 
@@ -543,35 +665,41 @@ pub fn extensions() -> Vec<Extension> {
 /// Open a listed file with its default app, or show it in Finder / Explorer.
 pub fn open_listed(path: &str, reveal: bool) -> Result<(), String> {
     let p = PathBuf::from(path);
-    let listed = allowed().lock().map(|a| a.contains(&p)).unwrap_or(false);
+    let listed = allowed()
+        .lock()
+        .map(|a| a.artifacts.contains(&p) || a.extensions.contains(&p))
+        .unwrap_or(false);
     if !listed || !p.exists() {
         return Err("not_listed".into());
     }
     if !reveal {
         return open::that_detached(&p).map_err(|e| format!("open failed: {e}"));
     }
-    #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("/usr/bin/open")
-        .arg("-R")
-        .arg(&p)
-        .status();
-    #[cfg(target_os = "windows")]
-    let status = std::process::Command::new("explorer")
-        .arg(format!("/select,{}", p.display()))
-        .status();
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        #[cfg(target_os = "macos")]
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(&p)
+            .status();
+        #[cfg(target_os = "windows")]
+        let status = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", p.display()))
+            .status();
+        status
+            .map(|_| ())
+            .map_err(|e| format!("reveal failed: {e}"))
+    }
+    // Elsewhere: open the containing folder (no binding is left unused on Linux).
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let status = {
+    {
         let dir = if p.is_dir() {
             p.clone()
         } else {
             p.parent().map(Path::to_path_buf).unwrap_or(p.clone())
         };
-        return open::that_detached(dir).map_err(|e| format!("open failed: {e}"));
-    };
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    status
-        .map(|_| ())
-        .map_err(|e| format!("reveal failed: {e}"))
+        open::that_detached(dir).map_err(|e| format!("open failed: {e}"))
+    }
 }
 
 #[cfg(test)]
@@ -604,8 +732,12 @@ mod tests {
                     "timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"Fix the 로그인 page"}}),
                 serde_json::json!({"type":"assistant","timestamp":"2026-01-01T00:01:00Z","message":{"role":"assistant","content":[
                     {"type":"text","text":"I changed the login handler so the token is refreshed."},
-                    {"type":"tool_use","name":"Write","input":{"file_path": work.join("main.rs").display().to_string(),"content":"x"}},
-                    {"type":"tool_use","name":"Edit","input":{"file_path":"/gone/old.rs","old_string":"a","new_string":"b"}}
+                    {"type":"tool_use","id":"write","name":"Write","input":{"file_path": work.join("main.rs").display().to_string(),"content":"x"}},
+                    {"type":"tool_use","id":"edit","name":"Edit","input":{"file_path":"/gone/old.rs","old_string":"a","new_string":"b"}}
+                ]}}),
+                serde_json::json!({"type":"user","timestamp":"2026-01-01T10:01:00+09:00","message":{"content":[
+                    {"type":"tool_result","tool_use_id":"write","content":"ok"},
+                    {"type":"tool_result","tool_use_id":"edit","content":"ok"}
                 ]}}),
             ],
         );
@@ -615,8 +747,10 @@ mod tests {
                 serde_json::json!({"type":"session_meta","payload":{"id":"bbbb-2222","cwd": work.display().to_string()}}),
                 serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user",
                     "content":[{"type":"input_text","text":"Add dark mode"}]}}),
-                serde_json::json!({"type":"response_item","timestamp":"2026-01-02T00:05:00Z","payload":{"type":"custom_tool_call","name":"apply_patch",
+                serde_json::json!({"type":"response_item","timestamp":"2026-01-02T00:05:00Z","payload":{"type":"custom_tool_call","call_id":"patch","name":"apply_patch",
                     "input":"*** Begin Patch\n*** Add File: src/theme.css\n+body{}\n*** End Patch"}}),
+                serde_json::json!({"type":"response_item","timestamp":"2026-01-01T03:05:01Z","payload":{
+                    "type":"custom_tool_call_output","call_id":"patch","output":"Success. Updated the following files:\nA src/theme.css"}}),
             ],
         );
         Roots {
@@ -624,6 +758,77 @@ mod tests {
             codex_sessions: Some(codex),
             ..Roots::default()
         }
+    }
+
+    #[test]
+    fn skips_oversized_records_and_checks_deadline_mid_record() {
+        let bytes = b"1234567890\n12345\nok";
+        let reader = || BufReader::with_capacity(2, &bytes[..]);
+        let lines: Vec<_> = transcript_lines(reader(), 5, || false).collect();
+        assert_eq!(lines, [b"12345".as_slice(), b"ok".as_slice()]);
+        let mut polls = 0;
+        assert!(
+            transcript_lines(reader(), 5, || {
+                polls += 1;
+                polls == 3
+            })
+            .next()
+            .is_none()
+        );
+        assert_eq!(polls, 3);
+    }
+
+    #[test]
+    fn search_respects_roles_and_expanded_lowercase_matches() {
+        let text = format!("{}findme", "İ".repeat(100));
+        assert!(snippet_of(&text, "findme", 20).contains("findme"));
+        for role in ["system", "developer"] {
+            let record = serde_json::json!({"type":"response_item", "payload":{
+                "type":"message", "role":role, "content":"internal"}});
+            assert!(message_texts(&record).is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_or_unconfirmed_calls_do_not_become_artifacts() {
+        use serde_json::json;
+        let mut pending = HashMap::new();
+        let mut changes = Vec::new();
+        for record in [
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Write","id":"a","input":{"file_path":"a"}}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","is_error":true}]}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"b","input":"*** Add File: b"}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"b","output":{"metadata":{"exit_code":1},"output":"failed"}}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"c","input":"*** Add File: c"}}),
+        ] {
+            changes.extend(confirmed_writes(&record, "/work", &mut pending));
+        }
+        assert!(changes.is_empty());
+        let success = json!({"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"c","success":true}});
+        assert_eq!(
+            confirmed_writes(&success, "/work", &mut pending),
+            vec![(
+                Path::new("/work").join("c").display().to_string(),
+                "created"
+            )]
+        );
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn refreshing_artifacts_revokes_paths_missing_from_the_new_list() {
+        let dir = tmp("artifacts-revoke");
+        let roots = sample(&dir);
+        let file = dir.join("work/main.rs");
+        listed_artifacts(&roots, 1, 50);
+        assert!(allowed().lock().unwrap().artifacts.contains(&file));
+        listed_artifacts(&Roots::default(), 1, 50);
+        assert!(file.is_file());
+        assert_eq!(
+            open_listed(file.to_str().unwrap(), false),
+            Err("not_listed".into())
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -674,7 +879,8 @@ mod tests {
         let theme = by["theme.css"];
         assert_eq!(theme.provider, "codex");
         assert!(theme.path.ends_with("work/src/theme.css"), "{}", theme.path);
-        assert!(list.windows(2).all(|w| w[0].at >= w[1].at), "newest first");
+        // 03:05Z is later than 10:01+09:00 on the same date.
+        assert_eq!(list[0].name, "theme.css");
         fs::remove_dir_all(&dir).ok();
     }
 

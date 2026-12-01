@@ -125,8 +125,11 @@ fn next_at_time<Tz: TimeZone>(
     days: Option<&[u8]>,
 ) -> Option<DateTime<Utc>> {
     let local = after.with_timezone(tz);
-    for offset in 0..=8 {
-        let date = local.date_naive() + ChronoDuration::days(offset);
+    // A weekly occurrence can fall in a DST gap, leaving the next one two weeks away.
+    for offset in 0..=14 {
+        let date = local
+            .date_naive()
+            .checked_add_signed(ChronoDuration::days(offset))?;
         if let Some(days) = days
             && !days.contains(&(date.weekday().num_days_from_monday() as u8))
         {
@@ -151,7 +154,9 @@ fn next_run_in<Tz: TimeZone>(tz: &Tz, s: &Schedule) -> Option<DateTime<Utc>> {
         When::Once { at } => s.last_run.is_none().then_some(*at),
         When::Daily { time } => next_at_time(tz, from, parse_time(time)?, None),
         When::Weekly { days, time } => next_at_time(tz, from, parse_time(time)?, Some(days)),
-        When::Interval { hours } => Some(from + ChronoDuration::hours(i64::from(*hours))),
+        When::Interval { hours } => {
+            from.checked_add_signed(ChronoDuration::hours(i64::from(*hours)))
+        }
     }
 }
 
@@ -162,19 +167,39 @@ pub fn next_run(s: &Schedule) -> Option<DateTime<Utc>> {
 struct Store {
     file: PathBuf,
     list: Mutex<Vec<Schedule>>,
+    load_error: Option<String>,
 }
 
 impl Store {
     fn load(data_dir: &Path) -> Store {
         let file = data_dir.join(FILE);
-        let list: Vec<Schedule> = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        let (list, load_error) = match Self::read(&file) {
+            Ok(list) => (list, None),
+            Err(error) => {
+                tracing::error!(%error, "cannot safely load schedules; writes are disabled");
+                (Vec::new(), Some(error.to_string()))
+            }
+        };
         Store {
             file,
             list: Mutex::new(list),
+            load_error,
         }
+    }
+
+    fn read(file: &Path) -> std::io::Result<Vec<Schedule>> {
+        let Some(raw) = crate::store::read_optional(file)? else {
+            return Ok(Vec::new());
+        };
+        if let Ok(list) = serde_json::from_slice(&raw) {
+            return Ok(list);
+        }
+        crate::store::back_up_corrupt(file, &raw)?;
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&raw).unwrap_or_default();
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| serde_json::from_value(row).ok())
+            .collect())
     }
 }
 
@@ -211,10 +236,14 @@ fn persist(file: &Path, list: &[Schedule]) -> Result<(), String> {
 fn with<T>(f: impl FnOnce(&mut Vec<Schedule>) -> Result<T, String>) -> Result<T, String> {
     let s = current().ok_or("not_ready")?;
     let mut list = s.list.lock().map_err(|_| "poisoned")?;
-    let before = list.clone();
-    let out = f(&mut list)?;
-    if *list != before {
-        persist(&s.file, &list)?;
+    if let Some(error) = &s.load_error {
+        return Err(error.clone());
+    }
+    let mut staged = list.clone();
+    let out = f(&mut staged)?;
+    if *list != staged {
+        persist(&s.file, &staged)?;
+        *list = staged;
     }
     Ok(out)
 }
@@ -333,9 +362,12 @@ pub fn delete(id: &str) -> Result<(), String> {
 }
 
 /// Mark `id` as run now (so it is not started twice) and return what to start.
-fn claim(id: &str, now: DateTime<Utc>) -> Result<Schedule, String> {
+fn claim(id: &str, now: DateTime<Utc>, only_if_due: bool) -> Result<Schedule, String> {
     with(|list| {
         let s = list.iter_mut().find(|s| s.id == id).ok_or("not_found")?;
+        if only_if_due && !is_due(s, now) {
+            return Err("not_due".into());
+        }
         s.last_run = Some(now);
         s.runs = s.runs.saturating_add(1);
         s.last_error = None;
@@ -360,7 +392,7 @@ async fn start(s: Schedule) {
         let req = crate::sessions::SendSessionPromptReq {
             provider: s.provider,
             session_id: r.session_id.clone(),
-            resume_id: None,
+            resume_id: Some(r.session_id.clone()),
             cwd: Some(s.cwd.clone()),
             prompt: s.prompt.clone(),
             auto_send: true,
@@ -370,10 +402,18 @@ async fn start(s: Schedule) {
             route: None,
             fork: false,
         };
-        match crate::sessions::send_prompt_to_session(req).await {
-            Ok(_) => tracing::info!(schedule = %s.name, "scheduled continue sent"),
+        match crate::sessions::send_prompt_to_session(req)
+            .await
+            .and_then(|r| {
+                if r.auto_sent {
+                    Ok(())
+                } else {
+                    Err("Scheduled prompt was not sent".to_owned())
+                }
+            }) {
+            Ok(()) => tracing::info!(schedule = %s.id, "scheduled continue sent"),
             Err(e) => {
-                tracing::warn!(schedule = %s.name, error = %e, "scheduled continue failed");
+                tracing::warn!(schedule = %s.id, error = %e, "scheduled continue failed");
                 record_error(&s.id, e);
             }
         }
@@ -389,9 +429,9 @@ async fn start(s: Schedule) {
         worktree: None,
     };
     match crate::sessions::start_new_session(req).await {
-        Ok(_) => tracing::info!(schedule = %s.name, "scheduled session started"),
+        Ok(_) => tracing::info!(schedule = %s.id, "scheduled session started"),
         Err(e) => {
-            tracing::warn!(schedule = %s.name, error = %e, "scheduled session failed");
+            tracing::warn!(schedule = %s.id, error = %e, "scheduled session failed");
             record_error(&s.id, e);
         }
     }
@@ -399,7 +439,7 @@ async fn start(s: Schedule) {
 
 /// Start `id` now, whatever its timing.
 pub async fn run_now(id: &str) -> Result<ScheduleView, String> {
-    let s = claim(id, Utc::now())?;
+    let s = claim(id, Utc::now(), false)?;
     start(s.clone()).await;
     Ok(list()
         .into_iter()
@@ -407,10 +447,14 @@ pub async fn run_now(id: &str) -> Result<ScheduleView, String> {
         .unwrap_or_else(|| view(&s)))
 }
 
+fn is_due(s: &Schedule, now: DateTime<Utc>) -> bool {
+    s.enabled && next_run(s).is_some_and(|n| n <= now)
+}
+
 /// Ids due at `now`.
 fn due(list: &[Schedule], now: DateTime<Utc>) -> Vec<String> {
     list.iter()
-        .filter(|s| s.enabled && next_run(s).is_some_and(|n| n <= now))
+        .filter(|s| is_due(s, now))
         .map(|s| s.id.clone())
         .collect()
 }
@@ -423,7 +467,7 @@ pub async fn tick() {
         .and_then(|s| s.list.lock().ok().map(|l| due(&l, now)))
         .unwrap_or_default();
     for id in ids {
-        if let Ok(s) = claim(&id, now) {
+        if let Ok(s) = claim(&id, Utc::now(), true) {
             start(s).await;
         }
     }
@@ -529,6 +573,78 @@ mod tests {
         assert!(due(std::slice::from_ref(&s), now).is_empty());
         s.enabled = false;
         assert!(due(std::slice::from_ref(&s), now + ChronoDuration::hours(5)).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn weekly_schedule_skips_one_spring_dst_gap() {
+        const TEST: &str = "schedules::tests::weekly_schedule_skips_one_spring_dst_gap";
+        // chrono::Local uses process-wide time-zone state. Isolate this test's zone.
+        if std::env::var("SEEAGENTS_TEST_NY_TZ").as_deref() != Ok("1") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env("TZ", "America/New_York")
+                .env("SEEAGENTS_TEST_NY_TZ", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let s = sched(
+            When::Weekly {
+                days: vec![6],
+                time: "02:30".into(),
+            },
+            utc("2026-03-01T07:30:00Z"),
+        );
+        assert_eq!(next_run(&s), Some(utc("2026-03-15T06:30:00Z")));
+    }
+
+    #[test]
+    fn due_claim_rechecks_state_and_commits_only_after_persisting() {
+        let dir = std::env::temp_dir().join(format!("seeagents-claim-{}", uuid::Uuid::new_v4()));
+        let now = utc("2026-03-01T00:00:00Z");
+        let s = sched(When::Once { at: now }, now);
+        persist(&dir.join(FILE), std::slice::from_ref(&s)).unwrap();
+        TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
+        set_enabled("s", false).unwrap();
+        assert!(claim("s", now, true).is_err());
+        set_enabled("s", true).unwrap();
+        with(|l| {
+            l[0].when = When::Once {
+                at: now + ChronoDuration::days(1),
+            };
+            Ok(())
+        })
+        .unwrap();
+        assert!(claim("s", now, true).is_err());
+        let later = now + ChronoDuration::days(1);
+        // Force an atomic rename failure without depending on Unix permission bits.
+        std::fs::remove_file(dir.join(FILE)).unwrap();
+        std::fs::create_dir(dir.join(FILE)).unwrap();
+        assert!(claim("s", later, true).is_err());
+        assert_eq!(list()[0].schedule.runs, 0);
+        std::fs::remove_dir(dir.join(FILE)).unwrap();
+        assert_eq!(claim("s", later, false).unwrap().runs, 1);
+        assert!(claim("s", later, true).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_schedule_keeps_other_entries_and_the_original_bytes() {
+        let dir = std::env::temp_dir().join(format!("seeagents-recover-{}", uuid::Uuid::new_v4()));
+        let valid = sched(When::Interval { hours: 1 }, Utc::now());
+        let raw = serde_json::to_vec(&serde_json::json!([{"invalid": true}, valid])).unwrap();
+        crate::store::write_private(&dir.join(FILE), &raw).unwrap();
+        let data = Store::load(&dir);
+        assert_eq!(data.list.into_inner().unwrap(), [valid]);
+        let backup = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name() != FILE)
+            .unwrap();
+        assert_eq!(std::fs::read(backup.path()).unwrap(), raw);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

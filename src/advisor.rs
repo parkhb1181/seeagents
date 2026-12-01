@@ -5,6 +5,9 @@ use chrono::{Datelike, NaiveDate, Utc};
 const KRW_PER_USD: f64 = 1400.0;
 
 pub fn compute_next_renewal(billing: &BillingInfo) -> (Option<String>, Option<i64>) {
+    if !billing.auto_renew {
+        return (None, None);
+    }
     let today = Utc::now().date_naive();
 
     if let Some(ref raw) = billing.next_renewal_date
@@ -51,20 +54,26 @@ fn clamp_day(year: i32, month: u32, day: u32) -> NaiveDate {
 }
 
 fn find_primary_windows(windows: &[QuotaWindow]) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
-    let session = windows.iter().find(|w| {
-        let l = w.label.to_lowercase();
-        l == "session"
-            || l.contains("5h")
-            || l.contains("session")
-            || w.window_seconds == Some(18000)
-    });
-    let weekly = windows.iter().find(|w| {
-        let l = w.label.to_lowercase();
-        l == "weekly"
-            || l.contains("weekly")
-            || l.contains("7d")
-            || w.window_seconds == Some(604800)
-    });
+    let session = windows
+        .iter()
+        .filter(|w| !w.id.starts_with("agy-m-"))
+        .find(|w| {
+            let l = w.label.to_lowercase();
+            l == "session"
+                || l.contains("5h")
+                || l.contains("session")
+                || w.window_seconds == Some(18000)
+        });
+    let weekly = windows
+        .iter()
+        .filter(|w| !w.id.starts_with("agy-m-"))
+        .find(|w| {
+            let l = w.label.to_lowercase();
+            l == "weekly"
+                || l.contains("weekly")
+                || l.contains("7d")
+                || w.window_seconds == Some(604800)
+        });
     (session, weekly)
 }
 
@@ -415,7 +424,23 @@ pub fn build_dashboard(
 
         let is_session_empty = session_rem.is_some_and(|r| r <= 1.0);
         let is_weekly_empty = weekly_rem.is_some_and(|r| r <= 1.0);
-        let has_usable_quota = !is_session_empty && !is_weekly_empty;
+        // Fallback Antigravity responses report independent per-model buckets.
+        // A single usable model is sufficient. Missing measurements stay unknown.
+        let model_only = acc.provider == ProviderKind::Antigravity
+            && session_win.is_none()
+            && weekly_win.is_none();
+        let model_remaining = acc
+            .windows
+            .iter()
+            .filter_map(|w| w.remaining_percent)
+            .reduce(f64::max);
+        let has_usable_quota = !is_session_empty
+            && !is_weekly_empty
+            && (!model_only || model_remaining.is_some_and(|remaining| remaining > 1.0));
+        let quota_unknown = model_only
+            && !has_usable_quota
+            && (acc.windows.is_empty()
+                || acc.windows.iter().any(|w| w.remaining_percent.is_none()));
 
         if !acc.enabled {
             reasons.push(text.disabled());
@@ -605,7 +630,10 @@ pub fn build_dashboard(
             }
 
             for promo in &store.promo_events {
-                if !promo.active || promo.expires_at.is_some_and(|exp| exp <= now) {
+                if !promo.active
+                    || promo.starts_at.is_some_and(|start| start > now)
+                    || promo.expires_at.is_some_and(|exp| exp <= now)
+                {
                     continue;
                 }
                 if promo.provider.is_none() || promo.provider == Some(acc.provider) {
@@ -619,7 +647,9 @@ pub fn build_dashboard(
             }
 
             // Exhausted handling
-            if !has_usable_quota && banked.is_empty() {
+            if quota_unknown {
+                reasons.insert(0, text.quota_unknown());
+            } else if !has_usable_quota && banked.is_empty() {
                 score = (score * 0.1).min(5.0);
                 reasons.insert(0, text.exhausted());
             } else if !has_usable_quota && !banked.is_empty() {
@@ -628,7 +658,10 @@ pub fn build_dashboard(
             }
 
             if score == 0.0 && has_usable_quota {
-                let rem = weekly_rem.or(session_rem).unwrap_or(50.0);
+                let rem = weekly_rem
+                    .or(session_rem)
+                    .or(model_remaining.filter(|_| model_only))
+                    .unwrap_or(50.0);
                 score = (rem * 0.15 * tier_weight).clamp(5.0, 25.0);
             }
         }
@@ -943,6 +976,106 @@ mod tests {
         let ids: Vec<&str> = dash.accounts.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(ids, ["claude-oauth", "other-local"]);
         assert_eq!(dash.recommendations.len(), 2);
+    }
+
+    #[test]
+    fn codex_workspace_ids_override_shared_login_address() {
+        let mut local = account("local", 50.0, 80, &[]);
+        local.provider = ProviderKind::Codex;
+        local.source = AccountSource::LocalAuto;
+        local.email = Some(["fixture", "invalid"].join("@"));
+        local.credentials =
+            serde_json::from_value(serde_json::json!({"external_account_id":"a"})).unwrap();
+        let mut oauth = local.clone();
+        oauth.id = "oauth".into();
+        oauth.source = AccountSource::OAuth;
+        oauth.credentials.as_mut().unwrap().external_account_id = Some("b".into());
+        assert!(!is_duplicate_login(&local, std::slice::from_ref(&oauth)));
+        oauth.credentials.as_mut().unwrap().external_account_id = Some("a".into());
+        oauth.email = None;
+        assert!(is_duplicate_login(&local, &[oauth]));
+    }
+
+    #[test]
+    fn model_only_quota_distinguishes_available_exhausted_and_unknown() {
+        let mut acc = account("model-only", 0.0, 70, &[]);
+        acc.provider = ProviderKind::Antigravity;
+        let model = &mut acc.windows[0];
+        model.id = "agy-m-0".into();
+        model.label = "Model A".into();
+        model.window_seconds = None;
+        let mut store = PersistedStore {
+            accounts: vec![acc],
+            ..Default::default()
+        };
+        let dashboard = |s: &PersistedStore| build_dashboard(s, NewsSnapshot::default(), "en");
+        let exhausted = dashboard(&store);
+        assert!(exhausted.recommendations.is_empty());
+        assert!(
+            exhausted.accounts[0]
+                .burn_reasons
+                .contains(&Text::new("en").exhausted())
+        );
+        let mut other = store.accounts[0].windows[0].clone();
+        other.id = "agy-m-1".into();
+        other.remaining_percent = None;
+        store.accounts[0].windows.push(other);
+        let unknown = dashboard(&store);
+        assert!(unknown.recommendations.is_empty());
+        assert!(
+            unknown.accounts[0]
+                .burn_reasons
+                .contains(&Text::new("en").quota_unknown())
+        );
+        store.accounts[0].windows[1].remaining_percent = Some(50.0);
+        assert_eq!(dashboard(&store).recommendations.len(), 1);
+    }
+
+    #[test]
+    fn future_promo_does_not_affect_recommendation() {
+        let mut store = PersistedStore {
+            accounts: vec![account("example", 50.0, 100, &[])],
+            ..Default::default()
+        };
+        let baseline = build_dashboard(&store, NewsSnapshot::default(), "en")
+            .recommendations
+            .remove(0);
+        store.promo_events.push(PromoEvent {
+            id: "forecast".into(),
+            provider: None,
+            title: "Fixture event".into(),
+            description: "Fixture description".into(),
+            event_type: "fixture".into(),
+            starts_at: Some(Utc::now() + Duration::days(1)),
+            expires_at: None,
+            url: None,
+            active: true,
+        });
+        let future = build_dashboard(&store, NewsSnapshot::default(), "en")
+            .recommendations
+            .remove(0);
+        assert_eq!(future.score, baseline.score);
+        assert_eq!(future.headline, baseline.headline);
+        store.promo_events[0].starts_at = Some(Utc::now() - Duration::days(1));
+        let active = build_dashboard(&store, NewsSnapshot::default(), "en")
+            .recommendations
+            .remove(0);
+        assert!(active.score > baseline.score);
+    }
+
+    #[test]
+    fn cancelled_billing_does_not_generate_a_renewal() {
+        let mut billing = BillingInfo {
+            renewal_day: Some(1),
+            next_renewal_date: Some(Utc::now().date_naive().to_string()),
+            auto_renew: false,
+            ..Default::default()
+        };
+        assert_eq!(compute_next_renewal(&billing), (None, None));
+        // Accounts created in code renew like ones deserialized without the field.
+        assert!(BillingInfo::default().auto_renew);
+        billing.auto_renew = true;
+        assert_eq!(compute_next_renewal(&billing).1, Some(0));
     }
 
     #[test]

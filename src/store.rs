@@ -1,11 +1,14 @@
 use crate::models::{AccountRecord, NotificationSettings, PersistedStore, PromoEvent};
 use crate::settings::{self, FieldError, Settings};
+use std::io;
 use std::path::{Path, PathBuf};
-use tokio::sync::RwLock;
+use std::sync::Arc;
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
 
 pub struct Store {
     path: PathBuf,
-    data: RwLock<PersistedStore>,
+    data: Arc<RwLock<PersistedStore>>,
+    load_error: Option<String>,
 }
 
 /// Why a settings update was not applied.
@@ -32,7 +35,7 @@ pub fn default_data_dir() -> PathBuf {
 /// (nocap, and nocap's own predecessor token-radar). The old file is copied, never
 /// moved or modified, and an existing SeeAgents store is never overwritten.
 fn migrate_legacy_store(config_base: &std::path::Path, target: &std::path::Path) -> bool {
-    if target.exists() {
+    if !matches!(std::fs::symlink_metadata(target), Err(e) if e.kind() == io::ErrorKind::NotFound) {
         return false;
     }
     for legacy_dir in ["nocap", "token-radar"] {
@@ -49,23 +52,32 @@ fn migrate_legacy_store(config_base: &std::path::Path, target: &std::path::Path)
 
 /// Read `store.json`. A file that exists but cannot be parsed is copied aside first,
 /// so the next save can not silently destroy the accounts it held.
-fn read_store(path: &Path) -> PersistedStore {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return PersistedStore::default();
+fn read_store(path: &Path) -> io::Result<PersistedStore> {
+    let Some(raw) = read_optional(path)? else {
+        return Ok(PersistedStore::default());
     };
-    match serde_json::from_str::<PersistedStore>(&raw) {
-        Ok(data) => data,
+    match serde_json::from_slice(&raw) {
+        Ok(data) => Ok(data),
         Err(_) => {
-            let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-            let backup = path.with_extension(format!("json.corrupt-{stamp}"));
-            let kept = write_private(&backup, raw.as_bytes()).is_ok();
-            tracing::warn!(
-                backup_written = kept,
-                "store.json could not be parsed; starting with an empty store"
-            );
-            PersistedStore::default()
+            back_up_corrupt(path, &raw)?;
+            Ok(PersistedStore::default())
         }
     }
+}
+
+pub(crate) fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn back_up_corrupt(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let backup = path.with_extension(format!("json.corrupt-{}", uuid::Uuid::new_v4().simple()));
+    write_private(&backup, bytes)?;
+    tracing::warn!("invalid stored JSON preserved in a private backup");
+    Ok(())
 }
 
 /// Write `bytes` to `path` atomically, readable by the owner only from the first byte:
@@ -140,10 +152,17 @@ impl Store {
     }
 
     fn open(path: PathBuf) -> Self {
-        let data = read_store(&path);
+        let (data, load_error) = match read_store(&path) {
+            Ok(data) => (data, None),
+            Err(error) => {
+                tracing::error!(%error, "cannot safely load account store; writes are disabled");
+                (PersistedStore::default(), Some(error.to_string()))
+            }
+        };
         Self {
             path,
-            data: RwLock::new(data),
+            data: Arc::new(RwLock::new(data)),
+            load_error,
         }
     }
 
@@ -152,13 +171,25 @@ impl Store {
         &self.path
     }
 
-    /// Serialize under the lock, write on the blocking pool (atomic rename).
-    async fn persist_locked(path: &Path, data: &PersistedStore) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
-        let path = path.to_path_buf();
-        tokio::task::spawn_blocking(move || write_store(&path, &json))
-            .await
-            .map_err(|e| e.to_string())?
+    /// Keep the write lock through both the rename and the in-memory commit, even if
+    /// the request awaiting this blocking job disconnects.
+    async fn commit(
+        &self,
+        mut guard: OwnedRwLockWriteGuard<PersistedStore>,
+        next: PersistedStore,
+    ) -> Result<(), String> {
+        if let Some(error) = &self.load_error {
+            return Err(error.clone());
+        }
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            let json = serde_json::to_string_pretty(&next).map_err(|e| e.to_string())?;
+            write_store(&path, &json)?;
+            *guard = next;
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     pub async fn snapshot(&self) -> PersistedStore {
@@ -166,13 +197,14 @@ impl Store {
     }
 
     pub async fn upsert_account(&self, account: AccountRecord) -> Result<AccountRecord, String> {
-        let mut guard = self.data.write().await;
-        if let Some(existing) = guard.accounts.iter_mut().find(|a| a.id == account.id) {
+        let guard = self.data.clone().write_owned().await;
+        let mut staged = guard.clone();
+        if let Some(existing) = staged.accounts.iter_mut().find(|a| a.id == account.id) {
             *existing = account.clone();
         } else {
-            guard.accounts.push(account.clone());
+            staged.accounts.push(account.clone());
         }
-        Self::persist_locked(&self.path, &guard).await?;
+        self.commit(guard, staged).await?;
         Ok(account)
     }
 
@@ -180,44 +212,48 @@ impl Store {
     where
         F: FnOnce(&mut AccountRecord),
     {
-        let mut guard = self.data.write().await;
-        let updated = if let Some(acc) = guard.accounts.iter_mut().find(|a| a.id == id) {
+        let guard = self.data.clone().write_owned().await;
+        let mut staged = guard.clone();
+        let updated = if let Some(acc) = staged.accounts.iter_mut().find(|a| a.id == id) {
             f(acc);
             Some(acc.clone())
         } else {
             None
         };
         if updated.is_some() {
-            Self::persist_locked(&self.path, &guard).await?;
+            self.commit(guard, staged).await?;
         }
         Ok(updated)
     }
 
     pub async fn delete_account(&self, id: &str) -> Result<bool, String> {
-        let mut guard = self.data.write().await;
-        let before = guard.accounts.len();
-        guard.accounts.retain(|a| a.id != id);
-        let removed = guard.accounts.len() < before;
+        let guard = self.data.clone().write_owned().await;
+        let mut staged = guard.clone();
+        let before = staged.accounts.len();
+        staged.accounts.retain(|a| a.id != id);
+        let removed = staged.accounts.len() < before;
         if removed {
-            Self::persist_locked(&self.path, &guard).await?;
+            self.commit(guard, staged).await?;
         }
         Ok(removed)
     }
 
     pub async fn add_promo_event(&self, event: PromoEvent) -> Result<PromoEvent, String> {
-        let mut guard = self.data.write().await;
-        guard.promo_events.push(event.clone());
-        Self::persist_locked(&self.path, &guard).await?;
+        let guard = self.data.clone().write_owned().await;
+        let mut staged = guard.clone();
+        staged.promo_events.push(event.clone());
+        self.commit(guard, staged).await?;
         Ok(event)
     }
 
     pub async fn delete_promo_event(&self, id: &str) -> Result<bool, String> {
-        let mut guard = self.data.write().await;
-        let before = guard.promo_events.len();
-        guard.promo_events.retain(|e| e.id != id);
-        let removed = guard.promo_events.len() < before;
+        let guard = self.data.clone().write_owned().await;
+        let mut staged = guard.clone();
+        let before = staged.promo_events.len();
+        staged.promo_events.retain(|e| e.id != id);
+        let removed = staged.promo_events.len() < before;
         if removed {
-            Self::persist_locked(&self.path, &guard).await?;
+            self.commit(guard, staged).await?;
         }
         Ok(removed)
     }
@@ -226,9 +262,10 @@ impl Store {
         &self,
         settings: NotificationSettings,
     ) -> Result<NotificationSettings, String> {
-        let mut guard = self.data.write().await;
-        guard.notifications = settings.clone();
-        Self::persist_locked(&self.path, &guard).await?;
+        let guard = self.data.clone().write_owned().await;
+        let mut staged = guard.clone();
+        staged.notifications = settings.clone();
+        self.commit(guard, staged).await?;
         Ok(settings)
     }
 
@@ -242,14 +279,14 @@ impl Store {
         &self,
         patch: &serde_json::Value,
     ) -> Result<Settings, SettingsUpdateError> {
-        let mut guard = self.data.write().await;
+        let guard = self.data.clone().write_owned().await;
+        let mut staged = guard.clone();
         let current = settings::from_stored(&guard.settings);
         let next = settings::apply_patch(&current, patch).map_err(SettingsUpdateError::Invalid)?;
-        let previous = std::mem::replace(&mut guard.settings, next.to_value());
-        if let Err(e) = Self::persist_locked(&self.path, &guard).await {
-            guard.settings = previous;
-            return Err(SettingsUpdateError::Storage(e));
-        }
+        staged.settings = next.to_value();
+        self.commit(guard, staged)
+            .await
+            .map_err(SettingsUpdateError::Storage)?;
         Ok(next)
     }
 }
@@ -372,6 +409,56 @@ mod tests {
         // An older store without a settings block still loads its accounts.
         assert!(reopened.snapshot().await.accounts.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unreadable_store_blocks_later_writes_and_invalid_utf8_is_preserved() {
+        let dir = temp_dir("unreadable");
+        let path = dir.join("store.json");
+        std::fs::create_dir_all(&path).unwrap();
+        let store = Store::load_from(&dir);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(matches!(
+            store.update_settings(&json!({"theme":"dark"})).await,
+            Err(SettingsUpdateError::Storage(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
+        let restored = Store::load_from(&dir);
+        restored
+            .update_settings(&json!({"theme":"dark"}))
+            .await
+            .unwrap();
+        let backup = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .find(|e| e.path() != path)
+            .unwrap();
+        assert_eq!(std::fs::read(backup.path()).unwrap(), [0xff]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_account_delete_does_not_leak_into_next_save() {
+        let dir = temp_dir("failed-delete");
+        let path = dir.join("store.json");
+        let store = Store::load_from(&dir);
+        let account = serde_json::from_value(json!({
+            "id":"test", "label":"test", "provider":"codex", "source":"manual", "enabled":true
+        }))
+        .unwrap();
+        store.upsert_account(account).await.unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(store.delete_account("test").await.is_err());
+        assert_eq!(store.snapshot().await.accounts.len(), 1);
+        std::fs::remove_dir(&path).unwrap();
+        store
+            .update_settings(&json!({"theme":"dark"}))
+            .await
+            .unwrap();
+        assert_eq!(Store::load_from(&dir).snapshot().await.accounts.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

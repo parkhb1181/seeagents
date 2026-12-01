@@ -4,6 +4,8 @@ use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
 pub const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
@@ -41,12 +43,12 @@ fn decode_credential_json(bytes: &[u8]) -> Option<Value> {
     }
 }
 
-fn read_local_claude_email() -> Option<String> {
-    let home = dirs::home_dir()?;
-    for path in [
-        home.join(".claude.json"),
-        home.join(".claude").join(".claude.json"),
-    ] {
+fn read_local_claude_email(config_dir: &Path, default_home: Option<&Path>) -> Option<String> {
+    let legacy = default_home.map(|home| home.join(".claude.json"));
+    for path in legacy
+        .into_iter()
+        .chain(std::iter::once(config_dir.join(".claude.json")))
+    {
         if let Ok(raw) = std::fs::read_to_string(&path)
             && let Ok(v) = serde_json::from_str::<Value>(&raw)
             && let Some(email) = v
@@ -62,17 +64,36 @@ fn read_local_claude_email() -> Option<String> {
 }
 
 pub async fn discover_local(include_keychain: bool) -> Option<AccountRecord> {
-    let mut raw_bytes: Option<Vec<u8>> = None;
+    let custom = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    discover_in(
+        dirs::home_dir().as_deref(),
+        custom.as_deref(),
+        include_keychain,
+    )
+    .await
+}
 
-    if let Some(home) = dirs::home_dir() {
-        let path = home.join(".claude").join(".credentials.json");
-        if let Ok(bytes) = std::fs::read(&path) {
-            raw_bytes = Some(bytes);
-        }
-    }
-
+async fn discover_in(
+    home: Option<&Path>,
+    custom: Option<&Path>,
+    include_keychain: bool,
+) -> Option<AccountRecord> {
+    let dir = custom
+        .map(Path::to_owned)
+        .or_else(|| home.map(|h| h.join(".claude")))?;
+    // Claude Code keeps a separate Keychain service for named config directories.
+    let suffix = custom.map(|path| {
+        format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()))[..8].to_owned()
+    });
+    let mut raw_bytes = std::fs::read(dir.join(".credentials.json")).ok();
     if raw_bytes.is_none() && include_keychain {
-        raw_bytes = read_macos_keychain("Claude Code-credentials").await;
+        let service = suffix
+            .as_ref()
+            .map(|s| format!("Claude Code-credentials-{s}"))
+            .unwrap_or_else(|| "Claude Code-credentials".into());
+        raw_bytes = read_macos_keychain(&service).await;
     }
 
     let bytes = raw_bytes?;
@@ -87,13 +108,13 @@ pub async fn discover_local(include_keychain: bool) -> Option<AccountRecord> {
         oauth.get("subscriptionType").and_then(Value::as_str),
         oauth.get("rateLimitTier").and_then(Value::as_str),
     );
-    let email = read_local_claude_email();
+    let email = read_local_claude_email(&dir, home.filter(|_| custom.is_none()));
     let label = email
         .clone()
         .unwrap_or_else(|| "Claude Code local account".into());
 
     Some(AccountRecord {
-        id: "claude-local-default".into(),
+        id: format!("claude-local-{}", suffix.as_deref().unwrap_or("default")),
         provider: ProviderKind::Claude,
         source: AccountSource::LocalAuto,
         label,
@@ -129,6 +150,7 @@ async fn read_macos_keychain(service: &str) -> Option<Vec<u8>> {
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(20),
         Command::new("/usr/bin/security")
+            .kill_on_drop(true)
             .args(["find-generic-password", "-s", service, "-w"])
             .output(),
     )
@@ -192,6 +214,7 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
         .and_then(|c| c.access_token.clone())
         .ok_or_else(|| "No Claude OAuth token".to_owned())?;
 
+    let mut verified_profile = None;
     let usage_res = fetch_usage(client, &token).await;
     let usage_val = match usage_res {
         Ok(v) => v,
@@ -204,11 +227,94 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
                 .unwrap();
             fetch_usage(client, &fresh).await?
         }
+        Err(e)
+            if e.starts_with("Claude API HTTP 401 ")
+                && account.source == AccountSource::LocalAuto
+                && account.last_synced_at.is_some() =>
+        {
+            // A just-discovered credential is already current. On a later sync,
+            // only consult Keychain if this process has applied the user's vault setting.
+            let vault_allowed = crate::settings::applied().is_some_and(|s| s.credential_vault);
+            let fresh = discover_local(vault_allowed)
+                .await
+                .and_then(|acc| acc.credentials)
+                .and_then(|creds| creds.access_token)
+                .filter(|fresh| fresh != &token)
+                .ok_or(e)?;
+            let profile = fetch_profile(client, &fresh).await?;
+            if !profile_matches_account(account, &profile) {
+                return Err("The active Claude login does not match this account".into());
+            }
+            let usage = fetch_usage(client, &fresh).await?;
+            account.credentials.as_mut().unwrap().access_token = Some(fresh);
+            verified_profile = Some(profile);
+            usage
+        }
         Err(e) => return Err(e),
     };
 
-    account.windows = parse_windows(&usage_val)?;
-    account.api_banked_resets = parse_banked_resets(&usage_val, Utc::now());
+    apply_usage(&usage_val, account)?;
+    let active_token = account
+        .credentials
+        .as_ref()
+        .and_then(|c| c.access_token.as_deref())
+        .unwrap_or(&token);
+    let profile = match verified_profile {
+        Some(profile) => Some(profile),
+        None => fetch_profile(client, active_token).await.ok(),
+    };
+    if let Some(profile) = profile {
+        if let Some(id) = profile.pointer("/account/uuid").and_then(Value::as_str)
+            && let Some(creds) = account.credentials.as_mut()
+        {
+            creds.external_account_id = Some(id.to_owned());
+        }
+        if let Some(email) = profile_email(&profile) {
+            account.email = Some(email.to_owned());
+            if super::is_placeholder_label(&account.label) || account.label.is_empty() {
+                account.label = email.to_owned();
+            }
+        }
+        if let Some(plan) = format_claude_plan(
+            profile
+                .pointer("/organization/organization_type")
+                .and_then(Value::as_str),
+            profile
+                .pointer("/organization/rate_limit_tier")
+                .and_then(Value::as_str),
+        ) {
+            account.plan = Some(plan);
+        }
+    }
+    Ok(())
+}
+
+fn profile_email(profile: &Value) -> Option<&str> {
+    profile
+        .pointer("/account/email")
+        .or_else(|| profile.pointer("/account/email_address"))
+        .and_then(Value::as_str)
+}
+
+fn profile_matches_account(account: &AccountRecord, profile: &Value) -> bool {
+    if let Some(expected) = account
+        .credentials
+        .as_ref()
+        .and_then(|c| c.external_account_id.as_deref())
+    {
+        return Some(expected) == profile.pointer("/account/uuid").and_then(Value::as_str);
+    }
+    account
+        .email
+        .as_deref()
+        .zip(profile_email(profile))
+        .is_some_and(|(left, right)| !left.is_empty() && left.eq_ignore_ascii_case(right))
+}
+
+fn apply_usage(usage_val: &Value, account: &mut AccountRecord) -> Result<(), String> {
+    account.windows = parse_windows(usage_val)?;
+    account.api_banked_resets = parse_banked_resets(usage_val, Utc::now());
+    account.extra_credits_balance = None;
     // Parse Claude Extra Usage / Usage Credits (`extra_usage`) if enabled on the account
     if let Some(eu) = usage_val.get("extra_usage").and_then(Value::as_object) {
         let enabled = eu
@@ -233,35 +339,6 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
                 resets_at: None,
                 extra_note: Some(format!("${:.2} / ${:.2}", used / 100.0, limit / 100.0)),
             });
-        }
-    }
-
-    // Optional profile enrichment
-    let active_token = account
-        .credentials
-        .as_ref()
-        .and_then(|c| c.access_token.clone())
-        .unwrap_or(token);
-    if let Ok(profile) = fetch_profile(client, &active_token).await {
-        if let Some(email) = profile
-            .pointer("/account/email")
-            .or_else(|| profile.pointer("/account/email_address"))
-            .and_then(Value::as_str)
-        {
-            account.email = Some(email.to_owned());
-            if super::is_placeholder_label(&account.label) || account.label.is_empty() {
-                account.label = email.to_owned();
-            }
-        }
-        if let Some(plan) = format_claude_plan(
-            profile
-                .pointer("/organization/organization_type")
-                .and_then(Value::as_str),
-            profile
-                .pointer("/organization/rate_limit_tier")
-                .and_then(Value::as_str),
-        ) {
-            account.plan = Some(plan);
         }
     }
 
@@ -531,5 +608,53 @@ mod banked_tests {
         assert_eq!(g1[0].source, "claude_api");
         assert!(got.iter().any(|c| c.id.starts_with("claude-br-grant-4")));
         assert!(parse_banked_resets(&json!({}), now).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn custom_profile_stays_with_its_credentials() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join("profile");
+        std::fs::create_dir_all(&dir).unwrap();
+        let credential = json!({"claudeAiOauth":{"accessToken":"fixture"}});
+        std::fs::write(dir.join(".credentials.json"), credential.to_string()).unwrap();
+        let profile = json!({"oauthAccount":{"emailAddress":"custom-identity"}});
+        std::fs::write(dir.join(".claude.json"), profile.to_string()).unwrap();
+        let default_profile = json!({"oauthAccount":{"emailAddress":"other-identity"}});
+        std::fs::write(root.join(".claude.json"), default_profile.to_string()).unwrap();
+        let found = discover_in(Some(&root), Some(&dir), false).await.unwrap();
+        assert!(found.email.as_deref() == Some("custom-identity"));
+        assert_ne!(found.id, "claude-local-default");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rotated_login_requires_matching_identity() {
+        let mut account = super::super::test_account(ProviderKind::Claude);
+        account.email = Some("fixture".into());
+        let profile = json!({"account":{"email":"Fixture","uuid":"workspace-a"}});
+        assert!(profile_matches_account(&account, &profile));
+        assert!(!profile_matches_account(&account, &json!({})));
+        account.credentials =
+            serde_json::from_value(json!({"external_account_id":"workspace-b"})).unwrap();
+        assert!(!profile_matches_account(&account, &profile));
+    }
+
+    #[test]
+    fn disabled_extra_usage_clears_balance_and_window() {
+        let mut account = super::super::test_account(ProviderKind::Claude);
+        apply_usage(
+            &json!({"extra_usage":{"is_enabled":true,"used_credits":100,"monthly_limit":300}}),
+            &mut account,
+        )
+        .unwrap();
+        assert_eq!(account.extra_credits_balance, Some(2.0));
+        apply_usage(&json!({"extra_usage":{"is_enabled":false}}), &mut account).unwrap();
+        assert!(account.windows.is_empty());
+        assert_eq!(account.extra_credits_balance, None);
     }
 }

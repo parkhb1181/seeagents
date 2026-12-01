@@ -157,22 +157,44 @@ fn probe() -> Vec<Listening> {
 pub fn listening() -> Vec<Listening> {
     static CACHE: OnceLock<Cached> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(g) = lock.lock()
-        && let Some((at, list)) = g.as_ref()
+    cached_listening(lock, probe)
+}
+
+fn cached_listening(cache: &Cached, probe: impl FnOnce() -> Vec<Listening>) -> Vec<Listening> {
+    let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((at, list)) = guard.as_ref()
         && at.elapsed() < Duration::from_secs(4)
     {
         return list.clone();
     }
     let fresh = probe();
-    if let Ok(mut g) = lock.lock() {
-        *g = Some((Instant::now(), fresh.clone()));
-    }
+    *guard = Some((Instant::now(), fresh.clone()));
     fresh
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_requests_share_one_probe() {
+        let cache = Cached::default();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    cached_listening(&cache, || {
+                        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_millis(10));
+                        Vec::new()
+                    });
+                });
+            }
+        });
+        assert_eq!(calls.into_inner(), 1);
+    }
 
     #[test]
     fn parses_lsof_field_output() {

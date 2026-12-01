@@ -782,6 +782,24 @@ pub fn apply_patch(current: &Settings, patch: &Value) -> Result<Settings, FieldE
 /// used falls back to its default, one top-level key at a time.
 pub fn from_stored(stored: &Value) -> Settings {
     let defaults = Settings::default();
+    // Older versions stored a shorter idle timeout before compaction was introduced.
+    // Preserve that timeout and all other session preferences on the first load.
+    let mut migrated;
+    let stored = if let Some(sessions) = stored.get("sessions")
+        && sessions.get("compactIdleMinutes").is_none()
+        && let Some(idle) = sessions.get("ownedIdleMinutes").and_then(Value::as_u64)
+        && (5..=u64::from(defaults.sessions.compact_idle_minutes)).contains(&idle)
+    {
+        migrated = stored.clone();
+        if idle == 5 {
+            migrated["sessions"]["autoCompact"] = Value::Bool(false);
+        } else {
+            migrated["sessions"]["compactIdleMinutes"] = Value::from(idle - 1);
+        }
+        &migrated
+    } else {
+        stored
+    };
     let Some(map) = stored.as_object() else {
         return defaults;
     };
@@ -799,21 +817,23 @@ pub fn from_stored(stored: &Value) -> Settings {
     current
 }
 
-static CURRENT: LazyLock<RwLock<Arc<Settings>>> =
-    LazyLock::new(|| RwLock::new(Arc::new(Settings::default())));
+static DEFAULT_SETTINGS: LazyLock<Arc<Settings>> = LazyLock::new(|| Arc::new(Settings::default()));
+static CURRENT: RwLock<Option<Arc<Settings>>> = RwLock::new(None);
+
+/// None in standalone clients that have not applied the user's settings.
+pub(crate) fn applied() -> Option<Arc<Settings>> {
+    CURRENT.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// The settings in effect. Cheap: clones an `Arc`.
 pub fn current() -> Arc<Settings> {
-    match CURRENT.read() {
-        Ok(guard) => Arc::clone(&guard),
-        Err(poisoned) => Arc::clone(&poisoned.into_inner()),
-    }
+    applied().unwrap_or_else(|| DEFAULT_SETTINGS.clone())
 }
 
 /// Publish new settings to the whole process and apply the ones that are plain switches.
 pub fn set_current(settings: Settings) {
     crate::board::redact::set_enabled(settings.privacy.redact_secrets);
-    let next = Arc::new(settings);
+    let next = Some(Arc::new(settings));
     match CURRENT.write() {
         Ok(mut guard) => *guard = next,
         Err(poisoned) => *poisoned.into_inner() = next,
@@ -824,6 +844,19 @@ pub fn set_current(settings: Settings) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn legacy_idle_timeout_keeps_the_rest_of_the_sessions_group() {
+        for idle in [5, 30, 54] {
+            let saved = from_stored(&json!({"sessions": {
+                "ownedIdleMinutes": idle, "extraCodexRoots": ["/old/root"], "claudePath": "/old/cli"
+            }}));
+            assert_eq!(saved.sessions.owned_idle_minutes, idle);
+            assert_eq!(saved.sessions.extra_codex_roots, ["/old/root"]);
+            assert_eq!(saved.sessions.claude_path.as_deref(), Some("/old/cli"));
+            assert!(saved.validate().is_ok());
+        }
+    }
 
     #[test]
     fn default_json_matches_the_design_contract() {

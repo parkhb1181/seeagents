@@ -234,6 +234,25 @@ pub fn executable_names(name: &str, windows: bool) -> Vec<String> {
     ]
 }
 
+fn is_cli_file(path: &Path, windows: bool) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    if !windows {
+        // access(X_OK) also respects the caller's group and the file's ACL.
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        unsafe extern "C" {
+            fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        return CString::new(path.as_os_str().as_bytes())
+            .is_ok_and(|path| unsafe { access(path.as_ptr(), 1) } == 0);
+    }
+    #[cfg(not(unix))]
+    let _ = windows;
+    true
+}
+
 /// Search `dirs` in order for `name` (with platform executable extensions).
 pub fn find_in_dirs(name: &str, dirs: &[PathBuf], windows: bool) -> Option<PathBuf> {
     let names = executable_names(name, windows);
@@ -243,7 +262,7 @@ pub fn find_in_dirs(name: &str, dirs: &[PathBuf], windows: bool) -> Option<PathB
         }
         for candidate in &names {
             let path = dir.join(candidate);
-            if path.is_file() {
+            if is_cli_file(&path, windows) {
                 return Some(path);
             }
         }
@@ -266,7 +285,7 @@ pub fn find_cli_binary(name: &str) -> Option<PathBuf> {
                     .into_iter()
                     .flatten()
                     .map(|apps| apps.join("Gemini.app/Contents/Helpers/agy"))
-                    .find(|p| p.is_file())
+                    .find(|p| is_cli_file(p, cfg!(windows)))
             })
             .flatten()
     })
@@ -385,7 +404,7 @@ fn codex_native_binary(bin: &Path) -> Option<CodexNative> {
     vendor_roots
         .iter()
         .map(|root| root.join(triple).join("bin").join("codex"))
-        .find(|p| p.is_file())
+        .find(|p| is_cli_file(p, cfg!(windows)))
         .map(|binary| CodexNative {
             binary,
             package_root,
@@ -480,6 +499,15 @@ mod tests {
         std::fs::write(b.join("codex.exe"), "").unwrap();
         std::fs::write(b.join("codex"), "").unwrap();
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(a.join("codex"), "").unwrap();
+            std::fs::set_permissions(a.join("codex"), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            std::fs::set_permissions(b.join("codex"), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
         // Directory order wins over extension order, like PATH lookup.
         let found = find_in_dirs("codex", &[a.clone(), b.clone()], true).unwrap();
         assert_eq!(found, a.join("codex.cmd"));

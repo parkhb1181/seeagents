@@ -11,11 +11,11 @@ use chrono::{DateTime, Local, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
-    io::{BufRead, BufReader},
+    io::BufReader,
     path::Path,
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
 const LINE_CAP: usize = 4 * 1024 * 1024;
@@ -113,11 +113,8 @@ fn scan(kind: LogKind, path: &Path, modified: SystemTime, acc: &mut HashMap<Key,
     // Codex: running model and the last cumulative totals.
     let mut codex_model = String::from("codex");
     let mut last = [0u64; 4];
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        if line.len() > LINE_CAP {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+    for line in crate::library::transcript_lines(BufReader::new(file), LINE_CAP, || false) {
+        let Ok(v) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
         if cwd.is_empty() {
@@ -201,7 +198,7 @@ fn scan(kind: LogKind, path: &Path, modified: SystemTime, acc: &mut HashMap<Key,
                             local_day(ts, modified),
                             "codex",
                             codex_model.clone(),
-                            folder(&cwd),
+                            cwd.clone(),
                         ),
                         delta,
                     );
@@ -209,7 +206,7 @@ fn scan(kind: LogKind, path: &Path, modified: SystemTime, acc: &mut HashMap<Key,
             }
         }
     }
-    let project = folder(&cwd);
+    let project = cwd;
     for (day, model, t) in responses.into_values() {
         add(acc, (day, "claude", model, project.clone()), t);
     }
@@ -246,29 +243,46 @@ fn scan_cached(kind: LogKind, path: &Path, modified: SystemTime) -> FileUsage {
 /// Usage over the last `days` days, newest day first.
 pub fn report_from(roots: &Roots, days: u64) -> Vec<UsageRow> {
     let days = days.clamp(1, 120);
-    let since = SystemTime::now() - Duration::from_secs(days * 86_400);
-    let first_day = DateTime::<Utc>::from(since)
-        .with_timezone(&Local)
-        .format("%Y-%m-%d")
-        .to_string();
+    let today = Local::now().date_naive();
+    let first_day = today - chrono::Days::new(days - 1);
+    let first_day_label = first_day.to_string();
+    let last_day_label = today.to_string();
     let mut acc: HashMap<Key, [u64; 4]> = HashMap::new();
     for (kind, path, modified) in all_files(roots) {
-        if modified < since {
+        if DateTime::<Local>::from(modified).date_naive() < first_day {
             break;
         }
         for (key, t) in scan_cached(kind, &path, modified) {
-            add(&mut acc, key, t);
+            if key.0 >= first_day_label && key.0 <= last_day_label {
+                add(&mut acc, key, t);
+            }
         }
     }
+    // Keep familiar short names unless they would merge distinct project paths in the UI.
+    let mut projects: HashMap<String, HashSet<&str>> = HashMap::new();
+    for (_, _, _, path) in acc.keys() {
+        projects.entry(folder(path)).or_default().insert(path);
+    }
+    let ambiguous: HashSet<_> = projects
+        .into_iter()
+        .filter(|(_, paths)| paths.len() > 1)
+        .map(|(name, _)| name)
+        .collect();
     let mut rows: Vec<UsageRow> = acc
         .into_iter()
-        .filter(|((day, ..), _)| *day >= first_day)
         .map(|((day, provider, model, project), t)| UsageRow {
             cost: cost_of(&model, t),
             day,
             provider,
             model,
-            project,
+            project: {
+                let short = folder(&project);
+                if ambiguous.contains(&short) {
+                    project
+                } else {
+                    short
+                }
+            },
             input: t[0],
             output: t[1],
             cache_write: t[2],
@@ -298,6 +312,56 @@ mod tests {
         assert_eq!(price("gpt-5.2-codex"), None, "not guessed");
         let c = cost_of("claude-opus-5-5", [1_000_000, 100_000, 0, 2_000_000]).unwrap();
         assert!((c - (4.0 + 2.0 + 0.4)).abs() < 1e-9, "{c}");
+    }
+
+    #[test]
+    fn same_named_projects_and_local_calendar_days_stay_separate() {
+        let dir =
+            std::env::temp_dir().join(format!("seeagents-usage-days-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("claude");
+        let today = Local::now();
+        let yesterday = today - chrono::Days::new(1);
+        let response = |cwd: &str, ts: DateTime<Local>, id: &str| {
+            serde_json::json!({
+                "type":"assistant","cwd":cwd,"timestamp":ts.to_rfc3339(),
+                "message":{"id":id,"model":"claude","usage":{"input_tokens":1}}
+            })
+        };
+        for prefix in ["a", "b"] {
+            let cwd = format!("/work/{prefix}/api");
+            let path = root.join(prefix).join("one.jsonl");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                &path,
+                format!(
+                    "{}\n{}\n",
+                    response(&cwd, yesterday, "old"),
+                    response(&cwd, today, "new")
+                ),
+            )
+            .unwrap();
+            let old_file = path.with_file_name("old.jsonl");
+            fs::write(&old_file, response(&cwd, yesterday, "older").to_string()).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(old_file)
+                .unwrap()
+                .set_modified(yesterday.into())
+                .unwrap();
+        }
+        let roots = Roots {
+            claude_projects: Some(root),
+            ..Roots::default()
+        };
+        let rows = report_from(&roots, 1);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.input == 1));
+        assert_ne!(rows[0].project, rows[1].project);
+        assert_eq!(
+            report_from(&roots, 2).iter().map(|r| r.input).sum::<u64>(),
+            6
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

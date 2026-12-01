@@ -112,6 +112,7 @@ mod tests {
                 id: "id".into(),
                 state: SessionState::Needs,
                 project: project.map(str::to_owned),
+                title: None,
             },
         };
         assert_eq!(

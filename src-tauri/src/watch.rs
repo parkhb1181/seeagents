@@ -72,7 +72,6 @@ impl Tracker {
             }
         }
         self.previous = Some(current);
-        notices.truncate(MAX_NOTICES_PER_TICK);
         notices
     }
 
@@ -90,6 +89,22 @@ impl Tracker {
             Face::Idle
         }
     }
+}
+
+/// The notices to actually show this tick: the settings and what is on screen
+/// filter first, then the flood cap applies, so a notice the user turned off never
+/// takes the place of one they want.
+pub fn to_show(
+    notices: Vec<Notice>,
+    settings: &Settings,
+    minute_of_day: u32,
+    visible: &[String],
+) -> Vec<Notice> {
+    notices
+        .into_iter()
+        .filter(|notice| allowed(notice, settings, minute_of_day, visible))
+        .take(MAX_NOTICES_PER_TICK)
+        .collect()
 }
 
 /// Should this notice be shown, given the notification settings, the local time and
@@ -123,6 +138,7 @@ mod tests {
             id: id.into(),
             state,
             project: Some("demo".into()),
+            title: None,
         }
     }
 
@@ -202,10 +218,28 @@ mod tests {
         tracker.update(&board(&[]), now);
         let ids: Vec<String> = (0..10).map(|i| format!("s{i}")).collect();
         let many: Vec<(&str, SessionState)> = ids.iter().map(|id| (id.as_str(), Failed)).collect();
+        let notices = tracker.update(&board(&many), now);
         assert_eq!(
-            tracker.update(&board(&many), now).len(),
+            to_show(notices, &Settings::default(), 12 * 60, &[]).len(),
             MAX_NOTICES_PER_TICK
         );
+    }
+
+    #[test]
+    fn notices_turned_off_do_not_push_out_the_ones_turned_on() {
+        let mut tracker = Tracker::default();
+        let now = Instant::now();
+        tracker.update(&board(&[]), now);
+        let notices = tracker.update(
+            &board(&[("a", Needs), ("b", Needs), ("c", Needs), ("d", Failed)]),
+            now,
+        );
+        let mut settings = Settings::default();
+        settings.notifications.needs_input = false;
+        let shown = to_show(notices, &settings, 12 * 60, &[]);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].kind, NoticeKind::Failed);
+        assert_eq!(shown[0].session.id, "d");
     }
 
     #[test]

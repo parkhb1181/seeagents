@@ -9,9 +9,10 @@
 //!   `can_use_tool` control requests, are listed in `approvals` and answered with a
 //!   `control_response` on stdin (the approval hook steps aside for owned processes).
 //!   Antigravity's stream-json has no approval channel.
-//! - Antigravity: `agy --input-format stream-json --output-format stream-json
-//!   [--conversation <id>]`; a `{"event":"result"}` line ends a turn, and a new
-//!   conversation names itself in its `init` / `result` events.
+//! - Antigravity (only when ACP cannot be used, see `acp`): `agy --input-format
+//!   stream-json --output-format stream-json [--conversation <id>]`; a
+//!   `{"event":"result"}` line ends a turn, and a new conversation names itself in its
+//!   `init` / `result` events.
 
 use super::registry::{self, Record, Role};
 use super::{clear_error, is_busy, key, live, set_busy, set_error, terminate};
@@ -572,6 +573,11 @@ async fn write_to(k: String, pid: u32, line: String) {
         let _ = run.stdin.flush().await;
         run.last_used = Instant::now();
     }
+}
+
+/// Whether a stream-json process holds this session now.
+pub async fn holds(provider: ProviderKind, id: &str) -> bool {
+    OWNED.lock().await.contains_key(&key(provider, id))
 }
 
 /// Drop the session's entry unless a newer process (`pid` differs) took its place.

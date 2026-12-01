@@ -2,7 +2,7 @@ use crate::{
     models::*,
     providers::{
         self,
-        antigravity::{AGY_CLIENT_ID, GOOGLE_TOKEN_URL, agy_client_secret, sanitize_id},
+        antigravity::{AGY_CLIENT_ID, GOOGLE_TOKEN_URL, agy_client_secret},
         claude::{CLAUDE_CLIENT_ID, CLAUDE_TOKEN_URL},
         codex::{CODEX_CLIENT_ID, CODEX_TOKEN_URL, decode_jwt_claims},
     },
@@ -15,23 +15,19 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     sync::RwLock,
+    time::{Instant, timeout, timeout_at},
 };
 
 const CODEX_REDIRECT: &str = "http://localhost:1455/auth/callback";
 const CLAUDE_REDIRECT: &str = "https://platform.claude.com/oauth/code/callback";
-/// Loopback redirect for the Google (Antigravity) flow. It follows the port the
-/// server actually bound, which is 4747 unless that port was taken.
-fn google_redirect() -> String {
-    format!(
-        "http://127.0.0.1:{}/api/oauth/google/callback",
-        crate::server::bound_port()
-    )
-}
+const LOGIN_TTL: Duration = Duration::from_secs(300);
+const READ_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_CALLBACK_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +56,7 @@ struct PendingOAuth {
     auth_url: String,
     state: String,
     verifier: String,
+    expires: Instant,
     /// Where the provider sends the browser back; the token exchange must repeat it.
     redirect_uri: String,
     label: Option<String>,
@@ -69,6 +66,30 @@ struct PendingOAuth {
 }
 
 impl PendingOAuth {
+    fn claim(&mut self, state: Option<&str>) -> Result<Self, String> {
+        if !matches!(self.status, OAuthStatus::Waiting)
+            || self.verifier.is_empty()
+            || self.expires <= Instant::now()
+        {
+            return Err("This sign-in has expired or was already used".into());
+        }
+        if state.is_some_and(|s| s != self.state) {
+            return Err("OAuth state mismatch".into());
+        }
+        let exchange = self.clone();
+        self.verifier.clear();
+        self.state.clear();
+        self.expires = Instant::now() + LOGIN_TTL;
+        Ok(exchange)
+    }
+
+    fn fail(&mut self, error: String) {
+        self.verifier.clear();
+        self.state.clear();
+        self.status = OAuthStatus::Failed;
+        self.error = Some(error);
+    }
+
     fn view(&self) -> OAuthSessionView {
         OAuthSessionView {
             id: self.id.clone(),
@@ -84,19 +105,57 @@ impl PendingOAuth {
 
 pub struct OAuthManager {
     sessions: RwLock<HashMap<String, PendingOAuth>>,
-    codex_listener: tokio::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    server_addr: SocketAddr,
+    _server_lease: Option<Arc<std::fs::File>>,
+    closing: tokio::sync::watch::Sender<bool>,
+    save_lock: tokio::sync::Mutex<()>,
+    /// The Codex attempt that holds the fixed callback port 1455, if any.
+    codex_listener: tokio::sync::Mutex<Option<(String, tokio::task::JoinHandle<()>)>>,
 }
 
 impl OAuthManager {
     pub fn new() -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
+            server_addr: SocketAddr::from(([127, 0, 0, 1], crate::server::bound_port())),
+            _server_lease: None,
+            closing: tokio::sync::watch::channel(false).0,
+            save_lock: tokio::sync::Mutex::new(()),
             codex_listener: tokio::sync::Mutex::new(None),
         }
     }
 
+    pub fn for_server(addr: SocketAddr, lease: Arc<std::fs::File>) -> Self {
+        Self {
+            server_addr: addr,
+            _server_lease: Some(lease),
+            ..Self::new()
+        }
+    }
+
+    pub fn callback_html(&self, ok: bool, msg: &str) -> String {
+        callback_html(self.server_addr, ok, msg)
+    }
+
+    pub fn shutdown(&self) {
+        self.closing.send_replace(true);
+    }
+
+    async fn sessions(&self) -> tokio::sync::RwLockWriteGuard<'_, HashMap<String, PendingOAuth>> {
+        let mut sessions = self.sessions.write().await;
+        let now = Instant::now();
+        sessions.retain(|_, s| {
+            if matches!(s.status, OAuthStatus::Waiting) && s.expires <= now {
+                s.fail("Timed out waiting for sign-in".into());
+                s.expires += LOGIN_TTL;
+            }
+            s.expires > now
+        });
+        sessions
+    }
+
     pub async fn get(&self, id: &str) -> Option<OAuthSessionView> {
-        self.sessions.read().await.get(id).map(PendingOAuth::view)
+        self.sessions().await.get(id).map(PendingOAuth::view)
     }
 
     pub async fn start(
@@ -113,6 +172,21 @@ impl OAuthManager {
 
         match provider {
             ProviderKind::Codex => {
+                // A new attempt replaces an unfinished one (its tab may be closed):
+                // stop the old listener and wait until it has released the port.
+                let mut slot = self.codex_listener.lock().await;
+                if let Some((old, task)) = slot.take() {
+                    task.abort();
+                    let _ = task.await;
+                    if let Some(s) = self.sessions().await.get_mut(&old)
+                        && matches!(s.status, OAuthStatus::Waiting)
+                    {
+                        s.fail("Replaced by a newer sign-in".into());
+                    }
+                }
+                let listener = TcpListener::bind("127.0.0.1:1455").await.map_err(|_| {
+                    "The Codex sign-in port (1455) is busy. Free the port, then retry.".to_owned()
+                })?;
                 let nonce = random_b64(24);
                 let mut url = url::Url::parse("https://auth.openai.com/oauth/authorize")
                     .map_err(|e| e.to_string())?;
@@ -136,7 +210,8 @@ impl OAuthManager {
                     workflow: "browser_callback".into(),
                     auth_url: url.into(),
                     state: state.clone(),
-                    verifier: verifier.clone(),
+                    verifier,
+                    expires: Instant::now() + LOGIN_TTL,
                     redirect_uri: CODEX_REDIRECT.into(),
                     label,
                     status: OAuthStatus::Waiting,
@@ -144,35 +219,19 @@ impl OAuthManager {
                     error: None,
                 };
                 let view = session.view();
-                self.sessions.write().await.insert(id.clone(), session);
+                self.sessions().await.insert(id.clone(), session);
 
-                // Abort any stale localhost:1455 listener before starting a fresh one
-                {
-                    let mut guard = self.codex_listener.lock().await;
-                    if let Some(prev) = guard.take() {
-                        prev.abort();
-                    }
-                    let mgr = Arc::clone(self);
-                    let handle = tokio::spawn(async move {
-                        if let Err(err) = mgr.listen_codex_callback(&id, store, http).await
-                            && let Some(s) = mgr.sessions.write().await.get_mut(&id)
-                            && matches!(s.status, OAuthStatus::Waiting)
-                        {
-                            s.status = OAuthStatus::Failed;
-                            s.error = Some(err);
-                        }
-                    });
-                    *guard = Some(handle.abort_handle());
-                }
-
+                let task = self.spawn_listener(listener, id.clone(), store, http);
+                *slot = Some((id, task));
                 Ok(view)
             }
             ProviderKind::Antigravity => {
+                let redirect_uri = format!("http://{}/api/oauth/google/callback", self.server_addr);
                 let mut url = url::Url::parse("https://accounts.google.com/o/oauth2/v2/auth")
                     .map_err(|e| e.to_string())?;
                 url.query_pairs_mut().extend_pairs([
                     ("client_id", AGY_CLIENT_ID),
-                    ("redirect_uri", google_redirect().as_str()),
+                    ("redirect_uri", redirect_uri.as_str()),
                     ("response_type", "code"),
                     (
                         "scope",
@@ -192,14 +251,15 @@ impl OAuthManager {
                     auth_url: url.into(),
                     state,
                     verifier,
-                    redirect_uri: google_redirect(),
+                    expires: Instant::now() + LOGIN_TTL,
+                    redirect_uri,
                     label,
                     status: OAuthStatus::Waiting,
                     account_id: None,
                     error: None,
                 };
                 let view = session.view();
-                self.sessions.write().await.insert(id, session);
+                self.sessions().await.insert(id, session);
                 Ok(view)
             }
             ProviderKind::Claude => {
@@ -242,6 +302,7 @@ impl OAuthManager {
                     auth_url: url.into(),
                     state,
                     verifier,
+                    expires: Instant::now() + LOGIN_TTL,
                     redirect_uri,
                     label,
                     status: OAuthStatus::Waiting,
@@ -249,168 +310,137 @@ impl OAuthManager {
                     error: None,
                 };
                 let view = session.view();
-                self.sessions.write().await.insert(id.clone(), session);
+                self.sessions().await.insert(id.clone(), session);
 
                 if let Some(listener) = listener {
-                    let mgr = Arc::clone(self);
-                    tokio::spawn(async move {
-                        if let Err(err) =
-                            mgr.listen_claude_callback(listener, &id, store, http).await
-                            && let Some(s) = mgr.sessions.write().await.get_mut(&id)
-                            && matches!(s.status, OAuthStatus::Waiting)
-                        {
-                            s.status = OAuthStatus::Failed;
-                            s.error = Some(err);
-                        }
-                    });
+                    drop(self.spawn_listener(listener, id, store, http));
                 }
                 Ok(view)
             }
         }
     }
 
-    async fn listen_codex_callback(
-        &self,
-        session_id: &str,
+    fn spawn_listener(
+        self: &Arc<Self>,
+        listener: TcpListener,
+        id: String,
         store: Arc<Store>,
         http: Client,
-    ) -> Result<(), String> {
-        let listener = TcpListener::bind("127.0.0.1:1455").await.map_err(|e| {
-            format!("Could not bind port 1455 (paste the callback URL manually instead): {e}")
-        })?;
-
-        let accept_res =
-            tokio::time::timeout(std::time::Duration::from_secs(300), listener.accept())
-                .await
-                .map_err(|_| "Timed out waiting for the login (5 minutes)".to_owned())?;
-
-        let (mut stream, _) = accept_res.map_err(|e| e.to_string())?;
-        let mut buf = vec![0u8; 4096];
-        let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
-        let req_str = String::from_utf8_lossy(&buf[..n]);
-        let first_line = req_str.lines().next().unwrap_or("");
-        let target = first_line.split_whitespace().nth(1).unwrap_or("");
-
-        let parsed = url::Url::parse(&format!("http://localhost:1455{target}"))
-            .map_err(|_| "Malformed callback request".to_owned())?;
-
-        let pairs: HashMap<String, String> = parsed
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-
-        let Some(code) = pairs.get("code") else {
-            let err_html = callback_html(false, "No authorization code was received.");
-            let _ = stream.write_all(err_html.as_bytes()).await;
-            return Err("The callback has no code parameter".into());
-        };
-
-        let result = self
-            .complete_codex_with_code(
-                session_id,
-                code,
-                pairs.get("state").map(String::as_str),
-                &store,
-                &http,
-            )
-            .await;
-
-        let html = match &result {
-            Ok(_) => callback_html(
-                true,
-                "OpenAI Codex account added. You can close this tab and return to SeeAgents.",
-            ),
-            Err(e) => callback_html(false, &format!("Could not connect the account: {e}")),
-        };
-        let _ = stream.write_all(html.as_bytes()).await;
-        result.map(|_| ())
+    ) -> tokio::task::JoinHandle<()> {
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(error) = mgr.listen_callback(listener, &id, &store, &http).await
+                && let Some(s) = mgr.sessions().await.get_mut(&id)
+                && matches!(s.status, OAuthStatus::Waiting)
+                && !s.verifier.is_empty()
+            {
+                s.fail(error);
+            }
+        })
     }
 
-    /// Wait (5 minutes at most) for the browser to come back to the loopback port.
-    /// Requests for other paths (a favicon, a probe) are answered and ignored.
-    async fn listen_claude_callback(
+    async fn listen_callback(
         &self,
         listener: TcpListener,
-        session_id: &str,
-        store: Arc<Store>,
-        http: Client,
+        id: &str,
+        store: &Store,
+        http: &Client,
     ) -> Result<(), String> {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+        let (path, state, deadline) = {
+            let sessions = self.sessions().await;
+            let s = sessions.get(id).ok_or("Unknown OAuth session")?;
+            let path = if s.provider == ProviderKind::Codex {
+                "/auth/callback"
+            } else {
+                "/callback"
+            };
+            (path, s.state.clone(), s.expires)
+        };
+        let mut closing = self.closing.subscribe();
         loop {
-            let accepted = tokio::time::timeout_at(deadline, listener.accept())
-                .await
-                .map_err(|_| "Timed out waiting for the login (5 minutes)".to_owned())?;
-            let (mut stream, _) = accepted.map_err(|e| e.to_string())?;
-            let mut buf = vec![0u8; 8192];
-            let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
-            let req_str = String::from_utf8_lossy(&buf[..n]);
-            let target = req_str
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .unwrap_or("")
-                .to_owned();
-            let Ok(parsed) = url::Url::parse(&format!("http://localhost{target}")) else {
-                let _ = stream.write_all(not_found().as_bytes()).await;
+            let accepted = tokio::select! {
+                _ = closing.wait_for(|closed| *closed) => return Err("Server is closing".into()),
+                result = timeout_at(deadline, listener.accept()) => result,
+            };
+            let (mut stream, _) = accepted
+                .map_err(|_| "Timed out waiting for the login (5 minutes)")?
+                .map_err(|e| e.to_string())?;
+            let read_deadline = deadline.min(Instant::now() + READ_TIMEOUT);
+            let input = tokio::select! {
+                _ = closing.wait_for(|closed| *closed) => return Err("Server is closing".into()),
+                result = timeout_at(read_deadline, read_callback(&mut stream, path, &state)) => result,
+            };
+            let Ok(Some(code)) = input else {
+                let _ = stream.try_write(not_found().as_bytes());
                 continue;
             };
-            if parsed.path() != "/callback" {
-                let _ = stream.write_all(not_found().as_bytes()).await;
-                continue;
-            }
-            let pairs: HashMap<String, String> = parsed
-                .query_pairs()
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .collect();
-            let result = match (pairs.get("code"), pairs.get("error")) {
-                (Some(code), _) => {
-                    // The loopback callback must carry the state we sent.
-                    self.complete_claude_with_code(
-                        session_id,
-                        code,
-                        Some(pairs.get("state").map_or("", String::as_str)),
-                        &store,
-                        &http,
-                    )
-                    .await
-                }
-                (None, Some(err)) => Err(format!("Claude sign-in was cancelled ({err})")),
-                (None, None) => Err("The callback has no code parameter".into()),
-            };
+            let pending = self.claim(id, Some(&state)).await?;
+            let result = self
+                .exchange(pending, code.as_deref().map_err(|&e| e), store, http)
+                .await;
             let html = match &result {
-                Ok(_) => callback_html(
+                Ok(_) => self.callback_html(
                     true,
-                    "Claude account added. You can close this tab and return to SeeAgents.",
+                    "Account connected. You can close this tab and return to SeeAgents.",
                 ),
-                Err(e) => callback_html(false, &format!("Could not connect the account: {e}")),
+                Err(e) => self.callback_html(false, &format!("Could not connect the account: {e}")),
             };
-            let _ = stream.write_all(html.as_bytes()).await;
+            let _ = timeout(READ_TIMEOUT, stream.write_all(html.as_bytes())).await;
             return result.map(|_| ());
         }
     }
 
-    /// Exchange a Claude authorization code (from the loopback callback or pasted).
-    async fn complete_claude_with_code(
+    async fn claim(&self, id: &str, state: Option<&str>) -> Result<PendingOAuth, String> {
+        self.sessions()
+            .await
+            .get_mut(id)
+            .ok_or("OAuth session not found")?
+            .claim(state)
+    }
+
+    async fn exchange(
         &self,
-        session_id: &str,
-        code: &str,
-        returned_state: Option<&str>,
+        pending: PendingOAuth,
+        code: Result<&str, &str>,
         store: &Store,
         http: &Client,
     ) -> Result<AccountRecord, String> {
-        let pending = self
-            .sessions
-            .read()
-            .await
-            .get(session_id)
-            .cloned()
-            .ok_or_else(|| "OAuth session not found".to_owned())?;
-        if let Some(st) = returned_state
-            && st != pending.state
-        {
-            return Err("The state of the Claude authorization code does not match".into());
+        let id = pending.id.clone();
+        let explicit_label = pending.label.as_ref().is_some_and(|s| !s.trim().is_empty());
+        let account = match code {
+            Err(reason) => Err(reason.to_owned()),
+            Ok(code) => match pending.provider {
+                ProviderKind::Claude => Self::exchange_claude(pending, code, http).await,
+                ProviderKind::Codex => Self::exchange_codex(pending, code, http).await,
+                ProviderKind::Antigravity => Self::exchange_google(pending, code, http).await,
+            },
+        };
+        let result = match account {
+            Ok(mut account) => {
+                providers::sync_account(http, &mut account).await;
+                self.save_account(store, account, explicit_label, http)
+                    .await
+            }
+            Err(reason) => Err(reason),
+        };
+        if let Some(s) = self.sessions().await.get_mut(&id) {
+            s.expires = Instant::now() + LOGIN_TTL;
+            match &result {
+                Ok(account) => {
+                    s.status = OAuthStatus::Completed;
+                    s.account_id = Some(account.id.clone());
+                }
+                Err(reason) => s.fail(reason.clone()),
+            }
         }
+        result
+    }
 
+    async fn exchange_claude(
+        pending: PendingOAuth,
+        code: &str,
+        http: &Client,
+    ) -> Result<AccountRecord, String> {
         let resp = http
             .post(CLAUDE_TOKEN_URL)
             .header("Accept", "application/json")
@@ -459,7 +489,7 @@ impl OAuthManager {
             .or_else(|| email.clone())
             .unwrap_or_else(|| "Claude account".to_owned());
 
-        let mut account = AccountRecord {
+        let account = AccountRecord {
             id: format!("claude-oauth-{uuid}"),
             provider: ProviderKind::Claude,
             source: AccountSource::OAuth,
@@ -487,38 +517,14 @@ impl OAuthManager {
             }),
         };
 
-        providers::sync_account(http, &mut account).await;
-        let saved = store.upsert_account(account).await?;
-
-        if let Some(s) = self.sessions.write().await.get_mut(session_id) {
-            s.status = OAuthStatus::Completed;
-            s.account_id = Some(saved.id.clone());
-        }
-        Ok(saved)
+        Ok(account)
     }
 
-    pub async fn complete_codex_with_code(
-        &self,
-        session_id: &str,
+    async fn exchange_codex(
+        pending: PendingOAuth,
         code: &str,
-        returned_state: Option<&str>,
-        store: &Store,
         http: &Client,
     ) -> Result<AccountRecord, String> {
-        let pending = self
-            .sessions
-            .read()
-            .await
-            .get(session_id)
-            .cloned()
-            .ok_or_else(|| "OAuth session not found".to_owned())?;
-
-        if let Some(st) = returned_state
-            && st != pending.state
-        {
-            return Err("OAuth state mismatch".into());
-        }
-
         #[derive(Deserialize)]
         struct Tokens {
             access_token: String,
@@ -568,7 +574,7 @@ impl OAuthManager {
             .or_else(|| email.clone())
             .unwrap_or_else(|| "Codex account".to_owned());
 
-        let mut account = AccountRecord {
+        let account = AccountRecord {
             id: format!("codex-oauth-{ext_id}"),
             provider: ProviderKind::Codex,
             source: AccountSource::OAuth,
@@ -596,39 +602,34 @@ impl OAuthManager {
             }),
         };
 
-        providers::sync_account(http, &mut account).await;
-        let saved = store.upsert_account(account).await?;
-
-        if let Some(s) = self.sessions.write().await.get_mut(session_id) {
-            s.status = OAuthStatus::Completed;
-            s.account_id = Some(saved.id.clone());
-        }
-        Ok(saved)
+        Ok(account)
     }
 
     pub async fn complete_google_callback(
         &self,
-        code: &str,
+        code: Result<&str, &str>,
         state: &str,
         store: &Store,
         http: &Client,
     ) -> Result<AccountRecord, String> {
-        let session_id = {
-            let guard = self.sessions.read().await;
-            guard
-                .values()
-                .find(|s| s.provider == ProviderKind::Antigravity && s.state == state)
-                .map(|s| s.id.clone())
-                .ok_or_else(|| "No valid Antigravity OAuth session".to_owned())?
+        let pending = {
+            let mut sessions = self.sessions().await;
+            sessions
+                .values_mut()
+                .find(|s| {
+                    s.provider == ProviderKind::Antigravity && !state.is_empty() && s.state == state
+                })
+                .ok_or("No valid Antigravity OAuth session")?
+                .claim(Some(state))?
         };
-        let pending = self
-            .sessions
-            .read()
-            .await
-            .get(&session_id)
-            .cloned()
-            .unwrap();
+        self.exchange(pending, code, store, http).await
+    }
 
+    async fn exchange_google(
+        pending: PendingOAuth,
+        code: &str,
+        http: &Client,
+    ) -> Result<AccountRecord, String> {
         #[derive(Deserialize)]
         struct GoogleTokens {
             access_token: String,
@@ -644,7 +645,7 @@ impl OAuthManager {
                 ("client_id", AGY_CLIENT_ID),
                 ("client_secret", client_secret.as_str()),
                 ("code", code),
-                ("redirect_uri", google_redirect().as_str()),
+                ("redirect_uri", pending.redirect_uri.as_str()),
                 ("code_verifier", pending.verifier.as_str()),
             ])
             .send()
@@ -657,30 +658,19 @@ impl OAuthManager {
         }
         let tokens: GoogleTokens = resp.json().await.map_err(|e| e.to_string())?;
 
-        // Fetch email for stable multi-account ID
-        let mut email: Option<String> = None;
-        if let Ok(u) = http
-            .get("https://www.googleapis.com/oauth2/v2/userinfo")
-            .header("Authorization", format!("Bearer {}", tokens.access_token))
-            .send()
-            .await
-            && let Ok(v) = u.json::<Value>().await
-        {
-            email = v.get("email").and_then(Value::as_str).map(str::to_owned);
-        }
-
-        let id_suffix = email
-            .as_deref()
-            .map(sanitize_id)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let identity = google_identity(http, &tokens.access_token).await?;
+        let email = identity.email;
         let label = pending
             .label
             .filter(|s| !s.trim().is_empty())
             .or_else(|| email.clone())
             .unwrap_or_else(|| "Antigravity account".to_owned());
 
-        let mut account = AccountRecord {
-            id: format!("antigravity-oauth-{id_suffix}"),
+        let account = AccountRecord {
+            id: format!(
+                "antigravity-oauth-g{}",
+                URL_SAFE_NO_PAD.encode(&identity.id)
+            ),
             provider: ProviderKind::Antigravity,
             source: AccountSource::OAuth,
             label,
@@ -701,20 +691,76 @@ impl OAuthManager {
                 access_token: Some(tokens.access_token),
                 refresh_token: tokens.refresh_token,
                 id_token: None,
-                external_account_id: None,
+                external_account_id: Some(identity.id),
                 expires_at: Some(Utc::now().timestamp() + tokens.expires_in),
                 project_id: None,
             }),
         };
 
-        providers::sync_account(http, &mut account).await;
-        let saved = store.upsert_account(account).await?;
+        Ok(account)
+    }
 
-        if let Some(s) = self.sessions.write().await.get_mut(&session_id) {
-            s.status = OAuthStatus::Completed;
-            s.account_id = Some(saved.id.clone());
+    async fn save_account(
+        &self,
+        store: &Store,
+        mut account: AccountRecord,
+        explicit_label: bool,
+        http: &Client,
+    ) -> Result<AccountRecord, String> {
+        // Serialize first-time inserts from concurrent sign-ins. Existing accounts are
+        // merged under the store's write lock, including edits made during exchange.
+        let _saving = self.save_lock.lock().await;
+        if account.provider == ProviderKind::Antigravity {
+            let snapshot = store.snapshot().await;
+            let google_id = account
+                .credentials
+                .as_ref()
+                .and_then(|c| c.external_account_id.as_deref())
+                .ok_or("Google account ID missing")?;
+            if let Some(stored) = snapshot.accounts.iter().find(|a| {
+                a.source == AccountSource::OAuth
+                    && a.provider == account.provider
+                    && a.credentials
+                        .as_ref()
+                        .and_then(|c| c.external_account_id.as_deref())
+                        == Some(google_id)
+            }) {
+                account.id.clone_from(&stored.id);
+            } else if let Some(email) = account.email.as_deref()
+                && let Some(legacy) = snapshot.accounts.iter().find(|a| {
+                    a.source == AccountSource::OAuth
+                        && a.provider == account.provider
+                        && a.email.as_deref() == Some(email)
+                        && a.credentials
+                            .as_ref()
+                            .is_some_and(|c| c.external_account_id.is_none())
+                })
+            {
+                // A legacy email address alone cannot identify the same Google user.
+                // If the old identity cannot be checked, leave the saved account intact.
+                let unverified = "Could not confirm the existing Google account. Refresh that account and retry, or remove it before reconnecting.";
+                let old_token = legacy
+                    .credentials
+                    .as_ref()
+                    .and_then(|c| c.access_token.as_deref())
+                    .ok_or(unverified)?;
+                let previous = google_identity(http, old_token)
+                    .await
+                    .map_err(|_| unverified)?;
+                if previous.id == google_id {
+                    account.id.clone_from(&legacy.id);
+                }
+            }
         }
-        Ok(saved)
+        if let Some(saved) = store
+            .update_account(&account.id, |existing| {
+                merge_reconnected(existing, &account, explicit_label)
+            })
+            .await?
+        {
+            return Ok(saved);
+        }
+        store.upsert_account(account).await
     }
 
     pub async fn submit_manual_code(
@@ -724,21 +770,27 @@ impl OAuthManager {
         store: &Store,
         http: &Client,
     ) -> Result<AccountRecord, String> {
-        let pending = self
-            .sessions
-            .read()
-            .await
+        let provider = self
             .get(session_id)
-            .cloned()
-            .ok_or_else(|| "OAuth session not found".to_owned())?;
-
-        match pending.provider {
+            .await
+            .ok_or("OAuth session not found")?
+            .provider;
+        match provider {
             ProviderKind::Codex => {
                 // Allow pasting full callback URL if 1455 listener was blocked
                 let parsed = url::Url::parse(raw_input.trim()).map_err(|_| {
                     "Paste the full callback URL (http://localhost:1455/auth/callback?...)"
                         .to_owned()
                 })?;
+                if parsed.scheme() != "http"
+                    || parsed.host_str() != Some("localhost")
+                    || parsed.port() != Some(1455)
+                    || parsed.path() != "/auth/callback"
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                {
+                    return Err("The URL is not the Codex loopback callback".into());
+                }
                 let pairs: HashMap<String, String> = parsed
                     .query_pairs()
                     .map(|(k, v)| (k.into_owned(), v.into_owned()))
@@ -746,14 +798,9 @@ impl OAuthManager {
                 let code = pairs
                     .get("code")
                     .ok_or_else(|| "The URL has no code parameter".to_owned())?;
-                self.complete_codex_with_code(
-                    session_id,
-                    code,
-                    pairs.get("state").map(String::as_str),
-                    store,
-                    http,
-                )
-                .await
+                let state = pairs.get("state").ok_or("The URL has no state parameter")?;
+                let pending = self.claim(session_id, Some(state)).await?;
+                self.exchange(pending, Ok(code), store, http).await
             }
             ProviderKind::Claude => {
                 let trimmed = raw_input.trim();
@@ -761,14 +808,123 @@ impl OAuthManager {
                     .split_once('#')
                     .map(|(c, s)| (c, Some(s)))
                     .unwrap_or((trimmed, None));
-                self.complete_claude_with_code(session_id, code, state, store, http)
-                    .await
+                let pending = self.claim(session_id, state).await?;
+                self.exchange(pending, Ok(code), store, http).await
             }
             ProviderKind::Antigravity => {
                 Err("Antigravity uses the automatic browser callback".into())
             }
         }
     }
+}
+
+fn merge_reconnected(existing: &mut AccountRecord, new: &AccountRecord, explicit_label: bool) {
+    if explicit_label {
+        existing.label.clone_from(&new.label);
+    }
+    if let Some(mut credentials) = new.credentials.clone() {
+        if let Some(previous) = existing.credentials.as_ref() {
+            credentials.refresh_token = credentials
+                .refresh_token
+                .or_else(|| previous.refresh_token.clone());
+            credentials.project_id = credentials
+                .project_id
+                .or_else(|| previous.project_id.clone());
+        }
+        existing.credentials = Some(credentials);
+    }
+    if new.email.is_some() {
+        existing.email.clone_from(&new.email);
+    }
+    if existing.plan.is_none() {
+        existing.plan.clone_from(&new.plan);
+    }
+    if !new.windows.is_empty() {
+        existing.windows.clone_from(&new.windows);
+    }
+    if !new.api_banked_resets.is_empty() {
+        existing
+            .api_banked_resets
+            .clone_from(&new.api_banked_resets);
+    }
+    if new.extra_credits_balance.is_some() {
+        existing.extra_credits_balance = new.extra_credits_balance;
+    }
+    if new.profile_stats.is_some() {
+        existing.profile_stats.clone_from(&new.profile_stats);
+    }
+    existing.last_synced_at = new.last_synced_at;
+    existing.last_error.clone_from(&new.last_error);
+}
+
+#[derive(Deserialize)]
+struct GoogleIdentity {
+    id: String,
+    email: Option<String>,
+}
+
+async fn google_identity(http: &Client, access: &str) -> Result<GoogleIdentity, String> {
+    let identity = http
+        .get("https://www.googleapis.com/oauth2/v2/userinfo")
+        .bearer_auth(access)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|_| "Could not confirm Google account identity")?
+        .json::<GoogleIdentity>()
+        .await
+        .map_err(|_| "Invalid Google account identity")?;
+    if identity.id.trim().is_empty() {
+        return Err("Google account ID missing".into());
+    }
+    Ok(identity)
+}
+
+async fn read_callback(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    path: &str,
+    state: &str,
+) -> Option<Result<String, &'static str>> {
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while request.len() < MAX_CALLBACK_BYTES {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        let start = request.len().saturating_sub(3);
+        request.extend_from_slice(&chunk[..n]);
+        if let Some(i) = request[start..].windows(4).position(|w| w == b"\r\n\r\n") {
+            if start + i + 4 > MAX_CALLBACK_BYTES {
+                return None;
+            }
+            let line = std::str::from_utf8(request.split(|b| *b == b'\n').next()?).ok()?;
+            let mut fields = line.split_ascii_whitespace();
+            if fields.next()? != "GET" {
+                return None;
+            }
+            let target = fields.next()?;
+            if !matches!(fields.next()?, "HTTP/1.0" | "HTTP/1.1") || fields.next().is_some() {
+                return None;
+            }
+            let (actual_path, query) = target.split_once('?')?;
+            if actual_path != path {
+                return None;
+            }
+            let params: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+            if params.get("state")?.as_ref() != state {
+                return None;
+            }
+            if params.contains_key("error") {
+                return Some(Err("Sign-in was declined by the provider"));
+            }
+            return params
+                .get("code")
+                .filter(|c| !c.is_empty())
+                .map(|c| Ok(c.to_string()));
+        }
+    }
+    None
 }
 
 fn not_found() -> String {
@@ -805,9 +961,9 @@ fn html_escape(text: &str) -> String {
     out
 }
 
-pub fn callback_html(ok: bool, msg: &str) -> String {
+fn callback_html(addr: SocketAddr, ok: bool, msg: &str) -> String {
     let msg = html_escape(msg);
-    let home = format!("http://127.0.0.1:{}", crate::server::bound_port());
+    let home = format!("http://{addr}");
     let color = if ok { "#10b981" } else { "#ef4444" };
     let title = if ok { "Connected" } else { "Connection failed" };
     let body = format!(
@@ -829,14 +985,216 @@ a{{display:inline-block;margin-top:16px;padding:10px 18px;border-radius:10px;bac
 mod tests {
     use super::*;
 
+    fn pending(provider: ProviderKind) -> PendingOAuth {
+        PendingOAuth {
+            id: "attempt".into(),
+            provider,
+            workflow: "browser_callback".into(),
+            auth_url: "https://example.invalid/".into(),
+            state: "expected".into(),
+            verifier: "test-verifier".into(),
+            expires: Instant::now() + LOGIN_TTL,
+            redirect_uri: "http://localhost/callback".into(),
+            label: None,
+            status: OAuthStatus::Waiting,
+            account_id: None,
+            error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn callback_requires_complete_headers_expected_path_and_state() {
+        for (target, accepted) in [
+            ("/favicon.ico?code=test&state=expected", false),
+            ("/callback?code=test", false),
+            ("/callback?code=test&state=other", false),
+            ("/callback?state=expected", false),
+            ("/callback?code=test&state=expected", true),
+        ] {
+            // A small duplex buffer forces fragmentation on every request.
+            let (mut client, mut server) = tokio::io::duplex(7);
+            let request = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let (_, result) = tokio::join!(
+                client.write_all(request.as_bytes()),
+                read_callback(&mut server, "/callback", "expected")
+            );
+            assert_eq!(result.is_some(), accepted);
+        }
+        let mut partial: &[u8] = b"GET /callback?code=test&state=expected HTTP/1.1\r\n";
+        assert!(
+            read_callback(&mut partial, "/callback", "expected")
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_socket_does_not_prevent_callback_and_decline_is_terminal() {
+        let dir = std::env::temp_dir().join(format!("seeagents-oauth-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(Store::load_from(&dir));
+        let mgr = Arc::new(OAuthManager::new());
+        let s = pending(ProviderKind::Codex);
+        mgr.sessions().await.insert(s.id.clone(), s);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        mgr.spawn_listener(listener, "attempt".into(), store, Client::new());
+        let _idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut browser = tokio::net::TcpStream::connect(addr).await.unwrap();
+        browser
+            .write_all(b"GET /auth/callback?error=declined&state=expected HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut page = String::new();
+        timeout(
+            READ_TIMEOUT + Duration::from_secs(4),
+            browser.read_to_string(&mut page),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(page.contains("Connection failed"));
+        assert!(matches!(
+            mgr.get("attempt").await.unwrap().status,
+            OAuthStatus::Failed
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn google_callback_consumes_state_once_and_expires_sessions() {
+        let dir = std::env::temp_dir().join(format!("seeagents-oauth-{}", uuid::Uuid::new_v4()));
+        let store = Store::load_from(&dir);
+        let http = Client::new();
+        let mgr = OAuthManager::new();
+        let s = pending(ProviderKind::Antigravity);
+        mgr.sessions().await.insert(s.id.clone(), s);
+        assert!(
+            mgr.complete_google_callback(Err("declined"), "wrong", &store, &http)
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            mgr.get("attempt").await.unwrap().status,
+            OAuthStatus::Waiting
+        ));
+        let cancel = || mgr.complete_google_callback(Err("declined"), "expected", &store, &http);
+        let (a, b) = tokio::join!(cancel(), cancel());
+        let errors = [a.unwrap_err(), b.unwrap_err()];
+        assert!(errors.iter().any(|e| e == "declined"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e == "No valid Antigravity OAuth session")
+        );
+        assert!(matches!(
+            mgr.get("attempt").await.unwrap().status,
+            OAuthStatus::Failed
+        ));
+        assert!(mgr.sessions().await["attempt"].verifier.is_empty());
+        let mut expired = pending(ProviderKind::Antigravity);
+        expired.expires = Instant::now() - Duration::from_secs(1);
+        mgr.sessions().await.insert(expired.id.clone(), expired);
+        assert!(matches!(
+            mgr.get("attempt").await.unwrap().status,
+            OAuthStatus::Failed
+        ));
+        mgr.sessions
+            .write()
+            .await
+            .get_mut("attempt")
+            .unwrap()
+            .expires = Instant::now();
+        assert!(mgr.get("attempt").await.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn google_reconnect_matches_subject_and_preserves_unverified_legacy_row() {
+        let dir = std::env::temp_dir().join(format!("seeagents-oauth-{}", uuid::Uuid::new_v4()));
+        let store = Store::load_from(&dir);
+        let http = Client::new();
+        let mgr = OAuthManager::new();
+        let mut legacy: AccountRecord = serde_json::from_value(json!({
+            "id":"legacy", "provider":"antigravity", "source":"o_auth", "label":"saved",
+            "email":"test-address", "enabled":false, "credentials":{},
+        }))
+        .unwrap();
+        store.upsert_account(legacy.clone()).await.unwrap();
+        let new: AccountRecord = serde_json::from_value(json!({
+            "id":"new-id", "provider":"antigravity", "source":"o_auth", "label":"new",
+            "email":"test-address", "enabled":true, "credentials":{"external_account_id":"subject-a"},
+        })).unwrap();
+        assert!(
+            mgr.save_account(&store, new.clone(), false, &http)
+                .await
+                .is_err()
+        );
+        assert_eq!(store.snapshot().await.accounts.len(), 1);
+        legacy.credentials.as_mut().unwrap().external_account_id = Some("subject-a".into());
+        store.upsert_account(legacy).await.unwrap();
+        let mut renamed = new.clone();
+        renamed.email = Some("changed-address".into());
+        let saved = mgr
+            .save_account(&store, renamed, false, &http)
+            .await
+            .unwrap();
+        assert_eq!(saved.id, "legacy");
+        assert_eq!(saved.label, "saved");
+        assert!(!saved.enabled);
+        let mut other = new;
+        other.credentials.as_mut().unwrap().external_account_id = Some("subject-b".into());
+        let saved = mgr.save_account(&store, other, false, &http).await.unwrap();
+        assert_eq!(saved.id, "new-id");
+        assert_eq!(store.snapshot().await.accounts.len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reconnect_preserves_custom_fields_and_refresh_credential() {
+        let mut old: AccountRecord = serde_json::from_value(json!({
+            "id": "test", "provider": "codex", "source": "o_auth", "label": "custom",
+            "enabled": false, "plan": "custom-plan", "task_tags": ["custom-tag"],
+            "billing": {"monthly_cost": 10.0},
+            "manual_banked_resets": [{"id":"m", "source":"manual", "label":"saved"}],
+            "credentials": {"access_token":"before", "refresh_token":"keep"},
+        }))
+        .unwrap();
+        let new: AccountRecord = serde_json::from_value(json!({
+            "id": "test", "provider": "codex", "source": "o_auth", "label": "supplied",
+            "enabled": true, "credentials": {"access_token":"after"},
+        }))
+        .unwrap();
+        merge_reconnected(&mut old, &new, false);
+        assert_eq!(old.label, "custom");
+        assert_eq!(old.plan.as_deref(), Some("custom-plan"));
+        assert_eq!(old.task_tags, ["custom-tag"]);
+        assert_eq!(old.billing.monthly_cost, Some(10.0));
+        assert_eq!(old.manual_banked_resets.len(), 1);
+        assert!(!old.enabled);
+        let credentials = old.credentials.as_ref().unwrap();
+        assert_eq!(credentials.access_token.as_deref(), Some("after"));
+        assert_eq!(credentials.refresh_token.as_deref(), Some("keep"));
+        merge_reconnected(&mut old, &new, true);
+        assert_eq!(old.label, "supplied");
+    }
+
     #[test]
     fn callback_page_never_renders_message_text_as_markup() {
-        let page = callback_html(false, "<script>alert(1)</script> & \"quoted\" 'single'");
+        let page = callback_html(
+            "[::1]:1234".parse().unwrap(),
+            false,
+            "<script>alert(1)</script> & \"quoted\" 'single'",
+        );
         assert!(!page.contains("<script>"));
         assert!(page.contains(
             "&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;quoted&quot; &#39;single&#39;"
         ));
         assert!(page.contains("Connection failed"));
-        assert!(callback_html(true, "ok").contains("Connected"));
+        assert!(page.contains("http://[::1]:1234"));
+        assert!(
+            OAuthManager::new()
+                .callback_html(true, "ok")
+                .contains("Connected")
+        );
     }
 }

@@ -40,10 +40,13 @@ pub async fn fetch_news(client: &Client) -> NewsSnapshot {
         snapshot.feed_items.extend(items);
     }
 
-    // Sort combined feed newest-first by RFC3339 timestamp string
-    snapshot
-        .feed_items
-        .sort_by(|a, b| b.published_at.cmp(&a.published_at));
+    snapshot.feed_items.sort_by_cached_key(|item| {
+        std::cmp::Reverse(
+            item.published_at
+                .as_deref()
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()),
+        )
+    });
 
     if !errors.is_empty() && snapshot.codex_forecast.is_none() && snapshot.feed_items.is_empty() {
         snapshot.fetch_error = Some(errors.join("; "));

@@ -94,7 +94,7 @@ pub struct UsageProfileStats {
     pub daily_tokens_7d: Vec<DailyTokenBucket>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BillingInfo {
     pub renewal_day: Option<u8>,
     pub next_renewal_date: Option<String>,
@@ -105,6 +105,21 @@ pub struct BillingInfo {
     pub custom_weekly_tokens: Option<u64>,
     #[serde(default = "default_true")]
     pub auto_renew: bool,
+}
+
+/// Same defaults as deserializing `{}`: a plan renews unless the user says it does not.
+impl Default for BillingInfo {
+    fn default() -> Self {
+        Self {
+            renewal_day: None,
+            next_renewal_date: None,
+            monthly_cost: None,
+            currency: None,
+            plan_name: None,
+            custom_weekly_tokens: None,
+            auto_renew: true,
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -361,21 +376,35 @@ pub struct PersistedStore {
     pub settings: serde_json::Value,
 }
 
-/// Provider and lower-cased email: one person's login, however it was added.
-fn login_key(a: &AccountRecord) -> Option<(ProviderKind, String)> {
-    let email = a.email.as_deref().filter(|e| e.contains('@'))?;
-    Some((a.provider, email.trim().to_lowercase()))
+fn same_login(a: &AccountRecord, b: &AccountRecord) -> bool {
+    if a.provider != b.provider {
+        return false;
+    }
+
+    fn external_id(account: &AccountRecord) -> Option<&str> {
+        account
+            .credentials
+            .as_ref()?
+            .external_account_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+    }
+    if let (Some(left), Some(right)) = (external_id(a), external_id(b)) {
+        return left == right;
+    }
+
+    a.email
+        .as_deref()
+        .zip(b.email.as_deref())
+        .is_some_and(|(left, right)| {
+            left.contains('@') && left.trim().to_lowercase() == right.trim().to_lowercase()
+        })
 }
 
-/// Whether `acc` is a locally detected copy of a login that was also added another
-/// way (OAuth, manual): that one is kept, the copy is not shown, ranked or alerted on twice.
+/// Whether a locally discovered login is also present as an OAuth or manual account.
 pub fn is_duplicate_login(acc: &AccountRecord, all: &[AccountRecord]) -> bool {
     acc.source == AccountSource::LocalAuto
-        && login_key(acc).is_some_and(|key| {
-            all.iter().any(|o| {
-                o.id != acc.id
-                    && o.source != AccountSource::LocalAuto
-                    && login_key(o).as_ref() == Some(&key)
-            })
+        && all.iter().any(|other| {
+            other.id != acc.id && other.source != AccountSource::LocalAuto && same_login(acc, other)
         })
 }

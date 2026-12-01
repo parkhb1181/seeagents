@@ -12,8 +12,11 @@ const RESET_CREDITS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit
 const PROFILE_URL: &str = "https://chatgpt.com/backend-api/wham/profiles/me";
 
 pub fn discover_local() -> Option<AccountRecord> {
-    let home = dirs::home_dir()?;
-    let path = home.join(".codex").join("auth.json");
+    let dir = std::env::var_os("CODEX_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))?;
+    let path = dir.join("auth.json");
     let raw = std::fs::read_to_string(&path).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
     let tokens = v.get("tokens")?;
@@ -138,19 +141,21 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
         fetch_profile_stats(client, &access_token, &account_id),
     );
 
-    let usage_val = match usage_res {
-        Ok(v) => v,
-        Err(e) if e.contains("401") && account.source == AccountSource::OAuth => {
+    let (usage_res, credits_res, profile_res) =
+        if account.source == AccountSource::OAuth && unauthorized(&usage_res) {
             refresh_oauth_token(client, account).await?;
             let creds = account.credentials.as_ref().unwrap();
             let at = creds.access_token.as_ref().unwrap();
-            let aid = creds.external_account_id.as_ref().unwrap();
-            fetch_usage(client, at, aid).await?
-        }
-        Err(e) => return Err(e),
-    };
+            tokio::join!(
+                retry_unauthorized(usage_res, fetch_usage(client, at, &account_id)),
+                retry_unauthorized(credits_res, fetch_reset_credits(client, at, &account_id)),
+                retry_unauthorized(profile_res, fetch_profile_stats(client, at, &account_id))
+            )
+        } else {
+            (usage_res, credits_res, profile_res)
+        };
 
-    parse_usage(&usage_val, account)?;
+    parse_usage(&usage_res?, account)?;
 
     if let Ok(credits_val) = credits_res {
         account.api_banked_resets = parse_reset_credits(&credits_val);
@@ -161,6 +166,23 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
     }
 
     Ok(())
+}
+
+fn unauthorized(result: &Result<Value, String>) -> bool {
+    result
+        .as_ref()
+        .is_err_and(|err| err.starts_with("Codex API HTTP 401 ") || err.starts_with("HTTP 401 "))
+}
+
+async fn retry_unauthorized(
+    result: Result<Value, String>,
+    retry: impl Future<Output = Result<Value, String>>,
+) -> Result<Value, String> {
+    if unauthorized(&result) {
+        retry.await
+    } else {
+        result
+    }
 }
 
 #[derive(Deserialize)]
@@ -341,14 +363,11 @@ fn parse_usage(value: &Value, account: &mut AccountRecord) -> Result<(), String>
         }
     }
 
-    if let Some(credits) = value.get("credits").and_then(Value::as_object) {
-        let balance = match credits.get("balance") {
-            Some(Value::Number(n)) => n.as_f64(),
-            Some(Value::String(s)) => s.parse::<f64>().ok(),
-            _ => None,
-        };
-        account.extra_credits_balance = balance;
-    }
+    account.extra_credits_balance = match value.pointer("/credits/balance") {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.parse::<f64>().ok(),
+        _ => None,
+    };
 
     account.windows = windows;
     Ok(())
@@ -395,8 +414,9 @@ fn parse_profile_stats(value: &Value, account: &AccountRecord) -> Option<UsagePr
         else {
             continue;
         };
-        let Some(date) =
-            chrono::NaiveDate::parse_from_str(&date_str[..date_str.len().min(10)], "%Y-%m-%d").ok()
+        let Some(date) = date_str
+            .get(..10)
+            .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
         else {
             continue;
         };
@@ -434,13 +454,20 @@ fn parse_profile_stats(value: &Value, account: &AccountRecord) -> Option<UsagePr
     if let Some(w) = weekly_win
         && let Some(reset_at) = w.resets_at
     {
-        let win_start = (reset_at - chrono::Duration::days(7)).date_naive();
+        let start = reset_at - chrono::Duration::days(7);
+        let win_start = start.date_naive();
+        // The profile has only UTC-day totals. Activity on a split first day
+        // cannot be assigned to either week.
+        let ambiguous = start.time() != chrono::NaiveTime::MIN
+            && daily
+                .iter()
+                .any(|(day, tokens)| *day == win_start && *tokens > 0);
         let sum_in_window: u64 = daily
             .iter()
-            .filter(|(d, _)| *d >= win_start)
+            .filter(|(d, _)| *d >= win_start && *d <= today && *d <= reset_at.date_naive())
             .map(|(_, t)| *t)
             .sum();
-        if sum_in_window > 0 {
+        if sum_in_window > 0 && !ambiguous {
             current_window_tokens = Some(sum_in_window);
             if let Some(used_pct) = w.used_percent
                 && used_pct >= 5.0
@@ -493,4 +520,65 @@ fn parse_reset_credits(value: &Value) -> Vec<BankedResetCredit> {
     }
     out.sort_by_key(|c| c.expires_at);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn missing_credits_clears_balance() {
+        let mut account = super::super::test_account(ProviderKind::Codex);
+        parse_usage(&json!({"credits":{"balance":"5"}}), &mut account).unwrap();
+        assert_eq!(account.extra_credits_balance, Some(5.0));
+        parse_usage(&json!({}), &mut account).unwrap();
+        assert_eq!(account.extra_credits_balance, None);
+    }
+
+    #[test]
+    fn profile_handles_split_week_and_malformed_date() {
+        let mut account = super::super::test_account(ProviderKind::Codex);
+        let start = Utc::now().date_naive() - chrono::Duration::days(5);
+        let until = (start + chrono::Duration::days(7))
+            .and_hms_opt(15, 0, 0)
+            .unwrap()
+            .and_utc();
+        parse_usage(&json!({"rate_limit":{"secondary_window":{"limit_window_seconds":604800, "used_percent":50.0,"reset_at":until.timestamp()}}}), &mut account).unwrap();
+        let profile = json!({"stats":{"daily_usage_buckets":[
+            {"date":"123456789日", "tokens":123},
+            {"date": start, "tokens":900},
+            {"date": start.succ_opt(), "tokens":100}
+        ]}});
+        let stats = parse_profile_stats(&profile, &account).unwrap();
+        assert_eq!(stats.last_7d_tokens, Some(1000));
+        assert_eq!(stats.current_window_tokens, None);
+        assert_eq!(stats.calibrated_weekly_capacity, None);
+        account.windows[0].resets_at = Some(until - chrono::Duration::hours(15));
+        let stats = parse_profile_stats(&profile, &account).unwrap();
+        assert_eq!(stats.current_window_tokens, Some(1000));
+        assert_eq!(stats.calibrated_weekly_capacity, Some(2000));
+    }
+
+    #[tokio::test]
+    async fn refreshed_token_retries_only_unauthorized_responses() {
+        let (usage, credits, profile) = tokio::join!(
+            retry_unauthorized(Err("Codex API HTTP 401 Unauthorized".into()), async {
+                Ok(json!(1))
+            }),
+            retry_unauthorized(Err("HTTP 401 Unauthorized".into()), async { Ok(json!(2)) }),
+            retry_unauthorized(Ok(json!(3)), async { panic!("profile already fetched") }),
+        );
+        assert_eq!(
+            [usage.unwrap(), credits.unwrap(), profile.unwrap()],
+            [json!(1), json!(2), json!(3)]
+        );
+        assert!(
+            retry_unauthorized(Err("HTTP 500 Server Error".into()), async {
+                panic!("only retry credential errors")
+            })
+            .await
+            .is_err()
+        );
+    }
 }

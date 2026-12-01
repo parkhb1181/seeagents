@@ -215,7 +215,10 @@ fn run_cli_and_exit() {
     let Some(first) = args.first().map(String::as_str) else {
         return;
     };
-    if !matches!(first, "delegate" | "approve-hook" | "--mcp" | "mcp" | "skill") {
+    if !matches!(
+        first,
+        "delegate" | "approve-hook" | "--mcp" | "mcp" | "skill"
+    ) {
         return;
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()

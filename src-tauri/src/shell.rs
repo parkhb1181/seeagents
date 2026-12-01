@@ -386,7 +386,17 @@ pub fn toggle_popover(app: &AppHandle, icon: (f64, f64, f64, f64)) {
 /// Safe to call more than once. Must not be called from an async task.
 pub fn stop_server_blocking(app: &AppHandle) {
     if let Some(server) = app.state::<Shell>().take_server() {
-        tauri::async_runtime::block_on(server.shutdown());
+        // The app must quit even if a part of the clean-up never returns: the
+        // shutdown runs on the async runtime and the main thread waits for it at
+        // most a few seconds (its own steps are bounded at about 8 s).
+        let (tx, rx) = std::sync::mpsc::channel();
+        tauri::async_runtime::spawn(async move {
+            server.shutdown().await;
+            let _ = tx.send(());
+        });
+        if rx.recv_timeout(std::time::Duration::from_secs(10)).is_err() {
+            eprintln!("SeeAgents: server shutdown did not finish in time; quitting anyway");
+        }
     }
 }
 
@@ -400,7 +410,9 @@ pub fn quit(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Some(server) = server {
-            server.shutdown().await;
+            // Never let a stuck clean-up keep the app from quitting.
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(10), server.shutdown()).await;
         }
         app.exit(0);
     });

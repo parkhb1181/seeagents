@@ -42,7 +42,7 @@ fn done(k: &str) -> bool {
 /// Summarise an owned session now (the pane's "summarise now").
 pub async fn now(provider: ProviderKind, id: &str) -> Result<(), String> {
     match provider {
-        ProviderKind::Claude => stream::compact(id, false).await?,
+        ProviderKind::Claude => stream::compact(id, false, None).await?,
         ProviderKind::Codex => codex::compact(id, false).await?,
         ProviderKind::Antigravity => {
             return Err("Antigravity cannot summarise a conversation on request".into());
@@ -78,7 +78,8 @@ pub(super) async fn sweep() {
             continue;
         }
         tracing::info!(key = %k, "summarising an idle owned session");
-        match stream::compact(id, true).await {
+        // Idle long enough still: a short turn may have ended since it was listed.
+        match stream::compact(id, true, Some(after)).await {
             Ok(()) => mark(&k),
             Err(e) => tracing::warn!(key = %k, error = %e, "could not summarise"),
         }

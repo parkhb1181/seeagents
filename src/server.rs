@@ -189,8 +189,10 @@ impl ServerHandle {
         {
             tracing::warn!("owned sessions did not all stop in time");
         }
+        // In-flight requests get a moment; the page's open connections (live
+        // streams, keep-alive) are not worth keeping the app from quitting.
         if let Some(mut task) = self.serve_task.take()
-            && tokio::time::timeout(Duration::from_secs(5), &mut task)
+            && tokio::time::timeout(Duration::from_millis(1500), &mut task)
                 .await
                 .is_err()
         {

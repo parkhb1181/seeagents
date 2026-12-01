@@ -7,6 +7,7 @@
 
 use crate::{notify, shell, strings, tray};
 use std::{
+    path::Path,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -37,6 +38,34 @@ pub fn is_configured(pubkey: Option<&str>) -> bool {
         let key = key.trim();
         !key.is_empty() && !key.contains(PUBKEY_PLACEHOLDER)
     })
+}
+
+/// Is `exe` the executable of a `<Name>.app` bundle (`<Name>.app/Contents/MacOS/<exe>`)?
+pub fn is_bundle_executable(exe: &Path) -> bool {
+    let Some(macos) = exe.parent() else {
+        return false;
+    };
+    let Some(contents) = macos.parent() else {
+        return false;
+    };
+    let Some(bundle) = contents.parent() else {
+        return false;
+    };
+    macos.file_name().is_some_and(|name| name == "MacOS")
+        && contents.file_name().is_some_and(|name| name == "Contents")
+        && bundle.extension().is_some_and(|ext| ext == "app")
+}
+
+/// May an update replace this copy of the app? On macOS the updater swaps the folder
+/// it derives from the executable path: the `.app` bundle when the executable sits in
+/// `Contents/MacOS`, otherwise the executable's whole parent directory. A dev build or
+/// a bare binary would take everything next to it down with it, so only a real bundle
+/// is ever updated in place.
+fn can_install_in_place() -> bool {
+    if !cfg!(target_os = "macos") {
+        return true;
+    }
+    tauri::utils::platform::current_exe().is_ok_and(|exe| is_bundle_executable(&exe))
 }
 
 fn configured_pubkey(app: &AppHandle) -> Option<String> {
@@ -78,6 +107,10 @@ pub async fn run(app: AppHandle) {
         tracing::info!("updater public key is not configured; update checks are off");
         return;
     }
+    if !can_install_in_place() {
+        tracing::info!("not running from an app bundle; update checks are off");
+        return;
+    }
     tokio::time::sleep(FIRST_CHECK_AFTER).await;
     let mut last_check: Option<Instant> = None;
     loop {
@@ -104,6 +137,10 @@ pub fn install_pending(app: &AppHandle) {
     else {
         return;
     };
+    if !can_install_in_place() {
+        tracing::warn!("not running from an app bundle; the update is not installed");
+        return;
+    }
     let app = app.clone();
     // A plain thread: installing blocks, and the exit hook stops the server with `block_on`.
     std::thread::spawn(move || {
@@ -113,6 +150,15 @@ pub fn install_pending(app: &AppHandle) {
             // bundle was replaced in place: stop cleanly and start the new version.
             Ok(()) => {
                 shell::stop_server_blocking(&app);
+                app.request_restart();
+            }
+            // Windows: the exit hook already stopped the server and the agents, then
+            // the installer could not be started. Without a server the windows are dead,
+            // so start this version again instead of leaving only the tray behind.
+            Err(error) if !shell::server_running(&app) && !shell::is_quitting(&app) => {
+                tracing::error!(%error, "installing the update failed after the server stopped; restarting");
+                let lang = seeagents::desktop::language();
+                notify::plain(&app, "SeeAgents", strings::update_failed(lang));
                 app.request_restart();
             }
             Err(error) => {
@@ -138,6 +184,31 @@ mod tests {
         assert!(is_configured(Some(
             "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk="
         )));
+    }
+
+    #[test]
+    fn only_an_app_bundle_executable_is_updated_in_place() {
+        assert!(is_bundle_executable(Path::new(
+            "/Applications/SeeAgents.app/Contents/MacOS/seeagents-desktop"
+        )));
+        assert!(is_bundle_executable(Path::new(
+            "/Users/me/Downloads/SeeAgents 2.app/Contents/MacOS/seeagents-desktop"
+        )));
+        // `tauri dev` / `cargo run`: the parent is the whole target directory.
+        assert!(!is_bundle_executable(Path::new(
+            "/Users/me/seeagents/src-tauri/target/debug/seeagents-desktop"
+        )));
+        assert!(!is_bundle_executable(Path::new(
+            "/Users/me/bin/seeagents-desktop"
+        )));
+        // Looks like a bundle but is not one.
+        assert!(!is_bundle_executable(Path::new(
+            "/Users/me/Contents/MacOS/seeagents-desktop"
+        )));
+        assert!(!is_bundle_executable(Path::new(
+            "/Users/me/SeeAgents.app/Contents/MacOS/tools/seeagents-desktop"
+        )));
+        assert!(!is_bundle_executable(Path::new("seeagents-desktop")));
     }
 
     #[test]

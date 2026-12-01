@@ -117,6 +117,27 @@ pub fn update_ready(lang: Lang, version: &str) -> String {
     )
 }
 
+pub fn already_running(lang: Lang, url: &str) -> String {
+    lang.fill(
+        [
+            "SeeAgents 서버가 이미 {0} 에서 실행 중입니다 · 그 서버를 끈 뒤 앱을 다시 여세요",
+            "A SeeAgents server is already running at {0} · stop it, then open the app again",
+            "SeeAgents サーバーは {0} で既に実行中です · 停止してからアプリを開き直してください",
+            "SeeAgents 服务器已在 {0} 运行 · 请先停止它再重新打开应用",
+        ],
+        &[&url],
+    )
+}
+
+pub fn update_failed(lang: Lang) -> &'static str {
+    lang.pick([
+        "업데이트를 설치하지 못했습니다 · 앱을 다시 시작합니다",
+        "The update could not be installed · restarting the app",
+        "更新をインストールできませんでした · アプリを再起動します",
+        "无法安装更新 · 正在重新启动应用",
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,11 +181,13 @@ mod tests {
                 notice_failed(lang),
                 notice_done(lang),
                 close_hint(lang),
+                update_failed(lang),
             ] {
                 assert!(!text.trim().is_empty());
             }
             assert!(menu_update(lang, "1.2.3").contains("1.2.3"));
             assert!(update_ready(lang, "1.2.3").contains("1.2.3"));
+            assert!(already_running(lang, "http://127.0.0.1:4747").contains("127.0.0.1:4747"));
         }
     }
 }

@@ -100,10 +100,8 @@ async fn follow(app: AppHandle) {
             } else {
                 Vec::new()
             };
-            for notice in &notices {
-                if watch::allowed(notice, &settings, minute_of_day, &visible) {
-                    notify::session(&app, notice, lang);
-                }
+            for notice in watch::to_show(notices, &settings, minute_of_day, &visible) {
+                notify::session(&app, &notice, lang);
             }
         }
 
@@ -129,20 +127,51 @@ async fn follow(app: AppHandle) {
     }
 }
 
+/// The first folder that holds a built web UI (`index.html`).
+fn web_ui_dir(
+    candidates: impl IntoIterator<Item = std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("index.html").is_file())
+}
+
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
+
+    // One server per data directory: a second one (next to a `seeagents serve` that
+    // is already up) would keep its own copy of the store, and whichever saved last
+    // would silently undo the other's changes. Same rule as `seeagents serve`.
+    let existing = seeagents::cli::server_url();
+    if tauri::async_runtime::block_on(seeagents::cli::is_running(&existing)) {
+        notify::plain(
+            &handle,
+            "SeeAgents",
+            &strings::already_running(desktop::language(), &existing),
+        );
+        return Err(format!(
+            "another SeeAgents server is already running at {existing} for this data directory"
+        )
+        .into());
+    }
 
     // From here on the backend leaves launch-at-login to us and forwards "Quit".
     desktop::attach_shell();
 
-    // The built web UI ships as a bundle resource (`web/`); a dev build falls back to
-    // the backend's own lookup (`web/dist` in the checkout).
-    let static_dir = app
+    // The built web UI ships as a bundle resource (`web/`); a dev build may also use
+    // `web/dist` of its own checkout. Never the backend's own lookup: it would take a
+    // `web/dist` from the current directory, and the windows hand the page the API token.
+    let mut candidates: Vec<std::path::PathBuf> = app
         .path()
         .resource_dir()
         .ok()
         .map(|dir| dir.join("web"))
-        .filter(|dir| dir.join("index.html").is_file());
+        .into_iter()
+        .collect();
+    if cfg!(debug_assertions) {
+        candidates.push(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/dist"));
+    }
+    let static_dir = Some(web_ui_dir(candidates).ok_or("the built web UI (web/) is missing")?);
     let server = tauri::async_runtime::block_on(seeagents::run(ServerOptions {
         static_dir,
         background_tasks: true,
@@ -252,6 +281,10 @@ fn main() {
     let app = tauri::Builder::default()
         // Must be first: a second launch only wakes the running app.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // A launch while this one is still starting: its own window is on the way.
+            if app.try_state::<Shell>().is_none() {
+                return;
+            }
             if args.iter().any(|arg| arg == POPOVER_ARG) {
                 tray::toggle_popover_from_icon(app);
             } else if !args.iter().any(|arg| arg == BACKGROUND_ARG) {
@@ -262,7 +295,10 @@ fn main() {
             tauri_plugin_window_state::Builder::default()
                 // We decide when the window shows (tray start, hide on close).
                 .with_state_flags(StateFlags::all() - StateFlags::VISIBLE)
-                .with_denylist(&[shell::POPOVER])
+                // Only the main window: the popover is placed at the tray icon, and
+                // session windows (`session-<n>`, numbered anew each run) open where
+                // the session was dropped.
+                .with_filter(|label| label == shell::MAIN)
                 .build(),
         )
         .plugin(tauri_plugin_notification::init())
@@ -294,8 +330,10 @@ fn main() {
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => {
             // Dock click, or a click on one of our notifications.
-            let recent = app
-                .state::<Shell>()
+            let Some(shell) = app.try_state::<Shell>() else {
+                return;
+            };
+            let recent = shell
                 .last_notified
                 .lock()
                 .ok()
@@ -308,4 +346,28 @@ fn main() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_ui_is_only_taken_from_the_given_folders() {
+        let root = std::env::temp_dir().join(format!("seeagents-webui-{}", std::process::id()));
+        let empty = root.join("empty");
+        let built = root.join("built");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&built).unwrap();
+        std::fs::write(built.join("index.html"), "<!doctype html>").unwrap();
+
+        assert_eq!(
+            web_ui_dir([empty.clone(), built.clone()]),
+            Some(built.clone())
+        );
+        assert_eq!(web_ui_dir([empty.clone(), root.join("missing")]), None);
+        assert_eq!(web_ui_dir(Vec::new()), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -10,6 +10,7 @@
 // wired to a route yet; the redesigned UI decides what it needs in the next milestone.
 #![allow(dead_code)]
 
+pub mod antigravity;
 pub mod history;
 pub mod limits;
 pub mod process;
@@ -73,6 +74,10 @@ pub struct Roots {
     pub claude_projects: Option<PathBuf>,
     /// `~/.codex/sessions`
     pub codex_sessions: Option<PathBuf>,
+    /// `~/.gemini/antigravity` (summaries database + `brain/<id>/` transcripts)
+    /// The Antigravity app (`~/.gemini/antigravity`) and its CLI `agy`
+    /// (`~/.gemini/antigravity-cli`): the same layout, separate data.
+    pub antigravity: Vec<PathBuf>,
     /// Look up official titles in the Claude/Codex desktop indexes.
     pub desktop_titles: bool,
     /// More folders laid out like `~/.claude/projects` (`sessions.extraClaudeRoots`).
@@ -107,6 +112,13 @@ impl Roots {
         Self {
             claude_projects: home.as_ref().map(|h| h.join(".claude").join("projects")),
             codex_sessions: home.as_ref().map(|h| h.join(".codex").join("sessions")),
+            antigravity: home
+                .as_ref()
+                .map(|h| {
+                    let g = h.join(".gemini");
+                    vec![g.join("antigravity"), g.join("antigravity-cli")]
+                })
+                .unwrap_or_default(),
             desktop_titles: true,
             ..Self::default()
         }
@@ -134,6 +146,9 @@ impl Roots {
                 .collect();
         } else {
             roots.codex_sessions = None;
+        }
+        if !settings.providers.antigravity {
+            roots.antigravity.clear();
         }
         roots.keep = settings
             .layout
@@ -198,7 +213,7 @@ impl StatusCounts {
 #[derive(Debug, Clone, Serialize)]
 pub struct BoardSession {
     pub id: String,
-    /// "claude" | "codex"
+    /// "claude" | "codex" | "antigravity"
     pub provider: &'static str,
     pub title: String,
     pub project: Option<String>,
@@ -1013,6 +1028,23 @@ pub fn build_board_from(
         }
     }
 
+    let (agy, agy_hidden, agy_children) = antigravity::board_sessions(roots, now, include_old_done);
+    hidden_done += agy_hidden;
+    total_subagents += agy_children;
+    for (session, lines) in agy {
+        if !lines.is_empty() {
+            prompt_lines.insert(session.id.clone(), lines);
+        }
+        counts.add(session.status);
+        match session.status {
+            Status::Running => groups.running.push(session),
+            Status::Needs => groups.needs.push(session),
+            Status::Failed => groups.failed.push(session),
+            Status::Stopped => groups.stopped.push(session),
+            Status::Done => groups.done.push(session),
+        }
+    }
+
     {
         let mut all: Vec<&mut BoardSession> = groups
             .running
@@ -1093,6 +1125,7 @@ pub fn clear_caches() {
     }
     subagents::clear_cache();
     history::clear_cache();
+    antigravity::clear_cache();
 }
 
 /// Who owns a session right now, for `POST /api/sessions/focus`.
@@ -1122,6 +1155,15 @@ pub fn session_owner_from(
     let kind = match provider {
         "claude" => LogKind::Claude,
         "codex" => LogKind::Codex,
+        // No process attribution for Antigravity: the app hosts every conversation.
+        antigravity::PROVIDER => {
+            let cwd = antigravity::conversation_cwd(roots, id);
+            return SessionOwner {
+                found: cwd.is_some(),
+                cwd: cwd.filter(|c| !c.is_empty()),
+                ..SessionOwner::default()
+            };
+        }
         _ => return SessionOwner::default(),
     };
     let candidates = discover(roots, now);
@@ -1228,10 +1270,11 @@ pub fn print_counts(include_old_done: bool) {
     }
     let writers = |w: Writer| sessions.iter().filter(|s| s.writer == w).count();
     println!(
-        "sessions: {} (claude {}, codex {})",
+        "sessions: {} (claude {}, codex {}, antigravity {})",
         board.total_sessions,
         by("claude"),
-        by("codex")
+        by("codex"),
+        by(antigravity::PROVIDER)
     );
     println!(
         "status: running {} / needs {} / failed {} / stopped {} / done {} (hidden done {})",
@@ -1266,7 +1309,7 @@ pub fn print_counts(include_old_done: bool) {
         "build time: first {first_ms} ms, cached {} ms",
         again.elapsed().as_millis()
     );
-    for name in ["claude", "codex"] {
+    for name in ["claude", "codex", "agy"] {
         let found = crate::platform::find_cli_binary(name);
         let kind = found
             .as_deref()
@@ -1352,6 +1395,11 @@ pub fn trash_session_from(
     session_id: &str,
     trash: &Path,
 ) -> Result<Vec<PathBuf>, String> {
+    // Antigravity keeps more than the transcript (database rows, artifacts): its
+    // conversations are managed in the app, never moved from here.
+    if provider == antigravity::PROVIDER {
+        return Err("Antigravity conversations can only be removed in Antigravity".into());
+    }
     let (_, path) = session_file(roots, provider, session_id).ok_or("session not found")?;
     std::fs::create_dir_all(trash).map_err(|e| e.to_string())?;
     let mut moved = Vec::new();
@@ -1412,14 +1460,23 @@ pub fn session_events_from(
     before: Option<u64>,
     limit: usize,
 ) -> Option<SessionEvents> {
-    let (kind, path) = session_file(roots, provider, session_id)?;
+    let (provider, path) = if provider == antigravity::PROVIDER {
+        (
+            antigravity::PROVIDER,
+            antigravity::transcript_of(roots, session_id)?,
+        )
+    } else {
+        let (kind, path) = session_file(roots, provider, session_id)?;
+        let name = match kind {
+            LogKind::Claude => "claude",
+            LogKind::Codex => "codex",
+        };
+        (name, path)
+    };
     let limit = limit.clamp(1, EVENT_LIMIT);
     let (events, has_older) = read_events_before(&path, true, limit, before).ok()?;
     Some(SessionEvents {
-        provider: match kind {
-            LogKind::Claude => "claude",
-            LogKind::Codex => "codex",
-        },
+        provider,
         session_id: session_id.to_owned(),
         next_before: events.first().map(|e| e.offset).filter(|_| has_older),
         events,

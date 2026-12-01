@@ -497,6 +497,8 @@ pub enum NeedsSource {
     ApprovalEvent,
     /// No direct signal: a permission-gated call has been quiet for a while.
     Heuristic,
+    /// Antigravity's last step is an `ask_question` call nobody has answered yet.
+    QuestionEvent,
 }
 
 /// Everything status classification looks at for one session.

@@ -1,7 +1,7 @@
 // SeeAgents board (src/board/mod.rs), settings and meta (docs/DESIGN.md §6).
 
 export type AgentStatus = 'running' | 'needs' | 'failed' | 'stopped' | 'done';
-export type BoardProvider = 'claude' | 'codex';
+export type BoardProvider = 'claude' | 'codex' | 'antigravity';
 export type WriterState = 'alive' | 'absent' | 'unknown';
 
 export interface TokenUsage {
@@ -263,6 +263,8 @@ export interface ProviderModels {
 export interface ModelsResp {
   claude: ProviderModels;
   codex: ProviderModels;
+  /** Absent from older servers. */
+  antigravity?: ProviderModels;
 }
 /** `GET /api/commands`: what `/` offers in the composer. */
 export interface SlashCommand {

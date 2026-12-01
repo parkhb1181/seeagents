@@ -221,13 +221,25 @@ pub fn find_in_dirs(name: &str, dirs: &[PathBuf], windows: bool) -> Option<PathB
     None
 }
 
-/// Locate a CLI (`claude`, `codex`) in the well-known install dirs, then PATH.
+/// Locate a CLI (`claude`, `codex`, `agy`) in the well-known install dirs, then PATH.
 pub fn find_cli_binary(name: &str) -> Option<PathBuf> {
     let mut dirs_all = extra_bin_dirs();
     if let Some(path) = std::env::var_os("PATH") {
         dirs_all.extend(std::env::split_paths(&path));
     }
-    find_in_dirs(name, &dirs_all, cfg!(windows))
+    find_in_dirs(name, &dirs_all, cfg!(windows)).or_else(|| {
+        // On macOS `agy` ships inside the app bundle and is often not linked on PATH.
+        (name == "agy" && cfg!(target_os = "macos"))
+            .then(|| {
+                let home_apps = dirs::home_dir().map(|h| h.join("Applications"));
+                [Some(PathBuf::from("/Applications")), home_apps]
+                    .into_iter()
+                    .flatten()
+                    .map(|apps| apps.join("Gemini.app/Contents/Helpers/agy"))
+                    .find(|p| p.is_file())
+            })
+            .flatten()
+    })
 }
 
 /// PATH for spawned CLIs: well-known install dirs + the inherited PATH,

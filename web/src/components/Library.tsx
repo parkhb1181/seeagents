@@ -498,7 +498,7 @@ function ModelFields({
   onChange,
 }: {
   models: ModelsResp | null;
-  provider: 'claude' | 'codex';
+  provider: BoardProvider;
   model: string;
   effort: string;
   onChange: (next: { model?: string; effort?: string }) => void;
@@ -536,14 +536,16 @@ function ModelFields({
   );
 }
 
-function ProviderField({ value, onChange }: { value: 'claude' | 'codex'; onChange: (p: 'claude' | 'codex') => void }) {
+const AGENT_NAMES: Record<BoardProvider, string> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
+
+function ProviderField<P extends BoardProvider>({ value, onChange, options }: { value: P; onChange: (p: P) => void; options: readonly P[] }) {
   const { t } = useT();
   return (
     <fieldset className="field segmented">
       <legend>{t('library.agentLabel')}</legend>
-      {(['claude', 'codex'] as const).map((p) => (
+      {options.map((p) => (
         <button key={p} type="button" className={`seg${value === p ? ' on' : ''}`} aria-pressed={value === p} onClick={() => onChange(p)}>
-          <ProviderMark provider={p} /> {p === 'claude' ? 'Claude Code' : 'Codex'}
+          <ProviderMark provider={p} /> {AGENT_NAMES[p]}
         </button>
       ))}
     </fieldset>
@@ -615,7 +617,7 @@ function ScheduleForm({
           <span>{t('library.name')}</span>
           <input className="input" value={name} placeholder={t('library.namePlaceholder')} onChange={(e) => setName(e.target.value)} />
         </label>
-        <ProviderField value={provider} onChange={(p) => { setProvider(p); setModel(''); setEffort(''); }} />
+        <ProviderField options={['claude', 'codex'] as const} value={provider} onChange={(p) => { setProvider(p); setModel(''); setEffort(''); }} />
         <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />
         <label className="field">
           <span>{t('library.prompt')}</span>
@@ -684,7 +686,7 @@ function ScheduleForm({
 export function NewSessionDialog({ folders, onClose }: { folders: string[]; onClose: () => void }) {
   const { t } = useT();
   const models = useModels();
-  const [provider, setProvider] = useState<'claude' | 'codex'>('claude');
+  const [provider, setProvider] = useState<BoardProvider>('claude');
   const [cwd, setCwd] = useState(folders[0] ?? '');
   // The board may still be loading when the dialog opens.
   useEffect(() => {
@@ -732,7 +734,7 @@ export function NewSessionDialog({ folders, onClose }: { folders: string[]; onCl
         </>
       ) : (
         <div className="form-stack">
-          <ProviderField value={provider} onChange={(p) => { setProvider(p); setModel(''); setEffort(''); }} />
+          <ProviderField options={['claude', 'codex', 'antigravity'] as const} value={provider} onChange={(p) => { setProvider(p); setModel(''); setEffort(''); }} />
           <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />
           <label className="field">
             <span>{t('library.firstMessage')}</span>

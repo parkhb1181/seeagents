@@ -56,7 +56,7 @@ pub enum Ev {
 }
 
 impl Snapshot {
-    fn apply(&mut self, ev: Ev) {
+    pub(super) fn apply(&mut self, ev: Ev) {
         match ev {
             Ev::Segment => self.new_segment(None),
             Ev::Append { seg, text } => {

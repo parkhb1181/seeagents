@@ -167,6 +167,14 @@ fn codex_choice(
     }
 }
 
+/// Model and thinking level of an Antigravity ACP conversation, checked like `model_args`.
+fn acp_choice(model: &Option<String>, effort: &Option<String>) -> owned::acp::Choice {
+    owned::acp::Choice {
+        model: clean_choice(model.as_deref()),
+        effort: clean_choice(effort.as_deref()),
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct SendSessionPromptResp {
     pub ok: bool,
@@ -1922,7 +1930,40 @@ pub async fn send_prompt_to_session(
             .or_else(|| {
                 (req.provider == ProviderKind::Antigravity).then_some(req.session_id.as_str())
             });
-        // Claude and Antigravity: SeeAgents keeps the session running itself (see `owned`).
+        // Antigravity: an `agy acp` SeeAgents holds (see `owned::acp`), unless a
+        // stream-json process already holds the conversation or ACP cannot be used.
+        if req.provider == ProviderKind::Antigravity
+            && let (Some(bin), Some(resume_id)) = (find_cli_binary(bin_name), resume_id)
+            && !owned::stream::holds(req.provider, resume_id).await
+        {
+            let cwd = req.cwd.as_deref().map(Path::new).filter(|c| c.is_dir());
+            match owned::acp::send(
+                &bin,
+                cwd,
+                resume_id,
+                &prompt,
+                &acp_choice(&req.model, &req.effort),
+            )
+            .await
+            {
+                Ok(()) => {
+                    return Ok(SendSessionPromptResp {
+                        ok: true,
+                        mode: "owned".into(),
+                        target: req.provider.display_name().to_owned(),
+                        auto_sent: true,
+                        hint: None,
+                        session_id: None,
+                    });
+                }
+                Err(e) if owned::acp::unavailable(&e) => {
+                    tracing::warn!(error = %e, "agy acp unavailable; using stream-json");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // Claude (and Antigravity without ACP): SeeAgents keeps the session running
+        // itself (see `owned`).
         if let Some(cli) = owned::stream::Cli::of(req.provider)
             && let (Some(bin), Some(resume_id)) = (find_cli_binary(bin_name), resume_id)
         {
@@ -2468,6 +2509,12 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
                 }
             }
             ProviderKind::Antigravity => {
+                match owned::acp::start(&bin, &dir, &prompt, &acp_choice(&req.model, &req.effort))
+                    .await
+                {
+                    Ok(_) => return,
+                    Err(e) => tracing::warn!(error = %e, "agy acp did not start a conversation"),
+                }
                 let args = model_args(provider, req.model.as_deref(), req.effort.as_deref(), None);
                 if owned::stream::start(owned::stream::Cli::Agy, &bin, &dir, &prompt, args)
                     .await

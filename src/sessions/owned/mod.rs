@@ -2,14 +2,17 @@
 //! a follow-up goes straight to a process SeeAgents holds instead of a new CLI run
 //! each time, and no window comes forward.
 //!
-//! - Claude Code and Antigravity (`agy`): one long-lived stream-json process per
-//!   session (`stream`).
+//! - Claude Code: one long-lived stream-json process per session (`stream`).
+//! - Antigravity: one long-lived `agy acp` per conversation, over ACP (`acp`), so its
+//!   approvals and questions are answered in SeeAgents. When ACP cannot be used the
+//!   stream-json `agy` process (`stream`) is the fallback.
 //! - Codex: one shared `codex app-server` speaking JSON-RPC over stdio, holding every
 //!   thread SeeAgents drives (`codex`).
 //!
 //! The conversations stay the providers' own records, so the board shows them like
 //! any other session; `owns` tells it which ones are ours.
 
+pub mod acp;
 pub mod codex;
 pub mod live;
 pub mod registry;
@@ -102,6 +105,12 @@ async fn make_room(
         }
         registry::Room::Evict(k) => {
             tracing::info!(key = %k, "owned cap reached; letting go of an idle session");
+            if let Some(id) = k.strip_prefix("antigravity:")
+                && acp::holds(id).await
+            {
+                acp::release(&k).await;
+                return Ok(());
+            }
             match held {
                 Some(map) => stream::release(map, &k),
                 None => stream::release(&mut *stream::OWNED.lock().await, &k),
@@ -116,7 +125,8 @@ async fn make_room(
 pub async fn stop(provider: ProviderKind, id: &str) -> bool {
     match provider {
         ProviderKind::Codex => codex::stop(id).await,
-        _ => stream::stop(provider, id).await,
+        ProviderKind::Antigravity => acp::stop(id).await || stream::stop(provider, id).await,
+        ProviderKind::Claude => stream::stop(provider, id).await,
     }
 }
 
@@ -130,15 +140,18 @@ pub async fn sweep() {
         .max(1);
     let limit = Duration::from_secs(u64::from(minutes) * 60);
     stream::sweep(limit).await;
+    acp::sweep(limit).await;
     codex::sweep(limit).await;
     registry::forget_ended(10 * 60 * 1000);
 }
 
 /// Ends every owned process (app shutdown), gracefully and within about 3 seconds:
-/// Claude turns are interrupted and every stream-json stdin closed, the Codex server
-/// gets SIGTERM; whatever still runs after a grace period is signalled, then killed.
+/// Claude turns are interrupted and every stream-json stdin closed, Antigravity turns
+/// cancelled and the `agy acp` processes and the Codex server get SIGTERM; whatever still
+/// runs after a grace period is signalled, then killed.
 pub async fn stop_all() {
     let mut pids = stream::close_all().await;
+    pids.extend(acp::close_all().await);
     if let Some(pid) = codex::close().await {
         pids.push(pid);
     }

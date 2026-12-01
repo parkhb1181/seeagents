@@ -440,9 +440,10 @@ function account(
   label: string,
   plan: string,
   cost: number,
-  five: number,
+  five: number | null,
   week: number,
   banked: number,
+  lastError: string | null = null,
 ): PublicAccount {
   return {
     id: `demo-account-${n}`,
@@ -471,8 +472,9 @@ function account(
       source: 'demo',
     })),
     earliest_banked_expiry_hours: banked ? 144 : null,
+    // No 5-hour window: plans without one (Codex above $100) only have the weekly limit.
     windows: [
-      win(`demo-${n}-5h`, '5h', five, 5 * 3600, (1 + n * 0.7) * HOUR),
+      ...(five === null ? [] : [win(`demo-${n}-5h`, '5h', five, 5 * 3600, (1 + n * 0.7) * HOUR)]),
       win(`demo-${n}-week`, 'Weekly', week, 7 * 86400, (2 + n) * DAY),
     ],
     extra_credits_balance: null,
@@ -496,7 +498,7 @@ function account(
       burn_pace: null,
     },
     last_synced_at: iso(-2 * 60_000),
-    last_error: null,
+    last_error: lastError,
     has_credentials: true,
     enabled: true,
     burn_score: 100 - n * 12,
@@ -525,10 +527,11 @@ const REC_TEXT: Record<string, [string, string, string]> = {
 
 export function buildAccounts(): PublicAccount[] {
   return [
-    account(1, 'codex', 'Codex', 'Codex Demo Max', 'Pro Max', 500, 58, 71, 2),
-    account(2, 'codex', 'Codex', 'Codex Demo', 'Pro', 200, 82, 40, 0),
+    account(1, 'codex', 'Codex', 'Codex Demo Max', 'Pro Max', 500, null, 71, 2),
+    account(2, 'codex', 'Codex', 'Codex Demo', 'Plus', 20, 82, 40, 0),
     account(3, 'claude', 'Claude', 'Claude Demo 5x', 'Max 5x', 100, 18, 64, 0),
     account(4, 'antigravity', 'Antigravity', 'Demo AI Pro', 'AI Pro', 20, 90, 88, 0),
+    account(5, 'claude', 'Claude', 'Claude Demo Pro', 'Pro', 20, 3, 12, 0, 'Token expired: sign in again'),
   ];
 }
 
@@ -550,8 +553,8 @@ export function buildDashboard(accounts: PublicAccount[], lang: string): Dashboa
     headline: text[i],
     action_tip: '',
     reasons: [],
-    session_remaining: a.windows[0].remaining_percent,
-    weekly_remaining: a.windows[1].remaining_percent,
+    session_remaining: a.windows.length > 1 ? a.windows[0].remaining_percent : null,
+    weekly_remaining: a.windows[a.windows.length - 1].remaining_percent,
     remaining_weekly_tokens: a.token_estimate.remaining_weekly_tokens,
     total_available_tokens: a.token_estimate.total_available_tokens,
     remaining_weekly_value_usd: a.token_estimate.remaining_weekly_value_usd,
@@ -565,7 +568,7 @@ export function buildDashboard(accounts: PublicAccount[], lang: string): Dashboa
       {
         id: `demo-tl-week-${a.id}`,
         kind: 'weekly_reset',
-        at: a.windows[1].resets_at ?? iso(DAY),
+        at: a.windows[a.windows.length - 1].resets_at ?? iso(DAY),
         days_from_now: 3 + i,
         provider: a.provider,
         account_id: a.id,

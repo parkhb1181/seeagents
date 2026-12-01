@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight } from 'lucide-react';
+import { ArrowRight, Clock } from 'lucide-react';
 import { useT } from '../i18n';
-import { dateFormat, fmtPercent, fmtTime, pickWindows, quotaLevel } from '../lib/format';
+import { dateFormat, fmtPercent, fmtTime, headlineWindow, pickWindows, quotaLevel } from '../lib/format';
 import { useSettings } from '../state/app';
 import type { QuotaWindow } from '../types';
 import type { PaneAccount } from './Pane';
@@ -15,6 +15,8 @@ export function QuotaRing({ account }: { account: PaneAccount }) {
   const left = account.five;
   const level = quotaLevel(left);
   const { five, week } = pickWindows(account.windows ?? []);
+  // Plans without a 5-hour limit (Codex above $100) ring their weekly figure.
+  const ringWindow = headlineWindow(account.windows ?? []).weekly ? t('acct.week') : t('acct.five');
 
   useEffect(() => {
     if (!open) return;
@@ -37,21 +39,32 @@ export function QuotaRing({ account }: { account: PaneAccount }) {
   const share = Math.max(0, Math.min(100, left ?? 0)) / 100;
 
   const reset = (w: QuotaWindow) => {
-    if (!w.resets_at) return '';
+    if (!w.resets_at) return null;
     const d = new Date(w.resets_at);
     const sameDay = d.toDateString() === new Date().toDateString();
     const day = sameDay ? '' : `${dateFormat(lang, { weekday: 'short' }).format(d)} `;
-    return t('quota.resetsAt', { when: `${day}${fmtTime(w.resets_at, lang, settings.clock)}` });
+    const when = `${day}${fmtTime(w.resets_at, lang, settings.clock)}`;
+    return (
+      <span className="qr-reset" title={t('quota.resetsAt', { when })}>
+        <Clock size={12} aria-hidden="true" />
+        <span aria-hidden="true">{when}</span>
+        <span className="sr-only">{t('quota.resetsAt', { when })}</span>
+      </span>
+    );
   };
-  const row = (label: string, w: QuotaWindow | null) => {
+  const row = (label: string, aria: string, w: QuotaWindow | null) => {
     if (!w) return null;
     const pct = w.remaining_percent;
     return (
       <div className="qr-row">
         <div className="qr-line">
-          <span>{label}</span>
-          <span className="muted">
-            {reset(w)} <b className={`lv-${quotaLevel(pct)}`}>{t('quota.left', { pct: fmtPercent(pct) })}</b>
+          <span title={aria}>{label}</span>
+          <span className="qr-meta">
+            {reset(w)}
+            <b className={`lv-${quotaLevel(pct)}`}>
+              {fmtPercent(pct)}
+              <span className="sr-only"> {t('acct.left', { pct: Math.round(pct ?? 0) })}</span>
+            </b>
           </span>
         </div>
         <div className={`qr-bar lv-${quotaLevel(pct)}`}>
@@ -68,8 +81,8 @@ export function QuotaRing({ account }: { account: PaneAccount }) {
         className={`quota-ring lv-${level}`}
         aria-haspopup="dialog"
         aria-expanded={open}
-        aria-label={t('quota.ringLabel', { name: account.name, pct: fmtPercent(left) })}
-        data-tip={`${account.name} · ${t('quota.left', { pct: fmtPercent(left) })}`}
+        aria-label={t('quota.ringLabel', { name: account.name, label: ringWindow, pct: fmtPercent(left) })}
+        data-tip={`${account.name} · ${fmtPercent(left)}`}
         onClick={() => setOpen((v) => !v)}
       >
         <svg width="16" height="16" viewBox="0 0 14 14" aria-hidden="true">
@@ -88,19 +101,18 @@ export function QuotaRing({ account }: { account: PaneAccount }) {
         </svg>
       </button>
       {open && (
-        <div className="quota-card" role="dialog" aria-label={t('quota.title')}>
+        <div className="quota-card" role="dialog" aria-label={account.name}>
           <div className="qr-head">
-            <span className="muted">
-              {t('quota.title')}
-              {account.plan ? ` · ${account.plan}` : ''}
+            <span className="qr-name">
+              {account.name}
+              {account.plan && !account.name.includes(account.plan) ? <span className="muted"> · {account.plan}</span> : null}
             </span>
-            <a href="#/accounts" onClick={() => setOpen(false)}>
+            <a href="#/accounts" onClick={() => setOpen(false)} title={t('nav.accounts')}>
               {t('quota.all')} <ArrowRight size={13} aria-hidden="true" />
             </a>
           </div>
-          <div className="qr-name">{account.name}</div>
-          {(five || !week) && row(t('quota.five'), five)}
-          {row(t('quota.week'), week)}
+          {(five || !week) && row(t('acct.fiveShort'), t('acct.five'), five)}
+          {row(t('acct.weekShort'), t('acct.week'), week)}
           {!five && !week && <p className="muted small">{t('acct.noData')}</p>}
         </div>
       )}

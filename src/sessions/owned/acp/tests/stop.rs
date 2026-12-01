@@ -1,0 +1,210 @@
+use super::*;
+
+#[tokio::test]
+async fn stop_cancels_the_prompt_and_ask_and_skips_queued_messages() {
+    let fake = FakeAgy::new(
+        r#"
+prompt = recv()
+assert prompt["method"] == "session/prompt"
+send({"id": "pending-ask", "method": "session/request_permission", "params": {
+    "sessionId": sid, "toolCall": {"kind": "edit", "title": "Edit sample.txt"},
+    "options": [{"optionId": "allow", "kind": "allow_once", "name": "Allow"}]
+}})
+# Stop sends both frames. Their relative order is immaterial.
+record("stop-frames", [recv(), recv()])
+result(prompt["id"], {"stopReason": "cancelled"})
+next_prompt = recv()
+record("next", next_prompt)
+result(next_prompt["id"], {"stopReason": "end_turn"})
+"#,
+    );
+    let id = fake.start("running").await.unwrap();
+    let live = live::subscribe(AGY, &id);
+    wait_until(|| crate::approvals::waiting("antigravity", &id)).await;
+    let ask = crate::approvals::owned_for("antigravity", &id)
+        .pop()
+        .unwrap();
+    fake.send("queued A").await.unwrap();
+    fake.send("queued B").await.unwrap();
+
+    assert!(super::super::stop(&id).await);
+    let frames = fake.record("stop-frames").await;
+    let frames = frames.as_array().unwrap();
+    assert!(
+        frames.contains(&json!({"jsonrpc": "2.0", "method": "session/cancel",
+        "params": {"sessionId": id}}))
+    );
+    assert!(
+        frames.contains(&json!({"jsonrpc": "2.0", "id": "pending-ask", "result": {
+            "outcome": {"outcome": "cancelled"}
+        }}))
+    );
+    assert!(!crate::approvals::answer(&ask.id, allow()));
+    wait_until(|| live.borrow().done).await;
+    assert!(!live.borrow().running);
+    assert!(holds(&id).await);
+
+    fake.send("after stop").await.unwrap();
+    let next = fake.record("next").await;
+    assert_eq!(next["method"], "session/prompt");
+    assert_eq!(next["params"], prompt_params(&id, "after stop"));
+    wait_until(|| live.borrow().done).await;
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn lost_session_reports_unsent_queued_messages() {
+    let fake = FakeAgy::new(
+        r#"
+prompt = recv()
+record("running", prompt)
+wait_signal("lose-session")
+send({"id": prompt["id"], "error": {"code": -32603, "message": "Session not found"}})
+"#,
+    );
+    let id = fake.start("running").await.unwrap();
+    let first = fake.record("running").await;
+    assert_eq!(first["method"], "session/prompt");
+    assert_eq!(first["params"], prompt_params(&id, "running"));
+    let live = live::subscribe(AGY, &id);
+    fake.send("queued A").await.unwrap();
+    fake.send("queued B").await.unwrap();
+    fake.signal("lose-session");
+    let k = key(AGY, &id);
+    // What ended the conversation stays next to the resend notice, also once the
+    // ended process's exit is recorded.
+    let reported = || {
+        lock(run_tracker()).last_error.get(&k).is_some_and(|msg| {
+            msg.starts_with("Session not found")
+                && msg.contains("before this message was sent")
+                && msg.contains("send it again")
+        })
+    };
+    wait_until(|| live.borrow().done && reported()).await;
+    wait_until(|| !lock(run_tracker()).pids.contains_key(&k)).await;
+    assert!(reported());
+    let record = registry::get(&k).unwrap();
+    assert!(
+        record
+            .last_error
+            .is_some_and(|e| e.starts_with("Session not found"))
+    );
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn stop_while_a_model_change_is_applied_drops_that_message() {
+    let fake = FakeAgy::new(
+        r#"
+prompt = recv()
+assert prompt["method"] == "session/prompt"
+record("running", True)
+config = recv()
+assert config["method"] == "session/set_config_option"
+record("config", config["params"])
+wait_signal("answer-config")
+result(config["id"], {})
+assert recv()["method"] == "session/cancel"
+result(prompt["id"], {"stopReason": "cancelled"})
+after = recv()
+record("after", after)
+result(after["id"], {"stopReason": "end_turn"})
+"#,
+    );
+    let id = fake.start("running").await.unwrap();
+    let live = live::subscribe(AGY, &id);
+    assert_eq!(fake.record("running").await, true);
+    let choice = Choice {
+        model: Some("other-model".into()),
+        effort: None,
+    };
+    let (sent, ()) = tokio::join!(fake.send_with("changed model", &choice), async {
+        assert_eq!(fake.record("config").await["value"], "other-model");
+        // Stop lands while the message still waits for its model to be set.
+        assert!(super::super::stop(&id).await);
+        fake.signal("answer-config");
+    });
+    sent.unwrap();
+    wait_until(|| {
+        live.borrow().done
+            && OWNED
+                .try_lock()
+                .is_ok_and(|o| o[&key(AGY, &id)].turns.load(Ordering::SeqCst) == 0)
+    })
+    .await;
+
+    // The next prompt agy sees is the one sent after Stop.
+    fake.send_with("after stop", &choice).await.unwrap();
+    let after = fake.record("after").await;
+    assert_eq!(after["params"], prompt_params(&id, "after stop"));
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn late_update_after_cancel_keeps_the_live_view_stopped() {
+    let fake = FakeAgy::new(
+        r#"
+prompt = recv()
+record("ready", True)
+cancel = recv()
+assert cancel["method"] == "session/cancel"
+result(prompt["id"], {"stopReason": "cancelled"})
+wait_signal("trailing-update")
+send({"method": "session/update", "params": {"sessionId": sid, "update": {
+    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "late"}
+}}})
+# A response on the same pipe confirms that the reader has handled the update.
+send({"id": "barrier", "method": "unknown", "params": {}})
+record("processed", recv()["id"])
+"#,
+    );
+    let id = fake.start("running").await.unwrap();
+    let live = live::subscribe(AGY, &id);
+    assert_eq!(fake.record("ready").await, true);
+    assert!(super::super::stop(&id).await);
+    wait_until(|| live.borrow().done).await;
+    fake.signal("trailing-update");
+    assert_eq!(fake.record("processed").await, "barrier");
+    assert!(live.borrow().done);
+    assert!(!live.borrow().running);
+    assert!(live.borrow().text.is_empty());
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn process_exit_keeps_the_unsent_message_report_over_stderr() {
+    let fake = FakeAgy::new(
+        r#"
+import os
+prompt = recv()
+assert prompt["method"] == "session/prompt"
+print("fake process failure", file=sys.stderr, flush=True)
+wait_signal("disconnect")
+os.close(1)
+wait_signal("exit")
+sys.exit(17)
+"#,
+    );
+    let id = fake.start("running").await.unwrap();
+    let k = key(AGY, &id);
+    let peer = OWNED.lock().await.get(&k).unwrap().peer.clone();
+    wait_until(|| *lock(&peer.tail) == "fake process failure").await;
+    fake.send("queued").await.unwrap();
+
+    // Let the pending prompt and queue see EOF before exit cleanup sees the status.
+    fake.signal("disconnect");
+    let unsent = || {
+        lock(run_tracker())
+            .last_error
+            .get(&k)
+            .is_some_and(|msg| msg.contains("send it again"))
+    };
+    wait_until(unsent).await;
+    fake.signal("exit");
+    wait_until(|| !lock(run_tracker()).pids.contains_key(&k)).await;
+    assert!(
+        unsent(),
+        "exit status must preserve the report for the queued message"
+    );
+    fake.close().await;
+}

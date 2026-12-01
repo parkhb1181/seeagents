@@ -381,20 +381,20 @@ async fn fetch_via_google_api(
         if let Ok(resp) = client
             .post(format!("{base}loadCodeAssist"))
             .header("Authorization", format!("Bearer {token}"))
-            .header("User-Agent", "agy")
-            .json(&json!({"metadata": {"ideType": "ANTIGRAVITY"}}))
-            .timeout(std::time::Duration::from_secs(4))
+            .header("User-Agent", "antigravity/hub/2.23.0 darwin/arm64")
+            .json(&json!({"metadata": {
+                "ideType": "ANTIGRAVITY",
+                "platform": "PLATFORM_UNSPECIFIED",
+                "pluginType": "GEMINI"
+            }}))
+            .timeout(std::time::Duration::from_secs(6))
             .send()
             .await
             && resp.status().is_success()
             && let Ok(v) = resp.json::<Value>().await
         {
-            if let Some(plan) = v
-                .pointer("/paidTier/name")
-                .or_else(|| v.pointer("/currentTier/name"))
-                .and_then(Value::as_str)
-            {
-                account.plan = Some(plan.to_owned());
+            if let Some(plan) = plan_of(&v) {
+                account.plan = Some(plan);
             }
             if let Some(proj) = v
                 .pointer("/cloudaicompanionProject/id")
@@ -457,6 +457,30 @@ async fn fetch_via_google_api(
     }
 
     Err(last_err)
+}
+
+/// The plan name, wherever this answer keeps it (the field moved between versions).
+fn plan_of(v: &Value) -> Option<String> {
+    [
+        "/paidTier/name",
+        "/paidTier/id",
+        "/currentTier/name",
+        "/currentTier/id",
+        "/userTier/name",
+        "/userTier/id",
+        "/userStatus/userTier/name",
+        "/userStatus/planStatus/planInfo/planName",
+        "/planStatus/planInfo/planName",
+        "/plan/name",
+        "/tier/name",
+        "/subscriptionTier",
+        "/planName",
+    ]
+    .iter()
+    .filter_map(|p| v.pointer(p).and_then(Value::as_str))
+    .map(str::trim)
+    .find(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+    .map(str::to_owned)
 }
 
 fn parse_summary_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
@@ -585,4 +609,29 @@ pub fn sanitize_id(input: &str) -> String {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::plan_of;
+    use serde_json::json;
+
+    #[test]
+    fn plan_name_from_any_known_field() {
+        assert_eq!(
+            plan_of(&json!({"paidTier": {"name": "Google AI Ultra"}})).as_deref(),
+            Some("Google AI Ultra")
+        );
+        assert_eq!(
+            plan_of(&json!({"currentTier": {"name": " ", "id": "standard-tier"}})).as_deref(),
+            Some("standard-tier")
+        );
+        assert_eq!(
+            plan_of(&json!({"userStatus": {"planStatus": {"planInfo": {"planName": "Pro"}}}}))
+                .as_deref(),
+            Some("Pro")
+        );
+        assert_eq!(plan_of(&json!({"tier": {"name": "unknown"}})), None);
+        assert_eq!(plan_of(&json!({})), None);
+    }
 }

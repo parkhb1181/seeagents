@@ -4244,3 +4244,19 @@ body.is-tray {
     animation: none;
   }
 }
+
+/* A wide pane reads like a document: messages, the subagent dock and the message
+   box keep to one centred column (as in the Claude app). Narrow panes fill. */
+.pane {
+  --read-width: 760px;
+}
+.tx {
+  padding-inline: max(14px, calc((100% - var(--read-width)) / 2));
+}
+.dock,
+.composer {
+  padding-inline: max(10px, calc((100% - var(--read-width)) / 2));
+}
+.pane:has(.tx) .composer {
+  border-top-color: transparent;
+}

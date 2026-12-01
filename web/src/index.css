@@ -4260,3 +4260,49 @@ body.is-tray {
 .pane:has(.tx) .composer {
   border-top-color: transparent;
 }
+
+/* Reading comfort in the conversation (compared side by side with the Claude app):
+   larger type, more air between lines, paragraphs and list items, headings that
+   stand out, and body text a step softer than pure white on the dark background.
+   Only the transcript; the rest of the app keeps its compact sizes. */
+.tx {
+  gap: 16px;
+}
+.tx .md,
+.tx-user {
+  font-size: 15px;
+  line-height: 1.7;
+}
+.tx .md {
+  gap: 14px;
+}
+.tx .md li + li,
+.tx .md li > ul,
+.tx .md li > ol {
+  margin-top: 5px;
+}
+.tx .md h1,
+.tx .md h2,
+.tx .md h3,
+.tx .md h4 {
+  margin-top: 8px;
+  font-size: 16px;
+  line-height: 1.5;
+}
+.tx .md .code-inline {
+  font-size: 13px;
+}
+.tx .md .code-block {
+  font-size: 13px;
+}
+:root[data-theme='dark'] .tx .md,
+:root[data-theme='dark'] .tx-user {
+  color: #d9dfdb;
+}
+:root[data-theme='dark'] .tx .md strong,
+:root[data-theme='dark'] .tx .md h1,
+:root[data-theme='dark'] .tx .md h2,
+:root[data-theme='dark'] .tx .md h3,
+:root[data-theme='dark'] .tx .md h4 {
+  color: var(--text);
+}

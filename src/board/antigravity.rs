@@ -672,6 +672,7 @@ pub(super) fn board_sessions(
             subagents: Vec::new(),
             subagent_counts,
             orphan_subagent: false,
+            managed: false,
             limit: None,
         };
         out.push((session, scan.request_lines.clone()));

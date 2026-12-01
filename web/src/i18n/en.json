@@ -194,7 +194,12 @@
     "imageAlt": "Attached image",
     "removeImage": "Remove image",
     "fork": "New branch",
-    "forkOff": "Send normally instead"
+    "forkOff": "Send normally instead",
+    "takeoverNote": "Open in {app}. Sending brings this conversation over to SeeAgents (as a copy) and continues it here; no window comes up.",
+    "toAppNote": "Pastes into the {app} window, which comes to the front for a moment.",
+    "sendToApp": "Send to the {app} window instead",
+    "takeoverBack": "Bring it to SeeAgents",
+    "broughtOver": "Brought over to SeeAgents and sent"
   },
   "acct": {
     "title": "Accounts & limits",

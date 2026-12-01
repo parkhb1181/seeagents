@@ -4306,3 +4306,10 @@ body.is-tray {
 :root[data-theme='dark'] .tx .md h4 {
   color: var(--text);
 }
+
+/* Composer note when the session is open in another app (bring over / paste there). */
+.takeover-note {
+  margin: 0 2px 2px;
+  font-size: 12px;
+  color: var(--text-2);
+}

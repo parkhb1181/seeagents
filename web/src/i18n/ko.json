@@ -194,7 +194,12 @@
     "imageAlt": "첨부한 이미지",
     "removeImage": "이미지 빼기",
     "fork": "새 갈래",
-    "forkOff": "평소처럼 보내기"
+    "forkOff": "평소처럼 보내기",
+    "takeoverNote": "{app}에서 열려 있는 대화입니다. 보내면 SeeAgents로 가져와(복사본) 이어서 씁니다. 창은 뜨지 않습니다.",
+    "toAppNote": "{app} 창에 직접 붙여넣어 보냅니다. 그 창이 잠깐 앞으로 나옵니다.",
+    "sendToApp": "대신 {app} 창에 보내기",
+    "takeoverBack": "SeeAgents로 가져오기",
+    "broughtOver": "SeeAgents로 가져와 이어서 보냈습니다"
   },
   "acct": {
     "title": "계정과 한도",

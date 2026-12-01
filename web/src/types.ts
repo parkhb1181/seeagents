@@ -251,10 +251,12 @@ export interface SessionDetail {
 export interface SendSessionPromptResp {
   ok: boolean;
   /** `live_queued` / `live_pasted`: handed to the program that has the session open. */
-  mode: 'native_cli' | 'native_cli_queued' | 'native_app' | 'live_queued' | 'live_pasted';
+  mode: 'native_cli' | 'native_cli_queued' | 'native_app' | 'live_queued' | 'live_pasted' | 'owned';
   target: string;
   auto_sent: boolean;
   hint: string | null;
+  /** A conversation brought over as a new branch: the id to follow. */
+  session_id?: string;
 }
 
 export interface OpenNativeAppResp {

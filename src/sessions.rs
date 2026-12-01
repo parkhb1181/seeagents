@@ -1,5 +1,8 @@
 use crate::models::ProviderKind;
+
+mod owned;
 use chrono::{DateTime, Utc};
+pub(crate) use owned::owns as owns_claude_session;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -154,10 +157,14 @@ fn model_args(
 #[derive(Debug, Serialize)]
 pub struct SendSessionPromptResp {
     pub ok: bool,
-    pub mode: String, // "native_cli" | "native_app"
+    pub mode: String, // "native_cli" | "native_app" | "owned" | ...
     pub target: String,
     pub auto_sent: bool,
     pub hint: Option<String>,
+    /// The session the message went to when it differs from the one asked for
+    /// (a fork): the pane switches to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1736,6 +1743,7 @@ async fn send_to_live_session(
                 target: req.provider.display_name().to_owned(),
                 auto_sent: true,
                 hint: None,
+                session_id: None,
             })
         }
         ProviderKind::Claude => paste_into_session_window(req.provider, &id, prompt).await,
@@ -1844,6 +1852,7 @@ async fn paste_into_session_window(
         target: provider.display_name().to_owned(),
         auto_sent: true,
         hint: None,
+        session_id: None,
     })
 }
 
@@ -1901,6 +1910,35 @@ pub async fn send_prompt_to_session(
             .or_else(|| {
                 (req.provider == ProviderKind::Antigravity).then_some(req.session_id.as_str())
             });
+        // Claude: SeeAgents keeps the session running itself (see `owned`).
+        if req.provider == ProviderKind::Claude
+            && let (Some(bin), Some(resume_id)) = (find_cli_binary(bin_name), resume_id)
+        {
+            let cwd = req.cwd.as_deref().map(Path::new).filter(|c| c.is_dir());
+            let sent = owned::send(
+                &bin,
+                cwd,
+                resume_id,
+                &prompt,
+                model_args(
+                    ProviderKind::Claude,
+                    req.model.as_deref(),
+                    req.effort.as_deref(),
+                    req.fast.as_deref(),
+                ),
+                req.fork,
+            )
+            .await?;
+            let forked = sent.session_id != resume_id;
+            return Ok(SendSessionPromptResp {
+                ok: true,
+                mode: "owned".into(),
+                target: req.provider.display_name().to_owned(),
+                auto_sent: true,
+                hint: None,
+                session_id: forked.then_some(sent.session_id),
+            });
+        }
         if let (Some(bin), Some(resume_id)) = (find_cli_binary(bin_name), resume_id) {
             let tracker_key = format!("{prov_key}:{}", req.session_id);
             let resume_owned = resume_id.to_owned();
@@ -1936,6 +1974,7 @@ pub async fn send_prompt_to_session(
                                 "Thread already has an active run — queued your prompt directly into this Codex thread."
                                     .into(),
                             ),
+                            session_id: None,
                         });
                     }
                     Err(qerr) => {
@@ -2071,6 +2110,7 @@ pub async fn send_prompt_to_session(
                             target: req.provider.display_name().to_owned(),
                             auto_sent: true,
                             hint: None,
+                            session_id: None,
                         });
                     }
                     match wait_res {
@@ -2084,6 +2124,7 @@ pub async fn send_prompt_to_session(
                                 target: req.provider.display_name().to_owned(),
                                 auto_sent: true,
                                 hint: None,
+                                session_id: None,
                             });
                         }
                         Ok(status) => {
@@ -2111,6 +2152,7 @@ pub async fn send_prompt_to_session(
                                                 "Thread is currently open in Codex Desktop — queued your prompt directly into that live thread."
                                                     .into(),
                                             ),
+                                            session_id: None,
                                         });
                                     }
                                     Err(qerr) => {
@@ -2204,6 +2246,7 @@ pub async fn send_prompt_to_session(
                         target: req.provider.display_name().to_owned(),
                         auto_sent: true,
                         hint: None,
+                        session_id: None,
                     });
                 }
             }
@@ -2232,6 +2275,7 @@ pub async fn send_prompt_to_session(
             "Copied safely to clipboard — select the matching conversation in Antigravity, then press ⌘V."
                 .into(),
         ),
+        session_id: None,
     })
 }
 
@@ -2241,6 +2285,12 @@ pub async fn stop_session_run(req: StopSessionRunReq) -> StopSessionRunResp {
         ProviderKind::Claude => "claude",
         ProviderKind::Antigravity => "antigravity",
     };
+    if req.provider == ProviderKind::Claude && owned::stop(&req.session_id).await {
+        return StopSessionRunResp {
+            ok: true,
+            stopped: true,
+        };
+    }
     let tracker_key = format!("{prov_key}:{}", req.session_id);
     let pid = if let Ok(mut g) = run_tracker().lock() {
         g.cancelled.insert(tracker_key.clone(), true);

@@ -147,6 +147,7 @@ function Composer({
   activeRun,
   title,
   onSent,
+  onSwitch,
   insert,
 }: {
   session: BoardSession;
@@ -154,6 +155,8 @@ function Composer({
   activeRun: boolean;
   title: string;
   onSent: () => void;
+  /** Show another session in this pane (a conversation brought over as a new branch). */
+  onSwitch: (ref: PaneRef) => void;
   /** Text handed in from elsewhere in the pane (review notes); `seq` changes each time. */
   insert?: { text: string; seq: number } | null;
 }) {
@@ -183,12 +186,17 @@ function Composer({
   const { meta, update } = useSessionMeta();
   const m = meta[key] ?? {};
 
-  const managed = session.managed ?? (activeRun || sentFromHere.has(key));
+  const managed = Boolean(session.managed) || activeRun || sentFromHere.has(key);
   const needs = session.status === 'needs';
   // Another program has the session open: messages go to it (Codex queue, or pasted
   // into the Claude window) unless the user chose to branch off here.
   const external = session.writer === 'alive' && !managed;
-  const live = external;
+  // Open in another app: by default the message brings the conversation over to
+  // SeeAgents as a branch (no window comes forward); pasting into that app's window
+  // is the opt-in alternative. Codex threads take a queued message directly.
+  const [toApp, setToApp] = useState(false);
+  const takeOver = external && session.provider === 'claude' && !toApp;
+  const live = external && !takeOver;
   // Only a permission prompt blocks typing: it can only be answered in its own window.
   const locked = needs;
   const appKey = writerLabelKey(session.writer_app);
@@ -277,16 +285,23 @@ function Composer({
         cwd: session.cwd,
         prompt: withContext(raw),
         ...choice,
-        ...(forkNext ? { fork: true } : live ? { route: 'live' as const } : {}),
+        ...(forkNext || takeOver ? { fork: true } : live ? { route: 'live' as const } : {}),
       })
       .then((r) => {
         if (!live) sentFromHere.add(key);
+        if (r.session_id && r.session_id !== session.id) {
+          // Brought over as a new branch: follow it in this pane.
+          sentFromHere.add(`${session.provider}:${r.session_id}`);
+          onSwitch({ provider: session.provider, id: r.session_id });
+        }
         setText('');
         setRuns([]);
         setImages([]);
         setForkNext(false);
         const done =
-          r.mode === 'live_queued'
+          r.session_id && r.session_id !== session.id
+            ? t('composer.broughtOver')
+            : r.mode === 'live_queued'
             ? t('composer.liveQueued')
             : r.mode === 'live_pasted'
               ? t('composer.livePasted', { app })
@@ -376,6 +391,14 @@ function Composer({
     c.scope === 'project' ? t('composer.scopeProject') : c.scope === 'user' ? t('composer.scopeUser') : t('composer.scopeApp');
   return (
     <div className="composer">
+      {external && session.provider === 'claude' && !needs && (
+        <p className="takeover-note">
+          {toApp ? t('composer.toAppNote', { app }) : t('composer.takeoverNote', { app })}{' '}
+          <button type="button" className="link-btn" onClick={() => setToApp((v) => !v)}>
+            {toApp ? t('composer.takeoverBack') : t('composer.sendToApp', { app })}
+          </button>
+        </p>
+      )}
       {needs && (
         <div className="needs-card" role="group" aria-label={t('composer.needsTitle')}>
           <span className="needs-title">
@@ -756,7 +779,7 @@ export function Pane({
           {showDock && session.subagents.length > 0 && (
             <SubagentDock provider={session.provider} sessionId={session.id} subs={session.subagents} />
           )}
-          <Composer session={session} account={account} activeRun={state.activeRun} title={title} onSent={state.refresh} insert={insert} />
+          <Composer session={session} account={account} activeRun={state.activeRun} title={title} onSent={state.refresh} onSwitch={onSwitch} insert={insert} />
         </>
       ) : (
         <div className="pane-missing">

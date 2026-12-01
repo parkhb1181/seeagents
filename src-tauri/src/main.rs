@@ -22,6 +22,7 @@ mod watch;
 use chrono::Timelike;
 use seeagents::{ServerOptions, desktop, i18n::Lang};
 use shell::Shell;
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
@@ -207,48 +208,41 @@ fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
     }
 }
 
-/// `SeeAgents delegate …`, `SeeAgents --mcp`, `SeeAgents skill`: the command-line
-/// entry points agents use (through the `seeagents` link the app installs). They run
-/// and exit without starting the app or touching the running instance.
-fn run_cli_and_exit() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(first) = args.first().map(String::as_str) else {
-        return;
-    };
-    if !matches!(
-        first,
-        "delegate" | "approve-hook" | "--mcp" | "mcp" | "skill"
-    ) {
-        return;
+/// A release build uses the Windows GUI subsystem, so a CLI command typed in a console
+/// starts without standard streams: borrow the parent console's. Streams an agent
+/// redirected (pipes) are already there and are kept.
+#[cfg(windows)]
+fn attach_parent_console() {
+    use std::ffi::c_void;
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn AttachConsole(process: u32) -> i32;
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    let code = runtime.block_on(async {
-        match first {
-            "delegate" => seeagents::cli::delegate(&args[1..]).await,
-            "approve-hook" => seeagents::cli::approve_hook().await,
-            "skill" => {
-                seeagents::cli::skill_guide();
-                std::process::ExitCode::SUCCESS
-            }
-            _ => {
-                seeagents::cli::mcp_stdio().await;
-                std::process::ExitCode::SUCCESS
-            }
+    // SAFETY: plain Win32 calls with constant arguments; no pointers are dereferenced.
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if out.is_null() || out as isize == -1 {
+            AttachConsole(ATTACH_PARENT_PROCESS);
         }
-    });
-    drop(runtime);
-    std::process::exit(if code == std::process::ExitCode::SUCCESS {
-        0
-    } else {
-        1
-    });
+    }
 }
 
-fn main() {
-    run_cli_and_exit();
+fn main() -> ExitCode {
+    // The `seeagents` link the app installs (setup::install_cli_and_skills) points at
+    // this executable, so it answers every CLI command exactly like the standalone
+    // binary (`cook`, `status`, `--help`, `delegate`, `--mcp`, ...). Dispatch before
+    // the single-instance plugin: otherwise the call is forwarded to the running app
+    // and this process exits without printing anything.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(command) = seeagents::cli::Command::parse(&args) {
+        #[cfg(windows)]
+        attach_parent_console();
+        return tauri::async_runtime::block_on(command.run());
+    }
+
     let app = tauri::Builder::default()
         // Must be first: a second launch only wakes the running app.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -281,7 +275,7 @@ fn main() {
             // No console in a release build: leave a trace in the log file too.
             tracing::error!(%error, "SeeAgents could not start");
             eprintln!("SeeAgents could not start: {error}");
-            std::process::exit(1);
+            return ExitCode::FAILURE;
         }
     };
 
@@ -308,4 +302,5 @@ fn main() {
         }
         _ => {}
     });
+    ExitCode::SUCCESS
 }

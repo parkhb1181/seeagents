@@ -222,23 +222,38 @@ pub fn sync_delegate_skill(enabled: bool) -> Result<Vec<String>, String> {
     }
     if enabled && detect_cli_path().is_none() {
         // The skill runs `seeagents delegate`; make sure that name resolves.
-        if let (Ok(exe), Some(home)) = (std::env::current_exe(), dirs::home_dir()) {
+        if let (Ok(exe), Some(home)) = (cli_target(), dirs::home_dir()) {
             let local_bin = home.join(".local/bin");
             if std::fs::create_dir_all(&local_bin).is_ok() {
-                replace_symlink(&exe, &local_bin.join("seeagents"))?;
-                changed.push(local_bin.join("seeagents").display().to_string());
+                replace_symlink(&exe, &local_bin.join(CLI_NAME))?;
+                changed.push(local_bin.join(CLI_NAME).display().to_string());
             }
         }
     }
     Ok(changed)
 }
 
+/// File name of the installed command: Windows only runs `seeagents` from a shell
+/// when the file carries an executable extension.
+const CLI_NAME: &str = if cfg!(windows) {
+    "seeagents.exe"
+} else {
+    "seeagents"
+};
+
+/// The executable the CLI link should point at: this process, with symlinks resolved,
+/// so a run through the link itself never makes the link point at itself.
+fn cli_target() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot resolve executable: {e}"))?;
+    Ok(std::fs::canonicalize(&exe).unwrap_or(exe))
+}
+
 fn detect_cli_path() -> Option<String> {
-    let mut candidates = vec![PathBuf::from("/opt/homebrew/bin/seeagents")];
+    let mut candidates = vec![PathBuf::from("/opt/homebrew/bin").join(CLI_NAME)];
     if let Some(home) = dirs::home_dir() {
-        candidates.push(home.join(".local/bin/seeagents"));
+        candidates.push(home.join(".local/bin").join(CLI_NAME));
     }
-    candidates.push(PathBuf::from("/usr/local/bin/seeagents"));
+    candidates.push(PathBuf::from("/usr/local/bin").join(CLI_NAME));
 
     for p in candidates {
         if p.exists() {
@@ -338,19 +353,20 @@ pub async fn open_macos_settings(pane: &str) -> Result<(), String> {
 }
 
 pub fn install_cli_and_skills() -> Result<(String, Vec<String>), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot resolve executable: {e}"))?;
+    // The desktop app's own executable answers every CLI command too (`cli::Command`).
+    let exe = cli_target()?;
     let home = dirs::home_dir().ok_or_else(|| "cannot resolve home directory".to_owned())?;
 
     // 1. Symlink CLI to ~/.local/bin/seeagents and /opt/homebrew/bin/seeagents (if writable)
     let local_bin = home.join(".local/bin");
     std::fs::create_dir_all(&local_bin).map_err(|e| e.to_string())?;
-    let local_link = local_bin.join("seeagents");
+    let local_link = local_bin.join(CLI_NAME);
     replace_symlink(&exe, &local_link)?;
 
     let mut primary_link = local_link.display().to_string();
     let brew_bin = Path::new("/opt/homebrew/bin");
     if brew_bin.is_dir() {
-        let brew_link = brew_bin.join("seeagents");
+        let brew_link = brew_bin.join(CLI_NAME);
         if replace_symlink(&exe, &brew_link).is_ok() {
             primary_link = brew_link.display().to_string();
         }
@@ -392,43 +408,96 @@ pub fn install_cli_and_skills() -> Result<(String, Vec<String>), String> {
     Ok((primary_link, installed))
 }
 
+/// Point `link` at `target`. Nothing changes when it already resolves to `target`
+/// (including when `link` *is* the running executable), and the new link replaces the
+/// old one in a single rename, so `link` never disappears or points at itself.
 fn replace_symlink(target: &Path, link: &Path) -> Result<(), String> {
-    if link.exists() || link.symlink_metadata().is_ok() {
-        let _ = std::fs::remove_file(link);
+    let target = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    if std::fs::canonicalize(link).is_ok_and(|current| current == target) {
+        return Ok(());
     }
+    let name = link.file_name().ok_or("bad link path")?.to_string_lossy();
+    let temp = link.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
     #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link).map_err(|e| e.to_string())
-    }
+    let made = std::os::unix::fs::symlink(&target, &temp);
     #[cfg(not(unix))]
-    {
-        std::fs::copy(target, link)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
+    let made = std::fs::copy(&target, &temp).map(|_| ());
+    made.map_err(|e| e.to_string())?;
+    std::fs::rename(&temp, link).map_err(|e| {
+        let _ = std::fs::remove_file(&temp);
+        e.to_string()
+    })
 }
 
 /// The command Claude Code runs for permission prompts when `phoneApprovals` is on.
 fn approval_hook_command() -> Option<String> {
-    let exe = detect_cli_path().or_else(|| {
-        std::env::current_exe()
-            .ok()
-            .map(|p| p.display().to_string())
-    })?;
+    let exe = detect_cli_path().or_else(|| cli_target().ok().map(|p| p.display().to_string()))?;
     Some(format!("\"{exe}\" approve-hook"))
 }
 
-fn is_our_hook(entry: &serde_json::Value) -> bool {
-    entry
-        .get("hooks")
-        .and_then(|h| h.as_array())
-        .is_some_and(|hooks| {
-            hooks.iter().any(|h| {
-                h.get("command")
-                    .and_then(|c| c.as_str())
-                    .is_some_and(|c| c.contains("approve-hook"))
-            })
+/// Is this hook command the one SeeAgents writes (`"<…/seeagents>" approve-hook`)?
+/// Identified by the executable and the argument, not by a substring, so another
+/// tool's hook that merely mentions `approve-hook` is left alone.
+fn is_our_hook_command(command: &str) -> bool {
+    let Some(exe) = command
+        .trim()
+        .strip_suffix(" approve-hook")
+        .map(|exe| exe.trim().trim_matches('"'))
+    else {
+        return false;
+    };
+    // Either separator: the settings file may come from the other platform.
+    let name = exe
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(exe)
+        .to_ascii_lowercase();
+    let stem = name.strip_suffix(".exe").unwrap_or(&name);
+    stem == "seeagents" || stem == "seeagents-desktop"
+}
+
+fn is_our_hook(hook: &serde_json::Value) -> bool {
+    hook.get("command")
+        .and_then(|c| c.as_str())
+        .is_some_and(is_our_hook_command)
+}
+
+/// Take SeeAgents' hooks out of a matcher group, keeping the other hooks in it.
+/// Returns whether anything was removed; a group left with no hooks is dropped.
+fn remove_our_hooks(list: &mut Vec<serde_json::Value>) -> bool {
+    let mut removed = false;
+    list.retain_mut(|group| {
+        let Some(hooks) = group.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
+            return true;
+        };
+        let before = hooks.len();
+        hooks.retain(|h| !is_our_hook(h));
+        if hooks.len() == before {
+            return true;
+        }
+        removed = true;
+        !hooks.is_empty()
+    });
+    removed
+}
+
+/// Replace `file` in one rename (through symlinks, keeping its permissions), so a
+/// failed write never leaves a truncated settings file behind.
+fn write_atomically(file: &Path, text: &str) -> Result<(), String> {
+    let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let dir = file.parent().ok_or("bad settings path")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let temp = dir.join(format!(".settings.{}.tmp", uuid::Uuid::new_v4()));
+    let result = std::fs::write(&temp, text)
+        .and_then(|()| match std::fs::metadata(&file) {
+            Ok(meta) => std::fs::set_permissions(&temp, meta.permissions()),
+            Err(_) => Ok(()),
         })
+        .and_then(|()| std::fs::rename(&temp, &file));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result.map_err(|e| format!("cannot write {}: {e}", file.display()))
 }
 
 /// Add (or remove) SeeAgents' `PermissionRequest` hook in `~/.claude/settings.json`,
@@ -451,10 +520,14 @@ pub(crate) fn sync_approval_hook_in(
     enabled: bool,
     command: Option<String>,
 ) -> Result<bool, String> {
+    // Only a missing or empty file starts from `{}`: a file that cannot be read (no
+    // permission, not UTF-8) is never replaced by a fresh one.
     let mut doc: serde_json::Value = match std::fs::read_to_string(file) {
         Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)
             .map_err(|e| format!("{} is not valid JSON: {e}", file.display()))?,
-        _ => serde_json::json!({}),
+        Ok(_) => serde_json::json!({}),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(format!("cannot read {}: {e}", file.display())),
     };
     let obj = doc
         .as_object_mut()
@@ -475,9 +548,7 @@ pub(crate) fn sync_approval_hook_in(
             .or_insert_with(|| serde_json::json!([]))
             .as_array_mut()
             .ok_or_else(|| format!("{event} is not a list"))?;
-        let before = list.len();
-        list.retain(|e| !is_our_hook(e));
-        changed |= list.len() != before;
+        changed |= remove_our_hooks(list);
         if enabled {
             let command = command.clone().ok_or("seeagents command not found")?;
             list.push(serde_json::json!({
@@ -494,11 +565,8 @@ pub(crate) fn sync_approval_hook_in(
         obj.remove("hooks");
     }
     if changed {
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
         let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
-        std::fs::write(file, text + "\n").map_err(|e| e.to_string())?;
+        write_atomically(file, &(text + "\n"))?;
     }
     Ok(changed)
 }
@@ -543,10 +611,100 @@ mod approval_hook_tests {
             v["hooks"].get("PreToolUse").is_none(),
             "question hook removed too"
         );
+        // A file that is not UTF-8 is never replaced by a new document.
+        std::fs::write(&file, b"{\"model\":\"\xff\"}").unwrap();
+        assert!(sync_approval_hook_in(&file, true, Some("x approve-hook".into())).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"{\"model\":\"\xff\"}");
         // Broken JSON is never overwritten.
         std::fs::write(&file, "{ not json").unwrap();
         assert!(sync_approval_hook_in(&file, true, Some("x approve-hook".into())).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ not json");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn keeps_other_hooks_that_share_a_group_with_ours() {
+        let dir = std::env::temp_dir().join(format!("seeagents-hook-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        std::fs::write(
+            &file,
+            r#"{"hooks":{"PermissionRequest":[
+                {"matcher":"*","hooks":[
+                    {"type":"command","command":"\"/Applications/SeeAgents.app/Contents/MacOS/SeeAgents\" approve-hook"},
+                    {"type":"command","command":"audit-log"}]},
+                {"matcher":"Bash","hooks":[{"type":"command","command":"my-tool approve-hook"}]}]}}"#,
+        )
+        .unwrap();
+        assert!(sync_approval_hook_in(&file, false, None).unwrap());
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let groups = v["hooks"]["PermissionRequest"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(groups[0]["hooks"][0]["command"], "audit-log");
+        assert_eq!(groups[1]["hooks"][0]["command"], "my-tool approve-hook");
+        // Nothing of ours left: a second pass changes nothing.
+        assert!(!sync_approval_hook_in(&file, false, None).unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn recognizes_only_seeagents_hook_commands() {
+        for ours in [
+            "\"/x/seeagents\" approve-hook",
+            "\"/Applications/SeeAgents.app/Contents/MacOS/SeeAgents\" approve-hook",
+            "\"C:\\Users\\a\\.local\\bin\\seeagents.exe\" approve-hook",
+        ] {
+            assert!(is_our_hook_command(ours), "{ours}");
+        }
+        for other in [
+            "my-tool approve-hook",
+            "\"/x/seeagents\" approve-hook --other",
+            "\"/x/seeagents\" delegate",
+        ] {
+            assert!(!is_our_hook_command(other), "{other}");
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cli_link_tests {
+    use super::*;
+
+    #[test]
+    fn relinking_through_the_link_itself_keeps_the_executable() {
+        let dir = std::env::temp_dir().join(format!("seeagents-link-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("seeagents-real");
+        std::fs::write(&exe, b"binary").unwrap();
+        let link = dir.join("seeagents");
+        replace_symlink(&exe, &link).unwrap();
+        assert_eq!(std::fs::read(&link).unwrap(), b"binary");
+        // Run through the link: current_exe may name the link, not the file.
+        replace_symlink(&link, &link).unwrap();
+        assert_eq!(std::fs::read(&link).unwrap(), b"binary");
+        // An installed file at the link path is the target itself: left untouched.
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, b"standalone").unwrap();
+        replace_symlink(&link, &link).unwrap();
+        assert_eq!(std::fs::read(&link).unwrap(), b"standalone");
+        // A different target replaces the old link.
+        let other = dir.join("seeagents-new");
+        std::fs::write(&other, b"new").unwrap();
+        replace_symlink(&other, &link).unwrap();
+        assert_eq!(std::fs::read(&link).unwrap(), b"new");
+        let leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

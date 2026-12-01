@@ -67,6 +67,11 @@ AUTH="Authorization: Bearer $(cat "$HOME/Library/Application Support/seeagents/a
 Just like `ego-browser`, using a thin `SKILL.md` + local `seeagents` CLI gives instant in-chat answers with **zero permanent MCP schema token overhead** and works across Claude Code, OpenAI Codex, Antigravity, and Cursor with zero restart:
 
 1. **Install the `seeagents` CLI symlink on `PATH`:**
+   On macOS, the desktop app's CLI installer links `~/.local/bin/seeagents` to the
+   executable inside the installed app (usually `/Applications/SeeAgents.app/Contents/MacOS/SeeAgents`).
+   Invoke that link directly from the shell to use CLI commands and stdio MCP.
+   For the standalone server build from step 2, create the link with:
+
    ```bash
    mkdir -p "$HOME/.local/bin"
    ln -sf "$(pwd)/target/release/seeagents" "$HOME/.local/bin/seeagents"
@@ -91,7 +96,7 @@ Just like `ego-browser`, using a thin `SKILL.md` + local `seeagents` CLI gives i
 
 4. *(Optional)* **Built-in stdio MCP Server** (for MCP-only clients like Claude Desktop):
    ```bash
-   claude mcp add seeagents -- "$(pwd)/target/release/seeagents" --mcp
+   claude mcp add seeagents -- "$HOME/.local/bin/seeagents" --mcp
    ```
    Exposes `seeagents_cook_order`, `seeagents_status`, and `seeagents_refresh`.
 

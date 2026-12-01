@@ -108,10 +108,10 @@ Windows에서는 짧은 경로에 두거나 `CARGO_TARGET_DIR`을 지정하세�
 ## CLI
 
 설정의 **다른 모델에 자동 위임**이 켜져 있고 `seeagents` 명령이 없으면 데스크톱 앱이 `~/.local/bin/seeagents`를
-데스크톱 실행 파일에 연결합니다. 이 파일은 `delegate`, `approve-hook`, `skill`,
-`--mcp`(또는 `mcp`)를 처리합니다. `cook`이나 `status` 등 다른 인수를 넘기면 앱 창이 열립니다.
+데스크톱 실행 파일에 연결합니다. 데스크톱 실행 파일도
+독립 빌드와 똑같이 모든 CLI 명령을 처리합니다.
 
-할당량을 보려면 저장소 루트에서 `cargo build --release`로 독립 CLI를 빌드하세요. `./target/release/seeagents cook`은
+저장소 루트에서 `cargo build --release`로 독립 CLI를 따로 빌드해도 됩니다. `seeagents cook`은
 다음에 쓸 계정을 추천합니다. 같은 실행 파일의 `status`는 모든 계정 상태를 표시하고, `refresh`는 동기화를 요청한 뒤
 추천 결과를 표시합니다. 동기화에 실패하면 캐시된 수치가 나올 수 있습니다. 전체 명령은 `./target/release/seeagents --help`로
 확인하세요. Windows의 실행 파일은 `target\release\seeagents.exe`입니다.

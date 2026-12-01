@@ -93,7 +93,7 @@ seeagents_api() {
 
 ## 4. Connect `seeagents` Inside Chat
 
-1. **Install the standalone CLI.** With `autoDelegate` on (Settings → *Automatic cross-model delegation*) and no `seeagents` command found, the desktop app links `~/.local/bin/seeagents` to its own executable (a copy on Windows). Its CLI entry points are `delegate`, `approve-hook`, `skill` and `--mcp` (also `mcp`). For quota commands such as `cook` or `status`, build the root CLI separately, including after a desktop-only build. On macOS and Linux, put that executable on `PATH` as follows.
+1. **Install the standalone CLI.** With `autoDelegate` on (Settings → *Automatic cross-model delegation*) and no `seeagents` command found, the desktop app links `~/.local/bin/seeagents` to its own executable (a copy on Windows). The desktop executable runs every CLI command (`cook`, `status`, `refresh`, `delegate`, `--mcp`, …), so that link is enough. Without the desktop app, build the root CLI and put it on `PATH` as follows.
 
    ```bash
    cargo build --release

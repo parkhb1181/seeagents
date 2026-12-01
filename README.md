@@ -108,11 +108,10 @@ Releases (tags, updater signing key, code signing): [docs/RELEASE.md](docs/RELEA
 ## CLI
 
 With **Automatic cross-model delegation** on and no `seeagents` command found, the desktop app links
-`~/.local/bin/seeagents` to the desktop executable. It handles `delegate`, `approve-hook`, `skill` and `--mcp` (also `mcp`). Other arguments,
-including `cook` and `status`, open or focus the app.
+`~/.local/bin/seeagents` to the desktop executable. The desktop executable runs every CLI command, the same as the standalone build.
 
-For quota commands, build the standalone CLI with `cargo build --release` in the repository root.
-Run `./target/release/seeagents cook` for an account recommendation, `status` for all accounts, or
+You can also build the standalone CLI with `cargo build --release` in the repository root.
+Run `seeagents cook` for an account recommendation, `status` for all accounts, or
 `refresh` to request a sync and print the recommendation. A failed sync can still return cached quotas.
 Use `./target/release/seeagents --help` for more commands. On Windows the binary is `target\release\seeagents.exe`.
 

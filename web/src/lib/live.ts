@@ -72,11 +72,6 @@ export function reconcilePending(list: Pending[], key: string, userTexts: string
 }
 
 /**
- * Whether the transcript already shows the live reply: one of the assistant messages
- * after the last user message starts like it. `pendingHere`: a sent message the
- * transcript lacks still, so its assistant messages are all older.
- */
-/**
  * The part of a reply both copies share: the transcript masks paths and secrets
  * (the live text does not), so compare only what comes before the first path or
  * masked spot, at least a few words.
@@ -87,17 +82,55 @@ function comparable(text: string): string {
   return (cut >= 0 ? n.slice(0, cut) : n).trim();
 }
 
-export function caughtUp(liveText: string, blocks: { kind: string; text?: string }[], pendingHere: boolean): boolean {
+/**
+ * Whether the transcript already shows the live reply: one of the assistant messages
+ * after the last user message starts like it. `pendingHere`: a sent message the
+ * transcript lacks still, so its assistant messages are all older.
+ *
+ * `since`: how many transcript blocks there were when this reply message began.
+ * When too little comes before a path to tell replies apart, only a message that
+ * appeared after that point can be this one (an earlier reply of the same turn is
+ * not). Negative: not known (the reply had ended before it was first seen), so any
+ * reply after the prompt will do. `previous`: the reply message before this one; a
+ * message that starts like it (written to the transcript late) is that one.
+ */
+export function caughtUp(
+  liveText: string,
+  blocks: { kind: string; text?: string }[],
+  pendingHere: boolean,
+  { since = -1, previous = '' }: { since?: number; previous?: string } = {},
+): boolean {
   if (pendingHere) return false;
   if (!normalize(liveText)) return true;
   const want = comparable(liveText);
+  const before = comparable(previous);
   for (let i = blocks.length - 1; i >= 0; i--) {
     const b = blocks[i];
     if (b.kind === 'user') break;
-    // Too little before a path to tell replies apart: any reply after the prompt will do.
-    if (b.kind === 'say' && (want.length < 6 || comparable(b.text ?? '').startsWith(want))) return true;
+    if (b.kind !== 'say') continue;
+    if (want.length >= 6) {
+      if (comparable(b.text ?? '').startsWith(want)) return true;
+      continue;
+    }
+    // Too little before a path to tell replies apart: a reply that appeared after
+    // this one began will do, unless it is plainly the one before.
+    if (since >= 0 && i < since) continue;
+    if (before.length >= 6 && comparable(b.text ?? '').startsWith(before)) continue;
+    return true;
   }
   return false;
+}
+
+/**
+ * Where a reply message began in the transcript, as `caughtUp`'s `since`: the index
+ * after the block with key `afterKey` (the last one when the message began; `null`
+ * for an empty transcript). -1 when unknown or that block is gone.
+ */
+export function sinceIndex(blocks: { key: string }[], afterKey: string | null | undefined): number {
+  if (afterKey === undefined) return -1;
+  if (afterKey === null) return 0;
+  for (let i = blocks.length - 1; i >= 0; i--) if (blocks[i].key === afterKey) return i + 1;
+  return -1;
 }
 
 /** Frames a burst is spread over: big bursts catch up fast, small ones flow evenly. */

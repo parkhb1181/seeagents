@@ -1124,6 +1124,16 @@ async fn drive(
             if lost {
                 terminate(pid).await;
             }
+            // Messages still queued behind it never reach Antigravity: say so.
+            prompts.close();
+            while prompts.try_recv().is_ok() {
+                finish_turn(
+                    &peer,
+                    &id,
+                    &turns,
+                    Some("Antigravity stopped before this message was sent; send it again.".into()),
+                );
+            }
             break;
         }
     }
@@ -1216,16 +1226,27 @@ pub async fn send(
     choice: &Choice,
 ) -> Result<(), String> {
     {
-        let mut owned = OWNED.lock().await;
-        if let Some(run) = owned.get_mut(&key(AGY, id)).filter(|r| alive(r)) {
-            if run.choice != *choice {
-                let peer = run.peer.clone();
-                apply_choice(&peer, id, choice).await;
-                run.choice = choice.clone();
+        // A model change can take a while (one request per option): never hold the
+        // map lock over it, or every other Antigravity stop and sweep waits.
+        let change = {
+            let mut owned = OWNED.lock().await;
+            match owned.get_mut(&key(AGY, id)).filter(|r| alive(r)) {
+                Some(run) if run.choice == *choice => return queue(run, id, prompt),
+                Some(run) => Some(run.peer.clone()),
+                None => {
+                    owned.remove(&key(AGY, id));
+                    None
+                }
             }
-            return queue(run, id, prompt);
+        };
+        if let Some(peer) = change {
+            apply_choice(&peer, id, choice).await;
+            let mut owned = OWNED.lock().await;
+            if let Some(run) = owned.get_mut(&key(AGY, id)).filter(|r| alive(r)) {
+                run.choice = choice.clone();
+                return queue(run, id, prompt);
+            }
         }
-        owned.remove(&key(AGY, id));
     }
     // Room first, without our lock: letting go of another session never waits on it.
     super::make_room(None).await?;

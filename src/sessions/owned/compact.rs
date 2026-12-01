@@ -71,7 +71,10 @@ pub(super) async fn sweep() {
         if idle < after || done(&k) {
             continue;
         }
-        if !context_of(ProviderKind::Claude, id).is_some_and(|c| c.used >= min) {
+        if !context_blocking(ProviderKind::Claude, id)
+            .await
+            .is_some_and(|c| c.used >= min)
+        {
             continue;
         }
         tracing::info!(key = %k, "summarising an idle owned session");
@@ -85,7 +88,10 @@ pub(super) async fn sweep() {
         if idle < after || done(&k) {
             continue;
         }
-        if !context_of(ProviderKind::Codex, &thread).is_some_and(|c| c.used >= min) {
+        if !context_blocking(ProviderKind::Codex, &thread)
+            .await
+            .is_some_and(|c| c.used >= min)
+        {
             continue;
         }
         tracing::info!(key = %k, "summarising an idle owned codex thread");
@@ -94,6 +100,15 @@ pub(super) async fn sweep() {
             Err(e) => tracing::warn!(key = %k, error = %e, "could not summarise"),
         }
     }
+}
+
+/// `context_of` off the async runtime (it reads and walks files).
+async fn context_blocking(provider: ProviderKind, id: &str) -> Option<ContextUse> {
+    let id = id.to_owned();
+    tokio::task::spawn_blocking(move || context_of(provider, &id))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// How full the session's context is, from its transcript.

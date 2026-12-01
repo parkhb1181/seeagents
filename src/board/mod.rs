@@ -963,6 +963,22 @@ pub fn build_board_from(
         {
             status = Status::Done;
         }
+        // A session SeeAgents runs knows better: no turn running means it is not
+        // working, even when the transcript never recorded the end (an interrupt).
+        let provider_kind = match candidate.kind {
+            LogKind::Claude => crate::models::ProviderKind::Claude,
+            LogKind::Codex => crate::models::ProviderKind::Codex,
+        };
+        if status == Status::Running
+            && age > 5.0
+            && crate::sessions::owned::owned_idle(provider_kind, &parsed.id)
+        {
+            status = if parsed.tail.final_response {
+                Status::Done
+            } else {
+                Status::Stopped
+            };
+        }
         // A parent whose subagent is still live is itself still working.
         if !status.is_live() && children.iter().any(|c| c.status == Status::Running) {
             status = Status::Running;
@@ -1546,19 +1562,16 @@ pub fn session_events_from(
     before: Option<u64>,
     limit: usize,
 ) -> Option<SessionEvents> {
-    let (provider, path) = if provider == antigravity::PROVIDER {
-        (
-            antigravity::PROVIDER,
-            antigravity::transcript_of(roots, session_id)?,
-        )
-    } else {
-        let (kind, path) = session_file(roots, provider, session_id)?;
-        let name = match kind {
-            LogKind::Claude => "claude",
-            LogKind::Codex => "codex",
-        };
-        (name, path)
+    let name = match provider {
+        antigravity::PROVIDER => antigravity::PROVIDER,
+        "claude" => "claude",
+        "codex" => "codex",
+        _ => return None,
     };
+    if !is_safe_id(session_id) {
+        return None;
+    }
+    let (provider, path) = (name, cached_session_path(roots, name, session_id)?);
     let limit = limit.clamp(1, EVENT_LIMIT);
     let (events, has_older) = read_events_before(&path, true, limit, before).ok()?;
     Some(SessionEvents {
@@ -1568,6 +1581,71 @@ pub fn session_events_from(
         events,
         has_older,
     })
+}
+
+/// Where a session's transcript is (validated on every use: a moved file is looked
+/// up again). Finding it means walking every project folder (Claude) or the whole
+/// rollout tree (Codex), which is too slow to repeat on every poll.
+fn cached_session_path(roots: &Roots, provider: &str, session_id: &str) -> Option<PathBuf> {
+    static PATHS: OnceLock<Mutex<HashMap<(String, String), PathBuf>>> = OnceLock::new();
+    let paths = PATHS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (provider.to_owned(), session_id.to_owned());
+    if let Some(p) = paths.lock().ok().and_then(|m| m.get(&key).cloned())
+        && p.is_file()
+    {
+        return Some(p);
+    }
+    let path = if provider == antigravity::PROVIDER {
+        antigravity::transcript_of(roots, session_id)?
+    } else {
+        session_file(roots, provider, session_id)?.1
+    };
+    if let Ok(mut m) = paths.lock() {
+        if m.len() > 512 {
+            m.clear();
+        }
+        m.insert(key, path.clone());
+    }
+    Some(path)
+}
+
+/// A page of events as JSON, and its ETag. Cached on the transcript's size and
+/// modification time: an unchanged file is answered without reading it again.
+pub fn session_events_json(
+    provider: &str,
+    session_id: &str,
+    before: Option<u64>,
+    limit: usize,
+) -> Option<(String, std::sync::Arc<Vec<u8>>)> {
+    type Entry = (u64, Option<SystemTime>, String, std::sync::Arc<Vec<u8>>);
+    type PageKey = (String, String, Option<u64>, usize);
+    static PAGES: OnceLock<Mutex<HashMap<PageKey, Entry>>> = OnceLock::new();
+    let pages = PAGES.get_or_init(|| Mutex::new(HashMap::new()));
+    let settings = crate::settings::current();
+    let roots = Roots::from_settings(&settings);
+    let path = cached_session_path(&roots, provider, session_id)?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let (len, modified) = (meta.len(), meta.modified().ok());
+    let key = (provider.to_owned(), session_id.to_owned(), before, limit);
+    if let Some((l, m, etag, body)) = pages.lock().ok().and_then(|p| p.get(&key).cloned())
+        && l == len
+        && m == modified
+    {
+        return Some((etag, body));
+    }
+    let page = session_events_from(&roots, provider, session_id, before, limit)?;
+    let body = std::sync::Arc::new(serde_json::to_vec(&page).ok()?);
+    let stamp = modified
+        .and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let etag = format!("\"{len:x}-{stamp:x}-{}\"", before.unwrap_or(u64::MAX));
+    if let Ok(mut p) = pages.lock() {
+        if p.len() > 64 {
+            p.clear();
+        }
+        p.insert(key, (len, modified, etag.clone(), body.clone()));
+    }
+    Some((etag, body))
 }
 
 /// `GET /api/sessions/{provider}/{id}/events`

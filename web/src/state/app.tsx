@@ -12,6 +12,7 @@ import { ApiError, api } from '../api';
 import { phoneMode } from '../lib/phone';
 import { I18nContext, resolveLang, translate, type I18n } from '../i18n';
 import { deepMerge, usePoll, type PollState } from '../lib/poll';
+import { shareSnapshot } from '../lib/share';
 import type { BoardSnapshot, DashboardResponse, DeepPartial, Meta, SessionMeta, Settings } from '../types';
 import { DEFAULT_SETTINGS } from './defaults';
 
@@ -66,6 +67,8 @@ function applyTheme(theme: Settings['theme']) {
     theme === 'dark' || (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
 }
+
+const shareBoard = (prev: BoardSnapshot | undefined, next: BoardSnapshot) => shareSnapshot(prev, next, ['generated_at']);
 
 export function AppProviders({ children }: { children: ReactNode }) {
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
@@ -182,8 +185,10 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const quota = settings.refresh.quota;
   const dashboardMs = quota === 'adaptive' ? 30_000 : Math.max(30, quota) * 1000;
   // A phone is told about changes (live events), so it polls slowly.
-  const board = usePoll(api.getBoard, phoneMode() ? 15_000 : 1500);
-  const dashboard = usePoll(() => api.getDashboard(lang), dashboardMs, { key: lang });
+  // Polls keep unchanged parts (and the whole snapshot when only its timestamp moved),
+  // so the workspace re-renders only what changed.
+  const board = usePoll(api.getBoard, phoneMode() ? 15_000 : 1500, { share: shareBoard });
+  const dashboard = usePoll(() => api.getDashboard(lang), dashboardMs, { key: lang, share: shareSnapshot });
 
   const settingsValue = useMemo(
     () => ({ settings, meta, loaded, saveError, patch }),

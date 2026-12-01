@@ -1,18 +1,13 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  BarChart3,
-  Clock,
-  Copy,
   ExternalLink,
   FolderOpen,
   Pencil,
   Play,
-  Plug,
   Plus,
   Search,
   Trash2,
   X,
-  Smartphone,
 } from 'lucide-react';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
@@ -31,7 +26,9 @@ import type {
 import { Dialog, ProviderMark, Skeleton, StateCard, Switch } from './ui';
 import { UsageView } from './UsageView';
 
-export type LibraryView = 'search' | 'artifacts' | 'scheduled' | 'plugins' | 'usage';
+import type { LibraryView } from './LibraryNav';
+
+export type { LibraryView } from './LibraryNav';
 
 const DAY_KEYS = [
   'library.day.mon',
@@ -52,53 +49,6 @@ const ERR_KEYS: Record<string, TKey> = {
   bad_interval: 'library.err.interval',
   too_many: 'library.err.tooMany',
 };
-
-/** The sidebar's top menu: new session, search, artifacts, scheduled, plugins. */
-export function SidebarNav({
-  active,
-  onNew,
-  onView,
-}: {
-  active: LibraryView | null;
-  onNew: () => void;
-  onView: (view: LibraryView) => void;
-}) {
-  const { t } = useT();
-  const item = (view: LibraryView, icon: ReactNode, label: string) => (
-    <li>
-      <button
-        type="button"
-        className={`nav-item${active === view ? ' on' : ''}`}
-        aria-current={active === view ? 'page' : undefined}
-        onClick={() => onView(view)}
-      >
-        {icon}
-        <span>{label}</span>
-      </button>
-    </li>
-  );
-  return (
-    <ul className="sidebar-nav">
-      <li>
-        <button type="button" className="nav-item" onClick={onNew}>
-          <Plus size={16} aria-hidden="true" />
-          <span>{t('library.new')}</span>
-        </button>
-      </li>
-      {item('search', <Search size={16} aria-hidden="true" />, t('library.search'))}
-      {item('artifacts', <Copy size={16} aria-hidden="true" />, t('library.artifacts'))}
-      {item('scheduled', <Clock size={16} aria-hidden="true" />, t('library.scheduled'))}
-      {item('plugins', <Plug size={16} aria-hidden="true" />, t('library.plugins'))}
-      {item('usage', <BarChart3 size={16} aria-hidden="true" />, t('usage.title'))}
-      <li>
-        <a href="#/mobile" className="nav-item">
-          <Smartphone size={16} aria-hidden="true" />
-          <span>{t('mobile.title')}</span>
-        </a>
-      </li>
-    </ul>
-  );
-}
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 

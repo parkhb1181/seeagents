@@ -2,8 +2,26 @@ import type { BurnRecommendation, PublicAccount, QuotaWindow } from '../types';
 
 export type Lang = 'ko' | 'en' | 'ja' | 'zh-CN';
 
+// Building an Intl formatter is far slower than using one: keep one per language and options.
+const formatters = new Map<string, unknown>();
+function cached<F>(kind: string, lang: string, opts: object, make: () => F): F {
+  const key = `${kind}|${lang}|${JSON.stringify(opts)}`;
+  let f = formatters.get(key) as F | undefined;
+  if (!f) {
+    f = make();
+    formatters.set(key, f);
+  }
+  return f;
+}
+export const numberFormat = (lang: string, opts: Intl.NumberFormatOptions = {}) =>
+  cached('n', lang, opts, () => new Intl.NumberFormat(lang, opts));
+export const dateFormat = (lang: string, opts: Intl.DateTimeFormatOptions = {}) =>
+  cached('d', lang, opts, () => new Intl.DateTimeFormat(lang, opts));
+const relativeFormat = (lang: string, opts: Intl.RelativeTimeFormatOptions) =>
+  cached('r', lang, opts, () => new Intl.RelativeTimeFormat(lang, opts));
+
 const unit = (lang: Lang, value: number, u: 'day' | 'hour' | 'minute' | 'second') =>
-  new Intl.NumberFormat(lang, { style: 'unit', unit: u, unitDisplay: 'narrow' }).format(value);
+  numberFormat(lang, { style: 'unit', unit: u, unitDisplay: 'narrow' }).format(value);
 
 /** "1m 12s", "3h 4m", "2d 3h" — the two most significant units. */
 export function fmtDuration(totalSeconds: number, lang: Lang): string {
@@ -26,7 +44,7 @@ export function secondsUntil(iso: string | null | undefined, now = Date.now()): 
 export function fmtRelative(iso: string | null | undefined, lang: Lang, now = Date.now()): string {
   const diff = secondsUntil(iso, now);
   if (diff === null) return '—';
-  const rtf = new Intl.RelativeTimeFormat(lang, { numeric: 'auto', style: 'short' });
+  const rtf = relativeFormat(lang, { numeric: 'auto', style: 'short' });
   const abs = Math.abs(diff);
   if (abs < 60) return rtf.format(0, 'second');
   if (abs < 3600) return rtf.format(Math.trunc(diff / 60), 'minute');
@@ -38,11 +56,7 @@ export function fmtTime(iso: string | null | undefined, lang: Lang, clock: '24h'
   if (!iso) return '—';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '—';
-  return new Intl.DateTimeFormat(lang, {
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: clock === '12h',
-  }).format(d);
+  return dateFormat(lang, { hour: 'numeric', minute: '2-digit', hour12: clock === '12h' }).format(d);
 }
 
 export function fmtDate(iso: string | null | undefined, lang: Lang): string {
@@ -51,11 +65,11 @@ export function fmtDate(iso: string | null | undefined, lang: Lang): string {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
   const d = m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(iso);
   if (Number.isNaN(d.getTime())) return '—';
-  return new Intl.DateTimeFormat(lang, { month: 'short', day: 'numeric' }).format(d);
+  return dateFormat(lang, { month: 'short', day: 'numeric' }).format(d);
 }
 
 export function fmtCompact(n: number, lang: Lang): string {
-  return new Intl.NumberFormat(lang, { notation: 'compact', maximumFractionDigits: 1 }).format(n);
+  return numberFormat(lang, { notation: 'compact', maximumFractionDigits: 1 }).format(n);
 }
 
 export function fmtPercent(value: number | null | undefined): string {

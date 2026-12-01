@@ -1,14 +1,17 @@
-import { Component, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Component, Suspense, lazy, useEffect, useRef, useState, type ReactNode } from 'react';
 import { MOCK } from './api';
 import { useT } from './i18n';
 import { parseHash, type Route, type RouteName } from './lib/route';
-import { Accounts } from './screens/Accounts';
-import { Settings } from './screens/Settings';
-import { Mobile } from './screens/Mobile';
+import { Skeleton } from './components/ui';
 import { Tray } from './screens/Tray';
 import { Workspace } from './screens/Workspace';
 import { PhoneGate } from './components/Phone';
 import { AppProviders, useSettings } from './state/app';
+
+// Screens not on the first paint load when opened.
+const Accounts = lazy(() => import('./screens/Accounts').then((m) => ({ default: m.Accounts })));
+const Settings = lazy(() => import('./screens/Settings').then((m) => ({ default: m.Settings })));
+const Mobile = lazy(() => import('./screens/Mobile').then((m) => ({ default: m.Mobile })));
 
 function useRoute(): Route {
   const [route, setRoute] = useState(() => parseHash(location.hash));
@@ -84,11 +87,19 @@ function Shell() {
       </a>
       {MOCK && route.name !== 'tray' && <div className="mock-flag">{t('state.mock')}</div>}
       <PhoneGate>
-      {route.name === 'accounts' && <Accounts />}
-      {route.name === 'settings' && <Settings />}
-      {route.name === 'tray' && <Tray />}
-      {route.name === 'mobile' && <Mobile />}
-      {route.name === 'workspace' && <Workspace key={route.solo ?? 'main'} openParam={route.open} solo={route.solo} />}
+        <Suspense
+          fallback={
+            <div className="center-state">
+              <Skeleton lines={6} />
+            </div>
+          }
+        >
+          {route.name === 'accounts' && <Accounts />}
+          {route.name === 'settings' && <Settings />}
+          {route.name === 'tray' && <Tray />}
+          {route.name === 'mobile' && <Mobile />}
+          {route.name === 'workspace' && <Workspace key={route.solo ?? 'main'} openParam={route.open} solo={route.solo} />}
+        </Suspense>
       </PhoneGate>
     </ErrorBoundary>
   );

@@ -2630,15 +2630,41 @@ async fn get_session_live(
 async fn get_session_events(
     Path((provider, id)): Path<(String, String)>,
     Query(q): Query<EventsQuery>,
+    headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
     let provider = provider.to_ascii_lowercase();
     let limit = q.limit.unwrap_or(400);
     let before = q.before;
-    let result =
-        tokio::task::spawn_blocking(move || board::session_events(&provider, &id, before, limit))
-            .await;
+    let result = tokio::task::spawn_blocking(move || {
+        board::session_events_json(&provider, &id, before, limit)
+    })
+    .await;
     match result {
-        Ok(Some(page)) => Json(page).into_response(),
+        Ok(Some((etag, body))) => {
+            use axum::http::header;
+            // Polled every second or so: an unchanged transcript costs one header.
+            let unchanged = headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.split(',').any(|t| t.trim() == etag));
+            let mut res = if unchanged {
+                StatusCode::NOT_MODIFIED.into_response()
+            } else {
+                (
+                    [(header::CONTENT_TYPE, "application/json")],
+                    body.as_ref().clone(),
+                )
+                    .into_response()
+            };
+            if let Ok(v) = axum::http::HeaderValue::from_str(&etag) {
+                res.headers_mut().insert(header::ETAG, v);
+            }
+            res.headers_mut().insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-cache"),
+            );
+            res
+        }
         Ok(None) => error_json(
             StatusCode::NOT_FOUND,
             "session_not_found",

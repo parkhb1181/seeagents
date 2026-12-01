@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { addPending, caughtUp, cutAt, PENDING_TTL_MS, reconcilePending, revealStep, sameMessage, splitStable, type Pending } from './live';
+import { addPending, caughtUp, cutAt, PENDING_TTL_MS, reconcilePending, revealStep, sameMessage, sinceIndex, splitStable, type Pending } from './live';
 
 const K = 'claude:s1';
 const base = { key: K, at: 1000, state: 'sent' as const };
@@ -56,6 +56,48 @@ describe('live reply', () => {
     expect(caughtUp('Something else entirely', masked, false)).toBe(false);
     expect(caughtUp('Something new', blocks, false)).toBe(false);
     expect(caughtUp('Hello there', [...blocks, { kind: 'user', text: 'again' }], false)).toBe(false);
+  });
+
+  it('does not take an earlier reply of the turn for one that starts with a path', () => {
+    // First reply already in the transcript; the second one begins with a path.
+    const turn = [
+      { kind: 'user', key: 'u', text: 'q' },
+      { kind: 'say', key: 's1', text: 'Let me look at the code first.' },
+      { kind: 'commands', key: 'c1' },
+    ];
+    const since = sinceIndex(turn, 'c1');
+    expect(since).toBe(3);
+    expect(caughtUp('See /src/main.rs for the fix', turn, false, { since })).toBe(false);
+    expect(caughtUp('I/O is the cause', turn, false, { since })).toBe(false);
+    // Once its own (masked) message lands after that point, it is caught up.
+    const later = [...turn, { kind: 'say', key: 's2', text: 'See ⁣masked⁣ for the fix' }];
+    expect(caughtUp('See /src/main.rs for the fix', later, false, { since })).toBe(true);
+    // Without a known start (the reply had ended when first seen): any reply after the prompt.
+    expect(caughtUp('See /src/main.rs for the fix', turn, false)).toBe(true);
+    // Nothing before it yet can be it.
+    expect(caughtUp('See /src/x', turn, false, { since: Number.POSITIVE_INFINITY })).toBe(false);
+  });
+
+  it('skips the previous reply when it is written to the transcript late', () => {
+    const turn = [
+      { kind: 'user', key: 'u', text: 'q' },
+      { kind: 'say', key: 's1', text: 'Let me look at the code first.' },
+    ];
+    // The second reply began when the transcript still ended at the prompt.
+    const since = sinceIndex(turn, 'u');
+    expect(caughtUp('See /src/main.rs', turn, false, { since })).toBe(true);
+    expect(caughtUp('See /src/main.rs', turn, false, { since, previous: 'Let me look at the code first.' })).toBe(false);
+  });
+
+  it('finds where a reply began by block key', () => {
+    const blocks = [{ key: 'a' }, { key: 'b' }];
+    expect(sinceIndex(blocks, 'b')).toBe(2);
+    expect(sinceIndex(blocks, 'a')).toBe(1);
+    expect(sinceIndex(blocks, null)).toBe(0);
+    expect(sinceIndex(blocks, undefined)).toBe(-1);
+    // Older pages loaded in front keep the same place.
+    expect(sinceIndex([{ key: 'old' }, ...blocks], 'b')).toBe(3);
+    expect(sinceIndex(blocks, 'gone')).toBe(-1);
   });
 
   it('reveals bursts quickly and small deltas evenly', () => {

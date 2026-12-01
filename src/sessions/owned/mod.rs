@@ -39,6 +39,12 @@ pub fn owns(provider: ProviderKind, id: &str) -> bool {
     registry::owns(&key(provider, id))
 }
 
+/// SeeAgents runs this session and no turn of it is running now (the board's own
+/// reading of the transcript can lag behind, or never see an interrupted turn end).
+pub fn owned_idle(provider: ProviderKind, id: &str) -> bool {
+    owns(provider, id) && !is_busy(provider, id)
+}
+
 /// Mark a command as an owned child: its own process group (so it and whatever it
 /// starts can be ended together, and only them) and a spawn token in its
 /// environment that proves it is ours after a restart. Returns the token.

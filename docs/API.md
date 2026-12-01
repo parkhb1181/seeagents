@@ -1,15 +1,20 @@
 # SeeAgents local API
 
-The backend is a loopback-only HTTP server that the web UI (and the desktop shell) talk to.
-It never proxies model traffic: it reads the agents' own logs (`~/.claude`, `~/.codex`,
-`~/.gemini`, read-only) and calls each provider's usage endpoints for quotas.
+The web UI and desktop shell use a loopback HTTP server. The board reads local agent
+history and quota refresh calls each provider's usage endpoints. On macOS and Linux,
+moving a Claude or Codex session to Trash also moves its original transcript. Paired
+phones can retrieve session content, and optional ntfy or webhook notices can send
+titles and project names to the configured destination.
 
 - Base URL: `http://127.0.0.1:<port>`, API under `/api`. Everything else serves the built web UI
   (unknown paths return `index.html` so the client router can take over).
 - Port: **4747**. If it is taken at startup the server binds a free loopback port instead. The
   real port is in `GET /api/health`, `GET /api/meta` and `<data dir>/server.json`
   (`{ port, pid, version, started_at }`, removed on shutdown).
-- All bodies are JSON (UTF-8). Timestamps are RFC 3339 UTC.
+- Most routes exchange UTF-8 JSON and use RFC 3339 timestamps. `GET /api/cook` returns
+  plain text, the OAuth callback returns HTML, live feeds use SSE and the terminal uses
+  WebSocket frames. Some successful writes return an empty body. Live `user.at` and
+  `compacted.at`, for example, are Unix milliseconds.
 - Field naming: the older routes use `snake_case`; `settings` and `meta` use `camelCase`
   (as specified in `docs/DESIGN.md` §6).
 
@@ -22,10 +27,23 @@ Enforced for every request, pages and static files included (`src/security.rs`):
 | Loopback only | The server binds `127.0.0.1`. A non-loopback bind address is refused at startup. | no listener |
 | Host allow-list | `Host` must be exactly `127.0.0.1:<port>` or `localhost:<port>` (DNS-rebinding defence). | `403 { "error": "forbidden_host" }` |
 | Client header on writes | Every method except `GET` / `HEAD` must send **`X-SeeAgents: 1`** (blocks cross-site form posts). | `403 { "error": "missing_client_header" }` |
-| Per-user token | Every `/api/*` request except `/api/health`, `/api/oauth/google/callback` and `/api/auth/exchange` must send **`Authorization: Bearer <token>`**; the token is `<data dir>/api-token` (0600), so other OS users on the machine cannot call the API. The desktop shell opens its windows with `?token=…`; `seeagents open` mints a single-use ticket (`POST /api/auth/ticket`, 60 s) and opens `/?ticket=…`, which the UI trades for the token (`POST /api/auth/exchange {ticket}`) and keeps in its origin's `localStorage`. | `401 { "error": "unauthorized" }` |
+| Per-user token | API reads and writes require `Authorization: Bearer <token>` from `<data dir>/api-token` (0600 on Unix). Four paths have their own rules, listed below. | `401 { "error": "unauthorized" }` |
 | No CORS | No `Access-Control-*` header is ever sent; preflight (`OPTIONS`) requests get `403`. The UI must be loaded from this same origin. | |
 
-Responses also carry `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`,
+`GET /api/health` is public. `GET /api/oauth/google/callback` uses OAuth state.
+`POST /api/auth/exchange` takes a browser ticket. `GET /api/terminal/ws` takes a
+separate terminal ticket issued for a session. Both ticket types are single use.
+
+| Browser sign-in route | Request | Response |
+| --- | --- | --- |
+| `POST /api/auth/ticket` | Bearer token and write header | `{ ticket, expires_in: 60 }` |
+| `POST /api/auth/exchange` | `{ ticket }` and write header | `{ token }` or `401 bad_ticket` if used, expired or unknown |
+
+The desktop shell signs its own window in with `?token=…`. The standalone
+`seeagents open` opens `/?ticket=…` when it can mint a ticket. The web UI removes
+the credential from the URL and stores the token in the origin's `localStorage`.
+
+Responses that pass the guard also carry `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`,
 `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
 `Cross-Origin-Resource-Policy: same-origin`, and `Cache-Control: no-store` on `/api/*`.
 
@@ -100,15 +118,19 @@ The full `Settings` object with defaults filled in. Defaults:
   "language": "system", "theme": "system", "launchAtLogin": false,
   "defaultView": "split", "trayIcon": "faceAndPercent", "clock": "24h",
   "providers": { "codex": true, "claude": true, "antigravity": true },
-  "credentialVault": true,
+  "credentialVault": true, "autoDelegate": true, "phoneApprovals": false,
+  "phoneNotify": { "needs": true, "approvals": true, "failed": true, "done": false, "whenActive": false },
+  "externalNotify": { "kind": "off", "url": "" },
   "sessions": {
     "extraClaudeRoots": [], "extraCodexRoots": [], "claudePath": null, "codexPath": null,
     "staleMinutes": 30, "doneHideMinutes": 30, "boardHours": 24,
-    "processProbe": true, "restoreLayout": true
+    "processProbe": true, "restoreLayout": true, "ownedIdleMinutes": 60, "ownedMax": 8,
+    "autoCompact": true, "compactIdleMinutes": 54, "compactMinTokens": 200000
   },
   "layout": { "view": "split", "panes": [], "focus": 0, "sidebarOpen": true },
   "notifications": {
     "needsInput": true, "failed": true, "done": false, "limitLow": true, "bankedExpiry": true,
+    "resetCountdown": true, "quotaEvaporation": true,
     "quietHours": { "enabled": false, "start": "22:00", "end": "08:00" }
   },
   "refresh": { "quota": "adaptive" },
@@ -124,40 +146,49 @@ Body: a partial `Settings` object. Returns the full object after the change.
 - All or nothing: if any value is invalid nothing is saved.
 - Unknown top-level keys are stored and returned untouched; unknown keys inside a known group are ignored.
 - `400 { "error": "invalid_settings", "field": "sessions.staleMinutes", "code": "out_of_range", "message": "…" }`
-  (`code`: `wrong_type` `not_allowed` `out_of_range` `invalid_path` `invalid_time` `invalid_id` `too_many` `invalid`).
+  (`code`: `wrong_type` `not_allowed` `out_of_range` `invalid_path` `invalid_time` `invalid_id` `too_many` `invalid_rows` `invalid_sizes` `invalid_heights` `invalid`).
   A body that is not a JSON object: `400 { "error": "invalid_json" }` or `invalid_settings` with `field: ""`.
 
 | Field | Allowed | Effect in the backend |
 |---|---|---|
 | `language` | `system` `ko` `en` `ja` `zh-CN` | default `lang` of advisor text |
-| `theme`, `defaultView`, `trayIcon`, `clock`, `layout.*`, `privacy.mask`, `sessions.restoreLayout`, `updates.channel` | see defaults; `layout.panes` ≤ 4 `{provider,id}`, `layout.focus` must point at a pane | stored for the UI / shell |
+| `theme`, `defaultView`, `trayIcon`, `clock`, `privacy.mask`, `sessions.restoreLayout`, `updates.channel` | see defaults | stored for the UI / shell |
+| `layout.view`, `panes`, `focus`, `sidebarOpen` | `split` or `single`, up to 4 `{provider,id}` panes, a zero-based index (0 if empty), boolean | saved pane layout |
+| `layout.rows`, `sizes`, `heights` | arrays of positive integers, omitted when empty | `rows` gives the number of panes per column and sums to the pane count (default one per column). `sizes` has one width per column and `heights` one height per pane. Weights are 1–10000 and default to equal. |
 | `launchAtLogin` | bool | applied on macOS (LaunchAgent); on Windows the desktop shell applies it |
-| `providers.*` | bool | off = that provider's sessions are not scanned and its accounts are not refreshed or discovered |
+| `providers.*` | bool | filters board providers and accepted discovery results. Discovery probes providers before filtering. Bulk refresh skips disabled providers and accounts. Refresh by account ID calls the provider directly. |
 | `credentialVault` | bool | off = discovery never reads the OS credential store |
+| `autoDelegate`, `phoneApprovals` | bool | manages the cross-agent delegation skill and the Claude Code phone approval hook, respectively |
+| `phoneNotify.*` | bool | selects which notices trigger phone pushes and whether to push while the user is active |
+| `externalNotify.kind`, `externalNotify.url` | `off`, `ntfy` or `webhook`, and a destination URL | forwards selected notices when configured |
 | `sessions.extraClaudeRoots` / `extraCodexRoots` | ≤ 16 absolute paths (or `~/…`) | scanned in addition to `~/.claude/projects` / `~/.codex/sessions`; the folder itself or its parent is accepted |
 | `sessions.claudePath` / `codexPath` | absolute path or `null` | CLI used for send / new session; a path that no longer exists falls back to auto-discovery |
 | `sessions.staleMinutes` | 1–1440 | quiet longer than this with no owning process = `stopped` |
-| `sessions.doneHideMinutes` | 0–10080 | finished sessions leave `/api/board` after this (`?all=1` still lists them) |
-| `sessions.boardHours` | 1–720 | older sessions are not listed at all |
-| `sessions.processProbe` | bool | off = no process table scan: `writer` is `unknown`, nothing is `stopped`, and "needs" falls back to Codex approval events only |
-| `notifications.bankedExpiry`, `quietHours` | `HH:MM` local | gates the OS quota notifications; `needsInput` / `failed` / `done` / `limitLow` are stored for the shell |
+| `sessions.doneHideMinutes` | 0–10080 | hides older done cards except open panes. `?all=1` includes hidden done cards within the board window. |
+| `sessions.boardHours` | 1–720 | age window for the board, with an exception for open panes |
+| `sessions.processProbe` | bool | disables process-table evidence when off. Recent writes can still mark a session running. Direct signals such as Codex approval events, pending owned approvals and Antigravity questions can still produce `needs`. |
+| `sessions.ownedIdleMinutes`, `sessions.ownedMax` | 5–240 min, 1–32 processes | releases idle agent processes and caps how many SeeAgents runs |
+| `sessions.autoCompact`, `sessions.compactIdleMinutes`, `sessions.compactMinTokens` | bool, 5–240 min, 100000–2000000 tokens | automatic compaction of supported owned sessions. With automatic compaction enabled, the idle threshold must be shorter than `ownedIdleMinutes`. |
+| `notifications.bankedExpiry`, `resetCountdown`, `quotaEvaporation` | bool | controls banked reset, reset countdown and expiring quota notices |
+| `notifications.quietHours` | `{enabled, start, end}` | `enabled` is boolean. Start and end are local times in `HH:MM` format. |
 | `refresh.quota` | `"adaptive"` or `60` `120` `300` `900` `1800` (seconds) | background quota refresh interval; adaptive = 3 min while the API is in use, 15 min otherwise |
-| `privacy.redactSecrets` | bool | off = transcripts are shown unmasked (control sequences are still stripped) |
+| `privacy.redactSecrets` | bool | controls masking on board and transcript-event paths. See Redaction for the legacy list and detail exceptions. |
 | `privacy.telemetry` | must be `false` | there is no telemetry |
-| `updates.auto` | bool | background update check and auto-install preference |
+| `updates.auto` | bool | toggles the desktop shell's background update check/download and stores the backend updater preferences |
 
 ---
 
-## Workspace: board, subagents, focus
+## Workspace
 
 ### `GET /api/board[?all=1]`
-Sessions of Claude Code and Codex from the last `boardHours`, grouped by status. `all=1` also
-returns finished sessions older than `doneHideMinutes`.
+Sessions from enabled Claude Code, Codex and Antigravity providers, grouped by status.
+`boardHours` limits the time window. Within it, `all=1` includes completed sessions older
+than `doneHideMinutes`. A session in an open layout pane can outlast both thresholds.
 
-Served stale-while-revalidate: a board younger than 0.8 s is returned as is; an older one is
-returned immediately while one background rebuild refreshes it (a rebuild can take seconds on a
-large log history). Only the very first request after start waits for a build, and the desktop
-app warms it at startup. Any settings change drops the cached boards.
+The server returns a cached board immediately and starts a background rebuild if the board
+is at least 0.8 seconds old. A request waits for a build when its `all` setting has no cached
+board yet. The desktop app warms the default board at startup. Settings changes invalidate
+the cached boards.
 
 ```
 BoardSnapshot {
@@ -167,18 +198,21 @@ BoardSnapshot {
   groups: { running: [BoardSession], needs: [...], failed: [...], stopped: [...], done: [...] }
 }
 BoardSession {
-  id, provider: "claude" | "codex", title, project, cwd, model, effort,
+  id, provider: "claude" | "codex" | "antigravity", title, project, cwd, model, effort,
   status, writer, reported_status,          // reported_status: Claude Code's own "busy" | "idle" | …, or null
   needs: null | { source, kind, tool, command },   // only when status = "needs"
-  doing,                                    // last card line
+  doing, researching,                       // last card line, whether a lookup is in progress
   events: [ { text, kind, file } ],          // newest 6 card lines
   started_at, updated_at, age_seconds, elapsed_seconds, tool_calls,
   tokens, own_tokens,                       // TokenUsage; tokens includes subagents, de-duplicated
-  subagents: [SubagentSummary], subagent_counts, orphan_subagent
+  context: null | { used, window },         // context tokens in the latest request
+  subagents: [SubagentSummary], subagent_counts, orphan_subagent,
+  managed,                                  // SeeAgents runs this session
+  limit?: { reset_at: string | null }       // session hit a usage limit
 }
 SubagentSummary {
   agent_id, agent_type, description, status, finished, depth, parent_agent_id, model,
-  started_at, updated_at, elapsed_seconds, tool_calls, tokens, now_doing
+  started_at, updated_at, elapsed_seconds, tool_calls, tokens, now_doing, researching
 }
 TokenUsage { input, output, cache_creation, cache_read, total, requests, estimated }
 ```
@@ -198,7 +232,8 @@ sorted newest first.
    (shell, edit, web, MCP; for Codex only when `approval_policy` is not `never`) or a question,
    the owning process must be alive, and the log quiet for 20 s (3 s for a question). A slow
    shell command can look the same, so treat this source as "probably".
-4. `owned`: a session SeeAgents runs itself waits on an approval or question listed in
+4. `question_event`: Antigravity recorded a question waiting for an answer.
+5. `owned`: a session SeeAgents runs itself waits on an approval or question listed in
    `GET /api/approvals` with `source: "owned"` (Claude `can_use_tool` control requests, Codex
    app-server approval / `requestUserInput` requests). It overrides the rules above, and the
    pane answers it in place (`POST /api/approvals/{id}`; also in the live feed's `approvals`).
@@ -206,10 +241,63 @@ sorted newest first.
 `needs.tool` / `needs.command` are the tool and its command line or path (redacted), for the
 "Waiting for your input" card.
 
-Other status rules: registry `idle` + a final answer is `done` immediately; otherwise a write in
-the last 180 s is `running`; a final answer is `done`; a runtime error as the last record is
-`failed`; quiet longer than `staleMinutes` with no owning process is `stopped`. When the process
-table can not prove absence (`writer: "unknown"`) a session is never `stopped`.
+For Claude and Codex, registry `idle` with a final answer is `done` immediately. Otherwise,
+a write within 180 seconds can be `running` even when the writer is unknown. After that,
+a final answer is `done`, a final runtime error is `failed`, and inactivity past
+`staleMinutes` with a confirmed absent writer is `stopped`.
+
+### History, search and workspace tools
+
+| Route | Request | Result |
+|---|---|---|
+| `GET /api/history` | Optional `q`, `provider` (`claude` or `codex`), `limit` (default 60, range 1–200) | `{ items: [{ provider, id, title, cwd, folder, updated_at }], total }`. Matches every query word against title, folder, path, ID or provider across main sessions. Newest first, with the total before limiting. |
+| `GET /api/search` | `q` (at least two characters), optional `limit` (default 40, range 1–100) | `{ hits: [{ provider, id, title, cwd, updated_at, role, snippet, matches }], partial }`. Searches user and assistant messages in main Claude/Codex transcripts, skipping subagents and lines over 512 KiB. Each hit groups matches from one session. `partial: true` means the scan ended early, e.g. at its four-second budget. |
+| `GET /api/artifacts` | Optional `days` (default 14, range 1–90), `limit` (default 300, range 1–1000) | Array of `{ path, name, action, exists, provider, session_id, session_title, cwd, at }` for files agents created, edited or deleted. |
+| `GET /api/extensions` | — | Array of installed skills and plugins with `{ agent, kind, name, description, path, enabled, ours }`. |
+| `POST /api/files/open` | `{ path, reveal? }` | Opens an existing path listed by artifacts or extensions, or shows it in the file manager when `reveal: true`. Returns `{ ok: true }` or `400`. |
+| `POST /api/open-url` | `{ url }` | Opens an HTTP(S) address with a host in the default browser. Returns `{ ok: true }` or `400`. |
+| `POST /api/attachments` | `{ data }` with base64 image data or a base64 data URL | Saves a PNG, JPEG, GIF or WebP image (up to 10 MiB decoded) and returns its local `{ path }`. |
+| `GET /api/notices` | Optional `since`, default 0 | `{ notices: [{ seq, at, kind, key, project, title }], last }`. Use `last` as the next cursor. Sequence numbers are per server run. |
+| `GET /api/usage` | Optional `days` (default 30, range 1–120) | Array of `{ day, provider, model, project, input, output, cache_write, cache_read, cost }` from local logs. `day` is a local date. `cost` is estimated USD or null. |
+| `GET /api/ports` | — | Array of listening TCP ports with `{ port, pid, command, cwd, local_only }`. |
+| `GET /api/owned` | — | Array of SeeAgents-managed sessions and processes with `{ provider, session_id, role, state, pid, cwd, started_at, last_used, last_error }`. `started_at` is Unix seconds or null. `last_used` is Unix milliseconds. |
+| `GET /api/models` | — | `{ claude, codex }`. Each entry has `models`, `efforts`, `fast`, `default_model` and `default_effort`. Each model supplies its `id`, `label`, `efforts` and `fast` tiers. |
+| `GET /api/commands` | Optional `provider` (`codex` selects Codex, default Claude) and project `cwd` | Array of composer slash commands with `{ name, description, kind, scope, insert }`. |
+| `POST /api/pick-folder` | — | Opens the macOS folder picker. Returns `{ path }` with a string or null on cancellation, or `501 no_picker` when unavailable. |
+| `POST /api/app/window` | `{ session: "claude:<id>" }` or `{ session: "codex:<id>" }`, with optional numeric `x` and `y` | Requests a desktop window at the given position when both coordinates are supplied. Returns `{ ok }`, false without an attached shell. |
+
+### Schedules
+
+| Route | Request | Result |
+|---|---|---|
+| `GET /api/schedules` | — | Array of schedule views. |
+| `POST /api/schedules` | Schedule input | Creates a schedule and returns its view. |
+| `PUT /api/schedules/{id}` | Full schedule input | Replaces editable fields and returns the updated view. |
+| `DELETE /api/schedules/{id}` | — | Deletes the schedule and returns `{ ok: true }`. |
+| `POST /api/schedules/{id}/enabled` | `{ enabled: true }` or `{ enabled: false }` | Returns the updated view. |
+| `POST /api/schedules/{id}/run` | — | Attempts a run immediately, even for a disabled schedule. Returns the updated view. Check `last_error` for launch failures. |
+
+Schedule input requires `name`, `provider` (`claude` or `codex`), an existing `cwd`, a
+nonempty `prompt`, and `when`. Optional fields are `model`, `effort`, `enabled` (default true)
+and `resume: { session_id }`. The current scheduler can fall back to opening the app and
+copying the prompt when asked to resume an existing session. A view adds `id`, `created_at`,
+`last_run`, `last_error`, `runs` and `next_run`. An unknown ID returns `404 not_found`.
+
+| `when.kind` | Other fields |
+|---|---|
+| `once` | `at` with an RFC 3339 timestamp |
+| `daily` | `time` in local `HH:MM` |
+| `weekly` | `time` and nonempty `days`, with Monday = 0 and Sunday = 6 |
+| `interval` | `hours`, an integer from 1 to 168 |
+
+### `GET /api/sessions/{provider}/{id}/events`
+
+Omit `before` for the latest page of a main Claude, Codex or Antigravity transcript. The
+response is `{ provider, session_id, events, has_older, next_before }`. Events within a page
+are oldest first and use the event fields below. Pass the returned `next_before` as `before`
+until it is null. `limit` defaults to 400 (range 1–400). A page can include extra events to
+keep one source record together. For repeated reads of the same page, send its `ETag` in
+`If-None-Match` to receive `304` when unchanged. Missing sessions return `404 session_not_found`.
 
 ### `GET /api/sessions/{provider}/{id}/subagents/{agent_id}`
 Newest 400 events of one subagent transcript, redacted. `provider`: `claude` | `codex`.
@@ -228,17 +316,41 @@ spot `Task` / `Agent` delegations). `truncated: true` means `text` was cut at 65
 For `diff`, `file` is the path (Claude edits) or empty with an `apply_patch` body in `text`.
 
 ### `GET /api/sessions/{provider}/{id}/live`
-Server-Sent Events for a session SeeAgents runs itself (`managed: true`): the reply as it is
-written, before the transcript file has it. Needs the token like every route (read it with
-`fetch`, not `EventSource`); not offered to paired phones. The current snapshot comes at once,
-then one per change (at most ~20 a second); a session that is not owned just stays empty.
+The loopback SSE stream sends the reply from a managed session as it is written. Use
+`fetch` with the Bearer header. The current snapshot arrives first, followed by updates
+at up to about 20 per second. An unmanaged session yields an empty snapshot.
 
-```
-data: { version, running, user: { text, at } | null, text, done, segment }
+```text
+data: {"version":1,"running":true,"user":{"text":"Summarize the tests","at":1000},"text":"","done":false,"segment":1,"approvals":[],"compacting":false,"compacted":null}
+
 ```
 `text` is the reply message streaming now (Claude text block, Codex agent message, Antigravity
 answer step); a new message bumps `segment` and starts `text` over. `done`: the turn ended and
-`text` is its last message. `user`: the last message SeeAgents sent (`at` in Unix ms).
+`text` is its last message. `user` is null until SeeAgents sends a message (`at` in Unix ms).
+After compaction, `compacted` contains `at` in Unix ms, `auto` (true for automatic compaction)
+and nullable token counts `before` and `after`. Live message text can contain the original
+prompt and response.
+
+### Approvals
+
+| Route | Request | Result |
+|---|---|---|
+| `GET /api/approvals` | — | Pending `Approval` objects, oldest first. Owned requests also appear in their session's live snapshot. |
+| `POST /api/approvals/request` | Claude permission hook payload with `provider?` (default `claude`), `session_id?`, `tool_name?`, `tool_input?`, `cwd?`. `force_wait?` skips the idle check for tests. | Loopback only. Returns `{ decision, answers }`. Normally waits up to ten minutes when phone approvals are on, a phone is paired and the Mac has been idle for at least two minutes. An ineligible request or timeout returns `{ "decision": "none", "answers": null }`. |
+| `POST /api/approvals/{id}` | `{ decision, answers? }` | `{ ok: true }` on success. `404 not_found` for a missing, answered or incompatible request. |
+
+An `Approval` has `id, source, provider, session_id, tool, detail, project, created_at` and
+optional `questions`. Each question has `question`, `header`, `options` (each with `label`
+and `description`), `multiSelect` and `other`. Use `allow` or `deny` for an owned request.
+A hook request also accepts `none` to let the original agent prompt the user.
+
+For example, if a pending question has text `Which suite?` and option `Unit tests`, POST
+the following JSON to the answer route using that approval's `id`. Include every question,
+joining selected labels with a comma and space for a multi-select question.
+
+```json
+{"decision":"allow","answers":{"Which suite?":"Unit tests"}}
+```
 
 ### `POST /api/sessions/focus`
 Body `{ "provider": "claude" | "codex" | "antigravity", "id": "<session id>" }` →
@@ -266,31 +378,77 @@ Body `{ "provider": "claude" | "codex" | "antigravity", "id": "<session id>" }` 
 | `GET /api/sessions?limit=40` | `limit` 1–100 | `[SessionSummary]` across Codex, Claude, Antigravity (enabled providers only), newest first |
 | `GET /api/sessions/{provider}/{id}` | | `SessionDetail { summary, messages: [{ role, text, timestamp, model }], active_run, last_run_error }`; `400` invalid provider, `404` not found |
 | `POST /api/sessions/open` | `{ provider, prompt?, app_override?, resume_id?, cwd?, auto_paste?, auto_send? }` | `{ ok, app_opened, deep_linked, copied_prompt, auto_pasted, auto_sent, paste_hint }` |
-| `POST /api/sessions/send` | `{ provider, session_id, resume_id?, cwd?, prompt, auto_send? }` | `{ ok, mode: "native_cli" \| "native_app", target, auto_sent, hint }` |
+| `POST /api/sessions/send` | `{ provider, session_id, prompt, resume_id?, cwd?, model?, effort?, fast?, route?, fork?, auto_send? }` | `{ ok, mode, target, auto_sent, hint, session_id? }` |
 | `POST /api/sessions/stop` | `{ provider, session_id }` | `{ ok, stopped }` |
-| `POST /api/sessions/new` | `{ provider, cwd?, prompt }` | `{ ok, provider, cwd, hint }` |
+| `POST /api/sessions/new` | `{ provider, prompt, cwd?, model?, effort?, fast?, worktree? }` | `{ ok, provider, cwd, hint, session_id? }`. A nonempty `worktree` requests a new Git worktree and branch of that name. |
+| `POST /api/sessions/trash` | `{ provider, id }` for Claude or Codex | Moves the original transcript to Trash on macOS or Linux, including a Claude subagent folder when present. Returns `{ ok: true, moved }` with the number of moved entries. |
+| `POST /api/sessions/shell` | `{ command, cwd? }` | Runs the command locally in the supplied directory (home by default) and waits up to 120 seconds. Returns `{ exit_code, stdout, stderr, truncated, timed_out, cwd }`. |
+| `POST /api/sessions/{provider}/{id}/compact` | — | Requests compaction for a managed Claude or Codex session. Returns `{ ok: true }` or `409 not_compacted` if unavailable. |
 
 `SessionSummary { id, resume_id, provider, provider_name, title, project, cwd, last_user_message,
 last_assistant_message, updated_at, status: "active" | "recent" | "idle", message_count, model, native_app }`.
 In these routes `provider` in JSON bodies is `codex` | `claude` | `antigravity`. Errors: `400 { error }`.
+
+The legacy list's previews and detail's `messages[].text` can include original transcript
+text even with `privacy.redactSecrets` enabled.
+
+For `open`, `auto_paste` and `auto_send` default to true. Set `auto_send: false` to suppress
+Return during automatic paste. **`send` ignores `auto_send`** and can immediately submit the
+prompt. Use `resume_id` for a Claude or Codex native CLI continuation. With `route: "live"`
+and `fork: false`, SeeAgents can queue to the live Codex thread or paste and submit to the
+matching Claude window on macOS. `fork: true` requests a separate session on supported paths.
+`model`, `effort` and `fast` are optional strings for supported provider choices.
+
+The `send` result's `mode` is one of `owned`, `native_cli`, `native_cli_queued`, `native_app`,
+`live_queued` or `live_pasted`. When the response includes a new `session_id`, use it for
+subsequent messages. For example, a fork can return the following response.
+
+```json
+{"ok":true,"mode":"owned","target":"Claude","auto_sent":true,"hint":null,"session_id":"example-fork"}
+```
+
+### Changes and terminal in a session folder
+
+These routes resolve the working directory from the session on the board.
+
+| Route | Request | Result |
+|---|---|---|
+| `GET /api/sessions/{provider}/{id}/diff` | — | `{ cwd, repo, diff, truncated }`. Unified diff against HEAD plus eligible untracked files. |
+| `GET /api/sessions/{provider}/{id}/git` | — | `{ branch, ahead, behind, gh, pr }`. When present, `pr` contains `number, title, state, url, checks`. A check contains `name, bucket, link, run_id`. |
+| `GET /api/sessions/{provider}/{id}/git/failed-log` | Required query `run` (GitHub Actions run ID) | `{ log }` containing up to the last 150 lines from the failed run log. |
+| `POST /api/sessions/{provider}/{id}/git/commit` | `{ message }` | Stages all changes under the session folder and commits the index, running repository hooks. Returns `{ commit }` with the short hash. |
+| `POST /api/sessions/{provider}/{id}/git/push` | — | Pushes the current HEAD to origin and sets the upstream. Returns `{ ok: true }`. |
+| `POST /api/sessions/{provider}/{id}/git/pr` | `{ title, body? }` | Creates a GitHub pull request with `gh` and returns `{ url }`. |
+| `POST /api/sessions/{provider}/{id}/terminal` | — | Issues a single-use `{ ticket }`, valid for 30 seconds. A missing session folder returns `404 not_found`. |
+| `GET /api/terminal/ws` | WebSocket upgrade with the issued ticket in the `ticket` query parameter | Starts an interactive shell in that folder. The upgrade authenticates with its ticket. An expired or used ticket yields `401 bad_ticket`. |
+
+On the terminal socket, send text frames such as `{"t":"in","d":"pwd\r"}` for input or
+`{"t":"resize","cols":100,"rows":30}` to resize the terminal. Shell output arrives as
+binary frames.
 
 ## Accounts and quota advisor
 
 | Route | Request | Response |
 |---|---|---|
 | `GET /api/dashboard?lang=` | | `DashboardResponse` |
-| `GET /api/cook?task=&full=1&lang=` | | plain text for agents (cook order / full status) |
-| `POST /api/refresh?lang=` | | syncs every enabled account + news → `DashboardResponse` |
-| `POST /api/discover?lang=` | `{ include_keychain?: bool, lang? }` (no body = keychain allowed) | `{ added, updated, dashboard }` |
+| `GET /api/cook?task=&full=1&lang=` | `task` filters the cook order. `full=1` selects full status for all accounts. | plain text |
+| `POST /api/refresh?lang=` | | syncs enabled accounts of enabled providers and refreshes news → `DashboardResponse` |
+| `POST /api/discover?lang=` | `{ include_keychain?: bool, lang? }`. No body allows vault access. In a JSON body, the flag defaults to false. Both honor `credentialVault`. | `{ added, updated, dashboard }` |
 | `POST /api/accounts` | `{ provider, label, email?, plan?, native_app_note?, task_tags?, billing?, session_remaining?, session_resets_at?, weekly_remaining?, weekly_resets_at?, manual_banked_resets? }` | `201 { id }` |
-| `PATCH /api/accounts/{id}` | any of `label, plan, native_app_note, task_tags, enabled, billing, manual_banked_resets, session_remaining, session_resets_at, weekly_remaining, weekly_resets_at` | `200`, `404` |
+| `PATCH /api/accounts/{id}` | optional `label, plan, native_app_note, task_tags, enabled, billing, manual_banked_resets` and manual quota windows (below) | `200` empty body, `404` |
 | `DELETE /api/accounts/{id}` | | `200`, `404` |
-| `POST /api/accounts/{id}/refresh?lang=` | | `DashboardResponse`, `404` |
+| `POST /api/accounts/{id}/refresh?lang=` | | refresh by ID also attempts sync for a disabled account or provider → `DashboardResponse`, `404` for an unknown ID |
 | `POST /api/news/refresh` | | `NewsSnapshot` |
 | `POST /api/promos` | `{ provider?, title, description, event_type, expires_at?, url? }` | `201 PromoEvent` |
 | `DELETE /api/promos/{id}` | | `200`, `404` |
-| `PATCH /api/notifications` | `{ enabled, banked_expiry_24h, renewal_d3, codex_reset_signal, session_recovery }` | the saved object |
+| `PATCH /api/notifications` | `{ enabled, banked_expiry_24h, renewal_d3, codex_reset_signal, session_recovery }` (booleans) | replaces the saved object and returns it. Each omitted field defaults to `true`. |
 | `POST /api/notifications/test` | | `{ ok: true }` |
+
+For a manual quota window, send `session_remaining` with optional `session_resets_at`,
+or `weekly_remaining` with optional `weekly_resets_at`. The server clamps the percentage
+to 0–100. On account PATCH a timestamp sent alone is ignored, even when the response is 200.
+To preserve existing quota notification switches when changing one, send all five values
+from the dashboard's `notifications` object with the desired change.
 
 ```
 DashboardResponse { generated_at, summary, recommendations: [BurnRecommendation], timeline: [TimelineEvent],
@@ -308,8 +466,8 @@ PublicAccount { id, provider, provider_name, source: "local_auto"|"o_auth"|"manu
 TimelineEvent { id, kind: "banked_expiry"|"weekly_reset"|"renewal"|"promo_expiry", at, days_from_now,
                 provider, account_id, account_label, title, detail, urgent }
 ```
-Credentials never appear in any response (`has_credentials` only). `last_error` is an English
-message from the last sync.
+Account objects expose `has_credentials` and `last_error` (the last sync error). Provider
+credentials stay in the account store.
 
 ## OAuth (adding accounts)
 
@@ -321,7 +479,12 @@ message from the last sync.
 | `POST /api/oauth/sessions/{id}/open` | `{ browser: "firefox"\|"chrome"\|"default" }` | `{ ok: true }`; `404 { error: "oauth_session_not_found" }`; `500 { error: "browser_open_failed", message }` |
 | `GET /api/oauth/google/callback?code=&state=` | browser redirect | an HTML result page (all text is HTML-escaped) |
 
-The Google redirect URI follows the bound port (`http://127.0.0.1:<port>/api/oauth/google/callback`).
+Poll the session for `status` (`waiting`, `completed`, `failed`) and `error`. The Google
+redirect URI follows the bound port (`http://127.0.0.1:<port>/api/oauth/google/callback`).
+Claude normally uses a one-off loopback callback. For `manual_code`, submit its
+`code#state` locally in the `code` field. If Codex reports a bind failure for port 1455,
+the same field accepts the complete browser callback URL, including the query string.
+Keep both recovery inputs on the local machine.
 
 ## Setup and updates
 
@@ -334,9 +497,17 @@ The Google redirect URI follows the bound port (`http://127.0.0.1:<port>/api/oau
 | `POST /api/setup/app-ax` | `{ trusted }` | `{ ok, trusted }` |
 | `POST /api/app/quit` | | `{ ok }`: asks the desktop shell to quit; `ok: false` (and nothing happens) when the server runs without a shell |
 | `GET /api/update/status` | | `UpdateStatus` |
-| `GET /api/update/check?force=1` | | `UpdateStatus` |
-| `POST /api/update/apply` | | `UpdateStatus`; `400 { error }` |
+| `GET /api/update/check?force=1` | | current `UpdateStatus`, even with `force=1`. The built-in HTTP updater is disabled in this build. |
+| `POST /api/update/apply` | | `400 { "error": "Self-update is not available in this build of SeeAgents" }` |
 | `PATCH /api/update/prefs` | `{ auto_check?, auto_install_releases? }` | `UpdateStatus` |
+
+`POST /api/setup/install-cli` links the running executable. When called from the desktop
+app, the linked executable handles `delegate`, `approve-hook`, `--mcp` / `mcp` and `skill`.
+Build the root Cargo binary for standalone commands such as `cook`, `status` and `refresh`.
+
+Desktop releases use the Tauri updater. With a signing key configured and `updates.auto`
+enabled, the shell checks for and downloads a signed update. The tray's “Restart to update”
+action installs it.
 
 ---
 
@@ -348,13 +519,15 @@ let server = seeagents::run(seeagents::ServerOptions {
     data_dir: None,                                // default: <OS config dir>/seeagents
     ..Default::default()                           // 127.0.0.1:4747, fallback to a free port
 }).await?;
-window.load(server.url());                         // http://127.0.0.1:<chosen port>
+// Open the built UI in the shell's own window. Keep this URL out of logs.
+let ui_url = format!("{}/?token={}", server.url(), server.api_token());
+window.load(ui_url);                               // the host's WebView navigation call
 // on quit:
 server.shutdown().await;                           // graceful, removes server.json
 ```
 
 `ServerOptions { bind, port, port_fallback, static_dir, data_dir, background_tasks, log_to_file, log_to_stdout }`.
-`ServerHandle::{ port(), addr(), url(), data_dir(), shutdown().await, wait().await }`.
+`ServerHandle::{ port(), addr(), url(), api_token(), data_dir(), shutdown().await, wait().await }`.
 Errors: `ServerError::NotLoopback(ip)` | `ServerError::Bind { port, source }`.
 
 The shell also uses `seeagents::desktop`: `attach_shell()` (the shell owns launch-at-login; the backend stops
@@ -366,24 +539,38 @@ CLI equivalents: `seeagents [--port N] [--no-port-fallback] [--static-dir DIR] [
 environment: `SEEAGENTS_PORT`, `SEEAGENTS_DATA_DIR`, `RUST_LOG`.
 
 ## Phone access (preview, off by default)
-Design and threat model: `docs/MOBILE.md`. Management routes on this (loopback) API:
+Use the authenticated loopback API to choose a transport, create a pairing offer or
+remove a device. A new installation needs either a relay URL or explicit LAN access.
 
-| Route | Returns |
+| Route | Request and result |
 | --- | --- |
-| `GET /api/remote` | `{ enabled, address, offer_expires_at, devices: [{ id, name, paired_at, last_seen }], max_devices }` |
-| `POST /api/remote/pair` | starts the LAN listener if needed, returns `{ url, qr_svg, address, expires_at }`; `503 no_lan_address` / `lan_bind_failed` |
-| `DELETE /api/remote/devices/{id}` | status, `404 device_not_found` |
-| `POST /api/remote/disable` | status (listener stopped, every phone forgotten) |
+| `GET /api/remote` | Status object with `enabled, lan_http, address, relay_url, relay_connected, offer_expires_at, devices: [{id,name,paired_at,last_seen}], max_devices`. Address, relay URL, offer expiry and last seen can be null. |
+| `PUT /api/remote/lan` | `{"allow":true}` opts into plain HTTP on the LAN. False closes the LAN listener. Returns status. |
+| `PUT /api/remote/relay` | `{url}` sets the HTTPS relay URL (`http` also accepted for `localhost` or `127.0.0.1`). Use `null` to clear it. Returns status or `400 bad_relay_url`. |
+| `POST /api/remote/pair` | Enables access and replaces the previous offer. Returns `{url, qr_svg, address, expires_at, via}`, with `via` equal to `lan` or `relay`. Possible failures include `409 lan_http_off`, `503 no_lan_address`, and `503 lan_bind_failed`. |
+| `POST /api/remote/disable` | Stops LAN and relay access and cancels the current offer. Returns status. Paired devices and their keys are kept and can reconnect when access is enabled again. |
+| `DELETE /api/remote/devices/{id}` | Revokes that device's pairing. It must pair again for access. Returns status or `404 device_not_found`. |
 
-The phone talks to a **separate listener** on the private LAN address (port 4748 or a free one) that only
-serves `GET /m`, `POST /m/api/pair { code, name }` → `{ device_id, token }` and
-`GET /m/api/board` (`Authorization: Bearer <token>`, a reduced board). It accepts private, link-local and
-loopback peers only and `Host: <advertised ip:port>` only; writes need `X-SeeAgents: 1`.
+The **LAN phone listener** serves the web app over plain HTTP on the advertised private
+address (preferred port 4748). It checks the peer address, the advertised `Host`, and
+`X-SeeAgents: 1` on methods other than GET and HEAD. Phones derive a one-use proof from
+the pairing QR and use their per-device key for RPC and events.
+
+| Phone route | Request | Response |
+| --- | --- | --- |
+| `POST /m/api/pair` | `{proof, name?}` | `{device_id, box}`. Unwrapping `box` with the QR-derived key yields the device key. |
+| `POST /m/api/rpc` | `{device, env}` where `env` seals `{ts, rid, method, path, body?}`. For the board, use `method: "GET"` and `path: "/api/board"` inside the envelope. | `{env}` sealing `{rid, status, body}` |
+| `GET /m/api/events?device=…&n=…&c=…` | fresh device-key proof for the event stream | SSE, one encrypted `{n,c}` envelope per data event |
+
+RPC allows selected reads and writes. Transcript events, subagents and diffs are
+available for Claude and Codex. The owned-session live stream is desktop-only.
+The relay has its own transport endpoints. [Phone protocol and transport details](REMOTE-PROTOCOL.md)
 
 ## Data directory and logs
 
-`<data dir>` is `SEEAGENTS_DATA_DIR`, else `%APPDATA%\seeagents` (Windows) or
-`~/Library/Application Support/seeagents` (macOS).
+An explicit server `--data-dir` takes priority over `SEEAGENTS_DATA_DIR`. Defaults are
+`%APPDATA%\seeagents` (Windows), `~/Library/Application Support/seeagents` (macOS),
+and `$XDG_CONFIG_HOME/seeagents` or `~/.config/seeagents` (Linux).
 
 | File | Content |
 |---|---|
@@ -397,8 +584,12 @@ rules before it is written (a line the rules would change is masked or withheld)
 
 ## Redaction
 
-Everything read from a transcript is masked before it leaves the backend (unless
-`privacy.redactSecrets` is off). Masked values become `[REDACTED]`:
+Board card text and freshly parsed transcript events apply pattern-based masking when
+`privacy.redactSecrets` is enabled. The legacy session list and detail may return
+original text in titles, message previews and `messages[].text`. Owned-session live
+messages can also contain raw prompts and replies. Cached event pages can retain the
+masking level used when they were first parsed. On paths that apply masking, the
+following patterns are replaced with `[REDACTED]`.
 
 - known token prefixes (`sk-…`, `ghp_…`, `github_pat_…`, `xox?-…`, `AKIA…`, `AIza…`, `glpat-…`, …), JWTs, PEM blocks
 - `key=value` / `key: value` / `--key value` where the key ends in `api_key`, `token`, `secret`,

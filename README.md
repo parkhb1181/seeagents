@@ -25,23 +25,28 @@ their local session logs and shows you, live:
 - **What each subagent is doing right now** — tool calls, files touched, elapsed time and a de-duplicated token
   estimate, folded into one line above the composer and expandable on demand.
 - **A split workspace** — drag sessions from the sidebar into up to four gapless panes, side by side.
-- **A sidebar like Claude's** — start a new session, search the full text of every past conversation, see the
-  files agents wrote (artifacts), schedule sessions (once, daily, weekly or every few hours), and list the skills
-  and plugins installed for each agent.
+- **Session search** — find user and assistant messages in top-level Claude Code and Codex conversations.
+  Search skips subagent transcripts and log lines over 512 KiB. If the four-second search budget runs out,
+  the sidebar flags the results as partial.
+- **Workspace tools** — start a session, see files agents wrote (artifacts), schedule sessions (once, daily,
+  weekly or every few hours), and browse installed agent skills and Claude plugins.
 - **Which account to use next** — the multi-account quota advisor (5-hour / weekly limits, banked resets, reset
   times in your time zone) inherited from [nocap](https://github.com/hyukkyulee-samwon/nocap).
 - **A tray icon with a face** — its expression tells you the most urgent state at a glance: idle, working,
   needs input (!), done (^^) or failed (××).
 
-- **On your phone** — open **Mobile** in the sidebar and scan the QR. The page it opens pairs the phone; on
-  Android it also offers the app ([APK](https://github.com/parkhb1181/seeagents/releases/latest/download/seeagents-android.apk),
-  no store needed), on iPhone add it to the home screen. The phone gets the same
-  view: read sessions, send messages, stop runs, and answer permission prompts while you are away. Directly on the
-  same Wi-Fi, or through a relay you run (`relay/`); everything is encrypted so only the phone and this computer can
-  read it. Details: [docs/MOBILE.md](docs/MOBILE.md).
+- **On your phone** — in Settings, enter an HTTPS relay URL or enable access on trusted Wi-Fi. Open **Mobile**
+  and scan the QR code. The phone can show the board, read Claude Code and Codex transcripts and diffs, send
+  messages, stop runs started by SeeAgents and answer pending approvals. The live output stream for sessions
+  SeeAgents runs is available only on the desktop. Android users can install the [APK](https://github.com/parkhb1181/seeagents/releases/latest/download/seeagents-android.apk).
+  On iPhone, add the page to the home screen.
 
-Everything stays on your computer. Logs are only ever read; nothing about your conversations leaves the machine.
-See [PRIVACY.md](PRIVACY.md).
+The board reads transcripts locally. On macOS and Linux, choosing **Move to Trash** moves the original
+Claude Code or Codex transcript, including a Claude session's subagent folder when present. If you pair a
+phone, it can read session content. Session requests, replies and events are encrypted between it and your
+computer. Direct Wi-Fi access serves the pairing page over plain HTTP. External notifications, if enabled,
+send details such as the session title and project to your ntfy or webhook destination.
+[Phone protocol](docs/REMOTE-PROTOCOL.md) · [Privacy](PRIVACY.md)
 
 ## Install
 
@@ -52,21 +57,24 @@ Download the latest installer from **Releases**:
 | Windows 10/11 (x64) | `SeeAgents_<version>_x64-setup.exe` or `SeeAgents_<version>_x64_en-US.msi` |
 | macOS 13+ (Apple Silicon) | `SeeAgents_<version>_aarch64.dmg` |
 
-On first launch SeeAgents offers to detect the Claude Code / Codex / Antigravity logins already on your computer.
-You can also add more accounts through the browser sign-in of each provider.
+At startup SeeAgents automatically discovers local Claude Code, Codex and Antigravity logins. With the
+credential vault enabled, macOS may ask for Keychain permission at startup. Every ten minutes SeeAgents checks
+files and local apps for new logins. To add another account, sign in through the provider in your browser.
 
 ## How it decides a session's state
 
 | State | Meaning |
 | --- | --- |
-| Running | The owning process is alive and the log changed recently |
-| Needs input | A tool call is waiting and the agent process reports it is idle (permission prompt or question) |
+| Running | The agent reports it is busy, a subagent is still working, or the transcript shows recent activity. A Claude Code or Codex session can appear here for 180 seconds after a write even if its process is unknown. |
+| Needs input | The agent reports it is waiting, or an idle tool call appears to need a response. Pending approvals in sessions SeeAgents runs and Antigravity questions can appear here even with process checks off. |
 | Failed | The session ended with an API or runtime error |
-| Stopped | No live process and no new log entries for 30 minutes (configurable) |
-| Done | The agent sent its final answer; hidden after 30 minutes (configurable) |
+| Stopped | An unfinished Claude Code or Codex session has no owning process and has been quiet for over 30 minutes by default. SeeAgents can also detect when its own run was interrupted. |
+| Done | The agent finished its turn. By default the board hides it after 30 minutes of inactivity. Sessions open in a pane stay visible beyond both the done timeout and the board's age limit. |
 
-SeeAgents cannot answer another program's permission prompt; "Go to window" brings that terminal or app to the
-front instead.
+SeeAgents handles approvals and questions directly for sessions it runs. On macOS, enabling phone approvals
+also installs Claude Code hooks for external sessions. With phone access on, a phone paired and the computer
+idle for at least two minutes, you can answer eligible Claude Code prompts from the phone or SeeAgents. For other external
+prompts, use **Go to window** and answer in the original terminal or app.
 
 ## Build from source
 
@@ -85,7 +93,7 @@ The desktop app is a thin Tauri shell (`src-tauri/`) around the backend crate in
 builds and runs on its own, as a CLI and a local server you can open in a browser:
 
 ```bash
-npm --prefix web run build
+npm --prefix web ci && npm --prefix web run build
 cargo build --release            # backend + CLI: ./target/release/seeagents
 cargo test && (cd web && npx vitest run) && (cd src-tauri && cargo test)
 ```
@@ -99,8 +107,14 @@ Releases (tags, updater signing key, code signing): [docs/RELEASE.md](docs/RELEA
 
 ## CLI
 
-`seeagents cook` (which account to use next), `seeagents status`, `seeagents refresh`, `seeagents --mcp`
-(stdio MCP server for Claude Desktop and other MCP clients), `seeagents version`.
+With **Automatic cross-model delegation** on and no `seeagents` command found, the desktop app links
+`~/.local/bin/seeagents` to the desktop executable. It handles `delegate`, `approve-hook`, `skill` and `--mcp` (also `mcp`). Other arguments,
+including `cook` and `status`, open or focus the app.
+
+For quota commands, build the standalone CLI with `cargo build --release` in the repository root.
+Run `./target/release/seeagents cook` for an account recommendation, `status` for all accounts, or
+`refresh` to request a sync and print the recommendation. A failed sync can still return cached quotas.
+Use `./target/release/seeagents --help` for more commands. On Windows the binary is `target\release\seeagents.exe`.
 
 ## Code signing policy
 
@@ -110,9 +124,10 @@ is built or signed on a personal machine. Every release is approved by hand befo
 - Committers and reviewers: [parkhb1181](https://github.com/parkhb1181)
 - Approvers: [parkhb1181](https://github.com/parkhb1181)
 
-Privacy: this program will not transfer any information to other networked systems unless specifically requested
-by the user or the person installing or operating it. The requests it makes when you use those features (quota
-checks with the accounts you connect, optional reset news, update checks) are listed in [PRIVACY.md](PRIVACY.md).
+The code signing policy permits network transfers only as requested by the user or the person installing or
+operating the app. The dashboard contacts connected providers for quotas and fetches public reset news.
+Automatic desktop updates check the release service when enabled. Pairing a phone gives it access to session
+content, and enabling external notifications sends selected notices to the configured destination. [Privacy](PRIVACY.md)
 
 Windows code signing through the SignPath Foundation open-source program is being applied for; until it is in
 place the installers are unsigned (see the release notes for the SmartScreen / Gatekeeper prompts).

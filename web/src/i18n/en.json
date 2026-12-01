@@ -199,7 +199,8 @@
     "toAppNote": "Pastes into the {app} window, which comes to the front for a moment.",
     "sendToApp": "Send to the {app} window instead",
     "takeoverBack": "Bring it to SeeAgents",
-    "broughtOver": "Brought over to SeeAgents and sent"
+    "broughtOver": "Brought over to SeeAgents and sent",
+    "queueSend": "Add to queue"
   },
   "acct": {
     "title": "Accounts & limits",

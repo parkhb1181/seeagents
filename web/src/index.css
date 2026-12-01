@@ -4313,3 +4313,8 @@ body.is-tray {
   font-size: 12px;
   color: var(--text-2);
 }
+
+/* The send spot while a turn runs and nothing is typed: a filled stop square. */
+.btn-send.btn-stop {
+  color: var(--text);
+}

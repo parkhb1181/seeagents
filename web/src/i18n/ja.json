@@ -199,7 +199,8 @@
     "toAppNote": "{app} のウィンドウに貼り付けて送ります。そのウィンドウが一瞬前に出ます。",
     "sendToApp": "代わりに {app} のウィンドウへ送る",
     "takeoverBack": "SeeAgents に持ってくる",
-    "broughtOver": "SeeAgents に持ってきて送信しました"
+    "broughtOver": "SeeAgents に持ってきて送信しました",
+    "queueSend": "キューに追加"
   },
   "acct": {
     "title": "アカウントと上限",

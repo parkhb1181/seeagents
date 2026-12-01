@@ -13,18 +13,10 @@ import { SidebarNav, type LibraryView } from './LibraryNav';
 import { Menu } from './Menu';
 import { AgentMark, Dialog, Mark, ProviderMark, Skeleton, StatusDot, Wordmark } from './ui';
 
-/** Subagents drawn under their session: every one still working, then the latest few finished. */
-const FINISHED_SHOWN = 3;
+/** Subagents drawn under their session: only the ones still working. Finished ones
+ *  leave the sidebar (the conversation's subagent dock still lists them). */
 function visibleSubagents(subs: SubagentSummary[] = []): { shown: SubagentSummary[]; more: number } {
-  const ordered = orderSubagents(subs);
-  const live = ordered.filter((a) => !a.finished);
-  const done = ordered
-    .filter((a) => a.finished)
-    .sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''))
-    .slice(0, live.length ? 0 : FINISHED_SHOWN);
-  const keep = new Set([...live, ...done].map((a) => a.agent_id));
-  const shown = ordered.filter((a) => keep.has(a.agent_id));
-  return { shown, more: ordered.length - shown.length };
+  return { shown: orderSubagents(subs).filter((a) => !a.finished), more: 0 };
 }
 
 function MenuLabel({ text, keys }: { text: string; keys: string }) {

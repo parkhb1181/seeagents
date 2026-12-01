@@ -35,6 +35,8 @@ pub struct Snapshot {
     pub done: bool,
     /// Counts the reply messages: a new one replaces `text`.
     pub segment: u64,
+    /// Approvals and questions this session waits on, answered in SeeAgents.
+    pub approvals: Vec<crate::approvals::Approval>,
     /// Which provider message `text` belongs to (Codex item, Antigravity step).
     #[serde(skip)]
     seg_id: Option<String>,
@@ -117,6 +119,21 @@ fn with(provider: ProviderKind, id: &str, f: impl FnOnce(&mut Snapshot)) {
     tx.send_modify(f);
 }
 
+/// What the session now waits on (`approvals::open_owned` and friends). `k`: `provider:id`.
+pub fn set_approvals(k: &str, list: Vec<crate::approvals::Approval>) {
+    let Ok(mut map) = LIVE.lock() else { return };
+    if list.is_empty() && !map.contains_key(k) {
+        return;
+    }
+    let tx = map
+        .entry(k.to_owned())
+        .or_insert_with(|| watch::channel(Snapshot::default()).0);
+    tx.send_modify(|s| {
+        s.approvals = list;
+        s.version += 1;
+    });
+}
+
 /// SeeAgents wrote `prompt` to the session.
 pub fn sent(provider: ProviderKind, id: &str, prompt: &str) {
     let at = chrono::Utc::now().timestamp_millis();
@@ -141,7 +158,10 @@ pub fn ended(provider: ProviderKind, id: &str) {
 pub fn subscribe(provider: ProviderKind, id: &str) -> watch::Receiver<Snapshot> {
     let mut map = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     // Let go of quiet sessions nobody watches, so the map stays small.
-    map.retain(|_, tx| tx.receiver_count() > 0 || tx.borrow().running);
+    map.retain(|_, tx| {
+        let s = tx.borrow();
+        tx.receiver_count() > 0 || s.running || !s.approvals.is_empty()
+    });
     map.entry(key(provider, id))
         .or_insert_with(|| watch::channel(Snapshot::default()).0)
         .subscribe()

@@ -159,6 +159,7 @@
     "notRunning": "Nothing running",
     "needsTitle": "Awaiting input",
     "needsHelp": "Permission prompts: answer in their own window",
+    "needsOwnedHelp": "Waiting for an answer you can give here in SeeAgents",
     "goWindow": "Go to window",
     "liveQueued": "Queued into the running Codex conversation",
     "livePasted": "Sent to {app}",
@@ -522,7 +523,8 @@
     "asks": "An agent is asking you",
     "send": "Send",
     "skip": "Don't answer",
-    "several": "You can pick several."
+    "several": "You can pick several.",
+    "other": "Or type an answer"
   },
   "library": {
     "new": "New session",

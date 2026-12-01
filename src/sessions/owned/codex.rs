@@ -9,9 +9,11 @@
 //! `sessions.ownedIdleMinutes` are let go (`thread/unsubscribe`) so Codex Desktop can
 //! write them again.
 //!
-//! Approvals are never granted from here: threads open with `approvalPolicy: never`
-//! as `codex exec` runs, and any request that still comes is declined with a note
-//! on the session.
+//! Approvals are answered in SeeAgents: threads open with `approvalPolicy:
+//! on-request`, and command / file-change approvals and `requestUserInput` questions
+//! are listed in `approvals` until the user answers (or the turn or server ends);
+//! the answer goes back as the reply to the server's request. Anything else the
+//! server asks gets the schema's safe decline.
 //!
 //! Protocol flow follows Orca (stablyai/orca, MIT):
 //! src/main/codex/structured/threads/codex-structured-thread-open.ts,
@@ -69,6 +71,10 @@ struct State {
     threads: HashMap<String, Thread>,
     /// Since when the running server holds no thread (the sweep ends it after a while).
     empty_since: Option<Instant>,
+    /// Server request id (as JSON text) → approval id, while it waits.
+    asks: HashMap<String, String>,
+    /// File-change items seen starting (item id → what they write), for their approval.
+    files: HashMap<String, String>,
 }
 
 static CONN: LazyLock<tokio::sync::Mutex<Option<Conn>>> =
@@ -205,6 +211,147 @@ fn answer(method: &str, params: &Value) -> (Result<Value, (i64, String)>, Option
     }
 }
 
+/// A server request the user answers in SeeAgents.
+#[derive(Debug, PartialEq)]
+enum AskKind {
+    Command,
+    FileChange,
+    /// `requestUserInput`: question text → question id, to key the reply.
+    Input(Vec<(String, String)>),
+}
+
+#[derive(Debug, PartialEq)]
+struct CodexAsk {
+    thread: String,
+    kind: AskKind,
+    tool: &'static str,
+    detail: String,
+    questions: Option<Vec<crate::approvals::Question>>,
+}
+
+/// Map an approval or question request to an ask. `file`: what the file-change item
+/// writes, when it was seen starting.
+/// Protocol flow follows Orca (stablyai/orca, MIT): src/main/codex/structured/prompts/codex-prompt-registry.ts
+fn codex_ask(method: &str, params: &Value, file: Option<&str>) -> Option<CodexAsk> {
+    use crate::approvals::{Question, QuestionOption};
+    let thread = str_at(params, "/threadId")?.to_owned();
+    let reason = str_at(params, "/reason");
+    let join = |a: Option<&str>, b: Option<&str>| {
+        [a, b].into_iter().flatten().collect::<Vec<_>>().join("\n")
+    };
+    match method {
+        "item/commandExecution/requestApproval" => Some(CodexAsk {
+            thread,
+            kind: AskKind::Command,
+            tool: "shell",
+            detail: join(str_at(params, "/command"), reason),
+            questions: None,
+        }),
+        "item/fileChange/requestApproval" => Some(CodexAsk {
+            thread,
+            kind: AskKind::FileChange,
+            tool: "apply_patch",
+            detail: join(file.or(str_at(params, "/grantRoot")), reason),
+            questions: None,
+        }),
+        "item/tool/requestUserInput" => {
+            let list = params.get("questions")?.as_array()?;
+            if list.is_empty() {
+                return None;
+            }
+            let mut ids = Vec::new();
+            let mut questions = Vec::new();
+            for q in list {
+                let text = str_at(q, "/question")?.to_owned();
+                let options: Vec<QuestionOption> = q
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|o| {
+                        o.iter()
+                            .filter_map(|o| {
+                                Some(QuestionOption {
+                                    label: str_at(o, "/label")?.to_owned(),
+                                    description: str_at(o, "/description")
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let other =
+                    options.is_empty() || q.get("isOther").and_then(Value::as_bool) == Some(true);
+                ids.push((text.clone(), str_at(q, "/id")?.to_owned()));
+                questions.push(Question {
+                    question: text,
+                    header: str_at(q, "/header").unwrap_or_default().to_owned(),
+                    options,
+                    multi_select: false,
+                    other,
+                });
+            }
+            Some(CodexAsk {
+                thread,
+                kind: AskKind::Input(ids),
+                tool: "request_user_input",
+                detail: questions
+                    .iter()
+                    .map(|q| q.question.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                questions: Some(questions),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The reply to an ask once the user answered.
+fn codex_reply(kind: &AskKind, reply: &crate::approvals::Reply) -> Value {
+    let allow = reply.decision == crate::approvals::Decision::Allow;
+    match kind {
+        AskKind::Command | AskKind::FileChange => {
+            json!({ "decision": if allow { "accept" } else { "decline" } })
+        }
+        AskKind::Input(ids) => {
+            let mut answers = serde_json::Map::new();
+            if allow && let Some(given) = &reply.answers {
+                for (text, id) in ids {
+                    if let Some(a) = given.get(text) {
+                        answers.insert(id.clone(), json!({ "answers": [a] }));
+                    }
+                }
+            }
+            json!({ "answers": answers })
+        }
+    }
+}
+
+/// What a file-change item writes (`item/started`), shown on its approval.
+fn file_change_of(method: &str, params: &Value) -> Option<(String, String)> {
+    if method != "item/started" {
+        return None;
+    }
+    let item = params.get("item")?;
+    if item.get("type").and_then(Value::as_str) != Some("fileChange") {
+        return None;
+    }
+    let text = item
+        .get("changes")?
+        .as_array()?
+        .iter()
+        .filter_map(|c| {
+            let path = str_at(c, "/path")?;
+            Some(match str_at(c, "/diff") {
+                Some(d) => format!("{path}\n{d}"),
+                None => path.to_owned(),
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((str_at(item, "/id")?.to_owned(), text))
+}
+
 #[derive(Debug, PartialEq)]
 enum TurnEvent {
     Started {
@@ -244,7 +391,7 @@ fn input(prompt: &str) -> Value {
 /// `thread/resume` / `thread/fork` (with `thread`) or `thread/start` parameters. The
 /// model is left to the turn, so a resumed thread keeps its own.
 fn open_params(thread: Option<&str>, cwd: Option<&Path>) -> Value {
-    let mut p = json!({ "approvalPolicy": "never" });
+    let mut p = json!({ "approvalPolicy": "on-request" });
     match thread {
         Some(id) => {
             p["threadId"] = json!(id);
@@ -453,6 +600,11 @@ async fn read(
                 let _ = w.tx.send(result);
             }
             Frame::Request { id, method, params } => {
+                let file = str_at(&params, "/itemId").and_then(|i| state().files.remove(i));
+                if let Some(ask) = codex_ask(&method, &params, file.as_deref()) {
+                    list_ask(&tx, id, ask, &params);
+                    continue;
+                }
                 let (reply, note) = answer(&method, &params);
                 let _ = tx.send(match reply {
                     Ok(v) => result_line(&id, v),
@@ -462,8 +614,23 @@ async fn read(
                     set_error(CODEX, &thread, NEEDS_CODEX);
                 }
             }
+            Frame::Notification { method, params } if method == "serverRequest/resolved" => {
+                let asked = params
+                    .get("requestId")
+                    .and_then(|r| state().asks.remove(&r.to_string()));
+                if let Some(a) = asked {
+                    crate::approvals::close_owned(&a);
+                }
+            }
             Frame::Notification { method, params } => match turn_event(&method, &params) {
                 None => {
+                    if let Some((item, text)) = file_change_of(&method, &params) {
+                        let mut st = state();
+                        if st.files.len() > 64 {
+                            st.files.clear();
+                        }
+                        st.files.insert(item, text);
+                    }
                     if let Some(ev) = live::codex_event(&method, &params)
                         && let Some(thread) = thread_of(&params)
                     {
@@ -482,6 +649,8 @@ async fn read(
                         t.turn = None;
                         t.last_used = Instant::now();
                     }
+                    // Nothing asked in the turn can be answered after it.
+                    crate::approvals::clear_owned("codex", Some(&thread));
                     set_busy(CODEX, &thread, false);
                     live::apply(CODEX, &thread, live::Ev::End);
                     let cancelled = run_tracker()
@@ -513,6 +682,10 @@ async fn read(
             )
         }
     };
+    if !threads.is_empty() || !pending.is_empty() {
+        state().asks.clear();
+        crate::approvals::clear_owned("codex", None);
+    }
     for w in pending {
         let _ = w.tx.send(Err(if reason.is_empty() {
             "codex app-server exited".into()
@@ -545,7 +718,11 @@ pub(super) async fn sweep(limit: Duration) {
         let idle: Vec<String> = st
             .threads
             .iter()
-            .filter(|(_, t)| t.turn.is_none() && t.last_used.elapsed() >= limit)
+            .filter(|(id, t)| {
+                t.turn.is_none()
+                    && t.last_used.elapsed() >= limit
+                    && !crate::approvals::waiting("codex", id)
+            })
             .map(|(k, _)| k.clone())
             .collect();
         for k in &idle {
@@ -574,6 +751,29 @@ pub(super) async fn sweep(limit: Duration) {
         tracing::info!("letting go of the idle codex app-server");
         shutdown().await;
     }
+}
+
+/// List an ask; the user's answer goes back as the reply to request `id`.
+fn list_ask(tx: &mpsc::UnboundedSender<String>, id: Value, ask: CodexAsk, params: &Value) {
+    let (out, rpc) = (tx.clone(), id.clone());
+    let kind = ask.kind;
+    let cwd = str_at(params, "/cwd").map(str::to_owned);
+    let approval = crate::approvals::open_owned(
+        crate::approvals::Ask {
+            provider: "codex",
+            session_id: &ask.thread,
+            tool: ask.tool,
+            detail: Some(ask.detail),
+            input: &Value::Null,
+            questions: ask.questions,
+            cwd: cwd.as_deref(),
+        },
+        Box::new(move |reply| {
+            out.send(result_line(&rpc, codex_reply(&kind, &reply)))
+                .is_ok()
+        }),
+    );
+    state().asks.insert(id.to_string(), approval);
 }
 
 fn hold(thread: &str) {
@@ -758,6 +958,8 @@ pub(super) async fn close() -> Option<u32> {
         let mut st = state();
         st.generation += 1;
         st.pending.clear();
+        st.asks.clear();
+        st.files.clear();
         st.empty_since = None;
         st.threads.drain().map(|(k, _)| k).collect()
     };
@@ -766,6 +968,7 @@ pub(super) async fn close() -> Option<u32> {
         registry::remove(&key(CODEX, &t));
     }
     registry::remove_threads_of(CODEX_SERVER);
+    crate::approvals::clear_owned("codex", None);
     let c = conn?;
     let pid = c.pid;
     let _ = tokio::task::spawn_blocking(move || registry::signal(pid, cfg!(unix), "TERM")).await;
@@ -814,15 +1017,15 @@ mod tests {
     }
 
     #[test]
-    fn threads_open_without_approvals() {
+    fn threads_open_asking_for_approval() {
         let r = open_params(Some("t"), Some(Path::new("/w")));
-        assert_eq!(r["approvalPolicy"], "never");
+        assert_eq!(r["approvalPolicy"], "on-request");
         assert_eq!(r["threadId"], "t");
         assert_eq!(r["excludeTurns"], true);
         assert_eq!(r["cwd"], "/w");
         assert!(r.get("model").is_none());
         let s = open_params(None, None);
-        assert_eq!(s["approvalPolicy"], "never");
+        assert_eq!(s["approvalPolicy"], "on-request");
         assert_eq!(s["threadSource"], "user");
         assert!(s.get("threadId").is_none());
     }
@@ -854,6 +1057,95 @@ mod tests {
             Frame::Notification { .. }
         ));
         assert_eq!(classify("garbage"), Frame::Other);
+    }
+
+    #[test]
+    fn approval_requests_become_asks() {
+        use crate::approvals::{Decision, Reply};
+        let cmd = codex_ask(
+            "item/commandExecution/requestApproval",
+            &json!({ "threadId": "t1", "turnId": "u", "itemId": "i", "command": "rm -rf dist", "reason": "outside the sandbox" }),
+            None,
+        )
+        .unwrap();
+        assert_eq!((cmd.thread.as_str(), cmd.tool), ("t1", "shell"));
+        assert_eq!(cmd.detail, "rm -rf dist\noutside the sandbox");
+        let allow = Reply {
+            decision: Decision::Allow,
+            answers: None,
+        };
+        assert_eq!(
+            codex_reply(&cmd.kind, &allow),
+            json!({ "decision": "accept" })
+        );
+        let deny = Reply {
+            decision: Decision::Deny,
+            answers: None,
+        };
+        assert_eq!(
+            codex_reply(&cmd.kind, &deny),
+            json!({ "decision": "decline" })
+        );
+
+        let file = codex_ask(
+            "item/fileChange/requestApproval",
+            &json!({ "threadId": "t1", "turnId": "u", "itemId": "i2" }),
+            Some("/w/a.rs\n+x"),
+        )
+        .unwrap();
+        assert_eq!(file.kind, AskKind::FileChange);
+        assert_eq!(file.detail, "/w/a.rs\n+x");
+        assert_eq!(codex_reply(&file.kind, &deny)["decision"], "decline");
+        let seen = file_change_of(
+            "item/started",
+            &json!({ "threadId": "t1", "item": { "type": "fileChange", "id": "i2", "changes": [{ "path": "/w/a.rs", "kind": { "type": "update" }, "diff": "+x" }] } }),
+        );
+        assert_eq!(seen, Some(("i2".into(), "/w/a.rs\n+x".into())));
+        assert_eq!(
+            file_change_of(
+                "item/started",
+                &json!({ "item": { "type": "agentMessage", "id": "m" } })
+            ),
+            None
+        );
+
+        let q = codex_ask(
+            "item/tool/requestUserInput",
+            &json!({ "threadId": "t1", "turnId": "u", "itemId": "i3", "isBlocking": true, "questions": [
+                { "id": "q1", "header": "Color", "question": "Which color?", "isOther": false, "isSecret": false,
+                  "options": [{ "label": "Red", "description": "" }, { "label": "Blue", "description": "" }] },
+                { "id": "q2", "header": "Name", "question": "Name it", "isOther": false, "isSecret": false, "options": null }
+            ]}),
+            None,
+        )
+        .unwrap();
+        let qs = q.questions.as_ref().unwrap();
+        assert!(!qs[0].other && qs[1].other, "no options: typed answer");
+        let answered = Reply {
+            decision: Decision::Allow,
+            answers: Some(
+                [
+                    ("Which color?".to_owned(), "Blue".to_owned()),
+                    ("Name it".to_owned(), "x".to_owned()),
+                ]
+                .into(),
+            ),
+        };
+        assert_eq!(
+            codex_reply(&q.kind, &answered),
+            json!({ "answers": { "q1": { "answers": ["Blue"] }, "q2": { "answers": ["x"] } } })
+        );
+        assert_eq!(codex_reply(&q.kind, &deny), json!({ "answers": {} }));
+        // Elicitations and anything without a thread keep the safe decline.
+        assert!(
+            codex_ask(
+                "mcpServer/elicitation/request",
+                &json!({ "threadId": "t1" }),
+                None
+            )
+            .is_none()
+        );
+        assert!(codex_ask("item/commandExecution/requestApproval", &json!({}), None).is_none());
     }
 
     #[test]

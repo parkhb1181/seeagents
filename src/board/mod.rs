@@ -1116,12 +1116,74 @@ fn live_snapshot(settings: &crate::settings::Settings) -> ProcessSnapshot {
 /// current settings (provider switches, extra roots, thresholds, process probe).
 pub fn build_board(include_old_done: bool) -> BoardSnapshot {
     let settings = crate::settings::current();
-    build_board_from(
+    let mut board = build_board_from(
         &Roots::from_settings(&settings),
         SystemTime::now(),
         &live_snapshot(&settings),
         include_old_done,
-    )
+    );
+    let asks: Vec<_> = crate::approvals::pending()
+        .into_iter()
+        .filter(|a| a.source == crate::approvals::OWNED)
+        .collect();
+    apply_owned_asks(&mut board, &asks);
+    board
+}
+
+/// Sessions SeeAgents runs that wait on an approval or question listed in SeeAgents
+/// are "needs", whatever their transcript says (it shows a call in flight).
+fn apply_owned_asks(board: &mut BoardSnapshot, asks: &[crate::approvals::Approval]) {
+    if asks.is_empty() {
+        return;
+    }
+    let groups = &mut board.groups;
+    let mut moved = Vec::new();
+    for group in [
+        &mut groups.running,
+        &mut groups.failed,
+        &mut groups.stopped,
+        &mut groups.done,
+        &mut groups.needs,
+    ] {
+        let mut i = 0;
+        while i < group.len() {
+            let s = &group[i];
+            let Some(ask) = asks
+                .iter()
+                .find(|a| a.provider == s.provider && a.session_id == s.id)
+            else {
+                i += 1;
+                continue;
+            };
+            let mut s = group.remove(i);
+            match s.status {
+                Status::Running => board.counts.running -= 1,
+                Status::Needs => board.counts.needs -= 1,
+                Status::Failed => board.counts.failed -= 1,
+                Status::Stopped => board.counts.stopped -= 1,
+                Status::Done => board.counts.done -= 1,
+            }
+            s.status = Status::Needs;
+            s.needs = Some(NeedsInfo {
+                source: NeedsSource::Owned,
+                kind: if ask.questions.is_some() {
+                    "question"
+                } else {
+                    "permission"
+                },
+                tool: Some(ask.tool.clone()),
+                command: Some(ask.detail.chars().take(200).collect()),
+            });
+            moved.push(s);
+        }
+    }
+    board.counts.needs += moved.len();
+    groups.needs.extend(moved);
+    groups.needs.sort_by(|a, b| {
+        a.age_seconds
+            .cmp(&b.age_seconds)
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 /// Drop every cached, already-redacted parse result. Called when a setting that
@@ -1668,6 +1730,51 @@ mod tests {
             .chain(&g.stopped)
             .chain(&g.done)
             .collect()
+    }
+
+    #[test]
+    fn owned_asks_make_their_session_need_the_user() {
+        let (base, roots) = temp_roots("owned-ask");
+        let codex = roots.codex_sessions.clone().unwrap();
+        for id in ["t-own", "t-other"] {
+            write(
+                &codex.join(format!("2026/12/01/rollout-{id}.jsonl")),
+                &[
+                    json!({"type": "session_meta", "payload": {"id": id, "cwd": "/work/app", "timestamp": "2026-12-01T01:00:00Z"}}),
+                ],
+                0,
+            );
+        }
+        let mut board = build_board_from(
+            &roots,
+            SystemTime::now(),
+            &ProcessSnapshot::reliable_empty(),
+            false,
+        );
+        let total = board.total_sessions;
+        let ask = crate::approvals::Approval {
+            id: "a1".into(),
+            source: crate::approvals::OWNED,
+            provider: "codex".into(),
+            session_id: "t-own".into(),
+            tool: "shell".into(),
+            detail: "rm -rf build".into(),
+            project: None,
+            created_at: chrono::Utc::now(),
+            questions: None,
+        };
+        apply_owned_asks(&mut board, &[ask]);
+        let own = board.groups.needs.iter().find(|s| s.id == "t-own").unwrap();
+        assert_eq!(own.status, Status::Needs);
+        let needs = own.needs.as_ref().unwrap();
+        assert_eq!(needs.source, NeedsSource::Owned);
+        assert_eq!(needs.kind, "permission");
+        assert_eq!(needs.command.as_deref(), Some("rm -rf build"));
+        assert!(all(&board).iter().filter(|s| s.id == "t-own").count() == 1);
+        assert!(board.groups.needs.iter().all(|s| s.id != "t-other"));
+        let c = board.counts;
+        assert_eq!(c.running + c.needs + c.failed + c.stopped + c.done, total);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

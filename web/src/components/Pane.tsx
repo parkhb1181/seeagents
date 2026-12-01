@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import { ArrowUp, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Plus, Terminal as TerminalSquare, Square, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
-import { api } from '../api';
+import { api, ApiError } from '../api';
+import { approvalsFor } from '../lib/approvals';
+import { QuestionForm } from './Phone';
 import { phoneMode } from '../lib/phone';
 import { imageForUpload, imageLines, PHONE_MAX_BYTES } from '../lib/attach';
 import { PortLinks } from './PortLinks';
@@ -13,7 +15,7 @@ import { folderOf, sessionKey } from '../lib/status';
 import { useSessionMeta } from '../state/app';
 import { QuotaRing } from './QuotaRing';
 import { ModelCard } from './ModelCard';
-import type { BoardSession, ModelsResp, QuotaWindow, PaneRef, ShellResp, SlashCommand } from '../types';
+import type { Approval, BoardSession, ModelsResp, QuotaWindow, PaneRef, ShellResp, SlashCommand } from '../types';
 import { Menu, type MenuItem } from './Menu';
 
 /** Menu row with its one-key shortcut shown on the right. */
@@ -172,6 +174,61 @@ function shellContext(runs: ShellRun[]): string {
 
 let shellSeq = 0;
 
+/**
+ * What an owned session waits on, answered here: Allow / Deny for a tool, or the
+ * question's choices (and typed text) for a question. Keys do nothing on purpose.
+ */
+function PaneAsks({ asks }: { asks: Approval[] }) {
+  const { t } = useT();
+  const [busy, setBusy] = useState<string | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const answer = (id: string, decision: 'allow' | 'deny', answers?: Record<string, string>) => {
+    setBusy(id);
+    setFailed(null);
+    api
+      .answerApproval(id, decision, answers)
+      .then(
+        () => undefined,
+        // 404: already answered elsewhere (phone) or withdrawn; the live feed drops it.
+        (e: unknown) => {
+          if (!(e instanceof ApiError && e.status === 404)) setFailed(id);
+        },
+      )
+      .finally(() => setBusy(null));
+  };
+  return (
+    <>
+      {asks.map((a) => (
+        <div key={a.id} className="needs-card pane-ask" role="group" aria-label={a.questions ? t('approvals.asks') : t('approvals.wants', { tool: a.tool })}>
+          <span className="needs-title">
+            <StatusDot status="needs" /> {a.questions ? t('approvals.asks') : t('approvals.wants', { tool: a.tool })}
+          </span>
+          {a.questions ? (
+            <QuestionForm questions={a.questions} busy={busy === a.id} onSend={(ans) => answer(a.id, 'allow', ans)} onSkip={() => answer(a.id, 'deny')} />
+          ) : (
+            <>
+              {a.detail && <pre className="needs-ask pane-ask-detail">{a.detail}</pre>}
+              <div className="approval-actions pane-ask-actions">
+                <button type="button" className="btn btn-danger-quiet" disabled={busy === a.id} onClick={() => answer(a.id, 'deny')}>
+                  {t('approvals.deny')}
+                </button>
+                <button type="button" className="btn btn-primary" disabled={busy === a.id} onClick={() => answer(a.id, 'allow')}>
+                  {t('approvals.allow')}
+                </button>
+              </div>
+            </>
+          )}
+          {failed === a.id && (
+            <span className="approval-error" role="alert">
+              {t('approvals.failed')}
+            </span>
+          )}
+        </div>
+      ))}
+    </>
+  );
+}
+
 function Composer({
   session,
   account,
@@ -181,6 +238,7 @@ function Composer({
   onSwitch,
   insert,
   history,
+  asks,
 }: {
   session: BoardSession;
   account: PaneAccount | null;
@@ -193,6 +251,8 @@ function Composer({
   insert?: ComposerInsert | null;
   /** The session's prompts so far, oldest first (↑ recalls them). */
   history: string[];
+  /** Approvals and questions of this owned session, answered right here. */
+  asks: Approval[];
 }) {
   const { t } = useT();
   const [text, setText] = useState('');
@@ -500,7 +560,8 @@ function Composer({
           </button>
         </p>
       )}
-      {needs && (
+      {asks.length > 0 && <PaneAsks asks={asks} />}
+      {needs && asks.length === 0 && (
         <div className="needs-card" role="group" aria-label={t('composer.needsTitle')}>
           <span className="needs-title">
             <StatusDot status="needs" /> {t('composer.needsTitle')}
@@ -511,8 +572,8 @@ function Composer({
             </code>
           )}
           <div className="needs-foot">
-            <span>{t('composer.needsHelp')}</span>
-            {!onPhone && (
+            <span>{session.managed ? t('composer.needsOwnedHelp') : t('composer.needsHelp')}</span>
+            {!onPhone && !session.managed && (
               <button type="button" className="icon-btn icon-act" aria-label={t('composer.goWindow')} title={t('composer.goWindow')} onClick={goWindow}>
                 <SquareArrowOutUpRight size={18} aria-hidden="true" />
               </button>
@@ -792,6 +853,7 @@ export function Pane({
   );
   const state = useSessionEvents(paneRef, focused, Boolean(session), session?.status === 'running' || Boolean(snap?.running));
   const reply = useLiveReply(snap, state.refresh);
+  const asks = useMemo(() => approvalsFor(snap?.approvals, paneRef.provider, paneRef.id), [snap?.approvals, paneRef.provider, paneRef.id]);
   const userTexts = useMemo(() => state.events.filter((e) => e.kind === 'user').map((e) => e.text), [state.events]);
   const userTextsRef = useRef(userTexts);
   userTextsRef.current = userTexts;
@@ -1018,7 +1080,7 @@ export function Pane({
           {showDock && session.subagents.length > 0 && (
             <SubagentDock provider={session.provider} sessionId={session.id} subs={session.subagents} />
           )}
-          <Composer session={session} account={account} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} history={userTexts} />
+          <Composer session={session} account={account} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} history={userTexts} asks={asks} />
         </>
       ) : (
         <div className="pane-missing">

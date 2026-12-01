@@ -3232,6 +3232,19 @@ body.is-tray {
 .question-form > .approval-actions {
   justify-content: flex-end;
 }
+.question-other {
+  width: 100%;
+}
+/* An owned session's ask, answered in its pane above the composer. */
+.pane-ask-detail {
+  margin: 0;
+  max-height: 160px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+.pane-ask-actions {
+  justify-content: flex-end;
+}
 
 /* Phone app */
 .phone-gate {

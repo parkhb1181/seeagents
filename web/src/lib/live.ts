@@ -2,6 +2,8 @@
 // sent (until the transcript has them) and the reply streaming in before the
 // transcript file catches up.
 
+import type { Approval } from '../types';
+
 /** What `GET /api/sessions/{provider}/{id}/live` sends on every change. */
 export interface LiveSnapshot {
   version: number;
@@ -12,6 +14,8 @@ export interface LiveSnapshot {
   done: boolean;
   /** Counts reply messages: a new one replaces `text`. */
   segment: number;
+  /** Approvals and questions the session waits on (owned sessions). */
+  approvals?: Approval[];
 }
 
 export type PendingState = 'sending' | 'sent' | 'failed';

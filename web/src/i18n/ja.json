@@ -159,6 +159,7 @@
     "notRunning": "実行中の処理なし",
     "needsTitle": "入力待ち",
     "needsHelp": "許可リクエストへの応答は該当ウィンドウでのみ可能",
+    "needsOwnedHelp": "SeeAgents でここから答えられる応答を待っています",
     "goWindow": "ウィンドウへ移動",
     "liveQueued": "実行中の Codex の会話に追加",
     "livePasted": "{app} に送信",
@@ -522,7 +523,8 @@
     "asks": "エージェントからの質問",
     "send": "送信",
     "skip": "答えない",
-    "several": "複数選べます。"
+    "several": "複数選べます。",
+    "other": "回答を入力"
   },
   "library": {
     "new": "新規作成",

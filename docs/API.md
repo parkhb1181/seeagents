@@ -66,7 +66,7 @@ Statuses, event kinds and reasons are codes; the UI translates them.
 | `writer` | `alive` `absent` `unknown` |
 | card line `events[].kind` (board) | `message` `command` `result` `file` `add` `remove` `tool` |
 | transcript `events[].kind` (subagent detail) | `user` `assistant` `command` `result` `diff` `tool` |
-| `needs.source` | `registry` `approval_event` `heuristic` |
+| `needs.source` | `registry` `approval_event` `heuristic` `question_event` `owned` |
 | `needs.kind` | `permission` `question` `unknown` |
 | redaction marker inside any text | the literal `[REDACTED]` (render as a "hidden" chip) |
 
@@ -198,6 +198,10 @@ sorted newest first.
    (shell, edit, web, MCP; for Codex only when `approval_policy` is not `never`) or a question,
    the owning process must be alive, and the log quiet for 20 s (3 s for a question). A slow
    shell command can look the same, so treat this source as "probably".
+4. `owned`: a session SeeAgents runs itself waits on an approval or question listed in
+   `GET /api/approvals` with `source: "owned"` (Claude `can_use_tool` control requests, Codex
+   app-server approval / `requestUserInput` requests). It overrides the rules above, and the
+   pane answers it in place (`POST /api/approvals/{id}`; also in the live feed's `approvals`).
 
 `needs.tool` / `needs.command` are the tool and its command line or path (redacted), for the
 "Waiting for your input" card.

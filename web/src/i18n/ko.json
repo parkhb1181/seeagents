@@ -159,6 +159,7 @@
     "notRunning": "실행 중 작업 없음",
     "needsTitle": "입력 대기",
     "needsHelp": "권한 요청 응답은 해당 창에서만 가능",
+    "needsOwnedHelp": "SeeAgents에서 답할 요청을 기다리는 중입니다",
     "goWindow": "창으로 이동",
     "liveQueued": "실행 중인 Codex 대화에 넣음",
     "livePasted": "{app} 창에 보냄",
@@ -522,7 +523,8 @@
     "asks": "에이전트가 묻고 있음",
     "send": "보내기",
     "skip": "답하지 않기",
-    "several": "여러 개 고를 수 있습니다."
+    "several": "여러 개 고를 수 있습니다.",
+    "other": "직접 답 입력"
   },
   "library": {
     "new": "새로 만들기",

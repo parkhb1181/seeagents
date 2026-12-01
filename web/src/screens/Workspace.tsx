@@ -4,6 +4,7 @@ import { DropTarget, Pane, type DropZone, type PaneAccount } from '../components
 import { Sidebar } from '../components/Sidebar';
 import { ShortcutsDialog, isHelpKey } from '../components/Shortcuts';
 import { ApprovalsBar, NoticesBar } from '../components/Phone';
+import { shownInPane } from '../lib/approvals';
 import { LibraryPanel, NewSessionDialog, type LibraryView } from '../components/Library';
 import { phoneMode } from '../lib/phone';
 import { Splitter, drawnSizes } from '../components/Splitter';
@@ -557,7 +558,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
           />
         )}
         <main id="main" className="panes-wrap">
-          {!phone && <ApprovalsBar />}
+          {!phone && <ApprovalsBar skip={(a) => shownInPane(a, paneNumbers)} />}
           {libraryView ? (
             <LibraryPanel
               view={libraryView}

@@ -287,6 +287,8 @@ export interface ShellResp {
 /** A permission request waiting for an answer (`GET /api/approvals`). */
 export interface Approval {
   id: string;
+  /** `hook`: Claude Code's approval hook. `owned`: a session SeeAgents runs (answered in its pane). */
+  source?: 'hook' | 'owned';
   provider: string;
   session_id: string;
   tool: string;
@@ -302,6 +304,8 @@ export interface ApprovalQuestion {
   header: string;
   options: { label: string; description: string }[];
   multiSelect: boolean;
+  /** Typed answers are taken too. */
+  other?: boolean;
 }
 
 /** `GET /api/sessions/{provider}/{id}/git` */

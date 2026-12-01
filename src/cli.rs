@@ -212,6 +212,16 @@ pub async fn delegate(args: &[String]) -> ExitCode {
 /// SeeAgents is not running, nobody answered, or anything goes wrong.
 pub async fn approve_hook() -> ExitCode {
     use std::io::Read;
+    // A session SeeAgents runs asks through its own channel (stream-json control
+    // requests): listing it here too would ask twice.
+    if hook_steps_aside(
+        std::env::var(crate::sessions::owned::registry::OWNED_ENV)
+            .ok()
+            .as_deref(),
+    ) {
+        let _ = std::io::stdin().read_to_end(&mut Vec::new());
+        return ExitCode::SUCCESS;
+    }
     let mut input = String::new();
     if std::io::stdin().read_to_string(&mut input).is_err() {
         return ExitCode::SUCCESS;
@@ -258,4 +268,21 @@ pub async fn approve_hook() -> ExitCode {
         println!("{out}");
     }
     ExitCode::SUCCESS
+}
+
+/// The hook steps aside inside a process SeeAgents runs itself (`SEEAGENTS_OWNED=1`).
+fn hook_steps_aside(owned_env: Option<&str>) -> bool {
+    owned_env == Some("1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_steps_aside_only_in_owned_processes() {
+        assert!(hook_steps_aside(Some("1")));
+        assert!(!hook_steps_aside(None));
+        assert!(!hook_steps_aside(Some("0")));
+    }
 }

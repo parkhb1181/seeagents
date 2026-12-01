@@ -4,8 +4,11 @@
 //! messages sent while a turn is running wait their turn in the CLI itself.
 //!
 //! - Claude: `claude -p --input-format stream-json --output-format stream-json
-//!   --verbose --resume=<id>`; a `{"type":"result"}` line ends a turn. Permission
-//!   prompts go through the approval hook as for every `claude -p` run.
+//!   --verbose --permission-prompt-tool stdio --resume=<id>`; a `{"type":"result"}`
+//!   line ends a turn. Permission checks and `AskUserQuestion` arrive on stdout as
+//!   `can_use_tool` control requests, are listed in `approvals` and answered with a
+//!   `control_response` on stdin (the approval hook steps aside for owned processes).
+//!   Antigravity's stream-json has no approval channel.
 //! - Antigravity: `agy --input-format stream-json --output-format stream-json
 //!   [--conversation <id>]`; a `{"event":"result"}` line ends a turn, and a new
 //!   conversation names itself in its `init` / `result` events.
@@ -292,6 +295,9 @@ async fn spawn(
                 "--verbose",
                 // Reply text as it is written, for the pane's live view (`live`).
                 "--include-partial-messages",
+                // Permission checks come to us as control requests (`can_use_tool`).
+                "--permission-prompt-tool",
+                "stdio",
             ]);
             if let Some(id) = resume {
                 cmd.arg(format!("--resume={id}"));
@@ -362,10 +368,29 @@ async fn spawn(
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let mut watched = known;
+    let cwd_text = cwd.map(|d| d.display().to_string());
     tokio::spawn(async move {
+        // Claude control request id → approval id, while it waits.
+        let mut asks: HashMap<String, String> = HashMap::new();
         if let Some(out) = stdout {
             let mut lines = BufReader::new(out).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                if cli == Cli::Claude
+                    && let Some(id) = watched.as_deref()
+                    && let Ok(v) = serde_json::from_str::<Value>(&line)
+                {
+                    if let Some(ask) = can_use_tool(&v) {
+                        let approval = list_ask(id, pid, &ask, cwd_text.as_deref());
+                        asks.insert(ask.request_id, approval);
+                        continue;
+                    }
+                    if let Some(req) = cancel_of(&v) {
+                        if let Some(a) = asks.remove(&req) {
+                            crate::approvals::close_owned(&a);
+                        }
+                        continue;
+                    }
+                }
                 let seen = parse_line(cli, &line);
                 if watched.is_none()
                     && let Some(id) = seen.id
@@ -382,6 +407,9 @@ async fn spawn(
                 if let Some(end) = seen.end {
                     in_turn.store(false, Ordering::SeqCst);
                     if let Some(id) = watched.as_deref() {
+                        // Nothing asked in the turn can be answered after it.
+                        asks.clear();
+                        crate::approvals::clear_owned(provider_name(provider), Some(id));
                         set_busy(provider, id, false);
                         let cancelled = run_tracker()
                             .lock()
@@ -413,6 +441,7 @@ async fn spawn(
             return;
         };
         live::ended(provider, &id);
+        crate::approvals::clear_owned(provider_name(provider), Some(&id));
         forget(provider, &id, pid).await;
         let failed = status.as_ref().is_ok_and(|s| !s.success());
         registry::exited(
@@ -436,6 +465,115 @@ async fn spawn(
     Ok(run)
 }
 
+fn provider_name(provider: ProviderKind) -> &'static str {
+    match provider {
+        ProviderKind::Claude => "claude",
+        ProviderKind::Codex => "codex",
+        ProviderKind::Antigravity => "antigravity",
+    }
+}
+
+/// A `can_use_tool` control request: Claude asks whether a tool may run (or, for
+/// `AskUserQuestion`, for the user's answers).
+#[derive(Debug, PartialEq)]
+struct ToolAsk {
+    request_id: String,
+    tool: String,
+    input: Value,
+}
+
+fn can_use_tool(v: &Value) -> Option<ToolAsk> {
+    if v.get("type").and_then(Value::as_str) != Some("control_request") {
+        return None;
+    }
+    let req = v.get("request")?;
+    if req.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
+        return None;
+    }
+    Some(ToolAsk {
+        request_id: v.get("request_id")?.as_str()?.to_owned(),
+        tool: req.get("tool_name")?.as_str()?.to_owned(),
+        input: req.get("input").cloned().unwrap_or_else(|| json!({})),
+    })
+}
+
+/// The request id Claude withdraws (`control_cancel_request`).
+fn cancel_of(v: &Value) -> Option<String> {
+    (v.get("type").and_then(Value::as_str) == Some("control_cancel_request"))
+        .then(|| v.get("request_id")?.as_str().map(str::to_owned))
+        .flatten()
+}
+
+/// The `control_response` line answering a `can_use_tool` request. Allow hands the
+/// input back (with `answers` for a question); anything else denies.
+/// Protocol flow follows Orca (stablyai/orca, MIT): src/main/claude/claude-stream-json-connection.ts
+fn permission_reply_line(
+    request_id: &str,
+    tool: &str,
+    input: &Value,
+    reply: &crate::approvals::Reply,
+) -> String {
+    use crate::approvals::Decision;
+    let result = match reply.decision {
+        Decision::Allow => {
+            let mut updated = input.clone();
+            if let Some(answers) = &reply.answers
+                && updated.is_object()
+            {
+                updated["answers"] = json!(answers);
+            }
+            json!({ "behavior": "allow", "updatedInput": updated })
+        }
+        _ => json!({
+            "behavior": "deny",
+            "message": if tool == crate::approvals::ASK_TOOL {
+                "The user skipped this question in SeeAgents"
+            } else {
+                "The user denied this in SeeAgents"
+            },
+        }),
+    };
+    let mut line = json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": request_id, "response": result }
+    })
+    .to_string();
+    line.push('\n');
+    line
+}
+
+/// List a Claude ask; its answer goes back to process `pid` of session `id`.
+fn list_ask(id: &str, pid: u32, ask: &ToolAsk, cwd: Option<&str>) -> String {
+    let (request_id, tool, input) = (ask.request_id.clone(), ask.tool.clone(), ask.input.clone());
+    let k = key(ProviderKind::Claude, id);
+    crate::approvals::open_owned(
+        crate::approvals::Ask {
+            provider: "claude",
+            session_id: id,
+            tool: &ask.tool,
+            detail: None,
+            input: &ask.input,
+            questions: None,
+            cwd,
+        },
+        Box::new(move |reply| {
+            let line = permission_reply_line(&request_id, &tool, &input, &reply);
+            tokio::spawn(write_to(k, pid, line));
+            true
+        }),
+    )
+}
+
+/// Write a line to the stdin of process `pid` holding session `k` (if it still does).
+async fn write_to(k: String, pid: u32, line: String) {
+    let mut owned = OWNED.lock().await;
+    if let Some(run) = owned.get_mut(&k).filter(|r| r.pid == pid) {
+        let _ = run.stdin.write_all(line.as_bytes()).await;
+        let _ = run.stdin.flush().await;
+        run.last_used = Instant::now();
+    }
+}
+
 /// Drop the session's entry unless a newer process (`pid` differs) took its place.
 async fn forget(provider: ProviderKind, id: &str, pid: u32) {
     let mut owned = OWNED.lock().await;
@@ -450,7 +588,10 @@ fn idle(k: &str, run: &Owned) -> bool {
         .lock()
         .map(|g| *g.running.get(k).unwrap_or(&false))
         .unwrap_or(false);
-    !run.in_turn.load(Ordering::SeqCst) && !busy
+    let asking = k
+        .split_once(':')
+        .is_some_and(|(p, id)| crate::approvals::waiting(p, id));
+    !run.in_turn.load(Ordering::SeqCst) && !busy && !asking
 }
 
 /// Let go of one session: closing its stdin ends the process (its reader then
@@ -629,6 +770,71 @@ mod tests {
         // An id that could pass for a flag is never taken.
         let odd = parse_line(Cli::Agy, r#"{"event":"init","conversation_id":"--x"}"#);
         assert_eq!(odd.id, None);
+    }
+
+    #[test]
+    fn tool_checks_arrive_as_control_requests() {
+        // Shape seen from `claude -p --permission-prompt-tool stdio` (2.1.x).
+        let v: Value = serde_json::from_str(
+            r#"{"type":"control_request","request_id":"8c38","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"touch b.txt"},"permission_suggestions":[],"tool_use_id":"toolu_1"}}"#,
+        )
+        .unwrap();
+        let ask = can_use_tool(&v).unwrap();
+        assert_eq!(ask.request_id, "8c38");
+        assert_eq!(ask.tool, "Bash");
+        assert_eq!(ask.input["command"], "touch b.txt");
+        assert!(can_use_tool(&json!({"type":"control_request","request_id":"x","request":{"subtype":"interrupt"}})).is_none());
+        assert!(can_use_tool(&json!({"type":"assistant"})).is_none());
+        assert_eq!(
+            cancel_of(&json!({"type":"control_cancel_request","request_id":"8c38"})).as_deref(),
+            Some("8c38")
+        );
+        assert_eq!(cancel_of(&json!({"type":"result"})), None);
+    }
+
+    #[test]
+    fn answers_go_back_as_control_responses() {
+        use crate::approvals::{Decision, Reply};
+        let input = json!({ "command": "touch b.txt" });
+        let parse = |l: String| -> Value {
+            assert!(l.ends_with('\n') && l.matches('\n').count() == 1);
+            serde_json::from_str(l.trim()).unwrap()
+        };
+        let allow = parse(permission_reply_line(
+            "r1",
+            "Bash",
+            &input,
+            &Reply {
+                decision: Decision::Allow,
+                answers: None,
+            },
+        ));
+        assert_eq!(allow["type"], "control_response");
+        assert_eq!(allow["response"]["subtype"], "success");
+        assert_eq!(allow["response"]["request_id"], "r1");
+        assert_eq!(allow["response"]["response"]["behavior"], "allow");
+        assert_eq!(allow["response"]["response"]["updatedInput"], input);
+        let deny = parse(permission_reply_line("r2", "Bash", &input, &Reply::NONE));
+        assert_eq!(deny["response"]["response"]["behavior"], "deny");
+        assert!(
+            deny["response"]["response"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("denied")
+        );
+        let q = json!({ "questions": [{ "question": "Color?", "options": [] }] });
+        let answered = parse(permission_reply_line(
+            "r3",
+            crate::approvals::ASK_TOOL,
+            &q,
+            &Reply {
+                decision: Decision::Allow,
+                answers: Some([("Color?".to_owned(), "Blue".to_owned())].into()),
+            },
+        ));
+        let updated = &answered["response"]["response"]["updatedInput"];
+        assert_eq!(updated["answers"]["Color?"], "Blue");
+        assert_eq!(updated["questions"], q["questions"]);
     }
 
     #[test]

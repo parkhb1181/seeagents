@@ -1,0 +1,142 @@
+use super::*;
+use crate::sessions::owned::is_busy;
+
+// Advance only after the child has received the request. Real pipe I/O runs
+// with the clock resumed so scheduling the child cannot trip a virtual timer.
+async fn expire_request() {
+    tokio::time::pause();
+    tokio::time::advance(REQUEST_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn unanswered_start_is_sent_once_and_late_reply_cannot_reopen_it() {
+    with_server(async |server| {
+        let thread = "unanswered-start";
+        hold(thread);
+        let choice = Choice::default();
+        let (sent, id) = tokio::join!(turn(thread, "first", &choice), async {
+            let frame = server.recv().await;
+            assert_eq!(frame["method"], "turn/start");
+            assert_eq!(frame["params"]["input"][0]["text"], "first");
+            expire_request().await;
+            frame["id"].clone()
+        });
+        sent.unwrap();
+        assert!(is_busy(CODEX, thread));
+        assert!(state().threads[thread].active());
+        server.barrier().await;
+
+        server
+            .emit(json!({ "method": "turn/completed", "params": {
+                "threadId": thread, "turn": { "id": "one", "status": "completed" }
+            }}))
+            .await;
+        server
+            .emit(json!({ "id": id, "result": { "turn": { "id": "one" } } }))
+            .await;
+        server.barrier().await;
+        assert!(!is_busy(CODEX, thread));
+        assert!(!state().threads[thread].active());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn steer_timeout_after_completion_neither_resends_nor_marks_busy() {
+    with_server(async |server| {
+        let thread = "unanswered-steer";
+        hold(thread);
+        server
+            .emit(json!({ "method": "turn/started", "params": {
+                "threadId": thread, "turn": { "id": "one" }
+            }}))
+            .await;
+        server.barrier().await;
+
+        let choice = Choice::default();
+        let (sent, ()) = tokio::join!(turn(thread, "follow up", &choice), async {
+            let steer = server.recv().await;
+            assert_eq!(steer["method"], "turn/steer");
+            assert_eq!(steer["params"]["expectedTurnId"], "one");
+            assert_eq!(steer["params"]["input"][0]["text"], "follow up");
+            server
+                .emit(json!({ "method": "turn/completed", "params": {
+                    "threadId": thread, "turn": { "id": "one", "status": "completed" }
+                }}))
+                .await;
+            server.barrier().await;
+            expire_request().await;
+        });
+        sent.unwrap();
+        server.barrier().await;
+        assert!(!is_busy(CODEX, thread));
+        assert!(!state().threads[thread].active());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn completion_before_start_timeout_keeps_thread_idle() {
+    with_server(async |server| {
+        let thread = "completed-unanswered-start";
+        hold(thread);
+        let choice = Choice::default();
+        let (sent, ()) = tokio::join!(turn(thread, "first", &choice), async {
+            assert_eq!(server.recv().await["method"], "turn/start");
+            server
+                .emit(json!({ "method": "turn/completed", "params": {
+                    "threadId": thread, "turn": { "id": "one", "status": "completed" }
+                }}))
+                .await;
+            server.barrier().await;
+            expire_request().await;
+        });
+        sent.unwrap();
+        server.barrier().await;
+        assert!(!state().threads[thread].active());
+        assert!(!is_busy(CODEX, thread));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn late_refusal_of_an_unanswered_start_settles_the_thread_and_starts_the_next() {
+    with_server(async |server| {
+        let thread = "late-refusal";
+        hold(thread);
+        let choice = Choice::default();
+        let other = Choice {
+            model: Some("model-b".into()),
+            ..Choice::default()
+        };
+        let (sent, id) = tokio::join!(turn(thread, "first", &choice), async {
+            let frame = server.recv().await;
+            assert_eq!(frame["method"], "turn/start");
+            expire_request().await;
+            frame["id"].clone()
+        });
+        sent.unwrap();
+        assert!(state().threads[thread].unsure);
+        // Another model waits for the turn that may run.
+        turn(thread, "next", &other).await.unwrap();
+        server
+            .emit(json!({ "id": id, "error": { "code": -32600, "message": "refused" } }))
+            .await;
+        let start = server.recv().await;
+        assert_eq!(start["method"], "turn/start");
+        assert_eq!(start["params"]["input"][0]["text"], "next");
+        server
+            .emit(json!({ "id": start["id"], "result": { "turn": { "id": "two" } } }))
+            .await;
+        server
+            .emit(json!({ "method": "turn/completed", "params": {
+                "threadId": thread, "turn": { "id": "two", "status": "completed" }
+            }}))
+            .await;
+        server.barrier().await;
+        assert!(!state().threads[thread].active());
+        assert!(!is_busy(CODEX, thread));
+    })
+    .await;
+}

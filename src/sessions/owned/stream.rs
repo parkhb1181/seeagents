@@ -10,7 +10,8 @@
 //!   [--conversation <id>]`; a `{"event":"result"}` line ends a turn, and a new
 //!   conversation names itself in its `init` / `result` events.
 
-use super::{clear_error, is_busy, key, live, mark, set_busy, set_error, unmark};
+use super::registry::{self, Record, Role};
+use super::{clear_error, is_busy, key, live, set_busy, set_error, terminate};
 use crate::models::ProviderKind;
 use crate::sessions::{enriched_path, run_tracker};
 use serde_json::{Value, json};
@@ -22,9 +23,6 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
 
-/// A session nobody wrote to for this long is let go (its process ends; the next
-/// message starts it again).
-const IDLE: Duration = Duration::from_secs(30 * 60);
 /// How long a Claude interrupt may take before the process is ended instead.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 
@@ -138,9 +136,12 @@ fn live_event(cli: Cli, line: &str) -> Option<live::Ev> {
     }
 }
 
-struct Owned {
+pub(super) struct Owned {
     stdin: ChildStdin,
     pid: u32,
+    /// Spawn token in its environment (registry identity).
+    token: String,
+    cwd: Option<std::path::PathBuf>,
     /// `--model` / `--effort` / fast it was started with: a different choice restarts it.
     args: Vec<String>,
     last_used: Instant,
@@ -148,7 +149,7 @@ struct Owned {
     in_turn: Arc<AtomicBool>,
 }
 
-static OWNED: LazyLock<tokio::sync::Mutex<HashMap<String, Owned>>> =
+pub(super) static OWNED: LazyLock<tokio::sync::Mutex<HashMap<String, Owned>>> =
     LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
 
 pub struct Sent {
@@ -171,7 +172,6 @@ pub async fn send(
     let provider = cli.provider();
     let fork = fork && cli == Cli::Claude;
     let mut owned = OWNED.lock().await;
-    reap(&mut owned);
 
     if !fork && let Some(run) = owned.get_mut(&key(provider, id)) {
         // A different model or effort needs a new process; a turn in flight keeps
@@ -185,6 +185,7 @@ pub async fn send(
             run.stdin.flush().await.map_err(|e| e.to_string())?;
             run.last_used = Instant::now();
             run.in_turn.store(true, Ordering::SeqCst);
+            registry::touch(&key(provider, id));
             live::sent(provider, id, prompt);
             clear_error(provider, id);
             set_busy(provider, id, true);
@@ -193,9 +194,10 @@ pub async fn send(
             });
         }
         if let Some(old) = owned.remove(&key(provider, id)) {
-            let _ = crate::platform::terminate_pid(old.pid).await;
+            terminate(old.pid).await;
         }
     }
+    super::make_room(Some(&mut owned)).await?;
 
     let target = if fork {
         uuid::Uuid::new_v4().to_string()
@@ -231,6 +233,7 @@ pub async fn start(
     if cli != Cli::Agy {
         return Err("only Antigravity starts an owned conversation here".into());
     }
+    super::make_room(None).await?;
     spawn(cli, bin, Some(cwd), None, None, prompt, args).await?;
     Ok(())
 }
@@ -240,10 +243,20 @@ fn register(owned: &mut HashMap<String, Owned>, cli: Cli, id: &str, run: Owned) 
     if let Ok(mut g) = run_tracker().lock() {
         g.pids.insert(key(provider, id), run.pid);
     }
+    registry::remove(&pending_key(&run.token));
+    registry::put(
+        Record::new(provider, id, Role::Session)
+            .with_process(run.pid, &run.token)
+            .with_cwd(run.cwd.as_deref()),
+    );
     clear_error(provider, id);
     set_busy(provider, id, run.in_turn.load(Ordering::SeqCst));
-    mark(provider, id);
     owned.insert(key(provider, id), run);
+}
+
+/// Registry key of a new Antigravity conversation until `agy` names it.
+fn pending_key(token: &str) -> String {
+    format!("antigravity:pending-{token}")
 }
 
 /// Spawn the CLI, write the first message, and watch its output. `resume`: the
@@ -267,6 +280,7 @@ async fn spawn(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(false);
+    let token = super::own(&mut cmd);
     match cli {
         Cli::Claude => {
             cmd.args([
@@ -323,6 +337,8 @@ async fn spawn(
     let run = Owned {
         stdin,
         pid,
+        token: token.clone(),
+        cwd: cwd.map(Path::to_path_buf),
         args,
         last_used: Instant::now(),
         in_turn: in_turn.clone(),
@@ -332,7 +348,15 @@ async fn spawn(
     let known = fork_to.cloned().or_else(|| resume.map(str::to_owned));
     let (run, mut unnamed) = match known {
         Some(_) => (Some(run), None),
-        None => (None, Some(run)),
+        None => {
+            // Counted against the cap (and cleaned after a crash) before it has a name.
+            let mut rec = Record::new(provider, "pending", Role::Session)
+                .with_process(pid, &token)
+                .with_cwd(cwd);
+            rec.key = pending_key(&token);
+            registry::put(rec);
+            (None, Some(run))
+        }
     };
 
     let stdout = child.stdout.take();
@@ -384,9 +408,18 @@ async fn spawn(
             None => String::new(),
         };
         let status = child.wait().await;
-        let Some(id) = watched else { return };
+        let Some(id) = watched else {
+            registry::remove(&pending_key(&token));
+            return;
+        };
         live::ended(provider, &id);
         forget(provider, &id, pid).await;
+        let failed = status.as_ref().is_ok_and(|s| !s.success());
+        registry::exited(
+            &key(provider, &id),
+            pid,
+            (failed && !err.is_empty()).then(|| err.chars().take(400).collect()),
+        );
         if let Ok(mut g) = run_tracker().lock() {
             g.running.insert(key(provider, &id), false);
             if g.pids.get(&key(provider, &id)) == Some(&pid) {
@@ -408,19 +441,38 @@ async fn forget(provider: ProviderKind, id: &str, pid: u32) {
     let mut owned = OWNED.lock().await;
     if owned.get(&key(provider, id)).is_some_and(|r| r.pid == pid) {
         owned.remove(&key(provider, id));
-        unmark(provider, id);
     }
 }
 
-/// Let go of sessions idle past `IDLE` and not in a turn: closing stdin ends the process.
-fn reap(owned: &mut HashMap<String, Owned>) {
-    owned.retain(|k, run| {
-        let keep = run.last_used.elapsed() < IDLE || run.in_turn.load(Ordering::SeqCst);
-        if !keep && let Ok(mut keys) = super::KEYS.lock() {
-            keys.remove(k);
-        }
-        keep
-    });
+/// Whether the process may be let go now: no turn runs in it.
+fn idle(k: &str, run: &Owned) -> bool {
+    let busy = run_tracker()
+        .lock()
+        .map(|g| *g.running.get(k).unwrap_or(&false))
+        .unwrap_or(false);
+    !run.in_turn.load(Ordering::SeqCst) && !busy
+}
+
+/// Let go of one session: closing its stdin ends the process (its reader then
+/// records the exit).
+pub(super) fn release(owned: &mut HashMap<String, Owned>, k: &str) {
+    if owned.get(k).is_some_and(|run| idle(k, run)) {
+        owned.remove(k);
+    }
+}
+
+/// Let go of sessions idle past `limit` and not in a turn.
+pub(super) async fn sweep(limit: Duration) {
+    let mut owned = OWNED.lock().await;
+    let stale: Vec<String> = owned
+        .iter()
+        .filter(|(k, run)| run.last_used.elapsed() >= limit && idle(k, run))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in stale {
+        tracing::info!(key = %k, "letting go of an idle owned session");
+        owned.remove(&k);
+    }
 }
 
 /// Claude's stream-json control message that stops the running turn but keeps the
@@ -466,7 +518,7 @@ pub async fn stop(provider: ProviderKind, id: &str) -> bool {
         tokio::spawn(async move {
             tokio::time::sleep(INTERRUPT_GRACE).await;
             if in_turn.load(Ordering::SeqCst) {
-                let _ = crate::platform::terminate_pid(pid).await;
+                terminate(pid).await;
             } else if let Ok(mut g) = run_tracker().lock() {
                 // The turn ended by the interrupt: the next turn's errors count again.
                 g.cancelled.remove(&key(ProviderKind::Claude, &id));
@@ -474,23 +526,34 @@ pub async fn stop(provider: ProviderKind, id: &str) -> bool {
         });
         return true;
     }
-    let run = owned.remove(&key(provider, id));
-    unmark(provider, id);
-    if let Some(run) = run {
-        let _ = crate::platform::terminate_pid(run.pid).await;
+    if let Some(run) = owned.remove(&key(provider, id)) {
+        terminate(run.pid).await;
     }
     true
 }
 
-/// Ends every owned stream-json process (app shutdown).
-pub async fn stop_all() {
+/// App shutdown: interrupt running Claude turns and close every stdin, so each CLI
+/// ends on its own. Returns the pids to wait for.
+pub(super) async fn close_all() -> Vec<u32> {
     let runs: Vec<(String, Owned)> = OWNED.lock().await.drain().collect();
-    for (k, run) in runs {
-        if let Ok(mut keys) = super::KEYS.lock() {
-            keys.remove(&k);
+    let mut pids = Vec::new();
+    for (k, mut run) in runs {
+        if k.starts_with("claude:") && run.in_turn.load(Ordering::SeqCst) {
+            let _ = run.stdin.write_all(interrupt_line().as_bytes()).await;
+            let _ = run.stdin.flush().await;
         }
-        let _ = crate::platform::terminate_pid(run.pid).await;
+        pids.push(run.pid);
     }
+    // Unnamed agy conversations are held by their readers; they are in the registry.
+    for rec in registry::list() {
+        if rec.provider == ProviderKind::Antigravity
+            && rec.key.starts_with("antigravity:pending-")
+            && let Some(pid) = rec.pid
+        {
+            pids.push(pid);
+        }
+    }
+    pids
 }
 
 #[cfg(test)]

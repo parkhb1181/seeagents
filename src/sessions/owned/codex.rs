@@ -5,8 +5,9 @@
 //! Flow: `initialize` + `initialized` once; per thread `thread/resume` (or
 //! `thread/start` / `thread/fork`) once; then `turn/start` per message, or
 //! `turn/steer` while a turn runs so the message joins it. `turn/started` /
-//! `turn/completed` keep the busy flag; Stop is `turn/interrupt`. Threads idle for
-//! 30 minutes are let go (`thread/unsubscribe`) so Codex Desktop can write them again.
+//! `turn/completed` keep the busy flag; Stop is `turn/interrupt`. Threads idle past
+//! `sessions.ownedIdleMinutes` are let go (`thread/unsubscribe`) so Codex Desktop can
+//! write them again.
 //!
 //! Approvals are never granted from here: threads open with `approvalPolicy: never`
 //! as `codex exec` runs, and any request that still comes is declined with a note
@@ -17,7 +18,8 @@
 //! src/main/codex/structured/turns/codex-structured-turn-steer.ts,
 //! src/main/codex/app-server/shared-servers/codex-shared-server-lease-requests.ts.
 
-use super::{clear_error, live, mark, set_busy, set_error, unmark};
+use super::registry::{self, CODEX_SERVER, Record, Role};
+use super::{clear_error, key, live, set_busy, set_error, terminate};
 use crate::models::ProviderKind;
 use crate::sessions::{enriched_path, run_tracker};
 use serde_json::{Value, json};
@@ -32,7 +34,6 @@ const CODEX: ProviderKind = ProviderKind::Codex;
 /// Opening a thread loads its history and MCP servers: give it time.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-const IDLE: Duration = Duration::from_secs(30 * 60);
 
 /// Model, effort and service tier for a turn (already checked by `clean_choice`).
 #[derive(Debug, Default, Clone)]
@@ -66,6 +67,8 @@ struct State {
     pending: HashMap<u64, Waiter>,
     /// Threads the running server holds, with the turn in progress in each.
     threads: HashMap<String, Thread>,
+    /// Since when the running server holds no thread (the sweep ends it after a while).
+    empty_since: Option<Instant>,
 }
 
 static CONN: LazyLock<tokio::sync::Mutex<Option<Conn>>> =
@@ -277,6 +280,11 @@ fn steer_params(thread: &str, turn: &str, prompt: &str) -> Value {
 
 /// Start the shared app-server when it is not running.
 async fn ensure(bin: &Path) -> Result<(), String> {
+    // Room first, without the connection lock: letting go of a stream session never
+    // waits on it.
+    if CONN.lock().await.is_none() {
+        super::make_room(None).await?;
+    }
     let mut conn = CONN.lock().await;
     if conn.is_some() {
         return Ok(());
@@ -290,7 +298,9 @@ async fn ensure(bin: &Path) -> Result<(), String> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(false);
-    if let Some(home) = dirs::home_dir() {
+    let token = super::own(&mut cmd);
+    let home = dirs::home_dir();
+    if let Some(home) = &home {
         cmd.current_dir(home);
     }
     let mut child = cmd
@@ -303,8 +313,14 @@ async fn ensure(bin: &Path) -> Result<(), String> {
     let generation = {
         let mut st = state();
         st.generation += 1;
+        st.empty_since = Some(Instant::now());
         st.generation
     };
+    registry::put(
+        Record::new(CODEX, "app-server", Role::Server)
+            .with_process(pid, &token)
+            .with_cwd(home.as_deref()),
+    );
 
     // One writer, so requests and replies from any task never interleave.
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
@@ -328,7 +344,6 @@ async fn ensure(bin: &Path) -> Result<(), String> {
         });
     }
     tokio::spawn(read(generation, stdout, tx.clone(), child, tail));
-    tokio::spawn(reaper(generation));
 
     // Nothing else is sent before the handshake: the lock is held until it is done.
     let init = call(
@@ -345,10 +360,12 @@ async fn ensure(bin: &Path) -> Result<(), String> {
     .await;
     if let Err(e) = init {
         state().generation += 1;
-        let _ = crate::platform::terminate_pid(pid).await;
+        terminate(pid).await;
+        registry::exited(CODEX_SERVER, pid, Some(e.clone()));
         return Err(format!("codex app-server did not start: {e}"));
     }
     let _ = tx.send(notification_line("initialized"));
+    registry::set_busy(CODEX_SERVER, false);
     *conn = Some(Conn {
         tx,
         pid,
@@ -415,6 +432,7 @@ async fn read(
     mut child: tokio::process::Child,
     tail: std::sync::Arc<std::sync::Mutex<String>>,
 ) {
+    let pid = child.id();
     let mut lines = BufReader::new(stdout).lines();
     while let Ok(Some(raw)) = lines.next_line().await {
         match classify(&raw) {
@@ -456,6 +474,7 @@ async fn read(
                     if let Some(t) = state().threads.get_mut(&thread) {
                         t.turn = Some(turn);
                     }
+                    registry::touch(CODEX_SERVER);
                     set_busy(CODEX, &thread, true);
                 }
                 Some(TurnEvent::Completed { thread, error }) => {
@@ -467,7 +486,7 @@ async fn read(
                     live::apply(CODEX, &thread, live::Ev::End);
                     let cancelled = run_tracker()
                         .lock()
-                        .map(|mut g| g.cancelled.remove(&super::key(CODEX, &thread)))
+                        .map(|mut g| g.cancelled.remove(&key(CODEX, &thread)))
                         .ok()
                         .flatten()
                         .unwrap_or(false);
@@ -502,8 +521,8 @@ async fn read(
         }));
     }
     for t in threads {
-        unmark(CODEX, &t);
         set_busy(CODEX, &t, false);
+        registry::remove(&key(CODEX, &t));
         live::ended(CODEX, &t);
     }
     let mut conn = CONN.lock().await;
@@ -511,59 +530,74 @@ async fn read(
         *conn = None;
     }
     drop(conn);
-    let _ = child.wait().await;
+    let status = child.wait().await;
+    if let Some(pid) = pid {
+        let failed = status.is_ok_and(|s| !s.success()) && !reason.is_empty();
+        registry::exited(CODEX_SERVER, pid, failed.then_some(reason));
+    }
 }
 
-/// Lets go of threads idle past `IDLE`, and of the server once it holds none.
-async fn reaper(generation: u64) {
-    let mut empty_since = Instant::now();
-    loop {
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        let (idle, empty) = {
-            let mut st = state();
-            if st.generation != generation {
-                return;
-            }
-            let idle: Vec<String> = st
-                .threads
-                .iter()
-                .filter(|(_, t)| t.turn.is_none() && t.last_used.elapsed() >= IDLE)
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in &idle {
-                st.threads.remove(k);
-            }
-            (idle, st.threads.is_empty())
-        };
-        for t in idle {
-            unmark(CODEX, &t);
-            let _ = request(
-                "thread/unsubscribe",
-                json!({ "threadId": t }),
-                None,
-                REQUEST_TIMEOUT,
-            )
-            .await;
+/// Lets go of threads idle past `limit` (no turn running), and of the server once it
+/// has held none for that long.
+pub(super) async fn sweep(limit: Duration) {
+    let (idle, stop_server) = {
+        let mut st = state();
+        let idle: Vec<String> = st
+            .threads
+            .iter()
+            .filter(|(_, t)| t.turn.is_none() && t.last_used.elapsed() >= limit)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &idle {
+            st.threads.remove(k);
         }
-        if !empty {
-            empty_since = Instant::now();
-        } else if empty_since.elapsed() >= IDLE {
-            shutdown().await;
-            return;
+        if !st.threads.is_empty() {
+            st.empty_since = None;
+        } else if st.empty_since.is_none() {
+            st.empty_since = Some(Instant::now());
         }
+        let stop = st.empty_since.is_some_and(|t| t.elapsed() >= limit);
+        (idle, stop)
+    };
+    for t in idle {
+        tracing::info!(thread = %t, "letting go of an idle codex thread");
+        registry::remove(&key(CODEX, &t));
+        let _ = request(
+            "thread/unsubscribe",
+            json!({ "threadId": t }),
+            None,
+            REQUEST_TIMEOUT,
+        )
+        .await;
+    }
+    if stop_server && CONN.lock().await.is_some() {
+        tracing::info!("letting go of the idle codex app-server");
+        shutdown().await;
     }
 }
 
 fn hold(thread: &str) {
-    state()
-        .threads
-        .entry(thread.to_owned())
-        .or_insert(Thread {
-            turn: None,
-            last_used: Instant::now(),
-        })
-        .last_used = Instant::now();
-    mark(CODEX, thread);
+    {
+        let mut st = state();
+        st.threads
+            .entry(thread.to_owned())
+            .or_insert(Thread {
+                turn: None,
+                last_used: Instant::now(),
+            })
+            .last_used = Instant::now();
+        st.empty_since = None;
+    }
+    match registry::get(&key(CODEX, thread)) {
+        Some(r) if r.state.live() => registry::touch(&r.key),
+        _ => {
+            let mut rec = Record::new(CODEX, thread, Role::Thread);
+            rec.host = Some(CODEX_SERVER.to_owned());
+            rec.state = registry::State::Idle;
+            registry::put(rec);
+        }
+    }
+    registry::touch(CODEX_SERVER);
 }
 
 fn holds(thread: &str) -> bool {
@@ -698,7 +732,7 @@ pub async fn stop(thread: &str) -> bool {
         return false;
     };
     if let Ok(mut g) = run_tracker().lock() {
-        g.cancelled.insert(super::key(CODEX, thread), true);
+        g.cancelled.insert(key(CODEX, thread), true);
     }
     set_busy(CODEX, thread, false);
     request(
@@ -711,22 +745,32 @@ pub async fn stop(thread: &str) -> bool {
     .is_ok()
 }
 
-/// End the shared server (app shutdown, or nothing held for a long while).
+/// End the shared server (cap, or nothing held for a long while).
 pub async fn shutdown() {
+    close().await;
+}
+
+/// Forget the shared server and its threads and SIGTERM it (the app-server's own
+/// way to stop). Returns its pid to wait for.
+pub(super) async fn close() -> Option<u32> {
     let conn = CONN.lock().await.take();
     let threads: Vec<String> = {
         let mut st = state();
         st.generation += 1;
         st.pending.clear();
+        st.empty_since = None;
         st.threads.drain().map(|(k, _)| k).collect()
     };
     for t in threads {
-        unmark(CODEX, &t);
         set_busy(CODEX, &t, false);
+        registry::remove(&key(CODEX, &t));
     }
-    if let Some(c) = conn {
-        let _ = crate::platform::terminate_pid(c.pid).await;
-    }
+    registry::remove_threads_of(CODEX_SERVER);
+    let c = conn?;
+    let pid = c.pid;
+    let _ = tokio::task::spawn_blocking(move || registry::signal(pid, cfg!(unix), "TERM")).await;
+    registry::exited(CODEX_SERVER, pid, None);
+    Some(pid)
 }
 
 #[cfg(test)]

@@ -80,8 +80,14 @@ static AUTH_SCHEME: LazyLock<Regex> = LazyLock::new(|| {
         r"(?P<val>[A-Za-z0-9._~+/=-]+)",
     ))
 });
-static COOKIE: LazyLock<Regex> =
-    LazyLock::new(|| build(r"(?i)\b(?P<pre>(?:set-)?cookie[ \t]*:[ \t]*)(?P<val>[^\r\n]+)"));
+/// `Cookie: a=b` in a header dump, and `"Cookie": "a=b"` in a JSON header object
+/// (a quoted value ends at its closing quote so the next header survives).
+static COOKIE: LazyLock<Regex> = LazyLock::new(|| {
+    build(concat!(
+        r#"(?i)\b(?P<pre>(?:set-)?cookie["']?[ \t]*:[ \t]*)"#,
+        r#"(?P<val>"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\r\n]+)"#,
+    ))
+});
 static KNOWN_TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     build(concat!(
         r"\b(?:sk-[A-Za-z0-9_-]{16,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}",
@@ -375,7 +381,12 @@ fn redact_with(text: &str, preserve_lines: bool) -> String {
             .then(|| format!("{header}{} {MASK}", group(c, "scheme")))
     });
     text = sub(&COOKIE, &text, preserve_lines, |c, _| {
-        (!is_placeholder(group(c, "val"))).then(|| format!("{}{MASK}", group(c, "pre")))
+        let value = group(c, "val");
+        let (quote, bare) = match strip_quotes(value) {
+            Some(inner) => (&value[..1], inner),
+            None => ("", value),
+        };
+        (!is_placeholder(bare)).then(|| format!("{}{quote}{MASK}{quote}", group(c, "pre")))
     });
     text = sub(&KNOWN_TOKENS, &text, preserve_lines, |_, _| {
         Some(MASK.to_owned())
@@ -523,6 +534,17 @@ mod tests {
             assert!(result.contains(MASK), "{secret} -> {result}");
         }
         assert!(!redact_always(jwt).contains("eyJ"));
+        // A JSON header object: the quote after the key used to stop the match,
+        // and a lowercase hex session id is not caught by any other rule.
+        assert_eq!(
+            redact_always(r#"{"Cookie": "sid=0123456789abcdef0123", "Accept": "*/*"}"#),
+            r#"{"Cookie": "[REDACTED]", "Accept": "*/*"}"#
+        );
+        assert_eq!(
+            redact_always(r#"{'set-cookie':'sid=0123456789abcdef; Path=/'}"#),
+            r#"{'set-cookie':'[REDACTED]'}"#
+        );
+        assert_eq!(redact_always(r#""Cookie": """#), r#""Cookie": """#);
         assert_eq!(
             redact_always("Authorization: Basic c3ludGhldGljOnZhbHVl"),
             "Authorization: Basic [REDACTED]"

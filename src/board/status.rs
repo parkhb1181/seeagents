@@ -236,6 +236,21 @@ pub(crate) fn is_local_echo(record: &Value, message: &Value) -> bool {
     .any(|p| t.starts_with(p))
 }
 
+/// A Codex user-role record may contain only injected context. Only a human
+/// text or image prompt starts a new turn when the usual start marker is missing.
+fn codex_user_prompt(content: Option<&Value>) -> bool {
+    let visible = |s: &str| crate::sessions::visible_user_text(s).is_some();
+    match content {
+        Some(Value::String(s)) => visible(s),
+        Some(Value::Array(blocks)) => blocks.iter().any(|block| match str_of(block, "type") {
+            "input_image" => true,
+            "text" | "input_text" => visible(str_of(block, "text")),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
 /// Single pass over the tail records: final answer, outstanding tool calls, runtime errors.
 pub fn tail_state(items: &[(u64, Value)]) -> TailState {
     let mut final_response = false;
@@ -331,7 +346,13 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
                             .is_empty();
                     ended_with_error = false;
                 } else if role == "user" {
+                    if !codex_user_prompt(payload.get("content")) {
+                        continue;
+                    }
                     final_response = false;
+                    ended_with_error = false;
+                    outstanding.clear();
+                    approval = None;
                 } else if matches!(
                     kind,
                     "function_call"
@@ -1250,6 +1271,75 @@ mod tests {
             classify_native(600.0, Writer::Absent, &tail),
             Status::Failed
         );
+    }
+
+    #[test]
+    fn status_changes_only_when_a_growing_file_completes_the_new_prompt() {
+        use super::super::transcript::bounded_records;
+        use std::io::{BufWriter, Write};
+
+        let path = std::env::temp_dir().join(format!("seeagents-status-{}", uuid::Uuid::new_v4()));
+        let mut writer = BufWriter::new(std::fs::File::create_new(&path).unwrap());
+        let state = || tail_state(&bounded_records(&path).unwrap());
+        assert_eq!(state(), TailState::default());
+
+        for _ in 0..12_000 {
+            writer.write_all(b"{\"type\":\"metadata\"}\n").unwrap();
+        }
+        writeln!(
+            writer,
+            r#"{{"type":"metadata","blob":"{}"}}"#,
+            "x".repeat(3 * 1024 * 1024)
+        )
+        .unwrap();
+        writer.write_all(b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"error\",\"message\":\"Usage limit reached\"}}\n").unwrap();
+        // The usual turn-start marker is damaged. The next readable user prompt
+        // is sufficient evidence that the previous error no longer ends the log.
+        writer
+            .write_all(b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}\n")
+            .unwrap();
+        writer.write_all(b"{\"text\":\"\xff\"}\n").unwrap();
+        let prompt = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"재시도"}]}}"#;
+        let split = prompt.find('재').unwrap() + 1;
+        writer.write_all(&prompt.as_bytes()[..split]).unwrap();
+        writer.flush().unwrap();
+        let failed = state();
+        assert_eq!(failed.limit, Some(None));
+        assert_eq!(
+            classify_native(600.0, Writer::Alive, &failed),
+            Status::Failed
+        );
+
+        writer.write_all(&prompt.as_bytes()[split..]).unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(state(), TailState::default());
+        assert_eq!(
+            classify_native(600.0, Writer::Alive, &state()),
+            Status::Running
+        );
+        drop(writer);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn new_codex_prompt_drops_pending_calls_even_if_turn_start_is_missing() {
+        let waiting = json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"old"}});
+        let approval = json!({"type":"event_msg","payload":{"type":"exec_approval_request"}});
+        let user = json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"try again"}]}});
+        let mut rows = items(vec![waiting, approval]);
+        assert_eq!(
+            classify_native(600.0, Writer::Alive, &tail_state(&rows)),
+            Status::Needs
+        );
+        let before_context = tail_state(&rows);
+        let mut context = user.clone();
+        context["payload"]["content"][0]["text"] =
+            json!("<environment_context>workspace</environment_context>");
+        rows.push((2, context));
+        assert_eq!(tail_state(&rows), before_context);
+        rows.push((3, user));
+        assert_eq!(tail_state(&rows), TailState::default());
     }
 
     #[test]

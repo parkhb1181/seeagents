@@ -584,17 +584,16 @@ fn first_request(path: &Path, kind: LogKind) -> FirstRequest {
         let mut consumed: u64 = 0;
         let mut line = Vec::new();
         while consumed < 16 * 1024 * 1024 {
-            line.clear();
-            let Ok(read) = reader.read_until(b'\n', &mut line) else {
-                break;
+            // Records over 1 MiB are stepped over without being buffered.
+            let read = match transcript::read_line_capped(&mut reader, &mut line, 1024 * 1024) {
+                Ok(Some(transcript::CappedLine::Complete(read))) => read,
+                Ok(Some(transcript::CappedLine::Oversized(read))) => {
+                    consumed += read as u64;
+                    continue;
+                }
+                _ => break,
             };
-            if read == 0 || line.last() != Some(&b'\n') {
-                break;
-            }
             consumed += read as u64;
-            if read > 1024 * 1024 {
-                continue;
-            }
             let Ok(record) = serde_json::from_slice::<Value>(&line) else {
                 continue;
             };
@@ -1225,6 +1224,9 @@ pub fn clear_caches() {
     if let Ok(mut guard) = title_cache().lock() {
         guard.clear();
     }
+    if let Ok(mut guard) = event_pages().lock() {
+        guard.clear();
+    }
     subagents::clear_cache();
     history::clear_cache();
     antigravity::clear_cache();
@@ -1574,10 +1576,13 @@ pub fn session_events_from(
     let (provider, path) = (name, cached_session_path(roots, name, session_id)?);
     let limit = limit.clamp(1, EVENT_LIMIT);
     let (events, has_older) = read_events_before(&path, true, limit, before).ok()?;
+    let end = std::fs::metadata(&path)
+        .map_or(0, |m| m.len())
+        .min(before.unwrap_or(u64::MAX));
     Some(SessionEvents {
         provider,
         session_id: session_id.to_owned(),
-        next_before: events.first().map(|e| e.offset).filter(|_| has_older),
+        next_before: transcript::page_cursor(&events, has_older, end),
         events,
         has_older,
     })
@@ -1609,6 +1614,14 @@ fn cached_session_path(roots: &Roots, provider: &str, session_id: &str) -> Optio
     Some(path)
 }
 
+type EventPageKey = (String, String, Option<u64>, usize, bool);
+type EventPage = (u64, Option<SystemTime>, String, std::sync::Arc<Vec<u8>>);
+
+fn event_pages() -> &'static Mutex<HashMap<EventPageKey, EventPage>> {
+    static PAGES: OnceLock<Mutex<HashMap<EventPageKey, EventPage>>> = OnceLock::new();
+    PAGES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// A page of events as JSON, and its ETag. Cached on the transcript's size and
 /// modification time: an unchanged file is answered without reading it again.
 pub fn session_events_json(
@@ -1617,16 +1630,22 @@ pub fn session_events_json(
     before: Option<u64>,
     limit: usize,
 ) -> Option<(String, std::sync::Arc<Vec<u8>>)> {
-    type Entry = (u64, Option<SystemTime>, String, std::sync::Arc<Vec<u8>>);
-    type PageKey = (String, String, Option<u64>, usize);
-    static PAGES: OnceLock<Mutex<HashMap<PageKey, Entry>>> = OnceLock::new();
-    let pages = PAGES.get_or_init(|| Mutex::new(HashMap::new()));
+    let pages = event_pages();
     let settings = crate::settings::current();
     let roots = Roots::from_settings(&settings);
     let path = cached_session_path(&roots, provider, session_id)?;
     let meta = std::fs::metadata(&path).ok()?;
     let (len, modified) = (meta.len(), meta.modified().ok());
-    let key = (provider.to_owned(), session_id.to_owned(), before, limit);
+    // The body is redacted text: a page built with redaction off must never be
+    // served (or confirmed by a 304) once it is on, even if the log is unchanged.
+    let redacted = redact::is_enabled();
+    let key = (
+        provider.to_owned(),
+        session_id.to_owned(),
+        before,
+        limit,
+        redacted,
+    );
     if let Some((l, m, etag, body)) = pages.lock().ok().and_then(|p| p.get(&key).cloned())
         && l == len
         && m == modified
@@ -1638,7 +1657,11 @@ pub fn session_events_json(
     let stamp = modified
         .and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
-    let etag = format!("\"{len:x}-{stamp:x}-{}\"", before.unwrap_or(u64::MAX));
+    let etag = format!(
+        "\"{len:x}-{stamp:x}-{}-{}\"",
+        before.unwrap_or(u64::MAX),
+        if redacted { "r" } else { "p" }
+    );
     if let Ok(mut p) = pages.lock() {
         if p.len() > 64 {
             p.clear();

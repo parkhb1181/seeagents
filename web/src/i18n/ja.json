@@ -50,18 +50,22 @@
     "markRead": "既読にする",
     "rename": "名前を変更",
     "renameLabel": "セッション名",
-    "archive": "アーカイブ",
-    "unarchive": "アーカイブを解除",
-    "archived": "アーカイブ済み",
+    "archive": "非表示にする",
+    "unarchive": "再表示",
+    "archived": "非表示のセッション",
     "trash": "ゴミ箱に移動",
     "trashTitle": "このセッションをゴミ箱に移動しますか？",
     "trashBody": "「{title}」の記録ファイルをゴミ箱に移動します。ゴミ箱から復元できます。",
     "trashConfirm": "ゴミ箱に移動",
     "agent": "エージェント",
-    "moreAgents": "ほか {n} 件のエージェント",
     "openWindow": "新しいウィンドウで開く",
     "splitBelow": "{title} — 下に分割して開く",
-    "moreAgents_one": "ほか 1 件のエージェント"
+    "showHidden": "非表示のセッション {n} 件を表示",
+    "showHidden_one": "非表示のセッション 1 件を表示",
+    "hideHidden": "非表示のセッションを隠す",
+    "pinDrop": "ここにドロップして固定",
+    "searchAll": "会話の内容から「{q}」を検索",
+    "subToggle": "{title} のサブエージェント"
   },
   "pane": {
     "label": "ペイン {n}",
@@ -134,7 +138,9 @@
     "done": "完了 {n}",
     "allDone": "すべて完了",
     "collapse": "折りたたむ",
-    "expand": "展開"
+    "expand": "展開",
+    "waiting": "待機 {n}",
+    "failed": "失敗 {n}"
   },
   "composer": {
     "label": "{title} への入力",

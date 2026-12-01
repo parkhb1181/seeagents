@@ -160,7 +160,12 @@ export function AppProviders({ children }: { children: ReactNode }) {
     pending.current = null;
     saving.current = true;
     let flushRemaining = true;
-    api.patchSettings(body).then(
+    // The backend replaces `sessionMeta` as a whole: send the stored map with only
+    // this window's changes merged in.
+    const send = body.sessionMeta
+      ? api.getSettings().then((latest) => api.patchSettings({ ...body, sessionMeta: deepMerge(latest.sessionMeta ?? {}, body.sessionMeta) }))
+      : api.patchSettings(body);
+    send.then(
       (saved) => {
         confirmed.current = deepMerge(DEFAULT_SETTINGS, saved);
         setSaveError(null);
@@ -253,12 +258,8 @@ export function useSessionMeta() {
   useEffect(() => {
     if (loaded && !baseline) patch({ seenBaseline: new Date().toISOString() });
   }, [loaded, baseline, patch]);
-  const update = useCallback(
-    (key: string, change: SessionMeta) => {
-      const current = settings.sessionMeta ?? {};
-      patch({ sessionMeta: { ...current, [key]: { ...current[key], ...change } } });
-    },
-    [settings.sessionMeta, patch],
-  );
+  // Only the change is queued; the save merges it into the stored map (see `flush`),
+  // so another window's choices are not overwritten with this window's old copy.
+  const update = useCallback((key: string, change: SessionMeta) => patch({ sessionMeta: { [key]: change } }), [patch]);
   return { meta, update, baseline };
 }

@@ -223,6 +223,19 @@ SubagentDetail {
 spot `Task` / `Agent` delegations). `truncated: true` means `text` was cut at 65,536 characters.
 For `diff`, `file` is the path (Claude edits) or empty with an `apply_patch` body in `text`.
 
+### `GET /api/sessions/{provider}/{id}/live`
+Server-Sent Events for a session SeeAgents runs itself (`managed: true`): the reply as it is
+written, before the transcript file has it. Needs the token like every route (read it with
+`fetch`, not `EventSource`); not offered to paired phones. The current snapshot comes at once,
+then one per change (at most ~20 a second); a session that is not owned just stays empty.
+
+```
+data: { version, running, user: { text, at } | null, text, done, segment }
+```
+`text` is the reply message streaming now (Claude text block, Codex agent message, Antigravity
+answer step); a new message bumps `segment` and starts `text` over. `done`: the turn ended and
+`text` is its last message. `user`: the last message SeeAgents sent (`at` in Unix ms).
+
 ### `POST /api/sessions/focus`
 Body `{ "provider": "claude" | "codex" | "antigravity", "id": "<session id>" }` →
 `{ "ok": bool, "method": "window" | "flash" | "deeplink" | "app" | "none", "reason"?: string }`

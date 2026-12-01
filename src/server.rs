@@ -331,7 +331,10 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         .filter(|dir| dir.is_dir())
         .or_else(resolve_web_dist);
     let serves_ui = static_dir.is_some();
-    let app = build_router(Arc::clone(&state), static_dir.clone());
+    // Ends the live feeds on shutdown: graceful shutdown waits for open streams.
+    let (closing_tx, closing_rx) = tokio::sync::watch::channel(false);
+    let app = build_router(Arc::clone(&state), static_dir.clone())
+        .layer(axum::Extension(Closing(closing_rx)));
     // Phone requests are checked against an allow-list, then served by this same router.
     state.remote.attach(app.clone(), port, static_dir);
 
@@ -340,6 +343,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         let served = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.await;
+                let _ = closing_tx.send(true);
             })
             .await;
         if let Err(error) = served {
@@ -574,6 +578,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
             get(get_subagent_events),
         )
         .route("/sessions/{provider}/{id}/events", get(get_session_events))
+        .route("/sessions/{provider}/{id}/live", get(get_session_live))
         .route("/sessions/{provider}/{id}/diff", get(get_session_diff))
         .route("/sessions/{provider}/{id}/git", get(get_session_git))
         .route(
@@ -2516,6 +2521,50 @@ async fn get_session_diff(
     }
 }
 
+/// Set when the server shuts down.
+#[derive(Clone)]
+struct Closing(tokio::sync::watch::Receiver<bool>);
+
+/// `GET /api/sessions/{provider}/{id}/live`: Server-Sent Events, one `live::Snapshot`
+/// JSON per change of an owned session (the current one first), at most ~20 a second.
+/// Not a session of ours: the snapshot just stays empty, so the pane can keep waiting.
+async fn get_session_live(
+    axum::Extension(Closing(closing)): axum::Extension<Closing>,
+    Path((provider, id)): Path<(String, String)>,
+) -> axum::response::Response {
+    use crate::sessions::owned::live;
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    let Some(provider) = parse_provider(&provider) else {
+        return error_json(StatusCode::NOT_FOUND, "not_found", "No such provider.");
+    };
+    if !sessions::is_session_id(&id) {
+        return error_json(StatusCode::BAD_REQUEST, "bad_id", "Invalid session id.");
+    }
+    let rx = live::subscribe(provider, &id);
+    let stream = futures_util::stream::unfold(
+        (rx, closing, true),
+        |(mut rx, mut closing, first)| async move {
+            if !first {
+                tokio::select! {
+                    changed = rx.changed() => changed.ok()?,
+                    _ = closing.wait_for(|c| *c) => return None,
+                }
+                // Coalesce a burst of deltas into one frame.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let snap = rx.borrow_and_update().clone();
+            let event = Event::default().json_data(&snap).unwrap_or_default();
+            Some((
+                Ok::<_, std::convert::Infallible>(event),
+                (rx, closing, false),
+            ))
+        },
+    );
+    Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
 async fn get_session_events(
     Path((provider, id)): Path<(String, String)>,
     Query(q): Query<EventsQuery>,
@@ -2678,6 +2727,63 @@ mod tests {
         let again = run(quiet(&dir)).await.unwrap();
         assert_eq!(again.api_token(), token);
         again.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn live_feed_streams_snapshots_with_the_token_only() {
+        use crate::sessions::owned::live;
+        let (server, dir) = start("live").await;
+        let url = server.url();
+        let id = "0f0e0d0c-0b0a-4909-8807-060504030201";
+        let path = format!("{url}/api/sessions/claude/{id}/live");
+        assert_eq!(http().get(&path).send().await.unwrap().status(), 401);
+        let mut resp = authed(&server).get(&path).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert!(
+            resp.headers()["content-type"]
+                .to_str()
+                .unwrap()
+                .starts_with("text/event-stream")
+        );
+        let mut read = String::new();
+        let mut next_frame = async || -> Value {
+            loop {
+                if let Some(end) = read.find("\n\n") {
+                    let frame: String = read.drain(..end + 2).collect();
+                    if let Some(data) = frame.lines().find_map(|l| l.strip_prefix("data:")) {
+                        return serde_json::from_str(data.trim()).unwrap();
+                    }
+                    continue;
+                }
+                let chunk = tokio::time::timeout(Duration::from_secs(5), resp.chunk())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                read.push_str(&String::from_utf8_lossy(&chunk));
+            }
+        };
+        // The current (empty) snapshot comes at once, then each change.
+        let first = next_frame().await;
+        assert_eq!(first["text"], "");
+        live::sent(ProviderKind::Claude, id, "hi");
+        live::apply(
+            ProviderKind::Claude,
+            id,
+            live::Ev::Append {
+                seg: None,
+                text: "hello".into(),
+            },
+        );
+        let next = next_frame().await;
+        assert_eq!(next["user"]["text"], "hi");
+        assert_eq!(next["text"], "hello");
+        assert_eq!(next["running"], true);
+        // An open feed does not hold up shutdown.
+        let started = std::time::Instant::now();
+        server.shutdown().await;
+        assert!(started.elapsed() < Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(dir);
     }
 

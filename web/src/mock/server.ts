@@ -1,7 +1,8 @@
 // In-browser stand-in for the backend, used only in mock mode (loaded lazily, never in a normal build path).
 import { ApiError } from '../api';
 import { deepMerge } from '../lib/poll';
-import type { DeepPartial, OAuthSessionView, PairingOffer, ProviderKind, PublicAccount, RemoteStatus, Settings } from '../types';
+import type { LiveSnapshot } from '../lib/live';
+import type { ChatEvent, DeepPartial, OAuthSessionView, PairingOffer, ProviderKind, PublicAccount, RemoteStatus, Settings } from '../types';
 import {
   DEFAULT_SETTINGS,
   META,
@@ -46,6 +47,44 @@ function mockRemote(method: string, seg: string[], body?: unknown): unknown {
 }
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// Mock live view: a send streams a canned reply in uneven bursts, and the transcript
+// picks up the message and the reply a little later, like a real session file.
+const extra = new Map<string, ChatEvent[]>();
+const turns = new Map<string, { prompt: string; at: number }>();
+const REPLY =
+  'Sure — here is the plan.\n\n1. Read the transcript poller and find where it waits.\n2. Stream the reply while it is written, so nothing jumps.\n\n```ts\nconst live = useLiveFeed(ref, enabled);\n```\n\nThat keeps the view **smooth** while the file catches up.';
+
+function appendExtra(key: string, kind: string, text: string) {
+  const list = extra.get(key) ?? [];
+  list.push({ offset: 1_000_000 + list.length, index: 0, kind, text, file: '', failed: false, timestamp: new Date().toISOString() });
+  extra.set(key, list);
+}
+
+export async function mockLive(provider: string, id: string, onSnap: (s: LiveSnapshot) => void, signal: AbortSignal): Promise<void> {
+  const key = `${provider}:${id}`;
+  let version = 0;
+  let seen = 0;
+  const snap = (p: Partial<LiveSnapshot>) => onSnap({ version: ++version, running: false, user: null, text: '', done: false, segment: 0, ...p });
+  snap({});
+  while (!signal.aborted) {
+    await delay(200);
+    const turn = turns.get(key);
+    if (!turn || turn.at === seen) continue;
+    seen = turn.at;
+    const user = { text: turn.prompt, at: turn.at };
+    setTimeout(() => appendExtra(key, 'user', turn.prompt), 900);
+    await delay(700);
+    let i = 0;
+    while (i < REPLY.length && !signal.aborted) {
+      i = Math.min(REPLY.length, i + 4 + Math.floor(Math.random() * 40));
+      snap({ running: true, user, text: REPLY.slice(0, i), segment: 1 });
+      await delay(80 + Math.random() * 260);
+    }
+    snap({ running: false, user, text: REPLY, done: true, segment: 1 });
+    setTimeout(() => appendExtra(key, 'assistant', REPLY), 1200);
+  }
+}
 const notFound = () => new ApiError(404, 'not found');
 
 export async function mockRequest(method: string, fullPath: string, body: unknown): Promise<unknown> {
@@ -223,6 +262,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
       if (!m) throw notFound();
       const running = m.session.status === 'running';
       m.session.managed = true;
+      turns.set(`${m.session.provider}:${m.session.id}`, { prompt: String(data.prompt), at: Date.now() });
       return { ok: true, mode: running ? 'native_cli_queued' : 'native_cli', target: 'mock', auto_sent: true, hint: null };
     }
     if (seg[1] === 'stop') return { ok: true, stopped: true };
@@ -242,7 +282,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
       };
     }
     if (seg[3] === 'events') {
-      const all = sessionEvents(m);
+      const all = [...sessionEvents(m), ...(extra.get(`${m.session.provider}:${m.session.id}`) ?? [])];
       const limit = Number(q.get('limit') ?? 400);
       const before = q.get('before');
       const visible = before === null ? all : all.filter((e) => e.offset < Number(before));

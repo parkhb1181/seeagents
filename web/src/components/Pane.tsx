@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import { ArrowUp, ChevronDown, FileDiff, GitCompare, ImagePlus, Plus, Terminal as TerminalSquare, Square, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
@@ -17,6 +17,8 @@ import type { BoardSession, ModelsResp, QuotaWindow, PaneRef, ShellResp, SlashCo
 import { Menu } from './Menu';
 import { SubagentDock } from './Subagents';
 import { Transcript, useSessionEvents } from './Transcript';
+import { addPending, reconcilePending, type Pending } from '../lib/live';
+import { useLiveFeed, useLiveReply } from '../lib/useLive';
 import { RichText, StateCard, StatusDot } from './ui';
 
 export interface PaneAccount {
@@ -79,6 +81,16 @@ export function DropTarget({
 const sentFromHere = new Set<string>();
 
 type Notice = { tone: 'ok' | 'error'; text: string } | null;
+
+/** Messages shown in the transcript from the moment Enter is pressed. */
+interface Outbox {
+  /** Show `text` as being sent; returns its id. */
+  add: (text: string) => number;
+  /** It went through, to session `key` (a new branch has its own). */
+  sent: (id: number, key: string) => void;
+  /** It did not: keep it on screen, marked, with `retry` behind the Retry button. */
+  failed: (id: number, msg: string, retry: () => void) => void;
+}
 
 function useFocusWindow(session: BoardSession, setNotice: (n: Notice) => void) {
   const { t } = useT();
@@ -146,7 +158,7 @@ function Composer({
   account,
   activeRun,
   title,
-  onSent,
+  outbox,
   onSwitch,
   insert,
 }: {
@@ -154,7 +166,7 @@ function Composer({
   account: PaneAccount | null;
   activeRun: boolean;
   title: string;
-  onSent: () => void;
+  outbox: Outbox;
   /** Show another session in this pane (a conversation brought over as a new branch). */
   onSwitch: (ref: PaneRef) => void;
   /** Text handed in from elsewhere in the pane (review notes); `seq` changes each time. */
@@ -276,42 +288,55 @@ function Composer({
       if (command) runShell(command);
       return;
     }
-    setBusy(true);
+    const payload = {
+      provider: session.provider,
+      session_id: session.id,
+      cwd: session.cwd,
+      prompt: withContext(raw),
+      ...choice,
+      ...(forkNext || takeOver ? { fork: true } : live ? { route: 'live' as const } : {}),
+    };
+    // On screen at once; the composer is free for the next message.
+    const pendingId = outbox.add(raw || payload.prompt);
+    setText('');
+    setRuns([]);
+    setImages([]);
+    setForkNext(false);
     setNotice(null);
-    api
-      .sendPrompt({
-        provider: session.provider,
-        session_id: session.id,
-        cwd: session.cwd,
-        prompt: withContext(raw),
-        ...choice,
-        ...(forkNext || takeOver ? { fork: true } : live ? { route: 'live' as const } : {}),
-      })
-      .then((r) => {
-        if (!live) sentFromHere.add(key);
-        if (r.session_id && r.session_id !== session.id) {
-          // Brought over as a new branch: follow it in this pane.
-          sentFromHere.add(`${session.provider}:${r.session_id}`);
-          onSwitch({ provider: session.provider, id: r.session_id });
-        }
-        setText('');
-        setRuns([]);
-        setImages([]);
-        setForkNext(false);
-        const done =
-          r.session_id && r.session_id !== session.id
-            ? t('composer.broughtOver')
-            : r.mode === 'live_queued'
-            ? t('composer.liveQueued')
-            : r.mode === 'live_pasted'
-              ? t('composer.livePasted', { app })
-              : r.mode === 'native_cli_queued'
-                ? t('composer.queued')
-                : t('composer.sent');
-        setNotice({ tone: 'ok', text: done });
-        onSent();
-      }, fail)
-      .finally(() => setBusy(false));
+    const deliver = () => {
+      setBusy(true);
+      api
+        .sendPrompt(payload)
+        .then((r) => {
+          if (!live) sentFromHere.add(key);
+          let to = key;
+          if (r.session_id && r.session_id !== session.id) {
+            // Brought over as a new branch: follow it in this pane.
+            to = `${session.provider}:${r.session_id}`;
+            sentFromHere.add(to);
+            onSwitch({ provider: session.provider, id: r.session_id });
+          }
+          outbox.sent(pendingId, to);
+          const done =
+            r.session_id && r.session_id !== session.id
+              ? t('composer.broughtOver')
+              : r.mode === 'live_queued'
+              ? t('composer.liveQueued')
+              : r.mode === 'live_pasted'
+                ? t('composer.livePasted', { app })
+                : r.mode === 'native_cli_queued'
+                  ? t('composer.queued')
+                  : null;
+          // The message in the transcript says it was sent; only other routes get a note.
+          if (done) setNotice({ tone: 'ok', text: done });
+        })
+        .catch((e: unknown) => {
+          fail(e);
+          outbox.failed(pendingId, e instanceof Error ? e.message : String(e), deliver);
+        })
+        .finally(() => setBusy(false));
+    };
+    deliver();
   };
 
   const startNew = () => {
@@ -632,7 +657,58 @@ export function Pane({
   const [terminal, setTerminal] = useState(false);
   const [insert, setInsert] = useState<{ text: string; seq: number } | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
-  const state = useSessionEvents(paneRef, focused, Boolean(session));
+  const here = sessionKey(paneRef);
+  const [pending, setPending] = useState<Pending[]>([]);
+  const retries = useRef(new Map<number, () => void>());
+  const pendingHere = useMemo(() => pending.filter((p) => p.key === here), [pending, here]);
+  // Owned sessions stream their reply; a message just sent from here may start one.
+  const snap = useLiveFeed(
+    paneRef.provider,
+    paneRef.id,
+    Boolean(session) && (Boolean(session?.managed) || pendingHere.length > 0 || sentFromHere.has(here)),
+  );
+  const state = useSessionEvents(paneRef, focused, Boolean(session), session?.status === 'running' || Boolean(snap?.running));
+  const reply = useLiveReply(snap, state.refresh);
+  const userTexts = useMemo(() => state.events.filter((e) => e.kind === 'user').map((e) => e.text), [state.events]);
+  const userTextsRef = useRef(userTexts);
+  userTextsRef.current = userTexts;
+  useEffect(() => setPending((l) => reconcilePending(l, here, userTexts, Date.now())), [userTexts, here]);
+  const waiting = pendingHere.some((p) => p.state === 'sent');
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setInterval(() => setPending((l) => reconcilePending(l, here, userTextsRef.current, Date.now())), 10_000);
+    return () => clearInterval(timer);
+  }, [waiting, here]);
+  const seq = useRef(0);
+  const outbox = useMemo<Outbox>(
+    () => ({
+      add: (text) => {
+        const id = ++seq.current;
+        setPending((l) => addPending(l, { id, key: here, text, at: Date.now(), state: 'sending' }, userTextsRef.current));
+        return id;
+      },
+      sent: (id, key) => {
+        retries.current.delete(id);
+        setPending((l) => l.map((p) => (p.id === id ? { ...p, key, state: 'sent', error: undefined } : p)));
+        state.refresh();
+      },
+      failed: (id, msg, retry) => {
+        retries.current.set(id, retry);
+        setPending((l) => l.map((p) => (p.id === id ? { ...p, state: 'failed', error: msg } : p)));
+      },
+    }),
+    [here, state.refresh],
+  );
+  const retry = useCallback((id: number) => {
+    const again = retries.current.get(id);
+    if (!again) return;
+    setPending((l) => l.map((p) => (p.id === id ? { ...p, state: 'sending', at: Date.now(), error: undefined } : p)));
+    again();
+  }, []);
+  const discard = useCallback((id: number) => {
+    retries.current.delete(id);
+    setPending((l) => l.filter((p) => p.id !== id));
+  }, []);
   const n = index + 1;
   const title = session ? `${folderOf(session)} · ${session.title || t('sidebar.untitled')}` : paneRef.id;
 
@@ -777,12 +853,20 @@ export function Pane({
               onInsert={(text) => setInsert((cur) => ({ text, seq: (cur?.seq ?? 0) + 1 }))}
             />
           ) : (
-            <Transcript state={state} live={session.status === 'running'} changesOnly={changesOnly} />
+            <Transcript
+              state={state}
+              live={session.status === 'running'}
+              changesOnly={changesOnly}
+              pending={pendingHere}
+              reply={reply}
+              onRetry={retry}
+              onDiscard={discard}
+            />
           )}
           {showDock && session.subagents.length > 0 && (
             <SubagentDock provider={session.provider} sessionId={session.id} subs={session.subagents} />
           )}
-          <Composer session={session} account={account} activeRun={state.activeRun} title={title} onSent={state.refresh} onSwitch={onSwitch} insert={insert} />
+          <Composer session={session} account={account} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} />
         </>
       ) : (
         <div className="pane-missing">

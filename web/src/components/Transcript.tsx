@@ -3,7 +3,9 @@ import { ArrowDown, ExternalLink, Globe, Monitor } from 'lucide-react';
 import { phoneMode } from '../lib/phone';
 import { api } from '../api';
 import { useT } from '../i18n';
-import { buildBlocks, firstLine, mergeEvents, type Block } from '../lib/blocks';
+import { buildBlocks, firstLine, mergeEvents, sameBlock, type Block } from '../lib/blocks';
+import { caughtUp, splitStable, type Pending } from '../lib/live';
+import { useTypewriter, type LiveReply } from '../lib/useLive';
 import { findLinks } from '../lib/links';
 import { usePoll } from '../lib/poll';
 import type { ChatEvent, PaneRef } from '../types';
@@ -27,11 +29,13 @@ export interface SessionEventsState {
 }
 
 /** Newest page polled (fast for the focused pane), older pages fetched on demand and merged in. */
-export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean): SessionEventsState {
+export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, running = false): SessionEventsState {
   const { provider, id } = ref;
   // A phone goes through the relay (60 requests a minute): slower, live events fill in.
   const phone = phoneMode();
-  const poll = usePoll(() => api.getSessionEvents(provider, id), fast ? (phone ? 4000 : 1000) : phone ? 20_000 : 4000, {
+  // A running session in a pane without focus still follows closely; idle ones rest.
+  const interval = phone ? (fast ? 4000 : 20_000) : fast ? 1000 : running ? 1500 : 4000;
+  const poll = usePoll(() => api.getSessionEvents(provider, id), interval, {
     key: `${provider}:${id}`,
     enabled,
   });
@@ -236,17 +240,90 @@ const BlockView = memo(function BlockView({ block }: { block: Block }) {
         </p>
       );
   }
+  // A transcript re-read builds new block objects: unchanged ones skip rendering.
+}, (a, b) => sameBlock(a.block, b.block));
+
+/** One finished paragraph of a streaming reply: rendered once, never again. */
+const StreamChunk = memo(function StreamChunk({ text }: { text: string }) {
+  return (
+    <Suspense
+      fallback={
+        <div className="md md-plain">
+          <RichText text={text} />
+        </div>
+      }
+    >
+      <Markdown text={text} />
+    </Suspense>
+  );
 });
+
+/**
+ * The reply streaming in before the transcript has it, revealed evenly (see
+ * `useTypewriter`). Finished paragraphs are separate memoized chunks, so only the
+ * growing one re-renders each frame; the chunks flow as one `.md` so the swap for
+ * the transcript's own block keeps the same layout.
+ */
+function LiveReplyView({ reply, onGrow }: { reply: LiveReply; onGrow: () => void }) {
+  const { t } = useT();
+  const shown = useTypewriter(reply.text, reply.finished, reply.segment);
+  const { done, tail } = useMemo(() => splitStable(shown), [shown]);
+  const typing = !reply.finished || shown.length < reply.text.length;
+  useLayoutEffect(onGrow, [shown, onGrow]);
+  return (
+    <div className={typing ? 'md tx-stream tx-typing' : 'md tx-stream'} aria-busy={typing}>
+      <span className="sr-only">{t('tx.replying')}</span>
+      {done.map((c, i) => (
+        <StreamChunk key={i} text={c} />
+      ))}
+      {tail.trim() && <StreamChunk key={done.length} text={tail} />}
+    </div>
+  );
+}
+
+/** A message shown the moment it was sent, until the transcript has it. */
+function PendingBubble({ p, onRetry, onDiscard }: { p: Pending; onRetry: (id: number) => void; onDiscard: (id: number) => void }) {
+  const { t } = useT();
+  return (
+    <div className={`tx-user tx-pending tx-pending-${p.state}`}>
+      <span className="sr-only">{t('ev.user')}: </span>
+      <RichText text={p.text} />
+      {p.state === 'failed' ? (
+        <span className="tx-pending-fail" role="alert">
+          <span>▲ {t('tx.notSent', { msg: p.error ?? '' })}</span>
+          <button type="button" className="link-btn" onClick={() => onRetry(p.id)}>
+            {t('common.retry')}
+          </button>
+          <button type="button" className="link-btn" onClick={() => onDiscard(p.id)}>
+            {t('tx.discard')}
+          </button>
+        </span>
+      ) : (
+        p.state === 'sending' && <span className="sr-only">{t('tx.sending')}</span>
+      )}
+    </div>
+  );
+}
 
 export function Transcript({
   state,
   live,
   changesOnly,
+  pending = [],
+  reply = null,
+  onRetry = () => {},
+  onDiscard = () => {},
 }: {
   state: SessionEventsState;
   /** Session is running: show the "following live" marker. */
   live: boolean;
   changesOnly: boolean;
+  /** This session's sent messages the transcript does not show yet. */
+  pending?: Pending[];
+  /** The reply streaming in (owned sessions). */
+  reply?: LiveReply | null;
+  onRetry?: (id: number) => void;
+  onDiscard?: (id: number) => void;
 }) {
   const { t } = useT();
   const box = useRef<HTMLDivElement>(null);
@@ -270,6 +347,19 @@ export function Transcript({
     setFollowing(true);
   }, []);
 
+  // Messages sent before the reply began go above it, later ones (queued) below.
+  const before = reply ? pending.filter((p) => p.at <= reply.startedAt) : pending;
+  const after = reply ? pending.filter((p) => p.at > reply.startedAt) : [];
+  // Swapped for the transcript's block in the same render it appears, so the two
+  // are never both on screen and the height does not dip in between.
+  const showReply =
+    reply && !changesOnly && !caughtUp(reply.text, allBlocks, before.some((p) => p.state !== 'failed')) ? reply : null;
+
+  const pin = useCallback(() => {
+    const el = box.current;
+    if (el && stick.current) el.scrollTop = el.scrollHeight;
+  }, []);
+
   // Keep the view pinned to the newest event unless the user scrolled up;
   // after "Load earlier" keep the same content under the cursor.
   useLayoutEffect(() => {
@@ -284,6 +374,7 @@ export function Transcript({
       setUnseen(true);
     }
   }, [blocks]);
+  useLayoutEffect(pin, [pending.length, showReply === null, pin]);
 
   const onScroll = () => {
     const el = box.current;
@@ -301,7 +392,7 @@ export function Transcript({
     state.loadEarlier();
   };
 
-  const empty = !state.loading && blocks.length === 0;
+  const empty = !state.loading && blocks.length === 0 && pending.length === 0 && !showReply;
   return (
     <div className="tx-wrap">
       <div ref={box} className="tx" onScroll={onScroll} tabIndex={0} role="log" aria-label={t('tx.label')} aria-live="off">
@@ -329,6 +420,9 @@ export function Transcript({
         {blocks.map((b) => (
           <BlockView key={b.key} block={b} />
         ))}
+        {!changesOnly && before.map((p) => <PendingBubble key={p.id} p={p} onRetry={onRetry} onDiscard={onDiscard} />)}
+        {showReply && <LiveReplyView key={`live:${showReply.segment}`} reply={showReply} onGrow={pin} />}
+        {!changesOnly && after.map((p) => <PendingBubble key={p.id} p={p} onRetry={onRetry} onDiscard={onDiscard} />)}
         {live && following && blocks.length > 0 && !changesOnly && (
           <span className="tx-live">
             <span className="pulse" aria-hidden="true" />

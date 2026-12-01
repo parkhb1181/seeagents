@@ -100,7 +100,11 @@
     "showMore": "Show more",
     "showLess": "Show less",
     "openLink": "Open",
-    "openLinkFailed": "Could not open the link."
+    "openLinkFailed": "Could not open the link.",
+    "sending": "Sending…",
+    "notSent": "Not sent: {msg}",
+    "discard": "Discard",
+    "replying": "Reply in progress"
   },
   "ev": {
     "user": "Request",

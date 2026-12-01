@@ -7,10 +7,14 @@
 //! folders its tools touched and hands them over with `--add-dir`.
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    io::{BufRead, BufReader},
-    path::{Path, PathBuf},
+    fs::{File, Metadata},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+    path::{Component, Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
+    time::SystemTime,
 };
 
 /// Most folders handed to one session.
@@ -18,9 +22,11 @@ const MAX_DIRS: usize = 8;
 
 /// Folders handed to a session before, by id: a fork of a compacted conversation
 /// only copies what follows the summary, so its own log may name no folder at all.
-static REMEMBERED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<PathBuf>>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(load()));
-const REMEMBER_FILE: &str = "session-dirs.json";
+static REMEMBERED: LazyLock<Mutex<HashMap<String, Vec<PathBuf>>>> =
+    LazyLock::new(|| Mutex::new(load()));
+// Older versions remembered paths found in arbitrary tool text without a successful
+// file operation. Only inherit folders recorded with the stricter evidence below.
+const REMEMBER_FILE: &str = "confirmed-session-dirs.json";
 const REMEMBER_MAX: usize = 200;
 
 fn remember_path() -> Option<PathBuf> {
@@ -67,230 +73,411 @@ fn remembered(id: &str) -> Vec<PathBuf> {
 
 /// `cwd` is a Claude app scratch workspace (or its scratchpad), not a project.
 pub fn is_scratch(cwd: &Path) -> bool {
-    let s = cwd.to_string_lossy();
-    s.contains("/Claude/scratch-workspaces/") || s.contains("\\Claude\\scratch-workspaces\\")
+    cwd.is_absolute()
+        && !cwd.components().any(|p| p == Component::ParentDir)
+        && cwd
+            .ancestors()
+            .skip(1)
+            .any(|p| p.ends_with("Claude/scratch-workspaces"))
 }
 
-/// The transcript of Claude session `id` under `~/.claude/projects`.
+/// The board and auto-compaction both use the user's enabled project roots.
 pub(crate) fn transcript(id: &str) -> Option<PathBuf> {
-    let root = dirs::home_dir()?.join(".claude").join("projects");
+    transcript_from(
+        &crate::board::Roots::from_settings(&crate::settings::current()),
+        id,
+    )
+}
+
+fn transcript_from(roots: &crate::board::Roots, id: &str) -> Option<PathBuf> {
+    if !super::is_session_id(id) {
+        return None;
+    }
     let name = format!("{id}.jsonl");
-    std::fs::read_dir(&root)
-        .ok()?
-        .flatten()
-        .map(|e| e.path().join(&name))
-        .find(|p| p.is_file())
+    roots
+        .claude_projects
+        .iter()
+        .chain(&roots.extra_claude_projects)
+        .find_map(|root| {
+            std::fs::read_dir(root)
+                .ok()?
+                .flatten()
+                .map(|e| e.path().join(&name))
+                .find(|p| p.is_file())
+        })
 }
 
-/// The working folder recorded in Claude session `id`'s transcript (the latest).
 pub fn transcript_cwd(id: &str) -> Option<PathBuf> {
-    let file = transcript(id)?;
-    let f = std::fs::File::open(file).ok()?;
-    let mut last = None;
-    for line in BufReader::new(f).lines().map_while(Result::ok) {
-        if let Some(i) = line.find("\"cwd\":\"") {
-            let rest = &line[i + 7..];
-            if let Some(end) = rest.find('"') {
-                let dir = PathBuf::from(rest[..end].replace("\\\\", "\\"));
-                // A run that landed in `/` (no folder known) is never the answer.
-                if dir.parent().is_some() && dir.is_dir() {
-                    last = Some(dir);
-                }
-            }
-        }
-    }
-    last
+    with_scan(&transcript(id)?, |scan| scan.cwd.clone()).flatten()
 }
 
-/// Folders (project roots) session `id` worked in, most used first. Empty unless
-/// the session lives in a scratch workspace.
+/// Only the current candidates for a new process; running processes retain the
+/// folders they were started with.
 pub fn claude_extra_dirs(id: &str, cwd: Option<&Path>) -> Vec<PathBuf> {
-    let Some(cwd) = cwd.filter(|c| is_scratch(c)) else {
+    if !cwd.is_some_and(is_scratch) {
+        return Vec::new();
+    }
+    let Some(policy) = ProjectFolders::from_home() else {
         return Vec::new();
     };
-    let before = remembered(id);
-    let found = discover(id, cwd);
-    let mut all = before;
-    for d in found {
-        if !all.contains(&d) && all.len() < MAX_DIRS {
-            all.push(d);
-        }
+    let found = transcript(id)
+        .and_then(|file| with_scan(&file, |scan| scan.counts.clone()))
+        .unwrap_or_default();
+    let mut counts = found;
+    for dir in remembered(id) {
+        counts.entry(dir).or_default();
     }
-    all.retain(|d| d.is_dir());
-    all
+    rank(counts, &policy)
 }
 
-/// Project roots named in session `id`'s own tool calls, most used first.
-fn discover(id: &str, cwd: &Path) -> Vec<PathBuf> {
-    let Some(file) = transcript(id) else {
-        return Vec::new();
-    };
-    let Ok(f) = std::fs::File::open(file) else {
-        return Vec::new();
-    };
-    let home = dirs::home_dir();
-    let mut counts: HashMap<PathBuf, usize> = HashMap::new();
-    for line in BufReader::new(f).lines().map_while(Result::ok) {
-        if !line.contains("\"tool_use\"") {
-            continue;
+struct ProjectFolders {
+    home: PathBuf,
+    excluded: Vec<PathBuf>,
+}
+
+impl ProjectFolders {
+    fn from_home() -> Option<Self> {
+        let home = dirs::home_dir()?.canonicalize().ok()?;
+        let mut excluded: Vec<_> = [".claude", ".codex", ".gemini", "Library"]
+            .iter()
+            .map(|d| home.join(d))
+            .collect();
+        excluded.extend(["/tmp", "/private", "/var"].iter().map(PathBuf::from));
+        if let Ok(temp) = std::env::temp_dir().canonicalize() {
+            excluded.push(temp);
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
-            continue;
+        Some(Self { home, excluded })
+    }
+
+    fn allows(&self, p: &Path) -> bool {
+        p != self.home
+            && p.starts_with(&self.home)
+            && !is_scratch(p)
+            && !self.excluded.iter().any(|d| p.starts_with(d))
+    }
+
+    fn project_root(&self, path: &Path) -> Option<PathBuf> {
+        if is_scratch(path) || self.excluded.iter().any(|p| path.starts_with(p)) {
+            return None;
+        }
+        let path = path.canonicalize().ok()?;
+        if !self.allows(&path) {
+            return None;
+        }
+        let dir = if path.is_dir() {
+            path.as_path()
+        } else if path.is_file() {
+            path.parent()?
+        } else {
+            return None;
         };
-        let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) else {
-            continue;
-        };
-        for b in blocks {
-            if b.get("type").and_then(Value::as_str) != Some("tool_use") {
-                continue;
-            }
-            if let Some(input) = b.get("input") {
-                let roots: std::collections::HashSet<PathBuf> = paths_in(input)
+        let root = dir
+            .ancestors()
+            .take_while(|p| *p != self.home)
+            .find(|p| p.join(".git").exists())
+            .unwrap_or(dir);
+        self.allows(root).then(|| root.to_owned())
+    }
+}
+
+fn rank(mut counts: HashMap<PathBuf, usize>, policy: &ProjectFolders) -> Vec<PathBuf> {
+    // Recheck canonical identity before handing any cached path to the CLI.
+    counts.retain(|p, _| p.is_dir() && policy.allows(p) && p.canonicalize().is_ok_and(|c| c == *p));
+    let mut ranked: Vec<_> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked
+        .iter()
+        .filter(|(p, _)| {
+            p.join(".git").exists()
+                || !ranked
                     .iter()
-                    .filter_map(|p| project_root(p, cwd, home.as_deref()))
-                    .collect();
-                for root in roots {
-                    *counts.entry(root).or_default() += 1;
-                }
-            }
+                    .any(|(child, _)| child != p && child.starts_with(p))
+        })
+        .take(MAX_DIRS)
+        .map(|(p, _)| p.clone())
+        .collect()
+}
+
+#[derive(Default)]
+struct Scan {
+    /// Only complete records advance this cursor.
+    offset: u64,
+    len: u64,
+    created: Option<SystemTime>,
+    modified: Option<SystemTime>,
+    // A compacted or replaced transcript may already have grown past the old end.
+    anchor_len: usize,
+    anchor: [u8; 32],
+    cwd: Option<PathBuf>,
+    pending: HashMap<String, PathBuf>,
+    counts: HashMap<PathBuf, usize>,
+}
+
+fn with_scan<T>(path: &Path, read: impl FnOnce(&Scan) -> T) -> Option<T> {
+    type Scans = HashMap<PathBuf, Arc<Mutex<Scan>>>;
+    static SCANS: LazyLock<Mutex<Scans>> = LazyLock::new(Mutex::default);
+    let entry = {
+        let mut scans = SCANS.lock().ok()?;
+        if scans.len() >= REMEMBER_MAX && !scans.contains_key(path) {
+            scans.clear();
         }
+        scans.entry(path.to_owned()).or_default().clone()
+    };
+    let mut scan = entry.lock().ok()?;
+    scan.update(File::open(path).ok()?, ProjectFolders::from_home().as_ref())
+        .ok()?;
+    Some(read(&scan))
+}
+
+impl Scan {
+    fn update(&mut self, mut file: File, policy: Option<&ProjectFolders>) -> io::Result<()> {
+        let meta = file.metadata()?;
+        let len = meta.len();
+        if self.offset > 0
+            && self.len == len
+            && self.created == meta.created().ok()
+            && self.modified.is_some()
+            && self.modified == meta.modified().ok()
+        {
+            return Ok(());
+        }
+        if self.offset > 0 && !self.is_append(&mut file, &meta)? {
+            *self = Self::default();
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        let mut reader = BufReader::new((&mut file).take(len.saturating_sub(self.offset)));
+        let mut line = Vec::new();
+        while reader.read_until(b'\n', &mut line)? > 0 {
+            let record = serde_json::from_slice::<Value>(&line);
+            if line.last() != Some(&b'\n') && record.is_err() {
+                break;
+            }
+            if let Ok(v) = record {
+                self.accept(&v, policy);
+            }
+            self.offset += line.len() as u64;
+            line.clear();
+        }
+        // Fingerprint the processed end without retaining any transcript text.
+        self.anchor_len = self.offset.min(96) as usize;
+        self.anchor = self.fingerprint(&mut file)?;
+        self.len = len;
+        self.created = meta.created().ok();
+        self.modified = meta.modified().ok();
+        Ok(())
     }
-    rank(counts)
-}
 
-/// Most used first; a folder that merely holds other found projects (`~/project`)
-/// is dropped in favour of them.
-fn rank(counts: HashMap<PathBuf, usize>) -> Vec<PathBuf> {
-    let keys: Vec<PathBuf> = counts.keys().cloned().collect();
-    let mut v: Vec<_> = counts
-        .into_iter()
-        .filter(|(p, _)| !keys.iter().any(|k| k != p && k.starts_with(p)))
-        .collect();
-    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    v.into_iter().take(MAX_DIRS).map(|(p, _)| p).collect()
-}
+    fn is_append(&self, file: &mut File, meta: &Metadata) -> io::Result<bool> {
+        if meta.len() <= self.len || self.created != meta.created().ok() {
+            return Ok(false);
+        }
+        Ok(self.fingerprint(file)? == self.anchor)
+    }
 
-/// Absolute paths in a tool input: every word of every string in it that starts
-/// with `/` (path fields, `cd`/`git -C` in commands, paths named in agent prompts).
-fn paths_in(input: &Value) -> Vec<PathBuf> {
-    fn walk(v: &Value, out: &mut Vec<PathBuf>) {
-        match v {
-            Value::String(s) => {
-                for w in s.split(|c: char| {
-                    c.is_whitespace()
-                        || matches!(
-                            c,
-                            '"' | '\'' | '`' | '=' | '(' | ')' | ',' | ';' | '&' | '|'
-                        )
-                }) {
-                    let w = w.trim_end_matches([':', '.']);
-                    if w.len() > 1 && w.starts_with('/') {
-                        out.push(PathBuf::from(w));
+    fn fingerprint(&self, file: &mut File) -> io::Result<[u8; 32]> {
+        file.seek(SeekFrom::Start(self.offset - self.anchor_len as u64))?;
+        let mut bytes = [0; 96];
+        file.read_exact(&mut bytes[..self.anchor_len])?;
+        Ok(Sha256::digest(&bytes[..self.anchor_len]).into())
+    }
+
+    fn accept(&mut self, v: &Value, policy: Option<&ProjectFolders>) {
+        if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        if let Some(cwd) = v.get("cwd").and_then(Value::as_str).map(Path::new)
+            && cwd.is_absolute()
+            && cwd.parent().is_some()
+            && !cwd.components().any(|c| c == Component::ParentDir)
+        {
+            self.cwd = Some(cwd.to_owned());
+        }
+        if self.cwd.as_deref().is_some_and(|cwd| !is_scratch(cwd)) {
+            return;
+        }
+        let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) else {
+            return;
+        };
+        let role = v.get("type").and_then(Value::as_str);
+        for b in blocks {
+            match (role, b.get("type").and_then(Value::as_str)) {
+                (Some("assistant"), Some("tool_use")) => {
+                    let field = match b.get("name").and_then(Value::as_str) {
+                        Some("Read" | "Write" | "Edit" | "MultiEdit") => "file_path",
+                        Some("NotebookRead" | "NotebookEdit") => "notebook_path",
+                        Some("Glob" | "Grep") => "path",
+                        _ => continue,
+                    };
+                    if let Some(id) = b.get("id").and_then(Value::as_str)
+                        && let Some(path) = b
+                            .get("input")
+                            .and_then(|input| input.get(field))
+                            .and_then(Value::as_str)
+                            .map(Path::new)
+                        && path.is_absolute()
+                    {
+                        self.pending.insert(id.to_owned(), path.to_owned());
                     }
                 }
+                (Some("user"), Some("tool_result")) => {
+                    if let Some(id) = b.get("tool_use_id").and_then(Value::as_str)
+                        && let Some(path) = self.pending.remove(id)
+                        && b.get("is_error").is_none_or(|e| e.as_bool() == Some(false))
+                        && let Some(root) = policy.and_then(|p| p.project_root(&path))
+                    {
+                        *self.counts.entry(root).or_default() += 1;
+                    }
+                }
+                _ => {}
             }
-            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
-            Value::Object(o) => o.values().for_each(|x| walk(x, out)),
-            _ => {}
         }
     }
-    let mut out = Vec::new();
-    walk(input, &mut out);
-    out
-}
-
-/// The project a path belongs to: the nearest folder with `.git`, else the folder
-/// itself. None for the scratch folder, temp folders and tool state.
-fn project_root(path: &Path, scratch: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    let skip = |p: &Path| {
-        let s = p.to_string_lossy();
-        p.parent().is_none()
-            || p.starts_with(scratch)
-            || is_scratch(p)
-            || s.starts_with("/tmp")
-            || s.starts_with("/private")
-            || s.starts_with("/var")
-            || home.is_some_and(|h| {
-                p == h
-                    || !p.starts_with(h)
-                    || [".claude", ".codex", ".gemini", "Library"]
-                        .iter()
-                        .any(|d| p.starts_with(h.join(d)))
-            })
-    };
-    if skip(path) {
-        return None;
-    }
-    let dir = if path.is_dir() {
-        path.to_path_buf()
-    } else if path.is_file() {
-        path.parent()?.to_path_buf()
-    } else {
-        return None;
-    };
-    if !dir.is_dir() {
-        return None;
-    }
-    let root = dir
-        .ancestors()
-        .take_while(|a| home.is_none_or(|h| *a != h) && a.parent().is_some())
-        .find(|a| a.join(".git").exists())
-        .map(Path::to_path_buf)
-        .unwrap_or(dir);
-    (!skip(&root)).then_some(root)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::{fs, io::Write};
 
-    #[test]
-    fn scratch_detected() {
-        assert!(is_scratch(Path::new(
-            "/Users/a/Library/Application Support/Claude/scratch-workspaces/x/y"
-        )));
-        assert!(!is_scratch(Path::new("/Users/a/project/app")));
+    struct Fixture(ProjectFolders);
+    impl Fixture {
+        fn new() -> Self {
+            let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            fs::create_dir(&home).unwrap();
+            let home = home.canonicalize().unwrap();
+            Self(ProjectFolders {
+                excluded: vec![home.join(".claude")],
+                home,
+            })
+        }
+        fn root(&self, name: &str) -> PathBuf {
+            let root = self.0.home.join(name);
+            fs::create_dir_all(root.join(".git")).unwrap();
+            root
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0.home);
+        }
+    }
+
+    fn call(id: &str, tool: &str, args: Value) -> Value {
+        json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id,"name":tool,"input":args}]}})
+    }
+    fn result(id: &str, error: bool) -> Value {
+        json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"is_error":error}]}})
     }
 
     #[test]
-    fn paths_from_fields_and_cd() {
-        let p = paths_in(&json!({"file_path": "/a/b.rs", "path": "rel/x"}));
-        assert_eq!(p, vec![PathBuf::from("/a/b.rs")]);
-        let p = paths_in(&json!({"command": "cd '/w/app' && git -C /w/lib status; cd sub"}));
-        assert_eq!(p, vec![PathBuf::from("/w/app"), PathBuf::from("/w/lib")]);
-        let p = paths_in(&json!({"prompt": "Check /w/one, then /w/two."}));
-        assert_eq!(p, vec![PathBuf::from("/w/one"), PathBuf::from("/w/two")]);
+    fn only_successful_structured_file_operations_grant_a_directory() {
+        let f = Fixture::new();
+        let project = f.root("My Project");
+        let mentioned = f.root("Other Project");
+        let path = project.join("my file");
+        fs::write(&path, "").unwrap();
+        let other = mentioned.join("other file");
+        fs::write(&other, "").unwrap();
+        let mut scan = Scan::default();
+        for v in [
+            call(
+                "written",
+                "Write",
+                json!({"file_path":path,"content":other}),
+            ),
+            call("denied", "Read", json!({"file_path":other})),
+            call("pending", "Edit", json!({"file_path":other})),
+            call("agent", "Agent", json!({"file_path":other,"prompt":other})),
+            result("written", false),
+            result("denied", true),
+            result("agent", false),
+        ] {
+            scan.accept(&v, Some(&f.0));
+        }
+        assert_eq!(scan.counts, HashMap::from([(project, 1)]));
     }
 
     #[test]
-    fn root_is_the_git_folder() {
-        let base = std::env::temp_dir().join(format!("wd-{}", std::process::id()));
-        let proj = base.join("proj");
-        std::fs::create_dir_all(proj.join(".git")).unwrap();
-        std::fs::create_dir_all(proj.join("src")).unwrap();
-        std::fs::write(proj.join("src/a.rs"), "").unwrap();
-        // temp folders are skipped as sources, so call the inner walk directly.
-        let dir = proj.join("src");
-        let root = dir
-            .ancestors()
-            .find(|a| a.join(".git").exists())
-            .map(Path::to_path_buf);
-        assert_eq!(root, Some(proj.clone()));
-        assert_eq!(
-            project_root(&proj.join("src/a.rs"), Path::new("/scratch"), None),
-            None,
-            "temp folders never count"
-        );
-        std::fs::remove_dir_all(base).unwrap();
+    fn expired_directories_do_not_displace_new_nested_repositories() {
+        let f = Fixture::new();
+        let parent = f.root("projects/app");
+        let nested = f.root("projects/app/inner");
+        let mut counts: HashMap<_, _> = (0..MAX_DIRS)
+            .map(|i| (f.0.home.join(format!("deleted{i}")), 0))
+            .collect();
+        counts.extend([
+            (parent.clone(), 6),
+            (nested.clone(), 1),
+            (parent.parent().unwrap().to_owned(), 8),
+        ]);
+        assert_eq!(rank(counts, &f.0), vec![parent, nested]);
     }
 
     #[test]
-    fn ranks_by_use() {
-        let mut c = HashMap::new();
-        c.insert(PathBuf::from("/b"), 1);
-        c.insert(PathBuf::from("/a"), 5);
-        c.insert(PathBuf::from("/b/x"), 2);
-        assert_eq!(rank(c), vec![PathBuf::from("/a"), PathBuf::from("/b/x")]);
+    fn configured_transcript_restores_the_last_structural_cwd_even_when_missing() {
+        let f = Fixture::new();
+        let extra = f.0.home.join("extra");
+        let project = extra.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let file = project.join("session.jsonl");
+        let cwd = f.0.home.join("Claude/scratch-workspaces/removed");
+        let bad = cwd.join("../outside");
+        let mut log = File::create(&file).unwrap();
+        writeln!(log, "{}", json!({"type":"user","cwd":cwd})).unwrap();
+        writeln!(
+            log,
+            "{}",
+            json!({"type":"assistant","message":{"cwd":f.0.home}})
+        )
+        .unwrap();
+        writeln!(log, "{}", json!({"type":"user","cwd":bad})).unwrap();
+        let roots = crate::board::Roots {
+            claude_projects: Some(f.0.home.join("absent")),
+            extra_claude_projects: vec![extra],
+            ..Default::default()
+        };
+        assert_eq!(transcript_from(&roots, "session"), Some(file.clone()));
+        assert_eq!(transcript_from(&roots, "../session"), None);
+        let mut scan = Scan::default();
+        scan.update(File::open(file).unwrap(), None).unwrap();
+        assert_eq!(scan.cwd.as_ref(), Some(&cwd));
+        assert!(is_scratch(&cwd));
+        assert!(!is_scratch(&bad));
+        assert!(!cwd.exists());
+    }
+
+    #[test]
+    fn completed_results_are_consumed_once_across_partial_appends_and_rewrites() {
+        let f = Fixture::new();
+        let project = f.root("repo");
+        let file = f.0.home.join("log");
+        let mut writer = File::create(&file).unwrap();
+        writeln!(writer, "{}", call("done", "Glob", json!({"path":project}))).unwrap();
+        let mut scan = Scan::default();
+        scan.update(File::open(&file).unwrap(), Some(&f.0)).unwrap();
+        let first_offset = scan.offset;
+        let line = result("done", false).to_string();
+        writer.write_all(&line.as_bytes()[..10]).unwrap();
+        scan.update(File::open(&file).unwrap(), Some(&f.0)).unwrap();
+        assert_eq!(scan.offset, first_offset);
+        writeln!(writer, "{}", &line[10..]).unwrap();
+        scan.update(File::open(&file).unwrap(), Some(&f.0)).unwrap();
+        scan.update(File::open(&file).unwrap(), Some(&f.0)).unwrap();
+        assert_eq!(scan.counts.get(&project), Some(&1));
+        fs::write(&file, "{}\n").unwrap();
+        scan.update(File::open(&file).unwrap(), Some(&f.0)).unwrap();
+        assert!(scan.counts.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_cannot_admit_an_excluded_project() {
+        let f = Fixture::new();
+        let private = f.root(".claude/private");
+        let alias = f.0.home.join("alias");
+        std::os::unix::fs::symlink(&private, &alias).unwrap();
+        assert!(f.0.project_root(&alias).is_none());
+        assert!(rank(HashMap::from([(alias, 1)]), &f.0).is_empty());
     }
 }

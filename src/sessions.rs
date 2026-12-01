@@ -11,11 +11,9 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
 };
-#[cfg(target_os = "macos")]
-use tokio::process::Command;
 
 #[derive(Debug, Default)]
 struct RunTracker {
@@ -23,6 +21,7 @@ struct RunTracker {
     pids: HashMap<String, u32>,
     cancelled: HashMap<String, bool>,
     last_error: HashMap<String, String>,
+    legacy: HashMap<String, StopSender>,
 }
 
 fn run_tracker() -> &'static Mutex<RunTracker> {
@@ -73,7 +72,6 @@ pub struct SendSessionPromptReq {
     #[serde(default)]
     pub cwd: Option<String>,
     pub prompt: String,
-    #[allow(dead_code)]
     #[serde(default = "default_true")]
     pub auto_send: bool,
     /// Model for this turn (`--model` / `-m`). None = the session's own.
@@ -754,41 +752,41 @@ fn codex_session_id_from_path(path: &Path) -> String {
         .to_owned()
 }
 
-/// Fast read-only index of Codex Desktop's official thread titles (`threads.name`) from `~/.codex/state_5.sqlite`
-/// (cached for 15s so `/api/sessions` never spawns `sqlite3` repeatedly in a loop).
-fn load_codex_desktop_titles() -> HashMap<String, String> {
-    static CACHE: OnceLock<Mutex<(std::time::Instant, HashMap<String, String>)>> = OnceLock::new();
-    let lock = CACHE.get_or_init(|| {
-        Mutex::new((
-            std::time::Instant::now() - std::time::Duration::from_secs(60),
-            HashMap::new(),
-        ))
-    });
-    if let Ok(g) = lock.lock()
-        && g.0.elapsed() < std::time::Duration::from_secs(15)
-        && !g.1.is_empty()
-    {
-        return g.1.clone();
+/// Readers share a snapshot, including an empty one, until its TTL expires.
+struct DesktopIndex<T>(Mutex<Option<(std::time::Instant, Arc<T>)>>);
+
+impl<T> DesktopIndex<T> {
+    const fn new() -> Self {
+        Self(Mutex::new(None))
     }
 
-    let mut map = HashMap::new();
-    let Some(home) = dirs::home_dir() else {
-        return map;
-    };
-    let db = home.join(".codex/state_5.sqlite");
-    if !db.is_file() {
-        return map;
-    }
-    for (id, name) in read_codex_thread_titles(&db) {
-        let clean = clean_snippet(&name, 72);
-        if !clean.is_empty() {
-            map.insert(id.trim().to_owned(), clean);
+    fn snapshot(&self, ttl: std::time::Duration, load: impl FnOnce() -> T) -> Arc<T> {
+        let mut index = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, map)) = index.as_ref()
+            && at.elapsed() < ttl
+        {
+            return Arc::clone(map);
         }
+        let map = Arc::new(load());
+        *index = Some((std::time::Instant::now(), Arc::clone(&map)));
+        map
     }
-    if let Ok(mut g) = lock.lock() {
-        *g = (std::time::Instant::now(), map.clone());
-    }
-    map
+}
+
+fn load_codex_desktop_titles() -> Arc<HashMap<String, String>> {
+    static CACHE: DesktopIndex<HashMap<String, String>> = DesktopIndex::new();
+    CACHE.snapshot(std::time::Duration::from_secs(15), || {
+        let Some(home) = dirs::home_dir() else {
+            return HashMap::new();
+        };
+        read_codex_thread_titles(&home.join(".codex/state_5.sqlite"))
+            .into_iter()
+            .filter_map(|(id, name)| {
+                let clean = clean_snippet(&name, 72);
+                (!clean.is_empty()).then(|| (id.trim().to_owned(), clean))
+            })
+            .collect()
+    })
 }
 
 /// Read `threads(id, name)` with the bundled SQLite (no `/usr/bin/sqlite3`, works on Windows).
@@ -972,7 +970,7 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
     }
 
     let file_id = codex_session_id_from_path(path);
-    let tracker_key = format!("codex:{file_id}");
+    let tracker_key = format!("codex:{}", resume_id.as_deref().unwrap_or(&file_id));
     let (active_run, last_run_error) = run_tracker()
         .lock()
         .map(|g| {
@@ -1021,22 +1019,15 @@ struct ClaudeDesktopMeta {
 
 /// Fast read-only index of Claude Desktop's `claude-code-sessions/*/*/local_*.json`
 /// mapping `cliSessionId` -> (`local_<id>`, official clean title, archive state), cached for 10s.
-fn load_claude_desktop_index() -> HashMap<String, ClaudeDesktopMeta> {
-    static CACHE: OnceLock<Mutex<(std::time::Instant, HashMap<String, ClaudeDesktopMeta>)>> =
-        OnceLock::new();
-    let lock = CACHE.get_or_init(|| {
-        Mutex::new((
-            std::time::Instant::now() - std::time::Duration::from_secs(60),
-            HashMap::new(),
-        ))
-    });
-    if let Ok(g) = lock.lock()
-        && g.0.elapsed() < std::time::Duration::from_secs(10)
-        && !g.1.is_empty()
-    {
-        return g.1.clone();
-    }
+fn load_claude_desktop_index() -> Arc<HashMap<String, ClaudeDesktopMeta>> {
+    static CACHE: DesktopIndex<HashMap<String, ClaudeDesktopMeta>> = DesktopIndex::new();
+    CACHE.snapshot(
+        std::time::Duration::from_secs(10),
+        read_claude_desktop_index,
+    )
+}
 
+fn read_claude_desktop_index() -> HashMap<String, ClaudeDesktopMeta> {
     let mut map: HashMap<String, ClaudeDesktopMeta> = HashMap::new();
     let orgs: Vec<fs::DirEntry> = crate::platform::claude_desktop_session_roots()
         .iter()
@@ -1108,9 +1099,6 @@ fn load_claude_desktop_index() -> HashMap<String, ClaudeDesktopMeta> {
                 }
             }
         }
-    }
-    if let Ok(mut g) = lock.lock() {
-        *g = (std::time::Instant::now(), map.clone());
     }
     map
 }
@@ -1391,7 +1379,25 @@ fn parse_antigravity_file(
         .unwrap_or_else(|| format!("Antigravity {}", &id[..id.len().min(8)]));
 
     let updated_at = last_message_timestamp(&messages, mtime);
-    let is_live = detect_is_live(ProviderKind::Antigravity, path, mtime, updated_at, false);
+    let tracker_key = format!("antigravity:{id}");
+    let (active_run, last_run_error) = run_tracker()
+        .lock()
+        .map(|g| {
+            (
+                g.running.get(&tracker_key).copied().unwrap_or(false),
+                g.last_error
+                    .get(&tracker_key)
+                    .map(|s| crate::board::redact::redact(s)),
+            )
+        })
+        .unwrap_or_default();
+    let is_live = detect_is_live(
+        ProviderKind::Antigravity,
+        path,
+        mtime,
+        updated_at,
+        active_run,
+    );
     let msg_count = messages.len();
     if detail_mode && messages.len() > 80 {
         messages = messages.split_off(messages.len() - 80);
@@ -1415,8 +1421,8 @@ fn parse_antigravity_file(
             native_app: "Antigravity".into(),
         },
         messages,
-        active_run: false,
-        last_run_error: None,
+        active_run,
+        last_run_error,
     })
 }
 
@@ -1579,84 +1585,23 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
     let candidates = resolve_native_app_candidates(req.provider, req.app_override.as_deref());
     for app in &candidates {
         if crate::platform::open_app(app).await {
-            let mut auto_pasted = false;
-            let mut auto_sent = false;
-            let mut paste_hint = None;
-
-            // Safety guard: NEVER blindly auto-paste/send into Antigravity because Antigravity Desktop
-            // has no external conversation deep-link — pasting blindly would pollute whichever other chat is focused!
-            if copied_prompt && req.auto_paste && req.provider != ProviderKind::Antigravity {
-                match auto_paste_into_app(app, req.auto_send).await {
-                    Ok(()) => {
-                        auto_pasted = true;
-                        auto_sent = req.auto_send;
-                    }
-                    Err(hint) => paste_hint = Some(hint),
-                }
-            }
+            // Opening an application does not identify a conversation or input field.
+            let paste_hint = (copied_prompt && (req.auto_paste || req.auto_send))
+                .then(|| "Select the conversation and paste the copied prompt.".into());
 
             return Ok(OpenNativeAppResp {
                 ok: true,
                 app_opened: app.clone(),
                 deep_linked: false,
                 copied_prompt,
-                auto_pasted,
-                auto_sent,
+                auto_pasted: false,
+                auto_sent: false,
                 paste_hint,
             });
         }
     }
 
     Err(format!("Could not open any app from {:?}", candidates))
-}
-
-/// Paste the clipboard into `app` (and optionally press Return) via System Events.
-/// macOS only; other platforms get a "paste manually" hint instead of synthetic keystrokes.
-#[cfg(target_os = "macos")]
-async fn auto_paste_into_app(app: &str, auto_send: bool) -> Result<(), String> {
-    let escaped_app = app.replace('\\', "\\\\").replace('"', "\\\"");
-    // Physical key code 9 = V, key code 36 = Return (works across Korean/Japanese/English IMEs)
-    let send_part = if auto_send {
-        "\n  delay 0.22\n  key code 36"
-    } else {
-        ""
-    };
-    let script = format!(
-        concat!(
-            "tell application \"{}\" to activate\n",
-            "delay 0.55\n",
-            "tell application \"System Events\"\n",
-            "  key code 9 using command down{}\n",
-            "end tell"
-        ),
-        escaped_app, send_part
-    );
-    match Command::new("/usr/bin/osascript")
-        .args(["-e", &script])
-        .output()
-        .await
-    {
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            if stderr.contains("-1743") || stderr.contains("Not authorized to send Apple events") {
-                Err("Automation permission required (System Settings → Privacy & Security → Automation → allow seeagents → System Events), or press ⌘V now.".into())
-            } else if stderr.contains("not allowed")
-                || stderr.contains("1002")
-                || stderr.contains("assistive")
-            {
-                Err("Accessibility permission required for auto-paste. Open Setup → Accessibility to enable seeagents, or press ⌘V now.".into())
-            } else {
-                Err("Prompt copied — press ⌘V to paste.".into())
-            }
-        }
-        Err(_) => Err("Prompt copied — press ⌘V to paste.".into()),
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn auto_paste_into_app(_app: &str, _auto_send: bool) -> Result<(), String> {
-    Err("Prompt copied — press Ctrl+V to paste (auto-paste is macOS only).".into())
 }
 
 /// CLI program of a provider.
@@ -1720,7 +1665,7 @@ async fn try_codex_queue_fallback(
         .env("LC_ALL", "en_US.UTF-8")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    if let Some(dir) = cwd.filter(|c| Path::new(c).is_dir()) {
+    if let Some(dir) = cwd {
         qcmd.current_dir(dir);
     }
     qcmd.arg("queue")
@@ -1745,8 +1690,8 @@ async fn try_codex_queue_fallback(
 /// Deliver a message to the program that has the session open, so the conversation
 /// continues there instead of forking:
 /// - Codex: `codex queue --thread <id>`, which the running Codex picks up.
-/// - Claude: bring its window to the front and paste + Return into it (macOS; the
-///   clipboard is restored afterwards). Only when that exact window was found.
+/// - Claude: open the conversation by its deep link and paste + Return into it while
+///   Claude stays in front (macOS; the clipboard is restored afterwards).
 async fn send_to_live_session(
     req: &SendSessionPromptReq,
     prompt: &str,
@@ -1778,7 +1723,10 @@ async fn send_to_live_session(
 
 #[cfg(target_os = "macos")]
 async fn read_clipboard() -> Option<String> {
-    let out = Command::new("/usr/bin/pbpaste").output().await.ok()?;
+    let out = tokio::process::Command::new("/usr/bin/pbpaste")
+        .output()
+        .await
+        .ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
@@ -1787,7 +1735,7 @@ async fn read_clipboard() -> Option<String> {
 /// Bundle id of the frontmost app (`com.apple.Safari`, `app.seeagents.desktop`, ...).
 #[cfg(target_os = "macos")]
 async fn frontmost_app_id() -> Option<String> {
-    let out = Command::new("/usr/bin/osascript")
+    let out = tokio::process::Command::new("/usr/bin/osascript")
         .args([
             "-e",
             "id of application (path to frontmost application as text)",
@@ -1805,6 +1753,30 @@ async fn frontmost_app_id() -> Option<String> {
     .then_some(id)
 }
 
+/// Paste and Return only while Claude's own app is in front: it is checked when the
+/// deep link has brought it forward, again right before ⌘V and again right before
+/// Return. Anything else in front (the user clicked elsewhere, the link was slow)
+/// stops the send, with the message left on the clipboard.
+#[cfg(target_os = "macos")]
+const LIVE_PASTE_SCRIPT: &str = r#"on claudeInFront()
+  return (id of application (path to frontmost application as text)) starts with "com.anthropic."
+end claudeInFront
+set ready to false
+repeat 40 times
+  if my claudeInFront() then
+    set ready to true
+    exit repeat
+  end if
+  delay 0.05
+end repeat
+if not ready then error "claude_not_in_front" number 9001
+delay 0.25
+if not my claudeInFront() then error "claude_not_in_front" number 9001
+tell application "System Events" to key code 9 using command down
+delay 0.35
+if not my claudeInFront() then error "pasted_not_sent" number 9002
+tell application "System Events" to key code 36"#;
+
 #[cfg(target_os = "macos")]
 async fn paste_into_session_window(
     provider: ProviderKind,
@@ -1819,35 +1791,22 @@ async fn paste_into_session_window(
     // the paste, so sending does not leave the user in the other app's window.
     let front = frontmost_app_id().await;
     let focus = crate::focus::focus_session(provider, id).await;
-    // Only paste into the session's own window, never into whatever app came forward.
-    if !focus.ok || !matches!(focus.method, "window" | "deeplink") {
+    // Only the deep link opens this exact conversation; activating an app does not.
+    if !focus.ok || focus.method != "deeplink" {
         return Err(
             "Its window wasn't found · the message is copied, paste it there with ⌘V".into(),
         );
     }
-    // Paste as soon as the session's app is in front (polled every 50 ms, at most
-    // 2 s) plus a short beat for it to show the session, then Return once the paste
-    // has landed. Fixed waits made every send take about 2 s.
-    let wait_front = match &front {
-        Some(front) => format!(
-            "repeat 40 times\n  if (id of application (path to frontmost application as text)) is not \"{front}\" then exit repeat\n  delay 0.05\nend repeat\n"
-        ),
-        None => "delay 0.4\n".to_owned(),
-    };
-    let script = format!(
-        "{wait_front}delay 0.25\ntell application \"System Events\"\n  key code 9 using command down\n  delay 0.35\n  key code 36\nend tell"
-    );
-    let script = script.as_str();
-    let out = Command::new("/usr/bin/osascript")
-        .args(["-e", script])
+    let out = tokio::process::Command::new("/usr/bin/osascript")
+        .args(["-e", LIVE_PASTE_SCRIPT])
         .output()
         .await
         .map_err(|e| e.to_string())?;
     if out.status.success()
-        && let Some(front) = front
+        && let Some(front) = &front
     {
         tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-        let _ = Command::new("/usr/bin/osascript")
+        let _ = tokio::process::Command::new("/usr/bin/osascript")
             .args([
                 "-e",
                 &format!("tell application id \"{front}\" to activate"),
@@ -1855,21 +1814,22 @@ async fn paste_into_session_window(
             .output()
             .await;
     }
-    if let Some(text) = previous {
+    if out.status.success()
+        && let Some(text) = previous
+    {
+        let sent = prompt.to_owned();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-            let _ = crate::platform::copy_to_clipboard(&text).await;
+            // Only while the clipboard still holds the message: never over something
+            // the user copied in the meantime.
+            if read_clipboard().await.as_deref() == Some(sent.as_str()) {
+                let _ = crate::platform::copy_to_clipboard(&text).await;
+            }
         });
     }
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(
-            if stderr.contains("-1743") || stderr.contains("Not authorized") {
-                "Allow SeeAgents to control System Events (Privacy & Security → Automation), then try again · the message is copied".into()
-            } else {
-                "Allow SeeAgents in Privacy & Security → Accessibility, then try again · the message is copied".into()
-            },
-        );
+        return Err(live_paste_error(&stderr).into());
     }
     Ok(SendSessionPromptResp {
         ok: true,
@@ -1881,15 +1841,322 @@ async fn paste_into_session_window(
     })
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn live_paste_error(stderr: &str) -> &'static str {
+    if stderr.contains("9002") {
+        "Another app came to the front · the message was pasted into Claude but not sent"
+    } else if stderr.contains("9001") {
+        "Claude did not come to the front · the message is copied, paste it there with ⌘V"
+    } else if stderr.contains("-1743") || stderr.contains("Not authorized") {
+        "Allow SeeAgents to control System Events (Privacy & Security → Automation), then try again · the message is copied"
+    } else {
+        "Allow SeeAgents in Privacy & Security → Accessibility, then try again · the message is copied"
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 async fn paste_into_session_window(
     provider: ProviderKind,
     id: &str,
     prompt: &str,
 ) -> Result<SendSessionPromptResp, String> {
-    let _ = crate::platform::copy_to_clipboard(prompt).await;
-    let _ = crate::focus::focus_session(provider, id).await;
-    Err("Message copied and its window brought forward · paste it there".into())
+    let copied = crate::platform::copy_to_clipboard(prompt).await;
+    let focus = crate::focus::focus_session(provider, id).await;
+    Err(match (copied, focus.ok) {
+        (false, _) => "Could not copy the message · copy it from here and paste it in the session",
+        (true, true) => "Message copied and its window brought forward · paste it there",
+        (true, false) => {
+            "Message copied, but its window wasn't found · open the session and paste it there"
+        }
+    }
+    .into())
+}
+
+async fn resume_directory(
+    provider: ProviderKind,
+    id: &str,
+    supplied: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    let supplied = supplied.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw) = supplied
+        && !raw.contains(crate::board::redact::MASK)
+        && Path::new(raw).is_dir()
+    {
+        return Ok(Some(PathBuf::from(raw)));
+    }
+    if supplied.is_none() && provider == ProviderKind::Codex {
+        return Ok(None);
+    }
+    let id = id.to_owned();
+    let recorded = tokio::task::spawn_blocking(move || match provider {
+        ProviderKind::Claude => workdirs::transcript_cwd(&id),
+        _ => crate::board::session_owner(cli_name_for_board(provider), &id)
+            .cwd
+            .map(PathBuf::from),
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    resolve_recorded_directory(provider, supplied, recorded)
+}
+
+fn resolve_recorded_directory(
+    provider: ProviderKind,
+    supplied: Option<&str>,
+    recorded: Option<PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(dir) = recorded {
+        // Only the path read from the session itself may be recreated.
+        if provider == ProviderKind::Claude && workdirs::is_scratch(&dir) && !dir.exists() {
+            fs::create_dir_all(&dir)
+                .map_err(|e| format!("Could not restore the recorded scratch directory: {e}"))?;
+        }
+        if dir.is_dir() {
+            return Ok(Some(dir));
+        }
+    } else if supplied.is_none() {
+        return Ok(None);
+    }
+    Err("The session directory is unavailable. Select its working folder and retry.".into())
+}
+
+fn cli_name_for_board(provider: ProviderKind) -> &'static str {
+    match provider {
+        ProviderKind::Antigravity => "antigravity",
+        _ => cli_name(provider),
+    }
+}
+
+pub(crate) fn prepare_process_tree(cmd: &mut tokio::process::Command) {
+    cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+}
+
+pub(crate) async fn kill_process_tree(pid: u32) {
+    let _ =
+        tokio::task::spawn_blocking(move || owned::registry::signal(pid, cfg!(unix), "KILL")).await;
+}
+
+/// Drain through EOF while retaining at most the prefix that can be returned.
+async fn read_capped(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0; 8192];
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok((bytes, truncated));
+        }
+        let take = n.min(limit - bytes.len());
+        bytes.extend_from_slice(&chunk[..take]);
+        truncated |= take < n;
+    }
+}
+
+fn codex_exec_command(bin: &Path, cwd: Option<&Path>) -> tokio::process::Command {
+    let mut cmd = crate::platform::cli_command(bin);
+    cmd.env("PATH", enriched_path())
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_ALL", "en_US.UTF-8")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd
+}
+
+fn spawn_legacy(cmd: &mut tokio::process::Command) -> Result<tokio::process::Child, String> {
+    cmd.spawn()
+        .map_err(|e| format!("Could not start Codex: {e}"))
+}
+
+async fn early_result<T>(
+    monitor: tokio::task::JoinHandle<Result<T, String>>,
+) -> Result<Option<T>, String> {
+    match tokio::time::timeout(std::time::Duration::from_millis(900), monitor).await {
+        Ok(joined) => joined.map_err(|e| e.to_string())?.map(Some),
+        Err(_) => Ok(None), // the monitor retains ownership until the process exits
+    }
+}
+
+fn codex_delivery(mode: &str) -> SendSessionPromptResp {
+    SendSessionPromptResp {
+        ok: true,
+        mode: mode.into(),
+        target: ProviderKind::Codex.display_name().into(),
+        auto_sent: true,
+        hint: None,
+        session_id: None,
+    }
+}
+
+async fn queue_codex(
+    bin: &Path,
+    cwd: Option<&Path>,
+    id: &str,
+    prompt: &str,
+) -> Result<SendSessionPromptResp, String> {
+    try_codex_queue_fallback(
+        bin,
+        &enriched_path(),
+        cwd.and_then(Path::to_str),
+        id,
+        prompt,
+    )
+    .await
+    .map_err(|e| format!("CODEX_ACTIVE_WRITER: The thread is in use and queueing failed ({e})."))?;
+    Ok(codex_delivery("native_cli_queued"))
+}
+
+type StopSender = tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<bool>>;
+
+async fn wait_for_legacy(
+    child: &mut tokio::process::Child,
+    mut stop: tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<bool>>,
+) -> std::io::Result<(std::process::ExitStatus, bool)> {
+    loop {
+        tokio::select! {
+            status = child.wait() => return status.map(|s| (s, false)),
+            request = stop.recv() => {
+                let Some(reply) = request else { return child.wait().await.map(|s| (s, false)) };
+                let signaled = if let Some(pid) = child.id() {
+                    crate::platform::terminate_pid(pid).await
+                } else { false };
+                if signaled && let Ok(Ok(status)) = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
+                    let _ = reply.send(true);
+                    return Ok((status, true));
+                }
+                let _ = reply.send(false);
+            }
+        }
+    }
+}
+
+async fn legacy_codex_resume(
+    bin: &Path,
+    cwd: Option<&Path>,
+    id: &str,
+    prompt: &str,
+    args: Vec<String>,
+) -> Result<SendSessionPromptResp, String> {
+    let key = format!("codex:{id}");
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    let mut cmd = codex_exec_command(bin, cwd);
+    cmd.args(["exec", "resume", "--skip-git-repo-check"])
+        .args(args)
+        .args(["--", id, prompt]);
+    // Spawn and publish its stop channel under the same lock. A second sender can
+    // queue only after the first has a child. No shared PID is signalled.
+    let child = {
+        let mut g = run_tracker().lock().unwrap_or_else(|e| e.into_inner());
+        if g.legacy.contains_key(&key) {
+            None
+        } else {
+            let child = spawn_legacy(&mut cmd)?;
+            g.legacy.insert(key.clone(), sender.clone());
+            g.running.insert(key.clone(), true);
+            g.last_error.remove(&key);
+            Some(child)
+        }
+    };
+    let Some(mut child) = child else {
+        return queue_codex(bin, cwd, id, prompt).await;
+    };
+    let (bin, cwd, id, prompt) = (
+        bin.to_owned(),
+        cwd.map(Path::to_owned),
+        id.to_owned(),
+        prompt.to_owned(),
+    );
+    let stderr = child.stderr.take().expect("piped stderr");
+    let monitor = tokio::spawn(async move {
+        let (status, output) = tokio::join!(
+            wait_for_legacy(&mut child, receiver),
+            read_capped(stderr, 64 * 1024)
+        );
+        let result = async {
+            let (status, stopped) = status.map_err(|e| e.to_string())?;
+            let bytes = output.map_err(|e| e.to_string())?.0;
+            let stderr = String::from_utf8_lossy(&bytes);
+            if status.success() || stopped {
+                return Ok(codex_delivery("native_cli"));
+            }
+            if is_codex_writer_conflict(&stderr) {
+                return queue_codex(&bin, cwd.as_deref(), &id, &prompt).await;
+            }
+            Err(format_cli_error(
+                ProviderKind::Codex,
+                "codex",
+                status,
+                &stderr,
+            ))
+        }
+        .await;
+        let mut g = run_tracker().lock().unwrap_or_else(|e| e.into_inner());
+        if g.legacy
+            .get(&key)
+            .is_some_and(|current| sender.same_channel(current))
+        {
+            g.legacy.remove(&key);
+            g.running.insert(key.clone(), false);
+            if let Err(e) = &result {
+                g.last_error.insert(key, e.clone());
+            }
+        }
+        result
+    });
+    Ok(early_result(monitor)
+        .await?
+        .unwrap_or_else(|| codex_delivery("native_cli")))
+}
+
+async fn monitor_new_codex(mut child: tokio::process::Child, dir: PathBuf) -> Result<(), String> {
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (status, errors, events) = tokio::join!(
+        child.wait(),
+        read_capped(stderr, 64 * 1024),
+        read_capped(stdout, 64 * 1024)
+    );
+    let error = match status {
+        Ok(s) if s.success() => return Ok(()),
+        Ok(s) => format_cli_error(
+            ProviderKind::Codex,
+            "codex",
+            s,
+            &String::from_utf8_lossy(&errors.map_err(|e| e.to_string())?.0),
+        ),
+        Err(e) => e.to_string(),
+    };
+    let key = events.ok().and_then(|(bytes, _)| {
+        bytes.split(|b| *b == b'\n').find_map(|line| {
+            let event: Value = serde_json::from_slice(line).ok()?;
+            if event["type"] != "thread.started" {
+                return None;
+            }
+            let id = event["thread_id"].as_str().filter(|id| is_session_id(id))?;
+            Some(format!("codex:{id}"))
+        })
+    });
+    if let Some(key) = &key
+        && let Ok(mut g) = run_tracker().lock()
+    {
+        g.last_error.insert(key.clone(), error.clone());
+    }
+    crate::notices::record(
+        crate::notices::Kind::Failed,
+        key,
+        dir.file_name().map(|s| s.to_string_lossy().into_owned()),
+        &error,
+    );
+    Err(error)
 }
 
 /// Send a follow-up prompt into the exact session. Claude, Antigravity and Codex go to
@@ -1913,34 +2180,27 @@ pub async fn send_prompt_to_session(
     {
         return Err("Invalid session id".into());
     }
+    if !req.auto_send {
+        return Err("Automatic submission is disabled for this request.".into());
+    }
     if req.route.as_deref() == Some("live") && !req.fork {
         return send_to_live_session(&req, &prompt).await;
     }
 
-    let prov_key = match req.provider {
-        ProviderKind::Codex => "codex",
-        ProviderKind::Claude => "claude",
-        ProviderKind::Antigravity => "antigravity",
-    };
-
-    {
-        let bin_name = cli_name(req.provider);
-        // An Antigravity conversation is resumed by its own id.
-        let resume_id = req
-            .resume_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                (req.provider == ProviderKind::Antigravity).then_some(req.session_id.as_str())
-            });
+    let resume_id = req
+        .resume_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&req.session_id);
+    if let Some(bin) = find_cli_binary(cli_name(req.provider)) {
+        let cwd = resume_directory(req.provider, resume_id, req.cwd.as_deref()).await?;
+        let cwd = cwd.as_deref();
         // Antigravity: an `agy acp` SeeAgents holds (see `owned::acp`), unless a
         // stream-json process already holds the conversation or ACP cannot be used.
         if req.provider == ProviderKind::Antigravity
-            && let (Some(bin), Some(resume_id)) = (find_cli_binary(bin_name), resume_id)
             && !owned::stream::holds(req.provider, resume_id).await
         {
-            let cwd = req.cwd.as_deref().map(Path::new).filter(|c| c.is_dir());
             match owned::acp::send(
                 &bin,
                 cwd,
@@ -1968,35 +2228,7 @@ pub async fn send_prompt_to_session(
         }
         // Claude (and Antigravity without ACP): SeeAgents keeps the session running
         // itself (see `owned`).
-        if let Some(cli) = owned::stream::Cli::of(req.provider)
-            && let (Some(bin), Some(resume_id)) = (find_cli_binary(bin_name), resume_id)
-        {
-            // The page may only have a masked path (temp folders are redacted on the
-            // board): then the transcript says where the session lives. Never `/`.
-            let from_log = if req.provider == ProviderKind::Claude
-                && !req.cwd.as_deref().is_some_and(|c| Path::new(c).is_dir())
-            {
-                let id = resume_id.to_owned();
-                tokio::task::spawn_blocking(move || workdirs::transcript_cwd(&id))
-                    .await
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            };
-            let recorded = from_log
-                .as_deref()
-                .or_else(|| req.cwd.as_deref().map(Path::new));
-            // A Claude app scratch workspace may be gone by now; the session can
-            // only be resumed from its own folder, so bring the empty folder back.
-            if let Some(dir) = recorded.filter(|d| {
-                workdirs::is_scratch(d)
-                    && !d.exists()
-                    && !d.to_string_lossy().contains("[REDACTED]")
-            }) {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let cwd = recorded.filter(|c| c.is_dir());
+        if let Some(cli) = owned::stream::Cli::of(req.provider) {
             let fast = (req.provider == ProviderKind::Claude)
                 .then_some(req.fast.as_deref())
                 .flatten();
@@ -2037,10 +2269,7 @@ pub async fn send_prompt_to_session(
         }
         // Codex: the shared app-server SeeAgents holds. A thread another program is
         // writing (Codex Desktop) gets the message through `codex queue` instead.
-        if req.provider == ProviderKind::Codex
-            && let (Some(bin), Some(resume_id)) = (find_cli_binary(bin_name), resume_id)
-        {
-            let cwd = req.cwd.as_deref().map(Path::new).filter(|c| c.is_dir());
+        if req.provider == ProviderKind::Codex {
             match owned::codex::send(
                 &bin,
                 cwd,
@@ -2051,6 +2280,9 @@ pub async fn send_prompt_to_session(
             )
             .await
             {
+                Ok(thread) if req.fork && thread == resume_id => {
+                    return Err("Codex did not return a new thread for the fork".into());
+                }
                 Ok(thread) => {
                     return Ok(SendSessionPromptResp {
                         ok: true,
@@ -2062,361 +2294,32 @@ pub async fn send_prompt_to_session(
                     });
                 }
                 Err(e) if is_codex_writer_conflict(&e) && !req.fork => {
-                    let tracker_key = format!("codex:{}", req.session_id);
-                    let dir = cwd.map(|c| c.display().to_string());
-                    return match try_codex_queue_fallback(
-                        &bin,
-                        &enriched_path(),
-                        dir.as_deref(),
-                        resume_id,
-                        &prompt,
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            if let Ok(mut g) = run_tracker().lock() {
-                                g.last_error.remove(&tracker_key);
-                            }
-                            Ok(SendSessionPromptResp {
-                                ok: true,
-                                mode: "native_cli_queued".into(),
-                                target: req.provider.display_name().to_owned(),
-                                auto_sent: true,
-                                hint: Some(
-                                    "Thread is currently open in Codex Desktop — queued your prompt directly into that live thread."
-                                        .into(),
-                                ),
-                                session_id: None,
-                            })
-                        }
-                        Err(qerr) => {
-                            let msg = format!(
-                                "CODEX_ACTIVE_WRITER: This Codex thread is currently open in Codex Desktop (queue fallback failed: {qerr})."
-                            );
-                            if let Ok(mut g) = run_tracker().lock() {
-                                g.last_error.insert(tracker_key, msg.clone());
-                            }
-                            Err(msg)
-                        }
-                    };
+                    return queue_codex(&bin, cwd, resume_id, &prompt).await;
                 }
                 // No app-server (an older Codex): `codex exec resume` below.
+                Err(e) if owned::codex::unavailable(&e) && req.fork => {
+                    return Err("This Codex version cannot fork the thread.".into());
+                }
                 Err(e) if owned::codex::unavailable(&e) => {}
                 Err(e) => return Err(e),
             }
         }
-        if let (Some(bin), Some(resume_id)) = (find_cli_binary(bin_name), resume_id) {
-            let tracker_key = format!("{prov_key}:{}", req.session_id);
-            let resume_owned = resume_id.to_owned();
-            let cwd = req.cwd.clone().filter(|c| Path::new(c).is_dir());
-            let provider = req.provider;
-            let path_env = enriched_path();
-
-            // If seeagents itself already has a live Codex run on this thread, queue directly instead of conflicting.
-            let already_running = run_tracker()
-                .lock()
-                .map(|g| *g.running.get(&tracker_key).unwrap_or(&false))
-                .unwrap_or(false);
-            if provider == ProviderKind::Codex && already_running {
-                match try_codex_queue_fallback(
-                    &bin,
-                    &path_env,
-                    cwd.as_deref(),
-                    &resume_owned,
-                    &prompt,
-                )
-                .await
-                {
-                    Ok(_) => {
-                        if let Ok(mut g) = run_tracker().lock() {
-                            g.last_error.remove(&tracker_key);
-                        }
-                        return Ok(SendSessionPromptResp {
-                            ok: true,
-                            mode: "native_cli_queued".into(),
-                            target: req.provider.display_name().to_owned(),
-                            auto_sent: true,
-                            hint: Some(
-                                "Thread already has an active run — queued your prompt directly into this Codex thread."
-                                    .into(),
-                            ),
-                            session_id: None,
-                        });
-                    }
-                    Err(qerr) => {
-                        let msg = format!(
-                            "CODEX_ACTIVE_WRITER: This Codex thread already has an active run and queueing failed ({qerr})."
-                        );
-                        if let Ok(mut g) = run_tracker().lock() {
-                            g.last_error.insert(tracker_key, msg.clone());
-                        }
-                        return Err(msg);
-                    }
-                }
-            }
-
-            if let Ok(mut g) = run_tracker().lock() {
-                g.running.insert(tracker_key.clone(), true);
-                g.cancelled.remove(&tracker_key);
-                g.last_error.remove(&tracker_key);
-            }
-
-            let mut cmd = crate::platform::cli_command(&bin);
-            cmd.env("PATH", &path_env)
-                .env("LANG", "en_US.UTF-8")
-                .env("LC_ALL", "en_US.UTF-8")
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped());
-            if let Some(dir) = cwd.as_deref() {
-                cmd.current_dir(dir);
-            }
-            match provider {
-                ProviderKind::Codex => {
-                    cmd.args(["exec", "resume", "--skip-git-repo-check"]);
-                    cmd.args(model_args(
-                        provider,
-                        req.model.as_deref(),
-                        req.effort.as_deref(),
-                        req.fast.as_deref(),
-                    ));
-                    // `--`: the id and the prompt are data, even if they start with `-`.
-                    cmd.args(["--", &resume_owned, &prompt]);
-                }
-                ProviderKind::Claude => {
-                    cmd.arg(format!("--resume={resume_owned}"));
-                    if req.fork {
-                        cmd.arg("--fork-session");
-                    }
-                    cmd.args(model_args(
-                        provider,
-                        req.model.as_deref(),
-                        req.effort.as_deref(),
-                        req.fast.as_deref(),
-                    ));
-                    cmd.args(["-p", "--", &prompt]);
-                }
-                ProviderKind::Antigravity => {
-                    cmd.args(["--output-format", "json", "--conversation"]);
-                    cmd.arg(&resume_owned);
-                    cmd.args(model_args(
-                        provider,
-                        req.model.as_deref(),
-                        req.effort.as_deref(),
-                        None,
-                    ));
-                    cmd.arg(agy_print_arg(&prompt));
-                }
-            }
-
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    let msg = format!("spawn failed: {e}");
-                    if let Ok(mut g) = run_tracker().lock() {
-                        g.running.insert(tracker_key.clone(), false);
-                        g.pids.remove(&tracker_key);
-                        g.last_error.insert(tracker_key, msg.clone());
-                    }
-                    return Err(msg);
-                }
-            };
-
-            if let Some(pid) = child.id()
-                && let Ok(mut g) = run_tracker().lock()
-            {
-                g.pids.insert(tracker_key.clone(), pid);
-            }
-
-            // Continuously drain stderr (bounded to 64 KB) so long runs never block on pipe buffer.
-            let stderr_handle = child.stderr.take().map(|mut s| {
-                tokio::spawn(async move {
-                    use tokio::io::AsyncReadExt;
-                    let mut buf = Vec::new();
-                    let mut chunk = [0u8; 4096];
-                    loop {
-                        match s.read(&mut chunk).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                if buf.len() < 64 * 1024 {
-                                    let take = n.min(64 * 1024 - buf.len());
-                                    buf.extend_from_slice(&chunk[..take]);
-                                }
-                            }
-                        }
-                    }
-                    String::from_utf8_lossy(&buf).trim().to_owned()
-                })
-            });
-
-            // Fast early check (900ms): catches immediate Codex active-writer lock conflicts synchronously
-            // so we can seamlessly route via `codex queue` and return an accurate toast without a red error.
-            let early =
-                tokio::time::timeout(std::time::Duration::from_millis(900), child.wait()).await;
-
-            match early {
-                Ok(wait_res) => {
-                    let err_txt = match stderr_handle {
-                        Some(h) => h.await.unwrap_or_default(),
-                        None => String::new(),
-                    };
-                    let was_cancelled = if let Ok(mut g) = run_tracker().lock() {
-                        g.running.insert(tracker_key.clone(), false);
-                        g.pids.remove(&tracker_key);
-                        g.cancelled.remove(&tracker_key).unwrap_or(false)
-                    } else {
-                        false
-                    };
-                    if was_cancelled {
-                        if let Ok(mut g) = run_tracker().lock() {
-                            g.last_error.remove(&tracker_key);
-                        }
-                        return Ok(SendSessionPromptResp {
-                            ok: true,
-                            mode: "native_cli".into(),
-                            target: req.provider.display_name().to_owned(),
-                            auto_sent: true,
-                            hint: None,
-                            session_id: None,
-                        });
-                    }
-                    match wait_res {
-                        Ok(status) if status.success() => {
-                            if let Ok(mut g) = run_tracker().lock() {
-                                g.last_error.remove(&tracker_key);
-                            }
-                            return Ok(SendSessionPromptResp {
-                                ok: true,
-                                mode: "native_cli".into(),
-                                target: req.provider.display_name().to_owned(),
-                                auto_sent: true,
-                                hint: None,
-                                session_id: None,
-                            });
-                        }
-                        Ok(status) => {
-                            if provider == ProviderKind::Codex && is_codex_writer_conflict(&err_txt)
-                            {
-                                match try_codex_queue_fallback(
-                                    &bin,
-                                    &path_env,
-                                    cwd.as_deref(),
-                                    &resume_owned,
-                                    &prompt,
-                                )
-                                .await
-                                {
-                                    Ok(_) => {
-                                        if let Ok(mut g) = run_tracker().lock() {
-                                            g.last_error.remove(&tracker_key);
-                                        }
-                                        return Ok(SendSessionPromptResp {
-                                            ok: true,
-                                            mode: "native_cli_queued".into(),
-                                            target: req.provider.display_name().to_owned(),
-                                            auto_sent: true,
-                                            hint: Some(
-                                                "Thread is currently open in Codex Desktop — queued your prompt directly into that live thread."
-                                                    .into(),
-                                            ),
-                                            session_id: None,
-                                        });
-                                    }
-                                    Err(qerr) => {
-                                        let msg = format!(
-                                            "CODEX_ACTIVE_WRITER: This Codex thread is currently open in Codex Desktop (queue fallback failed: {qerr})."
-                                        );
-                                        if let Ok(mut g) = run_tracker().lock() {
-                                            g.last_error.insert(tracker_key, msg.clone());
-                                        }
-                                        return Err(msg);
-                                    }
-                                }
-                            }
-                            let msg = format_cli_error(provider, bin_name, status, &err_txt);
-                            if let Ok(mut g) = run_tracker().lock() {
-                                g.last_error.insert(tracker_key, msg.clone());
-                            }
-                            return Err(msg);
-                        }
-                        Err(e) => {
-                            let msg = format!("wait failed: {e}");
-                            if let Ok(mut g) = run_tracker().lock() {
-                                g.last_error.insert(tracker_key, msg.clone());
-                            }
-                            return Err(msg);
-                        }
-                    }
-                }
-                Err(_elapsed) => {
-                    // Process is actively running — monitor completion in the background.
-                    tokio::spawn(async move {
-                        let res = child.wait().await;
-                        let err_txt = match stderr_handle {
-                            Some(h) => h.await.unwrap_or_default(),
-                            None => String::new(),
-                        };
-                        let was_cancelled = if let Ok(mut g) = run_tracker().lock() {
-                            g.running.insert(tracker_key.clone(), false);
-                            g.pids.remove(&tracker_key);
-                            g.cancelled.remove(&tracker_key).unwrap_or(false)
-                        } else {
-                            false
-                        };
-                        if was_cancelled {
-                            if let Ok(mut g) = run_tracker().lock() {
-                                g.last_error.remove(&tracker_key);
-                            }
-                            return;
-                        }
-                        match res {
-                            Ok(status) if status.success() => {
-                                if let Ok(mut g) = run_tracker().lock() {
-                                    g.last_error.remove(&tracker_key);
-                                }
-                            }
-                            Ok(status) => {
-                                if provider == ProviderKind::Codex
-                                    && is_codex_writer_conflict(&err_txt)
-                                    && try_codex_queue_fallback(
-                                        &bin,
-                                        &path_env,
-                                        cwd.as_deref(),
-                                        &resume_owned,
-                                        &prompt,
-                                    )
-                                    .await
-                                    .is_ok()
-                                {
-                                    if let Ok(mut g) = run_tracker().lock() {
-                                        g.last_error.remove(&tracker_key);
-                                    }
-                                    return;
-                                }
-                                let msg = format_cli_error(provider, bin_name, status, &err_txt);
-                                if let Ok(mut g) = run_tracker().lock() {
-                                    g.last_error.insert(tracker_key, msg);
-                                }
-                            }
-                            Err(e) => {
-                                if let Ok(mut g) = run_tracker().lock() {
-                                    g.last_error
-                                        .insert(tracker_key, format!("wait failed: {e}"));
-                                }
-                            }
-                        }
-                    });
-
-                    return Ok(SendSessionPromptResp {
-                        ok: true,
-                        mode: "native_cli".into(),
-                        target: req.provider.display_name().to_owned(),
-                        auto_sent: true,
-                        hint: None,
-                        session_id: None,
-                    });
-                }
-            }
-        }
+        return legacy_codex_resume(
+            &bin,
+            cwd,
+            resume_id,
+            &prompt,
+            model_args(
+                req.provider,
+                req.model.as_deref(),
+                req.effort.as_deref(),
+                req.fast.as_deref(),
+            ),
+        )
+        .await;
+    }
+    if req.fork {
+        return Err("Forking a session requires a CLI that supports it.".into());
     }
 
     // Fallback when the CLI is missing (Antigravity without `agy`): copy to clipboard & focus app ONLY.
@@ -2458,30 +2361,22 @@ pub async fn stop_session_run(req: StopSessionRunReq) -> StopSessionRunResp {
         };
     }
     let tracker_key = format!("{prov_key}:{}", req.session_id);
-    let pid = if let Ok(mut g) = run_tracker().lock() {
-        g.cancelled.insert(tracker_key.clone(), true);
-        g.running.insert(tracker_key.clone(), false);
-        g.last_error.remove(&tracker_key);
-        g.pids.remove(&tracker_key)
+    // Only a legacy process has this channel. A rejected owned interrupt must
+    // leave its running flag and error intact.
+    let stop = run_tracker()
+        .lock()
+        .ok()
+        .and_then(|g| g.legacy.get(&tracker_key).cloned());
+    let stopped = if let Some(stop) = stop {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        stop.send(reply).await.is_ok() && result.await.unwrap_or(false)
     } else {
-        None
+        false
     };
-
-    if let Some(p) = pid {
-        let _ = crate::platform::terminate_pid(p).await;
-        return StopSessionRunResp {
-            ok: true,
-            stopped: true,
-        };
-    }
-
-    StopSessionRunResp {
-        ok: true,
-        stopped: false,
-    }
+    StopSessionRunResp { ok: true, stopped }
 }
 
-/// `~` and `~/…` expanded; unlike `expand_user_dir`, a missing folder stays as typed.
+/// Expand `~` and `~/…` while preserving missing paths.
 pub fn expand_dir(raw: &str) -> String {
     let s = raw.trim();
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
@@ -2494,22 +2389,18 @@ pub fn expand_dir(raw: &str) -> String {
     }
 }
 
-fn expand_user_dir(raw: Option<&str>) -> PathBuf {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return home;
+fn session_directory(raw: Option<&str>) -> Result<PathBuf, String> {
+    // No folder given (absent or blank) means home; a named folder must exist.
+    let dir = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => PathBuf::from(expand_dir(s)),
+        None => dirs::home_dir().ok_or("Home directory unavailable")?,
     };
-    if s == "~" {
-        return home;
+    if !dir.is_dir() {
+        return Err(
+            "The selected working directory no longer exists or is not a directory.".into(),
+        );
     }
-    if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
-        let p = home.join(rest);
-        if p.is_dir() {
-            return p;
-        }
-    }
-    let p = PathBuf::from(s);
-    if p.is_dir() { p } else { home }
+    Ok(dir)
 }
 
 pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessionResp, String> {
@@ -2518,44 +2409,54 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
         return Err("Prompt is empty".into());
     }
 
+    let mut dir = session_directory(req.cwd.as_deref())?;
     let bin_name = cli_name(req.provider);
     let bin = find_cli_binary(bin_name)
         .ok_or_else(|| format!("'{bin_name}' CLI binary not found on this machine"))?;
 
-    let mut dir = expand_user_dir(req.cwd.as_deref());
-    if let Some(name) = req
+    let worktree = req
         .worktree
         .as_deref()
         .map(str::trim)
-        .filter(|n| !n.is_empty())
-    {
+        .filter(|n| !n.is_empty());
+    if let Some(name) = worktree {
         dir = crate::worktree::create(&dir, name).await?;
     }
+    let created = worktree.map(|_| dir.clone());
+    start_session_in(req, &bin, dir, &prompt).await.map_err(|e| match created {
+        Some(path) => format!("{e}. Worktree created at {}. Retry using that directory and omit the new branch name.", path.display()),
+        None => e,
+    })
+}
+
+async fn start_session_in(
+    req: StartNewSessionReq,
+    bin: &Path,
+    dir: PathBuf,
+    prompt: &str,
+) -> Result<StartNewSessionResp, String> {
     let dir_str = dir.display().to_string();
     let provider = req.provider;
-    let path_env = enriched_path();
     // A session SeeAgents holds (see `owned`), started before answering so a failure
     // reaches the user and the new id lets the page open it at once. The one-shot
     // CLI run below only when that way is not available at all.
     let new_id: Option<String> = match provider {
         ProviderKind::Codex => {
             let choice = codex_choice(&req.model, &req.effort, &req.fast);
-            match owned::codex::start(&bin, &dir, &prompt, &choice).await {
+            match owned::codex::start(bin, &dir, prompt, &choice).await {
                 Ok(id) => Some(id),
                 Err(e) if owned::codex::unavailable(&e) => None,
                 Err(e) => return Err(e),
             }
         }
         ProviderKind::Antigravity => {
-            match owned::acp::start(&bin, &dir, &prompt, &acp_choice(&req.model, &req.effort)).await
-            {
+            match owned::acp::start(bin, &dir, prompt, &acp_choice(&req.model, &req.effort)).await {
                 Ok(id) => Some(id),
                 Err(e) if owned::acp::unavailable(&e) => {
                     tracing::warn!(error = %e, "agy acp unavailable; using stream-json");
                     let args =
                         model_args(provider, req.model.as_deref(), req.effort.as_deref(), None);
-                    owned::stream::start(owned::stream::Cli::Agy, &bin, &dir, &prompt, args)
-                        .await?;
+                    owned::stream::start(owned::stream::Cli::Agy, bin, &dir, prompt, args).await?;
                     // Named by agy once it answers: the board shows it then.
                     return Ok(StartNewSessionResp {
                         ok: true,
@@ -2576,7 +2477,7 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
                 req.effort.as_deref(),
                 req.fast.as_deref(),
             );
-            owned::stream::start_claude(&bin, &dir, &id, &prompt, args).await?;
+            owned::stream::start_claude(bin, &dir, &id, prompt, args).await?;
             Some(id)
         }
     };
@@ -2590,53 +2491,18 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
         });
     }
 
-    tokio::spawn(async move {
-        let mut cmd = crate::platform::cli_command(&bin);
-        cmd.env("PATH", &path_env)
-            .env("LANG", "en_US.UTF-8")
-            .env("LC_ALL", "en_US.UTF-8")
-            .current_dir(&dir)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-
-        match provider {
-            ProviderKind::Codex => {
-                cmd.args(["exec", "--skip-git-repo-check"]);
-                cmd.args(model_args(
-                    req.provider,
-                    req.model.as_deref(),
-                    req.effort.as_deref(),
-                    req.fast.as_deref(),
-                ));
-                cmd.args(["--", &prompt]);
-            }
-            ProviderKind::Claude => {
-                cmd.args(model_args(
-                    req.provider,
-                    req.model.as_deref(),
-                    req.effort.as_deref(),
-                    req.fast.as_deref(),
-                ));
-                cmd.args(["-p", "--", &prompt]);
-            }
-            // The conversation appears on the board through Antigravity's own records.
-            ProviderKind::Antigravity => {
-                cmd.args(["--output-format", "json"]);
-                cmd.args(model_args(
-                    req.provider,
-                    req.model.as_deref(),
-                    req.effort.as_deref(),
-                    None,
-                ));
-                cmd.arg(agy_print_arg(&prompt));
-            }
-        }
-
-        if let Ok(mut child) = cmd.spawn() {
-            let _ = child.wait().await;
-        }
-    });
-
+    let mut cmd = codex_exec_command(bin, Some(&dir));
+    cmd.stdout(std::process::Stdio::piped())
+        .args(["exec", "--json", "--skip-git-repo-check"])
+        .args(model_args(
+            provider,
+            req.model.as_deref(),
+            req.effort.as_deref(),
+            req.fast.as_deref(),
+        ))
+        .args(["--", prompt]);
+    let monitor = tokio::spawn(monitor_new_codex(spawn_legacy(&mut cmd)?, dir.clone()));
+    early_result(monitor).await?;
     Ok(StartNewSessionResp {
         ok: true,
         provider,
@@ -2941,7 +2807,7 @@ pub async fn run_shell(req: ShellReq) -> Result<ShellResp, String> {
             }
             p
         }
-        None => expand_user_dir(None),
+        None => session_directory(None)?,
     };
     #[cfg(windows)]
     let mut cmd = {
@@ -2965,33 +2831,45 @@ pub async fn run_shell(req: ShellReq) -> Result<ShellResp, String> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let child = cmd
+    prepare_process_tree(&mut cmd);
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Could not start the shell: {e}"))?;
-    let waited = tokio::time::timeout(
-        std::time::Duration::from_secs(SHELL_TIMEOUT_SECS),
-        child.wait_with_output(),
-    )
+    let pid = child.id().ok_or("Shell process unavailable")?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(SHELL_TIMEOUT_SECS), async {
+        let (stdout, stderr, status) = tokio::try_join!(
+            read_capped(stdout, SHELL_OUTPUT_CAP),
+            read_capped(stderr, SHELL_OUTPUT_CAP),
+            child.wait()
+        )?;
+        Ok::<_, std::io::Error>((stdout, stderr, status))
+    })
     .await;
     let cwd_text = cwd.display().to_string();
     match waited {
-        Err(_) => Ok(ShellResp {
-            exit_code: None,
-            stdout: String::new(),
-            stderr: format!("Stopped after {SHELL_TIMEOUT_SECS}s."),
-            truncated: false,
-            timed_out: true,
-            cwd: cwd_text,
-        }),
-        Ok(Err(e)) => Err(e.to_string()),
-        Ok(Ok(out)) => {
-            let (stdout, cut_out) = cap_output(&out.stdout);
-            let (stderr, cut_err) = cap_output(&out.stderr);
+        Err(_) => {
+            kill_process_tree(pid).await;
+            let _ = child.kill().await;
             Ok(ShellResp {
-                exit_code: out.status.code(),
+                exit_code: None,
+                stdout: String::new(),
+                stderr: format!("Stopped after {SHELL_TIMEOUT_SECS}s."),
+                truncated: false,
+                timed_out: true,
+                cwd: cwd_text,
+            })
+        }
+        Ok(Err(e)) => Err(e.to_string()),
+        Ok(Ok(((out, out_extra), (err, err_extra), status))) => {
+            let (stdout, cut_out) = cap_output(&out);
+            let (stderr, cut_err) = cap_output(&err);
+            Ok(ShellResp {
+                exit_code: status.code(),
                 stdout,
                 stderr,
-                truncated: cut_out || cut_err,
+                truncated: cut_out || cut_err || out_extra || err_extra,
                 timed_out: false,
                 cwd: cwd_text,
             })
@@ -3008,7 +2886,13 @@ mod shell_tests {
         let dir = std::env::temp_dir();
         let ok = run_shell(ShellReq {
             cwd: Some(dir.display().to_string()),
-            command: "echo hi; exit 3".into(),
+            // `cmd /C` on Windows separates commands with `&`.
+            command: if cfg!(windows) {
+                "echo hi& exit 3"
+            } else {
+                "echo hi; exit 3"
+            }
+            .into(),
         })
         .await
         .unwrap();
@@ -3268,6 +3152,34 @@ mod session_id_tests {
     use super::*;
 
     #[test]
+    fn live_paste_stops_are_told_apart() {
+        let not_front = "execution error: claude_not_in_front (9001)";
+        let not_sent = "execution error: pasted_not_sent (9002)";
+        assert!(live_paste_error(not_front).contains("copied"));
+        assert!(live_paste_error(not_sent).contains("not sent"));
+        assert!(live_paste_error("-1743").contains("Automation"));
+    }
+
+    #[test]
+    fn blank_or_missing_folders_never_fall_back_to_home() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(session_directory(None).unwrap(), home);
+        assert_eq!(session_directory(Some("  ")).unwrap(), home);
+        let gone = std::env::temp_dir().join(format!("seeagents-gone-{}", uuid::Uuid::new_v4()));
+        assert!(session_directory(gone.to_str()).is_err());
+        // A recorded folder that is gone is an error, not "no folder".
+        assert!(
+            resolve_recorded_directory(ProviderKind::Codex, Some("/x"), Some(gone.clone()))
+                .is_err()
+        );
+        assert!(resolve_recorded_directory(ProviderKind::Codex, Some("/x"), None).is_err());
+        assert_eq!(
+            resolve_recorded_directory(ProviderKind::Codex, None, None).unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn ids_cannot_be_options() {
         assert!(is_session_id("6b4efa94-3e00-4cc3-b36a-b8adcef41c4d"));
         for bad in ["", "--version", "-x", "a b", "a/b", "x;rm", "--settings={}"] {
@@ -3295,11 +3207,4 @@ mod session_id_tests {
             "Invalid session id"
         );
     }
-}
-
-/// `agy`'s `-p` / `--print` takes the prompt as its value (`agy -p --output-format json`
-/// would run "--output-format" as the prompt). Attached with `=`, the prompt is one
-/// argument and never read as a flag, whatever it starts with.
-pub(crate) fn agy_print_arg(prompt: &str) -> String {
-    format!("--print={prompt}")
 }

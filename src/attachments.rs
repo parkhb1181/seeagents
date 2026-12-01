@@ -7,34 +7,59 @@
 
 use base64::Engine;
 use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
     path::{Path, PathBuf},
-    sync::OnceLock,
     time::{Duration, SystemTime},
 };
 
 pub const MAX_BYTES: usize = 10 * 1024 * 1024;
 const KEEP_FOR: Duration = Duration::from_secs(7 * 86_400);
 
-fn dir() -> &'static OnceLock<PathBuf> {
-    static D: OnceLock<PathBuf> = OnceLock::new();
-    &D
+/// Only prune the exact kind of basename this server issues (`<uuid v4>.<ext>`).
+fn attachment_name(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    uuid::Uuid::parse_str(stem).is_ok_and(|id| id.get_version_num() == 4 && id.to_string() == stem)
+        && matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("png" | "jpg" | "gif" | "webp")
+        )
 }
 
-/// Use `<data_dir>/attachments` and drop week-old files.
+/// The attachments folder as a real directory: a link there (to somewhere else on the
+/// disk) is refused, so uploads and the clean-up never act outside the data directory.
+fn real_dir(dir: &Path) -> io::Result<PathBuf> {
+    let dir = std::path::absolute(dir)?;
+    if fs::symlink_metadata(&dir)?.is_dir() {
+        Ok(dir)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "attachments is not a directory",
+        ))
+    }
+}
+
+/// Drop week-old attachments from this server's data directory.
 pub fn init(data_dir: &Path) {
-    let d = data_dir.join("attachments");
-    if let Ok(entries) = std::fs::read_dir(&d) {
-        let cutoff = SystemTime::now() - KEEP_FOR;
-        for e in entries.flatten() {
-            if e.metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| t < cutoff)
-            {
-                let _ = std::fs::remove_file(e.path());
-            }
+    let Ok(dir) = real_dir(&data_dir.join("attachments")) else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let cutoff = SystemTime::now() - KEEP_FOR;
+    for e in entries.flatten() {
+        // `DirEntry::metadata` does not follow links: only our own old files go.
+        if attachment_name(Path::new(&e.file_name()))
+            && e.metadata()
+                .is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|t| t < cutoff))
+        {
+            let _ = fs::remove_file(e.path());
         }
     }
-    let _ = dir().set(d);
 }
 
 /// The file extension for these bytes, if they are an image we accept.
@@ -67,27 +92,23 @@ pub fn save_in(dir: &Path, data_b64: &str) -> Result<PathBuf, String> {
         return Err("too_big".into());
     }
     let ext = image_kind(&bytes).ok_or("not_an_image")?;
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let dir = real_dir(dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{}.{ext}", uuid::Uuid::new_v4()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&path).map_err(|e| e.to_string())?;
-        f.write_all(&bytes).map_err(|e| e.to_string())?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file: File = opts.open(&path).map_err(|e| e.to_string())?;
+    if let Err(e) = file.write_all(&bytes) {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(e.to_string());
     }
     Ok(path)
-}
-
-/// `POST /api/attachments`
-pub fn save(data_b64: &str) -> Result<PathBuf, String> {
-    let d = dir().get().ok_or("not_ready")?;
-    save_in(d, data_b64)
 }
 
 #[cfg(test)]
@@ -118,6 +139,50 @@ mod tests {
         let huge = "A".repeat(MAX_BYTES / 3 * 4 + 100);
         assert_eq!(save_in(&dir, &huge).unwrap_err(), "too_big");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn cleanup_keeps_unrelated_old_files() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = root.join("attachments");
+        let image = save_in(&dir, PNG_1PX).unwrap();
+        let unrelated = dir.join("notes.png");
+        File::create(&unrelated).unwrap();
+        for path in [&image, &unrelated] {
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::now() - 2 * KEEP_FOR)
+                .unwrap();
+        }
+        init(&root);
+        assert!(unrelated.is_file());
+        assert!(!image.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_links_cannot_redirect_uploads_or_cleanup() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&root).unwrap();
+        let outside = root.join("other");
+        let old = save_in(&outside, PNG_1PX).unwrap();
+        File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(SystemTime::now() - 2 * KEEP_FOR)
+            .unwrap();
+        let dir = root.join("attachments");
+        symlink(&outside, &dir).unwrap();
+        init(&root);
+        assert!(old.is_file());
+        assert!(save_in(&dir, PNG_1PX).is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

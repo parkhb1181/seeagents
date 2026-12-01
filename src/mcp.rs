@@ -1,7 +1,13 @@
 use crate::{advisor, i18n::Lang, models::*, news, providers, server, store::Store};
 use chrono::{DateTime, Local, Utc};
+use futures_util::{
+    StreamExt,
+    future::{AbortHandle, abortable},
+    stream::FuturesUnordered,
+};
 use serde_json::{Value, json};
-use std::io::{self, BufRead, Write};
+use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
+use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 fn fmt_tokens(n: u64) -> String {
     if n >= 1_000_000_000 {
@@ -370,60 +376,131 @@ Use `seeagents` directly inside chat to tell the user which AI account (OpenAI C
     );
 }
 
+// Only a failed connection can mean there is no local server. A timeout after
+// sending a refresh leaves its outcome unknown, so do not retry it offline.
+async fn local_response(
+    request: reqwest::RequestBuilder,
+    action: &str,
+) -> Result<Option<reqwest::Response>, String> {
+    match request.send().await {
+        Ok(response) if response.status().is_success() => Ok(Some(response)),
+        Ok(response) => Err(format!("{action} failed with HTTP {}", response.status())),
+        Err(error) if error.is_timeout() => Err(format!("{action} timed out")),
+        Err(error) if error.is_connect() => Ok(None),
+        Err(error) => Err(format!("{action} failed: {}", error.without_url())),
+    }
+}
+
+fn local_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+fn offline_refresh_accounts(snapshot: PersistedStore) -> impl Iterator<Item = AccountRecord> {
+    let settings = crate::settings::from_stored(&snapshot.settings);
+    snapshot.accounts.into_iter().filter(move |account| {
+        account.enabled
+            && settings.provider_enabled(account.provider)
+            && account.credentials.is_some()
+    })
+}
+
 async fn fetch_text_for_client(
     task: Option<&str>,
     full: bool,
     force_refresh: bool,
     lang: &str,
 ) -> Result<String, String> {
-    let http = providers::build_http_client();
+    let local = local_http_client().map_err(|e| e.to_string())?;
     let norm_lang = Lang::parse(lang).code();
-    let server_url = server::local_server_url();
 
-    // Fast path: talk to local running seeagents daemon (5ms response, warm cache)
-    if force_refresh {
-        let _ =
-            crate::cli::with_token(http.post(format!("{server_url}/api/refresh?lang={norm_lang}")))
-                // Writes to the local API must carry this header (see `security.rs`).
+    // Prefer the local daemon and its warm cache. The token only goes to a server
+    // that first proved it knows it (another account's process may hold the port).
+    // The provider client below may use the user's proxy; this one never does.
+    let verified = match server::local_api_token() {
+        Some(token) => match server::verified_local_server(&local, &token).await {
+            Ok(url) => Some((url, token)),
+            Err(server::LocalServerError::Unreachable) => None,
+            Err(server::LocalServerError::Unverified(why)) => return Err(why),
+        },
+        None => None,
+    };
+    if let Some((server_url, token)) = verified {
+        if force_refresh {
+            let request = local
+                .post(format!("{server_url}/api/refresh?lang={norm_lang}"))
+                .bearer_auth(&token)
                 .header(crate::security::CLIENT_HEADER, "1")
-                .timeout(std::time::Duration::from_secs(12))
-                .send()
-                .await;
-    }
-
-    let mut query_params: Vec<(&str, &str)> = vec![("lang", norm_lang)];
-    if let Some(t) = task.filter(|s| !s.trim().is_empty()) {
-        query_params.push(("task", t.trim()));
-    }
-    if full {
-        query_params.push(("full", "1"));
-    }
-
-    if let Ok(resp) = crate::cli::with_token(http.get(format!("{server_url}/api/cook")))
-        .query(&query_params)
-        .timeout(std::time::Duration::from_secs(6))
-        .send()
-        .await
-        && resp.status().is_success()
-        && let Ok(text) = resp.text().await
-        && !text.trim().is_empty()
-    {
-        return Ok(text);
-    }
-
-    // Offline fallback: compute directly from local vault even if daemon isn't running
-    let store = Store::load();
-    if force_refresh {
-        let snapshot = store.snapshot().await;
-        for mut acc in snapshot.accounts {
-            if !acc.enabled || acc.credentials.is_none() {
-                continue;
+                .timeout(Duration::from_secs(12));
+            if local_response(request, "Quota refresh").await?.is_none() {
+                return Err("The SeeAgents server went away during the quota refresh".into());
             }
-            providers::sync_account(&http, &mut acc).await;
-            let _ = store.upsert_account(acc).await;
         }
+        let mut params = vec![("lang", norm_lang)];
+        if let Some(t) = task.filter(|s| !s.trim().is_empty()) {
+            params.push(("task", t.trim()));
+        }
+        if full {
+            params.push(("full", "1"));
+        }
+        let request = local
+            .get(format!("{server_url}/api/cook"))
+            .bearer_auth(&token)
+            .query(&params)
+            .timeout(Duration::from_secs(6));
+        if let Some(response) = local_response(request, "Quota lookup").await? {
+            let text = response
+                .text()
+                .await
+                .map_err(|e| e.without_url().to_string())?;
+            if text.trim().is_empty() {
+                return Err("Quota lookup returned an empty response".into());
+            }
+            return Ok(text);
+        }
+        return Err("The SeeAgents server went away before the quota lookup".into());
     }
-    let persisted = store.snapshot().await;
+
+    // No server: work on the store directly. The data-directory lock (also held by a
+    // running server) is only taken to read and to save, never across network calls,
+    // so a server starting meanwhile waits at most for a file write.
+    let http = providers::build_http_client();
+    let data_dir = crate::store::default_data_dir();
+    let mut persisted = {
+        let _lock = server::lock_data_dir(&data_dir)
+            .map_err(|e| format!("Cannot open the offline quota store: {e}"))?;
+        Store::load().snapshot().await
+    };
+    if force_refresh {
+        let mut refreshed = Vec::new();
+        for before in offline_refresh_accounts(persisted.clone()) {
+            let mut after = before.clone();
+            providers::sync_account(&http, &mut after).await;
+            refreshed.push((before, after));
+        }
+        let lock = Arc::new(
+            server::lock_data_dir(&data_dir)
+                .map_err(|e| format!("Cannot save the offline quota refresh: {e}"))?,
+        );
+        let store = Arc::new(Store::load());
+        // Kept alive by the task until the last write has finished, even if this
+        // MCP request is cancelled meanwhile.
+        tokio::spawn(async move {
+            let _lock = lock;
+            for (before, after) in refreshed {
+                // Only onto the account as it was read: edits and deletions made
+                // meanwhile (by a server that came and went) win.
+                server::save_account_refresh(&store, &before, after).await?;
+            }
+            Ok::<_, String>(store.snapshot().await)
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r)
+        .map(|snapshot| persisted = snapshot)?;
+    }
     let news_snap = news::fetch_news(&http).await;
     let dash = advisor::build_dashboard(&persisted, news_snap, norm_lang);
     if full {
@@ -445,179 +522,337 @@ pub async fn run_cli_cook(task: Option<String>, full: bool, force_refresh: bool,
 
 /// Optional built-in MCP JSON-RPC 2.0 server over stdio (`seeagents --mcp`).
 pub async fn run_mcp_stdio() {
-    let stdin = io::stdin();
-    let mut stdout = io::stdout();
+    let _ = serve_mcp(
+        BufReader::new(io::stdin()),
+        io::stdout(),
+        handle_mcp_request,
+    )
+    .await;
+}
 
-    for line in stdin.lock().lines() {
-        let Ok(raw) = line else { break };
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-
-        let id = req.get("id").cloned();
-        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-
-        if id.is_none() || method.starts_with("notifications/") {
-            continue;
-        }
-        let id = id.unwrap();
-
-        let response = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": {
-                        "name": "seeagents",
-                        "version": env!("CARGO_PKG_VERSION")
-                    }
-                }
-            }),
-            "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "tools": [
-                        {
-                            "name": "seeagents_cook_order",
-                            "description": "Tell the user which AI subscription account (OpenAI Codex, Claude, Antigravity) to burn first based on expiring Banked Resets, weekly reset timing, real remaining tokens, and dollar value at risk. All expiry dates are shown in the user's local timezone.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "task": {
-                                        "type": "string",
-                                        "enum": ["all", "coding", "agent", "refactoring", "reasoning", "writing"],
-                                        "description": "Optional task type to filter the cook order."
-                                    },
-                                    "refresh": {
-                                        "type": "boolean",
-                                        "description": "Force-refresh live provider quotas before ranking."
-                                    }
-                                }
-                            }
-                        },
-                        {
-                            "name": "seeagents_status",
-                            "description": "Get the full multi-account quota snapshot, Banked Reset local-timezone expiry dates, 14-day deadlines, and codex-reset.com global reset probability.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "refresh": {
-                                        "type": "boolean",
-                                        "description": "Force-refresh all connected accounts first."
-                                    }
-                                }
-                            }
-                        },
-                        {
-                            "name": "seeagents_refresh",
-                            "description": "Force-sync live quotas & reset radar across all connected Codex, Claude, and Antigravity accounts, then return the updated Cook Order.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {}
-                            }
-                        },
-                        {
-                            "name": "seeagents_delegate",
-                            "description": "Hand one self-contained task (review, second opinion, independent subtask) to another company's coding agent (Codex or Claude Code) with the user's own login, and get back only its short final answer. Auto picks the agent with the most quota left. Pass file paths, not file contents.",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": {
-                                    "task": { "type": "string", "description": "What to do, with the relevant file paths." },
-                                    "to": { "type": "string", "enum": ["auto", "codex", "claude", "agy"] },
-                                    "cwd": { "type": "string", "description": "Project folder (absolute)." },
-                                    "write": { "type": "boolean", "description": "Allow the sub-agent to edit files (default false: read-only)." },
-                                    "fresh": { "type": "boolean", "description": "Start a new sub-session instead of resuming the last one for this folder." }
-                                },
-                                "required": ["task", "cwd"]
-                            }
-                        }
-                    ]
-                }
-            }),
-            "tools/call" => {
-                let params = req.get("params").cloned().unwrap_or(Value::Null);
-                let tool_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or(Value::Null);
-
-                let call_result = match tool_name {
-                    "seeagents_cook_order" => {
-                        let task = args.get("task").and_then(|t| t.as_str());
-                        let refresh = args
-                            .get("refresh")
-                            .and_then(|r| r.as_bool())
-                            .unwrap_or(false);
-                        let lang = args.get("lang").and_then(|l| l.as_str()).unwrap_or("en");
-                        fetch_text_for_client(task, false, refresh, lang).await
-                    }
-                    "seeagents_status" => {
-                        let refresh = args
-                            .get("refresh")
-                            .and_then(|r| r.as_bool())
-                            .unwrap_or(false);
-                        let lang = args.get("lang").and_then(|l| l.as_str()).unwrap_or("en");
-                        fetch_text_for_client(None, true, refresh, lang).await
-                    }
-                    "seeagents_refresh" => {
-                        let lang = args.get("lang").and_then(|l| l.as_str()).unwrap_or("en");
-                        fetch_text_for_client(None, false, true, lang).await
-                    }
-                    "seeagents_delegate" => {
-                        let str_arg = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
-                        let to = crate::delegate::Target::parse(str_arg("to"));
-                        let cwd = std::path::PathBuf::from(str_arg("cwd"));
-                        let req = crate::delegate::DelegateReq {
-                            to,
-                            task: str_arg("task").to_owned(),
-                            cwd,
-                            write: args.get("write").and_then(Value::as_bool).unwrap_or(false),
-                            fresh: args.get("fresh").and_then(Value::as_bool).unwrap_or(false),
-                            max_chars: 6000,
-                            timeout: std::time::Duration::from_secs(1200),
-                        };
-                        crate::delegate::run(req)
-                            .await
-                            .map(|r| crate::delegate::format_result(&r))
-                    }
-                    other => Err(format!("Unknown tool: {other}")),
+async fn serve_mcp<F, Fut>(
+    input: impl AsyncBufRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+    handle: F,
+) -> io::Result<()>
+where
+    F: Fn(Value, Value) -> Fut,
+    Fut: Future<Output = Value>,
+{
+    let mut lines = input.lines();
+    let mut reading = true;
+    // Delegations share the session-resume file and may write into the same
+    // checkout. Keep those calls serial while servicing other requests.
+    let delegate_slot = tokio::sync::Mutex::new(());
+    let mut pending = FuturesUnordered::new();
+    let mut active = HashMap::<Value, AbortHandle>::new();
+    while reading || !pending.is_empty() {
+        let response = tokio::select! {
+            Some((id, result)) = pending.next(), if !pending.is_empty() => {
+                active.remove(&id);
+                let Ok(reply) = result else { continue };
+                reply
+            }
+            line = lines.next_line(), if reading => {
+                let Some(line) = line? else {
+                    reading = false;
+                    continue;
                 };
-
-                match call_result {
-                    Ok(text) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": text }],
-                            "isError": false
-                        }
-                    }),
-                    Err(err) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": err }],
-                            "isError": true
-                        }
-                    }),
+                let Ok(req) = serde_json::from_str::<Value>(&line) else { continue };
+                let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                if method == "notifications/cancelled"
+                    && let Some(cancel) = req.pointer("/params/requestId").and_then(|id| active.get(id))
+                {
+                    cancel.abort();
+                }
+                let Some(id) = req.get("id").cloned() else { continue };
+                if method.starts_with("notifications/") {
+                    continue;
+                }
+                if active.contains_key(&id) {
+                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": "Duplicate active request ID"}})
+                } else if method == "tools/call" {
+                    if pending.len() < 32 {
+                        let delegate = req.pointer("/params/name").and_then(Value::as_str) == Some("seeagents_delegate");
+                        let response = handle(req, id.clone());
+                        let slot = &delegate_slot;
+                        let (call, cancel) = abortable(async move {
+                            let _guard = if delegate { Some(slot.lock().await) } else { None };
+                            response.await
+                        });
+                        active.insert(id.clone(), cancel);
+                        pending.push(async move { (id, call.await) });
+                        continue;
+                    }
+                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": "Too many pending tool calls"}})
+                } else {
+                    handle(req, id).await
                 }
             }
-            _ => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("Method not found: {method}") }
-            }),
         };
+        let mut serialized = serde_json::to_vec(&response)?;
+        serialized.push(b'\n');
+        output.write_all(&serialized).await?;
+        output.flush().await?;
+    }
+    Ok(())
+}
 
-        if let Ok(serialized) = serde_json::to_string(&response) {
-            let _ = writeln!(stdout, "{serialized}");
-            let _ = stdout.flush();
+async fn handle_mcp_request(req: Value, id: Value) -> Value {
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "seeagents",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        }),
+        "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": [
+                    {
+                        "name": "seeagents_cook_order",
+                        "description": "Tell the user which AI subscription account (OpenAI Codex, Claude, Antigravity) to burn first based on expiring Banked Resets, weekly reset timing, real remaining tokens, and dollar value at risk. All expiry dates are shown in the user's local timezone.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "task": {
+                                    "type": "string",
+                                    "enum": ["all", "coding", "agent", "refactoring", "reasoning", "writing"],
+                                    "description": "Optional task type to filter the cook order."
+                                },
+                                "refresh": {
+                                    "type": "boolean",
+                                    "description": "Force-refresh live provider quotas before ranking."
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "name": "seeagents_status",
+                        "description": "Get the full multi-account quota snapshot, Banked Reset local-timezone expiry dates, 14-day deadlines, and codex-reset.com global reset probability.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "refresh": {
+                                    "type": "boolean",
+                                    "description": "Force-refresh all connected accounts first."
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "name": "seeagents_refresh",
+                        "description": "Force-sync live quotas & reset radar across all connected Codex, Claude, and Antigravity accounts, then return the updated Cook Order.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {}
+                        }
+                    },
+                    {
+                        "name": "seeagents_delegate",
+                        "description": "Hand one self-contained task (review, second opinion, independent subtask) to another company's coding agent (Codex or Claude Code) with the user's own login, and get back only its short final answer. Auto picks the agent with the most quota left. Pass file paths, not file contents.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "task": { "type": "string", "description": "What to do, with the relevant file paths." },
+                                "to": { "type": "string", "enum": ["auto", "codex", "claude", "agy"] },
+                                "cwd": { "type": "string", "description": "Project folder (absolute)." },
+                                "write": { "type": "boolean", "description": "Allow the sub-agent to edit files (default false: read-only)." },
+                                "fresh": { "type": "boolean", "description": "Start a new sub-session instead of resuming the last one for this folder." }
+                            },
+                            "required": ["task", "cwd"]
+                        }
+                    }
+                ]
+            }
+        }),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or(Value::Null);
+            let tool_name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(Value::Null);
+
+            let call_result = match tool_name {
+                "seeagents_cook_order" => {
+                    let task = args.get("task").and_then(|t| t.as_str());
+                    let refresh = args
+                        .get("refresh")
+                        .and_then(|r| r.as_bool())
+                        .unwrap_or(false);
+                    let lang = args.get("lang").and_then(|l| l.as_str()).unwrap_or("en");
+                    fetch_text_for_client(task, false, refresh, lang).await
+                }
+                "seeagents_status" => {
+                    let refresh = args
+                        .get("refresh")
+                        .and_then(|r| r.as_bool())
+                        .unwrap_or(false);
+                    let lang = args.get("lang").and_then(|l| l.as_str()).unwrap_or("en");
+                    fetch_text_for_client(None, true, refresh, lang).await
+                }
+                "seeagents_refresh" => {
+                    let lang = args.get("lang").and_then(|l| l.as_str()).unwrap_or("en");
+                    fetch_text_for_client(None, false, true, lang).await
+                }
+                "seeagents_delegate" => {
+                    let str_arg = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
+                    let to = crate::delegate::Target::parse(str_arg("to"));
+                    let cwd = std::path::PathBuf::from(str_arg("cwd"));
+                    let req = crate::delegate::DelegateReq {
+                        to,
+                        task: str_arg("task").to_owned(),
+                        cwd,
+                        write: args.get("write").and_then(Value::as_bool).unwrap_or(false),
+                        fresh: args.get("fresh").and_then(Value::as_bool).unwrap_or(false),
+                        max_chars: 6000,
+                        timeout: std::time::Duration::from_secs(1200),
+                    };
+                    crate::delegate::run(req)
+                        .await
+                        .map(|r| crate::delegate::format_result(&r))
+                }
+                other => Err(format!("Unknown tool: {other}")),
+            };
+
+            match call_result {
+                Ok(text) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": false
+                    }
+                }),
+                Err(err) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": err }],
+                        "isError": true
+                    }
+                }),
+            }
         }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("Method not found: {method}") }
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_refresh_respects_stored_provider_and_account_switches() {
+        let account = |id: &str, provider: &str, enabled: bool, credentials: Value| {
+            serde_json::from_value(json!({
+                "id": id, "provider": provider, "source": "manual", "label": id,
+                "enabled": enabled, "credentials": credentials
+            }))
+            .unwrap()
+        };
+        let store = PersistedStore {
+            settings: json!({"providers": {"codex": false}}),
+            accounts: vec![
+                account("disabled-provider", "codex", true, json!({})),
+                account("disabled-account", "claude", false, json!({})),
+                account("no-credentials", "claude", true, Value::Null),
+                account("enabled", "claude", true, json!({})),
+            ],
+            ..Default::default()
+        };
+        let ids: Vec<_> = offline_refresh_accounts(store).map(|a| a.id).collect();
+        assert_eq!(ids, ["enabled"]);
+    }
+
+    #[tokio::test]
+    async fn local_api_rejects_redirect_errors_and_timeouts() {
+        use axum::{Router, http::StatusCode, response::Redirect, routing::get};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/ok", get(|| async { "ok" }))
+            .route("/redirect", get(|| async { Redirect::temporary("/ok") }))
+            .route("/failed", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+            .route("/waiting", get(std::future::pending::<StatusCode>));
+        let server = tokio::spawn(axum::serve(listener, app).into_future());
+        let client = local_http_client().unwrap();
+        let get = |path| client.get(format!("{url}/{path}"));
+        let success = local_response(get("ok"), "lookup").await.unwrap().unwrap();
+        assert_eq!(success.text().await.unwrap(), "ok");
+        for (path, code) in [("redirect", "307"), ("failed", "503")] {
+            let error = local_response(get(path), "refresh").await.unwrap_err();
+            assert!(error.contains(code));
+        }
+        let waiting = get("waiting").timeout(Duration::from_millis(100));
+        assert_eq!(
+            local_response(waiting, "refresh").await.unwrap_err(),
+            "refresh timed out"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pending_call_allows_ping_and_cancellation_by_id() {
+        let (client, server) = io::duplex(4096);
+        let (input, output) = io::split(server);
+        let task = tokio::spawn(serve_mcp(
+            BufReader::new(input),
+            output,
+            |req, id| async move {
+                if id == "long" {
+                    std::future::pending::<()>().await;
+                }
+                handle_mcp_request(req, id).await
+            },
+        ));
+        let (read, mut write) = io::split(client);
+        let mut replies = BufReader::new(read).lines();
+        write
+            .write_all(
+                concat!(
+                    "{\"method\":\"tools/call\",\"id\":\"long\"}\n",
+                    "{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n",
+                    "{\"method\":\"ping\",\"id\":1}\n",
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(3), replies.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ping: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(ping, json!({"jsonrpc":"2.0","id":1,"result":{}}));
+        write
+            .write_all(
+                b"{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"long\"}}\n",
+            )
+            .await
+            .unwrap();
+        write.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(replies.next_line().await.unwrap().is_none());
     }
 }

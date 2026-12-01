@@ -11,7 +11,7 @@ use crate::{
     models::*,
     news,
     notifier::Notifier,
-    oauth::{self, OAuthManager},
+    oauth::OAuthManager,
     platform, providers, remote, security, sessions,
     settings::{self, Settings},
     setup,
@@ -67,8 +67,8 @@ pub struct ServerOptions {
     pub port: u16,
     /// When the preferred port can not be bound, use a free loopback port instead of failing.
     pub port_fallback: bool,
-    /// Folder with the built web UI (`index.html`). `None` = look next to the executable
-    /// and in `./web/dist`; when nothing is found only the API is served.
+    /// Folder with the built web UI (`index.html`). By default, use the installed
+    /// UI or the executable's own build checkout. Without a UI only the API is served.
     pub static_dir: Option<PathBuf>,
     /// Where `store.json`, `server.json` and `logs/` live. `None` = the default data directory.
     pub data_dir: Option<PathBuf>,
@@ -102,6 +102,8 @@ pub enum ServerError {
     NotLoopback(IpAddr),
     /// No port could be bound (`port` is the one that was asked for).
     Bind { port: u16, source: std::io::Error },
+    /// The data directory is in use or could not be locked.
+    DataDir(std::io::Error),
 }
 
 impl std::fmt::Display for ServerError {
@@ -116,6 +118,9 @@ impl std::fmt::Display for ServerError {
             ServerError::Bind { port, source } => {
                 write!(f, "could not bind 127.0.0.1:{port}: {source}")
             }
+            ServerError::DataDir(source) => {
+                write!(f, "could not acquire the data directory: {source}")
+            }
         }
     }
 }
@@ -125,6 +130,7 @@ impl std::error::Error for ServerError {
         match self {
             ServerError::NotLoopback(_) => None,
             ServerError::Bind { source, .. } => Some(source),
+            ServerError::DataDir(source) => Some(source),
         }
     }
 }
@@ -133,15 +139,24 @@ pub type Result<T> = std::result::Result<T, ServerError>;
 
 /// A running server. Dropping the handle stops the background jobs and asks the
 /// server to shut down; call [`ServerHandle::shutdown`] to wait for it.
-#[derive(Debug)]
 pub struct ServerHandle {
     addr: SocketAddr,
     data_dir: PathBuf,
     api_token: String,
     port_file: PathBuf,
+    remote: Arc<remote::Remote>,
+    oauth: Arc<OAuthManager>,
     shutdown: Option<oneshot::Sender<()>>,
     serve_task: Option<JoinHandle<()>>,
     background: Vec<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for ServerHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerHandle")
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ServerHandle {
@@ -173,9 +188,11 @@ impl ServerHandle {
             task.abort();
         }
         if let Some(tx) = self.shutdown.take() {
+            self.remote.shutdown();
+            self.oauth.shutdown();
+            let _ = std::fs::remove_file(&self.port_file);
             let _ = tx.send(());
         }
-        let _ = std::fs::remove_file(&self.port_file);
     }
 
     /// Stop accepting connections, let in-flight requests finish (up to 5 seconds),
@@ -248,9 +265,10 @@ async fn bind(ip: IpAddr, port: u16, fallback: bool) -> Result<TcpListener> {
 
 /// Record the chosen port so `seeagents open` / `cook` and other tools can find a
 /// server that had to move off the default port.
-fn write_port_file(path: &std::path::Path, port: u16) {
+fn write_port_file(path: &std::path::Path, addr: SocketAddr) {
     let body = serde_json::json!({
-        "port": port,
+        "port": addr.port(),
+        "ip": addr.ip(),
         "pid": std::process::id(),
         "version": updater::CURRENT_VERSION,
         "started_at": Utc::now().to_rfc3339(),
@@ -267,10 +285,43 @@ pub fn local_server_url() -> String {
     let recorded = std::fs::read_to_string(default_data_dir().join(PORT_FILE))
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|doc| doc.get("port").and_then(serde_json::Value::as_u64))
-        .and_then(|port| u16::try_from(port).ok())
-        .filter(|port| *port != 0);
-    format!("http://127.0.0.1:{}", recorded.unwrap_or(DEFAULT_PORT))
+        .and_then(|doc| {
+            let port = u16::try_from(doc["port"].as_u64()?).ok()?;
+            let ip: IpAddr = doc["ip"].as_str().unwrap_or("127.0.0.1").parse().ok()?;
+            (ip.is_loopback() && port != 0).then_some(SocketAddr::new(ip, port))
+        });
+    format!(
+        "http://{}",
+        recorded.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_PORT)))
+    )
+}
+
+/// Keep the file locked for the entire lifetime of the writer. Never unlink
+/// the lock file: a second opener must lock the same file after a restart.
+pub(crate) fn lock_data_dir(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    crate::store::create_private_dir(dir)?;
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("server.lock"))?;
+    lock.try_lock().map_err(std::io::Error::from)?;
+    Ok(lock)
+}
+
+/// [`lock_data_dir`], waiting a few seconds for a short-lived holder (an offline
+/// `seeagents cook --refresh` saving its results) before giving up.
+async fn lock_data_dir_waiting(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match lock_data_dir(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            other => return other,
+        }
+    }
 }
 
 /// The API token of the server that runs for this user (the default data directory).
@@ -278,12 +329,75 @@ pub fn local_api_token() -> Option<String> {
     security::read_token(&default_data_dir())
 }
 
+/// Why a local server could not be used with this user's token.
+#[derive(Debug)]
+pub enum LocalServerError {
+    /// Nothing answers there (no server running).
+    Unreachable,
+    /// Something answers that cannot prove it holds this user's token.
+    Unverified(String),
+}
+
+/// Base URL of this user's running server, after it proved (without the token being
+/// sent) that it knows this user's API token. Another local account's process that
+/// took over the recorded port fails the check, so the token is never sent to it.
+pub async fn verified_local_server(
+    client: &reqwest::Client,
+    token: &str,
+) -> std::result::Result<String, LocalServerError> {
+    verify_server(client, local_server_url(), token).await
+}
+
+async fn verify_server(
+    client: &reqwest::Client,
+    url: String,
+    token: &str,
+) -> std::result::Result<String, LocalServerError> {
+    let challenge = security::new_challenge();
+    let response = client
+        .get(format!("{url}/api/health"))
+        .query(&[("challenge", challenge.as_str())])
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_connect() {
+                LocalServerError::Unreachable
+            } else {
+                LocalServerError::Unverified(format!("{url}: {}", e.without_url()))
+            }
+        })?;
+    let proof = response
+        .json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|v| v.get("proof").and_then(|p| p.as_str()).map(str::to_owned));
+    let expected = security::server_proof(token, &challenge);
+    match proof {
+        Some(p) if crate::phone_crypto::same(p.as_bytes(), expected.as_bytes()) => Ok(url),
+        _ => Err(LocalServerError::Unverified(format!(
+            "{url} is not this user's SeeAgents server (or an older version); the API token was not sent"
+        ))),
+    }
+}
+
 /// Start the server. Returns once the port is bound and requests are being served.
 pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     if !opts.bind.is_loopback() {
         return Err(ServerError::NotLoopback(opts.bind));
     }
-    let data_dir = opts.data_dir.clone().unwrap_or_else(default_data_dir);
+    let listener = bind(opts.bind, opts.port, opts.port_fallback).await?;
+    let addr = listener.local_addr().map_err(|source| ServerError::Bind {
+        port: opts.port,
+        source,
+    })?;
+    let data_dir = std::path::absolute(opts.data_dir.clone().unwrap_or_else(default_data_dir))
+        .map_err(ServerError::DataDir)?;
+    let lease = Arc::new(
+        lock_data_dir_waiting(&data_dir)
+            .await
+            .map_err(ServerError::DataDir)?,
+    );
     crate::schedules::init(&data_dir);
     crate::attachments::init(&data_dir);
     // Before anything can spawn an owned process: what the last run left behind.
@@ -296,17 +410,11 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     }
 
     let store = Arc::new(match &opts.data_dir {
-        Some(dir) => Store::load_from(dir),
+        Some(_) => Store::load_from(&data_dir),
         None => Store::load(),
     });
     settings::set_current(store.settings().await);
 
-    // Bind before anything slow so a cold start never leaves the UI without a server.
-    let listener = bind(opts.bind, opts.port, opts.port_fallback).await?;
-    let addr = listener.local_addr().map_err(|source| ServerError::Bind {
-        port: opts.port,
-        source,
-    })?;
     let port = addr.port();
     BOUND_PORT.store(port, Ordering::Relaxed);
 
@@ -322,47 +430,50 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         store,
         http: providers::build_http_client(),
         news: RwLock::new(NewsSnapshot::default()),
-        oauth: Arc::new(OAuthManager::new()),
+        oauth: Arc::new(OAuthManager::for_server(addr, Arc::clone(&lease))),
         notifier: Arc::new(Notifier::new()),
         updater: Arc::new(updater::UpdateManager::new()),
-        guard: security::Guard::new(port, api_token.as_str()),
+        guard: security::Guard::for_addr(addr, api_token.as_str()),
         remote: remote::Remote::new(&data_dir),
         port,
         data_dir: data_dir.clone(),
     });
 
-    let background = if opts.background_tasks {
-        if let Some(previous) = previous_owned.filter(|j| !j.records.is_empty()) {
-            tokio::task::spawn_blocking(move || {
-                let killed = owned::registry::reconcile(previous)
-                    .iter()
-                    .filter(|(_, d)| matches!(d, owned::registry::Decision::Kill { .. }))
-                    .count();
-                tracing::info!(killed, "owned sessions from the last run reconciled");
-                // Only now may a session be resumed: its old process is gone.
-                owned::registry::mark_reconciled();
-            });
-        } else {
+    if let Some(previous) = previous_owned.filter(|j| !j.records.is_empty()) {
+        tokio::task::spawn_blocking(move || {
+            let _lease = lease;
+            let killed = owned::registry::reconcile(previous)
+                .iter()
+                .filter(|(_, d)| matches!(d, owned::registry::Decision::Kill { .. }))
+                .count();
+            tracing::info!(killed, "owned sessions from the last run reconciled");
+            // Only now may a session be resumed: its old process is gone.
             owned::registry::mark_reconciled();
-        }
-        spawn_background(&state)
+        });
     } else {
         owned::registry::mark_reconciled();
+    }
+    let background = if opts.background_tasks {
+        spawn_background(&state)
+    } else {
         Vec::new()
     };
 
-    let static_dir = opts
-        .static_dir
-        .clone()
-        .filter(|dir| dir.is_dir())
-        .or_else(resolve_web_dist);
+    let static_dir = match opts.static_dir {
+        Some(dir) => std::path::absolute(dir)
+            .ok()
+            .filter(|d| d.join("index.html").is_file()),
+        None => std::env::current_exe()
+            .ok()
+            .and_then(|exe| resolve_web_dist(&exe)),
+    };
     let serves_ui = static_dir.is_some();
     // Ends the live feeds on shutdown: graceful shutdown waits for open streams.
     let (closing_tx, closing_rx) = tokio::sync::watch::channel(false);
     let app = build_router(Arc::clone(&state), static_dir.clone())
         .layer(axum::Extension(Closing(closing_rx)));
     // Phone requests are checked against an allow-list, then served by this same router.
-    state.remote.attach(app.clone(), port, static_dir);
+    state.remote.attach(app.clone(), addr, static_dir);
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let serve_task = tokio::spawn(async move {
@@ -384,7 +495,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     }
 
     let port_file = data_dir.join(PORT_FILE);
-    write_port_file(&port_file, port);
+    write_port_file(&port_file, addr);
     tracing::info!(
         port,
         fallback = port != opts.port && opts.port != 0,
@@ -399,6 +510,8 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         data_dir,
         api_token,
         port_file,
+        remote: Arc::clone(&state.remote),
+        oauth: Arc::clone(&state.oauth),
         shutdown: Some(shutdown_tx),
         serve_task: Some(serve_task),
         background,
@@ -762,6 +875,9 @@ async fn get_settings(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 /// Things that have to happen outside the store when a setting changes.
 async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings) {
     settings::set_current(new.clone());
+    if old.privacy.redact_secrets != new.privacy.redact_secrets {
+        board::clear_caches();
+    }
     // Thresholds, roots and provider toggles all shape the board.
     invalidate_board_cache();
     if old.phone_approvals != new.phone_approvals {
@@ -781,10 +897,6 @@ async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings)
             Ok(Err(error)) => tracing::warn!(%error, "could not sync the delegate skill"),
             Err(_) => {}
         }
-    }
-    if old.privacy.redact_secrets != new.privacy.redact_secrets {
-        // Cached parse results hold text redacted under the old rule.
-        board::clear_caches();
     }
     // Under the desktop shell the autostart plugin owns the login item (the shell
     // watches this setting); writing a second one here would start the app twice.
@@ -926,41 +1038,64 @@ async fn post_focus_session(body: Bytes) -> impl IntoResponse {
 // Existing routes
 // ------------------------------------------------------------
 
-fn resolve_web_dist() -> Option<PathBuf> {
-    let cwd_dist = PathBuf::from("web/dist");
-    if cwd_dist.is_dir() {
-        return Some(cwd_dist);
+fn resolve_web_dist(exe: &std::path::Path) -> Option<PathBuf> {
+    let parent = exe.parent()?;
+    let installed = parent.join("web/dist");
+    if installed.join("index.html").is_file() {
+        return Some(installed);
     }
-    if let Ok(exe) = std::env::current_exe() {
-        // Inside seeagents.app/Contents/Resources/seeagents-server -> Contents/Resources/web/dist
-        if let Some(parent) = exe.parent() {
-            let sibling = parent.join("web/dist");
-            if sibling.is_dir() {
-                return Some(sibling);
-            }
-            // Inside target/release/seeagents -> repo/web/dist
-            if let Some(root) = parent.parent().and_then(|p| p.parent()) {
-                let repo_dist = root.join("web/dist");
-                if repo_dist.is_dir() {
-                    return Some(repo_dist);
-                }
-            }
-        }
-    }
-    None
+    // A binary built in this checkout can serve the UI built alongside its
+    // sources. An installed binary must never search its working directory or
+    // arbitrary ancestors of its installation for pages to authenticate.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let target = parent.parent()?;
+    let dist = root.join("web/dist");
+    (matches!(parent.file_name()?.to_str()?, "release" | "debug")
+        && (target == root.join("target") || target == root.join("src-tauri/target"))
+        && dist.join("index.html").is_file())
+    .then_some(dist)
 }
 
 /// Sync every enabled account of every enabled provider (`providers.*` settings).
 async fn refresh_all_accounts(state: &AppState) {
     let snapshot = state.store.snapshot().await;
     let current = settings::current();
-    for mut acc in snapshot.accounts {
+    for acc in snapshot.accounts {
         if !acc.enabled || !current.provider_enabled(acc.provider) {
             continue;
         }
-        providers::sync_account(&state.http, &mut acc).await;
-        let _ = state.store.upsert_account(acc).await;
+        if let Err(error) = sync_existing_account(state, acc).await {
+            tracing::warn!(%error, "could not save quota refresh");
+        }
     }
+}
+
+/// Apply a provider response only to the account version that requested it.
+/// Network I/O runs outside the store lock. The comparison and replacement
+/// run together under that lock and cannot recreate a deleted account.
+async fn sync_existing_account(
+    state: &AppState,
+    before: AccountRecord,
+) -> std::result::Result<bool, String> {
+    let mut refreshed = before.clone();
+    providers::sync_account(&state.http, &mut refreshed).await;
+    save_account_refresh(&state.store, &before, refreshed).await
+}
+
+pub(crate) async fn save_account_refresh(
+    store: &Store,
+    before: &AccountRecord,
+    refreshed: AccountRecord,
+) -> std::result::Result<bool, String> {
+    let version = serde_json::to_vec(before).map_err(|e| e.to_string())?;
+    Ok(store
+        .update_account(&before.id, |current| {
+            if serde_json::to_vec(current).is_ok_and(|v| v == version) {
+                *current = refreshed;
+            }
+        })
+        .await?
+        .is_some())
 }
 
 // Phone access (src/remote.rs). These routes live on the loopback API, behind the
@@ -1053,22 +1188,24 @@ async fn post_remote_pair(State(state): State<Arc<AppState>>) -> axum::response:
 }
 
 async fn post_remote_disable(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    state.remote.disable();
-    Json(state.remote.status())
+    match state.remote.disable() {
+        Ok(()) => Json(state.remote.status()).into_response(),
+        Err(e) => e.into_response(),
+    }
 }
 
 async fn delete_remote_device(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> axum::response::Response {
-    if state.remote.revoke(&id) {
-        Json(state.remote.status()).into_response()
-    } else {
-        error_json(
+    match state.remote.revoke(&id) {
+        Ok(true) => Json(state.remote.status()).into_response(),
+        Ok(false) => error_json(
             StatusCode::NOT_FOUND,
             "device_not_found",
             "No such paired phone.",
-        )
+        ),
+        Err(e) => e.into_response(),
     }
 }
 
@@ -1103,14 +1240,30 @@ async fn post_auth_exchange(
     }
 }
 
-async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(serde_json::json!({
+#[derive(Deserialize, Default)]
+struct HealthQuery {
+    challenge: Option<String>,
+}
+
+async fn health(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HealthQuery>,
+) -> impl IntoResponse {
+    let mut body = serde_json::json!({
         "ok": true,
         "app": "seeagents",
         "version": updater::CURRENT_VERSION,
         "commit": updater::CURRENT_COMMIT,
         "port": state.port,
-    }))
+    });
+    // Lets local clients check who they talk to before they send the token.
+    if let Some(challenge) = q
+        .challenge
+        .filter(|c| (16..=128).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        body["proof"] = security::server_proof(state.guard.token(), &challenge).into();
+    }
+    Json(body)
 }
 
 #[derive(Deserialize, Default)]
@@ -1215,11 +1368,35 @@ async fn merge_discovered(state: &AppState, discovered: Vec<AccountRecord>) -> (
 async fn discover_enabled(state: &AppState, keychain: bool) -> Vec<AccountRecord> {
     let current = settings::current();
     let include_keychain = keychain && current.credential_vault;
-    providers::discover_local_accounts(&state.http, include_keychain)
-        .await
-        .into_iter()
-        .filter(|acc| current.provider_enabled(acc.provider))
-        .collect()
+    let enabled = &current.providers;
+    if enabled.codex && enabled.claude && enabled.antigravity {
+        return providers::discover_local_accounts(&state.http, include_keychain).await;
+    }
+
+    let mut accounts = Vec::new();
+    if enabled.codex
+        && let Some(mut acc) = providers::codex::discover_local()
+    {
+        providers::sync_account(&state.http, &mut acc).await;
+        accounts.push(acc);
+    }
+    if enabled.antigravity {
+        if let Some(acc) = providers::antigravity::discover_local_rpc(&state.http).await {
+            accounts.push(acc);
+        } else if include_keychain
+            && let Some(mut acc) = providers::antigravity::discover_keychain().await
+        {
+            providers::sync_account(&state.http, &mut acc).await;
+            accounts.push(acc);
+        }
+    }
+    if enabled.claude
+        && let Some(mut acc) = providers::claude::discover_local(include_keychain).await
+    {
+        providers::sync_account(&state.http, &mut acc).await;
+        accounts.push(acc);
+    }
+    accounts
 }
 
 async fn post_discover(
@@ -1462,11 +1639,28 @@ async fn post_refresh_one(
     let lang = resolve_lang(q.lang.as_deref());
     let lang = lang.as_str();
     let snap = state.store.snapshot().await;
-    let Some(mut acc) = snap.accounts.into_iter().find(|a| a.id == id) else {
+    let Some(acc) = snap.accounts.into_iter().find(|a| a.id == id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    providers::sync_account(&state.http, &mut acc).await;
-    let _ = state.store.upsert_account(acc).await;
+    // A switched-off provider is not contacted (docs/API.md, `providers.*`).
+    if !settings::current().provider_enabled(acc.provider) {
+        return error_json(
+            StatusCode::CONFLICT,
+            "provider_disabled",
+            "This provider is turned off in the settings.",
+        );
+    }
+    match sync_existing_account(&state, acc).await {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => {
+            return error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "refresh_failed",
+                "Could not save the refreshed account.",
+            );
+        }
+    }
     let persisted = state.store.snapshot().await;
     let news_snap = state.news.read().await.clone();
     Json(advisor::build_dashboard(&persisted, news_snap, lang)).into_response()
@@ -1651,35 +1845,39 @@ async fn get_google_callback(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let Some(code) = params.get("code") else {
-        let err = params
-            .get("error")
-            .cloned()
-            .unwrap_or_else(|| "No authorization code was returned.".into());
-        return Html(strip_http_header(&oauth::callback_html(false, &err)));
-    };
     let Some(st) = params.get("state") else {
-        return Html(strip_http_header(&oauth::callback_html(
-            false,
-            "The state parameter is missing.",
-        )));
+        return Html(strip_http_header(
+            &state
+                .oauth
+                .callback_html(false, "The state parameter is missing."),
+        ));
+    };
+    let code = if params.contains_key("error") {
+        Err("Authorization was declined.")
+    } else {
+        params
+            .get("code")
+            .map(String::as_str)
+            .filter(|code| !code.is_empty())
+            .ok_or("No authorization code was returned.")
     };
     match state
         .oauth
         .complete_google_callback(code, st, &state.store, &state.http)
         .await
     {
-        Ok(acc) => Html(strip_http_header(&oauth::callback_html(
+        Ok(acc) => Html(strip_http_header(&state.oauth.callback_html(
             true,
             &format!(
                 "Antigravity account ({}) connected. You can return to SeeAgents.",
                 acc.label
             ),
         ))),
-        Err(e) => Html(strip_http_header(&oauth::callback_html(
-            false,
-            &format!("Could not connect Antigravity: {e}"),
-        ))),
+        Err(e) => Html(strip_http_header(
+            &state
+                .oauth
+                .callback_html(false, &format!("Could not connect Antigravity: {e}")),
+        )),
     }
 }
 
@@ -1792,8 +1990,12 @@ struct AttachmentReq {
 }
 
 /// Save an image to hand to an agent; answers its path.
-async fn post_attachment(Json(req): Json<AttachmentReq>) -> axum::response::Response {
-    match tokio::task::spawn_blocking(move || crate::attachments::save(&req.data)).await {
+async fn post_attachment(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AttachmentReq>,
+) -> axum::response::Response {
+    let dir = state.data_dir.join("attachments");
+    match tokio::task::spawn_blocking(move || crate::attachments::save_in(&dir, &req.data)).await {
         Ok(Ok(path)) => {
             Json(serde_json::json!({ "path": path.display().to_string() })).into_response()
         }
@@ -1955,10 +2157,37 @@ async fn get_history(Query(q): Query<HistoryQuery>) -> impl IntoResponse {
 
 async fn get_sessions(Query(q): Query<SessionsQuery>) -> impl IntoResponse {
     let limit = q.limit.unwrap_or(40).clamp(1, 100);
-    let list = tokio::task::spawn_blocking(move || sessions::list_unified_sessions(limit))
-        .await
-        .unwrap_or_default();
+    let list = tokio::task::spawn_blocking(move || {
+        let mut list = sessions::list_unified_sessions(limit);
+        list.iter_mut().for_each(redact_summary);
+        list
+    })
+    .await
+    .unwrap_or_default();
     Json(list)
+}
+
+/// The legacy session routes show transcript text too: the same secret masking as
+/// the board (`privacy.redactSecrets`) applies to it.
+fn redact_summary(s: &mut sessions::SessionSummary) {
+    use board::redact::redact;
+    s.title = redact(&s.title);
+    for text in [&mut s.last_user_message, &mut s.last_assistant_message]
+        .into_iter()
+        .flatten()
+    {
+        *text = redact(text);
+    }
+}
+
+fn redact_detail(d: &mut sessions::SessionDetail) {
+    redact_summary(&mut d.summary);
+    for m in &mut d.messages {
+        m.text = board::redact::redact(&m.text);
+    }
+    if let Some(e) = &mut d.last_run_error {
+        *e = board::redact::redact(e);
+    }
 }
 
 async fn get_session_detail(Path((provider_str, id)): Path<(String, String)>) -> impl IntoResponse {
@@ -1969,10 +2198,14 @@ async fn get_session_detail(Path((provider_str, id)): Path<(String, String)>) ->
         )
             .into_response();
     };
-    let res = tokio::task::spawn_blocking(move || sessions::get_session_detail(provider, &id))
-        .await
-        .ok()
-        .flatten();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut detail = sessions::get_session_detail(provider, &id)?;
+        redact_detail(&mut detail);
+        Some(detail)
+    })
+    .await
+    .ok()
+    .flatten();
     match res {
         Some(detail) => Json(detail).into_response(),
         None => (
@@ -2141,7 +2374,8 @@ struct WindowReq {
 /// Open one session in a window of its own (desktop app only; `ok: false` in a browser).
 async fn post_app_window(Json(req): Json<WindowReq>) -> impl IntoResponse {
     let valid = req.session.split_once(':').is_some_and(|(p, id)| {
-        (p == "claude" || p == "codex")
+        p.bytes().all(|c| c.is_ascii_lowercase())
+            && parse_provider(p).is_some()
             && !id.is_empty()
             && id.len() <= 200
             && id
@@ -2255,6 +2489,7 @@ const BOARD_FIRST_BUILD_WAIT: Duration = Duration::from_secs(120);
 struct BoardCache {
     last: [Option<(Instant, Bytes)>; 2],
     building: [bool; 2],
+    generation: u64,
 }
 
 static BOARD_CACHE: std::sync::LazyLock<std::sync::Mutex<BoardCache>> =
@@ -2264,6 +2499,7 @@ static BOARD_CACHE: std::sync::LazyLock<std::sync::Mutex<BoardCache>> =
 fn invalidate_board_cache() {
     if let Ok(mut cache) = BOARD_CACHE.lock() {
         cache.last = [None, None];
+        cache.generation = cache.generation.wrapping_add(1);
     }
 }
 
@@ -2307,12 +2543,16 @@ async fn rebuild_board_with<F>(index: usize, build: F) -> std::result::Result<By
 where
     F: FnOnce() -> std::result::Result<Vec<u8>, String> + Send + 'static,
 {
+    let generation = BOARD_CACHE.lock().map_err(|e| e.to_string())?.generation;
     let built = tokio::task::spawn_blocking(build)
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r);
     if let Ok(mut cache) = BOARD_CACHE.lock() {
         cache.building[index] = false;
+        if cache.generation != generation {
+            return Err("board settings changed during build".into());
+        }
         if let Ok(bytes) = &built {
             cache.last[index] = Some((Instant::now(), Bytes::from(bytes.clone())));
         }
@@ -2402,12 +2642,13 @@ async fn get_board(Query(q): Query<BoardQuery>) -> impl IntoResponse {
     let deadline = Instant::now() + BOARD_FIRST_BUILD_WAIT;
     while Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let ready = BOARD_CACHE
-            .lock()
-            .ok()
-            .and_then(|cache| cache.last[index].clone());
-        if let Some((_, body)) = ready {
-            return board_json(body);
+        if let Ok(cache) = BOARD_CACHE.lock() {
+            if let Some((_, body)) = &cache.last[index] {
+                return board_json(body.clone());
+            }
+            if !cache.building[index] {
+                break;
+            }
         }
     }
     (
@@ -2621,7 +2862,10 @@ async fn get_session_live(
                 // Coalesce a burst of deltas into one frame.
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            let snap = rx.borrow_and_update().clone();
+            let mut snap = rx.borrow_and_update().clone();
+            if board::redact::is_enabled() {
+                redact_live_text(&mut snap);
+            }
             let event = Event::default().json_data(&snap).unwrap_or_default();
             Some((
                 Ok::<_, std::convert::Infallible>(event),
@@ -2632,6 +2876,33 @@ async fn get_session_live(
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
+}
+
+/// Operate on the outgoing copy. While the reply is still streaming, hold back the
+/// word being written: a secret's first characters may only become recognizable
+/// (and masked) once the rest of it has arrived.
+fn redact_live_text(snap: &mut owned::live::Snapshot) {
+    if let Some(user) = &mut snap.user {
+        user.text = board::redact::redact_always(&user.text);
+    }
+    if snap.running && !snap.done {
+        let end = snap
+            .text
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        snap.text.truncate(end);
+    }
+    snap.text = board::redact::redact_always(&snap.text);
+}
+
+fn events_etag(etag: &str, redacting: bool) -> String {
+    format!(
+        "{}-{}\"",
+        etag.trim_end_matches('"'),
+        if redacting { "r" } else { "p" }
+    )
 }
 
 async fn get_session_events(
@@ -2649,6 +2920,9 @@ async fn get_session_events(
     match result {
         Ok(Some((etag, body))) => {
             use axum::http::header;
+            // A page read before redaction was turned on must not be revalidated
+            // with `304` once it is on: the validator names the redaction state.
+            let etag = events_etag(&etag, board::redact::is_enabled());
             // Polled every second or so: an unchanged transcript costs one header.
             let unchanged = headers
                 .get(header::IF_NONE_MATCH)
@@ -2868,12 +3142,12 @@ mod tests {
             id,
             live::Ev::Append {
                 seg: None,
-                text: "hello".into(),
+                text: "hello\n".into(),
             },
         );
         let next = next_frame().await;
         assert_eq!(next["user"]["text"], "hi");
-        assert_eq!(next["text"], "hello");
+        assert_eq!(next["text"], "hello\n");
         assert_eq!(next["running"], true);
         // An open feed does not hold up shutdown.
         let started = std::time::Instant::now();
@@ -2884,6 +3158,190 @@ mod tests {
 
     async fn json_of(resp: reqwest::Response) -> Value {
         resp.json::<Value>().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn health_proves_the_token_without_revealing_it() {
+        let (server, dir) = start("proof").await;
+        let client = http();
+        let url = server.url();
+        let token = server.api_token().to_owned();
+        assert_eq!(
+            verify_server(&client, url.clone(), &token).await.unwrap(),
+            url
+        );
+        // A server that does not know this token (another user's) is not trusted.
+        assert!(matches!(
+            verify_server(&client, url.clone(), &"0".repeat(64)).await,
+            Err(LocalServerError::Unverified(_))
+        ));
+        let plain: Value = client
+            .get(format!("{url}/api/health"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(plain.get("proof").is_none());
+        let port = server.port();
+        server.shutdown().await;
+        assert!(matches!(
+            verify_server(&client, format!("http://127.0.0.1:{port}"), &token).await,
+            Err(LocalServerError::Unreachable)
+        ));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn legacy_session_routes_mask_secrets() {
+        let summary = sessions::SessionSummary {
+            id: "s".into(),
+            resume_id: None,
+            provider: ProviderKind::Claude,
+            provider_name: "Claude".into(),
+            title: "use token=fixture1234".into(),
+            project: None,
+            cwd: None,
+            last_user_message: Some("password: fixture1234".into()),
+            last_assistant_message: None,
+            updated_at: Utc::now(),
+            status: "idle".into(),
+            message_count: 1,
+            model: None,
+            native_app: String::new(),
+        };
+        let mut detail = sessions::SessionDetail {
+            summary,
+            messages: vec![sessions::SessionMessage {
+                role: "user".into(),
+                text: "token=fixture1234".into(),
+                timestamp: None,
+                model: None,
+            }],
+            active_run: false,
+            last_run_error: None,
+        };
+        redact_detail(&mut detail);
+        let all = serde_json::to_string(&detail).unwrap();
+        assert!(!all.contains("fixture1234"), "{all}");
+    }
+
+    #[test]
+    fn events_etag_names_the_redaction_state() {
+        let on = events_etag("\"1f-2a-ff\"", true);
+        let off = events_etag("\"1f-2a-ff\"", false);
+        assert_eq!(on, "\"1f-2a-ff-r\"");
+        assert_ne!(on, off);
+    }
+
+    #[test]
+    fn live_redaction_waits_for_a_complete_line_and_masks_the_prompt() {
+        let mut snap = owned::live::Snapshot::default();
+        snap.running = true;
+        snap.user = Some(owned::live::UserMsg {
+            text: "token=fixture1234".into(),
+            at: 1,
+        });
+        snap.text = "ready\ntoken=fi".into();
+        let mut outgoing = snap.clone();
+        redact_live_text(&mut outgoing);
+        assert_eq!(outgoing.text, "ready\n");
+        let mut words = snap.clone();
+        words.text = "one two thr".into();
+        redact_live_text(&mut words);
+        assert_eq!(words.text, "one two ");
+        assert_eq!(outgoing.user.unwrap().text, "token=[REDACTED]");
+
+        snap.text.push_str("xture1234");
+        snap.done = true;
+        redact_live_text(&mut snap);
+        assert_eq!(snap.text, "ready\ntoken=[REDACTED]");
+    }
+
+    #[tokio::test]
+    async fn refresh_does_not_overwrite_edits_or_restore_a_deleted_account() {
+        let dir = temp_dir("refresh");
+        let store = Store::load_from(&dir);
+        let before: AccountRecord = serde_json::from_value(json!({
+            "id": "fixture", "provider": "codex", "source": "manual",
+            "label": "original", "enabled": true
+        }))
+        .unwrap();
+        store.upsert_account(before.clone()).await.unwrap();
+        let mut result = before.clone();
+        result.plan = Some("refreshed".into());
+        save_account_refresh(&store, &before, result.clone())
+            .await
+            .unwrap();
+        assert_eq!(store.snapshot().await.accounts[0].plan, result.plan);
+
+        store
+            .update_account(&before.id, |a| {
+                a.enabled = false;
+                a.label = "edited".into();
+            })
+            .await
+            .unwrap();
+        save_account_refresh(&store, &before, result.clone())
+            .await
+            .unwrap();
+        let current = store.snapshot().await.accounts.remove(0);
+        assert!(!current.enabled);
+        assert_eq!(current.label, "edited");
+        store.delete_account(&before.id).await.unwrap();
+        assert!(!save_account_refresh(&store, &before, result).await.unwrap());
+        assert!(store.snapshot().await.accounts.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn data_directory_has_one_writer_until_shutdown() {
+        let (first, dir) = start("single-writer").await;
+        assert!(matches!(
+            run(quiet(&dir)).await,
+            Err(ServerError::DataDir(_))
+        ));
+        assert!(lock_data_dir(&dir).is_err());
+        let recorded: Value =
+            serde_json::from_slice(&std::fs::read(dir.join(PORT_FILE)).unwrap()).unwrap();
+        assert_eq!(recorded["port"], first.port());
+        first.shutdown().await;
+        let offline_writer = lock_data_dir(&dir).unwrap();
+        assert!(matches!(
+            run(quiet(&dir)).await,
+            Err(ServerError::DataDir(_))
+        ));
+        drop(offline_writer);
+        run(quiet(&dir)).await.unwrap().shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn installed_ui_is_resolved_only_relative_to_its_binary() {
+        let dir = temp_dir("ui");
+        let bin = dir.join("install/bin");
+        let exe = bin.join("seeagents");
+        let unrelated = dir.join("web/dist");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::write(unrelated.join("index.html"), "unrelated").unwrap();
+        assert_eq!(resolve_web_dist(&exe), None);
+        let bundled = bin.join("web/dist");
+        std::fs::create_dir_all(&bundled).unwrap();
+        std::fs::write(bundled.join("index.html"), "bundled").unwrap();
+        assert_eq!(resolve_web_dist(&exe), Some(bundled));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_invalidated_build_cannot_return_or_publish_its_old_board() {
+        let result = rebuild_board_with(0, || {
+            invalidate_board_cache();
+            Ok(b"before the settings change".to_vec())
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(BOARD_CACHE.lock().unwrap().last[0].is_none());
     }
 
     /// Regression: a client that disconnects while the first board is building must

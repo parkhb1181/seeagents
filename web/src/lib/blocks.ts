@@ -18,8 +18,8 @@ export type FilesBlock = { kind: 'files'; key: string; items: FileItem[] };
 export type DelegatedBlock = { kind: 'delegated'; key: string; count: number };
 
 export type Block =
-  | { kind: 'user'; key: string; text: string }
-  | { kind: 'say'; key: string; text: string }
+  | { kind: 'user'; key: string; text: string; at?: string }
+  | { kind: 'say'; key: string; text: string; at?: string }
   | { kind: 'error'; key: string; text: string }
   | CommandsBlock
   | FilesBlock
@@ -93,7 +93,7 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
     if (e.kind === 'user' || e.kind === 'assistant') {
       if (!e.text.trim()) continue;
       closeAll();
-      blocks.push({ kind: e.kind === 'user' ? 'user' : 'say', key, text: e.text });
+      blocks.push({ kind: e.kind === 'user' ? 'user' : 'say', key, text: e.text, at: e.timestamp || undefined });
     } else if (e.kind === 'command') {
       files = null;
       if (isDelegation(e.text)) {

@@ -5,6 +5,8 @@ import { api } from '../api';
 import { useT } from '../i18n';
 import { phoneMode } from '../lib/phone';
 import { REDACTION } from '../lib/blocks';
+import { codeLanguage } from '../lib/actions';
+import { CopyButton } from './ui';
 
 // Redaction markers travel through the Markdown parser as an inline-code sentinel,
 // then come out as a localized "hidden" chip.
@@ -43,10 +45,18 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
             const raw = String(children ?? '');
             if (raw === SENTINEL) return <span className="chip-hidden">{hidden}</span>;
             if (className || raw.includes('\n')) {
+              const code = raw.replace(/\n$/, '').split(SENTINEL_CODE).join(`[${hidden}]`);
+              const lang = codeLanguage(className);
               return (
-                <pre className="code-block">
-                  <code>{raw.replace(/\n$/, '').split(SENTINEL_CODE).join(`[${hidden}]`)}</code>
-                </pre>
+                <div className="code-wrap">
+                  <div className="code-head">
+                    <span className="code-lang">{lang ?? ''}</span>
+                    <CopyButton text={code} label={t('act.copyCode')} />
+                  </div>
+                  <pre className="code-block">
+                    <code>{code}</code>
+                  </pre>
+                </div>
               );
             }
             return <code className="code-inline">{raw}</code>;

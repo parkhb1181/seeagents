@@ -77,7 +77,8 @@
     "resize": "ペイン {a} と {b} の幅を調整（ドラッグ・矢印キー、ダブルクリックで均等）",
     "missingTitle": "一覧にないセッション",
     "missingBody": "終了後の時間経過またはログ移動 · 別のセッションを選択",
-    "portTitle": "{command} が {url} で動作中：開く"
+    "portTitle": "{command} が {url} で動作中：開く",
+    "more": "その他の操作"
   },
   "tx": {
     "hidden": "非表示",
@@ -104,7 +105,12 @@
     "sending": "送信中…",
     "notSent": "送信できませんでした: {msg}",
     "discard": "破棄",
-    "replying": "返信を作成中"
+    "replying": "返信を作成中",
+    "cmdRunning": "実行中",
+    "cmdOk": "完了",
+    "newCount": "新着 {n} 件",
+    "newCount_one": "新着 1 件",
+    "toBottom": "最新へ移動"
   },
   "ev": {
     "user": "依頼",
@@ -204,7 +210,12 @@
     "sendToApp": "代わりに {app} のウィンドウへ送る",
     "takeoverBack": "SeeAgents に持ってくる",
     "broughtOver": "SeeAgents に持ってきて送信しました",
-    "queueSend": "キューに追加"
+    "queueSend": "キューに追加",
+    "plus": "追加",
+    "plusCommands": "コマンド",
+    "plusShell": "シェルコマンドを実行",
+    "plusModel": "モデルと effort",
+    "plusFork": "次のメッセージを新しい分岐で送る"
   },
   "acct": {
     "title": "アカウントと上限",
@@ -713,5 +724,40 @@
     "phones": "接続中のスマホ",
     "noPhones": "接続中のスマホはまだありません。",
     "more": "通知・中継サーバーなどの詳細設定 →"
+  },
+  "act": {
+    "copy": "コピー",
+    "copied": "コピーしました",
+    "copyFailed": "コピーできませんでした",
+    "copyMessage": "メッセージをコピー",
+    "copyCode": "コードをコピー",
+    "copyCommand": "コマンドをコピー",
+    "copyOutput": "出力をコピー",
+    "edit": "編集して送り直す",
+    "resend": "もう一度送る",
+    "copySessionId": "セッション ID をコピー",
+    "copiedId": "セッション ID をコピーしました",
+    "copyResume": "再開コマンドをコピー",
+    "copiedResume": "再開コマンドをコピーしました · ターミナルに貼り付け",
+    "copyFolder": "フォルダのパスをコピー",
+    "copiedFolder": "フォルダのパスをコピーしました",
+    "copyTitle": "タイトルをコピー",
+    "copiedTitle": "タイトルをコピーしました"
+  },
+  "keys": {
+    "title": "キーボードショートカット",
+    "workspace": "ワークスペース",
+    "composer": "メッセージ入力欄",
+    "list": "セッション一覧",
+    "help": "この一覧を表示",
+    "send": "送信 (作業中はキューに追加)",
+    "newline": "改行",
+    "recall": "前のメッセージを呼び出す (空の入力欄)",
+    "stop": "実行を止める (空の入力欄)",
+    "slash": "コマンド一覧",
+    "shell": "シェルコマンド",
+    "paste": "画像を貼り付け",
+    "rowMenu": "行メニュー",
+    "rename": "名前を変更"
   }
 }

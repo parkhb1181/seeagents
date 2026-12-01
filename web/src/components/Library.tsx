@@ -12,6 +12,7 @@ import {
   Search,
   Trash2,
   X,
+  Smartphone,
 } from 'lucide-react';
 import { api } from '../api';
 import { useT, type TKey } from '../i18n';
@@ -88,6 +89,12 @@ export function SidebarNav({
       {item('scheduled', <Clock size={16} aria-hidden="true" />, t('library.scheduled'))}
       {item('plugins', <Plug size={16} aria-hidden="true" />, t('library.plugins'))}
       {item('usage', <BarChart3 size={16} aria-hidden="true" />, t('usage.title'))}
+      <li>
+        <a href="#/mobile" className="nav-item">
+          <Smartphone size={16} aria-hidden="true" />
+          <span>{t('mobile.title')}</span>
+        </a>
+      </li>
     </ul>
   );
 }

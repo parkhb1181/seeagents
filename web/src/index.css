@@ -4100,3 +4100,77 @@ body.is-tray {
   max-height: 40vh;
   overflow-y: auto;
 }
+
+/* Mobile connect page: the QR beside the steps, phones below. */
+.mobile-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 24px;
+  align-items: flex-start;
+}
+.mobile-qr {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 20px;
+}
+.mobile-qr img,
+.mobile-qr-empty {
+  width: 260px;
+  height: 260px;
+  border-radius: var(--r-card);
+  background: #fff;
+}
+.mobile-qr-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  box-sizing: border-box;
+  background: var(--surface-2);
+  color: var(--text-2);
+  text-align: center;
+}
+.mobile-qr-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 260px;
+}
+.mobile-steps {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+.mobile-steps ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.mobile-steps h2 {
+  margin: 0 0 4px;
+  font-size: 15px;
+}
+.mobile-steps p {
+  margin: 0 0 4px;
+  line-height: 1.55;
+}
+.mobile-phones {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mobile-phones li {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+}

@@ -1,0 +1,138 @@
+import { useCallback, useEffect, useState } from 'react';
+import { RefreshCw, Smartphone } from 'lucide-react';
+import { api } from '../api';
+import { useT } from '../i18n';
+import { APK_URL } from '../lib/phone';
+import type { PairingOffer, RemoteStatus } from '../types';
+
+
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/**
+ * "Mobile connect": one QR that pairs the phone. On Android the page it opens offers
+ * the app (APK); the app shares the browser's storage, so it opens already paired.
+ */
+export function Mobile() {
+  const { t } = useT();
+  const [remote, setRemote] = useState<RemoteStatus | null>(null);
+  const [offer, setOffer] = useState<PairingOffer | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+
+  const newQr = useCallback(() => {
+    setError(null);
+    api.pairPhone().then(
+      (o) => {
+        setOffer(o);
+        api.getRemote().then(setRemote, () => {});
+      },
+      (e: unknown) => setError(errText(e)),
+    );
+  }, []);
+
+  // A fresh QR when the page opens; the phone list is polled while it is open.
+  useEffect(() => {
+    newQr();
+    let live = true;
+    const load = () => api.getRemote().then((r) => live && setRemote(r), () => {});
+    load();
+    const timer = setInterval(() => {
+      load();
+      setNow(Date.now());
+    }, 3000);
+    return () => {
+      live = false;
+      clearInterval(timer);
+    };
+  }, [newQr]);
+
+  const expired = offer ? new Date(offer.expires_at).getTime() <= now : false;
+  // The QR is single-use: once a phone used it the desktop forgets the offer.
+  const used = Boolean(offer && remote && remote.enabled && !remote.offer_expires_at);
+  const fresh = offer && !expired && !used;
+  const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+  return (
+    <div className="app">
+      <main id="main" className="page mobile-page">
+        <a href="#/" className="back-link">
+          {t('nav.back')}
+        </a>
+        <header className="page-head">
+          <div>
+            <h1>{t('mobile.title')}</h1>
+            <p className="muted">{t('mobile.subtitle')}</p>
+          </div>
+        </header>
+
+        <div className="mobile-grid">
+          <section className="card mobile-qr" aria-label={t('mobile.qrLabel')}>
+            {fresh ? (
+              <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(offer.qr_svg)}`} alt={t('phone.qrAlt')} width={260} height={260} />
+            ) : (
+              <div className="mobile-qr-empty">
+                <p>{used ? t('mobile.used') : expired ? t('mobile.expired') : error ? t('phone.error', { msg: error }) : t('common.loading')}</p>
+              </div>
+            )}
+            <div className="mobile-qr-foot">
+              <span className="muted small">{fresh ? t('phone.expires', { time: clock(offer.expires_at) }) : ''}</span>
+              <button type="button" className="btn" onClick={newQr}>
+                <RefreshCw size={14} aria-hidden="true" /> {t('mobile.newQr')}
+              </button>
+            </div>
+            {offer?.via === 'lan' && <p className="muted small">{t('mobile.lanOnly')}</p>}
+          </section>
+
+          <section className="mobile-steps" aria-label={t('mobile.stepsLabel')}>
+            <ol>
+              <li>
+                <h2>{t('mobile.step1')}</h2>
+                <p className="muted">{t('mobile.step1Body')}</p>
+              </li>
+              <li>
+                <h2>{t('mobile.step2')}</h2>
+                <p className="muted">{t('mobile.step2Android')}</p>
+                <p className="muted">{t('mobile.step2Iphone')}</p>
+                <a className="link-btn small" href={APK_URL} target="_blank" rel="noreferrer noopener" onClick={(e) => {
+                  e.preventDefault();
+                  api.openUrl(APK_URL).catch(() => window.open(APK_URL, '_blank', 'noopener'));
+                }}>
+                  {t('mobile.apkLink')}
+                </a>
+              </li>
+              <li>
+                <h2>{t('mobile.step3')}</h2>
+                <p className="muted">{t('mobile.step3Body')}</p>
+              </li>
+            </ol>
+          </section>
+        </div>
+
+        <section aria-label={t('mobile.phones')}>
+          <h2>{t('mobile.phones')}</h2>
+          {remote && remote.devices.length > 0 ? (
+            <ul className="mobile-phones">
+              {remote.devices.map((d) => (
+                <li key={d.id} className="card">
+                  <Smartphone size={18} aria-hidden="true" />
+                  <span className="grow">
+                    <strong>{d.name}</strong>
+                    <span className="muted small"> · {d.last_seen ? t('phone.lastSeen', { time: clock(d.last_seen) }) : t('phone.neverSeen')}</span>
+                  </span>
+                  <button type="button" className="btn" onClick={() => api.removePhone(d.id).then(setRemote, (e: unknown) => setError(errText(e)))}>
+                    {t('phone.remove')}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="muted">{t('mobile.noPhones')}</p>
+          )}
+          <p className="muted small">
+            <a href="#/settings?tab=phone">{t('mobile.more')}</a>
+          </p>
+        </section>
+      </main>
+    </div>
+  );
+}

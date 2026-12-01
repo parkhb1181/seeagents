@@ -4,6 +4,7 @@ import { useT } from './i18n';
 import { parseHash, type Route, type RouteName } from './lib/route';
 import { Accounts } from './screens/Accounts';
 import { Settings } from './screens/Settings';
+import { Mobile } from './screens/Mobile';
 import { Tray } from './screens/Tray';
 import { Workspace } from './screens/Workspace';
 import { PhoneGate } from './components/Phone';
@@ -64,6 +65,7 @@ function Shell() {
       accounts: `${t('acct.title')} · SeeAgents`,
       settings: `${t('nav.settings')} · SeeAgents`,
       tray: 'SeeAgents',
+      mobile: `${t('mobile.title')} · SeeAgents`,
     };
     document.title = titles[route.name];
   }, [route.name, t]);
@@ -85,6 +87,7 @@ function Shell() {
       {route.name === 'accounts' && <Accounts />}
       {route.name === 'settings' && <Settings />}
       {route.name === 'tray' && <Tray />}
+      {route.name === 'mobile' && <Mobile />}
       {route.name === 'workspace' && <Workspace key={route.solo ?? 'main'} openParam={route.open} solo={route.solo} />}
       </PhoneGate>
     </ErrorBoundary>

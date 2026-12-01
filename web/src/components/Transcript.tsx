@@ -690,9 +690,13 @@ export const Transcript = memo(function Transcript({
             onShowing={setShowing}
           />
           {live && following && blocks.length > 0 && !changesOnly && (
-            <span className="tx-live">
-              <span className="pulse" aria-hidden="true" />
-              {t('tx.following')}
+            <span className="tx-live" role="status">
+              <span className="typing" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
+              <span className="sr-only">{t('tx.following')}</span>
             </span>
           )}
         </div>

@@ -16,6 +16,7 @@ import {
   groupByProject,
   isUnseen,
   providerOfModel,
+  tallySubagents,
 } from './status';
 import type { AgentStatus, BoardSession, BoardSnapshot, ChatEvent, QuotaWindow, SubagentSummary } from '../types';
 
@@ -345,5 +346,17 @@ describe('providerOfModel', () => {
     expect(providerOfModel('gpt-6.2-sol', 'claude')).toBe('codex');
     expect(providerOfModel('gemini-3-pro', 'claude')).toBe('antigravity');
     expect(providerOfModel(null, 'codex')).toBe('codex');
+  });
+});
+
+describe('tallySubagents', () => {
+  it('counts working, finished (stopped included), waiting and failed', () => {
+    const st = (status: 'running' | 'needs' | 'failed' | 'stopped' | 'done') => ({ status });
+    expect(tallySubagents([st('running'), st('running'), st('done'), st('stopped'), st('needs'), st('failed')])).toEqual({
+      running: 2,
+      done: 2,
+      needs: 1,
+      failed: 1,
+    });
   });
 });

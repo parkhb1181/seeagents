@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { BarChart3, Clock, Copy, Plug, Plus, Search, Smartphone } from 'lucide-react';
+import { Clock, Copy, Plug, Plus, Smartphone } from 'lucide-react';
 import { useT } from '../i18n';
 
 // The library's entry points, on first paint in the sidebar; the pages themselves
@@ -7,7 +7,22 @@ import { useT } from '../i18n';
 
 export type LibraryView = 'search' | 'artifacts' | 'scheduled' | 'plugins' | 'usage';
 
-/** The sidebar's top menu: new session, search, artifacts, scheduled, plugins. */
+let searchSeed = '';
+
+/** Words typed in the sidebar's session filter, handed to the conversation search it opens. */
+export function seedSearch(q: string) {
+  searchSeed = q;
+}
+
+/** The seeded words, once: the search page starts with them. */
+export function takeSearchSeed(): string {
+  const q = searchSeed;
+  searchSeed = '';
+  return q;
+}
+
+/** The sidebar's top menu: new session, artifacts, scheduled, plugins, phone. Search is
+ *  the filter box below it (Enter searches the conversations); usage sits with the limits. */
 export function SidebarNav({
   active,
   onNew,
@@ -39,11 +54,9 @@ export function SidebarNav({
           <span>{t('library.new')}</span>
         </button>
       </li>
-      {item('search', <Search size={16} aria-hidden="true" />, t('library.search'))}
       {item('artifacts', <Copy size={16} aria-hidden="true" />, t('library.artifacts'))}
       {item('scheduled', <Clock size={16} aria-hidden="true" />, t('library.scheduled'))}
       {item('plugins', <Plug size={16} aria-hidden="true" />, t('library.plugins'))}
-      {item('usage', <BarChart3 size={16} aria-hidden="true" />, t('usage.title'))}
       <li>
         <a href="#/mobile" className="nav-item">
           <Smartphone size={16} aria-hidden="true" />

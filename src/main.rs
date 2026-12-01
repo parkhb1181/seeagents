@@ -14,17 +14,22 @@
 use seeagents::{ServerOptions, cli};
 use std::{path::PathBuf, process::ExitCode};
 
-fn value_after(args: &[String], names: &[&str]) -> Option<String> {
-    args.iter()
-        .position(|a| names.contains(&a.as_str()))
-        .and_then(|i| args.get(i + 1))
-        .cloned()
+/// The value after an option. An option given without one (at the end, or followed by
+/// another option) is a usage error, not "use the default data directory".
+fn value_after(args: &[String], names: &[&str]) -> Result<Option<String>, String> {
+    let Some(i) = args.iter().position(|a| names.contains(&a.as_str())) else {
+        return Ok(None);
+    };
+    match args.get(i + 1) {
+        Some(value) if !value.starts_with('-') => Ok(Some(value.clone())),
+        _ => Err(format!("{} needs a value", args[i])),
+    }
 }
 
 fn server_options(args: &[String]) -> Result<ServerOptions, String> {
     let mut opts = ServerOptions::default();
     let port =
-        value_after(args, &["--port", "-p"]).or_else(|| std::env::var("SEEAGENTS_PORT").ok());
+        value_after(args, &["--port", "-p"])?.or_else(|| std::env::var("SEEAGENTS_PORT").ok());
     if let Some(raw) = port {
         opts.port = raw
             .trim()
@@ -38,8 +43,8 @@ fn server_options(args: &[String]) -> Result<ServerOptions, String> {
     if args.iter().any(|a| a == "--no-background") {
         opts.background_tasks = false;
     }
-    opts.static_dir = value_after(args, &["--static-dir"]).map(PathBuf::from);
-    opts.data_dir = value_after(args, &["--data-dir"])
+    opts.static_dir = value_after(args, &["--static-dir"])?.map(PathBuf::from);
+    opts.data_dir = value_after(args, &["--data-dir"])?
         .or_else(|| {
             std::env::var("SEEAGENTS_DATA_DIR")
                 .ok()
@@ -84,61 +89,34 @@ async fn serve(args: &[String]) -> ExitCode {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let Some(first) = args.first().map(String::as_str) else {
-        return serve(&args).await;
-    };
-    match first {
-        "--mcp" | "mcp" => cli::mcp_stdio().await,
-        "skill" => cli::skill_guide(),
-        "cook" | "status" | "refresh" => {
-            let mut task = None;
-            let mut refresh = first == "refresh";
-            let full = first == "status";
-            let mut lang = std::env::var("SEEAGENTS_LANG").unwrap_or_else(|_| "en".to_owned());
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--task" | "-t" if i + 1 < args.len() => {
-                        task = Some(args[i + 1].clone());
-                        i += 2;
-                    }
-                    "--lang" | "-l" if i + 1 < args.len() => {
-                        lang = args[i + 1].clone();
-                        i += 2;
-                    }
-                    "--ko" => {
-                        lang = "ko".into();
-                        i += 1;
-                    }
-                    "--refresh" | "-r" => {
-                        refresh = true;
-                        i += 1;
-                    }
-                    _ => i += 1,
-                }
-            }
-            cli::cook(task, full, refresh, &lang).await;
-        }
-        "delegate" => return cli::delegate(&args[1..]).await,
-        "approve-hook" => return cli::approve_hook().await,
-        "open" => {
-            if let Err(message) = cli::open_dashboard().await {
-                eprintln!("seeagents: {message}");
-                return ExitCode::FAILURE;
-            }
-        }
-        // Diagnostic: numbers only, never titles or transcript text.
-        "board" => cli::board_counts(args.iter().any(|a| a == "--all")),
-        "update" => cli::update(args.iter().any(|a| a == "--check" || a == "-c")).await,
-        "--version" | "-V" | "version" => println!("{}", cli::version_line()),
-        "--help" | "-h" | "help" => println!(
-            "seeagents [serve] [--port N] [--no-port-fallback] [--static-dir DIR] [--data-dir DIR] [--no-background]\n\
-             seeagents cook | status | refresh [--task T] [--lang ko|en|ja|zh-CN]\n\
-             seeagents delegate [--to auto|codex|claude|agy] [--write] [--fresh] [--cd DIR] [--max-chars N] [--timeout SECS] [--json] TASK...\n\
-             seeagents board [--all] | open | update [--check] | skill | --mcp | version"
-        ),
-        // `serve`, flags, or anything unknown: start the server (the historical default).
-        _ => return serve(&args).await,
+    match cli::Command::parse(&args) {
+        Some(command) => command.run().await,
+        // No command, `serve`, server flags and unknown arguments historically start the server.
+        None => serve(&args).await,
     }
-    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    #[test]
+    fn options_without_a_value_are_usage_errors() {
+        for list in [
+            &["serve", "--data-dir"][..],
+            &["--data-dir", "--port", "5000"],
+            &["--static-dir"],
+            &["serve", "-p"],
+        ] {
+            assert!(server_options(&args(list)).is_err(), "{list:?}");
+        }
+        let opts =
+            server_options(&args(&["serve", "--data-dir", "/tmp/x", "--port", "5000"])).unwrap();
+        assert_eq!(opts.data_dir, Some(PathBuf::from("/tmp/x")));
+        assert_eq!(opts.port, 5000);
+    }
 }

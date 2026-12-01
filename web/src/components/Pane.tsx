@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
-import { ArrowUp, ChevronDown, FileDiff, GitCompare, ImagePlus, Plus, Terminal as TerminalSquare, Square, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
+import { ArrowUp, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Plus, Terminal as TerminalSquare, Square, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
 import { imageForUpload, imageLines, PHONE_MAX_BYTES } from '../lib/attach';
@@ -14,12 +14,31 @@ import { useSessionMeta } from '../state/app';
 import { QuotaRing } from './QuotaRing';
 import { ModelCard } from './ModelCard';
 import type { BoardSession, ModelsResp, QuotaWindow, PaneRef, ShellResp, SlashCommand } from '../types';
-import { Menu } from './Menu';
+import { Menu, type MenuItem } from './Menu';
+
+/** Menu row with its one-key shortcut shown on the right. */
+function MenuLabel({ text, keys }: { text: string; keys: string }) {
+  return (
+    <>
+      <span className="menu-text">{text}</span>
+      <kbd>{keys}</kbd>
+    </>
+  );
+}
 import { SubagentDock } from './Subagents';
 import { Transcript, useSessionEvents } from './Transcript';
 import { addPending, reconcilePending, type Pending } from '../lib/live';
 import { useLiveFeed, useLiveReply } from '../lib/useLive';
 import { RichText, StateCard, StatusDot } from './ui';
+import { copyText, recallStep, resumeCommand, sentHistory } from '../lib/actions';
+
+/** Text handed to the composer from elsewhere in the pane; `seq` changes each time. */
+export interface ComposerInsert {
+  text: string;
+  seq: number;
+  /** append (default): add below the draft · replace: put in place of it · send: send it now. */
+  mode?: 'append' | 'replace' | 'send';
+}
 
 export interface PaneAccount {
   name: string;
@@ -161,6 +180,7 @@ function Composer({
   outbox,
   onSwitch,
   insert,
+  history,
 }: {
   session: BoardSession;
   account: PaneAccount | null;
@@ -169,8 +189,10 @@ function Composer({
   outbox: Outbox;
   /** Show another session in this pane (a conversation brought over as a new branch). */
   onSwitch: (ref: PaneRef) => void;
-  /** Text handed in from elsewhere in the pane (review notes); `seq` changes each time. */
-  insert?: { text: string; seq: number } | null;
+  /** Text handed in from elsewhere in the pane (review notes, edit, send again). */
+  insert?: ComposerInsert | null;
+  /** The session's prompts so far, oldest first (↑ recalls them). */
+  history: string[];
 }) {
   const { t } = useT();
   const [text, setText] = useState('');
@@ -180,9 +202,16 @@ function Composer({
   const [images, setImages] = useState<{ path: string; preview: string }[]>([]);
   const [forkNext, setForkNext] = useState(false);
   const [attaching, setAttaching] = useState(0);
+  const [plusOpen, setPlusOpen] = useState(false);
+  const [dropping, setDropping] = useState(false);
+  const sentHere = useRef<string[]>([]);
+  const recall = useRef(-1);
   useEffect(() => {
     if (!insert) return;
-    setText((cur) => (cur.trim() ? `${cur.trimEnd()}\n\n${insert.text}` : insert.text));
+    recall.current = -1;
+    if (insert.mode === 'send') send(insert.text);
+    else if (insert.mode === 'replace') setText(insert.text);
+    else setText((cur) => (cur.trim() ? `${cur.trimEnd()}\n\n${insert.text}` : insert.text));
     input.current?.focus();
     // `input` is a ref; only a new insert should run this.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -280,10 +309,10 @@ function Composer({
   };
   const choice = { model: m.model || undefined, effort: m.effort || undefined, fast: m.fast || undefined };
 
-  const send = () => {
-    const raw = text.trim();
+  const send = (override?: string) => {
+    const raw = (override ?? text).trim();
     if ((!raw && images.length === 0) || busy || locked || attaching > 0) return;
-    if (bash) {
+    if (override === undefined && bash) {
       const command = raw.slice(1).trim();
       if (command) runShell(command);
       return;
@@ -298,7 +327,9 @@ function Composer({
     };
     // On screen at once; the composer is free for the next message.
     const pendingId = outbox.add(raw || payload.prompt);
-    setText('');
+    if (raw) sentHere.current = [...sentHere.current, raw].slice(-50);
+    recall.current = -1;
+    if (override === undefined) setText('');
     setRuns([]);
     setImages([]);
     setForkNext(false);
@@ -400,6 +431,26 @@ function Composer({
         return;
       }
     }
+    // ↑ in an empty composer (or while stepping) brings back earlier prompts; ↓ goes forward.
+    if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
+      const list = sentHistory([...history, ...sentHere.current]);
+      const stepping = recall.current >= 0 && text === list[recall.current];
+      if ((e.key === 'ArrowUp' && (text === '' || stepping)) || (e.key === 'ArrowDown' && stepping)) {
+        const next = recallStep(list, stepping ? recall.current : -1, e.key === 'ArrowUp' ? 'back' : 'forward');
+        if (next.at >= 0 || stepping) {
+          e.preventDefault();
+          recall.current = next.at;
+          setText(next.text);
+        }
+        return;
+      }
+    }
+    // Esc with nothing typed stops a turn this app runs (as in Orca and the Claude app).
+    if (e.key === 'Escape' && canStop && !text) {
+      e.preventDefault();
+      stop();
+      return;
+    }
     if (bash && e.key === 'Backspace' && text === '!') {
       e.preventDefault();
       setText('');
@@ -411,6 +462,31 @@ function Composer({
       send();
     }
   };
+
+  const canStop = managed && session.status === 'running' && images.length === 0;
+  const prefill = (prefix: string) => {
+    setText(prefix);
+    requestAnimationFrame(() => {
+      const el = input.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+  };
+  const resume = resumeCommand(session.provider, session.id);
+  const plusItems: MenuItem[] = [
+    { key: 'attach', label: <MenuLabel text={t('composer.attach')} keys="I" />, shortcut: 'i', disabled: locked || images.length >= 6, onSelect: () => fileInput.current?.click() },
+    { key: 'slash', label: <MenuLabel text={t('composer.plusCommands')} keys="/" />, shortcut: '/', disabled: locked, onSelect: () => prefill('/') },
+    ...(onPhone ? [] : [{ key: 'bash', label: <MenuLabel text={t('composer.plusShell')} keys="!" />, shortcut: '!', disabled: locked, onSelect: () => prefill('!') }]),
+    ...(list ? [{ key: 'model', label: <MenuLabel text={t('composer.plusModel')} keys="M" />, shortcut: 'm', onSelect: () => setCardOpen((n) => n + 1) }] : []),
+    ...(session.provider === 'claude'
+      ? [{ key: 'fork', label: <MenuLabel text={forkNext ? t('composer.forkOff') : t('composer.plusFork')} keys="B" />, shortcut: 'b', disabled: locked, onSelect: () => { setForkNext((v) => !v); input.current?.focus(); } }]
+      : []),
+    { key: 'new', separator: true, label: <MenuLabel text={t('composer.new')} keys="N" />, shortcut: 'n', disabled: busy, onSelect: startNew },
+    ...(resume && !onPhone
+      ? [{ key: 'resume', label: <span className="menu-text">{t('act.copyResume')}</span>, onSelect: () => void copyText(resume).then(() => setNotice({ tone: 'ok', text: t('act.copiedResume') }), () => setNotice({ tone: 'error', text: t('act.copyFailed') })) }]
+      : []),
+  ];
 
   const scopeLabel = (c: SlashCommand) =>
     c.scope === 'project' ? t('composer.scopeProject') : c.scope === 'user' ? t('composer.scopeUser') : t('composer.scopeApp');
@@ -501,7 +577,25 @@ function Composer({
           {attaching > 0 && <li className="attach-pending" aria-busy="true" />}
         </ul>
       )}
-      <div className={`composer-box${locked ? ' locked' : ''}${bash ? ' bash' : ''}`}>
+      <div
+        className={`composer-box${locked ? ' locked' : ''}${bash ? ' bash' : ''}${dropping ? ' dropping' : ''}`}
+        onDragOver={(e) => {
+          if (locked || !Array.from(e.dataTransfer.types).includes('Files')) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+          if (!dropping) setDropping(true);
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
+        }}
+        onDrop={(e) => {
+          setDropping(false);
+          const files = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith('image/'));
+          if (files.length === 0) return;
+          e.preventDefault();
+          addImages(files);
+        }}
+      >
         {shown.length > 0 && (
           <ul className="slash-list" role="listbox" aria-label="/">
             {shown.map((c, i) => (
@@ -524,9 +618,20 @@ function Composer({
           </ul>
         )}
         {slashQuery !== null && commands && shown.length === 0 && <p className="slash-empty muted small">{t('composer.slashEmpty')}</p>}
-        <button type="button" className="icon-btn" aria-label={t('composer.new')} title={t('composer.new')} onClick={startNew} disabled={busy}>
-          <Plus size={16} aria-hidden="true" />
-        </button>
+        <div className="plus-wrap">
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label={t('composer.plus')}
+            title={t('composer.plus')}
+            aria-haspopup="menu"
+            aria-expanded={plusOpen}
+            onClick={() => setPlusOpen((v) => !v)}
+          >
+            <Plus size={16} aria-hidden="true" />
+          </button>
+          {plusOpen && <Menu label={t('composer.plus')} up items={plusItems} onClose={() => setPlusOpen(false)} />}
+        </div>
         <textarea
           ref={input}
           rows={1}
@@ -557,18 +662,6 @@ function Composer({
             e.target.value = '';
           }}
         />
-        {!bash && (
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label={t('composer.attach')}
-            title={t('composer.attach')}
-            disabled={locked || images.length >= 6}
-            onClick={() => fileInput.current?.click()}
-          >
-            <ImagePlus size={16} aria-hidden="true" />
-          </button>
-        )}
         {bash && <span className="bash-badge">bash</span>}
         {forkNext && !bash && (
           <button type="button" className="bash-badge fork-badge" title={t('composer.forkOff')} onClick={() => setForkNext(false)}>
@@ -588,7 +681,7 @@ function Composer({
             aria-label={session.status === 'running' ? t('composer.queueSend') : t('composer.send')}
             title={session.status === 'running' ? t('composer.queueSend') : t('composer.send')}
             disabled={locked || busy || attaching > 0 || ((!text.trim() || text.trim() === '!') && images.length === 0)}
-            onClick={send}
+            onClick={() => send()}
           >
             <ArrowUp size={18} aria-hidden="true" />
           </button>
@@ -613,6 +706,27 @@ function Composer({
       </p>
     </div>
   );
+}
+
+/** The pane header's ⋯ menu: copy the session's id, resume command, folder and title. */
+function paneCopyItems(
+  session: BoardSession,
+  t: ReturnType<typeof useT>['t'],
+  copy: (text: string, done: string) => void,
+): MenuItem[] {
+  const resume = resumeCommand(session.provider, session.id, session.cwd);
+  return [
+    { key: 'id', label: <MenuLabel text={t('act.copySessionId')} keys="I" />, shortcut: 'i', onSelect: () => copy(session.id, t('act.copiedId')) },
+    ...(resume && !phoneMode()
+      ? [{ key: 'resume', label: <MenuLabel text={t('act.copyResume')} keys="R" />, shortcut: 'r', onSelect: () => copy(resume, t('act.copiedResume')) }]
+      : []),
+    ...(session.cwd
+      ? [{ key: 'cwd', label: <MenuLabel text={t('act.copyFolder')} keys="F" />, shortcut: 'f', onSelect: () => copy(session.cwd as string, t('act.copiedFolder')) }]
+      : []),
+    ...(session.title
+      ? [{ key: 'title', label: <MenuLabel text={t('act.copyTitle')} keys="T" />, shortcut: 't', onSelect: () => copy(session.title, t('act.copiedTitle')) }]
+      : []),
+  ];
 }
 
 export function Pane({
@@ -655,8 +769,17 @@ export function Pane({
   const [changesOnly, setChangesOnly] = useState(false);
   const [review, setReview] = useState(false);
   const [terminal, setTerminal] = useState(false);
-  const [insert, setInsert] = useState<{ text: string; seq: number } | null>(null);
+  const [insert, setInsert] = useState<ComposerInsert | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
+  const [more, setMore] = useState(false);
+  const toComposer = useCallback(
+    (text: string, mode: ComposerInsert['mode']) => setInsert((cur) => ({ text, mode, seq: (cur?.seq ?? 0) + 1 })),
+    [],
+  );
+  const promptActions = useMemo(
+    () => ({ onEdit: (text: string) => toComposer(text, 'replace'), onResend: (text: string) => toComposer(text, 'send') }),
+    [toComposer],
+  );
   const here = sessionKey(paneRef);
   const [pending, setPending] = useState<Pending[]>([]);
   const retries = useRef(new Map<number, () => void>());
@@ -829,6 +952,34 @@ export function Pane({
             <SquareTerminal size={16} aria-hidden="true" />
           </button>
         )}
+        {session && (
+          <div className="pane-more">
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label={t('pane.more')}
+              title={t('pane.more')}
+              aria-haspopup="menu"
+              aria-expanded={more}
+              onClick={() => setMore((v) => !v)}
+            >
+              <MoreHorizontal size={16} aria-hidden="true" />
+            </button>
+            {more && (
+              <Menu
+                label={t('pane.more')}
+                align="right"
+                onClose={() => setMore(false)}
+                items={paneCopyItems(session, t, (text, done) =>
+                  copyText(text).then(
+                    () => setNotice({ tone: 'ok', text: done }),
+                    () => setNotice({ tone: 'error', text: t('act.copyFailed') }),
+                  ),
+                )}
+              />
+            )}
+          </div>
+        )}
         {showClose && (
           <button type="button" className="icon-btn" aria-label={t('pane.close', { n })} title={t('pane.close', { n })} onClick={onClose}>
             <X size={16} aria-hidden="true" />
@@ -850,7 +1001,7 @@ export function Pane({
             <ReviewPanel
               pane={paneRef}
               title={title}
-              onInsert={(text) => setInsert((cur) => ({ text, seq: (cur?.seq ?? 0) + 1 }))}
+              onInsert={(text) => toComposer(text, 'append')}
             />
           ) : (
             <Transcript
@@ -861,12 +1012,13 @@ export function Pane({
               reply={reply}
               onRetry={retry}
               onDiscard={discard}
+              prompt={session.status === 'needs' ? undefined : promptActions}
             />
           )}
           {showDock && session.subagents.length > 0 && (
             <SubagentDock provider={session.provider} sessionId={session.id} subs={session.subagents} />
           )}
-          <Composer session={session} account={account} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} />
+          <Composer session={session} account={account} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} history={userTexts} />
         </>
       ) : (
         <div className="pane-missing">

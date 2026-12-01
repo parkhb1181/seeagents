@@ -1,15 +1,17 @@
-import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ExternalLink, Globe, Monitor } from 'lucide-react';
+import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { ArrowDown, ChevronDown, ChevronRight, ExternalLink, Globe, Monitor, Pencil, RotateCcw } from 'lucide-react';
 import { phoneMode } from '../lib/phone';
 import { api } from '../api';
 import { useT } from '../i18n';
-import { buildBlocks, firstLine, mergeEvents, sameBlock, type Block } from '../lib/blocks';
+import { buildBlocks, firstLine, mergeEvents, sameBlock, type Block, type CommandItem } from '../lib/blocks';
 import { caughtUp, splitStable, type Pending } from '../lib/live';
 import { useTypewriter, type LiveReply } from '../lib/useLive';
 import { findLinks } from '../lib/links';
 import { usePoll } from '../lib/poll';
 import type { ChatEvent, PaneRef } from '../types';
-import { RichText, Skeleton } from './ui';
+import { fmtTime } from '../lib/format';
+import { useSettings } from '../state/app';
+import { CopyButton, RichText, Skeleton } from './ui';
 
 // The Markdown renderer is the heaviest dependency; load it on demand and show plain text meanwhile.
 const Markdown = lazy(() => import('./Markdown').then((m) => ({ default: m.Markdown })));
@@ -89,6 +91,60 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
   };
 }
 
+/** One command in an expanded group: status shape, first line, and the full command and output on demand. */
+function CommandRow({ item }: { item: CommandItem }) {
+  const { t } = useT();
+  const [open, setOpen] = useState(false);
+  const shape = item.result === null ? '…' : item.failed ? '▲' : '✓';
+  const state = item.result === null ? t('tx.cmdRunning') : item.failed ? t('status.failed') : t('tx.cmdOk');
+  return (
+    <li className={item.failed ? 'ev-failed' : undefined}>
+      <div className="tx-cmd-line">
+        <button type="button" className="tx-cmd-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+          {open ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+          <span className="tx-cmd-shape" aria-hidden="true">
+            {shape}
+          </span>
+          <span className="sr-only">{state}: </span>
+          <span className="cmd">
+            $ <RichText text={firstLine(item.cmd, 400)} />
+          </span>
+          {item.result !== null && !open && (
+            <span className="res">
+              {' '}
+              → <RichText text={firstLine(item.result, 200) || t('tx.noOutput')} />
+            </span>
+          )}
+        </button>
+        <CopyButton text={item.cmd} label={t('act.copyCommand')} />
+      </div>
+      {open && (
+        <div className="tx-cmd-detail">
+          {item.cmd.includes('\n') && (
+            <pre className="tx-cmd-out">
+              <RichText text={item.cmd} />
+            </pre>
+          )}
+          {item.result !== null ? (
+            <>
+              <pre className="tx-cmd-out">
+                <RichText text={item.result || t('tx.noOutput')} />
+              </pre>
+              {item.result && (
+                <span className="tx-cmd-acts">
+                  <CopyButton text={item.result} label={t('act.copyOutput')} />
+                </span>
+              )}
+            </>
+          ) : (
+            <p className="muted small">{t('tx.cmdRunning')}</p>
+          )}
+        </div>
+      )}
+    </li>
+  );
+}
+
 const CommandGroup = memo(function CommandGroup({ block }: { block: Extract<Block, { kind: 'commands' }> }) {
   const { t } = useT();
   const [open, setOpen] = useState(false);
@@ -102,18 +158,7 @@ const CommandGroup = memo(function CommandGroup({ block }: { block: Extract<Bloc
       {open && (
         <ul className="tx-cmd-list">
           {block.items.map((item) => (
-            <li key={item.key} className={item.failed ? 'ev-failed' : undefined}>
-              <span className="cmd">
-                $ <RichText text={firstLine(item.cmd, 400)} />
-              </span>
-              {item.result !== null && (
-                <span className="res">
-                  {' '}
-                  → {item.failed && '▲ '}
-                  <RichText text={firstLine(item.result, 200) || t('tx.noOutput')} />
-                </span>
-              )}
-            </li>
+            <CommandRow key={item.key} item={item} />
           ))}
         </ul>
       )}
@@ -121,24 +166,61 @@ const CommandGroup = memo(function CommandGroup({ block }: { block: Extract<Bloc
   );
 });
 
+/** Copy, time and (for the last prompt) edit / send again: shown under a message on hover or focus. */
+function MsgActions({ text, at, children, end }: { text: string; at?: string; children?: ReactNode; end?: boolean }) {
+  const { t, lang } = useT();
+  const { settings } = useSettings();
+  return (
+    <div className={`tx-acts${end ? ' tx-acts-end' : ''}`}>
+      <CopyButton text={text} label={t('act.copyMessage')} />
+      {children}
+      {at && (
+        <time className="tx-time" dateTime={at} title={new Date(at).toLocaleString(lang)}>
+          {fmtTime(at, lang, settings.clock)}
+        </time>
+      )}
+    </div>
+  );
+}
+
 /** Long prompts (pasted specs, scheduled-task instructions) are clipped to this many lines until expanded. */
 const USER_CLIP_LINES = 12;
 const USER_CLIP_CHARS = 1200;
 
-function UserBubble({ text }: { text: string }) {
+/** What a user message can do from its action row (only the last prompt gets these). */
+export interface PromptActions {
+  onEdit: (text: string) => void;
+  onResend: (text: string) => void;
+}
+
+function UserBubble({ text, at, actions }: { text: string; at?: string; actions?: PromptActions }) {
   const { t } = useT();
   const long = text.length > USER_CLIP_CHARS || text.split('\n').length > USER_CLIP_LINES;
   const [open, setOpen] = useState(false);
   const clipped = long && !open;
   return (
-    <div className={clipped ? 'tx-user tx-user-clipped' : 'tx-user'}>
-      <span className="sr-only">{t('ev.user')}: </span>
-      <RichText text={text} />
-      {long && (
-        <button type="button" className="link-btn tx-user-more" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-          {open ? t('tx.showLess') : t('tx.showMore')}
-        </button>
-      )}
+    <div className="tx-msg tx-msg-user">
+      <div className={clipped ? 'tx-user tx-user-clipped' : 'tx-user'}>
+        <span className="sr-only">{t('ev.user')}: </span>
+        <RichText text={text} />
+        {long && (
+          <button type="button" className="link-btn tx-user-more" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+            {open ? t('tx.showLess') : t('tx.showMore')}
+          </button>
+        )}
+      </div>
+      <MsgActions text={text} at={at} end>
+        {actions && (
+          <>
+            <button type="button" className="icon-btn icon-sm" aria-label={t('act.edit')} title={t('act.edit')} onClick={() => actions.onEdit(text)}>
+              <Pencil size={14} aria-hidden="true" />
+            </button>
+            <button type="button" className="icon-btn icon-sm" aria-label={t('act.resend')} title={t('act.resend')} onClick={() => actions.onResend(text)}>
+              <RotateCcw size={14} aria-hidden="true" />
+            </button>
+          </>
+        )}
+      </MsgActions>
     </div>
   );
 }
@@ -185,23 +267,26 @@ function LinkButtons({ text }: { text: string }) {
   );
 }
 
-const BlockView = memo(function BlockView({ block }: { block: Block }) {
+const BlockView = memo(function BlockView({ block, actions }: { block: Block; actions?: PromptActions }) {
   const { t } = useT();
   switch (block.kind) {
     case 'user':
-      return <UserBubble text={block.text} />;
+      return <UserBubble text={block.text} at={block.at} actions={actions} />;
     case 'say':
       return (
-        <Suspense
-          fallback={
-            <div className="md md-plain">
-              <RichText text={block.text} />
-            </div>
-          }
-        >
-          <Markdown text={block.text} />
-          <LinkButtons text={block.text} />
-        </Suspense>
+        <div className="tx-msg">
+          <Suspense
+            fallback={
+              <div className="md md-plain">
+                <RichText text={block.text} />
+              </div>
+            }
+          >
+            <Markdown text={block.text} />
+            <LinkButtons text={block.text} />
+          </Suspense>
+          <MsgActions text={block.text} at={block.at} />
+        </div>
       );
     case 'error':
       return (
@@ -241,7 +326,7 @@ const BlockView = memo(function BlockView({ block }: { block: Block }) {
       );
   }
   // A transcript re-read builds new block objects: unchanged ones skip rendering.
-}, (a, b) => sameBlock(a.block, b.block));
+}, (a, b) => sameBlock(a.block, b.block) && a.actions === b.actions);
 
 /** One finished paragraph of a streaming reply: rendered once, never again. */
 const StreamChunk = memo(function StreamChunk({ text }: { text: string }) {
@@ -313,6 +398,7 @@ export function Transcript({
   reply = null,
   onRetry = () => {},
   onDiscard = () => {},
+  prompt,
 }: {
   state: SessionEventsState;
   /** Session is running: show the "following live" marker. */
@@ -324,12 +410,15 @@ export function Transcript({
   reply?: LiveReply | null;
   onRetry?: (id: number) => void;
   onDiscard?: (id: number) => void;
+  /** Edit / send again for the last prompt (absent where sending is not possible). */
+  prompt?: PromptActions;
 }) {
   const { t } = useT();
   const box = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const anchor = useRef<{ height: number; top: number } | null>(null);
-  const [unseen, setUnseen] = useState(false);
+  const [unseen, setUnseen] = useState(0);
+  const seenCount = useRef(0);
   const [following, setFollowing] = useState(true);
 
   const allBlocks = useMemo(() => buildBlocks(state.events), [state.events]);
@@ -343,7 +432,7 @@ export function Transcript({
     if (!el) return;
     el.scrollTop = el.scrollHeight;
     stick.current = true;
-    setUnseen(false);
+    setUnseen(0);
     setFollowing(true);
   }, []);
 
@@ -370,9 +459,12 @@ export function Transcript({
       anchor.current = null;
     } else if (stick.current) {
       el.scrollTop = el.scrollHeight;
-    } else if (blocks.length > 0) {
-      setUnseen(true);
+    } else if (blocks.length > seenCount.current) {
+      // Count the blocks that arrived while scrolled up.
+      const added = blocks.length - seenCount.current;
+      setUnseen((n) => n + added);
     }
+    seenCount.current = blocks.length;
   }, [blocks]);
   useLayoutEffect(pin, [pending.length, showReply === null, pin]);
 
@@ -382,7 +474,7 @@ export function Transcript({
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
     stick.current = near;
     setFollowing(near);
-    if (near) setUnseen(false);
+    if (near) setUnseen(0);
   };
 
   const loadEarlier = () => {
@@ -392,6 +484,8 @@ export function Transcript({
     state.loadEarlier();
   };
 
+  let lastUser = -1;
+  if (pending.length === 0 && !showReply) for (let i = blocks.length - 1; i >= 0 && lastUser < 0; i--) if (blocks[i].kind === 'user') lastUser = i;
   const empty = !state.loading && blocks.length === 0 && pending.length === 0 && !showReply;
   return (
     <div className="tx-wrap">
@@ -417,8 +511,8 @@ export function Transcript({
           </div>
         )}
         {empty && !state.error && <p className="muted">{changesOnly ? t('tx.noChanges') : t('tx.empty')}</p>}
-        {blocks.map((b) => (
-          <BlockView key={b.key} block={b} />
+        {blocks.map((b, i) => (
+          <BlockView key={b.key} block={b} actions={i === lastUser ? prompt : undefined} />
         ))}
         {!changesOnly && before.map((p) => <PendingBubble key={p.id} p={p} onRetry={onRetry} onDiscard={onDiscard} />)}
         {showReply && <LiveReplyView key={`live:${showReply.segment}`} reply={showReply} onGrow={pin} />}
@@ -430,10 +524,10 @@ export function Transcript({
           </span>
         )}
       </div>
-      {unseen && !following && (
+      {!following && blocks.length > 0 && (
         <button type="button" className="tx-new" onClick={toBottom}>
           <ArrowDown size={14} aria-hidden="true" />
-          {t('tx.newActivity')}
+          {unseen > 0 ? t('tx.newCount', { n: unseen }) : t('tx.toBottom')}
         </button>
       )}
     </div>

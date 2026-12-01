@@ -77,7 +77,8 @@
     "resize": "调整窗格 {a} 和 {b} 的宽度（拖动或方向键，双击恢复等宽）",
     "missingTitle": "会话不在列表中",
     "missingBody": "已结束较久或日志已移动 · 请选择其他会话",
-    "portTitle": "{command} 正在 {url} 运行：打开"
+    "portTitle": "{command} 正在 {url} 运行：打开",
+    "more": "更多操作"
   },
   "tx": {
     "hidden": "已隐藏",
@@ -104,7 +105,12 @@
     "sending": "正在发送…",
     "notSent": "未发送：{msg}",
     "discard": "丢弃",
-    "replying": "正在回复"
+    "replying": "正在回复",
+    "cmdRunning": "运行中",
+    "cmdOk": "完成",
+    "newCount": "{n} 条新内容",
+    "newCount_one": "1 条新内容",
+    "toBottom": "跳到最新"
   },
   "ev": {
     "user": "请求",
@@ -204,7 +210,12 @@
     "sendToApp": "改为发送到 {app} 窗口",
     "takeoverBack": "带到 SeeAgents",
     "broughtOver": "已带到 SeeAgents 并发送",
-    "queueSend": "加入队列"
+    "queueSend": "加入队列",
+    "plus": "添加",
+    "plusCommands": "命令",
+    "plusShell": "运行 Shell 命令",
+    "plusModel": "模型与 effort",
+    "plusFork": "下一条消息作为新分支发送"
   },
   "acct": {
     "title": "账号与额度",
@@ -713,5 +724,40 @@
     "phones": "已连接的手机",
     "noPhones": "还没有连接的手机。",
     "more": "通知、中继服务器等详细设置 →"
+  },
+  "act": {
+    "copy": "复制",
+    "copied": "已复制",
+    "copyFailed": "无法复制",
+    "copyMessage": "复制消息",
+    "copyCode": "复制代码",
+    "copyCommand": "复制命令",
+    "copyOutput": "复制输出",
+    "edit": "编辑后重新发送",
+    "resend": "再次发送",
+    "copySessionId": "复制会话 ID",
+    "copiedId": "已复制会话 ID",
+    "copyResume": "复制恢复命令",
+    "copiedResume": "已复制恢复命令 · 粘贴到终端",
+    "copyFolder": "复制文件夹路径",
+    "copiedFolder": "已复制文件夹路径",
+    "copyTitle": "复制标题",
+    "copiedTitle": "已复制标题"
+  },
+  "keys": {
+    "title": "键盘快捷键",
+    "workspace": "工作区",
+    "composer": "消息输入框",
+    "list": "会话列表",
+    "help": "显示此列表",
+    "send": "发送 (运行中则加入队列)",
+    "newline": "换行",
+    "recall": "调出之前的消息 (输入框为空时)",
+    "stop": "停止运行 (输入框为空时)",
+    "slash": "命令列表",
+    "shell": "Shell 命令",
+    "paste": "粘贴图片",
+    "rowMenu": "行菜单",
+    "rename": "重命名"
   }
 }

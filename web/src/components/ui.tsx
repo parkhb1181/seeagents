@@ -1,5 +1,6 @@
-import { useEffect, useId, useRef, type ReactNode } from 'react';
-import { X } from 'lucide-react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { Check, Copy, X } from 'lucide-react';
+import { copyText } from '../lib/actions';
 import { useT } from '../i18n';
 import { splitRedacted } from '../lib/blocks';
 import { fmtPercent, quotaLevel } from '../lib/format';
@@ -431,5 +432,34 @@ export function StateCard({
         </button>
       )}
     </div>
+  );
+}
+
+/** Small copy button: the icon turns into a check (and the label into "Copied") for a moment. */
+export function CopyButton({ text, label, className }: { text: string | (() => string); label?: string; className?: string }) {
+  const { t } = useT();
+  const [state, setState] = useState<'idle' | 'ok' | 'fail'>('idle');
+  const timer = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (timer.current !== null) window.clearTimeout(timer.current);
+  }, []);
+  const name = state === 'ok' ? t('act.copied') : state === 'fail' ? t('act.copyFailed') : (label ?? t('act.copy'));
+  return (
+    <button
+      type="button"
+      className={`icon-btn icon-sm${state === 'ok' ? ' is-copied' : ''}${className ? ` ${className}` : ''}`}
+      aria-label={name}
+      title={name}
+      onClick={() => {
+        copyText(typeof text === 'function' ? text() : text).then(
+          () => setState('ok'),
+          () => setState('fail'),
+        );
+        if (timer.current !== null) window.clearTimeout(timer.current);
+        timer.current = window.setTimeout(() => setState('idle'), 1500);
+      }}
+    >
+      {state === 'ok' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+    </button>
   );
 }

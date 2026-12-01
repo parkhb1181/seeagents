@@ -77,7 +77,8 @@
     "resize": "Resize panes {a} and {b} (drag, arrow keys; double-click to reset)",
     "missingTitle": "Session not in list",
     "missingBody": "Ended a while ago or log moved · pick another session",
-    "portTitle": "{command} is serving {url}: open"
+    "portTitle": "{command} is serving {url}: open",
+    "more": "More actions"
   },
   "tx": {
     "hidden": "hidden",
@@ -104,7 +105,12 @@
     "sending": "Sending…",
     "notSent": "Not sent: {msg}",
     "discard": "Discard",
-    "replying": "Reply in progress"
+    "replying": "Reply in progress",
+    "cmdRunning": "Running",
+    "cmdOk": "Done",
+    "newCount": "{n} new",
+    "newCount_one": "1 new",
+    "toBottom": "Jump to latest"
   },
   "ev": {
     "user": "Request",
@@ -204,7 +210,12 @@
     "sendToApp": "Send to the {app} window instead",
     "takeoverBack": "Bring it to SeeAgents",
     "broughtOver": "Brought over to SeeAgents and sent",
-    "queueSend": "Add to queue"
+    "queueSend": "Add to queue",
+    "plus": "Add",
+    "plusCommands": "Commands",
+    "plusShell": "Run a shell command",
+    "plusModel": "Model and effort",
+    "plusFork": "Send next as a new branch"
   },
   "acct": {
     "title": "Accounts & limits",
@@ -713,5 +724,40 @@
     "phones": "Connected phones",
     "noPhones": "No phone connected yet.",
     "more": "Notifications, relay and more in Settings →"
+  },
+  "act": {
+    "copy": "Copy",
+    "copied": "Copied",
+    "copyFailed": "Could not copy",
+    "copyMessage": "Copy message",
+    "copyCode": "Copy code",
+    "copyCommand": "Copy command",
+    "copyOutput": "Copy output",
+    "edit": "Edit and send again",
+    "resend": "Send again",
+    "copySessionId": "Copy session ID",
+    "copiedId": "Session ID copied",
+    "copyResume": "Copy resume command",
+    "copiedResume": "Resume command copied · paste it in a terminal",
+    "copyFolder": "Copy folder path",
+    "copiedFolder": "Folder path copied",
+    "copyTitle": "Copy title",
+    "copiedTitle": "Title copied"
+  },
+  "keys": {
+    "title": "Keyboard shortcuts",
+    "workspace": "Workspace",
+    "composer": "Message box",
+    "list": "Session list",
+    "help": "Show this list",
+    "send": "Send (adds to the queue while working)",
+    "newline": "New line",
+    "recall": "Earlier messages (empty box)",
+    "stop": "Stop the run (empty box)",
+    "slash": "Commands",
+    "shell": "Shell command",
+    "paste": "Paste an image",
+    "rowMenu": "Row menu",
+    "rename": "Rename"
   }
 }

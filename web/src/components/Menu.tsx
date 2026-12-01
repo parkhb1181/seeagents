@@ -20,11 +20,14 @@ export function Menu({
   items,
   onClose,
   align = 'left',
+  up = false,
 }: {
   label: string;
   items: MenuItem[];
   onClose: () => void;
   align?: 'left' | 'right';
+  /** Open above the anchor (composer controls near the bottom). */
+  up?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
@@ -81,7 +84,7 @@ export function Menu({
   }, []);
 
   return (
-    <div ref={ref} role="menu" aria-label={label} className={`menu menu-${align}`}>
+    <div ref={ref} role="menu" aria-label={label} className={`menu menu-${align}${up ? ' menu-up' : ''}`}>
       {items.map((item) => [
         item.separator ? <hr key={`${item.key}-sep`} className="menu-sep" aria-hidden="true" /> : null,
         <button

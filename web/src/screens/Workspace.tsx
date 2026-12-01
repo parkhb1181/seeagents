@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type CSS
 import { AddAccountDialog, useDiscover } from '../components/AccountDialogs';
 import { DropTarget, Pane, type DropZone, type PaneAccount } from '../components/Pane';
 import { Sidebar } from '../components/Sidebar';
+import { ShortcutsDialog, isHelpKey } from '../components/Shortcuts';
 import { ApprovalsBar, NoticesBar } from '../components/Phone';
 import { LibraryPanel, NewSessionDialog, type LibraryView } from '../components/Library';
 import { phoneMode } from '../lib/phone';
@@ -65,6 +66,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   const [newSession, setNewSession] = useState(false);
   const [hover, setHover] = useState<{ index: number; zone: DropZone } | null>(null);
   const [announce, setAnnounce] = useState('');
+  const [keysHelp, setKeysHelp] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const ghostRef = useRef<HTMLDivElement>(null);
   const pendingDrag = useRef<{ session: BoardSession; x: number; y: number } | null>(null);
@@ -334,6 +336,11 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         endDrag();
         return;
       }
+      if (isHelpKey(e)) {
+        e.preventDefault();
+        setKeysHelp(true);
+        return;
+      }
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       const key = e.key.toLowerCase();
       if (key === 'k' && !e.shiftKey) {
@@ -566,6 +573,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
           )}
         </main>
         {newSession && <NewSessionDialog folders={folders} onClose={() => setNewSession(false)} />}
+        {keysHelp && <ShortcutsDialog onClose={() => setKeysHelp(false)} />}
       </div>
       <div className="sr-only" aria-live="polite" role="status">
         {announce}

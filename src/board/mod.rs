@@ -246,6 +246,9 @@ pub struct BoardSession {
     pub subagent_counts: StatusCounts,
     /// True for a Codex subagent rollout whose parent session is not on the board.
     pub orphan_subagent: bool,
+    /// SeeAgents runs this session itself: messages go straight in, never through
+    /// another app's window.
+    pub managed: bool,
     /// The session stopped on a usage limit (`reset_at`: RFC 3339 when known).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<LimitInfo>,
@@ -1010,6 +1013,8 @@ pub fn build_board_from(
             subagents: children,
             subagent_counts,
             orphan_subagent: candidate.parsed.codex_subagent,
+            managed: candidate.kind == LogKind::Claude
+                && crate::sessions::owns_claude_session(&parsed.id),
             limit: (status == Status::Failed)
                 .then(|| {
                     parsed.tail.limit.map(|r| LimitInfo {

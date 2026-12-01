@@ -194,7 +194,12 @@
     "imageAlt": "添付した画像",
     "removeImage": "画像を外す",
     "fork": "新しい分岐",
-    "forkOff": "通常どおり送る"
+    "forkOff": "通常どおり送る",
+    "takeoverNote": "{app} で開いている会話です。送信するとこの会話を SeeAgents に持ってきて（コピー）続けます。ウィンドウは開きません。",
+    "toAppNote": "{app} のウィンドウに貼り付けて送ります。そのウィンドウが一瞬前に出ます。",
+    "sendToApp": "代わりに {app} のウィンドウへ送る",
+    "takeoverBack": "SeeAgents に持ってくる",
+    "broughtOver": "SeeAgents に持ってきて送信しました"
   },
   "acct": {
     "title": "アカウントと上限",

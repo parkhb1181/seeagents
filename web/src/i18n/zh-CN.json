@@ -194,7 +194,12 @@
     "imageAlt": "附加的图片",
     "removeImage": "移除图片",
     "fork": "新分支",
-    "forkOff": "改为正常发送"
+    "forkOff": "改为正常发送",
+    "takeoverNote": "此对话在 {app} 中打开。发送后会把对话带到 SeeAgents（副本）并在这里继续，不会弹出窗口。",
+    "toAppNote": "粘贴到 {app} 窗口发送，该窗口会短暂置前。",
+    "sendToApp": "改为发送到 {app} 窗口",
+    "takeoverBack": "带到 SeeAgents",
+    "broughtOver": "已带到 SeeAgents 并发送"
   },
   "acct": {
     "title": "账号与额度",

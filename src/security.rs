@@ -31,6 +31,7 @@ use axum::{
 };
 use std::{
     collections::HashMap,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -71,7 +72,7 @@ impl Rejection {
     fn message(self) -> &'static str {
         match self {
             Rejection::ForbiddenHost => {
-                "The Host header must be 127.0.0.1:<port> or localhost:<port> of this server."
+                "The Host header must match this server's loopback address and port."
             }
             Rejection::MissingClientHeader => {
                 "Requests other than GET must carry the header X-SeeAgents: 1."
@@ -86,16 +87,21 @@ impl Rejection {
 
 /// Is `host` (the raw `Host` header) this server on loopback?
 pub fn host_allowed(host: &str, port: u16) -> bool {
-    let host = host.trim().to_ascii_lowercase();
-    let (name, host_port) = match host.rsplit_once(':') {
-        Some((name, raw_port)) => match raw_port.parse::<u16>() {
-            Ok(parsed) => (name, parsed),
-            Err(_) => return false,
-        },
-        // No port means the scheme default; this server speaks plain HTTP.
-        None => (host.as_str(), 80),
+    host_allowed_at(host, SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+}
+
+fn host_allowed_at(host: &str, addr: SocketAddr) -> bool {
+    if !addr.ip().is_loopback() {
+        return false;
+    }
+    let host = host.trim();
+    let ip = match addr.ip() {
+        std::net::IpAddr::V4(ip) => ip.to_string(),
+        std::net::IpAddr::V6(ip) => format!("[{ip}]"),
     };
-    host_port == port && matches!(name, "127.0.0.1" | "localhost")
+    host == format!("{ip}:{}", addr.port())
+        || host.eq_ignore_ascii_case(&format!("localhost:{}", addr.port()))
+        || (addr.port() == 80 && (host == ip || host.eq_ignore_ascii_case("localhost")))
 }
 
 /// The decision, separated from axum so it can be tested exhaustively.
@@ -105,7 +111,21 @@ pub fn check(
     marker: Option<&str>,
     port: u16,
 ) -> Result<(), Rejection> {
-    if !host.is_some_and(|h| host_allowed(h, port)) {
+    check_at(
+        method,
+        host,
+        marker,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+    )
+}
+
+fn check_at(
+    method: &Method,
+    host: Option<&str>,
+    marker: Option<&str>,
+    addr: SocketAddr,
+) -> Result<(), Rejection> {
+    if !host.is_some_and(|h| host_allowed_at(h, addr)) {
         return Err(Rejection::ForbiddenHost);
     }
     let read_only = matches!(*method, Method::GET | Method::HEAD);
@@ -194,14 +214,32 @@ pub fn load_or_create_token(data_dir: &Path) -> std::io::Result<String> {
     Ok(token)
 }
 
+/// Answer to `GET /api/health?challenge=…`: proves that the server knows this
+/// user's token without revealing it. Clients check it before they send the token,
+/// so a process of another user that took over the port never receives it.
+pub fn server_proof(token: &str, challenge: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"seeagents-server-proof\0");
+    h.update(token.as_bytes());
+    h.update(b"\0");
+    h.update(challenge.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A fresh challenge for [`server_proof`].
+pub fn new_challenge() -> String {
+    random_hex(16)
+}
+
 /// Shared state of the guard middleware.
 #[derive(Debug, Clone)]
 pub struct Guard {
-    port: u16,
+    addr: SocketAddr,
     token: Arc<str>,
     /// One-time tickets for `seeagents open` → when they stop working.
     tickets: Arc<Mutex<HashMap<String, Instant>>>,
-    /// Unix seconds of the last accepted `/api` request (drives the adaptive quota refresh).
+    /// Unix seconds of the last authenticated `/api` request (drives the adaptive quota refresh).
     last_api_request: Arc<AtomicI64>,
 }
 
@@ -212,8 +250,12 @@ pub struct InProcess;
 
 impl Guard {
     pub fn new(port: u16, token: impl Into<Arc<str>>) -> Self {
+        Self::for_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), token)
+    }
+
+    pub fn for_addr(addr: SocketAddr, token: impl Into<Arc<str>>) -> Self {
         Self {
-            port,
+            addr,
             token: token.into(),
             tickets: Arc::default(),
             last_api_request: Arc::new(AtomicI64::new(0)),
@@ -231,8 +273,13 @@ impl Guard {
         let mut tickets = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         tickets.retain(|_, until| *until > now);
-        if tickets.len() >= MAX_TICKETS {
-            tickets.clear();
+        if tickets.len() >= MAX_TICKETS
+            && let Some(oldest) = tickets
+                .iter()
+                .min_by_key(|(_, until)| *until)
+                .map(|(k, _)| k.clone())
+        {
+            tickets.remove(&oldest);
         }
         tickets.insert(ticket.clone(), now + TICKET_TTL);
         ticket
@@ -277,7 +324,8 @@ pub async fn guard(State(guard): State<Guard>, request: Request, next: Next) -> 
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     let in_process = request.extensions().get::<InProcess>().is_some();
-    let checked = check(request.method(), host.as_deref(), marker, guard.port).and_then(|()| {
+    // The phone dispatcher addresses the router with this listener's own address.
+    let checked = check_at(request.method(), host.as_deref(), marker, guard.addr).and_then(|()| {
         if in_process
             || !needs_token(request.uri().path())
             || token_matches(&guard.token, bearer(authorization))
@@ -308,7 +356,7 @@ pub async fn guard(State(guard): State<Guard>, request: Request, next: Next) -> 
     }
 
     let is_api = request.uri().path().starts_with("/api/");
-    if is_api {
+    if needs_token(request.uri().path()) {
         guard
             .last_api_request
             .store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
@@ -443,6 +491,61 @@ mod tests {
         assert!(!token_matches(&token, bearer(Some("Bearer nope"))));
         assert!(!token_matches(&token, None));
         assert!(!token_matches("", bearer(Some("Bearer "))));
+    }
+
+    #[tokio::test]
+    async fn anonymous_health_check_does_not_mark_ui_active() {
+        use axum::{Router, body::Body, middleware, routing::get};
+        use tower::ServiceExt;
+        let guard = Guard::new(4747, "test");
+        let app = Router::new()
+            .route("/api/health", get(|| async {}))
+            .route("/api/meta", get(|| async {}))
+            .layer(middleware::from_fn_with_state(guard.clone(), super::guard));
+        for (path, status, active) in [
+            ("/api/health", StatusCode::OK, false),
+            ("/api/meta", StatusCode::OK, true),
+        ] {
+            let mut request = Request::builder()
+                .uri(path)
+                .header(header::HOST, "localhost:4747");
+            if active {
+                request = request.header(header::AUTHORIZATION, "Bearer test");
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(guard.active_within(60), active);
+        }
+    }
+
+    #[test]
+    fn alternate_loopback_host_must_match_the_listener() {
+        for addr in ["[::1]:4747", "127.0.0.2:4747"] {
+            let bound = addr.parse().unwrap();
+            assert!(host_allowed_at(addr, bound));
+            assert!(host_allowed_at("localhost:4747", bound));
+            assert!(!host_allowed_at("127.0.0.1:4747", bound));
+        }
+        assert!(host_allowed_at("[::1]", "[::1]:80".parse().unwrap()));
+    }
+
+    #[test]
+    fn full_ticket_cache_evicts_one_ticket() {
+        let guard = Guard::new(4747, "test");
+        let tickets: Vec<_> = (0..MAX_TICKETS).map(|_| guard.issue_ticket()).collect();
+        let newest = guard.issue_ticket();
+        assert!(guard.redeem_ticket(&newest).is_some());
+        assert_eq!(
+            tickets
+                .iter()
+                .filter(|t| guard.redeem_ticket(t).is_some())
+                .count(),
+            MAX_TICKETS - 1
+        );
     }
 
     #[test]

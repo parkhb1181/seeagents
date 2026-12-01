@@ -68,7 +68,20 @@ pub async fn create(cwd: &Path, name: &str) -> Result<PathBuf, String> {
         .parent()
         .ok_or("not_a_repo")?
         .join(format!("{repo_name}.worktrees"));
-    let dir = base.join(name.replace('/', "-"));
+    // '+' is outside valid_name's alphabet, so a separator cannot collide with a dash.
+    let mut dir = base.join(name.replace('/', "+"));
+    let legacy = base.join(name.replace('/', "-"));
+    if legacy.exists() {
+        let branch = git(&legacy, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await;
+        if branch.as_deref() == Ok(name) {
+            return Err("worktree_exists".into());
+        }
+        // An older checkout of feature/x already occupies feature-x. Keep it in
+        // place and give the new, literal feature-x its own sibling directory.
+        if dir == legacy && branch.is_ok_and(|b| b.contains('/') && b.replace('/', "-") == name) {
+            dir = base.join(format!("+{name}"));
+        }
+    }
     if dir.exists() {
         return Err("worktree_exists".into());
     }
@@ -155,7 +168,7 @@ mod tests {
             dir.canonicalize().unwrap(),
             parent
                 .join("app.worktrees")
-                .join("feature-x")
+                .join("feature+x")
                 .canonicalize()
                 .unwrap()
         );
@@ -163,6 +176,33 @@ mod tests {
         assert!(!marker.exists(), "repository hooks do not run");
         assert_eq!(
             create(&repo, "feature/x").await.unwrap_err(),
+            "worktree_exists"
+        );
+        let plain = create(&repo, "feature-x").await.unwrap();
+        assert_ne!(dir, plain);
+        // Simulate a checkout created with the previous folder naming scheme.
+        let old = plain.parent().unwrap().join("older-y");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "older/y",
+                old.to_str().unwrap(),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            create(&repo, "older/y").await.unwrap_err(),
+            "worktree_exists"
+        );
+        let escaped = create(&repo, "older-y").await.unwrap();
+        assert_ne!(old, escaped);
+        assert_eq!(
+            create(&repo, "older-y").await.unwrap_err(),
             "worktree_exists"
         );
         assert_eq!(

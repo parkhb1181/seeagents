@@ -13,15 +13,23 @@
 //!   does not rebuild its context from scratch;
 //! - one level only: a delegated agent cannot delegate again.
 
-use crate::{models::ProviderKind, platform, store::Store};
+use crate::{
+    models::{AccountRecord, PersistedStore, ProviderKind},
+    platform,
+    settings::Settings,
+    store::Store,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::HashMap,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
 };
+
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 
 pub const DEPTH_ENV: &str = "SEEAGENTS_DELEGATE_DEPTH";
 const MAX_DEPTH: u32 = 1;
@@ -139,41 +147,163 @@ fn depth() -> u32 {
         .unwrap_or(0)
 }
 
-fn binary(target: Target) -> Option<PathBuf> {
-    crate::settings::current()
+fn binary(target: Target, settings: &Settings) -> Option<PathBuf> {
+    settings
         .cli_override(target.bin())
         .or_else(|| platform::find_cli_binary(target.bin()))
 }
 
-/// 5-hour remaining percent per provider (best account), from the saved store.
-async fn remaining_by_provider() -> HashMap<ProviderKind, f64> {
-    let store = Store::load();
-    let persisted = store.snapshot().await;
-    let dash = crate::advisor::build_dashboard(&persisted, Default::default(), "en");
-    let mut out: HashMap<ProviderKind, f64> = HashMap::new();
-    for rec in dash.recommendations {
-        let Some(left) = rec.session_remaining.or(rec.weekly_remaining) else {
-            continue;
-        };
-        let slot = out.entry(rec.provider).or_insert(left);
-        if left > *slot {
-            *slot = left;
-        }
+/// Read only the account identifier. If the native credential store is used,
+/// no matching identity is available here and routing reports unknown quota.
+fn codex_identity() -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Login {
+        auth_mode: Option<String>,
+        tokens: Option<Account>,
     }
-    out
+    #[derive(serde::Deserialize)]
+    struct Account {
+        account_id: Option<String>,
+    }
+    let dir = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(dirs::home_dir()?.join(".codex")))?;
+    let file = std::fs::File::open(dir.join("auth.json")).ok()?;
+    let login: Login = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
+    if login
+        .auth_mode
+        .as_deref()
+        .is_some_and(|mode| mode != "chatgpt")
+    {
+        return None;
+    }
+    login.tokens?.account_id.filter(|id| !id.is_empty())
 }
 
-/// Pick the other company's agent with the most quota left. Antigravity is only
-/// used when asked for by name: Google does not support wrapping its CLI on
-/// consumer plans.
+/// Ask this CLI which login its effective settings select. A saved profile entry
+/// alone can outlive a logout or be superseded by a project-level key helper.
+async fn claude_identity(bin: &Path, cwd: &Path) -> Option<String> {
+    const LIMIT: usize = 64 * 1024;
+    let mut cmd = platform::cli_command(bin);
+    cmd.current_dir(cwd)
+        .env("PATH", platform::enriched_path())
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .args(["auth", "status"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true);
+    use_claude_subscription(&mut cmd);
+    crate::sessions::prepare_process_tree(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id()?;
+    let mut out = child.stdout.take()?.take(LIMIT as u64 + 1);
+    let collect = async {
+        let mut bytes = Vec::new();
+        out.read_to_end(&mut bytes).await.ok()?;
+        if bytes.len() > LIMIT || !child.wait().await.ok()?.success() {
+            return None;
+        }
+        let status: Value = serde_json::from_slice(&bytes).ok()?;
+        if status["authMethod"] != "claude.ai" || status["loggedIn"] != true {
+            return None;
+        }
+        status["email"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    };
+    let login = tokio::time::timeout(Duration::from_secs(5), collect)
+        .await
+        .ok()
+        .flatten();
+    if child.id().is_some() {
+        crate::sessions::kill_process_tree(pid).await;
+        let _ = child.kill().await;
+    }
+    login
+}
+
+fn account_quota(accounts: &[AccountRecord], target: Target, identity: &str) -> Option<f64> {
+    // A separately connected copy of the same login can also have a fresh snapshot.
+    let account = accounts
+        .iter()
+        .filter(|a| a.enabled && a.provider == target.provider() && a.last_error.is_none())
+        .filter(|a| match target {
+            Target::Claude => a
+                .email
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(identity)),
+            Target::Codex => {
+                a.credentials
+                    .as_ref()
+                    .and_then(|c| c.external_account_id.as_deref())
+                    == Some(identity)
+            }
+            Target::Agy => false,
+        })
+        .max_by_key(|a| a.last_synced_at)?;
+    // Both the session and weekly windows have to allow the run.
+    [18_000, 604_800]
+        .iter()
+        .filter_map(|&seconds| {
+            account
+                .windows
+                .iter()
+                .find(|w| {
+                    w.window_seconds == Some(seconds)
+                        || (w.window_seconds.is_none()
+                            && match seconds {
+                                18_000 => w.label.to_lowercase().contains("session"),
+                                _ => w.label.to_lowercase().contains("weekly"),
+                            })
+                })
+                .filter(|w| w.resets_at.is_none_or(|at| at > chrono::Utc::now()))
+                .and_then(|w| w.remaining_percent)
+        })
+        .reduce(f64::min)
+}
+
 pub async fn route(caller: Option<Target>) -> Result<(Target, String), String> {
-    let remaining = remaining_by_provider().await;
-    let mut candidates: Vec<(Target, Option<f64>)> = [Target::Codex, Target::Claude]
-        .into_iter()
-        .filter(|t| Some(*t) != caller)
-        .filter(|t| binary(*t).is_some())
-        .map(|t| (t, remaining.get(&t.provider()).copied()))
-        .collect();
+    let saved = Store::load().snapshot().await;
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    choose_target(
+        caller,
+        &saved,
+        &crate::settings::from_stored(&saved.settings),
+        &cwd,
+    )
+    .await
+    .map(|(target, why, _)| (target, why))
+}
+
+async fn choose_target(
+    caller: Option<Target>,
+    saved: &PersistedStore,
+    settings: &Settings,
+    cwd: &Path,
+) -> Result<(Target, String, bool), String> {
+    let mut candidates = Vec::new();
+    for target in [Target::Codex, Target::Claude] {
+        if Some(target) == caller {
+            continue;
+        }
+        let Some(bin) = binary(target, settings) else {
+            continue;
+        };
+        let has_quota = saved
+            .accounts
+            .iter()
+            .any(|a| a.enabled && a.provider == target.provider() && !a.windows.is_empty());
+        let identity = match target {
+            Target::Codex if has_quota => codex_identity(),
+            Target::Claude if has_quota => claude_identity(&bin, cwd).await,
+            _ => None,
+        };
+        let left = identity.and_then(|id| account_quota(&saved.accounts, target, &id));
+        candidates.push((target, left));
+    }
     if candidates.is_empty() {
         return Err(match caller {
             Some(c) => format!(
@@ -183,27 +313,32 @@ pub async fn route(caller: Option<Target>) -> Result<(Target, String), String> {
             None => "neither `codex` nor `claude` is installed".into(),
         });
     }
-    // Known quota first, most left first; unknown quota after.
-    candidates.sort_by(|a, b| match (a.1, b.1) {
-        (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Equal),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
+    // Prefer usable measured quota, then an unmeasured login, then a depleted login.
+    let rank = |quota: Option<f64>| match quota {
+        Some(left) if left >= MIN_REMAINING => 0,
+        None => 1,
+        Some(_) => 2,
+    };
+    candidates.sort_by(|a, b| {
+        rank(a.1).cmp(&rank(b.1)).then_with(|| match (a.1, b.1) {
+            (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Equal),
+            _ => std::cmp::Ordering::Equal,
+        })
     });
     let (target, left) = candidates[0];
     if let Some(left) = left
         && left < MIN_REMAINING
     {
         return Err(format!(
-            "{} has only {left:.0}% of its 5-hour limit left; not delegating automatically",
+            "{} has only {left:.0}% of its quota left; not delegating automatically",
             target.name()
         ));
     }
     let why = match left {
-        Some(l) => format!("{} has {l:.0}% of its 5-hour limit left", target.name()),
+        Some(l) => format!("{} has {l:.0}% of its quota left", target.name()),
         None => format!("{} is installed (quota unknown)", target.name()),
     };
-    Ok((target, why))
+    Ok((target, why, left.is_some()))
 }
 
 // ── remembered sub-sessions ──
@@ -213,36 +348,47 @@ fn memory_path() -> PathBuf {
 }
 
 fn memory_key(cwd: &Path, target: Target) -> String {
-    format!("{}|{}", target.name(), cwd.display())
+    if let Some(path) = cwd.to_str() {
+        return format!("{}|{path}", target.name());
+    }
+    use base64::Engine;
+    let path = base64::engine::general_purpose::STANDARD.encode(cwd.as_os_str().as_encoded_bytes());
+    format!("{}|encoded:{path}", target.name())
 }
 
-fn load_memory() -> HashMap<String, (String, i64)> {
-    std::fs::read(memory_path())
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+fn load_memory(path: &Path) -> io::Result<HashMap<String, (String, i64)>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(e) => Err(e),
+    }
 }
 
 fn remembered(cwd: &Path, target: Target) -> Option<String> {
     let now = chrono::Utc::now().timestamp();
-    load_memory()
+    load_memory(&memory_path())
+        .ok()?
         .remove(&memory_key(cwd, target))
-        .filter(|(_, at)| now - at < RESUME_WINDOW_SECS)
+        .filter(|(_, at)| now.saturating_sub(*at) < RESUME_WINDOW_SECS)
         .map(|(id, _)| id)
 }
 
-fn remember(cwd: &Path, target: Target, id: &str) {
-    let mut all = load_memory();
+fn remember(path: &Path, cwd: &Path, target: Target, id: &str) -> io::Result<()> {
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    crate::store::create_private_dir(dir)?;
+    // Lock a stable sibling because the JSON file's inode changes on replacement.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    let mut all = load_memory(path)?;
     let now = chrono::Utc::now().timestamp();
-    all.retain(|_, (_, at)| now - *at < 7 * 24 * 3600);
+    all.retain(|_, (_, at)| now.saturating_sub(*at) < 7 * 24 * 3600);
     all.insert(memory_key(cwd, target), (id.to_owned(), now));
-    let path = memory_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(bytes) = serde_json::to_vec_pretty(&all) {
-        let _ = std::fs::write(path, bytes);
-    }
+    crate::store::write_private(path, &serde_json::to_vec_pretty(&all)?)
 }
 
 // ── running the sub-agent ──
@@ -268,79 +414,125 @@ fn u64_at(v: &Value, path: &str) -> Option<u64> {
     v.pointer(path).and_then(Value::as_u64)
 }
 
-/// Codex `--json` events: the thread id and the last turn's usage.
-fn parse_codex_events(stdout: &str) -> (Option<String>, Usage) {
-    let mut thread = None;
-    let mut usage = Usage::default();
-    for line in stdout.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        match v.get("type").and_then(Value::as_str) {
-            Some("thread.started") => {
-                thread = v
-                    .get("thread_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-            }
-            Some("turn.completed") => {
-                usage = Usage {
-                    input_tokens: u64_at(&v, "/usage/input_tokens"),
-                    cached_input_tokens: u64_at(&v, "/usage/cached_input_tokens"),
-                    output_tokens: u64_at(&v, "/usage/output_tokens"),
-                };
-            }
-            _ => {}
-        }
-    }
-    (thread, usage)
+#[derive(Debug, Default)]
+struct Reply {
+    text: String,
+    id: Option<String>,
+    usage: Usage,
+    error: Option<String>,
 }
 
-/// `claude -p --output-format json` / `agy -p --output-format json`: one object.
-fn parse_json_result(
-    stdout: &str,
-    target: Target,
-) -> Result<(String, Option<String>, Usage), String> {
-    let v: Value = stdout
-        .lines()
-        .rev()
-        .find_map(|l| {
-            serde_json::from_str::<Value>(l.trim())
-                .ok()
-                .filter(Value::is_object)
-        })
-        .ok_or_else(|| "the sub-agent printed no JSON result".to_owned())?;
-    let (text_key, id_key) = match target {
-        Target::Claude => ("result", "session_id"),
-        _ => ("response", "conversation_id"),
-    };
-    let text = v
-        .get(text_key)
-        .or_else(|| v.get("result"))
-        .or_else(|| v.get("response"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    if v.get("is_error").and_then(Value::as_bool) == Some(true) {
-        return Err(format!(
-            "the sub-agent reported an error: {}",
-            crate::board::redact::summary(&text, 200)
-        ));
+impl Reply {
+    fn event(&mut self, target: Target, v: &Value) {
+        if target == Target::Codex {
+            match v["type"].as_str() {
+                Some("thread.started") => self.id = v["thread_id"].as_str().map(str::to_owned),
+                Some("item.completed") if v["item"]["type"] == "agent_message" => {
+                    self.text = v["item"]["text"].as_str().unwrap_or_default().to_owned();
+                    self.error = None;
+                }
+                Some("turn.completed") => {
+                    self.usage = Usage {
+                        input_tokens: u64_at(v, "/usage/input_tokens"),
+                        cached_input_tokens: u64_at(v, "/usage/cached_input_tokens"),
+                        output_tokens: u64_at(v, "/usage/output_tokens"),
+                    };
+                }
+                Some("turn.failed") => self.error = Some("the delegated turn failed".into()),
+                _ => {}
+            }
+            return;
+        }
+        // A new agy conversation may name itself only in its `init` event.
+        if target == Target::Agy
+            && v["event"] == "init"
+            && let Some(id) = v["conversation_id"].as_str()
+        {
+            self.id = Some(id.to_owned());
+            return;
+        }
+        let (result, text_key, id_key) = match target {
+            Target::Claude if v["type"] == "result" => (v, "result", "session_id"),
+            Target::Agy if v["event"] == "result" => (&v["result"], "response", "conversation_id"),
+            _ => return,
+        };
+        if result["is_error"] == true || (target == Target::Agy && result["status"] != "SUCCESS") {
+            let detail = result["error"]
+                .as_str()
+                .or_else(|| result.pointer("/error/message").and_then(Value::as_str))
+                .or_else(|| result["status"].as_str())
+                .or_else(|| result["result"].as_str())
+                .unwrap_or("the turn failed");
+            self.error = Some(format!(
+                "the sub-agent reported an error: {}",
+                crate::board::redact::summary(detail, 200)
+            ));
+            return;
+        }
+        self.error = None;
+        self.text = result[text_key].as_str().unwrap_or_default().to_owned();
+        if let Some(id) = result[id_key].as_str() {
+            self.id = Some(id.to_owned());
+        }
+        self.usage = Usage {
+            input_tokens: u64_at(result, "/usage/input_tokens"),
+            cached_input_tokens: u64_at(result, "/usage/cache_read_input_tokens")
+                .or_else(|| u64_at(result, "/usage/cache_read_tokens")),
+            output_tokens: u64_at(result, "/usage/output_tokens"),
+        };
     }
-    let id = v
-        .get(id_key)
-        .or_else(|| v.get("session_id"))
-        .or_else(|| v.get("conversation_id"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let cached = u64_at(&v, "/usage/cache_read_input_tokens")
-        .or_else(|| u64_at(&v, "/usage/cache_read_tokens"));
-    let usage = Usage {
-        input_tokens: u64_at(&v, "/usage/input_tokens"),
-        cached_input_tokens: cached,
-        output_tokens: u64_at(&v, "/usage/output_tokens"),
-    };
-    Ok((text, id, usage))
+}
+
+const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Drain each event, including oversized tool output. A later final answer can
+/// still complete the run after that output. Never return a stale partial reply.
+async fn read_reply(
+    stdout: impl AsyncRead + Unpin,
+    target: Target,
+    limit: usize,
+) -> io::Result<Reply> {
+    let mut reader = BufReader::new(stdout);
+    let mut reply = Reply::default();
+    let mut line = Vec::new();
+    let mut oversized = false;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        let eof = chunk.is_empty();
+        let newline = chunk.iter().position(|&b| b == b'\n');
+        let count = newline.unwrap_or(chunk.len());
+        oversized |= line.len() + count > limit;
+        if !oversized {
+            line.extend_from_slice(&chunk[..count]);
+        }
+        reader.consume(count + usize::from(newline.is_some()));
+        if eof || newline.is_some() {
+            if oversized {
+                reply.error = Some(format!("a sub-agent response event exceeded {limit} bytes"));
+            } else if let Ok(value) = serde_json::from_slice(&line) {
+                reply.event(target, &value);
+            }
+            line.clear();
+            oversized = false;
+        }
+        if eof {
+            return Ok(reply);
+        }
+    }
+}
+
+async fn stderr_tail(mut stderr: impl AsyncRead + Unpin) -> io::Result<String> {
+    const LIMIT: usize = 8192;
+    let mut tail = std::collections::VecDeque::with_capacity(LIMIT);
+    let mut chunk = [0; 4096];
+    loop {
+        let n = stderr.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(String::from_utf8_lossy(tail.make_contiguous()).into_owned());
+        }
+        tail.drain(..(tail.len() + n).saturating_sub(LIMIT));
+        tail.extend(&chunk[..n]);
+    }
 }
 
 /// Cut on a character boundary, keeping the end of a line when possible.
@@ -356,15 +548,24 @@ pub fn cap(text: &str, max_chars: usize) -> (String, bool) {
     (cut, true)
 }
 
-fn save_full(target: Target, text: &str) -> Option<String> {
-    let dir = crate::store::default_data_dir().join("delegate");
-    std::fs::create_dir_all(&dir).ok()?;
+fn save_full(dir: &Path, target: Target, text: &str) -> Option<String> {
+    crate::store::create_private_dir(dir).ok()?;
     let path = dir.join(format!(
-        "{}-{}.md",
+        "{}-{}-{}.md",
         chrono::Local::now().format("%Y%m%d-%H%M%S"),
-        target.name()
+        target.name(),
+        uuid::Uuid::new_v4().simple()
     ));
-    std::fs::write(&path, text).ok()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&path).ok()?;
+    if file.write_all(text.as_bytes()).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return None;
+    }
     Some(path.display().to_string())
 }
 
@@ -377,6 +578,178 @@ fn resume_sandbox(write: bool) -> &'static str {
     }
 }
 
+fn delegate_input(
+    cmd: &mut tokio::process::Command,
+    target: Target,
+    resume: Option<&str>,
+    write: bool,
+    prompt: String,
+) -> String {
+    match target {
+        Target::Codex => {
+            cmd.arg("exec");
+            if let Some(id) = resume {
+                cmd.args([
+                    "resume",
+                    "--skip-git-repo-check",
+                    "--json",
+                    "-c",
+                    resume_sandbox(write),
+                    "--",
+                    id,
+                    "-",
+                ]);
+            } else {
+                cmd.args([
+                    "--skip-git-repo-check",
+                    "--json",
+                    "-s",
+                    if write {
+                        "workspace-write"
+                    } else {
+                        "read-only"
+                    },
+                    "-",
+                ]);
+            }
+        }
+        Target::Claude => {
+            cmd.args(["-p", "--output-format", "json", "--permission-mode"]);
+            if write {
+                cmd.arg("acceptEdits");
+            } else {
+                cmd.args([
+                    "dontAsk",
+                    "--tools=Read,Grep,Glob",
+                    "--allowedTools=Read,Grep,Glob",
+                    "--disallowedTools=mcp__*",
+                    "--strict-mcp-config",
+                ]);
+            }
+            if let Some(id) = resume {
+                cmd.arg(format!("--resume={id}"));
+            }
+        }
+        Target::Agy => {
+            cmd.args([
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+            ]);
+            if let Some(id) = resume {
+                cmd.arg(format!("--conversation={id}"));
+            }
+            return serde_json::json!({"event": "user", "message": {"role": "user", "content": prompt}})
+                .to_string()
+                + "\n";
+        }
+    }
+    prompt
+}
+
+/// Only an automatic choice based on a measured subscription needs to override
+/// API credentials. An explicitly requested CLI keeps its configured login.
+fn use_claude_subscription(cmd: &mut tokio::process::Command) {
+    for key in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ] {
+        cmd.env_remove(key);
+    }
+    if std::env::var("ANTHROPIC_CUSTOM_HEADERS").is_ok_and(|headers| {
+        let headers = headers.to_ascii_lowercase();
+        ["authorization", "x-api-key", "api-key", "bearer"]
+            .iter()
+            .any(|key| headers.contains(key))
+    }) {
+        cmd.env_remove("ANTHROPIC_CUSTOM_HEADERS");
+    }
+}
+
+async fn execute(
+    mut cmd: tokio::process::Command,
+    target: Target,
+    input: String,
+    timeout: Duration,
+) -> Result<Reply, String> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    crate::sessions::prepare_process_tree(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("could not start `{}`: {e}", target.bin()))?;
+    let pid = child.id().ok_or("the sub-agent exited before startup")?;
+    let mut stdin = child.stdin.take().ok_or("missing sub-agent stdin")?;
+    let stdout = child.stdout.take().ok_or("missing sub-agent stdout")?;
+    let stderr = child.stderr.take().ok_or("missing sub-agent stderr")?;
+    let wait = async {
+        let (sent, reply, stderr) = tokio::join!(
+            async move { stdin.write_all(input.as_bytes()).await },
+            read_reply(stdout, target, MAX_EVENT_BYTES),
+            stderr_tail(stderr),
+        );
+        // Keep the leader unreaped while a descendant still holds an output pipe.
+        (sent, reply, stderr, child.wait().await)
+    };
+    let (sent, reply, stderr, status) = match tokio::time::timeout(timeout, wait).await {
+        Ok(result) => result,
+        Err(_) => {
+            crate::sessions::kill_process_tree(pid).await;
+            let _ = child.kill().await;
+            return Err(format!(
+                "{} did not finish within {}s",
+                target.name(),
+                timeout.as_secs()
+            ));
+        }
+    };
+    let status = status.map_err(|e| e.to_string())?;
+    let stderr = stderr.map_err(|e| e.to_string())?;
+    let reply = reply.map_err(|e| e.to_string())?;
+    if std::env::var_os("SEEAGENTS_DELEGATE_DEBUG").is_some() {
+        eprintln!(
+            "[delegate] status={status} stderr tail: {}",
+            crate::board::redact::summary(&stderr, 500)
+        );
+    }
+    if !status.success() {
+        return Err(format!(
+            "{} exited ({status}): {}",
+            target.name(),
+            reply
+                .error
+                .unwrap_or_else(|| crate::board::redact::summary(&stderr, 500))
+        ));
+    }
+    sent.map_err(|e| format!("could not send the task: {e}"))?;
+    if let Some(error) = reply.error {
+        return Err(error);
+    }
+    if reply.text.trim().is_empty() {
+        return Err(format!(
+            "{} exited ({status}) without an answer: {}",
+            target.name(),
+            crate::board::redact::summary(&stderr, 500)
+        ));
+    }
+    Ok(reply)
+}
+
+fn canonical_cwd(cwd: &Path) -> Result<PathBuf, String> {
+    std::fs::canonicalize(cwd)
+        .ok()
+        .filter(|p| p.is_dir())
+        .ok_or_else(|| format!("not a folder: {}", cwd.display()))
+}
+
 pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
     if req.task.trim().is_empty() {
         return Err("the task is empty".into());
@@ -385,154 +758,72 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
     if level >= MAX_DEPTH {
         return Err("already running as a delegated agent; delegating again is not allowed".into());
     }
-    if !req.cwd.is_dir() {
-        return Err(format!("not a folder: {}", req.cwd.display()));
-    }
-    let me = caller();
-    let (target, reason) = match req.to {
-        Some(t) => (t, format!("{} was asked for", t.name())),
-        None => route(me).await?,
-    };
-    if Some(target) == me && req.to.is_none() {
-        return Err("auto routing picked the calling agent itself".into());
-    }
-    if !req.write && !target.enforces_read_only() {
+    let cwd = canonical_cwd(&req.cwd)?;
+    if !req.write
+        && let Some(target) = req.to.filter(|t| !t.enforces_read_only())
+    {
         return Err(format!(
-            "{} cannot be limited to read-only from the command line; \
-             pass --write (write: true) to let it edit files, or pick codex or claude",
+            "{} cannot be limited to read-only from the command line; pass --write (write: true) to let it edit files, or pick codex or claude",
             target.name()
         ));
     }
-    let bin = binary(target).ok_or_else(|| format!("`{}` is not installed", target.bin()))?;
+    let saved = Store::load().snapshot().await;
+    let settings = crate::settings::from_stored(&saved.settings);
+    let (target, reason, measured_subscription) = match req.to {
+        Some(t) => (t, format!("{} was asked for", t.name()), false),
+        None => choose_target(caller(), &saved, &settings, &cwd).await?,
+    };
+    let bin =
+        binary(target, &settings).ok_or_else(|| format!("`{}` is not installed", target.bin()))?;
     let resume = if req.fresh {
         None
     } else {
-        remembered(&req.cwd, target)
+        remembered(&cwd, target)
     };
-    let prompt = brief(&req.task, req.write, req.max_chars);
-
-    let out_file =
-        std::env::temp_dir().join(format!("seeagents-delegate-{}.txt", uuid::Uuid::new_v4()));
     let mut cmd = platform::cli_command(&bin);
-    cmd.current_dir(&req.cwd)
+    cmd.current_dir(&cwd)
         .env("PATH", platform::enriched_path())
         .env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
         .env(DEPTH_ENV, (level + 1).to_string())
-        // Claude Code refuses to start inside another Claude Code session otherwise.
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
-        // Run from an owned session, the delegate is not one: its approval hook must
-        // not step aside (the token stays, so its process group is still ours).
-        .env_remove(crate::sessions::owned::registry::OWNED_ENV)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    match target {
-        Target::Codex => match &resume {
-            Some(id) => {
-                cmd.args(["exec", "resume", "--skip-git-repo-check", "--json", "-o"]);
-                cmd.arg(&out_file).arg(id).arg(&prompt);
-                // Always explicit: a resumed thread must not keep a wider sandbox.
-                cmd.args(["-c", resume_sandbox(req.write)]);
+        .env_remove(crate::sessions::owned::registry::OWNED_ENV);
+    if measured_subscription {
+        match target {
+            Target::Claude => use_claude_subscription(&mut cmd),
+            Target::Codex => {
+                cmd.env_remove("CODEX_API_KEY");
             }
-            None => {
-                cmd.args(["exec", "--skip-git-repo-check", "--json", "-s"]);
-                cmd.arg(if req.write {
-                    "workspace-write"
-                } else {
-                    "read-only"
-                });
-                cmd.arg("-o").arg(&out_file).arg(&prompt);
-            }
-        },
-        Target::Claude => {
-            cmd.args(["-p", "--output-format", "json", "--permission-mode"]);
-            if req.write {
-                cmd.arg("acceptEdits");
-            } else {
-                // `=` keeps the variadic option from swallowing the prompt.
-                cmd.args(["dontAsk", "--allowedTools=Read,Grep,Glob"]);
-            }
-            if let Some(id) = &resume {
-                cmd.args(["--resume", id]);
-            }
-            cmd.arg(&prompt);
-        }
-        Target::Agy => {
-            cmd.args(["--output-format", "json"]);
-            if let Some(id) = &resume {
-                cmd.args(["--conversation", id]);
-            }
-            cmd.arg(crate::sessions::agy_print_arg(&prompt));
+            Target::Agy => {}
         }
     }
-
+    let input = delegate_input(
+        &mut cmd,
+        target,
+        resume.as_deref(),
+        req.write,
+        brief(&req.task, req.write, req.max_chars),
+    );
     let started = Instant::now();
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("could not start `{}`: {e}", target.bin()))?;
-    let output = tokio::time::timeout(req.timeout, child.wait_with_output())
-        .await
-        .map_err(|_| {
-            format!(
-                "{} did not finish within {}s",
-                target.name(),
-                req.timeout.as_secs()
-            )
-        })?
-        .map_err(|e| e.to_string())?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    if std::env::var_os("SEEAGENTS_DELEGATE_DEBUG").is_some() {
-        eprintln!(
-            "[delegate] status={} stdout={}B stderr:\n{stderr}",
-            output.status,
-            stdout.len()
-        );
-    }
-
-    let (text, session_id, usage) = match target {
-        Target::Codex => {
-            let text = std::fs::read_to_string(&out_file).unwrap_or_default();
-            let _ = std::fs::remove_file(&out_file);
-            let (thread, usage) = parse_codex_events(&stdout);
-            (text, thread.or(resume.clone()), usage)
-        }
-        _ => match parse_json_result(&stdout, target) {
-            Ok(r) => r,
-            Err(e) if output.status.success() => return Err(e),
-            Err(_) => (String::new(), None, Usage::default()),
-        },
+    let Reply {
+        text, id, usage, ..
+    } = execute(cmd, target, input, req.timeout).await?;
+    let session_id = if target == Target::Codex {
+        id.or_else(|| resume.clone())
+    } else {
+        id
     };
-    if text.trim().is_empty() {
-        let tail: String = stderr
-            .lines()
-            .rev()
-            .take(6)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Err(format!(
-            "{} exited ({}) without an answer{}",
-            target.name(),
-            output.status,
-            if tail.is_empty() {
-                String::new()
-            } else {
-                format!(":\n{tail}")
-            }
-        ));
-    }
     if let Some(id) = &session_id {
-        remember(&req.cwd, target, id);
+        let _ = remember(&memory_path(), &cwd, target, id);
     }
     let (reply, truncated) = cap(text.trim(), req.max_chars);
     let full_path = if truncated {
-        save_full(target, &text)
+        save_full(
+            &crate::store::default_data_dir().join("delegate"),
+            target,
+            &text,
+        )
     } else {
         None
     };
@@ -589,12 +880,17 @@ pub fn format_result(r: &DelegateResult) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_codex_events() {
+    #[tokio::test]
+    async fn parses_codex_events() {
         let out = r#"{"type":"thread.started","thread_id":"t-1"}
 {"type":"item.completed","item":{"type":"agent_message","text":"hi"}}
 {"type":"turn.completed","usage":{"input_tokens":1200,"cached_input_tokens":800,"output_tokens":90}}"#;
-        let (id, usage) = parse_codex_events(out);
+        let Reply {
+            text, id, usage, ..
+        } = read_reply(out.as_bytes(), Target::Codex, MAX_EVENT_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(text, "hi");
         assert_eq!(id.as_deref(), Some("t-1"));
         assert_eq!(
             (
@@ -606,14 +902,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn parses_claude_json() {
+    #[tokio::test]
+    async fn parses_claude_json() {
         let out = r#"{"type":"result","is_error":false,"result":"Done.","session_id":"s-9","usage":{"input_tokens":10,"cache_read_input_tokens":500,"output_tokens":20}}"#;
-        let (text, id, usage) = parse_json_result(out, Target::Claude).unwrap();
+        let Reply {
+            text, id, usage, ..
+        } = read_reply(out.as_bytes(), Target::Claude, MAX_EVENT_BYTES)
+            .await
+            .unwrap();
         assert_eq!((text.as_str(), id.as_deref()), ("Done.", Some("s-9")));
         assert_eq!(usage.cached_input_tokens, Some(500));
         let err = r#"{"type":"result","is_error":true,"result":"Not logged in"}"#;
-        assert!(parse_json_result(err, Target::Claude).is_err());
+        assert!(
+            read_reply(err.as_bytes(), Target::Claude, MAX_EVENT_BYTES)
+                .await
+                .unwrap()
+                .error
+                .is_some()
+        );
     }
 
     #[test]
@@ -656,6 +962,158 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("read-only"), "{err}");
+    }
+
+    #[test]
+    fn all_targets_keep_the_prompt_in_stdin_on_resume_too() {
+        for target in [Target::Agy, Target::Claude, Target::Codex] {
+            for resume in [None, Some("test-session")] {
+                let mut cmd = tokio::process::Command::new("unused");
+                let input =
+                    delegate_input(&mut cmd, target, resume, false, "a private task".into());
+                let args: Vec<_> = cmd
+                    .as_std()
+                    .get_args()
+                    .map(|arg| arg.to_str().unwrap())
+                    .collect();
+                assert!(args.iter().all(|arg| !arg.contains("a private task")));
+                match target {
+                    Target::Claude => {
+                        assert!(args.contains(&"--tools=Read,Grep,Glob"));
+                        assert!(args.contains(&"--disallowedTools=mcp__*"));
+                        assert_eq!(input, "a private task");
+                        use_claude_subscription(&mut cmd);
+                        assert!(
+                            cmd.as_std()
+                                .get_envs()
+                                .any(|(k, v)| k == "ANTHROPIC_API_KEY" && v.is_none())
+                        );
+                    }
+                    Target::Codex => {
+                        assert_eq!(args.last(), Some(&"-"));
+                        assert_eq!(input, "a private task");
+                    }
+                    Target::Agy => {
+                        let line: Value = serde_json::from_str(&input).unwrap();
+                        assert_eq!(line["event"], "user");
+                        assert_eq!(line["message"]["content"], "a private task");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn agy_keeps_the_conversation_named_in_init() {
+        let stream = concat!(
+            r#"{"event":"init","conversation_id":"c-1","init":{}}"#,
+            "\n",
+            r#"{"event":"result","result":{"response":"ok","status":"SUCCESS"}}"#,
+            "\n"
+        );
+        let reply = read_reply(stream.as_bytes(), Target::Agy, MAX_EVENT_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(
+            (reply.text.as_str(), reply.id.as_deref()),
+            ("ok", Some("c-1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_output_keeps_result_after_long_tool_log_and_stderr_tail() {
+        let result = r#"{"event":"result","result":{"response":"ok","status":"SUCCESS","conversation_id":"s"}}"#;
+        let stream = format!("{}\n{result}\n", "x".repeat(50_000));
+        let reply = read_reply(stream.as_bytes(), Target::Agy, 100)
+            .await
+            .unwrap();
+        assert!(reply.error.is_none());
+        assert_eq!(reply.text, "ok");
+        assert_eq!(reply.id.as_deref(), Some("s"));
+        let log = format!("{}done", "x".repeat(50_000));
+        let tail = stderr_tail(log.as_bytes()).await.unwrap();
+        assert_eq!(tail.len(), 8192);
+        assert!(tail.ends_with("done"));
+        let large = read_reply(result.as_bytes(), Target::Agy, 40)
+            .await
+            .unwrap();
+        assert!(large.error.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejects_partial_answers_on_provider_or_process_error() {
+        for (status, exit) in [("ERROR", 0), ("SUCCESS", 1)] {
+            let result = serde_json::json!({"event":"result","result":{"response":"partial", "status":status, "conversation_id":"s"}});
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.env_clear().args([
+                "-c",
+                "printf '%s\\n' \"$1\"; exit \"$2\"",
+                "sh",
+                &result.to_string(),
+                &exit.to_string(),
+            ]);
+            assert!(
+                execute(cmd, Target::Agy, String::new(), Duration::from_secs(5))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_memory_updates_and_full_answers_survive() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join("sessions.json");
+        let files = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    let cwd = dir.join(i.to_string());
+                    let id = format!("s-{i}");
+                    let path = &path;
+                    let dir = &dir;
+                    scope.spawn(move || {
+                        std::fs::create_dir_all(&cwd).unwrap();
+                        let canonical = canonical_cwd(&cwd.join(".")).unwrap();
+                        remember(path, &canonical, Target::Claude, &id).unwrap();
+                        (canonical, save_full(dir, Target::Claude, &id).unwrap(), id)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let memory = load_memory(&path).unwrap();
+        assert_eq!(memory.len(), files.len());
+        for (cwd, answer, expected) in files {
+            assert_eq!(&memory[&memory_key(&cwd, Target::Claude)].0, &expected);
+            assert_eq!(std::fs::read_to_string(answer).unwrap(), expected);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quota_uses_active_login_and_keeps_zero() {
+        let account = |login: &str, quota: f64| -> AccountRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": login, "provider": "claude", "source": "local_auto", "label": "local",
+                "email":login, "enabled":true, "windows":[{"id":"five_hour", "label":"session", "window_seconds":18000, "remaining_percent":quota}]
+            })).unwrap()
+        };
+        let accounts = [account("local", 0.0), account("other", 98.0)];
+        assert_eq!(account_quota(&accounts, Target::Claude, "LOCAL"), Some(0.0));
+        assert_eq!(account_quota(&accounts, Target::Claude, "unmeasured"), None);
+    }
+
+    #[test]
+    fn configured_binary_is_used_without_server_initialization() {
+        let executable = std::env::current_exe().unwrap();
+        let settings = crate::settings::from_stored(
+            &serde_json::json!({"sessions": {"claudePath": executable}}),
+        );
+        assert_eq!(binary(Target::Claude, &settings), Some(executable));
     }
 
     #[test]

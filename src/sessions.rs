@@ -224,6 +224,9 @@ pub struct StartNewSessionResp {
     pub provider: ProviderKind,
     pub cwd: String,
     pub hint: Option<String>,
+    /// The new session's id when it is known at once (Claude): the UI opens it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1986,21 +1989,24 @@ pub async fn send_prompt_to_session(
             );
             // The projects a scratch-workspace session really worked in, connected
             // again so the resumed or forked session does not ask for them.
+            let mut extra: Vec<PathBuf> = Vec::new();
             if req.provider == ProviderKind::Claude {
                 let id = resume_id.to_owned();
                 let at = cwd.map(Path::to_path_buf);
-                let extra = tokio::task::spawn_blocking(move || {
+                extra = tokio::task::spawn_blocking(move || {
                     workdirs::claude_extra_dirs(&id, at.as_deref())
                 })
                 .await
                 .unwrap_or_default();
-                for dir in extra {
+                for dir in &extra {
                     args.push(format!("--add-dir={}", dir.display()));
                 }
             }
             let sent =
                 owned::stream::send(cli, &bin, cwd, resume_id, &prompt, args, req.fork).await?;
             let forked = sent.session_id != resume_id;
+            // A fork's log may hold no folder (only what follows a summary): keep them.
+            workdirs::remember(&sent.session_id, &extra);
             return Ok(SendSessionPromptResp {
                 ok: true,
                 mode: "owned".into(),
@@ -2509,6 +2515,9 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
     let dir_str = dir.display().to_string();
     let provider = req.provider;
     let path_env = enriched_path();
+    // Claude: a conversation SeeAgents holds, under an id chosen here.
+    let claude_id = (provider == ProviderKind::Claude).then(|| uuid::Uuid::new_v4().to_string());
+    let new_id = claude_id.clone();
 
     tokio::spawn(async move {
         // Codex and Antigravity: a session SeeAgents holds (see `owned`); the board
@@ -2537,7 +2546,20 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
                     return;
                 }
             }
-            ProviderKind::Claude => {}
+            ProviderKind::Claude => {
+                if let Some(id) = claude_id.as_deref() {
+                    let args = model_args(
+                        provider,
+                        req.model.as_deref(),
+                        req.effort.as_deref(),
+                        req.fast.as_deref(),
+                    );
+                    match owned::stream::start_claude(&bin, &dir, id, &prompt, args).await {
+                        Ok(()) => return,
+                        Err(e) => tracing::warn!(error = %e, "could not hold a new claude session"),
+                    }
+                }
+            }
         }
         let mut cmd = crate::platform::cli_command(&bin);
         cmd.env("PATH", &path_env)
@@ -2565,6 +2587,9 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
                     req.effort.as_deref(),
                     req.fast.as_deref(),
                 ));
+                if let Some(id) = claude_id.as_deref() {
+                    cmd.args(["--session-id", id]);
+                }
                 cmd.args(["-p", "--", &prompt]);
             }
             // The conversation appears on the board through Antigravity's own records.
@@ -2587,9 +2612,10 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
 
     Ok(StartNewSessionResp {
         ok: true,
-        provider: req.provider,
+        provider,
         cwd: dir_str,
         hint: None,
+        session_id: new_id,
     })
 }
 

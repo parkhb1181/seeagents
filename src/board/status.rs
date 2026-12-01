@@ -212,6 +212,30 @@ pub fn has_final_response(items: &[(u64, Value)]) -> bool {
     tail_state(items).final_response
 }
 
+/// Claude writes a compaction summary and a local slash command's input and output
+/// as user records; none of them is a prompt the agent answers.
+pub(crate) fn is_local_echo(record: &Value, message: &Value) -> bool {
+    if is_true(record.get("isCompactSummary")) {
+        return true;
+    }
+    let text = match message.get("content") {
+        Some(Value::String(s)) => s.as_str(),
+        Some(Value::Array(blocks)) if blocks.len() == 1 => {
+            blocks[0].get("text").and_then(Value::as_str).unwrap_or("")
+        }
+        _ => "",
+    };
+    let t = text.trim_start();
+    [
+        "<command-name>",
+        "<local-command-stdout>",
+        "<local-command-stderr>",
+        "<local-command-caveat>",
+    ]
+    .iter()
+    .any(|p| t.starts_with(p))
+}
+
 /// Single pass over the tail records: final answer, outstanding tool calls, runtime errors.
 pub fn tail_state(items: &[(u64, Value)]) -> TailState {
     let mut final_response = false;
@@ -344,6 +368,13 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
                     }
                 }
             }
+            // A manual compaction runs between turns; one during a turn is followed
+            // by the turn's own records, which decide again.
+            ("system", _) if str_of(record, "subtype") == "compact_boundary" => {
+                final_response = true;
+                ended_with_error = false;
+                outstanding.clear();
+            }
             ("user" | "assistant", _) if !is_true(record.get("isMeta")) => {
                 let Some(message) = record.get("message").filter(|m| m.is_object()) else {
                     continue;
@@ -353,6 +384,11 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
                     .and_then(Value::as_array)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
+                if record_type == "user" && is_local_echo(record, message) {
+                    // A summary or a local command's echo (`/compact`, `/model`) starts
+                    // no turn: the session is as finished as it was.
+                    continue;
+                }
                 if record_type == "user" {
                     final_response = false;
                     ended_with_error = false;
@@ -1225,5 +1261,29 @@ mod tests {
         assert!(!ended_in_error("ERROR: early\nall good"));
         assert!(!ended_in_error(""));
         assert!(ended_in_error("종료 코드 2"));
+    }
+
+    #[test]
+    fn compaction_and_local_commands_keep_a_turn_finished() {
+        let items: Vec<(u64, Value)> = [
+            json!({"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}}),
+            json!({"type":"system","subtype":"compact_boundary"}),
+            json!({"type":"user","isCompactSummary":true,"message":{"role":"user","content":"This session is being continued..."}}),
+            json!({"type":"user","isMeta":true,"message":{"role":"user","content":"<local-command-caveat>x</local-command-caveat>"}}),
+            json!({"type":"user","message":{"role":"user","content":"<command-name>/compact</command-name>"}}),
+            json!({"type":"user","message":{"role":"user","content":"<local-command-stdout>Compacted</local-command-stdout>"}}),
+        ]
+        .into_iter()
+        .map(|v| (0, v))
+        .collect();
+        assert!(tail_state(&items).final_response);
+        // The answer before the boundary may be out of the tail window.
+        assert!(tail_state(&items[1..]).final_response);
+        let mut more = items.clone();
+        more.push((
+            0,
+            json!({"type":"user","message":{"role":"user","content":"next question"}}),
+        ));
+        assert!(!tail_state(&more).final_response);
     }
 }

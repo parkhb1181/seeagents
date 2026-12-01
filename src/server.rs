@@ -635,6 +635,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/sessions/trash", post(post_trash_session))
         .route("/sessions/shell", post(post_session_shell))
         .route("/sessions/new", post(post_start_new_session))
+        .route("/pick-folder", post(post_pick_folder))
         .route("/setup/status", get(get_setup_status))
         .route("/setup/open-settings", post(post_open_settings))
         .route("/setup/install-cli", post(post_install_cli))
@@ -2053,6 +2054,14 @@ async fn post_session_compact(
 
 async fn post_stop_session_run(Json(req): Json<sessions::StopSessionRunReq>) -> impl IntoResponse {
     Json(sessions::stop_session_run(req).await)
+}
+
+/// Ask the system folder picker for a folder (new session, schedules).
+async fn post_pick_folder() -> axum::response::Response {
+    match crate::platform::pick_folder("SeeAgents").await {
+        Ok(path) => Json(serde_json::json!({ "path": path })).into_response(),
+        Err(e) => error_json(StatusCode::NOT_IMPLEMENTED, "no_picker", e),
+    }
 }
 
 async fn post_start_new_session(

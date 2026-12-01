@@ -252,13 +252,15 @@ export const api = {
   /** Move a session's transcript to the OS Trash (restorable there). */
   trashSession: (provider: BoardProvider, id: string) =>
     post<{ ok: boolean; moved: number }>('/api/sessions/trash', { provider, id }),
+  /** The system folder picker (macOS); `path` null when cancelled. */
+  pickFolder: () => post<{ path: string | null }>('/api/pick-folder', {}),
   /** Summarise (compact) a session this app runs, now. */
   compactSession: (provider: BoardProvider, id: string) =>
     post<{ ok: boolean }>(`/api/sessions/${enc(provider)}/${enc(id)}/compact`, {}),
   stopRun: (provider: BoardProvider, sessionId: string) =>
     post<{ ok: boolean; stopped: boolean }>('/api/sessions/stop', { provider, session_id: sessionId }),
   newSession: (payload: { provider: BoardProvider; cwd?: string | null; prompt: string; model?: string; effort?: string; fast?: string; worktree?: string }) =>
-    post<{ ok: boolean; provider: ProviderKind; cwd: string; hint: string | null }>(
+    post<{ ok: boolean; provider: ProviderKind; cwd: string; hint: string | null; session_id?: string }>(
       '/api/sessions/new',
       payload,
     ),

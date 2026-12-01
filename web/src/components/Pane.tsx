@@ -445,10 +445,12 @@ function Composer({
     setBusy(true);
     api
       .newSession({ provider: session.provider, cwd: session.cwd, prompt: withContext(prompt), ...choice })
-      .then(() => {
+      .then((r) => {
         setText('');
         setRuns([]);
-        setNotice({ tone: 'ok', text: t('composer.newStarted') });
+        // Known at once (Claude): show the new conversation here.
+        if (r.session_id) onSwitch({ provider: session.provider, id: r.session_id });
+        else setNotice({ tone: 'ok', text: t('composer.newStarted') });
       }, fail)
       .finally(() => setBusy(false));
   };

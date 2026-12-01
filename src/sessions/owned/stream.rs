@@ -181,7 +181,8 @@ pub async fn send(
         // A different model or effort needs a new process; a turn in flight keeps
         // the old one (the message then runs with the settings it already has).
         let busy = run.in_turn.load(Ordering::SeqCst) || is_busy(provider, id);
-        if run.args == args || busy {
+        // Folders found later (`--add-dir`) never restart a running process.
+        if same_choice(&run.args, &args) || busy {
             run.stdin
                 .write_all(cli.user_line(prompt).as_bytes())
                 .await
@@ -225,6 +226,17 @@ pub async fn send(
     Ok(Sent { session_id: target })
 }
 
+/// Same model, effort and fast flags; `--add-dir` folders do not count.
+fn same_choice(a: &[String], b: &[String]) -> bool {
+    let core = |v: &[String]| {
+        v.iter()
+            .filter(|x| !x.starts_with("--add-dir="))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    core(a) == core(b)
+}
+
 /// Start a new Antigravity conversation held by SeeAgents. Returns once the first
 /// message is written; the process is registered under its id when `agy` names it.
 pub async fn start(
@@ -239,6 +251,36 @@ pub async fn start(
     }
     super::make_room(None).await?;
     spawn(cli, bin, Some(cwd), None, None, prompt, args).await?;
+    Ok(())
+}
+
+/// Start a new Claude conversation held by SeeAgents under id `id` (so the caller
+/// can open it at once): streaming, approvals and stop work from the first message.
+pub async fn start_claude(
+    bin: &Path,
+    cwd: &Path,
+    id: &str,
+    prompt: &str,
+    args: Vec<String>,
+) -> Result<(), String> {
+    let provider = ProviderKind::Claude;
+    let mut owned = OWNED.lock().await;
+    super::make_room(Some(&mut owned)).await?;
+    let target = id.to_owned();
+    live::sent(provider, &target, prompt);
+    let run = spawn(
+        Cli::Claude,
+        bin,
+        Some(cwd),
+        None,
+        Some(&target),
+        prompt,
+        args,
+    )
+    .await
+    .and_then(|r| r.ok_or_else(|| "the session did not start".to_owned()))
+    .inspect_err(|_| live::ended(provider, &target))?;
+    register(&mut owned, Cli::Claude, &target, run);
     Ok(())
 }
 
@@ -303,9 +345,16 @@ async fn spawn(
             if let Some(id) = resume {
                 cmd.arg(format!("--resume={id}"));
             }
-            if let Some(target) = fork_to {
+            match (resume, fork_to) {
                 // The branch gets an id we choose, so the pane can switch to it right away.
-                cmd.args(["--fork-session", "--session-id", target]);
+                (Some(_), Some(target)) => {
+                    cmd.args(["--fork-session", "--session-id", target]);
+                }
+                // A new conversation under an id we choose (`start_claude`).
+                (None, Some(target)) => {
+                    cmd.args(["--session-id", target]);
+                }
+                _ => {}
             }
         }
         // No `-p` here: `agy -p` takes the prompt as its value.
@@ -883,5 +932,13 @@ mod tests {
         assert_eq!(v["type"], "control_request");
         assert_eq!(v["request"]["subtype"], "interrupt");
         assert!(v["request_id"].as_str().unwrap().starts_with("seeagents-"));
+    }
+
+    #[test]
+    fn folders_never_count_as_a_new_choice() {
+        let a = vec!["--model=opus".to_owned(), "--add-dir=/a".to_owned()];
+        let b = vec!["--model=opus".to_owned()];
+        assert!(same_choice(&a, &b));
+        assert!(!same_choice(&a, &["--model=haiku".to_owned()]));
     }
 }

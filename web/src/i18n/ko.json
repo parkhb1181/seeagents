@@ -627,7 +627,8 @@
     "started": "시작했습니다. 에이전트가 첫 답을 쓰면 목록에 나타납니다.",
     "worktree": "새 git worktree에서 시작",
     "worktreeHint": "브랜치와 폴더를 따로 만들어 여러 에이전트가 서로 부딪히지 않게",
-    "branch": "브랜치 이름"
+    "branch": "브랜치 이름",
+    "browse": "찾아보기"
   },
   "notices": {
     "title": "자리 비운 사이",

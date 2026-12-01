@@ -10,6 +10,36 @@ use tokio::process::Command;
 // ------------------------------------------------------------
 
 /// Open a URL (http(s) or a custom scheme such as `claude://`) with the OS default handler.
+/// The system's folder picker. `Ok(None)` when the user cancels. macOS only for now.
+pub async fn pick_folder(prompt: &str) -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let quoted = prompt.replace(['\\', '"'], "");
+        let script = format!(
+            "POSIX path of (choose folder with prompt \"{quoted}\" default location (path to home folder))"
+        );
+        let out = tokio::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .await
+            .map_err(|e| format!("could not open the folder picker: {e}"))?;
+        if !out.status.success() {
+            // -128: the user cancelled.
+            return Ok(None);
+        }
+        let path = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
+        Ok((!path.is_empty()).then_some(path))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = prompt;
+        Err("the folder picker is only available on macOS".into())
+    }
+}
+
 pub fn open_url(url: &str) -> Result<(), String> {
     open::that_detached(url).map_err(|e| format!("open failed: {e}"))
 }

@@ -499,6 +499,8 @@ pub enum NeedsSource {
     Heuristic,
     /// Antigravity's last step is an `ask_question` call nobody has answered yet.
     QuestionEvent,
+    /// A session SeeAgents runs waits on an approval or question listed in SeeAgents.
+    Owned,
 }
 
 /// Everything status classification looks at for one session.

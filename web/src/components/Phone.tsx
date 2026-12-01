@@ -3,6 +3,7 @@ import { api, ApiError } from '../api';
 import { useT } from '../i18n';
 import { APK_URL, enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerKey } from '../lib/phone';
 import { useData } from '../state/app';
+import { answersComplete, buildAnswers, type Picks, type Typed } from '../lib/approvals';
 import type { Approval, ApprovalQuestion, Notice, PaneRef } from '../types';
 import { ChevronDown } from 'lucide-react';
 import { Mark, StateCard, StatusDot } from './ui';
@@ -211,8 +212,11 @@ function PhoneBridge() {
   );
 }
 
-/** Permission requests waiting for an answer, with Allow / Deny (desktop and phone). */
-export function ApprovalsBar() {
+/**
+ * Permission requests waiting for an answer, with Allow / Deny (desktop and phone).
+ * `skip`: asks a pane already shows (owned sessions open on the desktop).
+ */
+export function ApprovalsBar({ skip }: { skip?: (a: Approval) => boolean } = {}) {
   const { t } = useT();
   const [list, setList] = useState<Approval[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
@@ -229,7 +233,8 @@ export function ApprovalsBar() {
       window.removeEventListener(CHANGED, load);
     };
   }, []);
-  if (list.length === 0) return null;
+  const shown = skip ? list.filter((a) => !skip(a)) : list;
+  if (shown.length === 0) return null;
   // An answer that does not reach the computer must not look sent: the card stays and
   // says so. One quiet retry covers a dropped request on a flaky mobile network.
   const answer = (id: string, decision: 'allow' | 'deny', answers?: Record<string, string>) => {
@@ -254,7 +259,7 @@ export function ApprovalsBar() {
   };
   return (
     <section className="approvals" aria-label={t('approvals.title')}>
-      {list.map((a) => (
+      {shown.map((a) => (
         <div key={a.id} className="approval">
           <div className="approval-text">
             <span className="approval-title">
@@ -291,8 +296,11 @@ export function ApprovalsBar() {
   );
 }
 
-/** Choices of an agent's question as buttons; sends once every question has a pick. */
-function QuestionForm({
+/**
+ * Choices of an agent's question as buttons (and a text field where it takes typed
+ * answers); sends once every question has an answer.
+ */
+export function QuestionForm({
   questions,
   busy,
   onSend,
@@ -304,56 +312,62 @@ function QuestionForm({
   onSkip: () => void;
 }) {
   const { t } = useT();
-  const [picked, setPicked] = useState<Record<string, string[]>>({});
+  const [picked, setPicked] = useState<Picks>({});
+  const [typed, setTyped] = useState<Typed>({});
   const toggle = (q: ApprovalQuestion, label: string) =>
     setPicked((p) => {
       const now = p[q.question] ?? [];
       const next = q.multiSelect ? (now.includes(label) ? now.filter((l) => l !== label) : [...now, label]) : [label];
       return { ...p, [q.question]: next };
     });
-  const complete = questions.every((q) => (picked[q.question] ?? []).length > 0);
-  const send = () => {
-    const answers: Record<string, string> = {};
-    for (const q of questions) {
-      // Keep the choices' own order for multi-select answers.
-      answers[q.question] = q.options
-        .map((o) => o.label)
-        .filter((l) => picked[q.question]?.includes(l))
-        .join(', ');
-    }
-    onSend(answers);
-  };
+  const complete = answersComplete(questions, picked, typed);
   return (
     <div className="question-form">
       {questions.map((q) => (
         <fieldset key={q.question} className="question">
           <legend className="question-text">{q.question}</legend>
-          <div className="question-options">
-            {q.options.map((o) => {
-              const on = (picked[q.question] ?? []).includes(o.label);
-              return (
-                <button
-                  key={o.label}
-                  type="button"
-                  className={`question-option${on ? ' on' : ''}`}
-                  aria-pressed={on}
-                  disabled={busy}
-                  onClick={() => toggle(q, o.label)}
-                >
-                  <span className="question-label">{o.label}</span>
-                  {o.description && <span className="question-desc">{o.description}</span>}
-                </button>
-              );
-            })}
-          </div>
+          {q.options.length > 0 && (
+            <div className="question-options">
+              {q.options.map((o) => {
+                const on = (picked[q.question] ?? []).includes(o.label);
+                return (
+                  <button
+                    key={o.label}
+                    type="button"
+                    className={`question-option${on ? ' on' : ''}`}
+                    aria-pressed={on}
+                    disabled={busy}
+                    onClick={() => toggle(q, o.label)}
+                  >
+                    <span className="question-label">{o.label}</span>
+                    {o.description && <span className="question-desc">{o.description}</span>}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           {q.multiSelect && <span className="question-hint">{t('approvals.several')}</span>}
+          {q.other && (
+            <input
+              type="text"
+              className="input question-other"
+              aria-label={t('approvals.other')}
+              placeholder={t('approvals.other')}
+              value={typed[q.question] ?? ''}
+              disabled={busy}
+              onChange={(e) => {
+                const v = e.target.value;
+                setTyped((p) => ({ ...p, [q.question]: v }));
+              }}
+            />
+          )}
         </fieldset>
       ))}
       <div className="approval-actions">
         <button type="button" className="btn btn-danger-quiet" disabled={busy} onClick={onSkip}>
           {t('approvals.skip')}
         </button>
-        <button type="button" className="btn btn-primary" disabled={busy || !complete} onClick={send}>
+        <button type="button" className="btn btn-primary" disabled={busy || !complete} onClick={() => onSend(buildAnswers(questions, picked, typed))}>
           {t('approvals.send')}
         </button>
       </div>

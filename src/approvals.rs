@@ -10,6 +10,11 @@
 //! Questions work the same way: a `PreToolUse` hook for `AskUserQuestion` lists the
 //! question with its choices, and the phone's pick goes back as `updatedInput.answers`
 //! (question text → chosen label; several labels joined with ", " for multi-select).
+//!
+//! Sessions SeeAgents runs itself (`sessions::owned`) ask through their own channel
+//! instead (Claude's stream-json control requests, Codex app-server requests): those
+//! are listed here as `source: "owned"`, wait without a time limit, and are answered
+//! by a responder that writes straight back to the process (`open_owned`).
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -26,9 +31,11 @@ pub const MAX_DETAIL: usize = 2000;
 /// Input idle time after which the user counts as away from the computer.
 pub const AWAY_AFTER: Duration = Duration::from_secs(120);
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Approval {
     pub id: String,
+    /// `hook` (Claude Code's approval hook) | `owned` (a session SeeAgents runs).
+    pub source: &'static str,
     pub provider: String,
     pub session_id: String,
     pub tool: String,
@@ -48,6 +55,8 @@ pub struct Question {
     pub options: Vec<QuestionOption>,
     #[serde(rename = "multiSelect")]
     pub multi_select: bool,
+    /// Any typed answer is taken too, not only the choices.
+    pub other: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -103,11 +112,17 @@ fn claude() -> String {
     "claude".into()
 }
 
+/// Hands an answer to whoever waits for it; `false` when nobody does any more.
+pub type Responder = Box<dyn FnOnce(Reply) -> bool + Send>;
+
 struct Pending {
     approval: Approval,
-    answer: Option<oneshot::Sender<Reply>>,
+    answer: Option<Responder>,
     created: Instant,
 }
+
+/// Source of approvals from sessions SeeAgents runs itself.
+pub const OWNED: &str = "owned";
 
 fn table() -> &'static Mutex<HashMap<String, Pending>> {
     static T: OnceLock<Mutex<HashMap<String, Pending>>> = OnceLock::new();
@@ -197,6 +212,7 @@ fn questions_of(input: &serde_json::Value) -> Option<Vec<Question>> {
                     .get("multiSelect")
                     .and_then(|m| m.as_bool())
                     .unwrap_or(false),
+                other: false,
             })
         })
         .collect()
@@ -216,9 +232,9 @@ fn answers_fit(questions: &[Question], answers: &BTreeMap<String, String>) -> bo
                 vec![picked.as_str()]
             };
             !labels.is_empty()
-                && labels
-                    .iter()
-                    .all(|l| q.options.iter().any(|o| o.label == *l))
+                && labels.iter().all(|l| {
+                    q.options.iter().any(|o| o.label == *l) || (q.other && !l.trim().is_empty())
+                })
         })
 }
 
@@ -282,6 +298,7 @@ pub async fn request(req: HookRequest, has_phone: bool) -> (Reply, Option<Approv
     let detail = crate::board::redact::redact(&raw);
     let approval = Approval {
         id: uuid::Uuid::new_v4().to_string(),
+        source: "hook",
         provider: req.provider.chars().take(20).collect(),
         session_id: req.session_id.chars().take(120).collect(),
         tool: crate::board::redact::summary(&req.tool_name, 60),
@@ -295,12 +312,13 @@ pub async fn request(req: HookRequest, has_phone: bool) -> (Reply, Option<Approv
     // (its HTTP request dropped this future): nobody may answer a request no one waits for.
     let _listed = Listed(approval.id.clone());
     if let Ok(mut t) = table().lock() {
-        t.retain(|_, p| p.created.elapsed() < MAX_WAIT * 2);
+        // Owned asks have no time limit: they end with their turn or process.
+        t.retain(|_, p| p.approval.source == OWNED || p.created.elapsed() < MAX_WAIT * 2);
         t.insert(
             approval.id.clone(),
             Pending {
                 approval: approval.clone(),
-                answer: Some(tx),
+                answer: Some(Box::new(move |r| tx.send(r).is_ok())),
                 created: Instant::now(),
             },
         );
@@ -335,22 +353,169 @@ pub fn pending() -> Vec<Approval> {
 }
 
 /// Answer one request. `false` when it is unknown, already answered, or the answers do
-/// not fit its questions (a question can only be answered with its own choices).
+/// not fit its questions (a question can only be answered with its own choices, or
+/// typed text where it takes that).
 pub fn answer(id: &str, reply: Reply) -> bool {
-    let sender = table().lock().ok().and_then(|mut t| {
+    let taken = table().lock().ok().and_then(|mut t| {
         let p = t.get_mut(id)?;
+        let owned = p.approval.source == OWNED;
         let fits = match (&p.approval.questions, reply.decision, &reply.answers) {
+            (_, Decision::None, _) if owned => false,
             (Some(q), Decision::Allow, Some(a)) => answers_fit(q, a),
             (Some(_), Decision::Allow, None) => false,
             (None, _, Some(_)) => false,
             _ => true,
         };
-        if fits { p.answer.take() } else { None }
+        if !fits {
+            return None;
+        }
+        let tx = p.answer.take()?;
+        // An owned ask has no waiter to take it off the list: it goes now.
+        let gone = owned.then(|| t.remove(id)).flatten().map(|p| p.approval);
+        Some((tx, gone))
     });
-    match sender {
-        Some(tx) => tx.send(reply).is_ok(),
+    match taken {
+        Some((tx, gone)) => {
+            if let Some(a) = gone {
+                owned_changed(&a.provider, &a.session_id);
+            }
+            tx(reply)
+        }
         None => false,
     }
+}
+
+/// What an owned session asks: the tool, its input and, for a question, the questions.
+pub struct Ask<'a> {
+    pub provider: &'a str,
+    pub session_id: &'a str,
+    pub tool: &'a str,
+    /// What to show: `None` derives it from `input` as for the hook.
+    pub detail: Option<String>,
+    pub input: &'a serde_json::Value,
+    pub questions: Option<Vec<Question>>,
+    pub cwd: Option<&'a str>,
+}
+
+/// Longest detail kept for an owned ask (the in-pane card scrolls; nothing else can
+/// answer it, so a long command is still listed, cut with a mark).
+const OWNED_DETAIL: usize = MAX_DETAIL * 4;
+
+/// List an ask from a session SeeAgents runs. `respond` writes the answer back to the
+/// process; it runs once, from `answer`. Returns the approval id.
+pub fn open_owned(ask: Ask<'_>, respond: Responder) -> String {
+    let questions = match ask.questions {
+        Some(q) => Some(q),
+        None if ask.tool == ASK_TOOL => questions_of(ask.input).map(|qs| {
+            qs.into_iter()
+                .map(|q| Question { other: true, ..q })
+                .collect()
+        }),
+        None => None,
+    };
+    let raw = ask.detail.unwrap_or_else(|| match &questions {
+        Some(q) => q
+            .iter()
+            .map(|q| q.question.clone())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        None => detail_of(ask.tool, ask.input),
+    });
+    let mut detail = crate::board::redact::redact(&raw);
+    if detail.chars().count() > OWNED_DETAIL {
+        detail = detail.chars().take(OWNED_DETAIL).collect::<String>() + "\n…";
+    }
+    let approval = Approval {
+        id: uuid::Uuid::new_v4().to_string(),
+        source: OWNED,
+        provider: ask.provider.chars().take(20).collect(),
+        session_id: ask.session_id.chars().take(120).collect(),
+        tool: crate::board::redact::summary(ask.tool, 60),
+        detail,
+        project: project_of(ask.cwd),
+        created_at: chrono::Utc::now(),
+        questions,
+    };
+    let id = approval.id.clone();
+    let (provider, session) = (approval.provider.clone(), approval.session_id.clone());
+    if let Ok(mut t) = table().lock() {
+        t.insert(
+            id.clone(),
+            Pending {
+                approval,
+                answer: Some(respond),
+                created: Instant::now(),
+            },
+        );
+    }
+    owned_changed(&provider, &session);
+    id
+}
+
+/// Take one owned ask off the list unanswered (the agent withdrew it).
+pub fn close_owned(id: &str) {
+    let gone = table().lock().ok().and_then(|mut t| {
+        let owned = t.get(id).is_some_and(|p| p.approval.source == OWNED);
+        owned.then(|| t.remove(id)).flatten()
+    });
+    if let Some(p) = gone {
+        owned_changed(&p.approval.provider, &p.approval.session_id);
+    }
+}
+
+/// Take every owned ask of a session off the list (its turn or process ended).
+/// `session_id`: `None` for every session of `provider` (a shared server ended).
+pub fn clear_owned(provider: &str, session_id: Option<&str>) {
+    let gone: Vec<Approval> = table()
+        .lock()
+        .map(|mut t| {
+            let ids: Vec<String> = t
+                .values()
+                .filter(|p| {
+                    p.approval.source == OWNED
+                        && p.approval.provider == provider
+                        && session_id.is_none_or(|s| p.approval.session_id == s)
+                })
+                .map(|p| p.approval.id.clone())
+                .collect();
+            ids.iter()
+                .filter_map(|id| t.remove(id).map(|p| p.approval))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    for a in gone {
+        if seen.insert(a.session_id.clone()) {
+            owned_changed(&a.provider, &a.session_id);
+        }
+    }
+}
+
+/// Owned asks of one session, oldest first.
+pub fn owned_for(provider: &str, session_id: &str) -> Vec<Approval> {
+    pending()
+        .into_iter()
+        .filter(|a| a.source == OWNED && a.provider == provider && a.session_id == session_id)
+        .collect()
+}
+
+/// Whether an owned session waits for an answer (it is never let go meanwhile).
+pub fn waiting(provider: &str, session_id: &str) -> bool {
+    table().lock().is_ok_and(|t| {
+        t.values().any(|p| {
+            p.approval.source == OWNED
+                && p.approval.provider == provider
+                && p.approval.session_id == session_id
+        })
+    })
+}
+
+/// Tell the session's live view (the pane) what it now waits for.
+fn owned_changed(provider: &str, session_id: &str) {
+    crate::sessions::owned::live::set_approvals(
+        &format!("{provider}:{session_id}"),
+        owned_for(provider, session_id),
+    );
 }
 
 /// What the hook prints for Claude Code: `event` is the hook's `hook_event_name` and
@@ -615,6 +780,82 @@ mod tests {
         let (reply, listed) = request(req, true).await;
         assert_eq!(reply, Reply::NONE);
         assert!(listed.is_none());
+    }
+
+    #[tokio::test]
+    async fn owned_asks_are_answered_once_and_cleared_with_their_session() {
+        use std::sync::{Arc, Mutex as M};
+        let got: Arc<M<Vec<Reply>>> = Arc::default();
+        let responder = |got: &Arc<M<Vec<Reply>>>| -> Responder {
+            let got = got.clone();
+            Box::new(move |r| {
+                got.lock().unwrap().push(r);
+                true
+            })
+        };
+        let input = serde_json::json!({ "command": "touch b.txt" });
+        let ask = |session: &'static str| Ask {
+            provider: "claude",
+            session_id: session,
+            tool: "Bash",
+            detail: None,
+            input: &input,
+            questions: None,
+            cwd: Some("/w/app"),
+        };
+        let id = open_owned(ask("own-1"), responder(&got));
+        let a = owned_for("claude", "own-1").pop().expect("listed");
+        assert_eq!((a.source, a.detail.as_str()), (OWNED, "touch b.txt"));
+        assert_eq!(a.project.as_deref(), Some("app"));
+        assert!(waiting("claude", "own-1"));
+        assert!(!answer(&id, Reply::NONE), "nobody may answer 'none'");
+        assert!(answer(&id, deny()));
+        assert!(!answer(&id, allow()), "only once");
+        assert_eq!(*got.lock().unwrap(), vec![deny()]);
+        assert!(!waiting("claude", "own-1"));
+
+        // Cleared with its turn or process: the responder never runs.
+        let a2 = open_owned(ask("own-2"), responder(&got));
+        let a3 = open_owned(ask("own-2"), responder(&got));
+        clear_owned("claude", Some("own-2"));
+        assert!(!answer(&a2, allow()) && !answer(&a3, allow()));
+        assert_eq!(got.lock().unwrap().len(), 1);
+
+        // Withdrawn by the agent.
+        let a4 = open_owned(ask("own-3"), responder(&got));
+        close_owned(&a4);
+        assert!(owned_for("claude", "own-3").is_empty());
+    }
+
+    #[tokio::test]
+    async fn owned_questions_take_typed_answers() {
+        let input = ask_input();
+        let id = open_owned(
+            Ask {
+                provider: "claude",
+                session_id: "own-q",
+                tool: ASK_TOOL,
+                detail: None,
+                input: &input,
+                questions: None,
+                cwd: None,
+            },
+            Box::new(|_| true),
+        );
+        let a = owned_for("claude", "own-q").pop().unwrap();
+        assert!(a.questions.as_ref().unwrap().iter().all(|q| q.other));
+        assert_eq!(a.detail, "Which color?\nWhich parts?");
+        let typed = Reply {
+            decision: Decision::Allow,
+            answers: Some(
+                [("Which color?", "Green"), ("Which parts?", "A, my own")]
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            ),
+        };
+        assert!(!answer(&id, allow()), "answers needed");
+        assert!(answer(&id, typed));
     }
 
     #[test]

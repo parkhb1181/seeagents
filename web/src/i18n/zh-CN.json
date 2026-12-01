@@ -159,6 +159,7 @@
     "notRunning": "无运行中任务",
     "needsTitle": "等待输入",
     "needsHelp": "权限请求仅可在对应窗口中回应",
+    "needsOwnedHelp": "正在等待你在 SeeAgents 中直接回答",
     "goWindow": "前往窗口",
     "liveQueued": "已加入正在运行的 Codex 对话",
     "livePasted": "已发送到 {app}",
@@ -522,7 +523,8 @@
     "asks": "智能体在提问",
     "send": "发送",
     "skip": "不回答",
-    "several": "可以选择多个。"
+    "several": "可以选择多个。",
+    "other": "或输入回答"
   },
   "library": {
     "new": "新建",

@@ -80,7 +80,8 @@ the wordmark. Radius 8 (controls) / 12 (cards). Touch targets ≥ 32px desktop, 
      + "Go to window" button.
    - **Needs-input**: show a card above the composer "◆ Waiting for your input" + the pending command text +
      **"Go to window"** (focus the owning terminal/app). Do NOT render Allow/Deny — we cannot answer another
-     process's permission prompt.
+     process's permission prompt. Sessions SeeAgents runs itself are the exception: their asks come through
+     its own channel, so the card shows the command / file with Deny · Allow (or the question's choices).
 2. **Accounts `#/accounts`** — nocap's dashboard re-skinned, "← Workspace" link instead of a top bar: "Use next"
    #1–#3 cards (#1 = lime top rule + lime rank badge), account cards with
    5h/weekly bars (grey; <20% amber, <5% red), reset times in local TZ, banked resets, 14-day timeline, reset news.

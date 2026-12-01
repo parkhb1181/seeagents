@@ -55,7 +55,9 @@ pub fn filters_off(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-async fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+async fn git_capped(cwd: &Path, args: &[&str], limit: usize) -> Result<(Vec<u8>, bool), String> {
+    use tokio::io::AsyncReadExt;
+
     let off = filters_off(cwd);
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(cwd)
@@ -75,32 +77,78 @@ async fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         .env("GIT_PAGER", "cat")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git: {e}"))?;
+    let stdout = child.stdout.take().ok_or("git stdout")?;
+    let mut stderr = child.stderr.take().ok_or("git stderr")?;
+    let read = async {
+        let mut output = Vec::new();
+        let mut errors = Vec::new();
+        let read_stdout = async {
+            stdout
+                .take(limit as u64 + 1)
+                .read_to_end(&mut output)
+                .await?;
+            let truncated = output.len() > limit;
+            if truncated {
+                output.truncate(limit);
+                child.start_kill()?;
+            }
+            Ok::<_, std::io::Error>((child.wait().await?, truncated))
+        };
+        let read_stderr = async {
+            (&mut stderr).take(1024).read_to_end(&mut errors).await?;
+            tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await
+        };
+        let ((status, truncated), _) =
+            tokio::try_join!(read_stdout, read_stderr).map_err(|e| format!("git: {e}"))?;
+        if !truncated && !status.success() {
+            return Err(String::from_utf8_lossy(&errors)
+                .trim()
+                .chars()
+                .take(200)
+                .collect());
+        }
+        Ok((output, truncated))
+    };
+    tokio::time::timeout(Duration::from_secs(10), read)
         .await
         .map_err(|_| "git_timeout")?
-        .map_err(|e| format!("git: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr)
-            .trim()
-            .chars()
-            .take(200)
-            .collect());
+}
+
+async fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let (output, truncated) = git_capped(cwd, args, MAX_DIFF).await?;
+    if truncated {
+        return Err("git_output_too_large".into());
     }
-    Ok(out.stdout)
+    Ok(output)
 }
 
 /// A new file as an all-added diff (text files only, size-capped).
-fn new_file_diff(root: &Path, rel: &str) -> Option<String> {
+fn new_file_diff(root: &Path, rel: &str) -> Result<String, &'static str> {
+    use std::io::Read;
     let path = root.join(rel);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_NEW_FILE_BYTES {
-        return None;
+    let meta = std::fs::symlink_metadata(&path).map_err(|_| "unreadable")?;
+    if !meta.is_file() {
+        return Err("not a regular file");
     }
-    let bytes = std::fs::read(&path).ok()?;
+    if meta.len() > MAX_NEW_FILE_BYTES {
+        return Err("file size limit");
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_NEW_FILE_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|_| "unreadable")?;
+    if bytes.len() as u64 > MAX_NEW_FILE_BYTES {
+        return Err("file size limit");
+    }
     if bytes.contains(&0) {
-        return None; // binary
+        return Err("binary");
     }
-    let text = String::from_utf8(bytes).ok()?;
+    let text = String::from_utf8(bytes).map_err(|_| "non-UTF-8")?;
     let lines: Vec<&str> = text.lines().collect();
     let mut out = format!(
         "diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{} @@\n",
@@ -111,7 +159,7 @@ fn new_file_diff(root: &Path, rel: &str) -> Option<String> {
         out.push_str(l);
         out.push('\n');
     }
-    Some(out)
+    Ok(out)
 }
 
 /// The review for a folder (tests call this directly).
@@ -158,31 +206,55 @@ pub async fn review_dir(cwd: &str) -> Result<Review, String> {
             ".",
         ]
     };
-    let mut diff = String::from_utf8_lossy(&git(dir, base).await?).into_owned();
-    let untracked = git(
-        dir,
-        &[
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "-z",
-            "--",
-            ".",
-        ],
-    )
-    .await
-    .unwrap_or_default();
-    for rel in untracked
-        .split(|b| *b == 0)
-        .filter(|s| !s.is_empty())
-        .take(MAX_NEW_FILES)
-    {
-        if let Some(d) = new_file_diff(dir, &String::from_utf8_lossy(rel)) {
-            diff.push_str(&d);
+    let (tracked, mut truncated) = git_capped(dir, base, MAX_DIFF).await?;
+    let mut diff = String::from_utf8_lossy(&tracked).into_owned();
+    if !truncated {
+        let (mut untracked, paths_cut) = git_capped(
+            dir,
+            &[
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                ".",
+            ],
+            MAX_DIFF,
+        )
+        .await?;
+        if paths_cut {
+            truncated = true;
+            // Only complete NUL-terminated paths can be opened.
+            untracked.truncate(untracked.iter().rposition(|b| *b == 0).map_or(0, |p| p + 1));
+        }
+        for (index, bytes) in untracked
+            .split(|b| *b == 0)
+            .filter(|s| !s.is_empty())
+            .enumerate()
+        {
+            let rel = String::from_utf8_lossy(bytes);
+            let result = if index < MAX_NEW_FILES {
+                new_file_diff(dir, &rel)
+            } else {
+                Err("new file count limit")
+            };
+            match result {
+                Ok(d) => diff.push_str(&d),
+                Err(reason) => {
+                    truncated = true;
+                    diff.push_str(&format!(
+                        "diff --git a/{rel} b/{rel}\nnew file mode 100644\n@@ -0,0 +0,0 @@ Content omitted ({reason})\n"
+                    ));
+                }
+            }
+            if diff.len() >= MAX_DIFF {
+                truncated = true;
+                break;
+            }
         }
     }
-    let truncated = diff.len() > MAX_DIFF;
-    if truncated {
+    if diff.len() > MAX_DIFF {
+        truncated = true;
         let mut cut = MAX_DIFF;
         while !diff.is_char_boundary(cut) {
             cut -= 1;
@@ -271,8 +343,7 @@ pub fn run_id_of(link: &str) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
-pub async fn git_status_dir(cwd: &str) -> Result<GitStatus, String> {
-    let dir = Path::new(cwd);
+async fn branch_status(dir: &Path) -> GitStatus {
     let branch = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
         .await
         .ok()
@@ -290,13 +361,18 @@ pub async fn git_status_dir(cwd: &str) -> Result<GitStatus, String> {
         Some((it.next()?, it.next()?))
     })
     .unwrap_or((0, 0));
-    let mut status = GitStatus {
+    GitStatus {
         branch,
         ahead,
         behind,
         gh: false,
         pr: None,
-    };
+    }
+}
+
+pub async fn git_status_dir(cwd: &str) -> Result<GitStatus, String> {
+    let dir = Path::new(cwd);
+    let mut status = branch_status(dir).await;
     let Ok(raw) = gh(dir, &["pr", "view", "--json", "number,title,state,url"]).await else {
         status.gh = gh(dir, &["auth", "status"]).await.is_ok();
         return Ok(status);
@@ -374,9 +450,12 @@ pub async fn commit(provider: &str, id: &str, message: &str) -> Result<String, S
     let cwd = crate::remote::board_cwd(provider, id)
         .await
         .ok_or("not_found")?;
-    let dir = Path::new(&cwd);
+    commit_dir(Path::new(&cwd), msg).await
+}
+
+async fn commit_dir(dir: &Path, msg: &str) -> Result<String, String> {
     git_plain(dir, &["add", "-A", "--", "."]).await?;
-    git_plain(dir, &["commit", "-m", msg]).await?;
+    git_plain(dir, &["commit", "--only", "-m", msg, "--", "."]).await?;
     let head = git(dir, &["rev-parse", "--short", "HEAD"]).await?;
     Ok(String::from_utf8_lossy(&head).trim().to_owned())
 }
@@ -386,9 +465,76 @@ pub async fn push(provider: &str, id: &str) -> Result<(), String> {
     let cwd = crate::remote::board_cwd(provider, id)
         .await
         .ok_or("not_found")?;
-    git_plain(Path::new(&cwd), &["push", "-u", "origin", "HEAD"])
-        .await
-        .map(|_| ())
+    push_dir(Path::new(&cwd)).await
+}
+
+async fn push_dir(dir: &Path) -> Result<(), String> {
+    // Resolve the current branch's own mapping. A bare `git push` could also
+    // publish siblings via push.default=matching or additional push refspecs.
+    let head = git(dir, &["symbolic-ref", "--quiet", "HEAD"]).await?;
+    let head = std::str::from_utf8(&head)
+        .map_err(|_| "invalid_branch")?
+        .trim_end();
+    let fields = git(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(push:remotename)%00%(upstream:remoteref)",
+            head,
+        ],
+    )
+    .await?;
+    let (remote, upstream_ref) = std::str::from_utf8(&fields)
+        .ok()
+        .and_then(|s| s.trim_end().split_once('\0'))
+        .ok_or("no_push_target")?;
+    let remotes;
+    let remote = if remote.is_empty() {
+        remotes = git(dir, &["remote"]).await?;
+        let names = std::str::from_utf8(&remotes).map_err(|_| "invalid_push_target")?;
+        match (names.lines().next(), names.lines().nth(1)) {
+            (Some(only), None) => only,
+            _ if names.lines().any(|n| n == "origin") => "origin",
+            _ => return Err("no_push_target".into()),
+        }
+    } else {
+        remote
+    };
+    // Let Git resolve refspecs and apply push.default safety checks (including
+    // differently named upstreams and matching branches absent on the remote).
+    let preview = git_plain(
+        dir,
+        &[
+            "-c",
+            "push.autoSetupRemote=true",
+            "push",
+            "--dry-run",
+            "--no-verify",
+            "--no-follow-tags",
+            "--porcelain",
+            "--",
+            remote,
+        ],
+    )
+    .await?;
+    let mut targets = std::str::from_utf8(&preview)
+        .map_err(|_| "invalid_push_target")?
+        .lines()
+        .filter_map(|line| {
+            let refs = line.split('\t').nth(1)?;
+            let (src, dst) = refs.split_once(':')?;
+            (src == head && dst.starts_with("refs/heads/")).then_some(refs)
+        });
+    let refspec = targets.next().ok_or("no_push_target")?;
+    if targets.next().is_some() {
+        return Err("ambiguous_push_target".into());
+    }
+    let mut args = vec!["push", "--no-follow-tags"];
+    if upstream_ref.is_empty() {
+        args.push("--set-upstream");
+    }
+    args.extend(["--", remote, refspec]);
+    git_plain(dir, &args).await.map(|_| ())
 }
 
 /// Open a pull request for the current branch with `gh`.
@@ -468,9 +614,154 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn branch_and_upstream_counts() {
-        let s = git_status_dir(env!("CARGO_MANIFEST_DIR")).await.unwrap();
-        assert!(s.branch.is_some(), "this repository has a branch");
+    async fn commit_preserves_sibling_index_and_push_uses_configured_remote() {
+        let dir = std::env::temp_dir().join(format!("seeagents-git-{}", uuid::Uuid::new_v4()));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("A")).unwrap();
+        std::fs::create_dir_all(repo.join("B")).unwrap();
+        run(&repo, &["init", "-q", "-b", "topic"]);
+        run(&repo, &["config", "user.name", "test"]);
+        run(&repo, &["config", "user.email", "test@invalid"]);
+        run(&repo, &["config", "commit.gpgSign", "false"]);
+        run(&repo, &["config", "core.hooksPath", ".git/no-hooks"]);
+        for f in ["A/changed", "A/removed", "B/keep"] {
+            std::fs::write(repo.join(f), "old").unwrap();
+        }
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "-qm", "base"]);
+        std::fs::write(repo.join("A/changed"), "changed").unwrap();
+        std::fs::write(repo.join("A/new"), "new").unwrap();
+        std::fs::remove_file(repo.join("A/removed")).unwrap();
+        std::fs::write(repo.join("B/keep"), "staged").unwrap();
+        run(&repo, &["add", "B"]);
+        commit_dir(&repo.join("A"), "reviewed").await.unwrap();
+        assert_eq!(
+            git(&repo, &["diff", "--cached", "--name-only"])
+                .await
+                .unwrap(),
+            b"B/keep\n"
+        );
+        assert_eq!(
+            git(&repo, &["diff", "--name-only", "HEAD~1", "HEAD"])
+                .await
+                .unwrap(),
+            b"A/changed\nA/new\nA/removed\n"
+        );
+        for remote in ["origin", "fork"] {
+            let path = dir.join(remote);
+            std::fs::create_dir_all(&path).unwrap();
+            run(&path, &["init", "-q", "--bare"]);
+            run(&repo, &["remote", "add", remote, path.to_str().unwrap()]);
+        }
+        run(&repo, &["config", "branch.topic.pushRemote", "fork"]);
+        run(&repo, &["config", "push.default", "simple"]);
+        push_dir(&repo).await.unwrap();
+        assert_eq!(
+            git(&repo, &["rev-parse", "--abbrev-ref", "@{u}"])
+                .await
+                .unwrap(),
+            b"fork/topic\n"
+        );
+        let status = branch_status(&repo).await;
+        assert_eq!(status.branch.as_deref(), Some("topic"));
+        assert_eq!((status.ahead, status.behind), (0, 0));
+        run(&repo, &["config", "push.default", "nothing"]);
+        assert!(push_dir(&repo).await.is_err());
+        run(&repo, &["config", "push.default", "simple"]);
+        run(&repo, &["config", "branch.topic.merge", "refs/heads/other"]);
+        assert!(push_dir(&repo).await.is_err());
+        assert!(
+            git(
+                &dir.join("fork"),
+                &["rev-parse", "--verify", "refs/heads/other"]
+            )
+            .await
+            .is_err()
+        );
+        run(&repo, &["config", "branch.topic.merge", "refs/heads/topic"]);
+        run(&repo, &["switch", "-c", "local-only"]);
+        run(&repo, &["config", "branch.local-only.pushRemote", "fork"]);
+        run(&repo, &["config", "push.default", "matching"]);
+        assert!(push_dir(&repo).await.is_err());
+        assert!(
+            git(
+                &dir.join("fork"),
+                &["rev-parse", "--verify", "refs/heads/local-only"]
+            )
+            .await
+            .is_err()
+        );
+        run(&repo, &["switch", "topic"]);
+        // An explicit push refspec can name a different remote branch.
+        run(
+            &repo,
+            &[
+                "config",
+                "remote.fork.push",
+                "refs/heads/topic:refs/heads/renamed",
+            ],
+        );
+        run(
+            &repo,
+            &[
+                "config",
+                "--add",
+                "remote.fork.push",
+                "refs/heads/local-only:refs/heads/unreviewed",
+            ],
+        );
+        push_dir(&repo).await.unwrap();
+        assert!(
+            git(
+                &dir.join("fork"),
+                &["rev-parse", "--verify", "refs/heads/renamed"]
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            git(
+                &dir.join("fork"),
+                &["rev-parse", "--verify", "refs/heads/unreviewed"]
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            git(&repo, &["rev-parse", "--abbrev-ref", "@{u}"])
+                .await
+                .unwrap(),
+            b"fork/topic\n"
+        );
+        assert!(
+            git(
+                &dir.join("origin"),
+                &["rev-parse", "--verify", "refs/heads/topic"]
+            )
+            .await
+            .is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn limits_tracked_output_and_reports_omitted_files() {
+        let dir =
+            std::env::temp_dir().join(format!("seeagents-review-limit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        run(&dir, &["init", "-q"]);
+        for i in 0..=MAX_NEW_FILES {
+            std::fs::write(dir.join(format!("{i:02}.txt")), "new").unwrap();
+        }
+        let r = review_dir(dir.to_str().unwrap()).await.unwrap();
+        assert!(
+            r.truncated && r.diff.contains("b/20.txt") && r.diff.contains("new file count limit")
+        );
+        std::fs::write(dir.join("00.txt"), "0123456789\n".repeat(MAX_DIFF / 8)).unwrap();
+        run(&dir, &["add", "00.txt"]);
+        let r = review_dir(dir.to_str().unwrap()).await.unwrap();
+        assert!(r.truncated && r.diff.len() <= MAX_DIFF);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -515,7 +806,7 @@ mod tests {
         std::fs::create_dir_all(dir.join(".git/info")).unwrap();
         std::fs::write(dir.join(".git/info/attributes"), "* filter=evil\n").unwrap();
         let r = review_dir(&dir.display().to_string()).await.unwrap();
-        assert!(r.repo && !r.truncated);
+        assert!(r.repo && r.truncated);
         assert!(r.diff.contains("-two\n+TWO"), "{}", r.diff);
         assert!(
             r.diff
@@ -524,8 +815,10 @@ mod tests {
             r.diff
         );
         assert!(
-            !r.diff.contains("blob.bin"),
-            "binary new files are left out"
+            r.diff.contains(
+                "b/blob.bin\nnew file mode 100644\n@@ -0,0 +0,0 @@ Content omitted (binary)"
+            ),
+            "binary content must be identified as omitted"
         );
         assert!(
             !marker.exists(),

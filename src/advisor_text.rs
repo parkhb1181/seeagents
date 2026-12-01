@@ -400,6 +400,18 @@ impl Text {
         )
     }
 
+    pub fn quota_unknown(self) -> String {
+        self.t(
+            [
+                "모델 한도 잔량 미확인",
+                "Model quota remaining is unknown",
+                "モデルの残り枠は不明です",
+                "模型剩余额度未知",
+            ],
+            &[],
+        )
+    }
+
     pub fn exhausted(self) -> String {
         self.t(
             [

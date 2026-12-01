@@ -2,13 +2,12 @@ use crate::i18n::Lang;
 use crate::models::{AccountRecord, DashboardResponse, NotificationSettings, QuotaWindow};
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
-#[cfg(target_os = "macos")]
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
 pub struct Notifier {
-    /// Dedup map: alert_key -> last_sent_at
-    sent: Mutex<HashMap<String, DateTime<Utc>>>,
+    /// Next attempt for each alert (short for in-flight/failed delivery, full cooldown on success).
+    retry_at: Mutex<HashMap<String, DateTime<Utc>>>,
     /// Track previous session % per account to detect 5h recovery
     prev_session: Mutex<HashMap<String, f64>>,
 }
@@ -16,13 +15,13 @@ pub struct Notifier {
 impl Notifier {
     pub fn new() -> Self {
         Self {
-            sent: Mutex::new(HashMap::new()),
+            retry_at: Mutex::new(HashMap::new()),
             prev_session: Mutex::new(HashMap::new()),
         }
     }
 
     pub async fn send_test(&self) -> Result<(), String> {
-        send_macos_notification(
+        send_desktop_notification(
             "seeagents Alert Test",
             "You'll receive alerts like this for expiring Banked Resets, D-3 renewals, and global reset spikes.",
         )
@@ -34,6 +33,7 @@ impl Notifier {
             return;
         }
         let now = Utc::now();
+        self.retry_at.lock().await.retain(|_, until| *until > now);
 
         for acc in &dashboard.accounts {
             if !acc.enabled {
@@ -47,17 +47,14 @@ impl Notifier {
                 && hrs <= 24.0
             {
                 let key = format!("banked-24h-{}", acc.id);
-                if self.should_fire(&key, now, 12).await {
-                    let _ = send_macos_notification(
+                self.send_if_due(&key, now, 12, send_desktop_notification(
                                 &format!("Banked Reset Expiring · {}", acc.label),
                                 &format!(
                                     "{} Banked Reset expires in ~{:.0}h. Burn your current quota and trigger it before it evaporates.",
                                     acc.token_estimate.tier_label,
                                     hrs.max(1.0)
                                 ),
-                            )
-                            .await;
-                }
+                            )).await;
             }
 
             // 2. Billing renewal D-3
@@ -70,16 +67,19 @@ impl Notifier {
                     acc.id,
                     acc.next_renewal_iso.as_deref().unwrap_or("")
                 );
-                if self.should_fire(&key, now, 24).await {
-                    let _ = send_macos_notification(
+                self.send_if_due(
+                    &key,
+                    now,
+                    24,
+                    send_desktop_notification(
                         &format!("Renewal D-{} · {}", days, acc.label),
                         &format!(
                             "{} ({}) renews in {}d. Check your remaining quota before billing.",
                             acc.provider_name, acc.token_estimate.tier_label, days
                         ),
-                    )
-                    .await;
-                }
+                    ),
+                )
+                .await;
             }
 
             // 3. 5h session recovery (from <=15% to >=95%)
@@ -100,16 +100,19 @@ impl Notifier {
                         && curr >= 95.0
                     {
                         let key = format!("recovery-{}", acc.id);
-                        if self.should_fire(&key, now, 3).await {
-                            let _ = send_macos_notification(
+                        self.send_if_due(
+                            &key,
+                            now,
+                            3,
+                            send_desktop_notification(
                                 &format!("5h Quota Recovered · {}", acc.label),
                                 &format!(
                                     "{} session window is back to {:.0}%.",
                                     acc.provider_name, curr
                                 ),
-                            )
-                            .await;
-                        }
+                            ),
+                        )
+                        .await;
                     }
                 }
             }
@@ -125,13 +128,16 @@ impl Notifier {
             && prob >= 50
         {
             let key = "codex-prob-50".to_owned();
-            if self.should_fire(&key, now, 12).await {
-                let _ = send_macos_notification(
+            self.send_if_due(
+                &key,
+                now,
+                12,
+                send_desktop_notification(
                     &format!("Codex Global Reset Odds {}%", prob),
                     "codex-reset.com 24h odds are elevated — cook your remaining Codex quota now.",
-                )
-                .await;
-            }
+                ),
+            )
+            .await;
         }
     }
 
@@ -145,22 +151,40 @@ impl Notifier {
         evaporation: bool,
         lang: Lang,
     ) {
+        self.retry_at.lock().await.retain(|_, until| *until > now);
         for alert in clock_alerts(accounts, now, countdown, evaporation, lang) {
-            if self.should_fire(&alert.key, now, 24 * 8).await {
-                let _ = send_macos_notification(&alert.title, &alert.body).await;
-            }
+            self.send_if_due(
+                &alert.key,
+                now,
+                24 * 8,
+                send_desktop_notification(&alert.title, &alert.body),
+            )
+            .await;
         }
     }
 
-    async fn should_fire(&self, key: &str, now: DateTime<Utc>, cooldown_hours: i64) -> bool {
-        let mut guard = self.sent.lock().await;
-        if let Some(last) = guard.get(key)
-            && (now - *last).num_hours() < cooldown_hours
+    async fn send_if_due(
+        &self,
+        key: &str,
+        now: DateTime<Utc>,
+        cooldown_hours: i64,
+        send: impl Future<Output = Result<(), String>>,
+    ) {
         {
-            return false;
+            let mut retry_at = self.retry_at.lock().await;
+            if retry_at.get(key).is_some_and(|until| *until > now) {
+                return;
+            }
+            // Delivery has a 10-second timeout. Reserve this attempt so concurrent
+            // evaluations cannot both send it; a failed/cancelled attempt can retry.
+            retry_at.insert(key.to_owned(), now + chrono::Duration::seconds(20));
         }
-        guard.insert(key.to_owned(), now);
-        true
+        if send.await.is_ok() {
+            self.retry_at.lock().await.insert(
+                key.to_owned(),
+                now + chrono::Duration::hours(cooldown_hours),
+            );
+        }
     }
 }
 
@@ -309,30 +333,92 @@ fn next_step(m: i64) -> i64 {
     COUNTDOWN.iter().copied().find(|&s| s < m).unwrap_or(0)
 }
 
-pub async fn send_macos_notification(title: &str, message: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
+#[cfg(target_os = "macos")]
+fn notification_command(title: &str, message: &str) -> Command {
+    let mut cmd = Command::new("/usr/bin/osascript");
+    cmd.args([
+        "-e",
+        "on run argv",
+        "-e",
+        "display notification (item 2 of argv) with title (item 1 of argv)",
+        "-e",
+        "end run",
+        "--",
+        title,
+        message,
+    ]);
+    cmd
+}
+
+#[cfg(target_os = "linux")]
+fn notification_command(title: &str, message: &str) -> Command {
+    let mut cmd = Command::new("notify-send");
+    cmd.args(["--app-name=SeeAgents", "--", title, message]);
+    cmd
+}
+
+#[cfg(windows)]
+fn notification_command(title: &str, message: &str) -> Command {
+    // The script is fixed. Account labels are passed as data, including quotes and XML.
+    const SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType=WindowsRuntime]
+$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+$text = $xml.GetElementsByTagName('text')
+$null = $text.Item(0).AppendChild($xml.CreateTextNode($env:SEEAGENTS_NOTICE_TITLE))
+$null = $text.Item(1).AppendChild($xml.CreateTextNode($env:SEEAGENTS_NOTICE_BODY))
+$toast = [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType=WindowsRuntime]::new($xml)
+$notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:SEEAGENTS_NOTICE_APP_ID)
+$notifier.Show($toast)
+"#;
+    let mut cmd = Command::new("powershell.exe");
+    cmd.creation_flags(0x08000000)
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env(
+            "SEEAGENTS_NOTICE_APP_ID",
+            if crate::desktop::shell_attached()
+                && std::env::current_exe().ok().is_some_and(|p| {
+                    p.parent()
+                        .and_then(|d| d.file_name())
+                        .is_some_and(|name| name != "debug" && name != "release")
+                })
+            {
+                "app.seeagents.desktop"
+            } else {
+                r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+            },
+        )
+        .env("SEEAGENTS_NOTICE_TITLE", title)
+        .env("SEEAGENTS_NOTICE_BODY", message);
+    cmd
+}
+
+pub async fn send_desktop_notification(title: &str, message: &str) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
-        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "display notification \"{}\" with title \"{}\"",
-            esc(message),
-            esc(title)
-        );
-        let status = Command::new("/usr/bin/osascript")
-            .args(["-e", &script])
-            .status()
-            .await
-            .map_err(|e| e.to_string())?;
+        use std::process::Stdio;
+        let mut cmd = notification_command(title, message);
+        let status = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .map_err(|_| "Desktop notification timed out".to_owned())?
+        .map_err(|e| format!("Desktop notification unavailable: {e}"))?;
         if status.success() {
             Ok(())
         } else {
-            Err(format!("osascript exit {status}"))
+            Err(format!("Desktop notification command exited with {status}"))
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (title, message);
-        Ok(())
+        Err("Desktop notifications are unavailable on this platform".to_owned())
     }
 }
 
@@ -385,6 +471,30 @@ mod tests {
         a.iter()
             .map(|x| x.key.rsplit(':').next().unwrap().to_owned())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn failed_delivery_retries_and_success_expires() {
+        let notifier = Notifier::new();
+        let now = Utc::now();
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let send = || async {
+            if attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                Err("offline".into())
+            } else {
+                Ok(())
+            }
+        };
+        for seconds in [0, 1, 20, 21] {
+            notifier
+                .send_if_due("reset", now + Duration::seconds(seconds), 12, send())
+                .await;
+        }
+        assert_eq!(attempts.into_inner(), 2);
+        notifier
+            .quota_clock(&[], now + Duration::hours(13), true, true, Lang::Ko)
+            .await;
+        assert!(notifier.retry_at.lock().await.is_empty());
     }
 
     #[test]

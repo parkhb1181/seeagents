@@ -40,11 +40,15 @@ pub struct Approval {
     pub session_id: String,
     pub tool: String,
     /// The command or file the tool wants (redacted, short).
+    #[serde(serialize_with = "serialize_detail")]
     pub detail: String,
     pub project: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// For `AskUserQuestion`: the questions and their choices, to answer with buttons.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_questions"
+    )]
     pub questions: Option<Vec<Question>>,
 }
 
@@ -63,6 +67,64 @@ pub struct Question {
 pub struct QuestionOption {
     pub label: String,
     pub description: String,
+}
+
+// Live snapshots can outlast a privacy setting change. Recheck when serializing
+// as well as when returning cards to the notification and board consumers.
+fn serialize_detail<S: serde::Serializer>(detail: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&crate::board::redact::redact(detail))
+}
+
+fn serialize_questions<S: serde::Serializer>(
+    qs: &Option<Vec<Question>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    qs.as_deref().map(display_questions).serialize(serializer)
+}
+
+fn display_questions(originals: &[Question]) -> Vec<Question> {
+    use crate::board::redact::redact;
+    let mut shown = originals.to_vec();
+    for (raw, q) in originals.iter().zip(&mut shown) {
+        q.question = redact(&raw.question);
+        q.header = redact(&raw.header);
+        for (option, visible) in raw.options.iter().zip(&mut q.options) {
+            visible.label = redact(&option.label);
+            visible.description = redact(&option.description);
+        }
+        // Existing clients submit the displayed label. Disambiguate positions
+        // when redaction can turn distinct choices into the same label.
+        if raw
+            .options
+            .iter()
+            .zip(&q.options)
+            .any(|(a, b)| a.label != b.label)
+        {
+            for (i, option) in q.options.iter_mut().enumerate() {
+                option.label = format!("{}. {}", i + 1, option.label);
+            }
+        }
+    }
+    if originals
+        .iter()
+        .zip(&shown)
+        .any(|(a, b)| a.question != b.question)
+    {
+        for (i, q) in shown.iter_mut().enumerate() {
+            q.question = format!("{}. {}", i + 1, q.question);
+        }
+    }
+    shown
+}
+
+impl Approval {
+    fn for_display(&self) -> Self {
+        Self {
+            detail: crate::board::redact::redact(&self.detail),
+            questions: self.questions.as_deref().map(display_questions),
+            ..self.clone()
+        }
+    }
 }
 
 /// The tool Claude Code uses to ask the user a multiple-choice question.
@@ -148,9 +210,17 @@ fn detail_of(tool: &str, input: &serde_json::Value) -> String {
     if let Some(content) = pick("content") {
         return format!("{path}\n{content}");
     }
+    let replace_all = |edit: &serde_json::Value| {
+        if edit.get("replace_all").and_then(|v| v.as_bool()) == Some(true) {
+            "\nreplace_all: true"
+        } else {
+            ""
+        }
+    };
     if let (Some(old), Some(new)) = (pick("old_string"), pick("new_string")) {
         return format!(
-            "{path}\n- {}\n+ {}",
+            "{path}{}\n- {}\n+ {}",
+            replace_all(input),
             old.replace('\n', "\n- "),
             new.replace('\n', "\n+ ")
         );
@@ -160,7 +230,8 @@ fn detail_of(tool: &str, input: &serde_json::Value) -> String {
         for e in edits {
             let s = |k: &str| e.get(k).and_then(|v| v.as_str()).unwrap_or("");
             out.push_str(&format!(
-                "\n- {}\n+ {}",
+                "{}\n- {}\n+ {}",
+                replace_all(e),
                 s("old_string").replace('\n', "\n- "),
                 s("new_string").replace('\n', "\n+ ")
             ));
@@ -218,24 +289,36 @@ fn questions_of(input: &serde_json::Value) -> Option<Vec<Question>> {
         .collect()
 }
 
-/// Whether `answers` answers every question with its own choices (several, joined by
-/// ", ", only where the question allows it).
-fn answers_fit(questions: &[Question], answers: &BTreeMap<String, String>) -> bool {
-    answers.len() == questions.len()
-        && questions.iter().all(|q| {
-            let Some(picked) = answers.get(&q.question) else {
-                return false;
-            };
-            let labels: Vec<&str> = if q.multi_select {
-                picked.split(", ").collect()
-            } else {
-                vec![picked.as_str()]
-            };
-            !labels.is_empty()
-                && labels.iter().all(|l| {
-                    q.options.iter().any(|o| o.label == *l) || (q.other && !l.trim().is_empty())
-                })
-        })
+/// Validate the displayed choices, then give the agent the original protocol text.
+fn original_answers(
+    raw: &[Question],
+    answers: &BTreeMap<String, String>,
+) -> Option<BTreeMap<String, String>> {
+    if answers.len() != raw.len() {
+        return None;
+    }
+    let mut result = BTreeMap::new();
+    for (original, shown) in raw.iter().zip(display_questions(raw)) {
+        let answer = answers.get(&shown.question)?;
+        let parts: Vec<_> = if shown.multi_select {
+            answer.split(", ").collect()
+        } else {
+            vec![answer.as_str()]
+        };
+        let picked: Option<Vec<_>> = parts
+            .into_iter()
+            .map(|s| {
+                shown
+                    .options
+                    .iter()
+                    .position(|option| option.label == s)
+                    .map(|i| original.options[i].label.as_str())
+                    .or_else(|| (shown.other && !s.trim().is_empty()).then_some(s))
+            })
+            .collect();
+        result.insert(original.question.clone(), picked?.join(", "));
+    }
+    Some(result)
 }
 
 fn project_of(cwd: Option<&str>) -> Option<String> {
@@ -244,7 +327,7 @@ fn project_of(cwd: Option<&str>) -> Option<String> {
         .map(|s| s.chars().take(60).collect())
 }
 
-/// Seconds since the last keyboard or mouse input (macOS); `None` when unknown.
+/// Seconds since the last keyboard or mouse input; `None` when the desktop cannot report it.
 pub async fn idle_seconds() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
@@ -258,7 +341,66 @@ pub async fn idle_seconds() -> Option<u64> {
         let ns: u64 = line.rsplit('=').next()?.trim().parse().ok()?;
         Some(ns / 1_000_000_000)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct LastInputInfo {
+            size: u32,
+            time: u32,
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetLastInputInfo(info: *mut LastInputInfo) -> i32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetTickCount() -> u32;
+        }
+        let mut info = LastInputInfo {
+            size: size_of::<LastInputInfo>() as u32,
+            time: 0,
+        };
+        // Both values are millisecond ticks modulo 2^32 for the current session.
+        unsafe {
+            (GetLastInputInfo(&mut info) != 0)
+                .then(|| u64::from(GetTickCount().wrapping_sub(info.time)) / 1000)
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let mut cmd = if wayland {
+            let mut cmd = tokio::process::Command::new("gdbus");
+            cmd.args([
+                "call",
+                "--session",
+                "--dest",
+                "org.gnome.Mutter.IdleMonitor",
+                "--object-path",
+                "/org/gnome/Mutter/IdleMonitor/Core",
+                "--method",
+                "org.gnome.Mutter.IdleMonitor.GetIdletime",
+            ]);
+            cmd
+        } else {
+            tokio::process::Command::new("xprintidle")
+        };
+        let out = tokio::time::timeout(Duration::from_secs(2), cmd.kill_on_drop(true).output())
+            .await
+            .ok()?
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let value = std::str::from_utf8(&out.stdout).ok()?.trim();
+        let millis = if wayland {
+            value.strip_prefix("(uint64 ")?.strip_suffix(",)")?
+        } else {
+            value
+        };
+        Some(millis.parse::<u64>().ok()? / 1000)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         None
     }
@@ -328,7 +470,7 @@ pub async fn request(req: HookRequest, has_phone: bool) -> (Reply, Option<Approv
         .ok()
         .and_then(Result::ok)
         .unwrap_or(Reply::NONE);
-    (reply, Some(approval))
+    (reply, Some(approval.for_display()))
 }
 
 /// Takes a request off the list when its waiter ends.
@@ -346,7 +488,7 @@ impl Drop for Listed {
 pub fn pending() -> Vec<Approval> {
     let mut list: Vec<Approval> = table()
         .lock()
-        .map(|t| t.values().map(|p| p.approval.clone()).collect())
+        .map(|t| t.values().map(|p| p.approval.for_display()).collect())
         .unwrap_or_default();
     list.sort_by_key(|a| a.created_at);
     list
@@ -355,13 +497,16 @@ pub fn pending() -> Vec<Approval> {
 /// Answer one request. `false` when it is unknown, already answered, or the answers do
 /// not fit its questions (a question can only be answered with its own choices, or
 /// typed text where it takes that).
-pub fn answer(id: &str, reply: Reply) -> bool {
+pub fn answer(id: &str, mut reply: Reply) -> bool {
     let taken = table().lock().ok().and_then(|mut t| {
         let p = t.get_mut(id)?;
         let owned = p.approval.source == OWNED;
-        let fits = match (&p.approval.questions, reply.decision, &reply.answers) {
+        let fits = match (&p.approval.questions, reply.decision, &mut reply.answers) {
             (_, Decision::None, _) if owned => false,
-            (Some(q), Decision::Allow, Some(a)) => answers_fit(q, a),
+            (Some(q), Decision::Allow, Some(a)) => {
+                *a = original_answers(q, a)?;
+                true
+            }
             (Some(_), Decision::Allow, None) => false,
             (None, _, Some(_)) => false,
             _ => true,
@@ -512,6 +657,10 @@ pub fn waiting(provider: &str, session_id: &str) -> bool {
 
 /// Tell the session's live view (the pane) what it now waits for.
 fn owned_changed(provider: &str, session_id: &str) {
+    // A later mutation may publish first. Read the current table and publish
+    // under the same lock so an older snapshot cannot arrive last.
+    static PUBLISH: Mutex<()> = Mutex::new(());
+    let _publish = PUBLISH.lock().unwrap_or_else(|e| e.into_inner());
     crate::sessions::owned::live::set_approvals(
         &format!("{provider}:{session_id}"),
         owned_for(provider, session_id),
@@ -859,6 +1008,42 @@ mod tests {
     }
 
     #[test]
+    fn masked_question_fields_keep_distinct_answers() {
+        let markers = ["fixture-alpha", "fixture-beta"];
+        let hidden = |s: &str| format!("password={s}");
+        let raw: Vec<Question> = markers
+            .iter()
+            .map(|m| Question {
+                question: hidden(m),
+                header: hidden(m),
+                multi_select: false,
+                other: false,
+                options: markers
+                    .iter()
+                    .map(|v| QuestionOption {
+                        label: hidden(v),
+                        description: hidden(v),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let shown = display_questions(&raw);
+        let json = serde_json::to_string(&shown).unwrap();
+        assert!(markers.iter().all(|m| !json.contains(m)));
+        assert_eq!(display_questions(&shown), shown);
+        assert_ne!(shown[0].question, shown[1].question);
+        assert_ne!(shown[0].options[0].label, shown[0].options[1].label);
+        let selected = shown
+            .iter()
+            .map(|q| (q.question.clone(), q.options[1].label.clone()))
+            .collect();
+        let answers = original_answers(&raw, &selected).unwrap();
+        for q in &raw {
+            assert_eq!(answers[&q.question], q.options[1].label);
+        }
+    }
+
+    #[test]
     fn file_changes_show_their_content() {
         let write = detail_of(
             "Write",
@@ -875,6 +1060,16 @@ mod tests {
             &serde_json::json!({ "file_path": "/w/c.rs", "edits": [{ "old_string": "x", "new_string": "y" }] }),
         );
         assert_eq!(multi, "/w/c.rs\n- x\n+ y");
+        let replace =
+            serde_json::json!({"old_string": "x", "new_string": "y", "replace_all": true});
+        assert!(detail_of("Edit", &replace).contains("replace_all: true"));
+        assert_eq!(
+            detail_of(
+                "MultiEdit",
+                &serde_json::json!({"edits": [replace, {"old_string":"a","new_string":"b"}]})
+            ),
+            "\nreplace_all: true\n- x\n+ y\n- a\n+ b"
+        );
     }
 
     #[test]

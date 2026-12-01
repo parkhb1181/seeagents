@@ -125,6 +125,14 @@ pub fn subscribe() -> tokio::sync::broadcast::Receiver<Update> {
     channel().subscribe()
 }
 
+fn new_session_state(
+    previous: Option<&HashMap<String, crate::desktop::SessionState>>,
+    key: &str,
+    state: crate::desktop::SessionState,
+) -> bool {
+    previous.is_some_and(|states| states.get(key) != Some(&state))
+}
+
 /// One loop per process: watch the board and pending prompts every two seconds,
 /// record notices, tell subscribers (phones), and send them out (ntfy / webhook).
 pub fn ensure_watcher() {
@@ -134,7 +142,7 @@ pub fn ensure_watcher() {
     }
     tokio::spawn(async {
         use crate::desktop::SessionState as S;
-        let mut last_states: HashMap<String, S> = HashMap::new();
+        let mut last_states: Option<HashMap<String, S>> = None;
         let mut last_approvals: std::collections::HashSet<String> = Default::default();
         let mut first = true;
         loop {
@@ -144,7 +152,7 @@ pub fn ensure_watcher() {
             if let Some(brief) = crate::desktop::board().await {
                 let now: HashMap<String, S> =
                     brief.sessions.iter().map(|s| (s.key(), s.state)).collect();
-                if now != last_states {
+                if last_states.as_ref() != Some(&now) {
                     changed = true;
                     for s in &brief.sessions {
                         let kind = match s.state {
@@ -153,8 +161,7 @@ pub fn ensure_watcher() {
                             S::Done => Kind::Done,
                             _ => continue,
                         };
-                        let before = last_states.get(&s.key()).copied();
-                        if !first && before.is_some_and(|b| b != s.state) {
+                        if new_session_state(last_states.as_ref(), &s.key(), s.state) {
                             fresh.push(record(
                                 kind,
                                 Some(s.key()),
@@ -163,7 +170,7 @@ pub fn ensure_watcher() {
                             ));
                         }
                     }
-                    last_states = now;
+                    last_states = Some(now);
                 }
             }
             let pending = crate::approvals::pending();
@@ -282,7 +289,7 @@ async fn send_external(fresh: &[Notice]) {
 }
 
 /// Whether the user is away from this computer (no input for two minutes). Unknown
-/// (not macOS) counts as away, so phones are not silenced on other systems.
+/// counts as away, so phones are not silenced on other systems.
 pub async fn user_away() -> bool {
     crate::approvals::idle_seconds()
         .await
@@ -292,6 +299,17 @@ pub async fn user_away() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_board_is_quiet_and_new_sessions_then_notify_once() {
+        use crate::desktop::SessionState::*;
+        for state in [Needs, Failed, Done] {
+            assert!(!new_session_state(None, "new", state));
+            assert!(new_session_state(Some(&HashMap::new()), "new", state));
+            let previous = HashMap::from([("new".to_owned(), state)]);
+            assert!(!new_session_state(Some(&previous), "new", state));
+        }
+    }
 
     #[test]
     fn keeps_the_last_fifty_in_order() {

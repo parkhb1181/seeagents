@@ -58,24 +58,40 @@ pub async fn discover_local_accounts(
     client: &Client,
     include_keychain: bool,
 ) -> Vec<AccountRecord> {
+    let settings = crate::settings::current();
     let mut found = Vec::new();
 
-    if let Some(mut acc) = codex::discover_local() {
+    if settings.provider_enabled(ProviderKind::Codex)
+        && let Some(mut acc) = codex::discover_local()
+    {
         sync_account(client, &mut acc).await;
         found.push(acc);
     }
 
-    if let Some(acc) = antigravity::discover_local_rpc(client).await {
-        found.push(acc);
-    } else if include_keychain && let Some(mut acc) = antigravity::discover_keychain().await {
-        sync_account(client, &mut acc).await;
-        found.push(acc);
+    if settings.provider_enabled(ProviderKind::Antigravity) {
+        if let Some(acc) = antigravity::discover_local_rpc(client).await {
+            found.push(acc);
+        } else if include_keychain && let Some(mut acc) = antigravity::discover_keychain().await {
+            sync_account(client, &mut acc).await;
+            found.push(acc);
+        }
     }
 
-    if let Some(mut acc) = claude::discover_local(include_keychain).await {
+    if settings.provider_enabled(ProviderKind::Claude)
+        && let Some(mut acc) = claude::discover_local(include_keychain).await
+    {
         sync_account(client, &mut acc).await;
         found.push(acc);
     }
 
     found
+}
+
+#[cfg(test)]
+fn test_account(provider: ProviderKind) -> AccountRecord {
+    serde_json::from_value(serde_json::json!({
+        "id": "fixture", "label": "fixture", "provider": provider,
+        "source": AccountSource::OAuth, "enabled": true,
+    }))
+    .unwrap()
 }

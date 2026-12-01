@@ -220,9 +220,19 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   const openNew = useCallback(
     (ref: PaneRef) => {
       expectArrival(ref);
+      if (phoneMode()) {
+        // A phone shows at most two sessions, one above the other: the second one goes
+        // below the session on screen, or takes the place of the other one already there.
+        const col = columnsOf(layout).find((c) => focus >= c.start && focus < c.start + c.panes.length);
+        if (!col || layout.panes.length === 0) dispatch({ type: 'open', ref });
+        else if (col.panes.length >= 2) dispatch({ type: 'replace', index: focus === col.start ? col.start + 1 : col.start, ref });
+        else dispatch({ type: 'split', index: focus, ref, side: 'bottom' });
+        dispatch({ type: 'sidebar', open: false });
+        return;
+      }
       dispatch({ type: 'split', index: focus, ref });
     },
-    [focus, expectArrival],
+    [focus, layout, expectArrival],
   );
 
   /** A window of its own for one session: the desktop app opens it; a browser opens a tab. */

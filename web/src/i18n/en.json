@@ -63,7 +63,8 @@
     "trashConfirm": "Move to Trash",
     "agent": "Agent",
     "moreAgents": "{n} more agents",
-    "openWindow": "Open in new window"
+    "openWindow": "Open in new window",
+    "splitBelow": "{title} — open below in split view"
   },
   "pane": {
     "label": "Pane {n}",
@@ -607,7 +608,8 @@
       "approval": "Permission",
       "failed": "Failed",
       "done": "Done"
-    }
+    },
+    "toggle": "{n} notices while you were away"
   },
   "review": {
     "title": "Review changes",

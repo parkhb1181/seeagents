@@ -1,5 +1,5 @@
 import { Fragment, useMemo, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
-import { Archive, Folder, Gauge, MoreHorizontal, PanelLeft, Pin, Search, Settings as Gear } from 'lucide-react';
+import { Archive, Folder, Gauge, MoreHorizontal, PanelLeft, Pin, Rows2, Search, Settings as Gear } from 'lucide-react';
 import { useT } from '../i18n';
 import { fmtPercent, modelName, pickWindows, quotaLevel, rankedAccounts } from '../lib/format';
 import { expressionFor, folderOf, groupByProject, isUnseen, orderSubagents, providerOfModel, sessionKey } from '../lib/status';
@@ -264,6 +264,18 @@ export function Sidebar({
             </span>
           )}
         </button>
+        {/* Phone: one tap puts this session below the one on screen (top/bottom split). */}
+        {onPhone && focusedKey && key !== focusedKey && (
+          <button
+            type="button"
+            className="icon-btn row-split"
+            aria-label={t('sidebar.splitBelow', { title: label })}
+            title={t('sidebar.splitBelow', { title: label })}
+            onClick={() => onOpenNew(ref)}
+          >
+            <Rows2 size={15} aria-hidden="true" />
+          </button>
+        )}
         <button
           type="button"
           className="icon-btn row-more"

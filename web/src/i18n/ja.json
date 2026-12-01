@@ -63,7 +63,8 @@
     "trashConfirm": "ゴミ箱に移動",
     "agent": "エージェント",
     "moreAgents": "ほか {n} 件のエージェント",
-    "openWindow": "新しいウィンドウで開く"
+    "openWindow": "新しいウィンドウで開く",
+    "splitBelow": "{title} — 下に分割して開く"
   },
   "pane": {
     "label": "ペイン {n}",
@@ -607,7 +608,8 @@
       "approval": "許可待ち",
       "failed": "失敗",
       "done": "完了"
-    }
+    },
+    "toggle": "離席中の通知 {n}件"
   },
   "review": {
     "title": "変更をレビュー",

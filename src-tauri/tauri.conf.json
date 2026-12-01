@@ -61,7 +61,7 @@
     },
     "macOS": {
       "minimumSystemVersion": "13.0",
-      "signingIdentity": null,
+      "signingIdentity": "-",
       "hardenedRuntime": true,
       "dmg": {
         "windowSize": {

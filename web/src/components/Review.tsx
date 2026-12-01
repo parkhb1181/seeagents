@@ -21,7 +21,6 @@ export function ReviewPanel({ pane, title, onInsert }: { pane: PaneRef; title: s
   const [closed, setClosed] = useState<Set<string>>(() => new Set());
   const [notes, setNotes] = useState<Map<string, LineNote>>(() => new Map());
   const [editing, setEditing] = useState<string | null>(null);
-  const [draft, setDraft] = useState('');
 
   const load = () => {
     setBusy(true);
@@ -39,9 +38,8 @@ export function ReviewPanel({ pane, title, onInsert }: { pane: PaneRef; title: s
   const startNote = (file: DiffFile, l: DiffLine) => {
     const key = noteKey(file.path, l);
     setEditing(key);
-    setDraft(notes.get(key)?.note ?? '');
   };
-  const saveNote = (file: DiffFile, l: DiffLine) => {
+  const saveNote = (file: DiffFile, l: DiffLine, draft: string) => {
     const key = noteKey(file.path, l);
     setNotes((m) => {
       const next = new Map(m);
@@ -57,7 +55,6 @@ export function ReviewPanel({ pane, title, onInsert }: { pane: PaneRef; title: s
       return next;
     });
     setEditing(null);
-    setDraft('');
   };
 
   if (error) return <p className="inline-error review-pad" role="alert">{t('common.failed', { msg: error })}</p>;
@@ -142,10 +139,8 @@ export function ReviewPanel({ pane, title, onInsert }: { pane: PaneRef; title: s
                             line={l}
                             note={note?.note}
                             editing={editing === key}
-                            draft={draft}
-                            onDraft={setDraft}
                             onStart={() => startNote(f, l)}
-                            onSave={() => saveNote(f, l)}
+                            onSave={(draft) => saveNote(f, l, draft)}
                             onCancel={() => setEditing(null)}
                           />
                         );
@@ -165,8 +160,6 @@ function LineRow({
   line,
   note,
   editing,
-  draft,
-  onDraft,
   onStart,
   onSave,
   onCancel,
@@ -174,10 +167,8 @@ function LineRow({
   line: DiffLine;
   note?: string;
   editing: boolean;
-  draft: string;
-  onDraft: (v: string) => void;
   onStart: () => void;
-  onSave: () => void;
+  onSave: (draft: string) => void;
   onCancel: () => void;
 }) {
   const { t } = useT();
@@ -199,28 +190,7 @@ function LineRow({
         <tr className="diff-note-row">
           <td colSpan={3}>
             {editing ? (
-              <div className="diff-note-edit">
-                <textarea
-                  className="input"
-                  rows={2}
-                  autoFocus
-                  value={draft}
-                  placeholder={t('review.notePlaceholder')}
-                  onChange={(e) => onDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) onSave();
-                    if (e.key === 'Escape') onCancel();
-                  }}
-                />
-                <div className="btn-row">
-                  <button type="button" className="btn btn-primary" onClick={onSave}>
-                    {t('common.save')}
-                  </button>
-                  <button type="button" className="btn" onClick={onCancel}>
-                    {t('common.cancel')}
-                  </button>
-                </div>
-              </div>
+              <NoteEditor initial={note ?? ''} onSave={onSave} onCancel={onCancel} />
             ) : (
               <button type="button" className="diff-note-show" onClick={onStart}>
                 {note}
@@ -230,5 +200,34 @@ function LineRow({
         </tr>
       )}
     </>
+  );
+}
+
+function NoteEditor({ initial, onSave, onCancel }: { initial: string; onSave: (draft: string) => void; onCancel: () => void }) {
+  const { t } = useT();
+  const [draft, setDraft] = useState(initial);
+  return (
+    <div className="diff-note-edit">
+      <textarea
+        className="input"
+        rows={2}
+        autoFocus
+        value={draft}
+        placeholder={t('review.notePlaceholder')}
+        onChange={(e) => setDraft(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) onSave(draft);
+          if (e.key === 'Escape') onCancel();
+        }}
+      />
+      <div className="btn-row">
+        <button type="button" className="btn btn-primary" onClick={() => onSave(draft)}>
+          {t('common.save')}
+        </button>
+        <button type="button" className="btn" onClick={onCancel}>
+          {t('common.cancel')}
+        </button>
+      </div>
+    </div>
   );
 }

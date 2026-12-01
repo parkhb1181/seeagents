@@ -33,6 +33,20 @@ export function createLiveStore(): LiveStore & { set: (s: LiveSnapshot | null) =
 
 const NO_STORE: LiveStore = { get: () => null, subscribe: () => () => {} };
 
+/** Wait for the next reconnect, releasing the abort listener even when the timer wins. */
+export function waitForReconnect(signal: AbortSignal, ms: number): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    function finish() {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    }
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener('abort', finish);
+  });
+}
+
 /** Deep equality for the small JSON parts of a snapshot (approvals, last summary). */
 export const jsonEqual = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
 
@@ -114,11 +128,6 @@ export function useFollowLive(
     if (!enabled || phoneMode()) return;
     const ctl = new AbortController();
     let fails = 0;
-    const wait = (ms: number) =>
-      new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, ms);
-        ctl.signal.addEventListener('abort', () => (clearTimeout(timer), resolve()), { once: true });
-      });
     void (async () => {
       while (!ctl.signal.aborted) {
         try {
@@ -137,7 +146,7 @@ export function useFollowLive(
           if (e instanceof ApiError && (e.status === 404 || e.status === 405)) return;
           fails += 1;
         }
-        await wait(Math.min(1000 * 2 ** fails, 15_000));
+        await waitForReconnect(ctl.signal, Math.min(1000 * 2 ** fails, 15_000));
       }
     })();
     return () => {

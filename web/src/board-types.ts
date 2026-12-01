@@ -28,6 +28,8 @@ export interface ChatEvent {
   file: string;
   failed: boolean;
   timestamp: string;
+  /** True when the server returned only the start of the event. */
+  truncated?: boolean;
 }
 
 export interface StatusCounts {
@@ -177,6 +179,7 @@ export interface Settings {
     doneHideMinutes: number;
     boardHours: number;
     processProbe: boolean;
+    ownedIdleMinutes?: number;
     autoCompact?: boolean;
     compactIdleMinutes?: number;
     compactMinTokens?: number;

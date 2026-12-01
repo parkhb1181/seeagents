@@ -1,0 +1,60 @@
+import { describe, expect, it } from 'vitest';
+import { deepMerge } from '../lib/poll';
+import { DEFAULT_SETTINGS } from './defaults';
+import { compactMinuteOptions, diagnostics, legacyPhonePreferences, withoutInvalidField } from './settings';
+
+describe('diagnostics export', () => {
+  it('exports only the listed fields even when the server adds new ones', () => {
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      externalNotify: { kind: 'webhook' as const, url: 'private-notification-destination' },
+      sessionMeta: { 'claude:private-session': { title: 'private-title' } },
+      other: 'private-server-setting',
+    };
+    const result = diagnostics(settings, { version: '1.0', platform: 'linux', locale: 'en', dataDir: 'private-user-path' }, true);
+    expect(result.meta).toEqual({ version: '1.0', platform: 'linux', locale: 'en' });
+    expect(JSON.stringify(result)).not.toContain('private');
+    expect(result.saveFailed).toBe(true);
+  });
+});
+
+describe('compact minutes', () => {
+  it('shows only options before the actual idle timeout', () => {
+    expect(compactMinuteOptions(DEFAULT_SETTINGS.sessions)).toEqual([30, 54]);
+    expect(compactMinuteOptions({ ...DEFAULT_SETTINGS.sessions, ownedIdleMinutes: 120, compactIdleMinutes: 42 })).toEqual([30, 42, 54, 90]);
+  });
+
+  it('supports small timeouts and the minimum at which auto compaction is impossible', () => {
+    expect(compactMinuteOptions({ ...DEFAULT_SETTINGS.sessions, ownedIdleMinutes: 15 })).toEqual([14]);
+    expect(compactMinuteOptions({ ...DEFAULT_SETTINGS.sessions, ownedIdleMinutes: 5 })).toEqual([]);
+  });
+});
+
+describe('recovering a rejected settings patch', () => {
+  it('retries valid fields and retains newer user changes to the rejected field', () => {
+    const sent = { theme: 'dark' as const, sessions: { compactIdleMinutes: 90, processProbe: false } };
+    const retry = withoutInvalidField(sent, 'sessions.compactIdleMinutes');
+    expect(retry).toEqual({ theme: 'dark', sessions: { processProbe: false } });
+    expect(deepMerge(retry, { sessions: { compactIdleMinutes: 30 } })).toEqual({
+      theme: 'dark', sessions: { processProbe: false, compactIdleMinutes: 30 },
+    });
+    expect(sent.sessions.compactIdleMinutes).toBe(90);
+  });
+
+  it('drops an invalid array in full and stops when a reported path is absent', () => {
+    const patch = { sessions: { extraCodexRoots: ['relative'] } };
+    expect(withoutInvalidField(patch, 'sessions.extraCodexRoots[0]')).toEqual({});
+    expect(withoutInvalidField(patch, 'sessions.compactIdleMinutes')).toEqual({});
+  });
+});
+
+describe('phone preferences', () => {
+  it('carries personal display and layout preferences forward from a legacy snapshot', () => {
+    const layout = { ...DEFAULT_SETTINGS.layout, sidebarOpen: false };
+    const legacy = { ...DEFAULT_SETTINGS, language: 'ja' as const, layout, externalNotify: { kind: 'off' as const, url: 'private' } };
+    const overrides = legacyPhonePreferences(legacy, DEFAULT_SETTINGS);
+    expect(overrides).toEqual({ language: 'ja', layout });
+    const newDesktop = { ...DEFAULT_SETTINGS, theme: 'dark' as const };
+    expect(deepMerge(newDesktop, overrides)).toMatchObject({ language: 'ja', theme: 'dark', layout });
+  });
+});

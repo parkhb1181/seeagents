@@ -1,9 +1,9 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowDown, ChevronDown, ChevronRight, ExternalLink, Globe, Monitor, Pencil, RotateCcw } from 'lucide-react';
 import { phoneMode } from '../lib/phone';
-import { api } from '../api';
+import { api, forgetRemembered } from '../api';
 import { useT } from '../i18n';
-import { buildBlocks, firstLine, mergeEvents, sameBlock, type Block, type CommandItem } from '../lib/blocks';
+import { buildBlocks, fillEventGap, firstLine, mergeEvents, sameBlock, type Block, type CommandItem } from '../lib/blocks';
 import { caughtUp, sinceIndex, splitStable, type LiveSnapshot, type Pending } from '../lib/live';
 import { useLiveReply, useLiveSelect, useTypewriter, type LiveReply, type LiveStore } from '../lib/useLive';
 import { findLinks } from '../lib/links';
@@ -41,6 +41,18 @@ interface CachedEvents {
   partial: boolean;
 }
 const eventsCache = new Lru<string, CachedEvents>(8);
+/** `privacy.redactSecrets` the cached copies were read under. */
+let cachedUnder: boolean | null = null;
+
+/** Copies read under the other redaction setting must never be shown again. */
+function syncRedaction(redact: boolean): void {
+  if (cachedUnder === redact) return;
+  if (cachedUnder !== null) {
+    eventsCache.clear();
+    forgetRemembered();
+  }
+  cachedUnder = redact;
+}
 const prefetching = new Set<string>();
 
 /** Read a session's newest events ahead of opening it (sidebar hover), unless already cached. */
@@ -66,35 +78,45 @@ export function prefetchSessionEvents(ref: PaneRef): void {
 export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, running = false): SessionEventsState {
   const { provider, id } = ref;
   const key = `${provider}:${id}`;
-  const cached = useMemo(() => eventsCache.get(key), [key]);
+  const redact = useSettings().settings.privacy.redactSecrets;
+  syncRedaction(redact);
+  const cached = useMemo(() => eventsCache.get(key), [key, redact]);
   const interval = eventsInterval(fast, running, phoneMode());
-  const poll = usePoll(() => api.getSessionEvents(provider, id), interval, {
-    key,
+  const [events, setEvents] = useState<ChatEvent[]>(() => cached?.events ?? []);
+  const [hasOlder, setHasOlder] = useState(() => cached?.hasOlder ?? false);
+  const [older, setOlder] = useState<OlderState>('idle');
+  // Turning redaction on (or off) drops what was read under the old rule, older pages too.
+  const [readUnder, setReadUnder] = useState(redact);
+  if (readUnder !== redact) {
+    setReadUnder(redact);
+    setEvents([]);
+    setHasOlder(false);
+  }
+  const eventsRef = useRef(events);
+  eventsRef.current = events;
+  const poll = usePoll(async (signal) => {
+    const read = (before?: number) => api.getSessionEvents(provider, id, before, signal);
+    const newest = await read();
+    return fillEventGap(newest, eventsRef.current.at(-1)?.offset, read);
+  }, interval, {
+    key: `${key}|${redact}`,
     enabled,
     // A hidden window only keeps a slow heartbeat.
     hiddenFloor: 60_000,
   });
-  const [events, setEvents] = useState<ChatEvent[]>(() => cached?.events ?? []);
-  const [hasOlder, setHasOlder] = useState(() => cached?.hasOlder ?? false);
-  const [older, setOlder] = useState<OlderState>('idle');
-  const first = useRef(!cached);
-  const eventsRef = useRef(events);
-  eventsRef.current = events;
 
   useEffect(() => {
     const page = poll.data;
     if (!page) return;
-    setEvents((prev) => {
-      if (page.events === prev) return prev;
-      const merged = mergeEvents(prev, page.events);
-      const a = prev[prev.length - 1];
-      const b = merged[merged.length - 1];
-      const unchanged = prev.length === merged.length && a?.offset === b?.offset && a?.index === b?.index && a?.text === b?.text;
-      return unchanged ? prev : merged;
-    });
-    if (first.current) {
-      first.current = false;
+    const prior = eventsRef.current;
+    const last = prior.at(-1);
+    if (!last || !page.has_older || page.events[0]?.offset > last.offset) {
+      // The start was reached, or a gap still remains. Page from the oldest
+      // contiguous event so the user can always reach the intervening history.
+      setEvents(page.events);
       setHasOlder(page.has_older);
+    } else {
+      setEvents((prev) => mergeEvents(prev, page.events));
     }
   }, [poll.data]);
 
@@ -104,6 +126,11 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
     setOlder('loading');
     api.getSessionEvents(provider, id, oldest.offset).then(
       (page) => {
+        // The latest poll may have replaced a disconnected history window.
+        if (eventsRef.current[0]?.offset !== oldest.offset) {
+          setOlder('idle');
+          return;
+        }
         setEvents((prev) => mergeEvents(page.events, prev));
         setHasOlder(page.has_older && page.events.length > 0);
         setOlder('idle');
@@ -240,7 +267,7 @@ export interface PromptActions {
   onResend: (text: string) => void;
 }
 
-function UserBubble({ text, at, actions }: { text: string; at?: string; actions?: PromptActions }) {
+function UserBubble({ text, at, actions, editOnly }: { text: string; at?: string; actions?: PromptActions; editOnly?: boolean }) {
   const { t } = useT();
   const long = text.length > USER_CLIP_CHARS || text.split('\n').length > USER_CLIP_LINES;
   const [open, setOpen] = useState(false);
@@ -262,9 +289,11 @@ function UserBubble({ text, at, actions }: { text: string; at?: string; actions?
             <button type="button" className="icon-btn icon-sm" aria-label={t('act.edit')} title={t('act.edit')} onClick={() => actions.onEdit(text)}>
               <Pencil size={14} aria-hidden="true" />
             </button>
-            <button type="button" className="icon-btn icon-sm" aria-label={t('act.resend')} title={t('act.resend')} onClick={() => actions.onResend(text)}>
-              <RotateCcw size={14} aria-hidden="true" />
-            </button>
+            {!editOnly && (
+              <button type="button" className="icon-btn icon-sm" aria-label={t('act.resend')} title={t('act.resend')} onClick={() => actions.onResend(text)}>
+                <RotateCcw size={14} aria-hidden="true" />
+              </button>
+            )}
           </>
         )}
       </MsgActions>
@@ -318,7 +347,7 @@ const BlockView = memo(function BlockView({ block, actions }: { block: Block; ac
   const { t } = useT();
   switch (block.kind) {
     case 'user':
-      return <UserBubble text={block.text} at={block.at} actions={actions} />;
+      return <UserBubble text={block.text} at={block.at} actions={actions} editOnly={block.editOnly} />;
     case 'say':
       return (
         <div className="tx-msg">

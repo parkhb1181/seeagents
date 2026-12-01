@@ -9,13 +9,13 @@ import { orderSubagents } from '../lib/status';
 import type { BoardProvider, ChatEvent, SubagentSummary } from '../types';
 import { RichText, Skeleton, StatusDot } from './ui';
 
-const EVENT_KINDS = ['user', 'assistant', 'command', 'result', 'diff'] as const;
+const EVENT_KINDS = ['user', 'assistant', 'command', 'tool', 'result', 'diff'] as const;
 type EventKind = (typeof EVENT_KINDS)[number];
 const isKind = (k: string): k is EventKind => (EVENT_KINDS as readonly string[]).includes(k);
 
 function eventText(e: ChatEvent): string {
   if (e.kind === 'diff') return e.file || firstLine(e.text);
-  if (e.kind === 'command' || e.kind === 'result') return firstLine(e.text, 240);
+  if (e.kind === 'command' || e.kind === 'tool' || e.kind === 'result') return firstLine(e.text, 240);
   return e.text;
 }
 
@@ -23,7 +23,7 @@ function eventText(e: ChatEvent): string {
 function SubagentDetails({ provider, sessionId, sub }: { provider: BoardProvider; sessionId: string; sub: SubagentSummary }) {
   const { t } = useT();
   const detail = usePoll(
-    () => api.getSubagent(provider, sessionId, sub.agent_id),
+    (signal) => api.getSubagent(provider, sessionId, sub.agent_id, signal),
     sub.status === 'running' ? (phoneMode() ? 6000 : 2000) : 15_000,
     { key: `${provider}:${sessionId}:${sub.agent_id}` },
   );

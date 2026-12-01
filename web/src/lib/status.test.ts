@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildBlocks, mergeEvents, splitRedacted } from './blocks';
+import { buildBlocks, fillEventGap, mergeEvents, splitRedacted } from './blocks';
 import { fmtPercent, maskEmail, pickWindows, quotaLevel } from './format';
 import { deepMerge, nextDelay } from './poll';
 import {
@@ -209,6 +209,37 @@ describe('transcript blocks', () => {
     expect(splitRedacted('key=[REDACTED] and [가림].')).toEqual(['key=', '[REDACTED]', ' and ', '[가림]', '.']);
     expect(splitRedacted('plain')).toEqual(['plain']);
   });
+
+  it('preserves edit-only status for clipped and masked prompts', () => {
+    const [full, clipped, masked] = buildBlocks([
+      ev('user', 'complete…'),
+      { ...ev('user', 'partial…'), truncated: true },
+      ev('user', 'replace [REDACTED]'),
+    ]);
+    expect(full).toHaveProperty('editOnly', false);
+    expect(clipped).toHaveProperty('editOnly', true);
+    expect(masked).toHaveProperty('editOnly', true);
+  });
+
+  it('loads the missing transcript between polls before joining the newest events', async () => {
+    const page = (start: number, end: number) => ({
+      events: Array.from({ length: end - start + 1 }, (_, i) => ({ ...ev('user', 'message'), offset: i + start })),
+      has_older: start > 1,
+    });
+    const newest = page(111, 510);
+    const loaded = await fillEventGap(newest, 10, async (before) => {
+      expect(before).toBe(111);
+      return page(1, 110);
+    });
+    expect(loaded.events.map((e) => e.offset)).toEqual(Array.from({ length: 510 }, (_, i) => i + 1));
+    expect(loaded.has_older).toBe(false);
+    expect(await fillEventGap(newest, 111, () => { throw new Error('unexpected request'); })).toBe(newest);
+  });
+
+  it('keeps the newest page available when an intervening history request fails', async () => {
+    const newest = { events: [{ ...ev('user', 'recent'), offset: 500 }], has_older: true };
+    expect(await fillEventGap(newest, 10, async () => { throw new Error('offline'); })).toBe(newest);
+  });
 });
 
 describe('quota helpers', () => {
@@ -253,6 +284,7 @@ describe('polling and settings merge', () => {
     expect(nextDelay(1500, idle)).toBe(1500);
     expect(nextDelay(1500, { ...idle, fails: 1 })).toBe(3000);
     expect(nextDelay(1500, { ...idle, fails: 20 })).toBe(30_000);
+    expect(nextDelay(30 * 60_000, { ...idle, fails: 1 })).toBe(30 * 60_000);
     expect(nextDelay(1500, { ...idle, hidden: true })).toBe(10_000);
     expect(nextDelay(30_000, { ...idle, hidden: true })).toBe(120_000);
     expect(nextDelay(1000, { ...idle, offline: true })).toBe(10_000);

@@ -9,6 +9,12 @@ export function fmtTokens(n: number): string {
   return String(n);
 }
 
+/** Match the idle compactor's 60% window threshold and 100k floor. */
+export function compactThreshold(configured: number, size: number): number {
+  const windowThreshold = Math.floor(size * 6 / 10);
+  return Math.max(100_000, windowThreshold > 0 ? Math.min(configured, windowThreshold) : configured);
+}
+
 /** How full the window is, as a level for the ring's colour. */
 export function contextLevel(share: number): 'ok' | 'low' | 'critical' {
   return share >= 0.85 ? 'critical' : share >= 0.6 ? 'low' : 'ok';
@@ -104,7 +110,7 @@ export function ContextRing({
             <>
               <p className="muted small">
                 {auto
-                  ? t('ctx.auto', { minutes: String(s.compactIdleMinutes ?? 54), tokens: fmtTokens(s.compactMinTokens ?? 200_000) })
+                  ? t('ctx.auto', { minutes: String(s.compactIdleMinutes ?? 54), tokens: fmtTokens(compactThreshold(s.compactMinTokens ?? 200_000, size)) })
                   : t('ctx.autoOff')}
               </p>
               <button

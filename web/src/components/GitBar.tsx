@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { ExternalLink, GitBranch, GitCommitHorizontal, GitPullRequest, Upload } from 'lucide-react';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
-import { useT } from '../i18n';
+import { useT, type TFn, type TKey } from '../i18n';
 import type { GitStatus, PaneRef } from '../types';
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -11,6 +11,14 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
  * Branch, pull request and CI checks of the session's folder, with commit / push /
  * open-PR buttons (desktop) and "put the failed log in the message" for red checks.
  */
+const PR_STATES: Record<string, TKey> = { open: 'git.prState.open', merged: 'git.prState.merged', closed: 'git.prState.closed' };
+
+/** A pull request's state in words (GitHub's own word when it is a new one). */
+function prState(t: TFn, state: string): string {
+  const key = PR_STATES[state.toLowerCase()];
+  return key ? t(key) : state.toLowerCase();
+}
+
 export function GitBar({
   pane,
   title,
@@ -80,7 +88,7 @@ export function GitBar({
             api.openUrl(git.pr.url).catch(() => {});
           }}
         >
-          <GitPullRequest size={13} aria-hidden="true" /> #{git.pr.number} {git.pr.state.toLowerCase()}
+          <GitPullRequest size={13} aria-hidden="true" /> #{git.pr.number} {prState(t, git.pr.state)}
           <ExternalLink size={11} aria-hidden="true" />
         </a>
       )}

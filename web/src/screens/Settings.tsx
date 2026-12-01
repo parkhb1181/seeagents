@@ -4,11 +4,14 @@ import { api } from '../api';
 import { AddAccountDialog } from '../components/AccountDialogs';
 import { Mark, Switch } from '../components/ui';
 import { LANGS, LANG_NAMES, useT, type TKey } from '../i18n';
+import { compactMinuteOptions, diagnostics } from '../state/settings';
+import { fmtTime } from '../lib/format';
+import { pairingError } from '../lib/pairing';
 import { useData, useSettings } from '../state/app';
 import type { LangSetting, PairingOffer, QuotaRefresh, RemoteStatus, Settings as SettingsShape } from '../types';
 
 type Row =
-  | { kind: 'toggle'; label: string; desc?: string; value: boolean; set: (v: boolean) => void }
+  | { kind: 'toggle'; label: string; desc?: string; disabled?: boolean; value: boolean; set: (v: boolean) => void }
   | { kind: 'select'; label: string; desc?: string; value: string; options: { value: string; label: string }[]; set: (v: string) => void }
   | { kind: 'text'; label: string; desc?: string; value: string; placeholder?: string; set: (v: string) => void }
   | { kind: 'time'; label: string; desc?: string; start: string; end: string; disabled: boolean; set: (start: string, end: string) => void }
@@ -52,7 +55,7 @@ function RowControl({ row }: { row: Row }) {
   const { t } = useT();
   switch (row.kind) {
     case 'toggle':
-      return <Switch checked={row.value} onChange={row.set} label={row.label} />;
+      return <Switch checked={row.value} onChange={row.set} label={row.label} disabled={row.disabled} />;
     case 'select':
       return (
         <select className="input" aria-label={row.label} value={row.value} onChange={(e) => row.set(e.target.value)}>
@@ -85,7 +88,7 @@ function RowControl({ row }: { row: Row }) {
 }
 
 export function Settings() {
-  const { t } = useT();
+  const { t, lang } = useT();
   const { settings: s, meta, patch, saveError } = useSettings();
   const { dashboard } = useData();
   const [tab, setTab] = useState<SectionId>(() => (new URLSearchParams(location.hash.split('?')[1] ?? '').get('tab') === 'phone' ? 'phone' : 'general'));
@@ -129,6 +132,8 @@ export function Settings() {
       value: String(v),
       label: v === 0 && zero ? t(zero) : v >= 60 && v % 60 === 0 ? t('set.hours', { n: v / 60 }) : t('set.minutes', { n: v }),
     }));
+  const compactOptions = compactMinuteOptions(s.sessions);
+  const compactMinutes = s.sessions.compactIdleMinutes ?? 54;
   const version = meta?.version ?? '—';
   const os = meta?.platform === 'macos' ? 'macOS' : meta?.platform === 'linux' ? 'Linux' : 'Windows';
 
@@ -147,9 +152,7 @@ export function Settings() {
     );
   };
   const exportDiagnostics = () => {
-    // Settings and environment only — never transcripts, tokens or account identifiers.
-    const { layout: _layout, ...rest } = s;
-    const body = { exportedAt: new Date().toISOString(), meta, settings: rest, userAgent: navigator.userAgent, saveError };
+    const body = diagnostics(s, meta, saveError !== null);
     const url = URL.createObjectURL(new Blob([JSON.stringify(body, null, 2)], { type: 'application/json' }));
     const a = document.createElement('a');
     a.href = url;
@@ -158,7 +161,7 @@ export function Settings() {
     URL.revokeObjectURL(url);
   };
 
-  const errorText = (e: unknown) => t('phone.error', { msg: e instanceof Error ? e.message : String(e) });
+  const errorText = (e: unknown) => pairingError(t, e);
   const pairPhone = () => {
     setPhoneError(null);
     api.pairPhone().then(
@@ -180,7 +183,7 @@ export function Settings() {
     api.disableRemote().then(setRemote, (e: unknown) => setPhoneError(errorText(e)));
   };
   const removePhone = (id: string) => api.removePhone(id).then(setRemote, (e: unknown) => setPhoneError(errorText(e)));
-  const clock = (iso: string) => new Date(iso).toLocaleTimeString();
+  const clock = (iso: string) => fmtTime(iso, lang, s.clock);
   const phoneRows: Row[] = [
     {
       kind: 'info',
@@ -371,8 +374,15 @@ export function Settings() {
         { kind: 'select', label: t('set.boardHours'), desc: t('set.boardHoursDesc'), value: String(s.sessions.boardHours), options: [12, 24, 48, 72].map((h) => ({ value: String(h), label: t('set.hours', { n: h }) })), set: (v) => patch({ sessions: { boardHours: Number(v) } }) },
         { kind: 'toggle', label: t('set.probe'), desc: t('set.probeDesc'), value: s.sessions.processProbe, set: (v) => patch({ sessions: { processProbe: v } }) },
         { kind: 'toggle', label: t('set.restore'), desc: t('set.restoreDesc'), value: s.sessions.restoreLayout, set: (v) => patch({ sessions: { restoreLayout: v } }) },
-        { kind: 'toggle', label: t('ctx.setAuto'), desc: t('ctx.setAutoDesc'), value: s.sessions.autoCompact !== false, set: (v) => patch({ sessions: { autoCompact: v } }) },
-        { kind: 'select', label: t('ctx.setMinutes'), value: String(s.sessions.compactIdleMinutes ?? 54), options: minutes([30, 54, 90, 120]), set: (v) => patch({ sessions: { compactIdleMinutes: Number(v) } }) },
+        {
+          kind: 'toggle', label: t('ctx.setAuto'), desc: t('ctx.setAutoDesc'), value: s.sessions.autoCompact !== false,
+          disabled: compactOptions.length === 0,
+          set: (autoCompact) => patch({ sessions: {
+            autoCompact,
+            ...(autoCompact && !compactOptions.includes(compactMinutes) && { compactIdleMinutes: compactOptions[compactOptions.length - 1] }),
+          } }),
+        },
+        { kind: 'select', label: t('ctx.setMinutes'), value: String(compactMinutes), options: minutes(compactOptions), set: (v) => patch({ sessions: { compactIdleMinutes: Number(v) } }) },
         {
           kind: 'select',
           label: t('ctx.setTokens'),

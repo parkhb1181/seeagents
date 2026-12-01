@@ -115,6 +115,11 @@ export function maskEmail(email: string | null | undefined, mask: boolean): stri
   return `${user.slice(0, 1)}•••@${domain ? domain.replace(/^[^.]+/, '•••') : '•••'}`;
 }
 
+/** Mask addresses embedded in labels, paths and tooltips as well as standalone addresses. */
+export function maskEmails(text: string, mask: boolean): string {
+  return mask ? text.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, (address) => maskEmail(address, true)) : text;
+}
+
 export function accountName(a: Pick<PublicAccount, 'label' | 'plan' | 'provider_name'>): string {
   return a.label?.trim() || [a.provider_name, a.plan].filter(Boolean).join(' ');
 }
@@ -126,12 +131,13 @@ export function accountName(a: Pick<PublicAccount, 'label' | 'plan' | 'provider_
 export function modelName(
   a: Pick<PublicAccount, 'id' | 'label' | 'plan' | 'provider' | 'provider_name' | 'email'>,
   all: Pick<PublicAccount, 'id' | 'provider' | 'enabled'>[],
+  mask = false,
 ): string {
   const base = [a.provider_name, a.plan].filter(Boolean).join(' ') || a.label;
   const siblings = all.filter((x) => x.provider === a.provider && x.enabled).length;
-  if (siblings < 2) return base;
+  if (siblings < 2) return maskEmails(base, mask);
   const who = a.email?.trim() || a.label?.trim();
-  return who && who !== base ? `${base} (${who})` : base;
+  return maskEmails(who && who !== base ? `${base} (${who})` : base, mask);
 }
 
 export function providerMark(provider: string): string {

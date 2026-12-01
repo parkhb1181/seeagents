@@ -3,6 +3,7 @@ import { Clock } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
 import { dateFormat } from '../lib/format';
+import { scheduleError } from '../lib/schedule';
 import type { BoardSession } from '../types';
 
 /** The prompt that picks the work up again (agents read English best). */
@@ -33,7 +34,7 @@ export function LimitBanner({ session }: { session: BoardSession }) {
       })
       .then(
         () => setDone(fmt.format(at)),
-        (e: unknown) => setError(e instanceof Error ? e.message : String(e)),
+        (e: unknown) => setError(scheduleError(t, e)),
       );
   };
   return (
@@ -53,7 +54,7 @@ export function LimitBanner({ session }: { session: BoardSession }) {
       <a className="link-btn small" href="#/accounts">
         {t('limit.otherAccount')}
       </a>
-      {error && <span className="inline-error small">{t('common.failed', { msg: error })}</span>}
+      {error && <span className="inline-error small">{error}</span>}
     </div>
   );
 }

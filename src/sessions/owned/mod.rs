@@ -12,12 +12,13 @@
 
 pub mod codex;
 pub mod live;
+pub mod registry;
 pub mod stream;
 
 use super::run_tracker;
 use crate::models::ProviderKind;
-use std::collections::HashSet;
-use std::sync::{LazyLock, Mutex};
+use serde::Serialize;
+use std::time::{Duration, Instant};
 
 /// Run-tracker key of a session, the same one `send_prompt_to_session` uses.
 fn key(provider: ProviderKind, id: &str) -> String {
@@ -29,33 +30,33 @@ fn key(provider: ProviderKind, id: &str) -> String {
     format!("{prefix}:{id}")
 }
 
-/// Keys of the sessions held now, readable without awaiting (the board asks while
-/// it is built).
-static KEYS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
-
-fn mark(provider: ProviderKind, id: &str) {
-    if let Ok(mut k) = KEYS.lock() {
-        k.insert(key(provider, id));
-    }
-}
-
-fn unmark(provider: ProviderKind, id: &str) {
-    if let Ok(mut k) = KEYS.lock() {
-        k.remove(&key(provider, id));
-    }
-}
-
 /// Whether SeeAgents is running this session itself.
 pub fn owns(provider: ProviderKind, id: &str) -> bool {
-    KEYS.lock()
-        .map(|k| k.contains(&key(provider, id)))
-        .unwrap_or(false)
+    registry::owns(&key(provider, id))
+}
+
+/// Mark a command as an owned child: its own process group (so it and whatever it
+/// starts can be ended together, and only them) and a spawn token in its
+/// environment that proves it is ours after a restart. Returns the token.
+fn own(cmd: &mut tokio::process::Command) -> String {
+    let token = registry::new_token();
+    cmd.env(registry::TOKEN_ENV, &token)
+        .env(registry::OWNED_ENV, "1");
+    #[cfg(unix)]
+    cmd.process_group(0);
+    token
+}
+
+/// End an owned process with its process group (Unix) or tree (Windows).
+async fn terminate(pid: u32) {
+    let _ = tokio::task::spawn_blocking(move || registry::signal(pid, cfg!(unix), "TERM")).await;
 }
 
 fn set_busy(provider: ProviderKind, id: &str, busy: bool) {
     if let Ok(mut g) = run_tracker().lock() {
         g.running.insert(key(provider, id), busy);
     }
+    registry::set_busy(&key(provider, id), busy);
 }
 
 fn is_busy(provider: ProviderKind, id: &str) -> bool {
@@ -70,12 +71,43 @@ fn set_error(provider: ProviderKind, id: &str, msg: &str) {
         g.last_error
             .insert(key(provider, id), msg.chars().take(400).collect());
     }
+    registry::set_error(&key(provider, id), msg);
 }
 
 fn clear_error(provider: ProviderKind, id: &str) {
     if let Ok(mut g) = run_tracker().lock() {
         g.last_error.remove(&key(provider, id));
         g.cancelled.remove(&key(provider, id));
+    }
+}
+
+fn max_owned() -> usize {
+    crate::settings::current().sessions.owned_max.max(1) as usize
+}
+
+/// Make room under `sessions.ownedMax` for one more owned process, letting go of the
+/// least recently used idle one when needed. `held`: the stream map when the caller
+/// already holds its lock.
+async fn make_room(
+    held: Option<&mut std::collections::HashMap<String, stream::Owned>>,
+) -> Result<(), String> {
+    let max = max_owned();
+    match registry::room(&registry::list(), max) {
+        registry::Room::Free => Ok(()),
+        registry::Room::Full => Err(registry::full_error(max)),
+        registry::Room::Evict(k) if k == registry::CODEX_SERVER => {
+            tracing::info!("owned cap reached; letting go of the idle codex app-server");
+            codex::shutdown().await;
+            Ok(())
+        }
+        registry::Room::Evict(k) => {
+            tracing::info!(key = %k, "owned cap reached; letting go of an idle session");
+            match held {
+                Some(map) => stream::release(map, &k),
+                None => stream::release(&mut *stream::OWNED.lock().await, &k),
+            }
+            Ok(())
+        }
     }
 }
 
@@ -88,11 +120,89 @@ pub async fn stop(provider: ProviderKind, id: &str) -> bool {
     }
 }
 
-/// Ends every owned process (app shutdown).
-#[allow(dead_code)]
+/// Let go of sessions idle past `sessions.ownedIdleMinutes` (never one in a turn).
+/// Runs every minute from the server.
+/// Follows Orca (stablyai/orca, MIT): src/main/runtime/agent-session/termination/structured-agent-session-idle-sweep.ts
+pub async fn sweep() {
+    let minutes = crate::settings::current()
+        .sessions
+        .owned_idle_minutes
+        .max(1);
+    let limit = Duration::from_secs(u64::from(minutes) * 60);
+    stream::sweep(limit).await;
+    codex::sweep(limit).await;
+    registry::forget_ended(10 * 60 * 1000);
+}
+
+/// Ends every owned process (app shutdown), gracefully and within about 3 seconds:
+/// Claude turns are interrupted and every stream-json stdin closed, the Codex server
+/// gets SIGTERM; whatever still runs after a grace period is signalled, then killed.
 pub async fn stop_all() {
-    stream::stop_all().await;
-    codex::shutdown().await;
+    let mut pids = stream::close_all().await;
+    if let Some(pid) = codex::close().await {
+        pids.push(pid);
+    }
+    let left = wait_gone(pids, Duration::from_millis(1500)).await;
+    for &pid in &left {
+        terminate(pid).await;
+    }
+    let left = wait_gone(left, Duration::from_millis(800)).await;
+    for pid in left {
+        let _ =
+            tokio::task::spawn_blocking(move || registry::signal(pid, cfg!(unix), "KILL")).await;
+    }
+    registry::clear();
+}
+
+/// The pids still running after `grace`.
+async fn wait_gone(pids: Vec<u32>, grace: Duration) -> Vec<u32> {
+    let deadline = Instant::now() + grace;
+    loop {
+        let left = tokio::task::spawn_blocking({
+            let pids = pids.clone();
+            move || pids.into_iter().filter(|p| registry::alive(*p)).collect()
+        })
+        .await
+        .unwrap_or_default();
+        let left: Vec<u32> = left;
+        if left.is_empty() || Instant::now() >= deadline {
+            return left;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// One owned session or process, for `GET /api/owned`.
+#[derive(Debug, Serialize)]
+pub struct OwnedView {
+    pub provider: ProviderKind,
+    pub session_id: String,
+    pub role: registry::Role,
+    pub state: registry::State,
+    pub pid: Option<u32>,
+    pub cwd: Option<String>,
+    /// Unix seconds, from the OS.
+    pub started_at: Option<u64>,
+    /// Unix milliseconds.
+    pub last_used: i64,
+    pub last_error: Option<String>,
+}
+
+pub fn list() -> Vec<OwnedView> {
+    registry::list()
+        .into_iter()
+        .map(|r| OwnedView {
+            provider: r.provider,
+            session_id: r.session_id,
+            role: r.role,
+            state: r.state,
+            pid: r.pid,
+            cwd: r.cwd,
+            started_at: r.process_started_at,
+            last_used: r.last_used,
+            last_error: r.last_error,
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -124,6 +124,10 @@ pub struct SessionSettings {
     /// Look at the process table to tell running from stopped. Off = never report "stopped".
     pub process_probe: bool,
     pub restore_layout: bool,
+    /// Sessions SeeAgents runs itself are let go after this long without a message.
+    pub owned_idle_minutes: u32,
+    /// At most this many agent processes SeeAgents runs itself at once.
+    pub owned_max: u32,
 }
 
 impl Default for SessionSettings {
@@ -138,6 +142,8 @@ impl Default for SessionSettings {
             board_hours: 24,
             process_probe: true,
             restore_layout: true,
+            owned_idle_minutes: 30,
+            owned_max: 8,
         }
     }
 }
@@ -475,6 +481,8 @@ impl Settings {
         in_range("sessions.staleMinutes", s.stale_minutes, 1, 1440)?;
         in_range("sessions.doneHideMinutes", s.done_hide_minutes, 0, 10080)?;
         in_range("sessions.boardHours", s.board_hours, 1, 720)?;
+        in_range("sessions.ownedIdleMinutes", s.owned_idle_minutes, 5, 240)?;
+        in_range("sessions.ownedMax", s.owned_max, 1, 32)?;
 
         let l = &self.layout;
         one_of("layout.view", &l.view, &["split", "single"])?;
@@ -802,7 +810,8 @@ mod tests {
                 "sessions": {
                     "extraClaudeRoots": [], "extraCodexRoots": [], "claudePath": null, "codexPath": null,
                     "staleMinutes": 30, "doneHideMinutes": 30, "boardHours": 24,
-                    "processProbe": true, "restoreLayout": true
+                    "processProbe": true, "restoreLayout": true,
+                    "ownedIdleMinutes": 30, "ownedMax": 8
                 },
                 "layout": { "view": "split", "panes": [], "focus": 0, "sidebarOpen": true },
                 "notifications": {
@@ -914,6 +923,21 @@ mod tests {
                 json!({ "sessions": { "staleMinutes": 2.5 } }),
                 "sessions.staleMinutes",
                 "wrong_type",
+            ),
+            (
+                json!({ "sessions": { "ownedIdleMinutes": 4 } }),
+                "sessions.ownedIdleMinutes",
+                "out_of_range",
+            ),
+            (
+                json!({ "sessions": { "ownedIdleMinutes": 241 } }),
+                "sessions.ownedIdleMinutes",
+                "out_of_range",
+            ),
+            (
+                json!({ "sessions": { "ownedMax": 0 } }),
+                "sessions.ownedMax",
+                "out_of_range",
             ),
             (
                 json!({ "sessions": { "boardHours": 100000 } }),

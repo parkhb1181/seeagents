@@ -5,6 +5,7 @@
 //! taken, and returns a [`ServerHandle`] that knows the chosen port and can shut
 //! the server down gracefully.
 
+use crate::sessions::owned;
 use crate::{
     advisor, board, focus, logging, mcp,
     models::*,
@@ -178,9 +179,16 @@ impl ServerHandle {
     }
 
     /// Stop accepting connections, let in-flight requests finish (up to 5 seconds),
-    /// stop the background jobs and remove the port file.
+    /// stop the background jobs, end the agent processes SeeAgents runs itself (up to
+    /// 3 seconds) and remove the port file.
     pub async fn shutdown(mut self) {
         self.stop_background();
+        if tokio::time::timeout(Duration::from_secs(3), owned::stop_all())
+            .await
+            .is_err()
+        {
+            tracing::warn!("owned sessions did not all stop in time");
+        }
         if let Some(mut task) = self.serve_task.take()
             && tokio::time::timeout(Duration::from_secs(5), &mut task)
                 .await
@@ -276,6 +284,8 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     let data_dir = opts.data_dir.clone().unwrap_or_else(default_data_dir);
     crate::schedules::init(&data_dir);
     crate::attachments::init(&data_dir);
+    // Before anything can spawn an owned process: what the last run left behind.
+    let previous_owned = owned::registry::init(&data_dir);
     if opts.log_to_file || opts.log_to_stdout {
         logging::init(
             opts.log_to_file.then_some(data_dir.as_path()),
@@ -320,6 +330,15 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     });
 
     let background = if opts.background_tasks {
+        if let Some(previous) = previous_owned.filter(|j| !j.records.is_empty()) {
+            tokio::task::spawn_blocking(move || {
+                let killed = owned::registry::reconcile(previous)
+                    .iter()
+                    .filter(|(_, d)| matches!(d, owned::registry::Decision::Kill { .. }))
+                    .count();
+                tracing::info!(killed, "owned sessions from the last run reconciled");
+            });
+        }
         spawn_background(&state)
     } else {
         Vec::new()
@@ -390,6 +409,14 @@ fn spawn_background(state: &Arc<AppState>) -> Vec<JoinHandle<()>> {
 
     // Notices (needs you / failed / done / prompts) for phones and ntfy / webhooks.
     crate::notices::ensure_watcher();
+
+    // Owned sessions idle past `sessions.ownedIdleMinutes` are let go, once a minute.
+    tasks.push(tokio::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            owned::sweep().await;
+        }
+    }));
 
     // Scheduled sessions: start whatever is due, every 30 seconds.
     tasks.push(tokio::spawn(async {
@@ -560,6 +587,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/notices", get(get_notices))
         .route("/usage", get(get_usage))
         .route("/ports", get(get_ports))
+        .route("/owned", get(get_owned))
         // Images up to 10 MB arrive base64-encoded: above axum's 2 MB default.
         .route(
             "/attachments",
@@ -1767,6 +1795,11 @@ async fn post_attachment(Json(req): Json<AttachmentReq>) -> axum::response::Resp
 }
 
 /// TCP ports listening on this computer, with the folder of the process (dev servers).
+/// The agent processes and sessions SeeAgents runs itself ("running in SeeAgents").
+async fn get_owned() -> impl IntoResponse {
+    Json(owned::list())
+}
+
 async fn get_ports() -> impl IntoResponse {
     Json(
         tokio::task::spawn_blocking(crate::ports::listening)

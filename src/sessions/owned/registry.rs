@@ -1,0 +1,633 @@
+//! One registry of the agent processes SeeAgents runs itself, kept on disk
+//! (`<data dir>/owned.json`) so a restart after a crash can find and end the ones
+//! left behind, and nothing else.
+//!
+//! Each process is recorded with what identifies it beyond its pid: the start time
+//! the OS reports and a random spawn token passed in its environment
+//! (`SEEAGENTS_SPAWN_TOKEN`). A pid alone can be reused by an unrelated program.
+//!
+//! Follows Orca (stablyai/orca, MIT): src/shared/agent-session/lifecycle/agent-session-record.ts,
+//! src/main/provider-process/provider-ownership-journal.ts.
+
+use super::key;
+use crate::models::ProviderKind;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, OnceLock};
+
+pub const FILE: &str = "owned.json";
+pub const TOKEN_ENV: &str = "SEEAGENTS_SPAWN_TOKEN";
+pub const OWNED_ENV: &str = "SEEAGENTS_OWNED";
+/// Registry key of the shared Codex app-server process (its threads point at it).
+pub const CODEX_SERVER: &str = "codex:app-server";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Starting,
+    Running,
+    Idle,
+    Exited,
+    Failed,
+}
+
+impl State {
+    pub fn live(self) -> bool {
+        matches!(self, State::Starting | State::Running | State::Idle)
+    }
+}
+
+/// What a record stands for: a session with its own process (Claude, agy), the
+/// shared Codex server, or a Codex thread held by that server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Session,
+    Server,
+    Thread,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Record {
+    pub key: String,
+    pub provider: ProviderKind,
+    pub session_id: String,
+    pub role: Role,
+    /// Threads: the record of the process holding them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    /// Process group (the child leads its own, so it equals `pid` on Unix).
+    #[serde(default)]
+    pub pgid: Option<u32>,
+    /// Seconds since the epoch, as the OS reports it.
+    #[serde(default)]
+    pub process_started_at: Option<u64>,
+    #[serde(default)]
+    pub spawn_token: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    pub state: State,
+    /// Unix milliseconds.
+    pub last_used: i64,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+impl Record {
+    pub fn new(provider: ProviderKind, session_id: &str, role: Role) -> Record {
+        Record {
+            key: match role {
+                Role::Server => CODEX_SERVER.to_owned(),
+                _ => key(provider, session_id),
+            },
+            provider,
+            session_id: session_id.to_owned(),
+            role,
+            host: None,
+            pid: None,
+            pgid: None,
+            process_started_at: None,
+            spawn_token: None,
+            cwd: None,
+            state: State::Starting,
+            last_used: now_ms(),
+            last_error: None,
+        }
+    }
+
+    /// A process SeeAgents started: fills in the identity read back from the OS.
+    pub fn with_process(mut self, pid: u32, token: &str) -> Record {
+        self.pid = Some(pid);
+        self.pgid = cfg!(unix).then_some(pid);
+        self.process_started_at = start_time(pid);
+        self.spawn_token = Some(token.to_owned());
+        self
+    }
+
+    pub fn with_cwd(mut self, cwd: Option<&Path>) -> Record {
+        self.cwd = cwd.map(|p| p.display().to_string());
+        self
+    }
+
+    /// Holds a process of its own (counts against the cap).
+    fn is_process(&self) -> bool {
+        self.role != Role::Thread && self.pid.is_some() && self.state.live()
+    }
+}
+
+/// What is on disk: the records, and the app that wrote them.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Journal {
+    pub version: u32,
+    #[serde(default)]
+    pub owner_pid: Option<u32>,
+    #[serde(default)]
+    pub owner_started_at: Option<u64>,
+    #[serde(default)]
+    pub records: Vec<Record>,
+}
+
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// A fresh spawn token (128 random bits, hex).
+pub fn new_token() -> String {
+    let mut bytes = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Start time of a process in seconds since the epoch, from the OS.
+pub fn start_time(pid: u32) -> Option<u64> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut sys = System::new();
+    let target = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[target]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    sys.process(target).map(|p| p.start_time())
+}
+
+// ---- the registry ----
+
+static RECORDS: LazyLock<Mutex<BTreeMap<String, Record>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+static PATH: OnceLock<PathBuf> = OnceLock::new();
+
+fn records() -> std::sync::MutexGuard<'static, BTreeMap<String, Record>> {
+    RECORDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Where the registry is kept, and what the previous run left there. Called once at
+/// server start, before any owned process is spawned.
+pub fn init(data_dir: &Path) -> Option<Journal> {
+    let path = data_dir.join(FILE);
+    let previous = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Journal>(&raw).ok());
+    let _ = PATH.set(path);
+    previous
+}
+
+fn persist(map: &BTreeMap<String, Record>) {
+    let Some(path) = PATH.get() else { return };
+    let me = std::process::id();
+    let journal = Journal {
+        version: 1,
+        owner_pid: Some(me),
+        owner_started_at: start_time(me),
+        records: map.values().cloned().collect(),
+    };
+    let Ok(text) = serde_json::to_string_pretty(&journal) else {
+        return;
+    };
+    // Owner-only and atomic, like store.json.
+    if let Err(error) = crate::store::write_private(path, text.as_bytes()) {
+        tracing::warn!(kind = ?error.kind(), "could not save owned.json");
+    }
+}
+
+fn change<T>(f: impl FnOnce(&mut BTreeMap<String, Record>) -> T) -> T {
+    let mut map = records();
+    let before = map.clone();
+    let out = f(&mut map);
+    if *map != before {
+        persist(&map);
+    }
+    out
+}
+
+/// Add or replace a record.
+pub fn put(rec: Record) {
+    change(|m| {
+        m.insert(rec.key.clone(), rec);
+    });
+}
+
+pub fn remove(key: &str) {
+    change(|m| {
+        m.remove(key);
+    });
+}
+
+/// The process `pid` behind `key` ended. A newer process under the same key is kept.
+pub fn exited(key: &str, pid: u32, error: Option<String>) {
+    change(|m| {
+        if let Some(rec) = m.get_mut(key).filter(|r| r.pid == Some(pid)) {
+            rec.state = if error.is_some() {
+                State::Failed
+            } else {
+                State::Exited
+            };
+            rec.last_error = error;
+            rec.pid = None;
+            rec.pgid = None;
+        }
+    });
+}
+
+/// A turn started or ended in the session.
+pub fn set_busy(key: &str, busy: bool) {
+    change(|m| {
+        if let Some(rec) = m.get_mut(key).filter(|r| r.state.live()) {
+            rec.state = if busy { State::Running } else { State::Idle };
+            rec.last_used = now_ms();
+        }
+    });
+}
+
+pub fn set_error(key: &str, msg: &str) {
+    change(|m| {
+        if let Some(rec) = m.get_mut(key) {
+            rec.last_error = Some(msg.chars().take(400).collect());
+        }
+    });
+}
+
+/// Threads of a host, removed with it.
+pub fn remove_threads_of(host: &str) {
+    change(|m| m.retain(|_, r| r.host.as_deref() != Some(host)));
+}
+
+/// Note use of a record (keeps the least-recently-used order right).
+pub fn touch(key: &str) {
+    change(|m| {
+        if let Some(rec) = m.get_mut(key) {
+            rec.last_used = now_ms();
+        }
+    });
+}
+
+/// Forget everything (every owned process was ended).
+pub fn clear() {
+    change(|m| m.clear());
+}
+
+pub fn get(key: &str) -> Option<Record> {
+    records().get(key).cloned()
+}
+
+pub fn list() -> Vec<Record> {
+    records().values().cloned().collect()
+}
+
+/// Whether SeeAgents holds this session now.
+pub fn owns(key: &str) -> bool {
+    records()
+        .get(key)
+        .is_some_and(|r| r.role != Role::Server && r.state.live())
+}
+
+/// Ended records older than this leave the registry (the sweep).
+pub fn forget_ended(older_than_ms: i64) {
+    let cutoff = now_ms() - older_than_ms;
+    change(|m| m.retain(|_, r| r.state.live() || r.last_used >= cutoff));
+}
+
+// ---- cap: what to let go of first ----
+
+#[derive(Debug, PartialEq)]
+pub enum Room {
+    /// There is room for one more process.
+    Free,
+    /// Let go of this record's process first.
+    Evict(String),
+    /// Every process is busy.
+    Full,
+}
+
+/// Whether one more owned process fits under `max`; if not, the least recently used
+/// process with no turn running (a server counts as busy while any of its threads is).
+/// Follows Orca (stablyai/orca, MIT): src/main/daemon/admission/terminal-spawn-gate.ts
+pub fn room(records: &[Record], max: usize) -> Room {
+    let procs: Vec<&Record> = records.iter().filter(|r| r.is_process()).collect();
+    if procs.len() < max {
+        return Room::Free;
+    }
+    let busy = |r: &Record| match r.role {
+        Role::Server => records
+            .iter()
+            .any(|t| t.host.as_deref() == Some(r.key.as_str()) && t.state == State::Running),
+        _ => r.state == State::Running || r.state == State::Starting,
+    };
+    procs
+        .into_iter()
+        .filter(|r| !busy(r))
+        .min_by_key(|r| r.last_used)
+        .map_or(Room::Full, |r| Room::Evict(r.key.clone()))
+}
+
+/// The error a caller gets when every owned process is busy.
+pub fn full_error(max: usize) -> String {
+    format!(
+        "SeeAgents is already running {max} agent sessions (sessions.ownedMax) and all are busy; stop one or wait for a turn to finish"
+    )
+}
+
+// ---- restart reconciliation ----
+
+/// What the OS says about a pid now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Observed {
+    pub start_time: u64,
+    /// The process environment carries the record's spawn token.
+    pub has_token: bool,
+    /// Unix: its process group now.
+    pub pgid: Option<u32>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Decision {
+    /// Verified ours: end it (its whole process group when `group`).
+    Kill { pid: u32, group: bool },
+    /// Gone, reused or unverifiable: forget the record, touch nothing.
+    Drop(&'static str),
+}
+
+/// Decide what to do with a record left by the previous run. Only a process whose
+/// start time matches and whose environment carries the spawn token is ended.
+/// Follows Orca (stablyai/orca, MIT): src/main/provider-process/provider-group-orphan-guard.ts
+pub fn decide(rec: &Record, seen: Option<&Observed>) -> Decision {
+    let (Some(pid), Some(token), Some(started)) =
+        (rec.pid, rec.spawn_token.as_ref(), rec.process_started_at)
+    else {
+        return Decision::Drop("no process recorded");
+    };
+    if token.is_empty() || pid <= 1 {
+        return Decision::Drop("no process recorded");
+    }
+    let Some(seen) = seen else {
+        return Decision::Drop("gone");
+    };
+    // Same clock source both times; one second of slack for rounding.
+    if seen.start_time.abs_diff(started) > 1 {
+        return Decision::Drop("pid reused");
+    }
+    if !seen.has_token {
+        return Decision::Drop("spawn token missing");
+    }
+    // The group is ours only when it is still the one the child leads.
+    let group = rec.pgid.is_some_and(|g| g == pid && seen.pgid == Some(g));
+    Decision::Kill { pid, group }
+}
+
+/// Whether the app that wrote `journal` is still running (then its processes are not
+/// orphans).
+fn owner_alive(journal: &Journal) -> bool {
+    let (Some(pid), Some(started)) = (journal.owner_pid, journal.owner_started_at) else {
+        return false;
+    };
+    pid != std::process::id() && start_time(pid).is_some_and(|s| s.abs_diff(started) <= 1)
+}
+
+/// Look at `pid` with its environment (to find `token`) and process group.
+fn observe(pid: u32, token: &str) -> Option<Observed> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
+    let mut sys = System::new();
+    let target = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[target]),
+        true,
+        ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
+    );
+    let p = sys.process(target)?;
+    if p.status() == ProcessStatus::Zombie {
+        return None;
+    }
+    let want = format!("{TOKEN_ENV}={token}");
+    let has_token = p
+        .environ()
+        .iter()
+        .any(|e| e.to_str() == Some(want.as_str()));
+    Some(Observed {
+        start_time: p.start_time(),
+        has_token,
+        pgid: pgid_of(pid),
+    })
+}
+
+#[cfg(unix)]
+fn pgid_of(pid: u32) -> Option<u32> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "pgid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+#[cfg(not(unix))]
+fn pgid_of(_pid: u32) -> Option<u32> {
+    None
+}
+
+/// Whether `pid` still runs (a zombie does not count).
+pub fn alive(pid: u32) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
+    let mut sys = System::new();
+    let target = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[target]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    sys.process(target)
+        .is_some_and(|p| p.status() != ProcessStatus::Zombie)
+}
+
+/// Send `sig` (`TERM` / `KILL`) to `pid`, or to its whole group with `group`.
+pub fn signal(pid: u32, group: bool, sig: &str) -> bool {
+    #[cfg(unix)]
+    {
+        let target = if group {
+            format!("-{pid}")
+        } else {
+            pid.to_string()
+        };
+        std::process::Command::new("kill")
+            .args(["-s", sig, "--", &target])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(windows)]
+    {
+        // No process groups to speak of: the tree, forcefully (there is no TERM).
+        let _ = (group, sig);
+        std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+/// End the processes the previous run left behind, verified one by one; everything
+/// else is only forgotten. Blocking (up to a few seconds per survivor of SIGTERM).
+/// Follows Orca (stablyai/orca, MIT): src/main/runtime/agent-session/ownership/agent-session-restart-reconciliation.ts
+pub fn reconcile(previous: Journal) -> Vec<(Record, Decision)> {
+    if owner_alive(&previous) {
+        tracing::warn!("owned.json belongs to a SeeAgents that still runs; left alone");
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for rec in previous.records {
+        let seen = match (rec.pid, rec.spawn_token.as_deref()) {
+            (Some(pid), Some(token)) if rec.role != Role::Thread => observe(pid, token),
+            _ => None,
+        };
+        let decision = decide(&rec, seen.as_ref());
+        if let Decision::Kill { pid, group } = decision {
+            signal(pid, group, "TERM");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while alive(pid) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if alive(pid) {
+                signal(pid, group, "KILL");
+            }
+            tracing::info!(key = %rec.key, pid, group, "ended an orphaned owned process");
+        } else if let Decision::Drop(reason) = decision
+            && rec.pid.is_some()
+        {
+            tracing::info!(key = %rec.key, reason, "owned record dropped");
+        }
+        out.push((rec, decision));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(key: &str, state: State, last_used: i64) -> Record {
+        let mut r = Record::new(ProviderKind::Claude, key, Role::Session);
+        r.pid = Some(100 + last_used as u32);
+        r.state = state;
+        r.last_used = last_used;
+        r
+    }
+
+    #[test]
+    fn journal_round_trips() {
+        let dir = std::env::temp_dir().join(format!("seeagents-owned-{}", new_token()));
+        let mut r = Record::new(ProviderKind::Codex, "t-1", Role::Thread);
+        r.host = Some(CODEX_SERVER.into());
+        let mut s = Record::new(ProviderKind::Codex, "app-server", Role::Server);
+        s.pid = Some(42);
+        s.pgid = Some(42);
+        s.process_started_at = Some(1_700_000_000);
+        s.spawn_token = Some("ab".into());
+        s.cwd = Some("/w".into());
+        let journal = Journal {
+            version: 1,
+            owner_pid: Some(7),
+            owner_started_at: Some(1),
+            records: vec![s.clone(), r.clone()],
+        };
+        let path = dir.join(FILE);
+        crate::store::write_private(&path, serde_json::to_string(&journal).unwrap().as_bytes())
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let back: Journal = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back, journal);
+        assert_eq!(back.records[0].key, CODEX_SERVER);
+        assert_eq!(back.records[1].key, "codex:t-1");
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["records"][0]["state"], "starting");
+        assert_eq!(v["records"][0]["role"], "server");
+        assert_eq!(v["records"][0]["provider"], "codex");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reconciliation_kills_only_verified_processes() {
+        let mut r = Record::new(ProviderKind::Claude, "s", Role::Session);
+        r.pid = Some(500);
+        r.pgid = Some(500);
+        r.process_started_at = Some(1000);
+        r.spawn_token = Some("tok".into());
+        let seen = |start, has_token, pgid| Observed {
+            start_time: start,
+            has_token,
+            pgid,
+        };
+        assert_eq!(
+            decide(&r, Some(&seen(1000, true, Some(500)))),
+            Decision::Kill {
+                pid: 500,
+                group: true
+            }
+        );
+        // Moved to another group: only the process itself.
+        assert_eq!(
+            decide(&r, Some(&seen(1001, true, Some(1)))),
+            Decision::Kill {
+                pid: 500,
+                group: false
+            }
+        );
+        assert_eq!(decide(&r, None), Decision::Drop("gone"));
+        assert_eq!(
+            decide(&r, Some(&seen(2000, true, Some(500)))),
+            Decision::Drop("pid reused")
+        );
+        assert_eq!(
+            decide(&r, Some(&seen(1000, false, Some(500)))),
+            Decision::Drop("spawn token missing")
+        );
+        let mut no_token = r.clone();
+        no_token.spawn_token = None;
+        assert_eq!(
+            decide(&no_token, Some(&seen(1000, true, Some(500)))),
+            Decision::Drop("no process recorded")
+        );
+        let mut thread = Record::new(ProviderKind::Codex, "t", Role::Thread);
+        thread.host = Some(CODEX_SERVER.into());
+        assert_eq!(decide(&thread, None), Decision::Drop("no process recorded"));
+    }
+
+    #[test]
+    fn the_cap_lets_go_of_the_least_recently_used_idle_process() {
+        let list = vec![
+            rec("a", State::Idle, 30),
+            rec("b", State::Running, 10),
+            rec("c", State::Idle, 20),
+        ];
+        assert_eq!(room(&list, 4), Room::Free);
+        assert_eq!(room(&list, 3), Room::Evict("claude:c".into()));
+        let busy = vec![rec("a", State::Running, 1), rec("b", State::Starting, 2)];
+        assert_eq!(room(&busy, 2), Room::Full);
+        // Ended records and threads do not count.
+        let mut gone = rec("d", State::Exited, 1);
+        gone.pid = None;
+        assert_eq!(room(&[gone], 1), Room::Free);
+        // A server is busy while one of its threads runs a turn.
+        let mut server = Record::new(ProviderKind::Codex, "app-server", Role::Server);
+        server.pid = Some(9);
+        server.state = State::Idle;
+        server.last_used = 0;
+        let mut thread = Record::new(ProviderKind::Codex, "t", Role::Thread);
+        thread.host = Some(CODEX_SERVER.into());
+        thread.state = State::Running;
+        let list = vec![server.clone(), thread.clone(), rec("a", State::Idle, 50)];
+        assert_eq!(room(&list, 2), Room::Evict("claude:a".into()));
+        thread.state = State::Idle;
+        let list = vec![server, thread, rec("a", State::Idle, 50)];
+        assert_eq!(room(&list, 2), Room::Evict(CODEX_SERVER.into()));
+    }
+}

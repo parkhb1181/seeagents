@@ -4,6 +4,123 @@
 use crate::{board, delegate, mcp, platform, server, updater};
 use std::process::ExitCode;
 
+/// Commands shared by the standalone executable and the desktop app's CLI link.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command<'a> {
+    Cook {
+        full: bool,
+        refresh: bool,
+        task: Option<&'a str>,
+        lang: Option<&'a str>,
+    },
+    Delegate(&'a [String]),
+    ApproveHook,
+    Open,
+    Board {
+        all: bool,
+    },
+    Update {
+        check: bool,
+    },
+    Skill,
+    Mcp,
+    Version,
+    Help,
+}
+
+impl<'a> Command<'a> {
+    /// Parse arguments after argv[0]. Each executable owns its default startup path.
+    pub fn parse(args: &'a [String]) -> Option<Self> {
+        let (name, args) = args.split_first()?;
+        Some(match name.as_str() {
+            "cook" | "status" | "refresh" => {
+                let mut task = None;
+                let mut lang = None;
+                let mut refresh = name == "refresh";
+                let mut options = args.iter().map(String::as_str).peekable();
+                while let Some(arg) = options.next() {
+                    match arg {
+                        "--task" | "-t" if options.peek().is_some() => task = options.next(),
+                        "--lang" | "-l" if options.peek().is_some() => lang = options.next(),
+                        "--ko" => lang = Some("ko"),
+                        "--refresh" | "-r" => refresh = true,
+                        _ => {}
+                    }
+                }
+                Self::Cook {
+                    full: name == "status",
+                    refresh,
+                    task,
+                    lang,
+                }
+            }
+            "delegate" => Self::Delegate(args),
+            "approve-hook" => Self::ApproveHook,
+            "open" => Self::Open,
+            "board" => Self::Board {
+                all: args.iter().any(|a| a == "--all"),
+            },
+            "update" => Self::Update {
+                check: args.iter().any(|a| a == "--check" || a == "-c"),
+            },
+            "skill" => Self::Skill,
+            "--mcp" | "mcp" => Self::Mcp,
+            "--version" | "-V" | "version" => Self::Version,
+            "--help" | "-h" | "help" => Self::Help,
+            _ => return None,
+        })
+    }
+
+    pub async fn run(self) -> ExitCode {
+        match self {
+            Self::Cook {
+                full,
+                refresh,
+                task,
+                lang,
+            } => {
+                let default_lang = std::env::var("SEEAGENTS_LANG").ok();
+                let lang = lang.or(default_lang.as_deref()).unwrap_or("en");
+                cook(task.map(str::to_owned), full, refresh, lang).await;
+            }
+            Self::Delegate(args) => {
+                load_saved_settings().await;
+                return delegate(args).await;
+            }
+            Self::ApproveHook => return approve_hook().await,
+            Self::Open => {
+                if let Err(message) = open_dashboard().await {
+                    eprintln!("seeagents: {message}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            Self::Board { all } => board_counts(all),
+            Self::Update { check } => update(check).await,
+            Self::Skill => skill_guide(),
+            Self::Mcp => {
+                load_saved_settings().await;
+                mcp_stdio().await;
+            }
+            Self::Version => println!("{}", version_line()),
+            Self::Help => println!(
+                "seeagents [serve] [--port N] [--no-port-fallback] [--static-dir DIR] [--data-dir DIR] [--no-background]\n\
+                 seeagents cook | status | refresh [--lang ko|en|ja|zh-CN] [--refresh]   (--task T: cook and refresh only)\n\
+                 seeagents delegate [--to auto|codex|claude|agy] [--write] [--fresh] [--cd DIR] [--max-chars N] [--timeout SECS] [--json] TASK...\n\
+                 seeagents board [--all] | open | update [--check] | skill | --mcp | version"
+            ),
+        }
+        ExitCode::SUCCESS
+    }
+}
+
+/// The settings saved by the app (custom agent CLI paths, enabled providers) for the
+/// commands that find and start agents themselves instead of asking the server.
+/// Read only: no legacy migration, nothing written back.
+async fn load_saved_settings() {
+    let store = crate::store::Store::load_from(&crate::store::default_data_dir());
+    crate::settings::set_current(store.settings().await);
+}
+
 /// `seeagents --mcp`: the stdio MCP server.
 pub async fn mcp_stdio() {
     mcp::run_mcp_stdio().await;
@@ -110,7 +227,7 @@ pub async fn delegate(args: &[String]) -> ExitCode {
     let mut write = false;
     let mut fresh = false;
     let mut json = false;
-    let mut cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    let mut cwd = absolute_dir(".");
     let mut max_chars = 6000usize;
     let mut timeout = 1200u64;
     let mut words: Vec<String> = Vec::new();
@@ -135,7 +252,7 @@ pub async fn delegate(args: &[String]) -> ExitCode {
                 i += 2;
             }
             "--cd" | "-C" if next.is_some() => {
-                cwd = next.unwrap().into();
+                cwd = absolute_dir(next.unwrap());
                 i += 2;
             }
             "--max-chars" if next.is_some() => {
@@ -204,6 +321,19 @@ pub async fn delegate(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `--cd` as one stable absolute path: delegated sessions are remembered per folder,
+/// so `--cd .` from two projects must not share one key.
+fn absolute_dir(raw: &str) -> std::path::PathBuf {
+    let path = std::path::PathBuf::from(raw);
+    // Windows: no `\\?\` verbatim prefix (some agent CLIs reject it); `absolute`
+    // already resolves `.` and `..` there.
+    #[cfg(unix)]
+    let resolved = std::fs::canonicalize(&path).or_else(|_| std::path::absolute(&path));
+    #[cfg(not(unix))]
+    let resolved = std::path::absolute(&path);
+    resolved.unwrap_or(path)
 }
 
 /// `seeagents approve-hook`: Claude Code `PermissionRequest` hook. Reads the hook input
@@ -278,6 +408,86 @@ fn hook_steps_aside(owned_env: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cook_status_and_refresh_forward_their_options() {
+        for (args, full, refresh, task, lang) in [
+            (vec!["cook"], false, false, None, None),
+            (
+                vec!["status", "--lang", "ja"],
+                true,
+                false,
+                None,
+                Some("ja"),
+            ),
+            (
+                vec!["refresh", "-t", "coding"],
+                false,
+                true,
+                Some("coding"),
+                None,
+            ),
+            (
+                vec!["status", "--task", "review", "-l", "en", "--ko", "-r"],
+                true,
+                true,
+                Some("review"),
+                Some("ko"),
+            ),
+        ] {
+            let args: Vec<_> = args.into_iter().map(String::from).collect();
+            assert_eq!(
+                Command::parse(&args),
+                Some(Command::Cook {
+                    full,
+                    refresh,
+                    task,
+                    lang
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn recognizes_open_and_cli_aliases() {
+        for (arg, command) in [
+            ("open", Command::Open),
+            ("--help", Command::Help),
+            ("-h", Command::Help),
+            ("help", Command::Help),
+            ("--mcp", Command::Mcp),
+            ("mcp", Command::Mcp),
+            ("-V", Command::Version),
+            ("--version", Command::Version),
+            ("version", Command::Version),
+        ] {
+            assert_eq!(Command::parse(&[arg.to_owned()]), Some(command));
+        }
+    }
+
+    #[test]
+    fn leaves_server_and_desktop_startup_to_the_caller() {
+        assert_eq!(Command::parse(&[]), None);
+        for first in [
+            "serve",
+            "--port",
+            "--background",
+            "--popover",
+            "-psn_0_123",
+            "unknown",
+        ] {
+            assert_eq!(Command::parse(&[first.to_owned(), "cook".to_owned()]), None);
+        }
+    }
+
+    #[test]
+    fn delegate_folder_is_absolute_and_resolved() {
+        let here = absolute_dir(".");
+        assert!(here.is_absolute());
+        assert_eq!(absolute_dir("./src/.."), here);
+        let missing = absolute_dir("no-such-folder-here");
+        assert!(missing.is_absolute());
+    }
 
     #[test]
     fn hook_steps_aside_only_in_owned_processes() {

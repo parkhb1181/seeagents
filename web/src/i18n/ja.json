@@ -94,7 +94,7 @@
     "error": "セッションの読み込み失敗",
     "noChanges": "ファイル変更なし",
     "empty": "記録なし",
-    "following": "リアルタイム追従中",
+    "following": "作業中",
     "showMore": "もっと見る",
     "showLess": "折りたたむ",
     "openLink": "開く",

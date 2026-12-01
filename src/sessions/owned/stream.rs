@@ -38,6 +38,19 @@ use tokio::process::ChildStdin;
 /// How long a Claude interrupt may take before the process is ended instead.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 
+/// How long one line may take to reach a process's stdin. A CLI that stops reading
+/// its input is let go instead of holding the caller (a half-written line would
+/// garble everything after it anyway).
+const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The same for a stop's interrupt: a stuck process is ended at once instead.
+const STOP_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long a message SeeAgents wrote counts as on its way until a `result` names
+/// it: an `idle` of the turn before can be read after it was written, and must not
+/// make a stop skip it.
+const UNCONFIRMED_FOR: Duration = Duration::from_secs(30);
+
 /// How long output is still read after the process exited: a descendant holding the
 /// pipe open must not keep the session waiting for an end of file.
 /// Follows Orca (stablyai/orca, MIT): src/main/claude/claude-stream-json-connection.ts (CLAUDE_READER_DRAIN_AFTER_EXIT_MS)
@@ -314,16 +327,18 @@ fn live_event(cli: Cli, line: &str) -> Option<live::Ev> {
     }
 }
 
+/// A process's stdin. Lines are written outside the `OWNED` lock, so a CLI that stops
+/// reading only holds up its own session.
+type Stdin = Arc<tokio::sync::Mutex<ChildStdin>>;
+
 pub(super) struct Owned {
-    stdin: ChildStdin,
+    stdin: Stdin,
     pid: u32,
     /// Spawn token in its environment (registry identity).
     token: String,
     cwd: Option<std::path::PathBuf>,
     /// `--model` / `--effort` / fast it was started with: a different choice restarts it.
     args: Vec<String>,
-    /// The last message or answer SeeAgents wrote (see `last_active` for its output).
-    last_used: Instant,
     /// Whether a turn runs in this process.
     in_turn: Arc<Turns>,
 }
@@ -331,7 +346,15 @@ pub(super) struct Owned {
 impl Owned {
     /// The last time this process was written to or wrote anything.
     fn last_active(&self) -> Instant {
-        self.last_used.max(self.in_turn.last_output())
+        self.in_turn.last_active()
+    }
+}
+
+impl Drop for Owned {
+    /// Out of the session map (replaced, stopped or let go): what the process still
+    /// writes says nothing about the session any more.
+    fn drop(&mut self) {
+        self.in_turn.retire();
     }
 }
 
@@ -340,6 +363,8 @@ impl Owned {
 pub(super) struct Turns {
     state: std::sync::Mutex<TurnState>,
     sent: AtomicU64,
+    /// The process no longer holds its session (see `Owned::drop`).
+    retired: std::sync::atomic::AtomicBool,
 }
 
 /// What we know of a process's turns. The pure part of `Turns`.
@@ -359,8 +384,16 @@ struct TurnState {
     interrupts: HashSet<String>,
     /// `cancel_async_message` request id → the message it withdraws.
     withdrawals: HashMap<String, String>,
+    /// Messages written lately that no `result` named yet, with when they were
+    /// written (see `UNCONFIRMED_FOR`).
+    unconfirmed: Vec<(String, Instant)>,
+    /// Counts the times the process went idle, so a stop's timer can tell that the
+    /// turn it stopped ended even if another one began since.
+    settled: u64,
     /// The last line the process wrote.
     output_at: Instant,
+    /// The last message or answer SeeAgents wrote.
+    used_at: Instant,
 }
 
 impl TurnState {
@@ -372,8 +405,30 @@ impl TurnState {
             cancel_queued: false,
             interrupts: HashSet::new(),
             withdrawals: HashMap::new(),
+            unconfirmed: Vec::new(),
+            settled: 0,
             output_at: Instant::now(),
+            used_at: Instant::now(),
         }
+    }
+
+    /// A message written lately that Claude has not confirmed yet: an `idle` read
+    /// after it may still be the previous turn's.
+    fn unconfirmed(&self) -> bool {
+        self.unconfirmed
+            .iter()
+            .any(|(_, at)| at.elapsed() < UNCONFIRMED_FOR)
+    }
+
+    /// Busy, or a message on its way (what stop and the idle checks go by).
+    fn active(&self) -> bool {
+        self.busy() || self.unconfirmed()
+    }
+
+    /// The write of message `uuid` failed: it never reached the process.
+    fn unsend(&mut self, uuid: &str) {
+        self.pending.retain(|u| u != uuid);
+        self.unconfirmed.retain(|(u, _)| u != uuid);
     }
 
     fn busy(&self) -> bool {
@@ -384,11 +439,16 @@ impl TurnState {
     }
 
     fn sent(&mut self, uuid: String) {
-        self.pending.push_back(uuid);
         // Claude says `running` in a moment; until then the message counts.
         if self.reported.is_some() {
             self.reported = Some(true);
         }
+        if !uuid.is_empty() {
+            self.unconfirmed
+                .retain(|(_, at)| at.elapsed() < UNCONFIRMED_FOR);
+            self.unconfirmed.push((uuid.clone(), Instant::now()));
+        }
+        self.pending.push_back(uuid);
     }
 
     /// `session_state_changed`: idle means nothing runs and nothing waits in its queue.
@@ -398,6 +458,7 @@ impl TurnState {
         if !busy {
             self.pending.clear();
             self.own = false;
+            self.settled += 1;
         }
     }
 
@@ -411,6 +472,10 @@ impl TurnState {
             }
         } else {
             self.pending.retain(|u| !answered.contains(u));
+            self.unconfirmed.retain(|(u, _)| !answered.contains(u));
+        }
+        if !self.busy() {
+            self.settled += 1;
         }
     }
 
@@ -449,10 +514,12 @@ impl TurnState {
             }
             let cancelled = strings("cancelled");
             self.pending.retain(|u| !cancelled.contains(u));
+            self.unconfirmed.retain(|(u, _)| !cancelled.contains(u));
             if response.get("still_queued").is_none() && response.get("cancelled").is_none() {
                 // An older CLI without a receipt drops its queue with the interrupt;
                 // the interrupted turn's own `result` still comes.
                 self.pending.clear();
+                self.unconfirmed.clear();
                 self.own = true;
                 return Vec::new();
             }
@@ -473,6 +540,7 @@ impl TurnState {
             && response.get("cancelled").and_then(Value::as_bool) != Some(false)
         {
             self.pending.retain(|u| *u != uuid);
+            self.unconfirmed.retain(|(u, _)| *u != uuid);
         }
         Vec::new()
     }
@@ -483,7 +551,14 @@ impl Turns {
         Self {
             state: std::sync::Mutex::new(TurnState::new(first)),
             sent: AtomicU64::new(1),
+            retired: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+    fn retire(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+    }
+    fn retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
     }
     fn with<T>(&self, f: impl FnOnce(&mut TurnState) -> T) -> T {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -505,8 +580,18 @@ impl Turns {
     fn touch(&self) {
         self.with(|t| t.output_at = Instant::now());
     }
-    fn last_output(&self) -> Instant {
-        self.with(|t| t.output_at)
+    /// SeeAgents wrote a message or an answer.
+    fn used(&self) {
+        self.with(|t| t.used_at = Instant::now());
+    }
+    fn last_active(&self) -> Instant {
+        self.with(|t| t.used_at.max(t.output_at))
+    }
+    fn active(&self) -> bool {
+        self.with(|t| t.active())
+    }
+    fn settled(&self) -> u64 {
+        self.with(|t| t.settled)
     }
 }
 
@@ -521,6 +606,38 @@ pub struct Sent {
 async fn write_line(stdin: &mut ChildStdin, line: &str) -> std::io::Result<()> {
     stdin.write_all(line.as_bytes()).await?;
     stdin.flush().await
+}
+
+/// Write one line to a held process within `within` (waiting for its earlier lines
+/// included). Called without the `OWNED` lock; an error means the process must go.
+async fn write_held(stdin: &Stdin, line: &str, within: Duration) -> std::io::Result<()> {
+    tokio::time::timeout(within, async {
+        let mut stdin = stdin.lock().await;
+        write_line(&mut stdin, line).await
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the process stopped reading its input",
+        ))
+    })
+}
+
+/// Take process `pid` of session `k` out of the map and end it, unless another
+/// process holds the session by now.
+async fn let_go(k: &str, pid: u32) {
+    let old = {
+        let mut owned = OWNED.lock().await;
+        if owned.get(k).is_some_and(|r| r.pid == pid) {
+            owned.remove(k)
+        } else {
+            None
+        }
+    };
+    if old.is_some() {
+        terminate(pid).await;
+    }
 }
 
 /// Send `prompt` to session `id`, starting (or, with `fork`, branching into a new id;
@@ -538,39 +655,53 @@ pub async fn send(
     let provider = cli.provider();
     let fork = fork && cli == Cli::Claude;
     let k = key(provider, id);
-    let mut owned = OWNED.lock().await;
-
-    if !fork && let Some(run) = owned.get_mut(&k) {
+    let mut failed_write = false;
+    let mut owned = loop {
+        let mut owned = OWNED.lock().await;
+        let Some(run) = owned.get(&k).filter(|_| !fork) else {
+            break owned;
+        };
         // A different model or effort needs a new process; a turn in flight keeps
         // the old one (the message then runs with the settings it already has).
         let busy = run.in_turn.busy() || is_busy(provider, id);
         // Folders found later (`--add-dir`) never restart a running process.
-        if same_choice(&run.args, &args) || busy {
-            let uuid = new_uuid();
-            match write_line(&mut run.stdin, &cli.user_line(prompt, &uuid)).await {
-                Ok(()) => {
-                    run.last_used = Instant::now();
-                    run.in_turn.start(uuid);
-                    registry::touch(&k);
-                    live::sent(provider, id, prompt);
-                    clear_error(provider, id);
-                    set_busy(provider, id, true);
-                    return Ok(Sent {
-                        session_id: id.to_owned(),
-                    });
+        if !same_choice(&run.args, &args) && !busy {
+            if let Some(old) = owned.remove(&k) {
+                terminate(old.pid).await;
+            }
+            break owned;
+        }
+        let (stdin, in_turn, pid) = (run.stdin.clone(), run.in_turn.clone(), run.pid);
+        drop(owned);
+        let uuid = new_uuid();
+        // Counted (and shown) before it is written: its `result` and `idle` can come
+        // back at once and must not be undone by this side afterwards.
+        in_turn.start(uuid.clone());
+        live::sent(provider, id, prompt);
+        clear_error(provider, id);
+        set_busy(provider, id, true);
+        match write_held(&stdin, &cli.user_line(prompt, &uuid), WRITE_TIMEOUT).await {
+            Ok(()) => {
+                in_turn.used();
+                registry::touch(&k);
+                return Ok(Sent {
+                    session_id: id.to_owned(),
+                });
+            }
+            // The process is gone, or only a descendant still holds its output:
+            // let it go and resume the session in a new one (below), once.
+            // Follows Orca (stablyai/orca, MIT): src/main/claude/claude-stream-json-connection.ts
+            Err(e) => {
+                in_turn.with(|t| t.unsend(&uuid));
+                tracing::warn!(key = %k, "owned session stdin failed ({e}); restarting it");
+                let_go(&k, pid).await;
+                if failed_write {
+                    return Err(format!("could not reach the session: {e}"));
                 }
-                // The process is gone, or only a descendant still holds its output:
-                // let it go and resume the session in a new one (below), once.
-                // Follows Orca (stablyai/orca, MIT): src/main/claude/claude-stream-json-connection.ts
-                Err(e) => {
-                    tracing::warn!(key = %k, "owned session stdin failed ({e}); restarting it")
-                }
+                failed_write = true;
             }
         }
-        if let Some(old) = owned.remove(&k) {
-            terminate(old.pid).await;
-        }
-    }
+    };
     super::make_room(Some(&mut owned)).await?;
 
     let target = if fork { new_uuid() } else { id.to_owned() };
@@ -684,7 +815,10 @@ async fn spawn(
 ) -> Result<Option<Owned>, String> {
     let provider = cli.provider();
     let mut cmd = crate::platform::cli_command(bin);
-    for k in stripped_env(cli, std::env::vars()) {
+    // `vars_os`: one variable that is not UTF-8 must not stop the start.
+    let env = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned())));
+    for k in stripped_env(cli, env) {
         cmd.env_remove(k);
     }
     cmd.env("PATH", enriched_path())
@@ -745,10 +879,7 @@ async fn spawn(
     if let Some(dir) = cwd.map(Path::to_path_buf).or_else(dirs::home_dir) {
         cmd.current_dir(dir);
     }
-    let name = match cli {
-        Cli::Claude => "claude",
-        Cli::Agy => "agy",
-    };
+    let name = cli_name(cli);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not start {name}: {e}"))?;
@@ -764,12 +895,11 @@ async fn spawn(
 
     let in_turn = Arc::new(Turns::started(first));
     let run = Owned {
-        stdin,
+        stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
         pid,
         token: token.clone(),
         cwd: cwd.map(Path::to_path_buf),
         args,
-        last_used: Instant::now(),
         in_turn: in_turn.clone(),
     };
     // Known now (resume / fork), or learned from the output (a new conversation):
@@ -826,11 +956,15 @@ async fn spawn(
         // Follows Orca (stablyai/orca, MIT): src/main/claude/claude-stream-json-connection.ts
         let mut status = None;
         if let Some(out) = stdout {
-            let mut lines = BufReader::new(out).lines();
+            let mut out = BufReader::new(out);
+            // Bytes, not `lines()`: a line that is not UTF-8 must not end the reading
+            // (it would leave the turn running and every later approval unread).
+            let mut buf = Vec::new();
             let mut drain_until: Option<tokio::time::Instant> = None;
             loop {
                 let next = tokio::select! {
-                    l = lines.next_line() => l,
+                    // Cancel safe: what was read stays in `buf` for the next call.
+                    n = out.read_until(b'\n', &mut buf) => n,
                     s = child.wait(), if status.is_none() => {
                         status = Some(s);
                         drain_until = Some(tokio::time::Instant::now() + DRAIN_AFTER_EXIT);
@@ -841,8 +975,22 @@ async fn spawn(
                     ), if drain_until.is_some() => break,
                 };
                 match next {
-                    Ok(Some(line)) => reader.line(&line).await,
-                    _ => break,
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let line = String::from_utf8_lossy(&buf);
+                        let line = line.trim_end_matches(['\n', '\r']);
+                        reader.line(line).await;
+                        buf.clear();
+                    }
+                    Err(e) => {
+                        // Its output cannot be read any more: nothing it says would
+                        // reach the session, so the process goes too.
+                        tracing::warn!(pid, "owned session stdout failed ({e}); ending it");
+                        if status.is_none() {
+                            terminate(pid).await;
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -852,8 +1000,13 @@ async fn spawn(
             Some(s) => s,
             None => child.wait().await,
         };
-        if let Some(drain) = stderr {
-            let _ = tokio::time::timeout(DRAIN_AFTER_EXIT, drain).await;
+        if let Some(mut drain) = stderr
+            && tokio::time::timeout(DRAIN_AFTER_EXIT, &mut drain)
+                .await
+                .is_err()
+        {
+            // A descendant still holds stderr: stop reading it rather than leak the task.
+            drain.abort();
         }
         let err = stderr_tail
             .lock()
@@ -864,20 +1017,32 @@ async fn spawn(
             return;
         };
         // A process replaced by a newer one (another model, a restart) says nothing
-        // about the session any more: leave its live state, approvals and errors alone.
+        // about the session any more: leave its live state and errors alone, and take
+        // back only the approvals it asked itself.
         let superseded = OWNED
             .lock()
             .await
             .get(&key(provider, &id))
             .is_some_and(|r| r.pid != pid);
         if superseded {
+            for a in reader.asks.values() {
+                crate::approvals::close_owned(a);
+            }
             registry::exited(&key(provider, &id), pid, None);
             return;
         }
+        // Ended in the middle of a turn: say so even when it printed nothing.
+        let in_turn = reader.in_turn.busy();
         live::ended(provider, &id);
         crate::approvals::clear_owned(provider_name(provider), Some(&id));
         forget(provider, &id, pid).await;
         let failed = status.as_ref().is_ok_and(|s| !s.success());
+        let err = match &status {
+            Ok(s) if failed && err.is_empty() && in_turn => {
+                format!("{} exited unexpectedly ({s})", cli_name(cli))
+            }
+            _ => err,
+        };
         registry::exited(
             &key(provider, &id),
             pid,
@@ -889,7 +1054,7 @@ async fn spawn(
                 g.pids.remove(&key(provider, &id));
             }
             let cancelled = g.cancelled.remove(&key(provider, &id)).unwrap_or(false);
-            if !cancelled && status.is_ok_and(|s| !s.success()) && !err.is_empty() {
+            if !cancelled && failed && !err.is_empty() {
                 g.last_error
                     .insert(key(provider, &id), err.chars().take(400).collect());
             }
@@ -919,6 +1084,11 @@ struct Reader {
 impl Reader {
     async fn line(&mut self, line: &str) {
         let (cli, provider) = (self.cli, self.provider);
+        // A process replaced by a newer one (or let go) must not move the session's
+        // state, open approvals in it or stop it.
+        if self.in_turn.retired() {
+            return;
+        }
         // Output counts as use: the idle sweep never lets go of a process at work.
         self.in_turn.touch();
         if cli == Cli::Claude
@@ -985,7 +1155,20 @@ impl Reader {
         let provider = self.provider;
         match control_of(v) {
             Some(Control::Ask(ask)) => {
-                let approval = list_ask(id, self.pid, &ask, self.cwd.as_deref());
+                // Asks answered in SeeAgents are gone from the list; forget them here too.
+                let open: HashSet<String> =
+                    crate::approvals::owned_for(provider_name(provider), id)
+                        .into_iter()
+                        .map(|a| a.id)
+                        .collect();
+                self.asks.retain(|_, a| open.contains(a));
+                let approval = list_ask(
+                    id,
+                    self.pid,
+                    &ask,
+                    self.cwd.as_deref(),
+                    self.in_turn.clone(),
+                );
                 self.asks.insert(ask.request_id, approval);
                 return true;
             }
@@ -1038,6 +1221,13 @@ impl Reader {
             set_error(provider, id, SIGN_IN_FAILED);
         }
         false
+    }
+}
+
+fn cli_name(cli: Cli) -> &'static str {
+    match cli {
+        Cli::Claude => "claude",
+        Cli::Agy => "agy",
     }
 }
 
@@ -1219,7 +1409,7 @@ fn permission_reply_line(
 }
 
 /// List a Claude ask; its answer goes back to process `pid` of session `id`.
-fn list_ask(id: &str, pid: u32, ask: &ToolAsk, cwd: Option<&str>) -> String {
+fn list_ask(id: &str, pid: u32, ask: &ToolAsk, cwd: Option<&str>, turns: Arc<Turns>) -> String {
     let k = key(ProviderKind::Claude, id);
     let held = ToolAsk {
         request_id: ask.request_id.clone(),
@@ -1238,6 +1428,10 @@ fn list_ask(id: &str, pid: u32, ask: &ToolAsk, cwd: Option<&str>) -> String {
             cwd,
         },
         Box::new(move |reply| {
+            // The process that asked is no longer the session's: the answer cannot reach it.
+            if turns.retired() {
+                return false;
+            }
             let line = permission_reply_line(&held.request_id, &held, &reply);
             tokio::spawn(write_to(k, pid, line));
             true
@@ -1248,18 +1442,21 @@ fn list_ask(id: &str, pid: u32, ask: &ToolAsk, cwd: Option<&str>) -> String {
 /// Write a line to the stdin of process `pid` holding session `k` (if it still does).
 /// A process that cannot take it any more is let go: the next message starts another.
 async fn write_to(k: String, pid: u32, line: String) {
-    let mut owned = OWNED.lock().await;
-    let Some(run) = owned.get_mut(&k).filter(|r| r.pid == pid) else {
+    let Some((stdin, in_turn)) = OWNED
+        .lock()
+        .await
+        .get(&k)
+        .filter(|r| r.pid == pid)
+        .map(|r| (r.stdin.clone(), r.in_turn.clone()))
+    else {
         return;
     };
-    if let Err(e) = write_line(&mut run.stdin, &line).await {
+    if let Err(e) = write_held(&stdin, &line, WRITE_TIMEOUT).await {
         tracing::warn!(key = %k, "owned session stdin failed ({e}); letting it go");
-        if let Some(old) = owned.remove(&k) {
-            terminate(old.pid).await;
-        }
+        let_go(&k, pid).await;
         return;
     }
-    run.last_used = Instant::now();
+    in_turn.used();
 }
 
 /// Whether a stream-json process holds this session now.
@@ -1285,7 +1482,7 @@ fn idle(k: &str, run: &Owned) -> bool {
     let asking = k
         .split_once(':')
         .is_some_and(|(p, id)| crate::approvals::waiting(p, id));
-    !run.in_turn.busy() && !busy && !asking
+    !run.in_turn.active() && !busy && !asking
 }
 
 /// Claude sessions held now and idle (no turn, nothing asked), with how long.
@@ -1300,35 +1497,53 @@ pub(super) async fn idle_sessions() -> Vec<(String, Duration)> {
 }
 
 /// Ask a held Claude session to summarise itself (`/compact`). It runs as a turn;
-/// `last_used` is left alone so the idle clock keeps counting.
-pub(super) async fn compact(id: &str, auto: bool) -> Result<(), String> {
+/// the time of the last message is left alone so the idle clock keeps counting.
+/// `idle_for`: only when nothing was written or read for that long (the idle sweep,
+/// which looked at the session a moment ago).
+pub(super) async fn compact(
+    id: &str,
+    auto: bool,
+    idle_for: Option<Duration>,
+) -> Result<(), String> {
     let provider = ProviderKind::Claude;
     let k = key(provider, id);
-    let mut owned = OWNED.lock().await;
-    let run = owned
-        .get_mut(&k)
-        .ok_or("SeeAgents is not running this session")?;
-    if !idle(&k, run) {
-        return Err("the session is busy".into());
-    }
     let uuid = new_uuid();
-    if let Err(e) = write_line(&mut run.stdin, &Cli::Claude.user_line("/compact", &uuid)).await {
-        if let Some(old) = owned.remove(&k) {
-            terminate(old.pid).await;
+    let (stdin, in_turn, pid) = {
+        let owned = OWNED.lock().await;
+        let run = owned
+            .get(&k)
+            .ok_or("SeeAgents is not running this session")?;
+        if !idle(&k, run) || idle_for.is_some_and(|d| run.last_active().elapsed() < d) {
+            return Err("the session is busy".into());
         }
-        return Err(format!("could not reach the session: {e}"));
-    }
-    run.in_turn.start(uuid);
+        // Counted before it is written, under the lock: a send meanwhile sees it.
+        run.in_turn.start(uuid.clone());
+        (run.stdin.clone(), run.in_turn.clone(), run.pid)
+    };
     set_busy(provider, id, true);
     live::compacting(provider, id, auto);
+    if let Err(e) = write_held(
+        &stdin,
+        &Cli::Claude.user_line("/compact", &uuid),
+        WRITE_TIMEOUT,
+    )
+    .await
+    {
+        in_turn.with(|t| t.unsend(&uuid));
+        let_go(&k, pid).await;
+        return Err(format!("could not reach the session: {e}"));
+    }
     Ok(())
 }
 
 /// Let go of one session: closing its stdin ends the process (its reader then
-/// records the exit).
+/// records the exit). Its record stops counting against the cap at once: the
+/// caller (`make_room`) looks again while it holds the map its reader waits for.
 pub(super) fn release(owned: &mut HashMap<String, Owned>, k: &str) {
-    if owned.get(k).is_some_and(|run| idle(k, run)) {
-        owned.remove(k);
+    if owned.get(k).is_some_and(|run| idle(k, run))
+        && let Some(run) = owned.remove(k)
+    {
+        registry::exited(k, run.pid, None);
     }
 }
 
@@ -1383,37 +1598,44 @@ pub async fn stop(provider: ProviderKind, id: &str) -> bool {
         return false;
     };
     let k = key(provider, id);
-    let mut owned = OWNED.lock().await;
-    let Some(run) = owned.get_mut(&k) else {
+    let Some((stdin, in_turn, pid)) = OWNED
+        .lock()
+        .await
+        .get(&k)
+        .map(|r| (r.stdin.clone(), r.in_turn.clone(), r.pid))
+    else {
         return false;
     };
+    let cancelled = || {
+        if let Ok(mut g) = run_tracker().lock() {
+            g.cancelled.insert(k.clone(), true);
+            g.running.insert(k.clone(), false);
+        }
+    };
     if cli == Cli::Claude {
-        let in_turn = run.in_turn.clone();
         let asking = crate::approvals::waiting(provider_name(provider), id);
-        if !in_turn.busy() && !asking {
-            // Nothing runs: an interrupt would do nothing, and its timer could end an
-            // idle process.
+        if !in_turn.active() && !asking {
+            // Nothing runs: an interrupt would do nothing.
             set_busy(provider, id, false);
             live::ended(provider, id);
             return true;
         }
         let (req, line) = interrupt_line(in_turn.with(|t| t.cancel_queued));
-        if write_line(&mut run.stdin, &line).await.is_ok() {
-            if let Ok(mut g) = run_tracker().lock() {
-                g.cancelled.insert(k.clone(), true);
-                g.running.insert(k.clone(), false);
-            }
+        // Known before it is written: its receipt can come back at once, and the
+        // interrupted turn's error result must find the stop already recorded.
+        in_turn.with(|t| t.interrupted(&req));
+        cancelled();
+        let (epoch, settled) = (in_turn.epoch(), in_turn.settled());
+        if write_held(&stdin, &line, STOP_WRITE_TIMEOUT).await.is_ok() {
             registry::set_busy(&k, false);
-            in_turn.with(|t| t.interrupted(&req));
             // Nothing asked in the turn can be answered after it.
             crate::approvals::clear_owned(provider_name(provider), Some(id));
-            let (pid, epoch) = (run.pid, in_turn.epoch());
             let id = id.to_owned();
-            // The process ends only if the turn is still running and no message was
-            // sent after the stop.
+            // The process ends only if the stopped turn is still running: it did not
+            // go idle since, and no message was sent after the stop.
             tokio::spawn(async move {
                 tokio::time::sleep(INTERRUPT_GRACE).await;
-                if in_turn.busy() && in_turn.epoch() == epoch {
+                if in_turn.busy() && in_turn.epoch() == epoch && in_turn.settled() == settled {
                     terminate(pid).await;
                 } else if let Ok(mut g) = run_tracker().lock() {
                     // The turn ended by the interrupt: the next turn's errors count again.
@@ -1422,12 +1644,11 @@ pub async fn stop(provider: ProviderKind, id: &str) -> bool {
             });
             return true;
         }
+        in_turn.with(|t| t.interrupts.remove(&req));
     }
-    if let Ok(mut g) = run_tracker().lock() {
-        g.cancelled.insert(k.clone(), true);
-        g.running.insert(k.clone(), false);
-    }
-    if let Some(run) = owned.remove(&k) {
+    cancelled();
+    let old = OWNED.lock().await.remove(&k);
+    if let Some(run) = old {
         terminate(run.pid).await;
     }
     true
@@ -1436,12 +1657,20 @@ pub async fn stop(provider: ProviderKind, id: &str) -> bool {
 /// App shutdown: interrupt running Claude turns and close every stdin, so each CLI
 /// ends on its own. Returns the pids to wait for.
 pub(super) async fn close_all() -> Vec<u32> {
-    let runs: Vec<(String, Owned)> = OWNED.lock().await.drain().collect();
+    let runs: Vec<(String, Owned)> = {
+        let mut owned = OWNED.lock().await;
+        let keys: Vec<String> = owned
+            .keys()
+            .filter(|k| !process_tests::kept(k))
+            .cloned()
+            .collect();
+        keys.iter().filter_map(|k| owned.remove_entry(k)).collect()
+    };
     let mut pids = Vec::new();
-    for (k, mut run) in runs {
+    for (k, run) in runs {
         if k.starts_with("claude:") && run.in_turn.busy() {
             let (_, line) = interrupt_line(run.in_turn.with(|t| t.cancel_queued));
-            let _ = write_line(&mut run.stdin, &line).await;
+            let _ = write_held(&run.stdin, &line, Duration::from_millis(500)).await;
         }
         pids.push(run.pid);
     }
@@ -1455,6 +1684,17 @@ pub(super) async fn close_all() -> Vec<u32> {
         }
     }
     pids
+}
+
+#[cfg(all(test, unix))]
+mod process_tests;
+
+/// Outside the fake-process tests nothing is kept from `close_all`.
+#[cfg(not(all(test, unix)))]
+mod process_tests {
+    pub(super) fn kept(_: &str) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -1819,6 +2059,40 @@ mod tests {
         let mut t = TurnState::new("A".into());
         assert!(t.answer("x", true, &json!({"cancelled":["A"]})).is_empty());
         assert!(t.busy());
+    }
+
+    #[test]
+    fn a_late_idle_leaves_a_new_message_to_stop() {
+        let mut t = TurnState::new("A".into());
+        t.state("running");
+        t.sent("B".into());
+        // A's idle, read after B was written.
+        t.state("idle");
+        assert!(!t.busy());
+        assert!(t.active(), "a stop must still interrupt B");
+        t.state("running");
+        t.result(&["B".into()]);
+        t.state("idle");
+        assert!(!t.active());
+        // A failed write takes its message back.
+        t.sent("C".into());
+        t.unsend("C");
+        assert!(!t.unconfirmed() && t.pending.is_empty());
+    }
+
+    #[test]
+    fn every_return_to_idle_is_counted() {
+        let mut t = TurnState::new("A".into());
+        t.result(&[]);
+        assert_eq!(t.settled, 1);
+        t.state("running");
+        t.state("idle");
+        assert_eq!(t.settled, 2);
+        // Still busy after a result: nothing settled.
+        t.state("running");
+        t.sent("B".into());
+        t.result(&["B".into()]);
+        assert_eq!(t.settled, 2);
     }
 
     #[test]

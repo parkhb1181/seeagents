@@ -71,7 +71,7 @@ raise SystemExit(17)
     let approval = live.borrow().approvals[0].id.clone();
     assert!(holds(&id).await);
     assert!(live.borrow().running);
-    assert!(lock(run_tracker()).pids.contains_key(&k));
+    let pid = lock(run_tracker()).pids[&k];
     let turns = OWNED.lock().await[&k].turns.clone();
     assert_eq!(turns.load(Ordering::SeqCst), 1);
 
@@ -81,7 +81,8 @@ raise SystemExit(17)
     assert!(!holds(&id).await);
     let record = registry::get(&k).unwrap();
     assert!(!record.state.live());
-    assert!(record.pid.is_none() && record.pgid.is_none());
+    // The group stays recorded: what the process started may outlive it.
+    assert_eq!((record.pid, record.pgid), (None, Some(pid)));
     let running = lock(run_tracker()).running.get(&k).copied();
     assert_eq!(running, Some(false));
     assert!(live.borrow().done && !live.borrow().running);

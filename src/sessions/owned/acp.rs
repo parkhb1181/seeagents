@@ -1754,7 +1754,8 @@ fn quiet_for(run: &Session) -> Duration {
 }
 
 /// Let go of one conversation (the cap): its process is ended, its reader records
-/// the exit.
+/// the exit. It stops counting against the cap at once, so `make_room`'s second
+/// look sees the room it made.
 pub(super) async fn release(k: &str) {
     let mut owned = OWNED.lock().await;
     let id = k.trim_start_matches("antigravity:");
@@ -1762,6 +1763,7 @@ pub(super) async fn release(k: &str) {
         && let Some(run) = owned.remove(k)
     {
         terminate(run.pid).await;
+        registry::ending(k, run.pid);
     }
 }
 

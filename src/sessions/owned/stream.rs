@@ -1537,13 +1537,14 @@ pub(super) async fn compact(
 }
 
 /// Let go of one session: closing its stdin ends the process (its reader then
-/// records the exit). Its record stops counting against the cap at once: the
-/// caller (`make_room`) looks again while it holds the map its reader waits for.
+/// records the exit). Its record stops counting against the cap at once (the
+/// caller, `make_room`, looks again while it holds the map its reader waits for),
+/// and keeps the process's identity until that exit, like the Codex server's.
 pub(super) fn release(owned: &mut HashMap<String, Owned>, k: &str) {
     if owned.get(k).is_some_and(|run| idle(k, run))
         && let Some(run) = owned.remove(k)
     {
-        registry::exited(k, run.pid, None);
+        registry::ending(k, run.pid);
     }
 }
 
@@ -1657,15 +1658,7 @@ pub async fn stop(provider: ProviderKind, id: &str) -> bool {
 /// App shutdown: interrupt running Claude turns and close every stdin, so each CLI
 /// ends on its own. Returns the pids to wait for.
 pub(super) async fn close_all() -> Vec<u32> {
-    let runs: Vec<(String, Owned)> = {
-        let mut owned = OWNED.lock().await;
-        let keys: Vec<String> = owned
-            .keys()
-            .filter(|k| !process_tests::kept(k))
-            .cloned()
-            .collect();
-        keys.iter().filter_map(|k| owned.remove_entry(k)).collect()
-    };
+    let runs: Vec<(String, Owned)> = OWNED.lock().await.drain().collect();
     let mut pids = Vec::new();
     for (k, run) in runs {
         if k.starts_with("claude:") && run.in_turn.busy() {
@@ -1688,14 +1681,6 @@ pub(super) async fn close_all() -> Vec<u32> {
 
 #[cfg(all(test, unix))]
 mod process_tests;
-
-/// Outside the fake-process tests nothing is kept from `close_all`.
-#[cfg(not(all(test, unix)))]
-mod process_tests {
-    pub(super) fn kept(_: &str) -> bool {
-        false
-    }
-}
 
 #[cfg(test)]
 mod tests {

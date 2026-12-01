@@ -14,30 +14,15 @@ mod robustness;
 struct FakeClaude {
     dir: PathBuf,
     id: String,
-    /// Held while the process may run (see `SLOTS`).
-    slot: std::sync::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    /// Held while the process may run (see `owned::test_gate`).
+    slot: std::sync::Mutex<Option<crate::sessions::owned::test_gate::Slot>>,
 }
-
-/// Sessions of these tests: the server tests' shutdown (`close_all`) running in the
-/// same binary leaves them alone.
-static KEPT: LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-    LazyLock::new(Default::default);
-
-pub(super) fn kept(k: &str) -> bool {
-    KEPT.lock().unwrap().contains(k)
-}
-
-/// Fake processes at once across these tests: they share the global owned-session
-/// cap (`sessions.ownedMax`) with each other and with the replacements they start.
-static SLOTS: LazyLock<Arc<tokio::sync::Semaphore>> =
-    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(3)));
 
 impl FakeClaude {
     fn new(script: &str) -> Self {
         // No server or on-disk process registry is needed for these sessions.
         registry::mark_reconciled();
         let id = new_uuid();
-        KEPT.lock().unwrap().insert(key(ProviderKind::Claude, &id));
         let dir = std::env::temp_dir().join(format!("seeagents-stream-{id}"));
         fs::create_dir(&dir).unwrap();
         let bin = dir.join("claude");
@@ -55,8 +40,8 @@ impl FakeClaude {
     }
 
     async fn start(&self, prompt: &str) {
-        let permit = SLOTS.clone().acquire_owned().await.unwrap();
-        *self.slot.lock().unwrap() = Some(permit);
+        let slot = crate::sessions::owned::test_gate::slot().await;
+        *self.slot.lock().unwrap() = Some(slot);
         start_claude(
             &self.dir.join("claude"),
             &self.dir,
@@ -106,12 +91,10 @@ impl Drop for FakeClaude {
     fn drop(&mut self) {
         // Also release a child waiting for another frame if an assertion failed.
         let k = key(ProviderKind::Claude, &self.id);
-        // The run tracker, not the registry: a server test's shutdown clears that.
         let pid = run_tracker().lock().unwrap().pids.get(&k).copied();
         if let Some(pid) = pid {
             registry::signal(pid, true, "KILL");
         }
-        KEPT.lock().unwrap().remove(&k);
         let _ = fs::remove_dir_all(&self.dir);
     }
 }

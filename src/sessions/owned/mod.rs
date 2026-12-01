@@ -28,10 +28,8 @@ use std::time::{Duration, Instant};
 /// Set while `stop_all` runs: no owned process is spawned meanwhile.
 static CLOSING: AtomicBool = AtomicBool::new(false);
 
-/// Tests that drive an owned process take it, and so does `stop_all` (other tests
-/// start and shut down servers in the same process), so neither cuts off the other.
 #[cfg(test)]
-pub(crate) static TEST_PROCESSES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) mod test_gate;
 
 /// Run-tracker key of a session, the same one `send_prompt_to_session` uses.
 fn key(provider: ProviderKind, id: &str) -> String {
@@ -196,8 +194,10 @@ pub async fn sweep() {
 /// one still running (or not reached before the caller gave up) is left in the
 /// journal for the next run to end.
 pub async fn stop_all() {
+    // Server tests shut down in the same binary as the fake-process tests: this
+    // waits until none of those holds a process, and keeps them out meanwhile.
     #[cfg(test)]
-    let _serial = TEST_PROCESSES.lock().await;
+    let _gate = test_gate::closing().await;
     // Open again once this is done (or given up on): a server started later in
     // the same process may spawn.
     struct Closing;

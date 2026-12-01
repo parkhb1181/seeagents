@@ -24,6 +24,9 @@ export const DEFAULT_SETTINGS: Settings = {
     boardHours: 24,
     processProbe: true,
     restoreLayout: true,
+    autoCompact: true,
+    compactIdleMinutes: 54,
+    compactMinTokens: 200000,
   },
   layout: { view: 'split', panes: [], focus: 0, sidebarOpen: true },
   notifications: {

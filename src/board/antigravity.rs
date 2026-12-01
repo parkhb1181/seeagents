@@ -669,6 +669,7 @@ pub(super) fn board_sessions(
             tool_calls: scan.tool_calls,
             tokens,
             own_tokens: tokens,
+            context: None,
             subagents: Vec::new(),
             subagent_counts,
             orphan_subagent: false,

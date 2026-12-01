@@ -78,6 +78,8 @@ export interface BoardSession {
   tool_calls: number;
   tokens: TokenUsage;
   own_tokens: TokenUsage;
+  /** How full the context window is now (latest request), when the log says. */
+  context?: { used: number; window: number } | null;
   subagents: SubagentSummary[];
   subagent_counts: StatusCounts;
   orphan_subagent: boolean;
@@ -175,6 +177,9 @@ export interface Settings {
     doneHideMinutes: number;
     boardHours: number;
     processProbe: boolean;
+    autoCompact?: boolean;
+    compactIdleMinutes?: number;
+    compactMinTokens?: number;
     restoreLayout: boolean;
   };
   layout: LayoutState;

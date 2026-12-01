@@ -761,5 +761,23 @@
     "paste": "Paste an image",
     "rowMenu": "Row menu",
     "rename": "Rename"
+  },
+  "ctx": {
+    "title": "Context",
+    "ring": "Context {pct}% · {used} / {size}",
+    "used": "{used} / {size} tokens",
+    "help": "How full the model's context window is for this conversation. Summarising shortens the history so the next message costs fewer tokens.",
+    "auto": "Summarised automatically after {minutes} idle minutes once it is over {tokens}.",
+    "autoOff": "Automatic summaries are off.",
+    "compactNow": "Summarise now",
+    "compacting": "Summarising the conversation…",
+    "started": "Summary started.",
+    "done": "Conversation summarised{sizes}",
+    "doneAuto": "Summarised automatically while idle{sizes}",
+    "notOwned": "Only sessions SeeAgents runs itself can be summarised.",
+    "setAuto": "Summarise idle conversations",
+    "setAutoDesc": "Claude and Codex sessions SeeAgents runs, once idle a while with a big context · not Antigravity",
+    "setMinutes": "Idle minutes before summarising",
+    "setTokens": "Smallest context to summarise (tokens, at least 100000)"
   }
 }

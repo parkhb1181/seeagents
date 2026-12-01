@@ -16,6 +16,10 @@ export interface LiveSnapshot {
   segment: number;
   /** Approvals and questions the session waits on (owned sessions). */
   approvals?: Approval[];
+  /** The conversation is being summarised now. */
+  compacting?: boolean;
+  /** The last summary (`at` 0: asked, not done yet). */
+  compacted?: { at: number; auto: boolean; before: number | null; after: number | null } | null;
 }
 
 export type PendingState = 'sending' | 'sent' | 'failed';

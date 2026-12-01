@@ -37,9 +37,24 @@ pub struct Snapshot {
     pub segment: u64,
     /// Approvals and questions this session waits on, answered in SeeAgents.
     pub approvals: Vec<crate::approvals::Approval>,
+    /// The conversation is being summarised (compacted) now.
+    pub compacting: bool,
+    /// The last summary SeeAgents saw finish.
+    pub compacted: Option<Compacted>,
     /// Which provider message `text` belongs to (Codex item, Antigravity step).
     #[serde(skip)]
     seg_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Compacted {
+    /// Unix milliseconds.
+    pub at: i64,
+    /// SeeAgents started it on its own (idle), not the user.
+    pub auto: bool,
+    /// Context tokens before and after, when the agent says.
+    pub before: Option<u64>,
+    pub after: Option<u64>,
 }
 
 /// One live change read from an agent's output.
@@ -53,6 +68,11 @@ pub enum Ev {
     Replace { seg: Option<String>, text: String },
     /// The turn ended.
     End,
+    /// The conversation was summarised.
+    Compacted {
+        before: Option<u64>,
+        after: Option<u64>,
+    },
 }
 
 impl Snapshot {
@@ -70,6 +90,17 @@ impl Snapshot {
             Ev::End => {
                 self.running = false;
                 self.done = true;
+                self.compacting = false;
+            }
+            Ev::Compacted { before, after } => {
+                let auto = self.compacted.as_ref().is_some_and(|c| c.at == 0 && c.auto);
+                self.compacting = false;
+                self.compacted = Some(Compacted {
+                    at: chrono::Utc::now().timestamp_millis(),
+                    auto,
+                    before,
+                    after,
+                });
             }
         }
         self.version += 1;
@@ -134,9 +165,27 @@ pub fn set_approvals(k: &str, list: Vec<crate::approvals::Approval>) {
     });
 }
 
+/// SeeAgents asked the session to summarise itself (`auto`: on its own, idle).
+pub fn compacting(provider: ProviderKind, id: &str, auto: bool) {
+    with(provider, id, |s| {
+        s.compacting = true;
+        s.running = true;
+        s.done = false;
+        // Remembers who asked until the summary arrives (`at` 0 = still pending).
+        s.compacted = Some(Compacted {
+            at: 0,
+            auto,
+            before: None,
+            after: None,
+        });
+        s.version += 1;
+    });
+}
+
 /// SeeAgents wrote `prompt` to the session.
 pub fn sent(provider: ProviderKind, id: &str, prompt: &str) {
     let at = chrono::Utc::now().timestamp_millis();
+    super::compact::forget(&key(provider, id));
     with(provider, id, |s| s.sent(prompt, at));
 }
 
@@ -160,7 +209,7 @@ pub fn subscribe(provider: ProviderKind, id: &str) -> watch::Receiver<Snapshot> 
     // Let go of quiet sessions nobody watches, so the map stays small.
     map.retain(|_, tx| {
         let s = tx.borrow();
-        tx.receiver_count() > 0 || s.running || !s.approvals.is_empty()
+        tx.receiver_count() > 0 || s.running || !s.approvals.is_empty() || s.compacted.is_some()
     });
     map.entry(key(provider, id))
         .or_insert_with(|| watch::channel(Snapshot::default()).0)
@@ -191,6 +240,14 @@ pub fn claude_event(v: &Value) -> Option<Ev> {
                 }
                 _ => None,
             }
+        }
+        "system" if v.get("subtype").and_then(Value::as_str) == Some("compact_boundary") => {
+            let m = v.get("compact_metadata");
+            let n = |k: &str| m.and_then(|m| m.get(k)).and_then(Value::as_u64);
+            Some(Ev::Compacted {
+                before: n("pre_tokens"),
+                after: n("post_tokens"),
+            })
         }
         "result" => Some(Ev::End),
         _ => None,
@@ -227,6 +284,12 @@ pub fn agy_event(v: &Value) -> Option<Ev> {
 /// Codex app-server notification: `item/agentMessage/delta` (the thread comes from
 /// `thread_of`; turn ends are handled with the busy flag).
 pub fn codex_event(method: &str, params: &Value) -> Option<Ev> {
+    if method == "thread/compacted" {
+        return Some(Ev::Compacted {
+            before: None,
+            after: None,
+        });
+    }
     if method != "item/agentMessage/delta" {
         return None;
     }
@@ -396,5 +459,32 @@ mod tests {
         assert_eq!(s.text, "yo");
         ended(ProviderKind::Claude, id);
         assert!(rx.borrow().done);
+    }
+
+    #[test]
+    fn compaction_note() {
+        let v = json!({"type":"system","subtype":"compact_boundary",
+            "compact_metadata":{"trigger":"manual","pre_tokens":38333,"post_tokens":18475}});
+        let mut s = Snapshot {
+            compacting: true,
+            compacted: Some(Compacted {
+                at: 0,
+                auto: true,
+                before: None,
+                after: None,
+            }),
+            ..Snapshot::default()
+        };
+        s.apply(claude_event(&v).unwrap());
+        let c = s.compacted.clone().unwrap();
+        assert!(!s.compacting && c.auto && c.at > 0);
+        assert_eq!((c.before, c.after), (Some(38333), Some(18475)));
+        assert_eq!(
+            codex_event("thread/compacted", &json!({"threadId":"t"})),
+            Some(Ev::Compacted {
+                before: None,
+                after: None
+            })
+        );
     }
 }

@@ -14,6 +14,7 @@
 
 pub mod acp;
 pub mod codex;
+pub mod compact;
 pub mod live;
 pub mod registry;
 pub mod stream;
@@ -139,6 +140,8 @@ pub async fn sweep() {
         .owned_idle_minutes
         .max(1);
     let limit = Duration::from_secs(u64::from(minutes) * 60);
+    // Summarise big idle conversations before any is let go.
+    compact::sweep().await;
     stream::sweep(limit).await;
     acp::sweep(limit).await;
     codex::sweep(limit).await;

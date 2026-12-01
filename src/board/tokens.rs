@@ -156,15 +156,51 @@ pub fn codex_usage_from_record(record: &Value) -> Option<TokenUsage> {
     })
 }
 
+/// The context size in a Codex `token_count` event: the last request's input
+/// (cached included) and the model's window.
+pub fn codex_context_from_record(record: &Value) -> Option<ContextUse> {
+    let info = record.get("payload")?.get("info")?;
+    let used = info
+        .pointer("/last_token_usage/input_tokens")
+        .and_then(Value::as_u64)?;
+    let window = info
+        .get("model_context_window")
+        .and_then(Value::as_u64)
+        .filter(|w| *w > 0)?;
+    Some(ContextUse { used, window })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LogKind {
     Claude,
     Codex,
 }
 
+/// How full the conversation's context window is: the input of its latest model
+/// request (cached input included) against the model's window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ContextUse {
+    pub used: u64,
+    pub window: u64,
+}
+
+/// Claude's usual window; a request already past it means the 1M window.
+const CLAUDE_WINDOW: u64 = 200_000;
+const CLAUDE_WINDOW_1M: u64 = 1_000_000;
+
+fn claude_window(model: &str, used: u64) -> u64 {
+    if model.contains("[1m]") || used > CLAUDE_WINDOW {
+        CLAUDE_WINDOW_1M
+    } else {
+        CLAUDE_WINDOW
+    }
+}
+
 /// Whole-file facts that the bounded head/tail window cannot provide.
 #[derive(Debug, Clone, Default)]
 pub struct FileStats {
+    /// Latest context size (None right after a compaction, until the next request).
+    pub context: Option<ContextUse>,
     pub claude_usage: ClaudeUsage,
     pub codex_usage: Option<TokenUsage>,
     pub codex_requests: usize,
@@ -191,7 +227,11 @@ impl FileStats {
     fn add_line(&mut self, kind: LogKind, line: &[u8]) {
         // Cheap pre-filter: most lines (attachments, request blobs) are irrelevant and huge.
         let wanted: &[&[u8]] = match kind {
-            LogKind::Claude => &[b"\"type\":\"assistant\"", b"\"type\": \"assistant\""],
+            LogKind::Claude => &[
+                b"\"type\":\"assistant\"",
+                b"\"type\": \"assistant\"",
+                b"compact_boundary",
+            ],
             LogKind::Codex => &[b"token_count", b"function_call", b"custom_tool_call"],
         };
         let need_timestamp = self.first_timestamp.is_none();
@@ -214,10 +254,30 @@ impl FileStats {
         }
         match kind {
             LogKind::Claude => {
+                if record.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
+                    self.context = None;
+                    return;
+                }
                 if record.get("type").and_then(Value::as_str) != Some("assistant") {
                     return;
                 }
                 self.claude_usage.add_record(&record);
+                let sidechain = record.get("isSidechain").and_then(Value::as_bool) == Some(true);
+                if let Some(message) = record.get("message").filter(|_| !sidechain)
+                    && let Some(usage) = message.get("usage").filter(|u| u.is_object())
+                {
+                    let f = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    let used = f("input_tokens")
+                        + f("cache_creation_input_tokens")
+                        + f("cache_read_input_tokens");
+                    if used > 0 {
+                        let model = message.get("model").and_then(Value::as_str).unwrap_or("");
+                        self.context = Some(ContextUse {
+                            used,
+                            window: claude_window(model, used),
+                        });
+                    }
+                }
                 let blocks = record
                     .get("message")
                     .and_then(|m| m.get("content"))
@@ -234,6 +294,9 @@ impl FileStats {
             }
             LogKind::Codex => {
                 if let Some(usage) = codex_usage_from_record(&record) {
+                    if let Some(c) = codex_context_from_record(&record) {
+                        self.context = Some(c);
+                    }
                     self.codex_usage = Some(usage);
                     self.codex_requests += 1;
                     return;
@@ -566,5 +629,64 @@ mod tests {
             Some("2033-05-18T03:30:00Z")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_is_the_latest_request_and_resets_on_compaction() {
+        let mut st = FileStats::default();
+        let line = |v: Value| format!("{v}\n").into_bytes();
+        let text = json!({"type": "text", "text": "a"});
+        st.add_line(
+            LogKind::Claude,
+            &line(assistant(
+                "m1",
+                "r1",
+                usage(5, 9, 1000, 50000),
+                text.clone(),
+            )),
+        );
+        st.add_line(
+            LogKind::Claude,
+            &line(assistant(
+                "m2",
+                "r2",
+                usage(5, 9, 2000, 150000),
+                text.clone(),
+            )),
+        );
+        assert_eq!(
+            st.context,
+            Some(ContextUse {
+                used: 152005,
+                window: 200_000
+            })
+        );
+        st.add_line(
+            LogKind::Claude,
+            &line(json!({"type": "system", "subtype": "compact_boundary"})),
+        );
+        assert_eq!(st.context, None);
+        st.add_line(
+            LogKind::Claude,
+            &line(assistant("m3", "r3", usage(5, 9, 0, 250000), text)),
+        );
+        assert_eq!(st.context.map(|c| c.window), Some(1_000_000));
+    }
+
+    #[test]
+    fn codex_context_from_token_count() {
+        let mut st = FileStats::default();
+        let rec = json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
+            "total_token_usage": {"input_tokens": 900, "output_tokens": 10, "total_tokens": 910},
+            "last_token_usage": {"input_tokens": 120000, "output_tokens": 10},
+            "model_context_window": 258400}}});
+        st.add_line(LogKind::Codex, format!("{rec}\n").as_bytes());
+        assert_eq!(
+            st.context,
+            Some(ContextUse {
+                used: 120000,
+                window: 258400
+            })
+        );
     }
 }

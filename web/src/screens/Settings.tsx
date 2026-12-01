@@ -371,6 +371,15 @@ export function Settings() {
         { kind: 'select', label: t('set.boardHours'), desc: t('set.boardHoursDesc'), value: String(s.sessions.boardHours), options: [12, 24, 48, 72].map((h) => ({ value: String(h), label: t('set.hours', { n: h }) })), set: (v) => patch({ sessions: { boardHours: Number(v) } }) },
         { kind: 'toggle', label: t('set.probe'), desc: t('set.probeDesc'), value: s.sessions.processProbe, set: (v) => patch({ sessions: { processProbe: v } }) },
         { kind: 'toggle', label: t('set.restore'), desc: t('set.restoreDesc'), value: s.sessions.restoreLayout, set: (v) => patch({ sessions: { restoreLayout: v } }) },
+        { kind: 'toggle', label: t('ctx.setAuto'), desc: t('ctx.setAutoDesc'), value: s.sessions.autoCompact !== false, set: (v) => patch({ sessions: { autoCompact: v } }) },
+        { kind: 'select', label: t('ctx.setMinutes'), value: String(s.sessions.compactIdleMinutes ?? 54), options: minutes([30, 54, 90, 120]), set: (v) => patch({ sessions: { compactIdleMinutes: Number(v) } }) },
+        {
+          kind: 'select',
+          label: t('ctx.setTokens'),
+          value: String(s.sessions.compactMinTokens ?? 200000),
+          options: [100000, 150000, 200000, 300000, 500000].map((n) => ({ value: String(n), label: `${n / 1000}k` })),
+          set: (v) => patch({ sessions: { compactMinTokens: Number(v) } }),
+        },
       ],
     },
     notify: {

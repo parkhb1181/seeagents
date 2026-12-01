@@ -14,6 +14,7 @@ import { fmtDuration } from '../lib/format';
 import { folderOf, sessionKey } from '../lib/status';
 import { useSessionMeta } from '../state/app';
 import { QuotaRing } from './QuotaRing';
+import { ContextRing, fmtTokens } from './ContextRing';
 import { ModelCard } from './ModelCard';
 import type { Approval, BoardSession, ModelsResp, QuotaWindow, PaneRef, ShellResp, SlashCommand } from '../types';
 import { Menu, type MenuItem } from './Menu';
@@ -29,7 +30,7 @@ function MenuLabel({ text, keys }: { text: string; keys: string }) {
 }
 import { SubagentDock } from './Subagents';
 import { Transcript, useSessionEvents } from './Transcript';
-import { addPending, reconcilePending, type Pending } from '../lib/live';
+import { addPending, reconcilePending, type LiveSnapshot, type Pending } from '../lib/live';
 import { useLiveFeed, useLiveReply } from '../lib/useLive';
 import { RichText, StateCard, StatusDot } from './ui';
 import { copyText, recallStep, resumeCommand, sentHistory } from '../lib/actions';
@@ -239,6 +240,7 @@ function Composer({
   insert,
   history,
   asks,
+  live: liveSnap,
 }: {
   session: BoardSession;
   account: PaneAccount | null;
@@ -253,6 +255,8 @@ function Composer({
   history: string[];
   /** Approvals and questions of this owned session, answered right here. */
   asks: Approval[];
+  /** The owned session's live state (summary running or done). */
+  live?: LiveSnapshot | null;
 }) {
   const { t } = useT();
   const [text, setText] = useState('');
@@ -534,6 +538,15 @@ function Composer({
     });
   };
   const resume = resumeCommand(session.provider, session.id);
+  const compacting = Boolean(liveSnap?.compacting);
+  const canCompact = managed && session.provider !== 'antigravity';
+  const compactNow = () => {
+    setNotice(null);
+    api.compactSession(session.provider, session.id).then(
+      () => setNotice({ tone: 'ok', text: t('ctx.started') }),
+      (e: unknown) => setNotice({ tone: 'error', text: e instanceof Error ? e.message : String(e) }),
+    );
+  };
   const plusItems: MenuItem[] = [
     { key: 'attach', label: <MenuLabel text={t('composer.attach')} keys="I" />, shortcut: 'i', disabled: locked || images.length >= 6, onSelect: () => fileInput.current?.click() },
     { key: 'slash', label: <MenuLabel text={t('composer.plusCommands')} keys="/" />, shortcut: '/', disabled: locked, onSelect: () => prefill('/') },
@@ -541,6 +554,9 @@ function Composer({
     ...(list ? [{ key: 'model', label: <MenuLabel text={t('composer.plusModel')} keys="M" />, shortcut: 'm', onSelect: () => setCardOpen((n) => n + 1) }] : []),
     ...(session.provider === 'claude'
       ? [{ key: 'fork', label: <MenuLabel text={forkNext ? t('composer.forkOff') : t('composer.plusFork')} keys="B" />, shortcut: 'b', disabled: locked, onSelect: () => { setForkNext((v) => !v); input.current?.focus(); } }]
+      : []),
+    ...(canCompact
+      ? [{ key: 'compact', label: <MenuLabel text={t('ctx.compactNow')} keys="C" />, shortcut: 'c', disabled: compacting || session.status === 'running', onSelect: compactNow }]
       : []),
     { key: 'new', separator: true, label: <MenuLabel text={t('composer.new')} keys="N" />, shortcut: 'n', disabled: busy, onSelect: startNew },
     ...(resume && !onPhone
@@ -760,8 +776,28 @@ function Composer({
           />
         )}
         <span className="grow" />
+        {session.context && session.context.window > 0 && (
+          <ContextRing
+            used={session.context.used}
+            window={session.context.window}
+            compacting={compacting}
+            onCompact={canCompact ? compactNow : undefined}
+          />
+        )}
         {account && <QuotaRing account={account} />}
       </div>
+      {(compacting || (liveSnap?.compacted && liveSnap.compacted.at > 0)) && (
+        <p className="compact-note muted small" role="status">
+          {compacting
+            ? t('ctx.compacting')
+            : t(liveSnap?.compacted?.auto ? 'ctx.doneAuto' : 'ctx.done', {
+                sizes:
+                  liveSnap?.compacted?.before && liveSnap.compacted.after
+                    ? ` · ${fmtTokens(liveSnap.compacted.before)} → ${fmtTokens(liveSnap.compacted.after)}`
+                    : '',
+              })}
+        </p>
+      )}
       <p className={`composer-notice${notice?.tone === 'error' ? ' inline-error' : ''}`} role="status" aria-live="polite">
         {notice?.text}
       </p>
@@ -1080,7 +1116,7 @@ export function Pane({
           {showDock && session.subagents.length > 0 && (
             <SubagentDock provider={session.provider} sessionId={session.id} subs={session.subagents} />
           )}
-          <Composer session={session} account={account} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} history={userTexts} asks={asks} />
+          <Composer session={session} account={account} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} history={userTexts} asks={asks} live={snap} />
         </>
       ) : (
         <div className="pane-missing">

@@ -761,5 +761,23 @@
     "paste": "粘贴图片",
     "rowMenu": "行菜单",
     "rename": "重命名"
+  },
+  "ctx": {
+    "title": "上下文",
+    "ring": "上下文 {pct}% · {used} / {size}",
+    "used": "{used} / {size} 词元",
+    "help": "当前对话占用模型上下文窗口的比例。压缩会缩短历史，让下一条消息消耗更少词元。",
+    "auto": "空闲 {minutes} 分钟且超过 {tokens} 时自动压缩。",
+    "autoOff": "自动压缩已关闭。",
+    "compactNow": "立即压缩",
+    "compacting": "正在压缩对话…",
+    "started": "已开始压缩。",
+    "done": "已压缩对话{sizes}",
+    "doneAuto": "空闲时已自动压缩{sizes}",
+    "notOwned": "只有 SeeAgents 自己运行的会话可以压缩。",
+    "setAuto": "自动压缩空闲对话",
+    "setAutoDesc": "SeeAgents 运行的 Claude、Codex 会话空闲较久且上下文较大时 · 不含 Antigravity",
+    "setMinutes": "空闲多少分钟后压缩",
+    "setTokens": "压缩的最小上下文(词元，至少 100000)"
   }
 }

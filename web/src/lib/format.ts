@@ -140,13 +140,6 @@ export function modelName(
   return maskEmails(who && who !== base ? `${base} (${who})` : base, mask);
 }
 
-export function providerMark(provider: string): string {
-  if (provider === 'codex') return 'Cx';
-  if (provider === 'claude') return 'Cl';
-  if (provider === 'antigravity') return 'Ag';
-  return provider.slice(0, 2);
-}
-
 /** Enabled accounts ordered by the ranking of the advisor, unranked ones last. */
 export function rankedAccounts(accounts: PublicAccount[], recs: BurnRecommendation[]): PublicAccount[] {
   const rank = new Map(recs.map((r) => [r.account_id, r.rank]));

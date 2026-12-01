@@ -1,13 +1,13 @@
 import { memo, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
-import { BarChart3, ChevronRight, CornerDownLeft, Eye, EyeOff, Folder, Gauge, MoreHorizontal, PanelLeft, Pin, Rows2, Search, Settings as Gear } from 'lucide-react';
+import { BarChart3, ChevronRight, CornerDownLeft, Eye, EyeOff, Folder, Gauge, MoreHorizontal, PanelLeft, Pin, Rows2, Search, Settings as Gear, Zap } from 'lucide-react';
 import { useT } from '../i18n';
-import { fmtDuration, fmtPercent, maskEmails, modelName, quotaLevel, rankedAccounts, headlineWindow } from '../lib/format';
+import { dateFormat, fmtDuration, fmtPercent, fmtTime, maskEmails, quotaLevel, rankedAccounts, headlineWindow, secondsUntil, type Lang } from '../lib/format';
 import { displayTitle, sameTitle } from '../lib/title';
 import { expressionFor, folderOf, groupByProject, isUnseen, orderSubagents, providerOfModel, sessionKey } from '../lib/status';
 import { useData, useSessionMeta, useSettings } from '../state/app';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
-import type { BoardSession, PaneRef, SessionMeta, SubagentSummary } from '../types';
+import type { BoardSession, PaneRef, PublicAccount, SessionMeta, SubagentSummary } from '../types';
 import { prefetchSessionEvents } from './Transcript';
 import { PastSessions } from './History';
 import { SidebarNav, seedSearch, type LibraryView } from './LibraryNav';
@@ -41,14 +41,38 @@ function MenuLabel({ text, keys }: { text: string; keys: string }) {
   );
 }
 
-/** Bottom of the sidebar: 5-hour quota per account, then Accounts and Settings (like Claude's profile row). */
+/** Short reset time for the sidebar: the clock time within 20 hours, else a numeric date. */
+function footReset(iso: string | null | undefined, lang: Lang, clock: '24h' | '12h'): string {
+  const left = secondsUntil(iso);
+  if (left === null) return '';
+  if (left <= 20 * 3600) return fmtTime(iso, lang, clock);
+  return dateFormat(lang, { month: 'numeric', day: 'numeric' }).format(new Date(iso as string));
+}
+
+/** Short row name: the service is the mark, so the plan (or the account's own name) is enough;
+ *  the label tells two accounts with the same service and plan apart. */
+function footName(a: PublicAccount, all: PublicAccount[]): string {
+  const base = a.plan?.trim() || a.label?.trim() || a.provider_name;
+  const twins = all.filter((x) => x.enabled && x.provider === a.provider && (x.plan?.trim() || x.label?.trim() || x.provider_name) === base);
+  return twins.length > 1 && a.label?.trim() ? a.label.trim() : base;
+}
+
+/** Bottom of the sidebar: the headline limit per account, then Accounts and Settings (like Claude's profile row). */
 function SidebarFoot({ compact, usageOn, onUsage }: { compact: boolean; usageOn: boolean; onUsage: () => void }) {
-  const { t } = useT();
+  const { t, lang } = useT();
   const { dashboard } = useData();
   const { settings } = useSettings();
   const data = dashboard.data;
-  const accounts = data ? rankedAccounts(data.accounts, data.recommendations).slice(0, 3) : [];
+  const ranked = data ? rankedAccounts(data.accounts, data.recommendations) : [];
+  const accounts = ranked.slice(0, 3);
+  const more = ranked.length - accounts.length;
   const top = data?.recommendations[0]?.account_id;
+  // The lowest headline limit colours the rail's gauge when it runs low.
+  const lowest = ranked
+    .map((a) => headlineWindow(a.windows).win?.remaining_percent)
+    .filter((v): v is number => typeof v === 'number')
+    .sort((x, y) => x - y)[0];
+  const railLevel = quotaLevel(lowest);
   // The usage page lives here (not in the top menu): it belongs with the limits.
   const usage = (
     <button
@@ -65,7 +89,7 @@ function SidebarFoot({ compact, usageOn, onUsage }: { compact: boolean; usageOn:
   if (compact) {
     return (
       <div className="rail-foot">
-        <a href="#/accounts" className="icon-btn" aria-label={t('nav.accounts')} title={t('nav.accounts')}>
+        <a href="#/accounts" className={`icon-btn rail-gauge lv-${railLevel}`} aria-label={t('nav.accounts')} title={t('nav.accounts')}>
           <Gauge size={16} aria-hidden="true" />
         </a>
         {usage}
@@ -78,19 +102,39 @@ function SidebarFoot({ compact, usageOn, onUsage }: { compact: boolean; usageOn:
   return (
     <footer className="sidebar-foot">
       {accounts.length > 0 && (
-        <ul className="foot-quota" aria-label={t('top.quota5h')}>
+        <ul className="foot-quota" aria-label={t('nav.accounts')}>
           {accounts.map((a) => {
             const head = headlineWindow(a.windows);
-            const five = head.win?.remaining_percent ?? null;
-            const level = quotaLevel(five);
+            const pct = head.win?.remaining_percent ?? null;
+            const level = quotaLevel(pct);
+            const name = footName(a, data?.accounts ?? []);
+            const reset = footReset(head.win?.resets_at, lang, settings.clock);
+            const windowName = head.weekly ? t('acct.week') : t('acct.five');
+            const tip = [
+              maskEmails(`${a.provider_name} · ${a.label || name}${a.email ? ` (${a.email})` : ''}`, settings.privacy.mask),
+              `${windowName} ${fmtPercent(pct)}`,
+              reset && t('quota.resetsAt', { when: reset }),
+            ]
+              .filter(Boolean)
+              .join(' · ');
             return (
-              <li key={a.id} className={`lv-${level}${a.id === top ? ' foot-top' : ''}`}>
-                <span className="foot-name" title={maskEmails(a.email ?? a.label, settings.privacy.mask)}>{modelName(a, data?.accounts ?? [], settings.privacy.mask)}</span>
-                <span className="foot-track" aria-hidden="true">
-                  <span style={{ width: `${Math.max(0, Math.min(100, five ?? 0))}%` }} />
+              <li key={a.id} className={`lv-${level}${a.id === top ? ' foot-top' : ''}`} title={tip}>
+                <ProviderMark provider={a.provider} size={12} />
+                <span className="foot-name" aria-hidden="true">
+                  {a.id === top && <Zap size={10} aria-hidden="true" className="foot-zap" />}
+                  {maskEmails(name, settings.privacy.mask)}
                 </span>
-                <b>{fmtPercent(five)}</b>
-                {head.weekly && <span className="foot-weekly" title={t('quota.weeklyOnly')}>{t('quota.weekShort')}</span>}
+                <span className="foot-weekly" aria-hidden="true" title={head.weekly ? t('quota.weeklyOnly') : undefined}>
+                  {head.weekly ? t('quota.weekShort') : ''}
+                </span>
+                <span className="foot-track" aria-hidden="true">
+                  <span style={{ transform: `scaleX(${Math.max(0, Math.min(100, pct ?? 0)) / 100})` }} />
+                </span>
+                <b aria-hidden="true">{fmtPercent(pct)}</b>
+                <span className="foot-reset" aria-hidden="true">
+                  {reset}
+                </span>
+                <span className="sr-only">{tip}</span>
               </li>
             );
           })}
@@ -100,6 +144,7 @@ function SidebarFoot({ compact, usageOn, onUsage }: { compact: boolean; usageOn:
         <a href="#/accounts" className="foot-link">
           <Gauge size={15} aria-hidden="true" />
           <span>{t('nav.accounts')}</span>
+          {more > 0 && <span className="foot-more">+{more}</span>}
         </a>
         {usage}
         <a href="#/settings" className="icon-btn" aria-label={t('nav.settings')} title={t('nav.settings')}>

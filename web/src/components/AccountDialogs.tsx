@@ -1,15 +1,16 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { Check, ChevronRight, ExternalLink, Globe, Monitor, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
 import { accountName } from '../lib/format';
 import { useData, useSettings } from '../state/app';
 import type { OAuthSessionView, ProviderKind, PublicAccount } from '../types';
-import { Dialog, Switch } from './ui';
+import { Dialog, ProviderMark, Switch } from './ui';
 
 const PROVIDERS: { id: ProviderKind; name: string }[] = [
-  { id: 'codex', name: 'OpenAI Codex' },
-  { id: 'claude', name: 'Anthropic Claude' },
-  { id: 'antigravity', name: 'Google Antigravity' },
+  { id: 'codex', name: 'Codex' },
+  { id: 'claude', name: 'Claude' },
+  { id: 'antigravity', name: 'Antigravity' },
 ];
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -50,6 +51,7 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [manual, setManual] = useState({ provider: 'codex' as ProviderKind, label: '', plan: '' });
+  const [manualOpen, setManualOpen] = useState(false);
 
   // Poll the sign-in until the provider calls back (or the user pastes a code).
   useEffect(() => {
@@ -125,24 +127,30 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
 
   return (
     <Dialog title={t('add.title')} onClose={onClose}>
-      <section className="form-section">
-        <h3>{t('add.discoverTitle')}</h3>
-        <p className="muted">{t('add.discoverBody')}</p>
-        <button type="button" className="btn btn-primary" disabled={discover.busy} onClick={discover.run}>
-          {discover.busy ? t('common.loading') : t('onboard.detect')}
-        </button>
-        <p className={discover.result?.tone === 'error' ? 'inline-error' : 'muted'} role="status">
+      <section className="form-section add-section">
+        <div className="add-row">
+          <button type="button" className="btn btn-primary" disabled={discover.busy} onClick={discover.run}>
+            <Monitor size={15} aria-hidden="true" />
+            {discover.busy ? t('common.loading') : t('onboard.detect')}
+          </button>
+          <span className="muted small">{t('add.discoverBody')}</span>
+        </div>
+        <p className={discover.result?.tone === 'error' ? 'inline-error' : 'muted small'} role="status">
           {discover.result?.text}
         </p>
       </section>
 
-      <section className="form-section">
-        <h3>{t('add.oauthTitle')}</h3>
-        <p className="muted">{t('add.oauthBody')}</p>
+      <section className="form-section add-section">
+        <h3 className="add-h">
+          <Globe size={14} aria-hidden="true" />
+          {t('add.oauthTitle')}
+          <span className="muted small">{t('add.oauthBody')}</span>
+        </h3>
         {!oauth && (
           <div className="btn-row">
             {PROVIDERS.map((p) => (
               <button key={p.id} type="button" className="btn" disabled={busy} onClick={() => start(p.id)}>
+                <ProviderMark provider={p.id} size={14} />
                 {p.name}
               </button>
             ))}
@@ -153,6 +161,7 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
             <p>{t('add.oauthWaiting')}</p>
             <div className="btn-row">
               <button type="button" className="btn" onClick={() => api.openOAuthInBrowser(oauth.id).catch(() => {})}>
+                <ExternalLink size={14} aria-hidden="true" />
                 {t('add.oauthOpen')}
               </button>
               <button type="button" className="btn" onClick={() => setOauth(null)}>
@@ -173,8 +182,8 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
           </div>
         )}
         {oauth?.status === 'completed' && (
-          <p role="status">
-            <span aria-hidden="true">✓ </span>
+          <p role="status" className="add-done">
+            <Check size={14} aria-hidden="true" />
             {t('add.oauthDone')}
           </p>
         )}
@@ -188,32 +197,38 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
         )}
       </section>
 
-      <section className="form-section">
-        <h3>{t('add.manualTitle')}</h3>
-        <p className="muted">{t('add.manualBody')}</p>
-        <form className="grid-form" onSubmit={submitManual}>
-          <label>
-            <span>{t('add.provider')}</span>
-            <select value={manual.provider} onChange={(e) => setManual({ ...manual, provider: e.target.value as ProviderKind })}>
-              {PROVIDERS.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            <span>{t('add.label')}</span>
-            <input value={manual.label} onChange={(e) => setManual({ ...manual, label: e.target.value })} required />
-          </label>
-          <label>
-            <span>{t('add.plan')}</span>
-            <input value={manual.plan} onChange={(e) => setManual({ ...manual, plan: e.target.value })} />
-          </label>
-          <button type="submit" className="btn" disabled={busy || !manual.label.trim()}>
-            {t('add.manualSubmit')}
+      <section className="form-section add-section">
+        <h3 className="add-h">
+          <button type="button" className="add-fold" aria-expanded={manualOpen} aria-controls="add-manual" onClick={() => setManualOpen((v) => !v)}>
+            <ChevronRight size={14} aria-hidden="true" />
+            {t('add.manualTitle')}
           </button>
-        </form>
+        </h3>
+        {manualOpen && (
+          <form id="add-manual" className="grid-form" onSubmit={submitManual}>
+            <label>
+              <span>{t('add.provider')}</span>
+              <select value={manual.provider} onChange={(e) => setManual({ ...manual, provider: e.target.value as ProviderKind })}>
+                {PROVIDERS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              <span>{t('add.label')}</span>
+              <input value={manual.label} onChange={(e) => setManual({ ...manual, label: e.target.value })} required />
+            </label>
+            <label>
+              <span>{t('add.plan')}</span>
+              <input value={manual.plan} onChange={(e) => setManual({ ...manual, plan: e.target.value })} />
+            </label>
+            <button type="submit" className="btn" disabled={busy || !manual.label.trim()}>
+              {t('add.manualSubmit')}
+            </button>
+          </form>
+        )}
       </section>
       {error && (
         <p className="inline-error" role="alert">
@@ -289,6 +304,7 @@ export function EditAccountDialog({ account, onClose }: { account: PublicAccount
           ) : (
             <>
               <button type="button" className="btn btn-danger-quiet" onClick={() => setConfirming(true)}>
+                <Trash2 size={14} aria-hidden="true" />
                 {t('edit.remove')}
               </button>
               <span className="grow" />

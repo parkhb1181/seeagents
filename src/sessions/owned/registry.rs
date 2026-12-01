@@ -175,6 +175,11 @@ pub fn init(data_dir: &Path) -> Option<Journal> {
     previous
 }
 
+/// SeeAgents' data folder, once the server has set the registry up.
+pub fn data_dir() -> Option<PathBuf> {
+    PATH.get().and_then(|p| p.parent()).map(Path::to_path_buf)
+}
+
 fn persist(map: &BTreeMap<String, Record>) {
     let Some(path) = PATH.get() else { return };
     let me = std::process::id();

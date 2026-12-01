@@ -16,6 +16,55 @@ use std::{
 /// Most folders handed to one session.
 const MAX_DIRS: usize = 8;
 
+/// Folders handed to a session before, by id: a fork of a compacted conversation
+/// only copies what follows the summary, so its own log may name no folder at all.
+static REMEMBERED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<PathBuf>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(load()));
+const REMEMBER_FILE: &str = "session-dirs.json";
+const REMEMBER_MAX: usize = 200;
+
+fn remember_path() -> Option<PathBuf> {
+    super::owned::registry::data_dir().map(|d| d.join(REMEMBER_FILE))
+}
+
+fn load() -> HashMap<String, Vec<PathBuf>> {
+    remember_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Keep the folders given to session `id` (a fork's new id, or the session itself).
+pub fn remember(id: &str, dirs: &[PathBuf]) {
+    if dirs.is_empty() {
+        return;
+    }
+    let Ok(mut map) = REMEMBERED.lock() else {
+        return;
+    };
+    if map.get(id).is_some_and(|d| d == dirs) {
+        return;
+    }
+    if map.len() >= REMEMBER_MAX && !map.contains_key(id) {
+        let drop: Vec<String> = map.keys().take(map.len() / 4).cloned().collect();
+        for k in drop {
+            map.remove(&k);
+        }
+    }
+    map.insert(id.to_owned(), dirs.to_vec());
+    if let (Some(path), Ok(text)) = (remember_path(), serde_json::to_string(&*map)) {
+        let _ = crate::store::write_private(&path, text.as_bytes());
+    }
+}
+
+fn remembered(id: &str) -> Vec<PathBuf> {
+    REMEMBERED
+        .lock()
+        .ok()
+        .and_then(|m| m.get(id).cloned())
+        .unwrap_or_default()
+}
+
 /// `cwd` is a Claude app scratch workspace (or its scratchpad), not a project.
 pub fn is_scratch(cwd: &Path) -> bool {
     let s = cwd.to_string_lossy();
@@ -39,6 +88,20 @@ pub fn claude_extra_dirs(id: &str, cwd: Option<&Path>) -> Vec<PathBuf> {
     let Some(cwd) = cwd.filter(|c| is_scratch(c)) else {
         return Vec::new();
     };
+    let before = remembered(id);
+    let found = discover(id, cwd);
+    let mut all = before;
+    for d in found {
+        if !all.contains(&d) && all.len() < MAX_DIRS {
+            all.push(d);
+        }
+    }
+    all.retain(|d| d.is_dir());
+    all
+}
+
+/// Project roots named in session `id`'s own tool calls, most used first.
+fn discover(id: &str, cwd: &Path) -> Vec<PathBuf> {
     let Some(file) = transcript(id) else {
         return Vec::new();
     };

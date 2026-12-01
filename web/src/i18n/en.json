@@ -627,7 +627,8 @@
     "started": "Started. It shows up in the list as soon as the agent writes its first message.",
     "worktree": "Start in a new git worktree",
     "worktreeHint": "its own branch and folder, so parallel agents don't collide",
-    "branch": "Branch name"
+    "branch": "Branch name",
+    "browse": "Browse…"
   },
   "notices": {
     "title": "While you were away",

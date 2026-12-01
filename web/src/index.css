@@ -4633,3 +4633,20 @@ body.is-tray {
 .ctx-ring[aria-expanded='true']::after {
   display: none;
 }
+
+/* A single line break in an answer stays a line break (as in the Claude app), so
+   "one per line" output does not run together into one paragraph. */
+.md p {
+  white-space: pre-line;
+}
+
+/* Folder field: the path, with the system folder picker beside it. */
+.folder-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.folder-row .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}

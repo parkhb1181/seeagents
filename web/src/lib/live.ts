@@ -76,14 +76,26 @@ export function reconcilePending(list: Pending[], key: string, userTexts: string
  * after the last user message starts like it. `pendingHere`: a sent message the
  * transcript lacks still, so its assistant messages are all older.
  */
+/**
+ * The part of a reply both copies share: the transcript masks paths and secrets
+ * (the live text does not), so compare only what comes before the first path or
+ * masked spot, at least a few words.
+ */
+function comparable(text: string): string {
+  const n = normalize(text).slice(0, PREFIX);
+  const cut = n.search(/[/\\⁣]|\[REDACTED\]/);
+  return (cut >= 0 ? n.slice(0, cut) : n).trim();
+}
+
 export function caughtUp(liveText: string, blocks: { kind: string; text?: string }[], pendingHere: boolean): boolean {
   if (pendingHere) return false;
-  const want = normalize(liveText).slice(0, PREFIX);
-  if (!want) return true;
+  if (!normalize(liveText)) return true;
+  const want = comparable(liveText);
   for (let i = blocks.length - 1; i >= 0; i--) {
     const b = blocks[i];
     if (b.kind === 'user') break;
-    if (b.kind === 'say' && normalize(b.text ?? '').startsWith(want)) return true;
+    // Too little before a path to tell replies apart: any reply after the prompt will do.
+    if (b.kind === 'say' && (want.length < 6 || comparable(b.text ?? '').startsWith(want))) return true;
   }
   return false;
 }

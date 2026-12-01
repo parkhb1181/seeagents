@@ -953,6 +953,16 @@ pub fn build_board_from(
             stale_seconds,
         };
         let mut status = classify(&probe);
+        // Claude's own pid registry tells reliably that no process holds the session;
+        // a finished turn is then done, even though Claude logs a few lines on exit.
+        if candidate.kind == LogKind::Claude
+            && status == Status::Running
+            && writer == Writer::Absent
+            && parsed.tail.final_response
+            && snapshot.claude_registry_present
+        {
+            status = Status::Done;
+        }
         // A parent whose subagent is still live is itself still working.
         if !status.is_live() && children.iter().any(|c| c.status == Status::Running) {
             status = Status::Running;

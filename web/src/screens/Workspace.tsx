@@ -573,7 +573,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
             <div className="panes">{main}</div>
           )}
         </main>
-        {newSession && <NewSessionDialog folders={folders} onClose={() => setNewSession(false)} />}
+        {newSession && <NewSessionDialog folders={folders} onOpen={open} onClose={() => setNewSession(false)} />}
         {keysHelp && <ShortcutsDialog onClose={() => setKeysHelp(false)} />}
       </div>
       <div className="sr-only" aria-live="polite" role="status">

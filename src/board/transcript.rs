@@ -717,12 +717,57 @@ pub fn bounded_records(path: &Path) -> std::io::Result<Vec<(u64, Value)>> {
     if size <= HEAD_BYTES {
         return Ok(out);
     }
-    let mut tail_start = (complete_len as u64).max(size.saturating_sub(TAIL_BYTES));
+    // The tail must hold some of the conversation itself: one huge record (an
+    // attachment, a long tool result) followed by metadata lines can fill the
+    // window, and the turn's last answer would then be missed. Grow it until
+    // a conversation record shows up (or 4 MiB).
+    let mut window = TAIL_BYTES;
+    loop {
+        let tail = tail_window(&mut file, complete_len as u64, size, window)?;
+        let done = window >= MAX_TAIL_BYTES
+            || size.saturating_sub(window) <= complete_len as u64
+            || tail.iter().any(|(_, r)| is_conversation(r));
+        if done {
+            out.extend(tail);
+            return Ok(out);
+        }
+        window *= 4;
+    }
+}
+
+const MAX_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+
+/// A record that tells where the turn stands: an assistant message, a real user
+/// prompt (not a local command's echo), a compaction boundary (Claude), or a
+/// response/event record (Codex).
+fn is_conversation(r: &Value) -> bool {
+    match r.get("type").and_then(Value::as_str) {
+        Some("assistant" | "response_item" | "event_msg") => true,
+        Some("user") => {
+            let meta = r.get("isMeta").and_then(Value::as_bool) == Some(true);
+            !meta
+                && !r
+                    .get("message")
+                    .is_some_and(|m| super::status::is_local_echo(r, m))
+        }
+        Some("system") => r.get("subtype").and_then(Value::as_str) == Some("compact_boundary"),
+        _ => false,
+    }
+}
+
+/// Complete records in the last `window` bytes, never before `head_end`.
+fn tail_window(
+    file: &mut File,
+    head_end: u64,
+    size: u64,
+    window: u64,
+) -> std::io::Result<Vec<(u64, Value)>> {
+    let mut tail_start = head_end.max(size.saturating_sub(window));
     file.seek(SeekFrom::Start(tail_start))?;
-    let mut tail = Vec::with_capacity(TAIL_BYTES as usize);
-    file.take(TAIL_BYTES).read_to_end(&mut tail)?;
+    let mut tail = Vec::with_capacity(window as usize);
+    file.take(window).read_to_end(&mut tail)?;
     let mut slice: &[u8] = &tail;
-    if tail_start > complete_len as u64 {
+    if tail_start > head_end {
         // Landed mid-record: skip to the next line start.
         match slice.iter().position(|b| *b == b'\n') {
             Some(first) => {
@@ -737,8 +782,7 @@ pub fn bounded_records(path: &Path) -> std::io::Result<Vec<(u64, Value)>> {
         .rposition(|b| *b == b'\n')
         .map(|i| i + 1)
         .unwrap_or(0);
-    out.extend(records(&slice[..end], tail_start));
-    Ok(out)
+    Ok(records(&slice[..end], tail_start))
 }
 
 /// Newest `limit` events of a transcript, reading backwards in growing windows

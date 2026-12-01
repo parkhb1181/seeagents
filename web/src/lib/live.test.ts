@@ -50,6 +50,10 @@ describe('live reply', () => {
   it('is caught up once an assistant message after the last user message starts like it', () => {
     expect(caughtUp('Hello there', blocks, false)).toBe(true);
     expect(caughtUp('Hello there', blocks, true)).toBe(false);
+    // The transcript masks paths the live text still has.
+    const masked = [{ kind: 'user', text: 'q' }, { kind: 'say', text: 'Saved it in /private/tmp/⁣hidden⁣/x.txt' }];
+    expect(caughtUp('Saved it in /private/tmp/claude-501/abc/x.txt', masked, false)).toBe(true);
+    expect(caughtUp('Something else entirely', masked, false)).toBe(false);
     expect(caughtUp('Something new', blocks, false)).toBe(false);
     expect(caughtUp('Hello there', [...blocks, { kind: 'user', text: 'again' }], false)).toBe(false);
   });

@@ -627,7 +627,8 @@
     "started": "已开始。智能体写出第一条回复后会出现在列表中。",
     "worktree": "在新的 git worktree 中开始",
     "worktreeHint": "单独的分支和文件夹，并行的智能体互不干扰",
-    "branch": "分支名"
+    "branch": "分支名",
+    "browse": "浏览…"
   },
   "notices": {
     "title": "离开期间",

@@ -15,6 +15,7 @@ import {
   Smartphone,
 } from 'lucide-react';
 import { api } from '../api';
+import { phoneMode } from '../lib/phone';
 import { useT, type TKey } from '../i18n';
 import type {
   Artifact,
@@ -476,11 +477,30 @@ function toLocalInput(iso: string): string {
 }
 
 function FolderField({ value, onChange, folders, label }: { value: string; onChange: (v: string) => void; folders: string[]; label: string }) {
+  const { t } = useT();
   const id = useMemo(() => `folders-${Math.random().toString(36).slice(2)}`, []);
+  const [picking, setPicking] = useState(false);
+  const pick = () => {
+    setPicking(true);
+    api
+      .pickFolder()
+      .then((r) => {
+        if (r.path) onChange(r.path);
+      })
+      .catch(() => {})
+      .finally(() => setPicking(false));
+  };
   return (
     <label className="field">
       <span>{label}</span>
-      <input className="input" list={id} value={value} placeholder="~/project" onChange={(e) => onChange(e.target.value)} />
+      <span className="folder-row">
+        <input className="input" list={id} value={value} placeholder="~/project" onChange={(e) => onChange(e.target.value)} />
+        {!phoneMode() && (
+          <button type="button" className="btn btn-small" disabled={picking} onClick={pick}>
+            {t('library.browse')}
+          </button>
+        )}
+      </span>
       <datalist id={id}>
         {folders.map((f) => (
           <option key={f} value={f} />
@@ -683,7 +703,16 @@ function ScheduleForm({
 // ── new session ─────────────────────────────────────────────────────────────
 
 /** "새로 만들기": start a new Claude Code / Codex session in a folder with a first message. */
-export function NewSessionDialog({ folders, onClose }: { folders: string[]; onClose: () => void }) {
+export function NewSessionDialog({
+  folders,
+  onClose,
+  onOpen,
+}: {
+  folders: string[];
+  onClose: () => void;
+  /** Open the new session in a pane right away (when its id is known at once). */
+  onOpen?: (ref: PaneRef) => void;
+}) {
   const { t } = useT();
   const models = useModels();
   const [provider, setProvider] = useState<BoardProvider>('claude');
@@ -716,7 +745,14 @@ export function NewSessionDialog({ folders, onClose }: { folders: string[]; onCl
         ...(worktree ? { worktree } : {}),
       })
       .then(
-        () => setStarted(true),
+        (r) => {
+          if (r.session_id && onOpen) {
+            onOpen({ provider: provider as BoardProvider, id: r.session_id });
+            onClose();
+            return;
+          }
+          setStarted(true);
+        },
         (e) => setError(errText(e)),
       )
       .finally(() => setBusy(false));

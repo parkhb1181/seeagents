@@ -1751,6 +1751,27 @@ async fn read_clipboard() -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Bundle id of the frontmost app (`com.apple.Safari`, `app.seeagents.desktop`, ...).
+#[cfg(target_os = "macos")]
+async fn frontmost_app_id() -> Option<String> {
+    let out = Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "id of application (path to frontmost application as text)",
+        ])
+        .output()
+        .await
+        .ok()?;
+    let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    // A bundle id is letters, digits, dots and dashes; anything else is not used in a script.
+    (out.status.success()
+        && !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')))
+    .then_some(id)
+}
+
 #[cfg(target_os = "macos")]
 async fn paste_into_session_window(
     provider: ProviderKind,
@@ -1761,6 +1782,9 @@ async fn paste_into_session_window(
     if !crate::platform::copy_to_clipboard(prompt).await {
         return Err("Could not use the clipboard".into());
     }
+    // The app in front now (SeeAgents, or the browser showing it): brought back after
+    // the paste, so sending does not leave the user in the other app's window.
+    let front = frontmost_app_id().await;
     let focus = crate::focus::focus_session(provider, id).await;
     // Only paste into the session's own window, never into whatever app came forward.
     if !focus.ok || !matches!(focus.method, "window" | "deeplink") {
@@ -1781,6 +1805,18 @@ async fn paste_into_session_window(
         .output()
         .await
         .map_err(|e| e.to_string())?;
+    if out.status.success()
+        && let Some(front) = front
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        let _ = Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                &format!("tell application id \"{front}\" to activate"),
+            ])
+            .output()
+            .await;
+    }
     if let Some(text) = previous {
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;

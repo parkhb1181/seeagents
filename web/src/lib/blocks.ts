@@ -27,6 +27,14 @@ export type Block =
 
 export const eventKey = (e: Pick<ChatEvent, 'offset' | 'index'>) => `${e.offset}:${e.index}`;
 
+/** Same content (a re-read transcript builds new objects for unchanged blocks). */
+export function sameBlock(a: Block, b: Block): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind || a.key !== b.key) return false;
+  if ('text' in a && 'text' in b) return a.text === b.text;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 /** Merge two pages of events: de-duplicated by key (newer copy wins), ordered by file position. */
 export function mergeEvents(prev: ChatEvent[], next: ChatEvent[]): ChatEvent[] {
   if (prev.length === 0) return next;

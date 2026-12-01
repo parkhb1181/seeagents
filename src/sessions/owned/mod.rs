@@ -11,6 +11,7 @@
 //! any other session; `owns` tells it which ones are ours.
 
 pub mod codex;
+pub mod live;
 pub mod stream;
 
 use super::run_tracker;

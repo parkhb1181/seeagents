@@ -100,7 +100,11 @@
     "showMore": "더 보기",
     "showLess": "접기",
     "openLink": "열기",
-    "openLinkFailed": "링크를 열지 못했습니다."
+    "openLinkFailed": "링크를 열지 못했습니다.",
+    "sending": "보내는 중…",
+    "notSent": "보내지 못함: {msg}",
+    "discard": "지우기",
+    "replying": "답변 작성 중"
   },
   "ev": {
     "user": "요청",

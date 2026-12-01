@@ -100,7 +100,11 @@
     "showMore": "もっと見る",
     "showLess": "折りたたむ",
     "openLink": "開く",
-    "openLinkFailed": "リンクを開けませんでした。"
+    "openLinkFailed": "リンクを開けませんでした。",
+    "sending": "送信中…",
+    "notSent": "送信できませんでした: {msg}",
+    "discard": "破棄",
+    "replying": "返信を作成中"
   },
   "ev": {
     "user": "依頼",

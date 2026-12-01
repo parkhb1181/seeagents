@@ -1,6 +1,6 @@
 use crate::models::ProviderKind;
 
-mod owned;
+pub(crate) mod owned;
 use chrono::{DateTime, Utc};
 pub(crate) use owned::owns as owns_session;
 use serde::{Deserialize, Serialize};

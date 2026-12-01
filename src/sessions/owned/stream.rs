@@ -10,7 +10,7 @@
 //!   [--conversation <id>]`; a `{"event":"result"}` line ends a turn, and a new
 //!   conversation names itself in its `init` / `result` events.
 
-use super::{clear_error, is_busy, key, mark, set_busy, set_error, unmark};
+use super::{clear_error, is_busy, key, live, mark, set_busy, set_error, unmark};
 use crate::models::ProviderKind;
 use crate::sessions::{enriched_path, run_tracker};
 use serde_json::{Value, json};
@@ -129,6 +129,15 @@ fn parse_line(cli: Cli, line: &str) -> Seen {
     }
 }
 
+/// What a stdout line adds to the session's live view.
+fn live_event(cli: Cli, line: &str) -> Option<live::Ev> {
+    let v = serde_json::from_str::<Value>(line).ok()?;
+    match cli {
+        Cli::Claude => live::claude_event(&v),
+        Cli::Agy => live::agy_event(&v),
+    }
+}
+
 struct Owned {
     stdin: ChildStdin,
     pid: u32,
@@ -176,6 +185,7 @@ pub async fn send(
             run.stdin.flush().await.map_err(|e| e.to_string())?;
             run.last_used = Instant::now();
             run.in_turn.store(true, Ordering::SeqCst);
+            live::sent(provider, id, prompt);
             clear_error(provider, id);
             set_busy(provider, id, true);
             return Ok(Sent {
@@ -192,6 +202,7 @@ pub async fn send(
     } else {
         id.to_owned()
     };
+    live::sent(provider, &target, prompt);
     let run = spawn(
         cli,
         bin,
@@ -201,8 +212,9 @@ pub async fn send(
         prompt,
         args,
     )
-    .await?
-    .ok_or("the session did not start")?;
+    .await
+    .and_then(|r| r.ok_or_else(|| "the session did not start".to_owned()))
+    .inspect_err(|_| live::ended(provider, &target))?;
     register(&mut owned, cli, &target, run);
     Ok(Sent { session_id: target })
 }
@@ -264,6 +276,8 @@ async fn spawn(
                 "--output-format",
                 "stream-json",
                 "--verbose",
+                // Reply text as it is written, for the pane's live view (`live`).
+                "--include-partial-messages",
             ]);
             if let Some(id) = resume {
                 cmd.arg(format!("--resume={id}"));
@@ -336,6 +350,11 @@ async fn spawn(
                     register(&mut *OWNED.lock().await, cli, &id, run);
                     watched = Some(id);
                 }
+                if let Some(id) = watched.as_deref()
+                    && let Some(ev) = live_event(cli, &line)
+                {
+                    live::apply(provider, id, ev);
+                }
                 if let Some(end) = seen.end {
                     in_turn.store(false, Ordering::SeqCst);
                     if let Some(id) = watched.as_deref() {
@@ -366,6 +385,7 @@ async fn spawn(
         };
         let status = child.wait().await;
         let Some(id) = watched else { return };
+        live::ended(provider, &id);
         forget(provider, &id, pid).await;
         if let Ok(mut g) = run_tracker().lock() {
             g.running.insert(key(provider, &id), false);

@@ -17,7 +17,7 @@
 //! src/main/codex/structured/turns/codex-structured-turn-steer.ts,
 //! src/main/codex/app-server/shared-servers/codex-shared-server-lease-requests.ts.
 
-use super::{clear_error, mark, set_busy, set_error, unmark};
+use super::{clear_error, live, mark, set_busy, set_error, unmark};
 use crate::models::ProviderKind;
 use crate::sessions::{enriched_path, run_tracker};
 use serde_json::{Value, json};
@@ -445,6 +445,13 @@ async fn read(
                 }
             }
             Frame::Notification { method, params } => match turn_event(&method, &params) {
+                None => {
+                    if let Some(ev) = live::codex_event(&method, &params)
+                        && let Some(thread) = thread_of(&params)
+                    {
+                        live::apply(CODEX, &thread, ev);
+                    }
+                }
                 Some(TurnEvent::Started { thread, turn }) => {
                     if let Some(t) = state().threads.get_mut(&thread) {
                         t.turn = Some(turn);
@@ -457,6 +464,7 @@ async fn read(
                         t.last_used = Instant::now();
                     }
                     set_busy(CODEX, &thread, false);
+                    live::apply(CODEX, &thread, live::Ev::End);
                     let cancelled = run_tracker()
                         .lock()
                         .map(|mut g| g.cancelled.remove(&super::key(CODEX, &thread)))
@@ -469,7 +477,6 @@ async fn read(
                         set_error(CODEX, &thread, &e);
                     }
                 }
-                None => {}
             },
             Frame::Other => {}
         }
@@ -497,6 +504,7 @@ async fn read(
     for t in threads {
         unmark(CODEX, &t);
         set_busy(CODEX, &t, false);
+        live::ended(CODEX, &t);
     }
     let mut conn = CONN.lock().await;
     if conn.as_ref().is_some_and(|c| c.generation == generation) {
@@ -588,6 +596,7 @@ async fn resume(thread: &str, cwd: Option<&Path>) -> Result<(), String> {
 /// Start a turn, or join the running one with `turn/steer`.
 async fn turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), String> {
     clear_error(CODEX, thread);
+    live::sent(CODEX, thread, prompt);
     let running = state().threads.get(thread).and_then(|t| t.turn.clone());
     if let Some(turn_id) = running
         && request(
@@ -615,6 +624,7 @@ async fn turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), String>
         Ok(_) => Ok(()),
         Err(e) => {
             set_busy(CODEX, thread, false);
+            live::ended(CODEX, thread);
             set_error(CODEX, thread, &e);
             Err(e)
         }

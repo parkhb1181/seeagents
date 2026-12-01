@@ -100,7 +100,11 @@
     "showMore": "展开",
     "showLess": "收起",
     "openLink": "打开",
-    "openLinkFailed": "无法打开链接。"
+    "openLinkFailed": "无法打开链接。",
+    "sending": "正在发送…",
+    "notSent": "未发送：{msg}",
+    "discard": "丢弃",
+    "replying": "正在回复"
   },
   "ev": {
     "user": "请求",

@@ -37,6 +37,7 @@ import type {
 import type { Lang } from './lib/format';
 import { phoneMode, phoneRequest } from './lib/phone';
 import { currentToken } from './lib/auth';
+import type { LiveSnapshot } from './lib/live';
 
 /** `VITE_MOCK=1` at build/dev time, or `?mock=1` in the URL, serves fixtures instead of the backend. */
 export const MOCK: boolean =
@@ -105,6 +106,46 @@ async function request<T>(path: string, init: { method?: string; body?: unknown 
 }
 
 const enc = encodeURIComponent;
+
+/**
+ * Follow `GET /api/sessions/{provider}/{id}/live` (Server-Sent Events) until `signal`
+ * aborts or the stream ends. Read with fetch, not EventSource, so it can carry the
+ * token header. Resolves when the stream closes; rejects on HTTP or network errors.
+ */
+async function followLive(provider: BoardProvider, id: string, onSnap: (s: LiveSnapshot) => void, signal: AbortSignal): Promise<void> {
+  if (MOCK) {
+    const { mockLive } = await import('./mock/server');
+    return mockLive(provider, id, onSnap, signal);
+  }
+  const headers: Record<string, string> = { Accept: 'text/event-stream' };
+  const token = currentToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(`/api/sessions/${enc(provider)}/${enc(id)}/live`, { headers, signal });
+  if (!res.ok || !res.body) throw new ApiError(res.status, `HTTP ${res.status}`);
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    buf += value;
+    let cut: number;
+    while ((cut = buf.indexOf('\n\n')) >= 0) {
+      const frame = buf.slice(0, cut);
+      buf = buf.slice(cut + 2);
+      const data = frame
+        .split('\n')
+        .filter((l) => l.startsWith('data:'))
+        .map((l) => l.slice(5).replace(/^ /, ''))
+        .join('\n');
+      if (!data) continue; // keep-alive comment
+      try {
+        onSnap(JSON.parse(data) as LiveSnapshot);
+      } catch {
+        // A malformed frame is skipped; the next snapshot carries everything again.
+      }
+    }
+  }
+}
 const post = <T>(path: string, body?: unknown) => request<T>(path, { method: 'POST', body });
 
 /** Set once the paged events route is known to be missing (older backend). */
@@ -207,6 +248,7 @@ export const api = {
       resume_id: payload.session_id,
       auto_send: true,
     }),
+  followLive,
   /** Move a session's transcript to the OS Trash (restorable there). */
   trashSession: (provider: BoardProvider, id: string) =>
     post<{ ok: boolean; moved: number }>('/api/sessions/trash', { provider, id }),

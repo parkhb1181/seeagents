@@ -4187,3 +4187,60 @@ body.is-tray {
   gap: 12px;
   padding: 10px 14px;
 }
+
+/* ── Neon shimmer (dark theme): the lime lights up a little, like a lit LED strip.
+   Still only on thin lines and small marks, never on a field. ── */
+@keyframes neon-sweep {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+@keyframes neon-breathe {
+  0%, 100% { filter: drop-shadow(0 0 2px rgba(182, 255, 0, 0.75)) drop-shadow(0 0 6px rgba(182, 255, 0, 0.35)); }
+  50% { filter: drop-shadow(0 0 3px rgba(182, 255, 0, 0.95)) drop-shadow(0 0 10px rgba(182, 255, 0, 0.5)); }
+}
+/* Focused pane: a lit top line with a highlight running along it. */
+.pane.focused {
+  position: relative;
+}
+.pane.focused::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  height: 2px;
+  z-index: 3;
+  pointer-events: none;
+  background: linear-gradient(90deg, var(--accent) 0%, var(--accent) 40%, var(--accent-neon) 50%, #f4ffd0 52%, var(--accent-neon) 54%, var(--accent) 64%, var(--accent) 100%);
+  background-size: 300% 100%;
+  animation: neon-sweep 4.5s linear infinite;
+}
+:root[data-theme='dark'] .pane.focused::before {
+  box-shadow: 0 0 6px rgba(182, 255, 0, 0.55), 0 0 14px rgba(182, 255, 0, 0.25);
+}
+/* The logo and working marks breathe. */
+:root[data-theme='dark'] .sidebar-head .mark,
+:root[data-theme='dark'] .dot-running,
+:root[data-theme='dark'] .agent-mark.agent-st-running {
+  animation: neon-breathe 2.4s ease-in-out infinite;
+}
+/* Primary action: neon text with a soft glow; brighter on hover. */
+:root[data-theme='dark'] .btn-primary {
+  color: var(--accent-neon);
+  text-shadow: 0 0 6px rgba(182, 255, 0, 0.45);
+}
+:root[data-theme='dark'] .btn-primary:hover:not(:disabled) {
+  box-shadow: 0 0 0 1px rgba(182, 255, 0, 0.45), 0 0 12px rgba(182, 255, 0, 0.25);
+}
+/* Splitter while dragged or hovered: a lit seam. */
+:root[data-theme='dark'] .splitter:hover,
+:root[data-theme='dark'] .splitter:active {
+  background: var(--accent-neon);
+  box-shadow: 0 0 8px rgba(182, 255, 0, 0.6);
+}
+@media (prefers-reduced-motion: reduce) {
+  .pane.focused::before,
+  :root[data-theme='dark'] .sidebar-head .mark,
+  :root[data-theme='dark'] .dot-running,
+  :root[data-theme='dark'] .agent-mark.agent-st-running {
+    animation: none;
+  }
+}

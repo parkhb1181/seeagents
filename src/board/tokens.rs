@@ -14,12 +14,13 @@
 //! `input_tokens` in the JSONL can be a streaming placeholder, so every total
 //! here is an estimate and is labelled as such.
 
+use super::transcript::{CappedLine, MAX_RECORD_BYTES, read_line_capped};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
-    io::{BufRead, BufReader, Seek, SeekFrom},
+    io::{BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::SystemTime,
@@ -41,12 +42,12 @@ pub struct TokenUsage {
 impl TokenUsage {
     pub fn plus(self, other: TokenUsage) -> TokenUsage {
         TokenUsage {
-            input: self.input + other.input,
-            output: self.output + other.output,
-            cache_creation: self.cache_creation + other.cache_creation,
-            cache_read: self.cache_read + other.cache_read,
-            total: self.total + other.total,
-            requests: self.requests + other.requests,
+            input: self.input.saturating_add(other.input),
+            output: self.output.saturating_add(other.output),
+            cache_creation: self.cache_creation.saturating_add(other.cache_creation),
+            cache_read: self.cache_read.saturating_add(other.cache_read),
+            total: self.total.saturating_add(other.total),
+            requests: self.requests.saturating_add(other.requests),
             estimated: true,
         }
     }
@@ -109,7 +110,7 @@ impl ClaudeUsage {
         let mut sum = [0u64; 4];
         for seen in self.by_response.values() {
             for (acc, v) in sum.iter_mut().zip(seen) {
-                *acc += v;
+                *acc = acc.saturating_add(*v);
             }
         }
         TokenUsage {
@@ -117,7 +118,7 @@ impl ClaudeUsage {
             output: sum[1],
             cache_creation: sum[2],
             cache_read: sum[3],
-            total: sum.iter().sum(),
+            total: sum.into_iter().fold(0, u64::saturating_add),
             requests: self.by_response.len(),
             estimated: true,
         }
@@ -134,7 +135,7 @@ pub fn codex_usage_from_record(record: &Value) -> Option<TokenUsage> {
     if payload.get("type").and_then(Value::as_str) != Some("token_count") {
         return None;
     }
-    let total = payload.get("info")?.get("total_token_usage")?;
+    let total = payload.get("info")?.get("total_token_usage")?.as_object()?;
     let field = |key: &str| total.get(key).and_then(Value::as_u64).unwrap_or(0);
     let cached = field("cached_input_tokens");
     let input = field("input_tokens").saturating_sub(cached);
@@ -149,7 +150,10 @@ pub fn codex_usage_from_record(record: &Value) -> Option<TokenUsage> {
         total: if reported > 0 {
             reported
         } else {
-            input + output + cached + cache_creation
+            input
+                .saturating_add(output)
+                .saturating_add(cached)
+                .saturating_add(cache_creation)
         },
         requests: 0,
         estimated: true,
@@ -207,8 +211,11 @@ pub struct FileStats {
     pub tool_calls: usize,
     pub first_timestamp: Option<String>,
     tool_ids: HashSet<String>,
-    /// Bytes consumed so far (always ends on a line boundary).
+    /// Bytes consumed so far (on a line boundary unless `in_long_line`).
     consumed: u64,
+    /// `consumed` stopped inside an unfinished record longer than
+    /// [`MAX_RECORD_BYTES`]: skip to its newline instead of reading it again.
+    in_long_line: bool,
 }
 
 impl FileStats {
@@ -232,7 +239,12 @@ impl FileStats {
                 b"\"type\": \"assistant\"",
                 b"compact_boundary",
             ],
-            LogKind::Codex => &[b"token_count", b"function_call", b"custom_tool_call"],
+            LogKind::Codex => &[
+                b"token_count",
+                b"function_call",
+                b"custom_tool_call",
+                b"compacted", // `compacted` records and `context_compacted` events
+            ],
         };
         let need_timestamp = self.first_timestamp.is_none();
         if !need_timestamp && !wanted.iter().any(|w| contains(line, w)) {
@@ -268,8 +280,8 @@ impl FileStats {
                 {
                     let f = |k: &str| usage.get(k).and_then(Value::as_u64).unwrap_or(0);
                     let used = f("input_tokens")
-                        + f("cache_creation_input_tokens")
-                        + f("cache_read_input_tokens");
+                        .saturating_add(f("cache_creation_input_tokens"))
+                        .saturating_add(f("cache_read_input_tokens"));
                     if used > 0 {
                         let model = message.get("model").and_then(Value::as_str).unwrap_or("");
                         self.context = Some(ContextUse {
@@ -305,6 +317,12 @@ impl FileStats {
                     .get("payload")
                     .and_then(|p| p.get("type"))
                     .and_then(Value::as_str);
+                let record_type = record.get("type").and_then(Value::as_str);
+                if record_type == Some("compacted") || payload_type == Some("context_compacted") {
+                    // The pre-compaction size no longer applies; the next count sets it.
+                    self.context = None;
+                    return;
+                }
                 if record.get("type").and_then(Value::as_str) == Some("response_item")
                     && matches!(payload_type, Some("function_call" | "custom_tool_call"))
                 {
@@ -319,24 +337,42 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.len() >= needle.len() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Scan `path` from `stats.consumed` to the last complete line.
-fn scan_into(stats: &mut FileStats, kind: LogKind, path: &Path) -> std::io::Result<()> {
-    let mut file = File::open(path)?;
-    let size = file.metadata()?.len();
+/// Scan from `stats.consumed` through the last complete line in the snapshot.
+fn scan_into(
+    stats: &mut FileStats,
+    kind: LogKind,
+    mut file: File,
+    size: u64,
+) -> std::io::Result<()> {
     if size < stats.consumed {
         *stats = FileStats::default(); // Truncated or replaced: start over.
     }
     file.seek(SeekFrom::Start(stats.consumed))?;
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    // A writer can append faster than the scanner. Leave those bytes for the next poll.
+    let mut reader = BufReader::with_capacity(256 * 1024, file.take(size - stats.consumed));
     let mut line = Vec::new();
-    loop {
-        line.clear();
-        let read = reader.read_until(b'\n', &mut line)?;
-        if read == 0 || line.last() != Some(&b'\n') {
-            break; // EOF, or an unfinished record still being written.
+    while let Some(found) = read_line_capped(&mut reader, &mut line, MAX_RECORD_BYTES)? {
+        match found {
+            CappedLine::Complete(read) => {
+                stats.consumed += read as u64;
+                if !std::mem::take(&mut stats.in_long_line) {
+                    stats.add_line(kind, &line);
+                }
+            }
+            CappedLine::Oversized(read) => {
+                stats.consumed += read as u64;
+                stats.in_long_line = false;
+            }
+            CappedLine::Partial { read, over } => {
+                // An unfinished record is read again next poll, unless it is
+                // already too long to keep: then its bytes are passed for good.
+                if over || stats.in_long_line {
+                    stats.consumed += read as u64;
+                    stats.in_long_line = true;
+                }
+                break;
+            }
         }
-        stats.consumed += read as u64;
-        stats.add_line(kind, &line);
     }
     Ok(())
 }
@@ -344,7 +380,9 @@ fn scan_into(stats: &mut FileStats, kind: LogKind, path: &Path) -> std::io::Resu
 /// Scan a whole transcript without any cache (used by tests and one-off callers).
 pub fn scan_file(kind: LogKind, path: &Path) -> std::io::Result<FileStats> {
     let mut stats = FileStats::default();
-    scan_into(&mut stats, kind, path)?;
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    scan_into(&mut stats, kind, file, size)?;
     Ok(stats)
 }
 
@@ -358,17 +396,29 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
 /// Cached scan: transcripts are append-only, so an unchanged file costs nothing
 /// and a grown file is only read from where the previous scan stopped.
 pub fn scan_file_cached(kind: LogKind, path: &Path) -> FileStats {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(file) = File::open(path) else {
         return FileStats::default();
     };
+    let Ok(meta) = file.metadata() else {
+        return FileStats::default();
+    };
+    scan_file_cached_at(kind, path, file, &meta)
+}
+
+pub(super) fn scan_file_cached_at(
+    kind: LogKind,
+    path: &Path,
+    file: File,
+    meta: &std::fs::Metadata,
+) -> FileStats {
     let signature = (meta.len(), meta.modified().ok());
     let previous = cache().lock().ok().and_then(|g| g.get(path).cloned());
     let mut stats = match previous {
         Some((len, modified, stats)) if (len, modified) == signature => return stats,
-        Some((_, _, stats)) => stats,
-        None => FileStats::default(),
+        Some((len, _, stats)) if len < signature.0 => stats,
+        _ => FileStats::default(), // Shrunk or rewritten, including a previously unfinished suffix.
     };
-    if scan_into(&mut stats, kind, path).is_err() {
+    if scan_into(&mut stats, kind, file, signature.0).is_err() {
         return stats;
     }
     if let Ok(mut guard) = cache().lock() {
@@ -629,6 +679,199 @@ mod tests {
             Some("2033-05-18T03:30:00Z")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn growing_codex_scan_resumes_at_the_split_character_once() {
+        use std::io::Write;
+        let kind = LogKind::Codex;
+        let path = std::env::temp_dir().join(format!("seeagents-growing-{}", uuid::Uuid::new_v4()));
+        let mut writer = File::create_new(&path).unwrap();
+        let empty = scan_file_cached(kind, &path);
+        assert_eq!(
+            (empty.consumed, empty.tool_calls, empty.codex_requests),
+            (0, 0, 0)
+        );
+
+        let count = br#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":12}}}}"#;
+        writer.write_all(count).unwrap();
+        writer.write_all(b"\n{broken token_count}\n").unwrap();
+        writer.write_all(b"{\"function_call\":\"\xff\"}\n").unwrap();
+        let last_complete = writer.metadata().unwrap().len();
+        let call = r#"{"type":"response_item","payload":{"type":"function_call","name":"검색"}}"#;
+        let split = call.find('검').unwrap() + 1;
+        writer.write_all(&call.as_bytes()[..split]).unwrap();
+
+        let mut stats = scan_file_cached(kind, &path);
+        assert_eq!(stats.consumed, last_complete);
+        assert_eq!(
+            (
+                stats.usage(kind).total,
+                stats.codex_requests,
+                stats.tool_calls
+            ),
+            (12, 1, 0)
+        );
+
+        // Append after a scanner sampled the length but before it reads its last line.
+        let reader = File::open(&path).unwrap();
+        let before_append = reader.metadata().unwrap().len();
+        writer.write_all(&call.as_bytes()[split..]).unwrap();
+        writer.write_all(b"\n").unwrap();
+        scan_into(&mut stats, kind, reader, before_append).unwrap();
+        assert_eq!((stats.consumed, stats.tool_calls), (last_complete, 0));
+
+        for _ in 0..2 {
+            let resumed = scan_file_cached(kind, &path);
+            assert_eq!(resumed.consumed, writer.metadata().unwrap().len());
+            assert_eq!(
+                (
+                    resumed.usage(kind).total,
+                    resumed.codex_requests,
+                    resumed.tool_calls
+                ),
+                (12, 1, 1)
+            );
+        }
+        drop(writer);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_unfinished_oversized_record_is_passed_once_and_not_buffered() {
+        use std::io::Write;
+        let kind = LogKind::Codex;
+        let path = std::env::temp_dir().join(format!("seeagents-huge-{}", uuid::Uuid::new_v4()));
+        let mut writer = File::create_new(&path).unwrap();
+        let call = r#"{"type":"response_item","payload":{"type":"function_call"}}"#;
+        writeln!(writer, "{call}").unwrap();
+        // A record still being written that is already over the cap.
+        writer
+            .write_all(
+                br#"{"type":"response_item","payload":{"type":"function_call","arguments":""#,
+            )
+            .unwrap();
+        writer.write_all(&vec![b'x'; MAX_RECORD_BYTES]).unwrap();
+        let first = scan_file_cached(kind, &path);
+        let size = writer.metadata().unwrap().len();
+        assert_eq!((first.tool_calls, first.consumed), (1, size));
+        assert!(first.in_long_line);
+
+        // It keeps growing: only the new bytes are read, the record is never counted.
+        writer.write_all(&[b'x'; 1024]).unwrap();
+        writer.write_all(b"\"}}\n").unwrap();
+        writeln!(writer, "{call}").unwrap();
+        for _ in 0..2 {
+            let next = scan_file_cached(kind, &path);
+            assert_eq!(next.tool_calls, 2);
+            assert_eq!(next.consumed, writer.metadata().unwrap().len());
+            assert!(!next.in_long_line);
+        }
+        drop(writer);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn shrinking_an_unfinished_file_replaces_cached_counts() {
+        let path = std::env::temp_dir().join(format!("seeagents-rewrite-{}", uuid::Uuid::new_v4()));
+        let call = r#"{"type":"response_item","payload":{"type":"function_call"}}"#;
+        std::fs::write(&path, format!("{call}\n{{{}", "x".repeat(1024))).unwrap();
+        let old = scan_file_cached(LogKind::Codex, &path);
+        assert_eq!(old.tool_calls, 1);
+        // The replacement is longer than the consumed prefix, shorter than the previous file.
+        let new = br#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":9}}}}
+"#;
+        assert!(new.len() as u64 > old.consumed);
+        std::fs::write(&path, new).unwrap();
+        let fresh = scan_file_cached(LogKind::Codex, &path);
+        assert_eq!(
+            (fresh.tool_calls, fresh.usage(LogKind::Codex).total),
+            (0, 9)
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn whole_file_scan_counts_large_record_and_calls_in_the_middle() {
+        use std::io::{BufWriter, Write};
+        let path = std::env::temp_dir().join(format!("seeagents-long-{}", uuid::Uuid::new_v4()));
+        let mut writer = BufWriter::new(File::create_new(&path).unwrap());
+        writeln!(writer, r#"{{"timestamp":"2033-05-18T03:30:00Z"}}"#).unwrap();
+        let call = r#"{"type":"response_item","payload":{"type":"function_call"}}"#;
+        for _ in 0..25_000 {
+            writeln!(writer, "{call}").unwrap();
+        }
+        writeln!(
+            writer,
+            r#"{{"type":"response_item","payload":{{"type":"function_call","arguments":"{}"}}}}"#,
+            "x".repeat(3 * 1024 * 1024)
+        )
+        .unwrap();
+        writer.write_all(b"{incomplete").unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let stats = scan_file(LogKind::Codex, &path).unwrap();
+        assert_eq!(stats.tool_calls, 25_001);
+        assert_eq!(
+            stats.consumed + b"{incomplete".len() as u64,
+            std::fs::metadata(&path).unwrap().len()
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unrepresentable_token_sums_saturate_and_invalid_totals_are_ignored() {
+        let mut stats = FileStats::default();
+        for id in ["m1", "m2"] {
+            let row = assistant(
+                id,
+                "r",
+                usage(u64::MAX, 1, 2, 3),
+                json!({"type":"text","text":"test"}),
+            );
+            stats.add_line(LogKind::Claude, row.to_string().as_bytes());
+        }
+        let usage = stats.usage(LogKind::Claude);
+        assert_eq!(
+            (usage.requests, usage.input, usage.total),
+            (2, u64::MAX, u64::MAX)
+        );
+        assert_eq!(stats.context.unwrap().used, u64::MAX);
+        assert_eq!(usage.plus(usage).total, u64::MAX);
+
+        let count = |total: Value| json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":total}}});
+        stats.add_line(
+            LogKind::Codex,
+            count(json!({"input_tokens":u64::MAX,"output_tokens":2}))
+                .to_string()
+                .as_bytes(),
+        );
+        stats.add_line(LogKind::Codex, count(Value::Null).to_string().as_bytes());
+        let usage = stats.usage(LogKind::Codex);
+        assert_eq!(
+            (usage.requests, usage.input, usage.total),
+            (1, u64::MAX, u64::MAX)
+        );
+    }
+
+    #[test]
+    fn codex_compaction_clears_the_context_until_the_next_count() {
+        let count = json!({"type":"event_msg","payload":{"type":"token_count","info":{
+            "total_token_usage":{"total_tokens":900},
+            "last_token_usage":{"input_tokens":200000,"total_tokens":200000},
+            "model_context_window":272000}}});
+        for marker in [
+            json!({"type":"compacted","payload":{"message":""}}),
+            json!({"type":"event_msg","payload":{"type":"context_compacted"}}),
+        ] {
+            let mut st = FileStats::default();
+            st.add_line(LogKind::Codex, count.to_string().as_bytes());
+            assert!(st.context.is_some());
+            st.add_line(LogKind::Codex, marker.to_string().as_bytes());
+            assert_eq!(st.context, None, "{marker}");
+            assert_eq!(st.usage(LogKind::Codex).total, 900);
+        }
     }
 
     #[test]

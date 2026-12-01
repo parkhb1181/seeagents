@@ -23,6 +23,77 @@ const MAX_EVENT_CHARS: usize = 65536;
 /// Appended to an event that was cut at `MAX_EVENT_CHARS` (see `ChatEvent::truncated`).
 const TRUNCATED_NOTE: &str = "\n…";
 
+/// Largest JSONL record a whole-file scanner keeps in memory. A longer line (a
+/// giant tool result) is stepped over without being buffered.
+pub const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Widest window one page of events reads backwards. A page that finds no event
+/// in it still moves the cursor this far back (see [`page_cursor`]).
+pub const MAX_PAGE_WINDOW: u64 = 16 * 1024 * 1024;
+
+/// The `before` cursor for the next older page. A page can be empty when the
+/// last `MAX_PAGE_WINDOW` bytes hold no event (one giant record): the cursor
+/// then steps back by that window so older events stay reachable.
+pub fn page_cursor(events: &[ChatEvent], has_older: bool, end: u64) -> Option<u64> {
+    if !has_older {
+        return None;
+    }
+    events
+        .first()
+        .map(|e| e.offset)
+        .or(Some(end.saturating_sub(MAX_PAGE_WINDOW)))
+}
+
+/// What [`read_line_capped`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CappedLine {
+    /// A whole line (newline included) is in the buffer.
+    Complete(usize),
+    /// A whole line longer than the cap was stepped over; the buffer holds a prefix.
+    Oversized(usize),
+    /// End of input before a newline: an unfinished line (`over` = longer than the cap).
+    Partial { read: usize, over: bool },
+}
+
+/// `read_until(b'\n')` that never buffers more than `cap` bytes of one line.
+/// Returns `None` at end of input.
+pub fn read_line_capped<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<Option<CappedLine>> {
+    buf.clear();
+    let mut read = 0usize;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            return Ok((read > 0).then_some(CappedLine::Partial {
+                read,
+                over: read > cap,
+            }));
+        }
+        let (take, done) = match chunk.iter().position(|b| *b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (chunk.len(), false),
+        };
+        let room = cap.saturating_sub(buf.len());
+        buf.extend_from_slice(&chunk[..take.min(room)]);
+        reader.consume(take);
+        read += take;
+        if done {
+            return Ok(Some(if read > cap {
+                CappedLine::Oversized(read)
+            } else {
+                CappedLine::Complete(read)
+            }));
+        }
+    }
+}
+
 static CODEX_FAILED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(?:exit(?:ed)?(?: with)? (?:code )?|"exit_code"\s*:\s*)[1-9]|^Error\b"#)
         .unwrap()
@@ -706,14 +777,19 @@ pub fn feed(events: &[ChatEvent], limit: usize) -> Vec<EventLine> {
 pub fn bounded_records(path: &Path) -> std::io::Result<Vec<(u64, Value)>> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
+    bounded_records_at_size(&mut file, size)
+}
+
+pub(super) fn bounded_records_at_size(
+    file: &mut File,
+    size: u64,
+) -> std::io::Result<Vec<(u64, Value)>> {
     let mut head = vec![0u8; HEAD_BYTES.min(size) as usize];
+    file.rewind()?;
     file.read_exact(&mut head)?;
-    let complete_len = head
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let mut out = records(&head[..complete_len], 0);
+    let head = complete_json_lines(&head);
+    let head_end = head.len() as u64;
+    let mut out = records(head, 0);
     if size <= HEAD_BYTES {
         return Ok(out);
     }
@@ -722,10 +798,12 @@ pub fn bounded_records(path: &Path) -> std::io::Result<Vec<(u64, Value)>> {
     // window, and the turn's last answer would then be missed. Grow it until
     // a conversation record shows up (or 4 MiB).
     let mut window = TAIL_BYTES;
+    let mut buf = Vec::new();
     loop {
-        let tail = tail_window(&mut file, complete_len as u64, size, window)?;
+        let (start, slice) = read_window(file, head_end, size, window, &mut buf)?;
+        let tail = records(complete_json_lines(slice), start);
         let done = window >= MAX_TAIL_BYTES
-            || size.saturating_sub(window) <= complete_len as u64
+            || size.saturating_sub(window) <= head_end
             || tail.iter().any(|(_, r)| is_conversation(r));
         if done {
             out.extend(tail);
@@ -755,34 +833,33 @@ fn is_conversation(r: &Value) -> bool {
     }
 }
 
-/// Complete records in the last `window` bytes, never before `head_end`.
-fn tail_window(
+fn complete_json_lines(data: &[u8]) -> &[u8] {
+    let end = data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    &data[..end]
+}
+
+/// Read up to the captured end, even if more data has arrived. Include one byte
+/// before the window to tell a line boundary from the middle of a record.
+fn read_window<'a>(
     file: &mut File,
     head_end: u64,
     size: u64,
     window: u64,
-) -> std::io::Result<Vec<(u64, Value)>> {
-    let mut tail_start = head_end.max(size.saturating_sub(window));
-    file.seek(SeekFrom::Start(tail_start))?;
-    let mut tail = Vec::with_capacity(window as usize);
-    file.take(window).read_to_end(&mut tail)?;
-    let mut slice: &[u8] = &tail;
-    if tail_start > head_end {
-        // Landed mid-record: skip to the next line start.
-        match slice.iter().position(|b| *b == b'\n') {
-            Some(first) => {
-                tail_start += first as u64 + 1;
-                slice = &slice[first + 1..];
-            }
-            None => slice = &[],
-        }
-    }
-    let end = slice
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    Ok(records(&slice[..end], tail_start))
+    buf: &'a mut Vec<u8>,
+) -> std::io::Result<(u64, &'a [u8])> {
+    let start = head_end.max(size.saturating_sub(window));
+    let read_from = head_end.max(start.saturating_sub(1));
+    file.seek(SeekFrom::Start(read_from))?;
+    buf.clear();
+    file.take(size - read_from).read_to_end(buf)?;
+    let skip = if read_from < start {
+        buf.iter()
+            .position(|b| *b == b'\n')
+            .map_or(buf.len(), |i| i + 1)
+    } else {
+        0
+    };
+    Ok((read_from + skip as u64, &buf[skip..]))
 }
 
 /// Newest `limit` events of a transcript, reading backwards in growing windows
@@ -810,43 +887,22 @@ pub fn read_events_before(
     let size = file.metadata()?.len();
     let size = before.map_or(size, |end| end.min(size));
     let mut window: u64 = 2 * 1024 * 1024;
+    let mut buf = Vec::new();
     loop {
-        let start = size.saturating_sub(window);
-        file.seek(SeekFrom::Start(start))?;
-        let mut raw = Vec::with_capacity((size - start) as usize);
-        (&mut file).take(size - start).read_to_end(&mut raw)?;
-        let mut slice: &[u8] = &raw;
-        let mut offset = start;
-        if start > 0 {
-            match slice.iter().position(|b| *b == b'\n') {
-                Some(first) => {
-                    offset += first as u64 + 1;
-                    slice = &slice[first + 1..];
-                }
-                None => slice = &[],
-            }
-        }
-        if jsonl {
-            // Keep an unfinished JSON record for the next poll.
-            let end = slice
-                .iter()
-                .rposition(|b| *b == b'\n')
-                .map(|i| i + 1)
-                .unwrap_or(0);
-            slice = &slice[..end];
-        }
+        let (offset, slice) = read_window(&mut file, 0, size, window, &mut buf)?;
         let mut events = if jsonl {
-            json_events(&records(slice, offset))
+            json_events(&records(complete_json_lines(slice), offset))
         } else {
             plain_events(slice, offset)
         };
-        if events.len() > limit || start == 0 || window >= 16 * 1024 * 1024 {
+        if events.len() > limit || size <= window || window >= MAX_PAGE_WINDOW {
             let mut skip = events.len().saturating_sub(limit);
             // Do not cut inside the events of one record.
-            while skip > 0 && events[skip - 1].offset == events[skip].offset {
+            while skip > 0 && skip < events.len() && events[skip - 1].offset == events[skip].offset
+            {
                 skip -= 1;
             }
-            let has_older = start > 0 || skip > 0;
+            let has_older = size > window || skip > 0;
             return Ok((events.split_off(skip), has_older));
         }
         window *= 2;
@@ -896,6 +952,190 @@ pub(crate) mod tests {
             assistant["agentId"] = json!(child);
         }
         vec![user, assistant]
+    }
+
+    #[test]
+    fn capped_reader_bounds_memory_and_reports_each_line_shape() {
+        use std::io::BufReader;
+        // A tiny buffer makes every line span several `fill_buf` chunks.
+        let data = b"short\nthis line is too long\n\nend-without-newline-too-long";
+        let mut reader = BufReader::with_capacity(3, &data[..]);
+        let mut buf = Vec::new();
+        let mut shapes = Vec::new();
+        while let Some(found) = read_line_capped(&mut reader, &mut buf, 8).unwrap() {
+            assert!(buf.len() <= 8);
+            shapes.push((found, String::from_utf8(buf.clone()).unwrap()));
+        }
+        assert_eq!(
+            shapes,
+            [
+                (CappedLine::Complete(6), "short\n".to_owned()),
+                (CappedLine::Oversized(22), "this lin".to_owned()),
+                (CappedLine::Complete(1), "\n".to_owned()),
+                (
+                    CappedLine::Partial {
+                        read: 28,
+                        over: true
+                    },
+                    "end-with".to_owned()
+                ),
+            ]
+        );
+        let mut empty = BufReader::new(&b""[..]);
+        assert_eq!(read_line_capped(&mut empty, &mut buf, 8).unwrap(), None);
+        let mut partial = BufReader::new(&b"{\"a\""[..]);
+        assert_eq!(
+            read_line_capped(&mut partial, &mut buf, 8).unwrap(),
+            Some(CappedLine::Partial {
+                read: 4,
+                over: false
+            })
+        );
+    }
+
+    #[test]
+    fn an_empty_page_behind_a_giant_record_still_has_a_cursor() {
+        let path = temp_transcript();
+        let mut data = jsonl(&[json!({"type":"assistant","message":{"content":"old"}})]);
+        data.extend_from_slice(b"{\"padding\":\"");
+        data.extend(std::iter::repeat_n(b'x', MAX_PAGE_WINDOW as usize + 1024));
+        data.extend_from_slice(b"\"}\n");
+        std::fs::write(&path, &data).unwrap();
+        let size = data.len() as u64;
+
+        let (events, older) = read_last_events(&path, true, 5).unwrap();
+        assert!(events.is_empty() && older);
+        let cursor = page_cursor(&events, older, size).unwrap();
+        assert_eq!(cursor, size - MAX_PAGE_WINDOW);
+        let (events, older) = read_events_before(&path, true, 5, Some(cursor)).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!((events[0].offset, events[0].text.as_str()), (0, "old"));
+        assert!(!older);
+        assert_eq!(page_cursor(&events, older, cursor), None);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    fn temp_transcript() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "seeagents-transcript-{}.jsonl",
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    #[test]
+    fn growing_transcript_recovers_split_utf8_only_after_the_line_is_complete() {
+        use std::io::Write;
+
+        let path = temp_transcript();
+        let mut writer = File::create(&path).unwrap();
+        assert!(bounded_records(&path).unwrap().is_empty());
+        assert_eq!(read_last_events(&path, true, 5).unwrap(), (vec![], false));
+
+        let mut data = jsonl(&[json!({"type":"assistant","message":{"content":"first"}})]);
+        data.extend_from_slice(b"{broken\n{\"text\":\"\xff\"}\n");
+        // Cross the head boundary so the partial final line is read by the tail scanner.
+        data.extend(std::iter::repeat_n(b'?', HEAD_BYTES as usize));
+        data.push(b'\n');
+        let second = data.len() as u64;
+        data.extend(jsonl(&[
+            json!({"type":"assistant","message":{"content":"second"}}),
+        ]));
+        let third = data.len() as u64;
+        data.extend_from_slice(br#"{"type":"assistant","message":{"content":""#);
+        let letter = "끝".as_bytes();
+        data.push(letter[0]);
+        writer.write_all(&data).unwrap();
+
+        let mut reader = File::open(&path).unwrap();
+        let size = reader.metadata().unwrap().len();
+        let (events, older) = read_last_events(&path, true, 5).unwrap();
+        let messages = |events: &[ChatEvent]| {
+            events
+                .iter()
+                .map(|e| (e.offset, e.text.clone()))
+                .collect::<Vec<_>>()
+        };
+        let before_append = vec![(0, "first".to_owned()), (second, "second".to_owned())];
+        assert_eq!(messages(&events), before_append);
+        assert!(!older);
+
+        writer.write_all(&letter[1..]).unwrap();
+        writer.write_all(b"\"}}").unwrap();
+        assert_eq!(
+            messages(&json_events(&bounded_records(&path).unwrap())),
+            before_append
+        );
+        writer.write_all(b"\n").unwrap();
+        // The writer finished after this reader took its size snapshot.
+        let snapshot = bounded_records_at_size(&mut reader, size).unwrap();
+        assert_eq!(messages(&json_events(&snapshot)), before_append);
+        let mut after_append = before_append;
+        after_append.push((third, "끝".to_owned()));
+        assert_eq!(
+            messages(&json_events(&bounded_records(&path).unwrap())),
+            after_append
+        );
+        assert_eq!(
+            messages(&read_last_events(&path, true, 5).unwrap().0),
+            after_append
+        );
+        assert_eq!(read_last_events(&path, true, 0).unwrap(), (vec![], true));
+        drop(writer);
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn multi_megabyte_assistant_message_is_clipped_at_a_character_boundary() {
+        let text = "끝 ".repeat(3 * 1024 * 1024 / "끝 ".len());
+        let data = jsonl(&[json!({"type":"assistant","message":{"content":text}})]);
+        let events = json_events(&records(&data, 0));
+        assert_eq!(events.len(), 1);
+        assert!(events[0].truncated);
+        let visible = events[0].text.strip_suffix(TRUNCATED_NOTE).unwrap();
+        assert_eq!(visible.chars().count(), MAX_EVENT_CHARS);
+        assert!(text.starts_with(visible));
+    }
+
+    #[test]
+    fn long_transcript_keeps_record_aligned_with_tail_and_paginates_past_giant_line() {
+        let path = temp_transcript();
+        let mut data = jsonl(&[json!({"type":"assistant","message":{"content":"old"}})]);
+        data.extend(b"{}\n".repeat(100_000));
+        data.extend_from_slice(b"{\"padding\":\"");
+        data.extend(std::iter::repeat_n(b'x', 3 * 1024 * 1024));
+        data.extend_from_slice(b"\"}\n");
+
+        let boundary = data.len() as u64;
+        let last = jsonl(&[json!({"type":"assistant","message":{"content":"latest"}})]);
+        data.extend(jsonl(&[
+            json!({"type":"assistant","message":{"content":"boundary"}}),
+        ]));
+        // Exactly TAIL_BYTES from the boundary to EOF, with another visible event at EOF.
+        data.resize(
+            boundary as usize + TAIL_BYTES as usize - last.len() - 1,
+            b' ',
+        );
+        data.push(b'\n');
+        let latest = data.len() as u64;
+        data.extend(last);
+        std::fs::write(&path, &data).unwrap();
+
+        let events = json_events(&bounded_records(&path).unwrap());
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| (e.offset, e.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, "old"), (boundary, "boundary"), (latest, "latest")]
+        );
+        let (newest, older) = read_last_events(&path, true, 1).unwrap();
+        assert_eq!(newest, events[2..]);
+        assert!(older);
+        let (previous, older) = read_events_before(&path, true, 2, Some(newest[0].offset)).unwrap();
+        assert_eq!(previous, events[..2]);
+        assert!(!older);
+        std::fs::remove_file(path).unwrap();
     }
 
     // Ported from test_sessions.py::test_malformed_and_partial_records_are_ignored_and_claude_diff_is_explicit
@@ -1118,6 +1358,41 @@ pub(crate) mod tests {
         assert!(events[1].failed);
         assert!(!events[2].failed);
         assert_eq!(events[2].text, "fine");
+    }
+
+    #[test]
+    fn plain_log_pagination_preserves_offsets_around_invalid_and_partial_utf8() {
+        use std::io::Write;
+
+        let path = temp_transcript();
+        let first = b"user\r\ninvalid \xff\r\n";
+        let mut writer = File::create(&path).unwrap();
+        writer.write_all(first).unwrap();
+        writer.write_all(b"codex\r\nanswer ").unwrap();
+        let letter = "끝".as_bytes();
+        writer.write_all(&letter[..2]).unwrap();
+
+        let (page, older) = read_last_events(&path, false, 1).unwrap();
+        assert!(older);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].offset, first.len() as u64);
+        assert_eq!(page[0].text, "answer �");
+        let (previous, older) = read_events_before(&path, false, 1, Some(page[0].offset)).unwrap();
+        assert!(!older);
+        assert_eq!(previous.len(), 1);
+        assert_eq!(
+            (previous[0].offset, previous[0].text.as_str()),
+            (0, "invalid �")
+        );
+
+        writer.write_all(&letter[2..]).unwrap();
+        let (page, _) = read_last_events(&path, false, 1).unwrap();
+        assert_eq!(
+            (page[0].offset, page[0].text.as_str()),
+            (first.len() as u64, "answer 끝")
+        );
+        drop(writer);
+        std::fs::remove_file(path).unwrap();
     }
 
     // Ported from test_plain_privacy.py::test_masking_precedes_all_markers_and_preserves_original_byte_offsets

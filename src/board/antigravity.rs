@@ -10,7 +10,8 @@ use super::status::{NeedsSource, RECENT_SECONDS, Status, Writer};
 use super::subagents::{iso, parse_timestamp, seconds_between};
 use super::tokens::TokenUsage;
 use super::transcript::{
-    AGY_NOISE_TOOLS, EventLine, agy_args, agy_questions, agy_result_text, feed, json_events,
+    AGY_NOISE_TOOLS, CappedLine, EventLine, MAX_RECORD_BYTES, agy_args, agy_questions,
+    agy_result_text, feed, json_events, read_line_capped,
 };
 use super::{
     BoardSession, NeedsInfo, Roots, StatusCounts, doing_line, folder_name, is_safe_id,
@@ -20,7 +21,7 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::File,
-    io::{BufRead, BufReader, Seek, SeekFrom},
+    io::{BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
@@ -169,8 +170,10 @@ fn brain_transcripts(root: &Path) -> Vec<(String, PathBuf, SystemTime)> {
 
 #[derive(Debug, Clone, Default)]
 struct Scan {
-    /// Bytes consumed (always at a line start).
+    /// Bytes consumed (at a line start unless `in_long_line`).
     offset: u64,
+    /// `offset` stopped inside an unfinished record longer than `MAX_RECORD_BYTES`.
+    in_long_line: bool,
     request: String,
     request_lines: Vec<String>,
     /// A human typed something (`USER_INPUT` from `USER_EXPLICIT`); child agents never do.
@@ -231,6 +234,9 @@ impl Scan {
                 if self.request.is_empty()
                     && let Some(visible) = crate::sessions::visible_user_text(raw)
                 {
+                    // Redact the whole prompt first: split into lines, a multi-line
+                    // secret loses the field name that marks it.
+                    let visible = redact(&visible);
                     self.request = plain_request(&visible);
                     self.request_lines = request_lines(&visible);
                 }
@@ -242,9 +248,15 @@ impl Scan {
                 {
                     model.clone_into(&mut self.model);
                 }
-                self.input += u64_field(&record, "input_tokens");
-                self.output += u64_field(&record, "output_tokens");
-                self.cache_read += u64_field(&record, "cache_read_tokens");
+                self.input = self
+                    .input
+                    .saturating_add(u64_field(&record, "input_tokens"));
+                self.output = self
+                    .output
+                    .saturating_add(u64_field(&record, "output_tokens"));
+                self.cache_read = self
+                    .cache_read
+                    .saturating_add(u64_field(&record, "cache_read_tokens"));
                 self.requests += 1;
                 self.question = None;
                 for call in record
@@ -294,25 +306,39 @@ impl Scan {
         }
     }
 
-    /// Read the complete lines after `self.offset`.
-    fn advance(&mut self, path: &Path) -> std::io::Result<()> {
+    /// Read complete lines up to the length observed at the start of this poll.
+    fn advance(&mut self, path: &Path, length: u64) -> std::io::Result<()> {
         let mut file = File::open(path)?;
         file.seek(SeekFrom::Start(self.offset))?;
-        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        let mut reader = BufReader::with_capacity(256 * 1024, file.take(length - self.offset));
         let mut line = Vec::new();
-        loop {
-            line.clear();
-            let n = reader.read_until(b'\n', &mut line)?;
-            // An unfinished last line is left for the next poll.
-            if n == 0 || line.last() != Some(&b'\n') {
-                break;
-            }
-            let start = self.offset;
-            self.offset += n as u64;
-            if let Ok(record) = serde_json::from_slice::<Value>(&line)
-                && record.is_object()
-            {
-                self.apply(start, record);
+        while let Some(found) = read_line_capped(&mut reader, &mut line, MAX_RECORD_BYTES)? {
+            match found {
+                CappedLine::Complete(n) => {
+                    let start = self.offset;
+                    self.offset += n as u64;
+                    if std::mem::take(&mut self.in_long_line) {
+                        continue; // The end of an oversized record.
+                    }
+                    if let Ok(record) = serde_json::from_slice::<Value>(&line)
+                        && record.is_object()
+                    {
+                        self.apply(start, record);
+                    }
+                }
+                CappedLine::Oversized(n) => {
+                    self.offset += n as u64;
+                    self.in_long_line = false;
+                }
+                CappedLine::Partial { read, over } => {
+                    // An unfinished last line is left for the next poll, unless it is
+                    // already too long to keep.
+                    if over || self.in_long_line {
+                        self.offset += read as u64;
+                        self.in_long_line = true;
+                    }
+                    break;
+                }
             }
         }
         Ok(())
@@ -324,7 +350,10 @@ impl Scan {
             output: self.output,
             cache_creation: 0,
             cache_read: self.cache_read,
-            total: self.input + self.output + self.cache_read,
+            total: self
+                .input
+                .saturating_add(self.output)
+                .saturating_add(self.cache_read),
             requests: self.requests,
             estimated: true,
         }
@@ -355,10 +384,10 @@ fn scan(path: &Path) -> Option<Arc<Scan>> {
     let cached = scan_cache().lock().ok().and_then(|g| g.get(path).cloned());
     let mut state = match cached {
         Some((len, modified, state)) if (len, modified) == signature => return Some(state),
-        Some((_, _, state)) if state.offset <= signature.0 => Scan::clone(&state),
+        Some((len, _, state)) if len < signature.0 => Scan::clone(&state),
         _ => Scan::default(),
     };
-    state.advance(path).ok()?;
+    state.advance(path, signature.0).ok()?;
     let records: Vec<(u64, Value)> = state.tail.iter().cloned().collect();
     state.lines = feed(&json_events(&records), 6);
     let state = Arc::new(state);
@@ -532,6 +561,10 @@ fn is_busy(conversation: &Conversation, now: SystemTime, stale_seconds: f64) -> 
     }
 }
 
+fn turn_busy(recent_and_busy: bool, child_running: bool, owned_turn_running: bool) -> bool {
+    recent_and_busy || child_running || owned_turn_running
+}
+
 fn classify(conversation: &Conversation, scan: &Scan, busy: bool) -> Status {
     let killed = conversation.summary.as_ref().is_some_and(|s| s.killed);
     if killed {
@@ -603,7 +636,20 @@ pub(super) fn board_sessions(
             subagent_counts.add(status);
         }
 
-        let busy = is_busy(&conversation, now, thresholds.stale_seconds) || child_running;
+        // A turn SeeAgents itself is running is working however long the command
+        // stays silent; without this the card turns "done" and loses its stop button.
+        let owned_turn = crate::sessions::owned::owns(
+            crate::models::ProviderKind::Antigravity,
+            &conversation.id,
+        ) && !crate::sessions::owned::owned_idle(
+            crate::models::ProviderKind::Antigravity,
+            &conversation.id,
+        );
+        let busy = turn_busy(
+            is_busy(&conversation, now, thresholds.stale_seconds),
+            child_running,
+            owned_turn,
+        );
         let status = classify(&conversation, &scan, busy);
         let age = seconds_between(now, last);
         if status == Status::Done
@@ -709,6 +755,7 @@ mod tests {
     use crate::board::process::ProcessSnapshot;
     use crate::board::{BoardSnapshot, build_board_from};
     use serde_json::json;
+    use std::io::Write;
     use std::time::Duration;
 
     fn write_transcript(root: &Path, id: &str, rows: &[Value], age_seconds: u64) -> PathBuf {
@@ -997,7 +1044,6 @@ mod tests {
             .append(true)
             .open(&path)
             .unwrap();
-        use std::io::Write;
         writeln!(more, "{}", planner(1, json!([]), Some("Answer"))).unwrap();
         write!(more, "{{\"step_index\": 2, \"type\": \"GEN").unwrap();
         drop(more);
@@ -1006,6 +1052,173 @@ mod tests {
         assert_eq!(second.request, "First");
         assert_eq!(second.last_kind, "PLANNER_RESPONSE");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn scan_skips_corrupt_rows_and_retries_a_split_utf8_record() {
+        let (base, roots) = temp_root("split");
+        let path = write_transcript(&roots.antigravity[0], "conv-a", &[], 0);
+        let empty = scan(&path).unwrap();
+        assert_eq!(empty.offset, 0);
+        assert!(!empty.has_user);
+        assert!(empty.lines.is_empty());
+
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let bad = b"{bad json}\n{\"type\":\"ERROR_MESSAGE\",\"content\":\"\xe2\x82\"}\n";
+        writer.write_all(bad).unwrap();
+        let row = format!("{}\n", user(0, "질문"));
+        let split = row.find('질').unwrap() + 1;
+        writer.write_all(&row.as_bytes()[..split]).unwrap();
+        let partial = scan(&path).unwrap();
+        assert_eq!(partial.offset, bad.len() as u64);
+        assert!(!partial.has_user);
+        assert!(partial.last_kind.is_empty());
+
+        writer.write_all(&row.as_bytes()[split..]).unwrap();
+        let complete = scan(&path).unwrap();
+        assert_eq!(complete.offset, (bad.len() + row.len()) as u64);
+        assert_eq!(complete.request, "질문");
+        assert!(complete.has_user);
+        assert_eq!(complete.tail.len(), 1);
+        assert_eq!(complete.tail[0].0, bad.len() as u64);
+        drop(writer);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn scan_leaves_bytes_appended_after_the_length_check_for_the_next_poll() {
+        let (base, roots) = temp_root("growing");
+        let path = write_transcript(&roots.antigravity[0], "conv-a", &[user(0, "First")], 0);
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let first_end = writer.metadata().unwrap().len();
+        let row = format!("{}\n", planner(1, json!([]), Some("Answer")));
+        writer.write_all(&row.as_bytes()[..8]).unwrap();
+        let poll_end = writer.metadata().unwrap().len();
+        writer.write_all(&row.as_bytes()[8..]).unwrap();
+        let mut state = Scan::default();
+        state.advance(&path, poll_end).unwrap();
+        assert_eq!(state.offset, first_end);
+        assert_eq!(state.last_kind, "USER_INPUT");
+        let end = writer.metadata().unwrap().len();
+        state.advance(&path, end).unwrap();
+        state.advance(&path, end).unwrap();
+        assert_eq!(state.offset, end);
+        assert_eq!(state.last_kind, "PLANNER_RESPONSE");
+        assert_eq!(state.tokens().total, 1110);
+        assert_eq!(state.requests, 1);
+        drop(writer);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn scan_counts_large_records_and_retains_only_the_recent_tail() {
+        let (base, roots) = temp_root("large");
+        let path = write_transcript(&roots.antigravity[0], "conv-a", &[], 0);
+        let mut writer = std::io::BufWriter::new(File::create(&path).unwrap());
+        let padding = "x".repeat(3 * 1024 * 1024);
+        writeln!(
+            writer,
+            "{{\"padding\":\"{padding}\",\"type\":\"PLANNER_RESPONSE\",\"input_tokens\":9}}"
+        )
+        .unwrap();
+        const ROWS: usize = 30_000;
+        for step in 0..ROWS {
+            writeln!(
+                writer,
+                "{{\"type\":\"PLANNER_RESPONSE\",\"step_index\":{step},\"output_tokens\":2}}"
+            )
+            .unwrap();
+        }
+        writer.flush().unwrap();
+        drop(writer);
+        let state = scan(&path).unwrap();
+        assert_eq!(state.offset, std::fs::metadata(&path).unwrap().len());
+        assert_eq!(state.requests, ROWS + 1);
+        assert_eq!(state.tokens().total, 9 + 2 * ROWS as u64);
+        assert_eq!(state.tail.len(), TAIL_RECORDS);
+        assert_eq!(
+            state.tail.front().unwrap().1["step_index"],
+            ROWS - TAIL_RECORDS
+        );
+        assert_eq!(state.tail.back().unwrap().1["step_index"], ROWS - 1);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn scan_rebuilds_after_a_file_with_a_partial_tail_shrinks() {
+        let (base, roots) = temp_root("shrink");
+        let path = write_transcript(&roots.antigravity[0], "conv-a", &[user(0, "Old")], 0);
+        let mut writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writer.write_all(&[b' '; 512]).unwrap();
+        drop(writer);
+        assert_eq!(scan(&path).unwrap().request, "Old");
+        std::fs::write(&path, format!("{}\n", user(0, "New request"))).unwrap();
+        let state = scan(&path).unwrap();
+        assert_eq!(state.request, "New request");
+        assert_eq!(state.tail.len(), 1);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn scan_saturates_corrupt_token_counts() {
+        let (base, roots) = temp_root("overflow");
+        let row = json!({"type": "PLANNER_RESPONSE", "input_tokens": u64::MAX,
+            "output_tokens": u64::MAX, "cache_read_tokens": u64::MAX});
+        let path = write_transcript(&roots.antigravity[0], "conv-a", &[row.clone(), row], 0);
+        let usage = scan(&path).unwrap().tokens();
+        assert_eq!(usage.requests, 2);
+        assert_eq!(
+            (usage.input, usage.output, usage.cache_read, usage.total),
+            (u64::MAX, u64::MAX, u64::MAX, u64::MAX)
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn prompt_lines_are_cut_from_the_redacted_prompt() {
+        let mut scan = Scan::default();
+        let prompt = "Deploy\nprivate_key: \"line-one-of-the-key\nsecond-line-of-the-key\"";
+        scan.apply(0, user(0, prompt));
+        assert_eq!(scan.request, "Deploy");
+        assert!(
+            scan.request_lines
+                .iter()
+                .all(|l| !l.contains("second-line-of-the-key")),
+            "{:?}",
+            scan.request_lines
+        );
+    }
+
+    #[test]
+    fn a_silent_owned_turn_stays_running() {
+        let quiet = Conversation {
+            id: "conv-a".to_owned(),
+            path: PathBuf::from("conv-a.jsonl"),
+            written: SystemTime::UNIX_EPOCH,
+            summary: None,
+        };
+        let scan = Scan {
+            last_kind: "PLANNER_RESPONSE".to_owned(),
+            ..Scan::default()
+        };
+        // The database row went stale, no child runs: only the owned turn says busy.
+        assert_eq!(
+            classify(&quiet, &scan, turn_busy(false, false, true)),
+            Status::Running
+        );
+        assert_eq!(
+            classify(&quiet, &scan, turn_busy(false, false, false)),
+            Status::Done
+        );
     }
 
     #[test]

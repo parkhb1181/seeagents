@@ -122,7 +122,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   const metaRef = useRef(meta);
   metaRef.current = meta;
   useEffect(() => {
-    if (!focusedSession || focusedSession.status !== 'done') return;
+    if (libraryView || !focusedSession || focusedSession.status !== 'done') return;
     const key = sessionKey(focusedSession);
     const mark = `${key}@${focusedSession.updated_at}`;
     if (seenFor.current === mark) return;
@@ -130,7 +130,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     if (isUnseen(focusedSession, metaRef.current[key], baseline)) {
       updateMeta(key, { unread: false, seenAt: new Date().toISOString() });
     }
-  }, [focusedSession, baseline, updateMeta]);
+  }, [focusedSession, baseline, updateMeta, libraryView]);
 
   // Restore the saved layout once settings are known.
   useEffect(() => {
@@ -165,7 +165,10 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   useEffect(() => {
     if (!restored || !openParam) return;
     const ref = parseOpenKey(openParam);
-    if (ref) dispatch({ type: 'open', ref });
+    if (ref) {
+      setLibraryView(null);
+      dispatch({ type: 'open', ref });
+    }
     // Consume the link and tell the router it is gone, so the same link works again
     // (a second notification for the same session must refocus it).
     history.replaceState(null, '', '#/');
@@ -209,7 +212,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   const expectArrival = useCallback(
     (ref: PaneRef) => {
       const key = paneKey(ref);
-      if (byKeyRef.current.has(key)) return;
+      if (phoneMode() || byKeyRef.current.has(key)) return;
       setArriving((prev) => new Set(prev).add(key));
       setTimeout(refreshBoard, 700);
       setTimeout(refreshBoard, 2500);
@@ -229,6 +232,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   const open = useCallback(
     (ref: PaneRef) => {
       if (suppressClick.current) return;
+      setLibraryView(null);
       expectArrival(ref);
       dispatch({ type: 'open', ref });
       // On a phone-sized screen the list covers the pane: get it out of the way.
@@ -238,6 +242,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   );
   const openNew = useCallback(
     (ref: PaneRef) => {
+      setLibraryView(null);
       expectArrival(ref);
       if (phoneMode()) {
         // A phone shows at most two sessions, one above the other: the second one goes
@@ -378,6 +383,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         const index = Number(e.key) - 1;
         if (index < layout.panes.length) {
           e.preventDefault();
+          setLibraryView(null);
           dispatch({ type: 'focus', index });
           requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-pane="${index}"]`)?.focus());
         }
@@ -389,13 +395,13 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       } else if (key === 'u' && e.shiftKey) {
         e.preventDefault();
         const next = nextNeeds(sessions, focusedKey);
-        if (next) dispatch({ type: 'open', ref: { provider: next.provider, id: next.id } });
+        if (next) open({ provider: next.provider, id: next.id });
         else setAnnounce(t('state.noNeeds'));
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [byKey, sessions, paneNumbers, layout.panes.length, focus, focusedKey, openNew, endDrag, openInWindow, t]);
+  }, [byKey, sessions, paneNumbers, layout.panes.length, focus, focusedKey, open, openNew, endDrag, openInWindow, t]);
 
   // One quota summary per agent, built once per dashboard answer (stable for memoized panes).
   const accounts = useMemo(() => {
@@ -405,14 +411,14 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     for (const account of rankedAccounts(data.accounts, data.recommendations)) {
       if (out.has(account.provider)) continue;
       out.set(account.provider, {
-        name: modelName(account, data.accounts),
+        name: modelName(account, data.accounts, settings.privacy.mask),
         five: pickWindows(account.windows).five?.remaining_percent ?? null,
         plan: account.plan,
         windows: account.windows,
       });
     }
     return out;
-  }, [dashboard.data]);
+  }, [dashboard.data, settings.privacy.mask]);
   const accountFor = (session: BoardSession | undefined): PaneAccount | null =>
     (session && accounts.get(session.provider)) || null;
 
@@ -481,7 +487,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         <StateCard tone="error" title={t('state.offlineTitle')} body={t('state.offlineBody')} action={{ label: t('common.retry'), onClick: board.refresh }} />
       </div>
     );
-  } else if (sessions.length === 0 && dashboard.data && dashboard.data.accounts.length === 0) {
+  } else if (count === 0 && sessions.length === 0 && dashboard.data && dashboard.data.accounts.length === 0) {
     main = <Onboarding />;
   } else if (sessions.length === 0 && count === 0) {
     main = (
@@ -583,8 +589,8 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
           />
         )}
         <main id="main" className="panes-wrap">
-          {!phone && <ApprovalsBar skip={(a) => shownInPane(a, paneNumbers)} />}
-          {libraryView ? (
+          {!phone && <ApprovalsBar skip={libraryView ? undefined : (a) => shownInPane(a, paneNumbers)} />}
+          {libraryView && (
             <Suspense
               fallback={
                 <div className="center-state">
@@ -596,15 +602,11 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
                 view={libraryView}
                 folders={folders}
                 onClose={() => setLibraryView(null)}
-                onOpenSession={(ref) => {
-                  setLibraryView(null);
-                  open(ref);
-                }}
+                onOpenSession={open}
               />
             </Suspense>
-          ) : (
-            <div className="panes">{main}</div>
           )}
+          <div className="panes" style={libraryView ? { display: 'none' } : undefined}>{main}</div>
         </main>
         {newSession && (
           <Suspense fallback={null}>

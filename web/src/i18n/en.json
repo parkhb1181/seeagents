@@ -30,10 +30,6 @@
     "search": "Search sessions",
     "empty": "No sessions",
     "noMatch": "No results for “{q}”",
-    "groupNeeds": "Needs input",
-    "groupRunning": "Running",
-    "groupAttention": "Needs attention",
-    "groupDone": "Done",
     "untitled": "Untitled",
     "paneBadge": "pane {n}",
     "rowMenu": "{title} menu",
@@ -64,7 +60,8 @@
     "agent": "Agent",
     "moreAgents": "{n} more agents",
     "openWindow": "Open in new window",
-    "splitBelow": "{title} — open below in split view"
+    "splitBelow": "{title} — open below in split view",
+    "moreAgents_one": "1 more agent"
   },
   "pane": {
     "label": "Pane {n}",
@@ -74,7 +71,8 @@
     "changes": "File changes only",
     "goWindow": "Go to window",
     "close": "Close pane {n}",
-    "resize": "Resize panes {a} and {b} (drag, arrow keys; double-click to reset)",
+    "resize": "Resize panes {a} and {b} (drag, arrow keys; double-click to split evenly)",
+    "phoneTranscriptUnavailable": "Antigravity history is available on the desktop.",
     "missingTitle": "Session not in list",
     "missingBody": "Ended a while ago or log moved · pick another session",
     "portTitle": "{command} is serving {url}: open",
@@ -97,7 +95,6 @@
     "noChanges": "No file changes",
     "empty": "No history",
     "following": "Following live",
-    "newActivity": "New activity",
     "showMore": "Show more",
     "showLess": "Show less",
     "openLink": "Open",
@@ -118,7 +115,8 @@
     "command": "Command",
     "result": "Result",
     "diff": "Edit",
-    "error": "Error"
+    "error": "Error",
+    "tool": "Tool call"
   },
   "dock": {
     "label": "Subagents",
@@ -136,11 +134,7 @@
     "done": "{n} done",
     "allDone": "All done",
     "collapse": "Collapse",
-    "expand": "Expand",
-    "onlyRunning": "Running only",
-    "none": "No subagents",
-    "hiddenDone": "+ {n} finished hidden",
-    "hiddenDone_one": "+ 1 finished hidden"
+    "expand": "Expand"
   },
   "composer": {
     "label": "Message to {title}",
@@ -150,15 +144,15 @@
     "send": "Send",
     "stop": "Stop",
     "new": "New session in this folder",
-    "newHint": "Type first message, then + → new session in this folder",
+    "newHint": "Type the first message and send it to start a new session.",
+    "manualPaste": "Paste the copied message into the matching conversation.",
     "newStarted": "New session started",
-    "sent": "Sent",
     "queued": "Queued · runs after current task",
     "sendError": "Send failed: {msg}",
     "stopped": "Stopped",
     "notRunning": "Nothing running",
     "needsTitle": "Awaiting input",
-    "needsHelp": "Permission prompts: answer in their own window",
+    "needsHelp": "Answer here if the request is in the permission list; otherwise answer in its own window.",
     "needsOwnedHelp": "Waiting for an answer you can give here in SeeAgents",
     "goWindow": "Go to window",
     "liveQueued": "Queued into the running Codex conversation",
@@ -207,16 +201,17 @@
     "fork": "New branch",
     "forkOff": "Send normally instead",
     "takeoverNote": "Open in {app}. Sending brings this conversation over to SeeAgents (as a copy) and continues it here; no window comes up.",
-    "toAppNote": "Pastes into the {app} window, which comes to the front for a moment.",
-    "sendToApp": "Send to the {app} window instead",
+    "toAppNote": "Pastes into {app}, which comes to the front for a moment.",
+    "sendToApp": "Send to {app} instead",
     "takeoverBack": "Bring it to SeeAgents",
     "broughtOver": "Brought over to SeeAgents and sent",
     "queueSend": "Add to queue",
     "plus": "Add",
     "plusCommands": "Commands",
     "plusShell": "Run a shell command",
-    "plusModel": "Model and effort",
-    "plusFork": "Send next as a new branch"
+    "plusModel": "Model and reasoning effort",
+    "plusFork": "Send next as a new branch",
+    "imageUnreadable": "This image could not be read."
   },
   "acct": {
     "title": "Accounts & limits",
@@ -238,7 +233,7 @@
     "resetIn": "Resets in {time} · {when}",
     "resetSoon": "Resetting soon",
     "noReset": "Reset time unknown",
-    "banked": "{n} banked resets · expire {when}",
+    "banked": "{n} banked resets · earliest expires {when}",
     "banked_one": "1 banked reset · expires {when}",
     "noBanked": "No banked resets",
     "disabled": "Paused",
@@ -254,7 +249,7 @@
     "tlBanked": "{name} banked resets expire",
     "tlRenewal": "{name} renews",
     "tlPromo": "{name} promotion ends",
-    "atRisk": "At risk",
+    "atRisk": "Check",
     "news": "Reset news",
     "forecast": "Codex reset chance · next 24h",
     "newsEmpty": "Community signals · official news",
@@ -296,7 +291,7 @@
     "readsTitle": "What SeeAgents reads",
     "reads1": "Session logs on this computer · read-only",
     "reads2": "Each provider's official usage page · for limits",
-    "reads3": "Nothing else sent · conversations, tokens, logins stay on this computer"
+    "reads3": "Conversations, tokens and logins stay on this computer · with external notifications on, session titles go to the address you set"
   },
   "state": {
     "emptyTitle": "No agents running",
@@ -363,7 +358,7 @@
     "claudeRoots": "Extra Claude log folders",
     "claudeRootsDesc": "Beyond the default · comma-separated",
     "codexRoots": "Extra Codex log folders",
-    "codexRootsDesc": "CODEX_HOME included automatically · comma-separated",
+    "codexRootsDesc": "Enter any additional Codex home folders, separated by commas.",
     "claudePath": "claude executable",
     "codexPath": "codex executable",
     "pathDesc": "Empty: auto-detect",
@@ -393,13 +388,13 @@
     "nBank": "Banked reset expiring",
     "nBankDesc": "24h before expiry",
     "quiet": "Quiet hours",
-    "quietDesc": "Notifications held silently during these hours",
+    "quietDesc": "No session desktop notifications during these hours (they are not shown later)",
     "quietHours": "Start – end",
     "quietStart": "Quiet hours start",
     "quietEnd": "Quiet hours end",
     "privacy": "Privacy",
-    "privacyDesc": "All data stays on this computer",
-    "privacyNote": "Conversations: read-only, never sent · Limits: official provider APIs only",
+    "privacyDesc": "Data stays on this computer · external notifications are sent only when turned on",
+    "privacyNote": "Conversations: read-only, kept on this computer (with external notifications on, only session titles go to the address you set) · Limits: official provider APIs only",
     "mask": "Screen-safe mode",
     "maskDesc": "Hides e-mails · blurs conversations (for screenshots)",
     "redact": "Hide secrets automatically",
@@ -421,7 +416,7 @@
     "updates": "Updates",
     "updatesDesc": "Update delivery",
     "autoUpdate": "Update automatically",
-    "autoUpdateDesc": "Pre-downloads new versions · applied on next launch",
+    "autoUpdateDesc": "Downloads new versions in advance. Choose “Restart to update” in the desktop tray to install.",
     "channel": "Channel",
     "stable": "Stable",
     "preview": "Preview",
@@ -437,7 +432,7 @@
     "credits": "Credits",
     "creditsDesc": "Based on nocap (MIT) · agent-board",
     "diagnostics": "Export diagnostics",
-    "diagnosticsDesc": "Settings and error logs only · no conversations",
+    "diagnosticsDesc": "App version, display settings, and whether the last settings save failed.",
     "export": "Export",
     "delegate": "Automatic cross-model delegation",
     "delegateDesc": "Claude Code and Codex hand reviews and independent tasks to each other on their own (only a short answer comes back; the one with more quota left is picked)",
@@ -480,7 +475,7 @@
     "relayOn": "relay connected",
     "relayConnecting": "connecting to relay",
     "relay": "Relay address",
-    "relayDesc": "To reach this computer away from home, enter a relay address (https). The relay only passes ciphertext along. Leave empty for same Wi-Fi only.",
+    "relayDesc": "To reach this computer away from home, enter a relay address (https). The relay only passes ciphertext along. Left empty, phones connect only on the same Wi-Fi, and only with same-Wi-Fi access allowed below.",
     "lanHttp": "Allow on the same Wi-Fi (plain HTTP)",
     "lanHttpDesc": "The phone app is loaded over unencrypted HTTP on the local network, so someone on the same network could alter it and take over the pairing. Turn on only on a network you trust; a relay (https) is safer.",
     "approvals": "Answer permission prompts from the phone",
@@ -494,7 +489,14 @@
     "external": "Also notify through",
     "externalDesc": "Sends the same notices (kinds above) to an ntfy topic or a webhook. Session titles leave this computer: use a private topic. https only.",
     "externalOff": "Off",
-    "externalUrl": "Address"
+    "externalUrl": "Address",
+    "errors": {
+      "lanOff": "Set a relay server, or allow same-Wi-Fi access on a network you trust.",
+      "noLan": "This computer’s local network address is not available. Check the Wi-Fi connection or set a relay server.",
+      "tooMany": "Too many phones are paired. Remove one you no longer use, then try again.",
+      "badRelay": "The relay address is not valid. Enter an https address.",
+      "expired": "The QR code expired. Make a new one."
+    }
   },
   "phoneApp": {
     "pairing": "Connecting this phone",
@@ -578,7 +580,8 @@
       "onceAt": "Once, {at}",
       "dailyAt": "Every day at {time}",
       "weeklyAt": "{days} at {time}",
-      "everyHours": "Every {n} hours"
+      "everyHours": "Every {n} hours",
+      "everyHours_one": "Every hour"
     },
     "day": {
       "mon": "Mon",
@@ -605,11 +608,11 @@
     "time": "Time",
     "hours": "Every how many hours",
     "model": "Model",
-    "effort": "Effort",
+    "effort": "Reasoning effort",
     "defaultModel": "Default",
     "agentLabel": "Agent",
     "err": {
-      "prompt": "Write a prompt.",
+      "prompt": "Write a prompt of up to 20,000 characters.",
       "name": "The name is too long.",
       "folder": "That folder does not exist on this computer.",
       "time": "Pick a time.",
@@ -639,7 +642,8 @@
       "failed": "Failed",
       "done": "Done"
     },
-    "toggle": "{n} notices while you were away"
+    "toggle": "{n} notices while you were away",
+    "toggle_one": "1 notice while you were away"
   },
   "review": {
     "title": "Review changes",
@@ -661,7 +665,9 @@
       "deleted": "Deleted",
       "modified": "Edited",
       "renamed": "Renamed"
-    }
+    },
+    "summary_one": "1 file changed",
+    "sendNotes_one": "Put 1 note in the message"
   },
   "limit": {
     "stopped": "Stopped: usage limit reached.",
@@ -691,7 +697,12 @@
     "push": "Push",
     "pushed": "Pushed.",
     "openPr": "Push and open a PR",
-    "prOpened": "Opened {url}"
+    "prOpened": "Opened {url}",
+    "prState": {
+      "open": "open",
+      "merged": "merged",
+      "closed": "closed"
+    }
   },
   "usage": {
     "title": "Usage",
@@ -699,7 +710,7 @@
     "days": "{n} days",
     "tokens": "Tokens",
     "cost": "API-equivalent cost",
-    "unpriced": "Codex models not priced",
+    "unpriced": "Models without a known price are left out of the cost estimate",
     "costNote": "From this computer's logs. Cost is what the same tokens would cost at Anthropic API list prices, not your subscription bill.",
     "perDay": "Tokens per day",
     "byModel": "Model",
@@ -724,8 +735,8 @@
     "apkLink": "Download the Android APK",
     "step3": "3. Turn on notifications",
     "step3Body": "Tap \"Turn on\" in the app to be told when an agent waits for you or finishes.",
-    "phones": "Connected phones",
-    "noPhones": "No phone connected yet.",
+    "phones": "Paired phones",
+    "noPhones": "No phone paired yet.",
     "more": "Notifications, relay and more in Settings →"
   },
   "act": {
@@ -779,6 +790,7 @@
     "setAuto": "Summarise idle conversations",
     "setAutoDesc": "Claude and Codex sessions SeeAgents runs, once idle a while with a big context · not Antigravity",
     "setMinutes": "Idle minutes before summarising",
-    "setTokens": "Smallest context to summarise (tokens, at least 100000)"
+    "setTokens": "Smallest context to summarise (tokens, at least 100000)",
+    "notCompacted": "Can’t summarise right now. Try again once the current turn ends."
   }
 }

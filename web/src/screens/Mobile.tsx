@@ -2,18 +2,20 @@ import { useCallback, useEffect, useState } from 'react';
 import { RefreshCw, Smartphone } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
+import { fmtTime } from '../lib/format';
+import { pairingError } from '../lib/pairing';
 import { APK_URL } from '../lib/phone';
+import { useSettings } from '../state/app';
 import type { PairingOffer, RemoteStatus } from '../types';
 
-
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
  * "Mobile connect": one QR that pairs the phone. On Android the page it opens offers
  * the app (APK); the app shares the browser's storage, so it opens already paired.
  */
 export function Mobile() {
-  const { t } = useT();
+  const { t, lang } = useT();
+  const { settings } = useSettings();
   const [remote, setRemote] = useState<RemoteStatus | null>(null);
   const [offer, setOffer] = useState<PairingOffer | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -26,7 +28,7 @@ export function Mobile() {
         setOffer(o);
         api.getRemote().then(setRemote, () => {});
       },
-      (e: unknown) => setError(errText(e)),
+      (e: unknown) => setError(e instanceof Error ? e.message : String(e)),
     );
   }, []);
 
@@ -50,7 +52,7 @@ export function Mobile() {
   // The QR is single-use: once a phone used it the desktop forgets the offer.
   const used = Boolean(offer && remote && remote.enabled && !remote.offer_expires_at);
   const fresh = offer && !expired && !used;
-  const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const clock = (iso: string) => fmtTime(iso, lang, settings.clock);
 
   return (
     <div className="app">
@@ -71,7 +73,7 @@ export function Mobile() {
               <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(offer.qr_svg)}`} alt={t('phone.qrAlt')} width={260} height={260} />
             ) : (
               <div className="mobile-qr-empty">
-                <p>{used ? t('mobile.used') : expired ? t('mobile.expired') : error ? t('phone.error', { msg: error }) : t('common.loading')}</p>
+                <p>{used ? t('mobile.used') : expired ? t('mobile.expired') : error ? pairingError(t, error) : t('common.loading')}</p>
               </div>
             )}
             <div className="mobile-qr-foot">
@@ -119,7 +121,7 @@ export function Mobile() {
                     <strong>{d.name}</strong>
                     <span className="muted small"> · {d.last_seen ? t('phone.lastSeen', { time: clock(d.last_seen) }) : t('phone.neverSeen')}</span>
                   </span>
-                  <button type="button" className="btn" onClick={() => api.removePhone(d.id).then(setRemote, (e: unknown) => setError(errText(e)))}>
+                  <button type="button" className="btn" onClick={() => api.removePhone(d.id).then(setRemote, (e: unknown) => setError(e instanceof Error ? e.message : String(e)))}>
                     {t('phone.remove')}
                   </button>
                 </li>

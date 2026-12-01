@@ -46,7 +46,51 @@ export const normalize = (s: string) => s.replace(/\s+/g, ' ').trim();
 /** Whether a transcript user message is the one typed as `typed`. */
 export function sameMessage(transcript: string, typed: string): boolean {
   const want = normalize(typed).slice(0, PREFIX);
-  return want.length > 0 && normalize(transcript).includes(want);
+  if (!want) return false;
+  const have = normalize(transcript);
+  return have.includes(want) || maskedSame(have, normalize(typed));
+}
+
+const MASK = '[REDACTED]';
+
+/**
+ * Whether a redacted transcript message is `typed` with its secrets masked: each
+ * masked spot stands for some text. Context may come before the typed text, and the
+ * transcript may be clipped (` …`) at the end. Without this the typed copy, secrets
+ * and all, would stay on screen beside the masked one until it expired.
+ */
+function maskedSame(have: string, typed: string): boolean {
+  const parts = have.split(MASK);
+  if (parts.length < 2) return false;
+  // The longest end of the first part that starts the typed text (context may precede it).
+  const first = parts[0];
+  let k = Math.min(first.length, typed.length);
+  while (k > 0 && !typed.startsWith(first.slice(first.length - k))) k--;
+  let at = k;
+  // Literal text the two share: none means only the masked spots could line up.
+  let shared = k;
+  for (let i = 1; i < parts.length; i++) {
+    const last = i === parts.length - 1;
+    const clipped = last && parts[i].endsWith('…');
+    const part = clipped ? parts[i].slice(0, -1).trimEnd() : parts[i];
+    // A masked spot covers at least one character.
+    if (!part) {
+      if (at >= typed.length) return false;
+      at += 1;
+      continue;
+    }
+    const found = typed.indexOf(part, at + 1);
+    if (found < 0) {
+      // Text added after the typed message (image paths): the typed text ends inside it.
+      for (let j = Math.max(at + 1, typed.length - part.length); j < typed.length; j++) {
+        if (part.startsWith(typed.slice(j))) return true;
+      }
+      return false;
+    }
+    at = found + part.length;
+    shared += part.length;
+  }
+  return shared > 0 || parts.every((p) => !p.trim());
 }
 
 const matches = (userTexts: string[], text: string) => userTexts.filter((u) => sameMessage(u, text)).length;
@@ -88,9 +132,8 @@ function comparable(text: string): string {
  * transcript lacks still, so its assistant messages are all older.
  *
  * `since`: how many transcript blocks there were when this reply message began.
- * When too little comes before a path to tell replies apart, only a message that
- * appeared after that point can be this one (an earlier reply of the same turn is
- * not). Negative: not known (the reply had ended before it was first seen), so any
+ * Only a message that appeared after that point can be this one. Negative: the
+ * start is unknown (the reply had ended before it was first seen), so any
  * reply after the prompt will do. `previous`: the reply message before this one; a
  * message that starts like it (written to the transcript late) is that one.
  */
@@ -104,18 +147,23 @@ export function caughtUp(
   if (!normalize(liveText)) return true;
   const want = comparable(liveText);
   const before = comparable(previous);
-  for (let i = blocks.length - 1; i >= 0; i--) {
+  let start = blocks.length;
+  while (start > 0 && blocks[start - 1].kind !== 'user') start--;
+  let previousSeen = false;
+  for (let i = start; i < blocks.length; i++) {
     const b = blocks[i];
-    if (b.kind === 'user') break;
     if (b.kind !== 'say') continue;
-    if (want.length >= 6) {
-      if (comparable(b.text ?? '').startsWith(want)) return true;
-      continue;
+    const text = b.text ?? '';
+    const prefix = comparable(text);
+    const looksPrevious = before.length >= 6 && prefix.startsWith(before);
+    // A late copy of the previous reply can share the entire comparable prefix.
+    // Consume it once, whether it arrived before or after the new segment began.
+    if (looksPrevious && !previousSeen) {
+      previousSeen = true;
+      const raw = normalize(text);
+      if (!raw.startsWith(normalize(liveText)) || raw.startsWith(normalize(previous))) continue;
     }
-    // Too little before a path to tell replies apart: a reply that appeared after
-    // this one began will do, unless it is plainly the one before.
-    if (since >= 0 && i < since) continue;
-    if (before.length >= 6 && comparable(b.text ?? '').startsWith(before)) continue;
+    if (i < since || (want.length >= 6 && !prefix.startsWith(want))) continue;
     return true;
   }
   return false;

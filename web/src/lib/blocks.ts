@@ -1,4 +1,4 @@
-import type { ChatEvent } from '../types';
+import type { ChatEvent, SessionEvents } from '../types';
 
 export interface CommandItem {
   key: string;
@@ -18,7 +18,7 @@ export type FilesBlock = { kind: 'files'; key: string; items: FileItem[] };
 export type DelegatedBlock = { kind: 'delegated'; key: string; count: number };
 
 export type Block =
-  | { kind: 'user'; key: string; text: string; at?: string }
+  | { kind: 'user'; key: string; text: string; at?: string; editOnly?: boolean }
   | { kind: 'say'; key: string; text: string; at?: string }
   | { kind: 'error'; key: string; text: string }
   | CommandsBlock
@@ -31,6 +31,7 @@ export const eventKey = (e: Pick<ChatEvent, 'offset' | 'index'>) => `${e.offset}
 export function sameBlock(a: Block, b: Block): boolean {
   if (a === b) return true;
   if (a.kind !== b.kind || a.key !== b.key) return false;
+  if (a.kind === 'user' && b.kind === 'user') return a.text === b.text && a.at === b.at && a.editOnly === b.editOnly;
   if ('text' in a && 'text' in b) return a.text === b.text;
   return JSON.stringify(a) === JSON.stringify(b);
 }
@@ -43,6 +44,31 @@ export function mergeEvents(prev: ChatEvent[], next: ChatEvent[]): ChatEvent[] {
   for (const e of prev) map.set(eventKey(e), e);
   for (const e of next) map.set(eventKey(e), e);
   return [...map.values()].sort((a, b) => a.offset - b.offset || a.index - b.index);
+}
+
+/** Bridge pages missed between polls. After a long absence leave older history
+ * to the pager instead of downloading the entire transcript in one request cycle. */
+export async function fillEventGap(
+  newest: SessionEvents,
+  lastOffset: number | undefined,
+  readBefore: (offset: number) => Promise<SessionEvents>,
+): Promise<SessionEvents> {
+  let page = newest;
+  const pages = [newest.events];
+  while (lastOffset !== undefined && page.has_older && page.events[0]?.offset > lastOffset && pages.length < 5) {
+    const before = page.events[0].offset;
+    let older: SessionEvents;
+    try {
+      older = await readBefore(before);
+    } catch {
+      // We already have the latest events; the pager can retry this gap later.
+      break;
+    }
+    if (!older.events.length || older.events[0].offset >= before) break;
+    pages.push(older.events);
+    page = older;
+  }
+  return page === newest ? newest : { ...newest, events: pages.reverse().flat(), has_older: page.has_older };
 }
 
 /** A command event that spawns a subagent (Claude `Task`/`Agent` tool, Codex `spawn_agent`). */
@@ -93,7 +119,13 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
     if (e.kind === 'user' || e.kind === 'assistant') {
       if (!e.text.trim()) continue;
       closeAll();
-      blocks.push({ kind: e.kind === 'user' ? 'user' : 'say', key, text: e.text, at: e.timestamp || undefined });
+      const message = { key, text: e.text, at: e.timestamp || undefined };
+      if (e.kind === 'user') {
+        const editOnly = e.truncated || /\[REDACTED\]|\[가림\]/.test(e.text);
+        blocks.push({ kind: 'user', ...message, editOnly });
+      } else {
+        blocks.push({ kind: 'say', ...message });
+      }
     } else if (e.kind === 'command') {
       files = null;
       if (isDelegation(e.text)) {

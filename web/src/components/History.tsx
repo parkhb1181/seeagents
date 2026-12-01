@@ -2,8 +2,8 @@ import { useEffect, useState } from 'react';
 import { ChevronRight, History as HistoryIcon } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
-import { dateFormat } from '../lib/format';
-import { useSessionMeta } from '../state/app';
+import { dateFormat, maskEmails } from '../lib/format';
+import { useSessionMeta, useSettings } from '../state/app';
 import type { HistoryItem, PaneRef } from '../types';
 
 const DEBOUNCE_MS = 250;
@@ -25,6 +25,8 @@ export function PastSessions({
 }) {
   const { t, lang } = useT();
   const { meta } = useSessionMeta();
+  const { settings: { privacy } } = useSettings();
+  const hideEmails = privacy.mask || privacy.redactSecrets;
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<HistoryItem[] | null>(null);
   const [total, setTotal] = useState(0);
@@ -77,14 +79,14 @@ export function PastSessions({
               const key = `${item.provider}:${item.id}`;
               const ref: PaneRef = { provider: item.provider, id: item.id };
               const name = meta[key]?.title?.trim() || item.title || t('sidebar.untitled');
-              const label = `${item.folder ?? item.provider} · ${name}`;
+              const label = maskEmails(`${item.folder ?? item.provider} · ${name}`, hideEmails);
               const paneNo = paneNumbers.get(key);
               return (
                 <li key={key} className="row">
                   <button
                     type="button"
                     className="row-main"
-                    title={`${label}\n${item.cwd}`}
+                    title={`${label}\n${maskEmails(item.cwd, hideEmails)}`}
                     onClick={(e) => (e.metaKey || e.ctrlKey ? onOpenNew(ref) : onOpen(ref))}
                   >
                     <span className={`prov-tag prov-${item.provider}`} aria-hidden="true">

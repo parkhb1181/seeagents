@@ -16,13 +16,16 @@ import { shareSnapshot } from '../lib/share';
 import type { BoardSnapshot, DashboardResponse, DeepPartial, Meta, SessionMeta, Settings } from '../types';
 import { DEFAULT_SETTINGS } from './defaults';
 
+import { legacyPhonePreferences, withoutInvalidField } from './settings';
+
 const LOCAL_KEY = 'seeagents.settings';
+const PHONE_OVERRIDES_KEY = 'seeagents.phone.settings-overrides';
 const SAVE_DEBOUNCE_MS = 400;
 
 interface SettingsCtx {
   settings: Settings;
   meta: Meta | null;
-  /** False until the first load attempt finished (successfully or not). */
+  /** True after restoring the persisted settings or accepting local storage on an older server. */
   loaded: boolean;
   /** Set when the last save failed; cleared by the next successful one. */
   saveError: string | null;
@@ -53,9 +56,9 @@ export function useData(): DataCtx {
   return ctx;
 }
 
-function readLocal(): DeepPartial<Settings> | undefined {
+function readLocal(key: string): DeepPartial<Settings> | undefined {
   try {
-    const raw = localStorage.getItem(LOCAL_KEY);
+    const raw = localStorage.getItem(key);
     return raw ? (JSON.parse(raw) as DeepPartial<Settings>) : undefined;
   } catch {
     return undefined;
@@ -76,11 +79,12 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const [loaded, setLoaded] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   /** 'remote' once /api/settings answered; 'local' when the route does not exist (older backend). */
-  const store = useRef<'remote' | 'local' | 'pending'>('pending');
+  const store = useRef<'remote' | 'local' | 'phone' | 'pending'>('pending');
   const pending = useRef<DeepPartial<Settings> | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const latest = useRef(settings);
-  latest.current = settings;
+  const confirmed = useRef(DEFAULT_SETTINGS);
+  const saving = useRef(false);
+  const phoneOverrides = useRef<DeepPartial<Settings>>({});
 
   useEffect(() => {
     let cancelled = false;
@@ -90,19 +94,32 @@ export function AppProviders({ children }: { children: ReactNode }) {
         const remote = await api.getSettings();
         if (cancelled) return;
         // A phone reads the desktop's settings but keeps its own changes to itself.
-        store.current = phoneMode() ? 'local' : 'remote';
+        store.current = phoneMode() ? 'phone' : 'remote';
+        confirmed.current = deepMerge(DEFAULT_SETTINGS, remote);
+        if (store.current === 'phone') {
+          const overrides = readLocal(PHONE_OVERRIDES_KEY);
+          const legacy = !overrides && readLocal(LOCAL_KEY);
+          phoneOverrides.current = overrides ?? legacyPhonePreferences(legacy || undefined, confirmed.current);
+          if (legacy) {
+            try {
+              localStorage.setItem(PHONE_OVERRIDES_KEY, JSON.stringify(phoneOverrides.current));
+              localStorage.removeItem(LOCAL_KEY);
+            } catch { /* Storage may be unavailable; the in-memory overrides still apply. */ }
+          }
+          confirmed.current = deepMerge(confirmed.current, phoneOverrides.current);
+        }
         // Keep anything the user changed while the request was in flight.
-        setSettings(deepMerge(deepMerge(DEFAULT_SETTINGS, remote as DeepPartial<Settings>), pending.current ?? undefined));
+        setSettings(deepMerge(confirmed.current, pending.current ?? undefined));
         setLoaded(true);
       } catch (e) {
         if (cancelled) return;
         if (e instanceof ApiError && (e.status === 404 || e.status === 405)) {
           store.current = 'local';
-          setSettings((s) => deepMerge(deepMerge(s, readLocal()), pending.current ?? undefined));
+          confirmed.current = deepMerge(DEFAULT_SETTINGS, readLocal(LOCAL_KEY));
+          setSettings(deepMerge(confirmed.current, pending.current ?? undefined));
           setLoaded(true);
         } else {
           // Backend not reachable yet: stay usable with defaults and try again.
-          setLoaded(true);
           retry = setTimeout(() => void load(), 5000);
         }
       }
@@ -121,11 +138,15 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const flush = useCallback(() => {
     clearTimeout(timer.current);
     const body = pending.current;
-    if (!body) return;
-    if (store.current === 'local') {
-      pending.current = null;
+    if (!body || saving.current) return;
+    if (store.current === 'local' || store.current === 'phone') {
+      const phone = store.current === 'phone';
+      const next = deepMerge(phone ? phoneOverrides.current : confirmed.current, body);
       try {
-        localStorage.setItem(LOCAL_KEY, JSON.stringify(latest.current));
+        localStorage.setItem(phone ? PHONE_OVERRIDES_KEY : LOCAL_KEY, JSON.stringify(next));
+        if (phone) phoneOverrides.current = next;
+        confirmed.current = deepMerge(confirmed.current, body);
+        pending.current = null;
         setSaveError(null);
       } catch (e) {
         setSaveError(e instanceof Error ? e.message : String(e));
@@ -137,14 +158,29 @@ export function AppProviders({ children }: { children: ReactNode }) {
       return;
     }
     pending.current = null;
+    saving.current = true;
+    let flushRemaining = true;
     api.patchSettings(body).then(
-      () => setSaveError(null),
+      (saved) => {
+        confirmed.current = deepMerge(DEFAULT_SETTINGS, saved);
+        setSaveError(null);
+      },
       (e: unknown) => {
-        // Put the unsent changes back so the next save carries them too.
-        pending.current = deepMerge(body, pending.current ?? undefined);
+        if (e instanceof ApiError && e.status === 400) {
+          const keep = deepMerge(withoutInvalidField(body, e.field), pending.current ?? undefined);
+          pending.current = Object.keys(keep).length ? keep : null;
+          setSettings(deepMerge(confirmed.current, keep));
+        } else {
+          // A transient failure keeps the unsent patch for the next save.
+          flushRemaining = pending.current !== null;
+          pending.current = deepMerge(body, pending.current ?? undefined);
+        }
         setSaveError(e instanceof Error ? e.message : String(e));
       },
-    );
+    ).finally(() => {
+      saving.current = false;
+      if (flushRemaining && pending.current) timer.current = setTimeout(flush, SAVE_DEBOUNCE_MS);
+    });
   }, []);
 
   const patch = useCallback(
@@ -188,7 +224,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
   // Polls keep unchanged parts (and the whole snapshot when only its timestamp moved),
   // so the workspace re-renders only what changed.
   const board = usePoll(api.getBoard, phoneMode() ? 15_000 : 1500, { share: shareBoard });
-  const dashboard = usePoll(() => api.getDashboard(lang), dashboardMs, { key: lang, share: shareSnapshot });
+  const dashboard = usePoll((signal) => api.getDashboard(lang, signal), dashboardMs, { key: lang, share: shareSnapshot });
 
   const settingsValue = useMemo(
     () => ({ settings, meta, loaded, saveError, patch }),

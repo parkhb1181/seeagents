@@ -5,7 +5,7 @@ use seeagents::ServerHandle;
 use std::{
     path::PathBuf,
     sync::{
-        Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -33,6 +33,8 @@ pub struct Shell {
     api_token: String,
     pub data_dir: PathBuf,
     server: Mutex<Option<ServerHandle>>,
+    /// Set once the server taken out of `server` has finished stopping (or was given up on).
+    stopped: Arc<Stopped>,
     quitting: AtomicBool,
     popover_hidden_at: Mutex<Option<Instant>>,
     /// Last session a notification was shown for (macOS reports a click only as "reopen").
@@ -46,6 +48,7 @@ impl Shell {
             api_token: server.api_token().to_owned(),
             data_dir: server.data_dir().to_path_buf(),
             server: Mutex::new(Some(server)),
+            stopped: Arc::default(),
             quitting: AtomicBool::new(false),
             popover_hidden_at: Mutex::new(None),
             last_notified: Mutex::new(None),
@@ -67,6 +70,34 @@ impl Shell {
 
     fn take_server(&self) -> Option<ServerHandle> {
         self.server.lock().ok().and_then(|mut slot| slot.take())
+    }
+}
+
+/// "The server has stopped", for every path that quits: the one that takes the
+/// server stops it, the others wait here for it to finish instead of returning at once.
+#[derive(Default)]
+struct Stopped {
+    done: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Stopped {
+    fn mark(&self) {
+        if let Ok(mut done) = self.done.lock() {
+            *done = true;
+        }
+        self.changed.notify_all();
+    }
+
+    /// `false` when `timeout` passed first.
+    fn wait(&self, timeout: Duration) -> bool {
+        let Ok(done) = self.done.lock() else {
+            return true;
+        };
+        self.changed
+            .wait_timeout_while(done, timeout, |done| !*done)
+            .map(|(done, _)| *done)
+            .unwrap_or(true)
     }
 }
 
@@ -102,6 +133,9 @@ fn guard_navigation<'a>(
 ) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
     let for_new_window = app.clone();
     builder
+        // Let the page see dropped files as HTML drop events (image attachments):
+        // on Windows the native handler would swallow them. No Tauri drop events are used.
+        .disable_drag_drop_handler()
         .on_navigation(move |url| {
             if is_own_url(url, port) || url.as_str() == "about:blank" {
                 return true;
@@ -382,22 +416,43 @@ pub fn toggle_popover(app: &AppHandle, icon: (f64, f64, f64, f64)) {
 
 // ---------------------------------------------------------------- quit
 
+/// The longest a quit waits for the server to stop.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+
 /// Stop the embedded server (waits for in-flight requests, removes `server.json`).
 /// Safe to call more than once. Must not be called from an async task.
 pub fn stop_server_blocking(app: &AppHandle) {
-    if let Some(server) = app.state::<Shell>().take_server() {
+    let Some(shell) = app.try_state::<Shell>() else {
+        return;
+    };
+    if let Some(server) = shell.take_server() {
         // The app must quit even if a part of the clean-up never returns: the
         // shutdown runs on the async runtime and the main thread waits for it at
         // most a few seconds (its own steps are bounded at about 8 s).
-        let (tx, rx) = std::sync::mpsc::channel();
+        let stopped = Arc::clone(&shell.stopped);
         tauri::async_runtime::spawn(async move {
             server.shutdown().await;
-            let _ = tx.send(());
+            stopped.mark();
         });
-        if rx.recv_timeout(std::time::Duration::from_secs(10)).is_err() {
-            eprintln!("SeeAgents: server shutdown did not finish in time; quitting anyway");
-        }
     }
+    // Whoever took the server (this call, the tray's Quit, the update hook) is stopping
+    // it: wait for that to finish, at most 10 s, so the process does not end mid-way.
+    if !shell.stopped.wait(SHUTDOWN_WAIT) {
+        eprintln!("SeeAgents: server shutdown did not finish in time; quitting anyway");
+        shell.stopped.mark();
+    }
+}
+
+/// Is the embedded server still up (not yet stopped for a quit or an update)?
+pub fn server_running(app: &AppHandle) -> bool {
+    app.try_state::<Shell>()
+        .is_some_and(|shell| shell.server.lock().is_ok_and(|slot| slot.is_some()))
+}
+
+/// Has a quit begun?
+pub fn is_quitting(app: &AppHandle) -> bool {
+    app.try_state::<Shell>()
+        .is_some_and(|shell| shell.is_quitting())
 }
 
 /// Quit for good: tray menu, tray popover button, or an update that needs a restart.
@@ -407,12 +462,13 @@ pub fn quit(app: &AppHandle) {
         return;
     }
     let server = shell.take_server();
+    let stopped = Arc::clone(&shell.stopped);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         if let Some(server) = server {
             // Never let a stuck clean-up keep the app from quitting.
-            let _ =
-                tokio::time::timeout(std::time::Duration::from_secs(10), server.shutdown()).await;
+            let _ = tokio::time::timeout(SHUTDOWN_WAIT, server.shutdown()).await;
+            stopped.mark();
         }
         app.exit(0);
     });
@@ -421,6 +477,27 @@ pub fn quit(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_quit_waits_for_the_first_one_to_finish() {
+        let stopped = Arc::new(Stopped::default());
+        assert!(
+            !stopped.wait(Duration::from_millis(20)),
+            "nothing stopped yet"
+        );
+
+        let by_first = Arc::clone(&stopped);
+        let first = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            by_first.mark();
+        });
+        let started = Instant::now();
+        assert!(stopped.wait(Duration::from_secs(5)));
+        assert!(started.elapsed() >= Duration::from_millis(90));
+        first.join().unwrap();
+        // Later calls return at once.
+        assert!(stopped.wait(Duration::ZERO));
+    }
 
     #[test]
     fn only_the_embedded_server_counts_as_our_own_page() {

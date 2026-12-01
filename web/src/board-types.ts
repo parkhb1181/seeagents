@@ -239,6 +239,8 @@ export interface SessionMeta {
   /** Name shown instead of the first request. Empty = none. */
   title?: string;
   pinned?: boolean;
+  /** Place among the pinned sessions (smaller first); unset ones follow by urgency. */
+  pinOrder?: number;
   unread?: boolean;
   archived?: boolean;
   /** When the user last looked at it (RFC 3339). A finish after this shows blue. */

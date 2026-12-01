@@ -50,18 +50,22 @@
     "markRead": "Mark as read",
     "rename": "Rename",
     "renameLabel": "Session name",
-    "archive": "Archive",
-    "unarchive": "Unarchive",
-    "archived": "Archived",
+    "archive": "Hide",
+    "unarchive": "Show again",
+    "archived": "Hidden",
     "trash": "Move to Trash",
     "trashTitle": "Move this session to the Trash?",
     "trashBody": "The transcript of “{title}” moves to the Trash. You can restore it from there.",
     "trashConfirm": "Move to Trash",
     "agent": "Agent",
-    "moreAgents": "{n} more agents",
     "openWindow": "Open in new window",
     "splitBelow": "{title} — open below in split view",
-    "moreAgents_one": "1 more agent"
+    "showHidden": "Show {n} hidden sessions",
+    "showHidden_one": "Show 1 hidden session",
+    "hideHidden": "Hide hidden sessions",
+    "pinDrop": "Drop here to pin",
+    "searchAll": "Search conversations for “{q}”",
+    "subToggle": "Subagents of {title}"
   },
   "pane": {
     "label": "Pane {n}",
@@ -134,7 +138,9 @@
     "done": "{n} done",
     "allDone": "All done",
     "collapse": "Collapse",
-    "expand": "Expand"
+    "expand": "Expand",
+    "waiting": "{n} waiting",
+    "failed": "{n} failed"
   },
   "composer": {
     "label": "Message to {title}",

@@ -1973,16 +1973,27 @@ pub async fn send_prompt_to_session(
         {
             // The page may only have a masked path (temp folders are redacted on the
             // board): then the transcript says where the session lives. Never `/`.
-            let from_log = (req.provider == ProviderKind::Claude
-                && !req.cwd.as_deref().is_some_and(|c| Path::new(c).is_dir()))
-            .then(|| workdirs::transcript_cwd(resume_id))
-            .flatten();
+            let from_log = if req.provider == ProviderKind::Claude
+                && !req.cwd.as_deref().is_some_and(|c| Path::new(c).is_dir())
+            {
+                let id = resume_id.to_owned();
+                tokio::task::spawn_blocking(move || workdirs::transcript_cwd(&id))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
             let recorded = from_log
                 .as_deref()
                 .or_else(|| req.cwd.as_deref().map(Path::new));
             // A Claude app scratch workspace may be gone by now; the session can
             // only be resumed from its own folder, so bring the empty folder back.
-            if let Some(dir) = recorded.filter(|d| workdirs::is_scratch(d) && !d.exists()) {
+            if let Some(dir) = recorded.filter(|d| {
+                workdirs::is_scratch(d)
+                    && !d.exists()
+                    && !d.to_string_lossy().contains("[REDACTED]")
+            }) {
                 let _ = std::fs::create_dir_all(dir);
             }
             let cwd = recorded.filter(|c| c.is_dir());
@@ -2523,52 +2534,63 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
     let dir_str = dir.display().to_string();
     let provider = req.provider;
     let path_env = enriched_path();
-    // Claude: a conversation SeeAgents holds, under an id chosen here.
-    let claude_id = (provider == ProviderKind::Claude).then(|| uuid::Uuid::new_v4().to_string());
-    let new_id = claude_id.clone();
-
-    tokio::spawn(async move {
-        // Codex and Antigravity: a session SeeAgents holds (see `owned`); the board
-        // finds it in the provider's own records. The CLI run below only when that
-        // could not start.
-        match provider {
-            ProviderKind::Codex => {
-                let choice = codex_choice(&req.model, &req.effort, &req.fast);
-                match owned::codex::start(&bin, &dir, &prompt, &choice).await {
-                    Err(e) if owned::codex::unavailable(&e) => {}
-                    _ => return,
-                }
-            }
-            ProviderKind::Antigravity => {
-                match owned::acp::start(&bin, &dir, &prompt, &acp_choice(&req.model, &req.effort))
-                    .await
-                {
-                    Ok(_) => return,
-                    Err(e) => tracing::warn!(error = %e, "agy acp did not start a conversation"),
-                }
-                let args = model_args(provider, req.model.as_deref(), req.effort.as_deref(), None);
-                if owned::stream::start(owned::stream::Cli::Agy, &bin, &dir, &prompt, args)
-                    .await
-                    .is_ok()
-                {
-                    return;
-                }
-            }
-            ProviderKind::Claude => {
-                if let Some(id) = claude_id.as_deref() {
-                    let args = model_args(
-                        provider,
-                        req.model.as_deref(),
-                        req.effort.as_deref(),
-                        req.fast.as_deref(),
-                    );
-                    match owned::stream::start_claude(&bin, &dir, id, &prompt, args).await {
-                        Ok(()) => return,
-                        Err(e) => tracing::warn!(error = %e, "could not hold a new claude session"),
-                    }
-                }
+    // A session SeeAgents holds (see `owned`), started before answering so a failure
+    // reaches the user and the new id lets the page open it at once. The one-shot
+    // CLI run below only when that way is not available at all.
+    let new_id: Option<String> = match provider {
+        ProviderKind::Codex => {
+            let choice = codex_choice(&req.model, &req.effort, &req.fast);
+            match owned::codex::start(&bin, &dir, &prompt, &choice).await {
+                Ok(id) => Some(id),
+                Err(e) if owned::codex::unavailable(&e) => None,
+                Err(e) => return Err(e),
             }
         }
+        ProviderKind::Antigravity => {
+            match owned::acp::start(&bin, &dir, &prompt, &acp_choice(&req.model, &req.effort)).await
+            {
+                Ok(id) => Some(id),
+                Err(e) if owned::acp::unavailable(&e) => {
+                    tracing::warn!(error = %e, "agy acp unavailable; using stream-json");
+                    let args =
+                        model_args(provider, req.model.as_deref(), req.effort.as_deref(), None);
+                    owned::stream::start(owned::stream::Cli::Agy, &bin, &dir, &prompt, args)
+                        .await?;
+                    // Named by agy once it answers: the board shows it then.
+                    return Ok(StartNewSessionResp {
+                        ok: true,
+                        provider,
+                        cwd: dir_str,
+                        hint: None,
+                        session_id: None,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        ProviderKind::Claude => {
+            let id = uuid::Uuid::new_v4().to_string();
+            let args = model_args(
+                provider,
+                req.model.as_deref(),
+                req.effort.as_deref(),
+                req.fast.as_deref(),
+            );
+            owned::stream::start_claude(&bin, &dir, &id, &prompt, args).await?;
+            Some(id)
+        }
+    };
+    if new_id.is_some() {
+        return Ok(StartNewSessionResp {
+            ok: true,
+            provider,
+            cwd: dir_str,
+            hint: None,
+            session_id: new_id,
+        });
+    }
+
+    tokio::spawn(async move {
         let mut cmd = crate::platform::cli_command(&bin);
         cmd.env("PATH", &path_env)
             .env("LANG", "en_US.UTF-8")
@@ -2595,9 +2617,6 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
                     req.effort.as_deref(),
                     req.fast.as_deref(),
                 ));
-                if let Some(id) = claude_id.as_deref() {
-                    cmd.args(["--session-id", id]);
-                }
                 cmd.args(["-p", "--", &prompt]);
             }
             // The conversation appears on the board through Antigravity's own records.

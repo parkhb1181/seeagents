@@ -38,6 +38,7 @@ import type { Lang } from './lib/format';
 import { phoneMode, phoneRequest } from './lib/phone';
 import { currentToken } from './lib/auth';
 import type { LiveSnapshot } from './lib/live';
+import { Lru } from './lib/share';
 
 /** `VITE_MOCK=1` at build/dev time, or `?mock=1` in the URL, serves fixtures instead of the backend. */
 export const MOCK: boolean =
@@ -56,18 +57,40 @@ export class ApiError extends Error {
 
 export const PAGE_SIZE = 400;
 
-async function request<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+/** Last answer per polled path: an unchanged one (304, or the same bytes) comes back as the same object. */
+interface Remembered {
+  etag: string | null;
+  text: string;
+  value: unknown;
+}
+const remembered = new Lru<string, Remembered>(32);
+
+/** The parsed body of `text`, or the remembered object when the bytes did not change. */
+function reuse(path: string, text: string, etag: string | null, parse: () => unknown): unknown {
+  const last = remembered.get(path);
+  if (last && last.text === text) {
+    if (etag) last.etag = etag;
+    return last.value;
+  }
+  const value = parse();
+  remembered.set(path, { etag, text, value });
+  return value;
+}
+
+async function request<T>(path: string, init: { method?: string; body?: unknown; remember?: boolean } = {}): Promise<T> {
   const method = init.method ?? 'GET';
+  const remember = init.remember === true && method === 'GET';
   if (MOCK) {
     const { mockRequest } = await import('./mock/server');
-    return mockRequest(method, path, init.body) as Promise<T>;
+    const value = await mockRequest(method, path, init.body);
+    return (remember ? reuse(path, JSON.stringify(value), null, () => value) : value) as T;
   }
   if (phoneMode()) {
     // On a paired phone: sealed and sent to the desktop (LAN or relay).
     try {
       const { status, body } = await phoneRequest(method, path, init.body);
       if (status >= 400) throw new ApiError(status, (body as { error?: string } | null)?.error ?? `HTTP ${status}`);
-      return body as T;
+      return (remember ? reuse(path, JSON.stringify(body), null, () => body) : body) as T;
     } catch (e) {
       if (e instanceof ApiError) throw e;
       const err = e as { status?: number; message?: string };
@@ -81,28 +104,35 @@ async function request<T>(path: string, init: { method?: string; body?: unknown 
   // This user's API token: other accounts on the computer can reach loopback too.
   const token = currentToken();
   if (token) headers.Authorization = `Bearer ${token}`;
+  // Ask whether the remembered answer is still current; the server answers 304 if so.
+  const last = remember ? remembered.get(path) : undefined;
+  if (last?.etag) headers['If-None-Match'] = last.etag;
   let res: Response;
   try {
     res = await fetch(path, {
       method,
       headers,
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      // Remembered answers are revalidated by hand, never served from the HTTP cache.
+      ...(remember ? { cache: 'no-store' as RequestCache } : {}),
     });
   } catch (e) {
     throw new ApiError(0, e instanceof Error ? e.message : 'network error');
   }
+  if (res.status === 304 && last) return last.value as T;
   const text = await res.text();
-  let parsed: unknown;
-  try {
-    parsed = text ? JSON.parse(text) : undefined;
-  } catch {
-    parsed = undefined;
-  }
+  const parse = () => {
+    try {
+      return text ? (JSON.parse(text) as unknown) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
   if (!res.ok) {
-    const msg = (parsed as { error?: string } | undefined)?.error ?? `HTTP ${res.status}`;
+    const msg = (parse() as { error?: string } | undefined)?.error ?? `HTTP ${res.status}`;
     throw new ApiError(res.status, msg);
   }
-  return parsed as T;
+  return (remember ? reuse(path, text, res.headers.get('ETag'), parse) : parse()) as T;
 }
 
 const enc = encodeURIComponent;
@@ -197,7 +227,7 @@ export const api = {
     if (!eventsRouteMissing) {
       try {
         const q = before === undefined ? '' : `&before=${before}`;
-        return await request<SessionEvents>(`${base}/events?limit=${PAGE_SIZE}${q}`);
+        return await request<SessionEvents>(`${base}/events?limit=${PAGE_SIZE}${q}`, { remember: before === undefined });
       } catch (e) {
         if (!(e instanceof ApiError) || (e.status !== 404 && e.status !== 405)) throw e;
         missing = e;

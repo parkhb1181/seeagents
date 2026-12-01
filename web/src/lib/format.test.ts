@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { modelName } from './format';
+import { dateFormat, fmtDuration, fmtTime, modelName, numberFormat } from './format';
 
 const acct = (id: string, provider: 'claude' | 'codex', email: string | null, plan: string | null = null) => ({
   id,
@@ -28,5 +28,15 @@ describe('modelName', () => {
     const a = acct('1', 'codex', 'a@example.com');
     const b = { ...acct('2', 'codex', 'b@example.com'), enabled: false };
     expect(modelName(a, [a, b])).toBe('Codex');
+  });
+});
+
+describe('formatters', () => {
+  it('are built once per language and options', () => {
+    expect(numberFormat('en', { notation: 'compact' })).toBe(numberFormat('en', { notation: 'compact' }));
+    expect(numberFormat('en', { notation: 'compact' })).not.toBe(numberFormat('ko', { notation: 'compact' }));
+    expect(dateFormat('en', { month: 'short' })).not.toBe(dateFormat('en', { month: 'long' }));
+    expect(fmtDuration(75, 'en')).toBe(fmtDuration(75, 'en'));
+    expect(fmtTime('2026-01-01T10:05:00Z', 'en', '24h')).toMatch(/\d{2}:05/);
   });
 });

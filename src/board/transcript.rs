@@ -731,7 +731,7 @@ pub fn bounded_records(path: &Path) -> std::io::Result<Vec<(u64, Value)>> {
             out.extend(tail);
             return Ok(out);
         }
-        window *= 4;
+        window = (window * 4).min(MAX_TAIL_BYTES);
     }
 }
 

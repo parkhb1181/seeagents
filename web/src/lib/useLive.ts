@@ -1,14 +1,115 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { api, ApiError } from '../api';
 import type { BoardProvider } from '../types';
 import { cutAt, revealStep, type LiveSnapshot } from './live';
 import { phoneMode } from './phone';
 
-/** The last snapshot of a session's live feed while `enabled` (reconnects with backoff). */
-export function useLiveFeed(provider: BoardProvider, id: string, enabled: boolean): LiveSnapshot | null {
-  const [snap, setSnap] = useState<LiveSnapshot | null>(null);
+/**
+ * A session's live feed, held outside React state: every SSE frame would otherwise
+ * re-render the whole pane. Components read the slice they need with `useLiveSelect`,
+ * so only the one drawing the reply follows each text delta.
+ */
+export interface LiveStore {
+  get: () => LiveSnapshot | null;
+  subscribe: (onChange: () => void) => () => void;
+}
+
+export function createLiveStore(): LiveStore & { set: (s: LiveSnapshot | null) => void } {
+  let snap: LiveSnapshot | null = null;
+  const subs = new Set<() => void>();
+  return {
+    get: () => snap,
+    set: (next) => {
+      if (next === snap) return;
+      snap = next;
+      for (const fn of [...subs]) fn();
+    },
+    subscribe: (fn) => {
+      subs.add(fn);
+      return () => void subs.delete(fn);
+    },
+  };
+}
+
+const NO_STORE: LiveStore = { get: () => null, subscribe: () => () => {} };
+
+/** Deep equality for the small JSON parts of a snapshot (approvals, last summary). */
+export const jsonEqual = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * A part of the live snapshot; the component re-renders only when `select`'s result
+ * changes (by `equal`). `select` must depend on the snapshot alone.
+ */
+export function useLiveSelect<T>(
+  store: LiveStore | null | undefined,
+  select: (s: LiveSnapshot | null) => T,
+  equal: (a: T, b: T) => boolean = Object.is,
+): T {
+  const src = store ?? NO_STORE;
+  const fns = useRef({ select, equal });
+  fns.current = { select, equal };
+  const last = useRef<{ src: LiveStore; snap: LiveSnapshot | null; value: T } | null>(null);
+  const read = useCallback(() => {
+    const snap = src.get();
+    const c = last.current;
+    if (c && c.src === src && c.snap === snap) return c.value;
+    const value = fns.current.select(snap);
+    if (c && c.src === src && fns.current.equal(c.value, value)) {
+      c.snap = snap;
+      return c.value;
+    }
+    last.current = { src, snap, value };
+    return value;
+  }, [src]);
+  return useSyncExternalStore(src.subscribe, read, read);
+}
+
+/** Whether the document is shown (not a hidden tab or a minimised window). */
+export function useDocumentVisible(): boolean {
+  const [visible, setVisible] = useState(() => typeof document === 'undefined' || document.visibilityState !== 'hidden');
   useEffect(() => {
-    setSnap(null);
+    const on = () => setVisible(document.visibilityState !== 'hidden');
+    document.addEventListener('visibilitychange', on);
+    return () => document.removeEventListener('visibilitychange', on);
+  }, []);
+  return visible;
+}
+
+/** `flag`, kept true for `ms` after it turns false (a reply's last frames, the transcript catching up). */
+export function useLinger(flag: boolean, ms: number): boolean {
+  const [held, setHeld] = useState(flag);
+  useEffect(() => {
+    if (flag) {
+      setHeld(true);
+      return;
+    }
+    const timer = setTimeout(() => setHeld(false), ms);
+    return () => clearTimeout(timer);
+  }, [flag, ms]);
+  return flag || held;
+}
+
+/** Follows a session's live feed while `enabled` (reconnects with backoff); the snapshots land in the returned store. */
+export function useLiveFeed(provider: BoardProvider, id: string, enabled: boolean): LiveStore {
+  const store = useLiveStore();
+  useFollowLive(store, provider, id, enabled);
+  return store;
+}
+
+/** A store for one live feed, kept for the component's life. */
+export function useLiveStore(): LiveStore & { set: (s: LiveSnapshot | null) => void } {
+  return useMemo(createLiveStore, []);
+}
+
+/** Fill `store` from the session's live feed while `enabled`; empty otherwise. */
+export function useFollowLive(
+  store: LiveStore & { set: (s: LiveSnapshot | null) => void },
+  provider: BoardProvider,
+  id: string,
+  enabled: boolean,
+): void {
+  useEffect(() => {
+    store.set(null);
     // A phone's relay allows only short requests: it keeps to the transcript.
     if (!enabled || phoneMode()) return;
     const ctl = new AbortController();
@@ -26,7 +127,7 @@ export function useLiveFeed(provider: BoardProvider, id: string, enabled: boolea
             id,
             (s) => {
               fails = 0;
-              setSnap(s);
+              if (!ctl.signal.aborted) store.set(s);
             },
             ctl.signal,
           );
@@ -39,9 +140,11 @@ export function useLiveFeed(provider: BoardProvider, id: string, enabled: boolea
         await wait(Math.min(1000 * 2 ** fails, 15_000));
       }
     })();
-    return () => ctl.abort();
-  }, [provider, id, enabled]);
-  return snap;
+    return () => {
+      ctl.abort();
+      store.set(null);
+    };
+  }, [provider, id, enabled, store]);
 }
 
 export function useReducedMotion(): boolean {

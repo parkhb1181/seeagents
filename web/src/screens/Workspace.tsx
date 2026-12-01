@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
 import { AddAccountDialog, useDiscover } from '../components/AccountDialogs';
 import { DropTarget, Pane, type DropZone, type PaneAccount } from '../components/Pane';
 import { Sidebar } from '../components/Sidebar';
 import { ShortcutsDialog, isHelpKey } from '../components/Shortcuts';
 import { ApprovalsBar, NoticesBar } from '../components/Phone';
 import { shownInPane } from '../lib/approvals';
-import { LibraryPanel, NewSessionDialog, type LibraryView } from '../components/Library';
+import type { LibraryView } from '../components/LibraryNav';
+// Library pages and the new-session dialog open on demand: not in the first bundle.
+const LibraryPanel = lazy(() => import('../components/Library').then((m) => ({ default: m.LibraryPanel })));
+const NewSessionDialog = lazy(() => import('../components/Library').then((m) => ({ default: m.NewSessionDialog })));
 import { phoneMode } from '../lib/phone';
 import { Splitter, drawnSizes } from '../components/Splitter';
 import { Mark, Skeleton, StateCard } from '../components/ui';
@@ -80,14 +83,25 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
 
   const { meta, update: updateMeta, baseline } = useSessionMeta();
   // A name given in SeeAgents (right-click → Rename) replaces the first request everywhere.
+  // Renamed copies are kept per board object, so an unchanged session stays the same
+  // object across polls and its pane and row skip rendering.
+  const titled = useRef(new WeakMap<BoardSession, BoardSession>());
   const sessions = useMemo(
     () =>
       allSessions(board.data).map((s) => {
         const title = meta[sessionKey(s)]?.title?.trim();
-        return title ? { ...s, title } : s;
+        if (!title) return s;
+        const kept = titled.current.get(s);
+        if (kept && kept.title === title) return kept;
+        const copy = { ...s, title };
+        titled.current.set(s, copy);
+        return copy;
       }),
     [board.data, meta],
   );
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const getSessions = useCallback(() => sessionsRef.current, []);
   const byKey = useMemo(() => new Map(sessions.map((s) => [sessionKey(s), s])), [sessions]);
   /** Project folders of recent sessions, most recent first: suggestions for new sessions. */
   const folders = useMemo(() => {
@@ -190,10 +204,12 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   // (open panes are always listed); show "loading" for them meanwhile, not "missing".
   const [arriving, setArriving] = useState<Set<string>>(() => new Set());
   const refreshBoard = board.refresh;
+  const byKeyRef = useRef(byKey);
+  byKeyRef.current = byKey;
   const expectArrival = useCallback(
     (ref: PaneRef) => {
       const key = paneKey(ref);
-      if (byKey.has(key)) return;
+      if (byKeyRef.current.has(key)) return;
       setArriving((prev) => new Set(prev).add(key));
       setTimeout(refreshBoard, 700);
       setTimeout(refreshBoard, 2500);
@@ -207,7 +223,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         8000,
       );
     },
-    [byKey, refreshBoard],
+    [refreshBoard],
   );
 
   const open = useCallback(
@@ -381,22 +397,31 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     return () => window.removeEventListener('keydown', onKey);
   }, [byKey, sessions, paneNumbers, layout.panes.length, focus, focusedKey, openNew, endDrag, openInWindow, t]);
 
-  const accountFor = useCallback(
-    (session: BoardSession | undefined): PaneAccount | null => {
-      const data = dashboard.data;
-      if (!data || !session) return null;
-      const account = rankedAccounts(data.accounts, data.recommendations).find((a) => a.provider === session.provider);
-      return account
-        ? {
-            name: modelName(account, data.accounts),
-            five: pickWindows(account.windows).five?.remaining_percent ?? null,
-            plan: account.plan,
-            windows: account.windows,
-          }
-        : null;
-    },
-    [dashboard.data],
-  );
+  // One quota summary per agent, built once per dashboard answer (stable for memoized panes).
+  const accounts = useMemo(() => {
+    const out = new Map<string, PaneAccount>();
+    const data = dashboard.data;
+    if (!data) return out;
+    for (const account of rankedAccounts(data.accounts, data.recommendations)) {
+      if (out.has(account.provider)) continue;
+      out.set(account.provider, {
+        name: modelName(account, data.accounts),
+        five: pickWindows(account.windows).five?.remaining_percent ?? null,
+        plan: account.plan,
+        windows: account.windows,
+      });
+    }
+    return out;
+  }, [dashboard.data]);
+  const accountFor = (session: BoardSession | undefined): PaneAccount | null =>
+    (session && accounts.get(session.provider)) || null;
+
+  const focusPane = useCallback((index: number) => dispatch({ type: 'focus', index }), []);
+  const closePane = useCallback((index: number) => dispatch({ type: 'close', index }), []);
+  const switchPane = useCallback((index: number, next: PaneRef) => dispatch({ type: 'replace', index, ref: next }), []);
+  const toggleSidebar = useCallback(() => dispatch({ type: 'sidebar' }), []);
+  const showNewSession = useCallback(() => setNewSession(true), []);
+  const toggleLibrary = useCallback((v: LibraryView) => setLibraryView((cur) => (cur === v ? null : v)), []);
 
   const count = layout.panes.length;
   // Widths while a splitter is being dragged; committed to the layout on release.
@@ -418,7 +443,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         key={paneKey(ref)}
         paneRef={ref}
         session={session}
-        sessions={sessions}
+        getSessions={getSessions}
         index={index}
         count={count}
         focused={index === focus}
@@ -435,9 +460,9 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
               }
             : null
         }
-        onFocus={() => dispatch({ type: 'focus', index })}
-        onClose={() => dispatch({ type: 'close', index })}
-        onSwitch={(next) => dispatch({ type: 'replace', index, ref: next })}
+        onFocus={focusPane}
+        onClose={closePane}
+        onSwitch={switchPane}
         style={style}
       />
     );
@@ -539,7 +564,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         {!solo && (
         <Sidebar
             open={layout.sidebarOpen}
-            onToggle={() => dispatch({ type: 'sidebar' })}
+            onToggle={toggleSidebar}
             sessions={sessions}
             loading={board.loading}
             paneNumbers={paneNumbers}
@@ -553,27 +578,39 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
             onOpenWindow={openInWindow}
             onDragStart={onDragStart}
             libraryView={libraryView}
-            onNewSession={() => setNewSession(true)}
-            onLibrary={(v) => setLibraryView((cur) => (cur === v ? null : v))}
+            onNewSession={showNewSession}
+            onLibrary={toggleLibrary}
           />
         )}
         <main id="main" className="panes-wrap">
           {!phone && <ApprovalsBar skip={(a) => shownInPane(a, paneNumbers)} />}
           {libraryView ? (
-            <LibraryPanel
-              view={libraryView}
-              folders={folders}
-              onClose={() => setLibraryView(null)}
-              onOpenSession={(ref) => {
-                setLibraryView(null);
-                open(ref);
-              }}
-            />
+            <Suspense
+              fallback={
+                <div className="center-state">
+                  <Skeleton lines={6} />
+                </div>
+              }
+            >
+              <LibraryPanel
+                view={libraryView}
+                folders={folders}
+                onClose={() => setLibraryView(null)}
+                onOpenSession={(ref) => {
+                  setLibraryView(null);
+                  open(ref);
+                }}
+              />
+            </Suspense>
           ) : (
             <div className="panes">{main}</div>
           )}
         </main>
-        {newSession && <NewSessionDialog folders={folders} onOpen={open} onClose={() => setNewSession(false)} />}
+        {newSession && (
+          <Suspense fallback={null}>
+            <NewSessionDialog folders={folders} onOpen={open} onClose={() => setNewSession(false)} />
+          </Suspense>
+        )}
         {keysHelp && <ShortcutsDialog onClose={() => setKeysHelp(false)} />}
       </div>
       <div className="sr-only" aria-live="polite" role="status">

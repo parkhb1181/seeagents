@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { ChevronRight, History as HistoryIcon } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
+import { dateFormat } from '../lib/format';
 import { useSessionMeta } from '../state/app';
 import type { HistoryItem, PaneRef } from '../types';
 
@@ -55,7 +56,7 @@ export function PastSessions({
   }, [show, query, searching]);
 
   const rows = (items ?? []).filter((i) => !hide.has(`${i.provider}:${i.id}`));
-  const dateFmt = new Intl.DateTimeFormat(lang, { month: 'short', day: 'numeric' });
+  const dateFmt = dateFormat(lang, { month: 'short', day: 'numeric' });
 
   return (
     <section className="group group-history">

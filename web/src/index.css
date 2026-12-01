@@ -1151,6 +1151,24 @@
   padding: 14px 14px 18px;
   overflow-wrap: anywhere;
 }
+/* The transcript's content: one column; its height changes re-pin the view (see Transcript). */
+.tx-inner {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
+  min-width: 0;
+}
+/* Messages off screen are not laid out or painted until scrolled near (sizes are
+   remembered once seen, so the scrollbar stays steady). */
+.tx-inner > .tx-msg,
+.tx-inner > .tx-error,
+.tx-inner > .tx-note,
+.tx-inner > .tx-cmds,
+.tx-inner > .tx-files {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 120px;
+}
 .tx:focus-visible {
   box-shadow: inset 0 0 0 2px var(--text);
   border-radius: 0;
@@ -1619,6 +1637,8 @@ html.mask .needs-ask:hover {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  /* Typing re-lays out the composer only, not the pane around it. */
+  contain: layout;
   padding: 8px 10px 6px;
   border-top: 1px solid var(--border);
 }
@@ -1693,6 +1713,14 @@ html.mask .needs-ask:hover {
   font: inherit;
   line-height: 1.5;
   box-shadow: none !important;
+}
+/* The browser grows the box with its text (no measuring on each keystroke). */
+@supports (field-sizing: content) {
+  .composer-box textarea {
+    flex: 1 1 0;
+    field-sizing: content;
+    max-height: 132px;
+  }
 }
 .composer-box textarea::placeholder,
 .search input::placeholder {
@@ -4259,38 +4287,68 @@ body.is-tray {
 
 /* ── Neon shimmer (dark theme): the lime lights up a little, like a lit LED strip.
    Still only on thin lines and small marks, never on a field. ── */
+/* Compositor-only: the highlight moves with `transform` and the glow fades with
+   `opacity`, so nothing is repainted per frame (no animated background or filter). */
 @keyframes neon-sweep {
-  0% { background-position: 200% 0; }
-  100% { background-position: -200% 0; }
+  0% { transform: translateX(-100%); }
+  57.3%, 100% { transform: translateX(138.9%); }
 }
-@keyframes neon-breathe {
-  0%, 100% { filter: drop-shadow(0 0 1px rgba(182, 255, 0, 0.3)); }
-  50% { filter: drop-shadow(0 0 3px rgba(182, 255, 0, 0.45)); }
+@keyframes neon-glow {
+  0%, 100% { opacity: 0; }
+  50% { opacity: 1; }
 }
 /* Focused pane: a lit top line with a highlight running along it. */
 .pane.focused {
   position: relative;
 }
-.pane.focused::before {
+.pane.focused::before,
+.pane.focused::after {
   content: '';
   position: absolute;
-  inset: 0 0 auto;
+  top: 0;
+  left: 0;
   height: 2px;
   z-index: 3;
   pointer-events: none;
-  background: linear-gradient(90deg, var(--accent) 0%, var(--accent) 40%, var(--accent-neon) 52%, var(--accent) 64%, var(--accent) 100%);
-  background-size: 300% 100%;
-  animation: neon-sweep 7s linear infinite;
+}
+.pane.focused::before {
+  right: 0;
+  background: var(--accent);
+}
+/* The highlight: a band of the neon tone crossing the line (the pane clips it). */
+.pane.focused::after {
+  width: 72%;
+  background: linear-gradient(90deg, transparent 0%, var(--accent-neon) 50%, transparent 100%);
+  will-change: transform;
+  animation: neon-sweep 2.625s linear infinite;
 }
 :root[data-theme='dark'] .pane.focused::before {
   box-shadow: 0 0 4px rgba(182, 255, 0, 0.22);
 }
-/* The logo and working marks breathe. */
-:root[data-theme='dark'] .sidebar-head .mark,
-:root[data-theme='dark'] .dot-running,
-:root[data-theme='dark'] .agent-mark.agent-st-running {
-  animation: neon-breathe 2.4s ease-in-out infinite;
+/* The logo breathes: a steady faint glow, and a stronger one fading in and out over it. */
+:root[data-theme='dark'] .sidebar-head .mark {
+  filter: drop-shadow(0 0 1px rgba(182, 255, 0, 0.3));
 }
+:root[data-theme='dark'] .sidebar-head .brand {
+  position: relative;
+}
+:root[data-theme='dark'] .sidebar-head .brand::before {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 50%;
+  width: 22px;
+  height: 22px;
+  margin-top: -11px;
+  border-radius: 5px;
+  box-shadow: 0 0 3px rgba(182, 255, 0, 0.45);
+  pointer-events: none;
+  opacity: 0;
+  will-change: opacity;
+  animation: neon-glow 2.4s ease-in-out infinite;
+}
+/* Working dots and robots keep their steady glow (set above, painted once); the
+   ripple already shows they work. */
 /* Primary action: neon text, a thin lit edge on hover. */
 :root[data-theme='dark'] .btn-primary {
   color: var(--accent-neon);
@@ -4306,11 +4364,10 @@ body.is-tray {
   box-shadow: 0 0 4px rgba(182, 255, 0, 0.25);
 }
 @media (prefers-reduced-motion: reduce) {
-  .pane.focused::before,
-  :root[data-theme='dark'] .sidebar-head .mark,
-  :root[data-theme='dark'] .dot-running,
-  :root[data-theme='dark'] .agent-mark.agent-st-running {
+  .pane.focused::after,
+  :root[data-theme='dark'] .sidebar-head .brand::before {
     animation: none;
+    display: none;
   }
 }
 

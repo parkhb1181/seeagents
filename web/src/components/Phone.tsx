@@ -7,6 +7,7 @@ import { answersComplete, buildAnswers, type Picks, type Typed } from '../lib/ap
 import type { Approval, ApprovalQuestion, Notice, PaneRef } from '../types';
 import { ChevronDown } from 'lucide-react';
 import { Mark, StateCard, StatusDot } from './ui';
+import { dateFormat } from '../lib/format';
 
 const APK_DISMISSED = 'seeagents.apkDismissed';
 const IN_APP = 'seeagents.inApp';
@@ -405,7 +406,7 @@ export function NoticesBar({ onOpen }: { onOpen: (ref: PaneRef) => void }) {
     };
   }, []);
   if (list.length === 0) return null;
-  const fmt = new Intl.DateTimeFormat(lang, { hour: '2-digit', minute: '2-digit' });
+  const fmt = dateFormat(lang, { hour: '2-digit', minute: '2-digit' });
   const clear = () => {
     localStorage.setItem(SEEN, String(last));
     setList([]);

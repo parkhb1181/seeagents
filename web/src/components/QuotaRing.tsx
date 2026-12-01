@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowRight } from 'lucide-react';
 import { useT } from '../i18n';
-import { fmtPercent, fmtTime, pickWindows, quotaLevel } from '../lib/format';
+import { dateFormat, fmtPercent, fmtTime, pickWindows, quotaLevel } from '../lib/format';
 import { useSettings } from '../state/app';
 import type { QuotaWindow } from '../types';
 import type { PaneAccount } from './Pane';
@@ -40,7 +40,7 @@ export function QuotaRing({ account }: { account: PaneAccount }) {
     if (!w.resets_at) return '';
     const d = new Date(w.resets_at);
     const sameDay = d.toDateString() === new Date().toDateString();
-    const day = sameDay ? '' : `${new Intl.DateTimeFormat(lang, { weekday: 'short' }).format(d)} `;
+    const day = sameDay ? '' : `${dateFormat(lang, { weekday: 'short' }).format(d)} `;
     return t('quota.resetsAt', { when: `${day}${fmtTime(w.resets_at, lang, settings.clock)}` });
   };
   const row = (label: string, w: QuotaWindow | null) => {

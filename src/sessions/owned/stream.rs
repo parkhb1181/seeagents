@@ -21,7 +21,7 @@ use crate::sessions::{enriched_path, run_tracker};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -150,7 +150,47 @@ pub(super) struct Owned {
     args: Vec<String>,
     last_used: Instant,
     /// A turn is running in this process (cleared by its end line).
-    in_turn: Arc<AtomicBool>,
+    in_turn: Arc<Turns>,
+}
+
+/// Turns written to a process and not finished yet. A message sent while a turn
+/// runs is queued by the CLI, so this counts (a flag would read "idle" after the
+/// first `result` although the queued turn is running). `sent` numbers every
+/// message, so a timer can tell whether a newer turn began meanwhile.
+#[derive(Default)]
+pub(super) struct Turns {
+    pending: AtomicU64,
+    sent: AtomicU64,
+}
+
+impl Turns {
+    fn started() -> Self {
+        Self {
+            pending: AtomicU64::new(1),
+            sent: AtomicU64::new(1),
+        }
+    }
+    fn start(&self) {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        self.sent.fetch_add(1, Ordering::SeqCst);
+    }
+    fn end(&self) {
+        let _ = self
+            .pending
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+    /// An interrupt ends the running turn and drops the ones queued behind it.
+    fn clear(&self) {
+        self.pending.store(0, Ordering::SeqCst);
+    }
+    fn busy(&self) -> bool {
+        self.pending.load(Ordering::SeqCst) > 0
+    }
+    fn epoch(&self) -> u64 {
+        self.sent.load(Ordering::SeqCst)
+    }
 }
 
 pub(super) static OWNED: LazyLock<tokio::sync::Mutex<HashMap<String, Owned>>> =
@@ -180,7 +220,7 @@ pub async fn send(
     if !fork && let Some(run) = owned.get_mut(&key(provider, id)) {
         // A different model or effort needs a new process; a turn in flight keeps
         // the old one (the message then runs with the settings it already has).
-        let busy = run.in_turn.load(Ordering::SeqCst) || is_busy(provider, id);
+        let busy = run.in_turn.busy() || is_busy(provider, id);
         // Folders found later (`--add-dir`) never restart a running process.
         if same_choice(&run.args, &args) || busy {
             run.stdin
@@ -189,7 +229,7 @@ pub async fn send(
                 .map_err(|e| format!("could not reach the session: {e}"))?;
             run.stdin.flush().await.map_err(|e| e.to_string())?;
             run.last_used = Instant::now();
-            run.in_turn.store(true, Ordering::SeqCst);
+            run.in_turn.start();
             registry::touch(&key(provider, id));
             live::sent(provider, id, prompt);
             clear_error(provider, id);
@@ -296,7 +336,7 @@ fn register(owned: &mut HashMap<String, Owned>, cli: Cli, id: &str, run: Owned) 
             .with_cwd(run.cwd.as_deref()),
     );
     clear_error(provider, id);
-    set_busy(provider, id, run.in_turn.load(Ordering::SeqCst));
+    set_busy(provider, id, run.in_turn.busy());
     owned.insert(key(provider, id), run);
 }
 
@@ -390,7 +430,7 @@ async fn spawn(
         .map_err(|e| format!("could not reach {name}: {e}"))?;
     stdin.flush().await.map_err(|e| e.to_string())?;
 
-    let in_turn = Arc::new(AtomicBool::new(true));
+    let in_turn = Arc::new(Turns::started());
     let run = Owned {
         stdin,
         pid,
@@ -417,7 +457,26 @@ async fn spawn(
     };
 
     let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    // Drained while the process runs: a full stderr pipe would block the CLI.
+    // The last 16 KiB are kept for the exit message.
+    let stderr_tail = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let stderr = child.stderr.take().map(|mut e| {
+        let tail = stderr_tail.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = e.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut t) = tail.lock() {
+                    t.extend_from_slice(&buf[..n]);
+                    let over = t.len().saturating_sub(16 * 1024);
+                    t.drain(..over);
+                }
+            }
+        })
+    });
     let mut watched = known;
     let cwd_text = cwd.map(|d| d.display().to_string());
     tokio::spawn(async move {
@@ -456,12 +515,13 @@ async fn spawn(
                     live::apply(provider, id, ev);
                 }
                 if let Some(end) = seen.end {
-                    in_turn.store(false, Ordering::SeqCst);
+                    in_turn.end();
                     if let Some(id) = watched.as_deref() {
                         // Nothing asked in the turn can be answered after it.
                         asks.clear();
                         crate::approvals::clear_owned(provider_name(provider), Some(id));
-                        set_busy(provider, id, false);
+                        // A queued message's turn may already be running.
+                        set_busy(provider, id, in_turn.busy());
                         let cancelled = run_tracker()
                             .lock()
                             .map(|g| g.cancelled.contains_key(&key(provider, id)))
@@ -477,20 +537,29 @@ async fn spawn(
         }
         // A conversation that never named itself is let go with its stdin.
         drop(unnamed);
-        let err = match stderr {
-            Some(mut e) => {
-                use tokio::io::AsyncReadExt;
-                let mut buf = Vec::new();
-                let _ = (&mut e).take(16 * 1024).read_to_end(&mut buf).await;
-                String::from_utf8_lossy(&buf).trim().to_owned()
-            }
-            None => String::new(),
-        };
         let status = child.wait().await;
+        if let Some(drain) = stderr {
+            let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+        }
+        let err = stderr_tail
+            .lock()
+            .map(|t| String::from_utf8_lossy(&t).trim().to_owned())
+            .unwrap_or_default();
         let Some(id) = watched else {
             registry::remove(&pending_key(&token));
             return;
         };
+        // A process replaced by a newer one (another model, a restart) says nothing
+        // about the session any more: leave its live state, approvals and errors alone.
+        let superseded = OWNED
+            .lock()
+            .await
+            .get(&key(provider, &id))
+            .is_some_and(|r| r.pid != pid);
+        if superseded {
+            registry::exited(&key(provider, &id), pid, None);
+            return;
+        }
         live::ended(provider, &id);
         crate::approvals::clear_owned(provider_name(provider), Some(&id));
         forget(provider, &id, pid).await;
@@ -647,7 +716,7 @@ fn idle(k: &str, run: &Owned) -> bool {
     let asking = k
         .split_once(':')
         .is_some_and(|(p, id)| crate::approvals::waiting(p, id));
-    !run.in_turn.load(Ordering::SeqCst) && !busy && !asking
+    !run.in_turn.busy() && !busy && !asking
 }
 
 /// Claude sessions held now and idle (no turn, nothing asked), with how long.
@@ -678,7 +747,7 @@ pub(super) async fn compact(id: &str, auto: bool) -> Result<(), String> {
         .await
         .map_err(|e| format!("could not reach the session: {e}"))?;
     run.stdin.flush().await.map_err(|e| e.to_string())?;
-    run.in_turn.store(true, Ordering::SeqCst);
+    run.in_turn.start();
     set_busy(provider, id, true);
     live::compacting(provider, id, auto);
     Ok(())
@@ -745,10 +814,15 @@ pub async fn stop(provider: ProviderKind, id: &str) -> bool {
         && run.stdin.flush().await.is_ok()
     {
         let (pid, in_turn) = (run.pid, run.in_turn.clone());
+        // Queued messages are dropped with the interrupt; the timer below only
+        // ends the process if no message was sent after the stop.
+        in_turn.clear();
+        in_turn.start();
+        let epoch = in_turn.epoch();
         let id = id.to_owned();
         tokio::spawn(async move {
             tokio::time::sleep(INTERRUPT_GRACE).await;
-            if in_turn.load(Ordering::SeqCst) {
+            if in_turn.busy() && in_turn.epoch() == epoch {
                 terminate(pid).await;
             } else if let Ok(mut g) = run_tracker().lock() {
                 // The turn ended by the interrupt: the next turn's errors count again.
@@ -769,7 +843,7 @@ pub(super) async fn close_all() -> Vec<u32> {
     let runs: Vec<(String, Owned)> = OWNED.lock().await.drain().collect();
     let mut pids = Vec::new();
     for (k, mut run) in runs {
-        if k.starts_with("claude:") && run.in_turn.load(Ordering::SeqCst) {
+        if k.starts_with("claude:") && run.in_turn.busy() {
             let _ = run.stdin.write_all(interrupt_line().as_bytes()).await;
             let _ = run.stdin.flush().await;
         }
@@ -941,5 +1015,23 @@ mod tests {
         let b = vec!["--model=opus".to_owned()];
         assert!(same_choice(&a, &b));
         assert!(!same_choice(&a, &["--model=haiku".to_owned()]));
+    }
+
+    #[test]
+    fn queued_turns_keep_the_process_busy() {
+        let t = Turns::started();
+        t.start(); // a message queued behind the first turn
+        t.end(); // the first turn's result
+        assert!(t.busy(), "the queued turn is running now");
+        t.end();
+        assert!(!t.busy());
+        t.end(); // a stray result never goes below zero
+        assert!(!t.busy());
+        // A stop's timer only acts when no message came after it.
+        t.clear();
+        t.start();
+        let at_stop = t.epoch();
+        t.start();
+        assert_ne!(t.epoch(), at_stop);
     }
 }

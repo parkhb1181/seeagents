@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Clock } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
+import { dateFormat } from '../lib/format';
 import type { BoardSession } from '../types';
 
 /** The prompt that picks the work up again (agents read English best). */
@@ -16,7 +17,7 @@ export function LimitBanner({ session }: { session: BoardSession }) {
   const [done, setDone] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const reset = session.limit?.reset_at ? new Date(session.limit.reset_at) : null;
-  const fmt = new Intl.DateTimeFormat(lang, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const fmt = dateFormat(lang, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   const schedule = () => {
     // A couple of minutes after the reset; five hours when the error did not say.
     const at = reset && reset.getTime() > Date.now() ? new Date(reset.getTime() + 2 * 60_000) : new Date(Date.now() + 5 * 3600_000);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import { ArrowUp, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Plus, Terminal as TerminalSquare, Square, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
 import { api, ApiError } from '../api';
 import { approvalsFor } from '../lib/approvals';
@@ -6,8 +6,9 @@ import { QuestionForm } from './Phone';
 import { phoneMode } from '../lib/phone';
 import { imageForUpload, imageLines, PHONE_MAX_BYTES } from '../lib/attach';
 import { PortLinks } from './PortLinks';
-import { ReviewPanel } from './Review';
-import { TerminalPanel } from './TerminalPanel';
+// Opened from the pane header only: loaded on first use (the terminal brings xterm).
+const ReviewPanel = lazy(() => import('./Review').then((m) => ({ default: m.ReviewPanel })));
+const TerminalPanel = lazy(() => import('./TerminalPanel').then((m) => ({ default: m.TerminalPanel })));
 import { LimitBanner } from './LimitBanner';
 import { useT, type TKey } from '../i18n';
 import { fmtDuration } from '../lib/format';
@@ -31,8 +32,10 @@ function MenuLabel({ text, keys }: { text: string; keys: string }) {
 import { SubagentDock } from './Subagents';
 import { Transcript, useSessionEvents } from './Transcript';
 import { addPending, reconcilePending, type LiveSnapshot, type Pending } from '../lib/live';
-import { useLiveFeed, useLiveReply } from '../lib/useLive';
-import { RichText, StateCard, StatusDot } from './ui';
+import { jsonEqual, useDocumentVisible, useFollowLive, useLiveSelect, useLinger, useLiveStore, type LiveStore } from '../lib/useLive';
+import { shallowEqualProps } from '../lib/share';
+import { autosizeStep } from '../lib/autosize';
+import { RichText, Skeleton, StateCard, StatusDot } from './ui';
 import { copyText, recallStep, resumeCommand, sentHistory } from '../lib/actions';
 
 /** Text handed to the composer from elsewhere in the pane; `seq` changes each time. */
@@ -230,7 +233,17 @@ function PaneAsks({ asks }: { asks: Approval[] }) {
   );
 }
 
-function Composer({
+const selApprovals = (s: LiveSnapshot | null) => s?.approvals;
+const selCompacting = (s: LiveSnapshot | null) => Boolean(s?.compacting);
+const selCompacted = (s: LiveSnapshot | null) => s?.compacted ?? null;
+const selRunning = (s: LiveSnapshot | null) => Boolean(s?.running);
+
+/** Whether the browser sizes text areas to their content itself (no measuring per keystroke). */
+const FIELD_SIZING = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
+/** Tallest the message box grows before it scrolls. */
+const COMPOSER_MAX = 132;
+
+const Composer = memo(function Composer({
   session,
   account,
   activeRun,
@@ -238,9 +251,8 @@ function Composer({
   outbox,
   onSwitch,
   insert,
-  history,
-  asks,
-  live: liveSnap,
+  getHistory,
+  feed,
 }: {
   session: BoardSession;
   account: PaneAccount | null;
@@ -251,14 +263,16 @@ function Composer({
   onSwitch: (ref: PaneRef) => void;
   /** Text handed in from elsewhere in the pane (review notes, edit, send again). */
   insert?: ComposerInsert | null;
-  /** The session's prompts so far, oldest first (↑ recalls them). */
-  history: string[];
-  /** Approvals and questions of this owned session, answered right here. */
-  asks: Approval[];
-  /** The owned session's live state (summary running or done). */
-  live?: LiveSnapshot | null;
+  /** The session's prompts so far, oldest first (↑ recalls them); read on key press only. */
+  getHistory: () => string[];
+  /** The owned session's live feed: approvals and questions answered right here, summary state. */
+  feed: LiveStore;
 }) {
   const { t } = useT();
+  const approvals = useLiveSelect(feed, selApprovals, jsonEqual);
+  const asks = useMemo(() => approvalsFor(approvals, session.provider, session.id), [approvals, session.provider, session.id]);
+  const compacting = useLiveSelect(feed, selCompacting);
+  const compacted = useLiveSelect(feed, selCompacted, jsonEqual);
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
@@ -317,11 +331,22 @@ function Composer({
   const model = m.model || session.model || list?.default_model || '';
   const effort = m.effort || session.effort || list?.default_effort || '';
 
+  // Grow with the text. Where CSS `field-sizing` works the browser does it; else
+  // measure only when the line count changes (see `autosizeStep`).
+  const sized = useRef({ lines: 1, len: 0 });
   useEffect(() => {
+    if (FIELD_SIZING) return;
     const el = input.current;
     if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 132)}px`;
+    const step = autosizeStep(sized.current, text);
+    sized.current = { lines: step.lines, len: step.len };
+    if (step.action === 'full') {
+      el.style.height = 'auto';
+      el.style.height = `${Math.min(el.scrollHeight, COMPOSER_MAX)}px`;
+    } else if (step.action === 'grow') {
+      const h = el.scrollHeight;
+      if (h > el.clientHeight && el.clientHeight < COMPOSER_MAX) el.style.height = `${Math.min(h, COMPOSER_MAX)}px`;
+    }
   }, [text]);
 
   // The `/` list: fetched once per agent and folder when `/` is first typed.
@@ -499,7 +524,7 @@ function Composer({
     }
     // ↑ in an empty composer (or while stepping) brings back earlier prompts; ↓ goes forward.
     if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
-      const list = sentHistory([...history, ...sentHere.current]);
+      const list = sentHistory([...getHistory(), ...sentHere.current]);
       const stepping = recall.current >= 0 && text === list[recall.current];
       if ((e.key === 'ArrowUp' && (text === '' || stepping)) || (e.key === 'ArrowDown' && stepping)) {
         const next = recallStep(list, stepping ? recall.current : -1, e.key === 'ArrowUp' ? 'back' : 'forward');
@@ -540,7 +565,6 @@ function Composer({
     });
   };
   const resume = resumeCommand(session.provider, session.id);
-  const compacting = Boolean(liveSnap?.compacting);
   const canCompact = managed && session.provider !== 'antigravity';
   const compactNow = () => {
     setNotice(null);
@@ -788,14 +812,14 @@ function Composer({
         )}
         {account && <QuotaRing account={account} />}
       </div>
-      {(compacting || (liveSnap?.compacted && liveSnap.compacted.at > 0)) && (
+      {(compacting || (compacted && compacted.at > 0)) && (
         <p className="compact-note muted small" role="status">
           {compacting
             ? t('ctx.compacting')
-            : t(liveSnap?.compacted?.auto ? 'ctx.doneAuto' : 'ctx.done', {
+            : t(compacted?.auto ? 'ctx.doneAuto' : 'ctx.done', {
                 sizes:
-                  liveSnap?.compacted?.before && liveSnap.compacted.after
-                    ? ` · ${fmtTokens(liveSnap.compacted.before)} → ${fmtTokens(liveSnap.compacted.after)}`
+                  compacted?.before && compacted.after
+                    ? ` · ${fmtTokens(compacted.before)} → ${fmtTokens(compacted.after)}`
                     : '',
               })}
         </p>
@@ -805,7 +829,7 @@ function Composer({
       </p>
     </div>
   );
-}
+});
 
 /** The pane header's ⋯ menu: copy the session's id, resume command, folder and title. */
 function paneCopyItems(
@@ -828,10 +852,40 @@ function paneCopyItems(
   ];
 }
 
-export function Pane({
+export interface PaneProps {
+  paneRef: PaneRef;
+  session: BoardSession | undefined;
+  /** The sessions to switch to from the title menu (read when it opens). */
+  getSessions: () => BoardSession[];
+  index: number;
+  count: number;
+  focused: boolean;
+  /** Subagents are shown in the one-line dock above the composer. */
+  showDock: boolean;
+  showClose: boolean;
+  account: PaneAccount | null;
+  boardReady: boolean;
+  drag: { canSplit: boolean; hover: DropZone | null; onHover: (zone: DropZone | null) => void } | null;
+  onFocus: (index: number) => void;
+  onClose: (index: number) => void;
+  onSwitch: (index: number, ref: PaneRef) => void;
+  /** Width weight set by the splitters. */
+  style?: CSSProperties;
+}
+
+/**
+ * One session's pane. Memoized: the board poll, other panes and the sidebar do not
+ * re-render it unless its own session (or layout slot) changed.
+ */
+export const Pane = memo(PaneView, (a, b) => shallowEqualProps(a as unknown as Record<string, unknown>, b as unknown as Record<string, unknown>, ['style']));
+
+/** A session followed live this long after it stops (its last frames, the transcript catching up). */
+const FEED_LINGER_MS = 20_000;
+
+function PaneView({
   paneRef,
   session,
-  sessions,
+  getSessions,
   index,
   count,
   focused,
@@ -842,27 +896,9 @@ export function Pane({
   drag,
   onFocus,
   onClose,
-  onSwitch,
+  onSwitch: switchAt,
   style,
-}: {
-  paneRef: PaneRef;
-  session: BoardSession | undefined;
-  sessions: BoardSession[];
-  index: number;
-  count: number;
-  focused: boolean;
-  /** Subagents are shown in the one-line dock above the composer. */
-  showDock: boolean;
-  showClose: boolean;
-  account: PaneAccount | null;
-  boardReady: boolean;
-  drag: { canSplit: boolean; hover: DropZone | null; onHover: (zone: DropZone | null) => void } | null;
-  onFocus: () => void;
-  onClose: () => void;
-  onSwitch: (ref: PaneRef) => void;
-  /** Width weight set by the splitters. */
-  style?: CSSProperties;
-}) {
+}: PaneProps) {
   const { t, lang } = useT();
   const [menu, setMenu] = useState(false);
   const [changesOnly, setChangesOnly] = useState(false);
@@ -883,18 +919,24 @@ export function Pane({
   const [pending, setPending] = useState<Pending[]>([]);
   const retries = useRef(new Map<number, () => void>());
   const pendingHere = useMemo(() => pending.filter((p) => p.key === here), [pending, here]);
+  const onSwitch = useCallback((ref: PaneRef) => switchAt(index, ref), [switchAt, index]);
   // Owned sessions stream their reply; a message just sent from here may start one.
-  const snap = useLiveFeed(
-    paneRef.provider,
-    paneRef.id,
-    Boolean(session) && (Boolean(session?.managed) || pendingHere.length > 0 || sentFromHere.has(here)),
+  // The feed is a store: each frame re-renders only what reads it (the reply), not the pane.
+  // No connection for a session that is neither owned nor streaming, nor while the window is hidden.
+  const visible = useDocumentVisible();
+  const feed = useLiveStore();
+  const liveRunning = useLiveSelect(feed, selRunning);
+  const wantFeed = useLinger(
+    Boolean(session) &&
+      (Boolean(session?.managed) || pendingHere.length > 0 || (sentFromHere.has(here) && (session?.status === 'running' || liveRunning))),
+    FEED_LINGER_MS,
   );
-  const state = useSessionEvents(paneRef, focused, Boolean(session), session?.status === 'running' || Boolean(snap?.running));
-  const reply = useLiveReply(snap, state.refresh);
-  const asks = useMemo(() => approvalsFor(snap?.approvals, paneRef.provider, paneRef.id), [snap?.approvals, paneRef.provider, paneRef.id]);
+  useFollowLive(feed, paneRef.provider, paneRef.id, wantFeed && visible);
+  const state = useSessionEvents(paneRef, focused, Boolean(session), session?.status === 'running' || liveRunning);
   const userTexts = useMemo(() => state.events.filter((e) => e.kind === 'user').map((e) => e.text), [state.events]);
   const userTextsRef = useRef(userTexts);
   userTextsRef.current = userTexts;
+  const getHistory = useCallback(() => userTextsRef.current, []);
   useEffect(() => setPending((l) => reconcilePending(l, here, userTexts, Date.now())), [userTexts, here]);
   const waiting = pendingHere.some((p) => p.state === 'sent');
   useEffect(() => {
@@ -934,6 +976,8 @@ export function Pane({
   }, []);
   const n = index + 1;
   const title = session ? `${folderOf(session)} · ${session.title || t('sidebar.untitled')}` : paneRef.id;
+  const onReviewInsert = useCallback((text: string) => toComposer(text, 'append'), [toComposer]);
+  const focusHere = () => onFocus(index);
 
   useEffect(() => {
     if (!notice) return;
@@ -957,8 +1001,8 @@ export function Pane({
       data-pane={index}
       style={style}
       tabIndex={-1}
-      onMouseDownCapture={focused ? undefined : onFocus}
-      onFocusCapture={focused ? undefined : onFocus}
+      onMouseDownCapture={focused ? undefined : focusHere}
+      onFocusCapture={focused ? undefined : focusHere}
     >
       {drag && <DropTarget canSplit={drag.canSplit} hover={drag.hover} onHover={drag.onHover} />}
 
@@ -982,7 +1026,7 @@ export function Pane({
             <Menu
               label={t('pane.switch')}
               onClose={() => setMenu(false)}
-              items={sessions.map((s) => ({
+              items={getSessions().map((s) => ({
                 key: sessionKey(s),
                 current: sessionKey(s) === sessionKey(paneRef),
                 onSelect: () => onSwitch({ provider: s.provider, id: s.id }),
@@ -1081,7 +1125,7 @@ export function Pane({
           </div>
         )}
         {showClose && (
-          <button type="button" className="icon-btn" aria-label={t('pane.close', { n })} title={t('pane.close', { n })} onClick={onClose}>
+          <button type="button" className="icon-btn" aria-label={t('pane.close', { n })} title={t('pane.close', { n })} onClick={() => onClose(index)}>
             <X size={16} aria-hidden="true" />
           </button>
         )}
@@ -1096,20 +1140,20 @@ export function Pane({
       {session ? (
         <>
           {terminal ? (
-            <TerminalPanel pane={paneRef} />
+            <Suspense fallback={<div className="tx-wrap"><Skeleton lines={3} /></div>}>
+              <TerminalPanel pane={paneRef} />
+            </Suspense>
           ) : review ? (
-            <ReviewPanel
-              pane={paneRef}
-              title={title}
-              onInsert={(text) => toComposer(text, 'append')}
-            />
+            <Suspense fallback={<div className="tx-wrap"><Skeleton lines={3} /></div>}>
+              <ReviewPanel pane={paneRef} title={title} onInsert={onReviewInsert} />
+            </Suspense>
           ) : (
             <Transcript
               state={state}
               live={session.status === 'running'}
               changesOnly={changesOnly}
               pending={pendingHere}
-              reply={reply}
+              feed={feed}
               onRetry={retry}
               onDiscard={discard}
               prompt={session.status === 'needs' ? undefined : promptActions}
@@ -1118,12 +1162,12 @@ export function Pane({
           {showDock && session.subagents.length > 0 && (
             <SubagentDock provider={session.provider} sessionId={session.id} subs={session.subagents} />
           )}
-          <Composer session={session} account={account} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} history={userTexts} asks={asks} live={snap} />
+          <Composer session={session} account={account} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} />
         </>
       ) : (
         <div className="pane-missing">
           {boardReady ? (
-            <StateCard title={t('pane.missingTitle')} body={t('pane.missingBody')} action={{ label: t('pane.close', { n }), onClick: onClose }} />
+            <StateCard title={t('pane.missingTitle')} body={t('pane.missingBody')} action={{ label: t('pane.close', { n }), onClick: () => onClose(index) }} />
           ) : (
             <StateCard title={t('common.loading')} />
           )}

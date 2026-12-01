@@ -1,19 +1,28 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DeepPartial } from '../types';
 
 export interface DelayContext {
   hidden: boolean;
   offline: boolean;
   fails: number;
+  /** Least delay while the document is hidden (default 10s): a slow heartbeat. */
+  hiddenFloor?: number;
 }
 
 /** Polling delay with backoff: errors double it (cap 30s), a hidden tab or no network slows it to ≥10s. */
 export function nextDelay(base: number, ctx: DelayContext): number {
   let delay = base;
   if (ctx.fails > 0) delay = Math.min(base * 2 ** Math.min(ctx.fails, 6), 30_000);
-  if (ctx.hidden) delay = Math.max(delay * 4, 10_000);
+  if (ctx.hidden) delay = Math.max(delay * 4, ctx.hiddenFloor ?? 10_000);
   if (ctx.offline) delay = Math.max(delay, 10_000);
   return delay;
+}
+
+/** How often a session's newest events are read: the focused pane closely, a running one often, the rest rarely. */
+export function eventsInterval(fast: boolean, running: boolean, phone: boolean): number {
+  // A phone goes through the relay (60 requests a minute): slower, live events fill in.
+  if (phone) return fast ? 4000 : 20_000;
+  return fast ? 1000 : running ? 1500 : 10_000;
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> =>
@@ -39,24 +48,50 @@ export interface PollState<T> {
   set: (value: T) => void;
 }
 
-export function usePoll<T>(
-  fetcher: () => Promise<T>,
-  intervalMs: number,
-  opts: { enabled?: boolean; key?: string } = {},
-): PollState<T> {
-  const { enabled = true, key = '' } = opts;
-  const [data, setData] = useState<T | undefined>(undefined);
+export interface PollOptions<T> {
+  enabled?: boolean;
+  /** A new key starts over (data cleared); a new interval only re-times the next poll. */
+  key?: string;
+  /** Combine the previous value with a new answer; returning `prev` means "no change" (no render). */
+  share?: (prev: T | undefined, next: T) => T;
+  /** Least delay while the document is hidden. */
+  hiddenFloor?: number;
+  /** Shown before the first answer for this key (a cached copy), instead of nothing. */
+  initial?: () => T | undefined;
+}
+
+export function usePoll<T>(fetcher: () => Promise<T>, intervalMs: number, opts: PollOptions<T> = {}): PollState<T> {
+  const { enabled = true, key = '', hiddenFloor } = opts;
+  const [data, setData] = useState<T | undefined>(() => opts.initial?.());
   const [error, setError] = useState<Error | null>(null);
   const [loading, setLoading] = useState(enabled);
   const fetcherRef = useRef(fetcher);
   fetcherRef.current = fetcher;
+  const shareRef = useRef(opts.share);
+  shareRef.current = opts.share;
+  const initialRef = useRef(opts.initial);
+  initialRef.current = opts.initial;
   const kick = useRef<() => void>(() => {});
+  /** Key and enabled flag of the last run: only these restart from scratch. */
+  const last = useRef<{ key: string; enabled: boolean } | null>(null);
+  /** An answer arrived for the current key (a StrictMode re-run must still fetch at once). */
+  const answered = useRef(false);
 
   useEffect(() => {
-    setData(undefined);
-    setError(null);
-    setLoading(enabled);
-    if (!enabled) return;
+    const prev = last.current;
+    const fresh = !prev || prev.key !== key;
+    const turnedOn = !prev || (enabled && !prev.enabled);
+    last.current = { key, enabled };
+    if (fresh) answered.current = false;
+    if (fresh && prev) {
+      setData(initialRef.current?.());
+      setError(null);
+    }
+    if (fresh) setLoading(enabled);
+    if (!enabled) {
+      setLoading(false);
+      return;
+    }
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let fails = 0;
@@ -69,6 +104,7 @@ export function usePoll<T>(
         hidden: document.hidden,
         offline: navigator.onLine === false,
         fails,
+        hiddenFloor,
       });
       timer = setTimeout(() => void tick(), delay);
     };
@@ -83,8 +119,10 @@ export function usePoll<T>(
         const value = await fetcherRef.current();
         if (stopped) return;
         fails = 0;
-        setData(value);
-        setError(null);
+        answered.current = true;
+        const share = shareRef.current;
+        setData((cur) => (share ? share(cur, value) : value));
+        setError((e) => (e === null ? e : null));
       } catch (e) {
         if (stopped) return;
         fails += 1;
@@ -106,7 +144,9 @@ export function usePoll<T>(
       if (!document.hidden) void tick();
     };
     kick.current = () => void tick();
-    void tick();
+    // A new key (or polling turned on) fetches now; a new interval only re-times.
+    if (fresh || turnedOn || !answered.current) void tick();
+    else schedule();
     document.addEventListener('visibilitychange', wake);
     window.addEventListener('online', wake);
     return () => {
@@ -116,12 +156,12 @@ export function usePoll<T>(
       document.removeEventListener('visibilitychange', wake);
       window.removeEventListener('online', wake);
     };
-  }, [enabled, intervalMs, key]);
+  }, [enabled, intervalMs, key, hiddenFloor]);
 
   const refresh = useCallback(() => kick.current(), []);
   const set = useCallback((value: T) => {
     setData(value);
     setError(null);
   }, []);
-  return { data, error, loading, refresh, set };
+  return useMemo(() => ({ data, error, loading, refresh, set }), [data, error, loading, refresh, set]);
 }

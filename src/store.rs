@@ -73,8 +73,19 @@ pub(crate) fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+/// The backup is named after its content: loading the same damaged file again (a
+/// read-only command run many times) keeps one copy, not one per run.
 pub(crate) fn back_up_corrupt(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let backup = path.with_extension(format!("json.corrupt-{}", uuid::Uuid::new_v4().simple()));
+    use sha2::{Digest, Sha256};
+    let digest: String = Sha256::digest(bytes)
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let backup = path.with_extension(format!("json.corrupt-{digest}"));
+    if std::fs::symlink_metadata(&backup).is_ok_and(|m| m.is_file()) {
+        return Ok(());
+    }
     write_private(&backup, bytes)?;
     tracing::warn!("invalid stored JSON preserved in a private backup");
     Ok(())
@@ -470,6 +481,8 @@ mod tests {
 
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("store.json"), "{ this is not json").unwrap();
+        let _ = Store::load_from(&dir);
+        // Loading the same damaged file again keeps the one backup.
         let _ = Store::load_from(&dir);
         let backups = std::fs::read_dir(&dir)
             .unwrap()

@@ -786,11 +786,16 @@ pub fn from_stored(stored: &Value) -> Settings {
     // Preserve that timeout and all other session preferences on the first load.
     let mut migrated;
     let stored = if let Some(sessions) = stored.get("sessions")
-        && sessions.get("compactIdleMinutes").is_none()
+        && sessions
+            .get("compactIdleMinutes")
+            .is_none_or(Value::is_null)
         && let Some(idle) = sessions.get("ownedIdleMinutes").and_then(Value::as_u64)
         && (5..=u64::from(defaults.sessions.compact_idle_minutes)).contains(&idle)
     {
         migrated = stored.clone();
+        if let Some(sessions) = migrated["sessions"].as_object_mut() {
+            sessions.remove("compactIdleMinutes");
+        }
         if idle == 5 {
             migrated["sessions"]["autoCompact"] = Value::Bool(false);
         } else {
@@ -847,6 +852,12 @@ mod tests {
 
     #[test]
     fn legacy_idle_timeout_keeps_the_rest_of_the_sessions_group() {
+        for idle in [5, 30] {
+            let with_null = from_stored(&json!({"sessions": {
+                "ownedIdleMinutes": idle, "compactIdleMinutes": null, "claudePath": "/old/cli"
+            }}));
+            assert_eq!(with_null.sessions.claude_path.as_deref(), Some("/old/cli"));
+        }
         for idle in [5, 30, 54] {
             let saved = from_stored(&json!({"sessions": {
                 "ownedIdleMinutes": idle, "extraCodexRoots": ["/old/root"], "claudePath": "/old/cli"

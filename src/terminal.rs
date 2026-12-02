@@ -289,8 +289,14 @@ pub async fn serve(mut socket: WebSocket, cwd: PathBuf) {
                 match msg {
                     Message::Text(text) => match serde_json::from_str::<In>(&text) {
                         Ok(In::In { d }) => {
-                            if d.len() > MAX_INPUT_BYTES || in_tx.try_send(d).is_err() {
+                            if d.len() > MAX_INPUT_BYTES {
                                 return true;
+                            }
+                            match in_tx.try_send(d) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => return true,
+                                // The shell is gone: an ordinary end, not a full buffer.
+                                Err(mpsc::error::TrySendError::Closed(_)) => return false,
                             }
                         }
                         Ok(In::Resize { cols, rows }) => {

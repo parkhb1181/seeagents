@@ -41,8 +41,8 @@ use std::{
 use subagents::{SubagentSummary, iso, parse_timestamp, seconds_between};
 use tokens::{ClaudeUsage, LogKind, TokenUsage, scan_file_cached};
 use transcript::{
-    ChatEvent, EVENT_LIMIT, EventLine, bounded_records, feed, json_events, read_events_before,
-    read_last_events, text_content,
+    ChatEvent, EVENT_LIMIT, EventLine, bounded_records, feed, json_events, read_last_events,
+    text_content,
 };
 
 /// Time thresholds of the board. Defaults match the `sessions.*` setting defaults.
@@ -580,7 +580,9 @@ fn first_request(path: &Path, kind: LogKind) -> FirstRequest {
     }
     let mut found: FirstRequest = (String::new(), Vec::new());
     if let Ok(file) = File::open(path) {
-        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        // Bounded in bytes read too: a giant line stops at the budget, not its end.
+        let mut reader =
+            BufReader::with_capacity(256 * 1024, std::io::Read::take(file, 16 * 1024 * 1024));
         let mut consumed: u64 = 0;
         let mut line = Vec::new();
         while consumed < 16 * 1024 * 1024 {
@@ -1575,14 +1577,14 @@ pub fn session_events_from(
     }
     let (provider, path) = (name, cached_session_path(roots, name, session_id)?);
     let limit = limit.clamp(1, EVENT_LIMIT);
-    let (events, has_older) = read_events_before(&path, true, limit, before).ok()?;
-    let end = std::fs::metadata(&path)
-        .map_or(0, |m| m.len())
-        .min(before.unwrap_or(u64::MAX));
+    // The cursor comes from the same read as the events (a file that grows or
+    // goes away meanwhile cannot move it).
+    let (events, has_older, next_before) =
+        transcript::read_events_page(&path, true, limit, before).ok()?;
     Some(SessionEvents {
         provider,
         session_id: session_id.to_owned(),
-        next_before: transcript::page_cursor(&events, has_older, end),
+        next_before,
         events,
         has_older,
     })

@@ -384,7 +384,18 @@ fn remember(path: &Path, cwd: &Path, target: Target, id: &str) -> io::Result<()>
         .write(true)
         .open(path.with_extension("lock"))?;
     lock.lock()?;
-    let mut all = load_memory(path)?;
+    // Only a cache of session ids: a damaged file is started over, not kept forever.
+    let mut all = match load_memory(path) {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            HashMap::new()
+        }
+        other => other?,
+    };
     let now = chrono::Utc::now().timestamp();
     all.retain(|_, (_, at)| now.saturating_sub(*at) < 7 * 24 * 3600);
     all.insert(memory_key(cwd, target), (id.to_owned(), now));
@@ -618,12 +629,17 @@ fn delegate_input(
             if write {
                 cmd.arg("acceptEdits");
             } else {
+                // Read-only also means no hooks and none of the folder's own settings:
+                // a repository under review must not run its commands (`-p` skips
+                // the workspace trust prompt that would otherwise stop them).
                 cmd.args([
                     "dontAsk",
                     "--tools=Read,Grep,Glob",
                     "--allowedTools=Read,Grep,Glob",
                     "--disallowedTools=mcp__*",
                     "--strict-mcp-config",
+                    "--setting-sources=user",
+                    r#"--settings={"disableAllHooks":true}"#,
                 ]);
             }
             if let Some(id) = resume {
@@ -747,6 +763,7 @@ fn canonical_cwd(cwd: &Path) -> Result<PathBuf, String> {
     std::fs::canonicalize(cwd)
         .ok()
         .filter(|p| p.is_dir())
+        .map(crate::sessions::workdirs::without_verbatim_prefix)
         .ok_or_else(|| format!("not a folder: {}", cwd.display()))
 }
 
@@ -981,6 +998,8 @@ mod tests {
                     Target::Claude => {
                         assert!(args.contains(&"--tools=Read,Grep,Glob"));
                         assert!(args.contains(&"--disallowedTools=mcp__*"));
+                        assert!(args.contains(&"--setting-sources=user"));
+                        assert!(args.contains(&r#"--settings={"disableAllHooks":true}"#));
                         assert_eq!(input, "a private task");
                         use_claude_subscription(&mut cmd);
                         assert!(
@@ -1090,6 +1109,19 @@ mod tests {
         for (cwd, answer, expected) in files {
             assert_eq!(&memory[&memory_key(&cwd, Target::Claude)].0, &expected);
             assert_eq!(std::fs::read_to_string(answer).unwrap(), expected);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_memory_file_is_started_over() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join("sessions.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        for damaged in [&b"{\"half"[..], b"not json"] {
+            std::fs::write(&path, damaged).unwrap();
+            remember(&path, &dir, Target::Codex, "s-1").unwrap();
+            assert_eq!(load_memory(&path).unwrap().len(), 1);
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -80,14 +80,18 @@ static AUTH_SCHEME: LazyLock<Regex> = LazyLock::new(|| {
         r"(?P<val>[A-Za-z0-9._~+/=-]+)",
     ))
 });
-/// `Cookie: a=b` in a header dump, and `"Cookie": "a=b"` in a JSON header object
-/// (a quoted value ends at its closing quote so the next header survives).
-static COOKIE: LazyLock<Regex> = LazyLock::new(|| {
+/// `"Cookie": "a=b"` in a JSON header object: a quoted value ends at its closing
+/// quote so the next header survives. Only after a quoted key.
+static COOKIE_JSON: LazyLock<Regex> = LazyLock::new(|| {
     build(concat!(
-        r#"(?i)\b(?P<pre>(?:set-)?cookie["']?[ \t]*:[ \t]*)"#,
+        r#"(?i)\b(?P<pre>(?:set-)?cookie["'][ \t]*:[ \t]*)"#,
         r#"(?P<val>"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\r\n]+)"#,
     ))
 });
+/// `Cookie: a=b` in a header dump: the whole rest of the line, even when it starts
+/// with a quote (`Cookie: "k"=1; sid=…` holds more than its first quoted part).
+static COOKIE: LazyLock<Regex> =
+    LazyLock::new(|| build(r#"(?i)\b(?P<pre>(?:set-)?cookie[ \t]*:[ \t]*)(?P<val>[^\r\n]+)"#));
 static KNOWN_TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     build(concat!(
         r"\b(?:sk-[A-Za-z0-9_-]{16,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}",
@@ -380,14 +384,16 @@ fn redact_with(text: &str, preserve_lines: bool) -> String {
         (!header.is_empty() || credential_like(group(c, "val")))
             .then(|| format!("{header}{} {MASK}", group(c, "scheme")))
     });
-    text = sub(&COOKIE, &text, preserve_lines, |c, _| {
-        let value = group(c, "val");
-        let (quote, bare) = match strip_quotes(value) {
-            Some(inner) => (&value[..1], inner),
-            None => ("", value),
-        };
-        (!is_placeholder(bare)).then(|| format!("{}{quote}{MASK}{quote}", group(c, "pre")))
-    });
+    for cookie in [&COOKIE_JSON, &COOKIE] {
+        text = sub(cookie, &text, preserve_lines, |c, _| {
+            let value = group(c, "val");
+            let (quote, bare) = match strip_quotes(value) {
+                Some(inner) => (&value[..1], inner),
+                None => ("", value),
+            };
+            (!is_placeholder(bare)).then(|| format!("{}{quote}{MASK}{quote}", group(c, "pre")))
+        });
+    }
     text = sub(&KNOWN_TOKENS, &text, preserve_lines, |_, _| {
         Some(MASK.to_owned())
     });
@@ -545,6 +551,9 @@ mod tests {
             r#"{'set-cookie':'[REDACTED]'}"#
         );
         assert_eq!(redact_always(r#""Cookie": """#), r#""Cookie": """#);
+        // A header whose value starts with a quote is masked to its end.
+        let header = redact_always("Cookie: \"k\"=1; second=0123456789abcdef0123");
+        assert!(!header.contains("0123456789abcdef"), "{header}");
         assert_eq!(
             redact_always("Authorization: Basic c3ludGhldGljOnZhbHVl"),
             "Authorization: Basic [REDACTED]"

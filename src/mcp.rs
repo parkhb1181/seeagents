@@ -468,12 +468,16 @@ async fn fetch_text_for_client(
     // so a server starting meanwhile waits at most for a file write.
     let http = providers::build_http_client();
     let data_dir = crate::store::default_data_dir();
+    // Waiting briefly: another offline call may be reading or saving right now.
     let mut persisted = {
-        let _lock = server::lock_data_dir(&data_dir)
+        let _lock = server::lock_data_dir_waiting(&data_dir)
+            .await
             .map_err(|e| format!("Cannot open the offline quota store: {e}"))?;
         Store::load().snapshot().await
     };
     if force_refresh {
+        // The user's settings (Keychain use included) apply to this refresh too.
+        crate::settings::set_current(crate::settings::from_stored(&persisted.settings));
         let mut refreshed = Vec::new();
         for before in offline_refresh_accounts(persisted.clone()) {
             let mut after = before.clone();
@@ -481,7 +485,8 @@ async fn fetch_text_for_client(
             refreshed.push((before, after));
         }
         let lock = Arc::new(
-            server::lock_data_dir(&data_dir)
+            server::lock_data_dir_waiting(&data_dir)
+                .await
                 .map_err(|e| format!("Cannot save the offline quota refresh: {e}"))?,
         );
         let store = Arc::new(Store::load());

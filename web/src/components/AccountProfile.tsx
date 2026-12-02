@@ -1,3 +1,4 @@
+import { InlineError, Button } from './common';
 import { useCallback, useEffect, useState } from 'react';
 import { KeyRound, RefreshCw } from 'lucide-react';
 import { api } from '../api';
@@ -118,9 +119,9 @@ export function ProfileSection({ account }: { account: PublicAccount }) {
       {state === 'none' && (
         <>
           <p className="muted small">{t('profile.explain')}</p>
-          <button type="button" className="btn btn-small" disabled={busy} onClick={() => run(() => api.createProfile(account.id))}>
+          <Button type="button" small disabled={busy} onClick={() => run(() => api.createProfile(account.id))}>
             {t('profile.create')}
-          </button>
+          </Button>
         </>
       )}
       {(state === 'needs_login' || state === 'mismatch') && profile.login_command && (
@@ -130,14 +131,14 @@ export function ProfileSection({ account }: { account: PublicAccount }) {
               ? t('profile.mismatch', { email: maskEmail(profile.login_email, settings.privacy.mask) })
               : t('profile.loginHint')}
           </p>
-          {state === 'mismatch' && <button type="button" className="btn btn-small" disabled={busy} onClick={() => run(() => api.createProfile(account.id))}>{t('profile.create')}</button>}
+          {state === 'mismatch' && <Button type="button" small disabled={busy} onClick={() => run(() => api.createProfile(account.id))}>{t('profile.create')}</Button>}
           <div className="profile-cmd">
             <code>{profile.login_command}</code>
             <CopyButton text={profile.login_command} label={t('profile.copy')} />
           </div>
-          <button type="button" className="btn btn-small" disabled={busy} onClick={() => run(() => Promise.resolve())}>
+          <Button type="button" small disabled={busy} onClick={() => run(() => Promise.resolve())}>
             <RefreshCw size={13} aria-hidden="true" className={busy ? 'spin' : undefined} /> {t('profile.check')}
-          </button>
+          </Button>
         </>
       )}
       {state === 'ready' && (
@@ -146,7 +147,7 @@ export function ProfileSection({ account }: { account: PublicAccount }) {
       {state !== 'none' && (
         <details className="profile-more">
           <summary>{t('profile.manage')}</summary>
-          <button type="button" className="btn btn-small" disabled={busy} onClick={() => run(() => Promise.resolve())}>{t('profile.check')}</button>
+          <Button type="button" small disabled={busy} onClick={() => run(() => Promise.resolve())}>{t('profile.check')}</Button>
           {profile.logout_command && (
             <div className="profile-cmd">
               <code>{profile.logout_command}</code>
@@ -155,7 +156,7 @@ export function ProfileSection({ account }: { account: PublicAccount }) {
           )}
         </details>
       )}
-      {error && <p className="inline-error small" role="alert">{error}</p>}
+      {error && <InlineError className="small">{error}</InlineError>}
     </div>
   );
 }

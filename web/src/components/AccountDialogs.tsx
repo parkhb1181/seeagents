@@ -1,3 +1,4 @@
+import { InlineError, Button } from './common';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Check, ChevronRight, ExternalLink, Globe, Monitor, Trash2 } from 'lucide-react';
 import { ApiError, api } from '../api';
@@ -180,10 +181,10 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
     <Dialog title={t('add.title')} onClose={onClose}>
       <section className="form-section add-section">
         <div className="add-row">
-          <button type="button" className="btn btn-primary" disabled={discover.busy} onClick={discover.run}>
+          <Button type="button" variant="primary" disabled={discover.busy} onClick={discover.run}>
             <Monitor size={15} aria-hidden="true" />
             {discover.busy ? t('common.loading') : t('onboard.detect')}
-          </button>
+          </Button>
           <span className="muted small">{t('add.discoverBody')}</span>
         </div>
         <p className={discover.result?.tone === 'error' ? 'inline-error' : 'muted small'} role="status">
@@ -200,10 +201,10 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
         {!oauth && (
           <div className="btn-row">
             {PROVIDERS.map((p) => (
-              <button key={p.id} type="button" className="btn" disabled={busy} onClick={() => start(p.id)}>
+              <Button key={p.id} type="button" disabled={busy} onClick={() => start(p.id)}>
                 <ProviderMark provider={p.id} size={14} />
                 {p.name}
-              </button>
+              </Button>
             ))}
           </div>
         )}
@@ -211,13 +212,13 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
           <div className="oauth-wait" role="status">
             <p>{t('add.oauthWaiting')}</p>
             <div className="btn-row">
-              <button type="button" className="btn" disabled={busy} onClick={() => { setError(null); void openBrowser(oauth.id); }}>
+              <Button type="button" disabled={busy} onClick={() => { setError(null); void openBrowser(oauth.id); }}>
                 <ExternalLink size={14} aria-hidden="true" />
                 {t('add.oauthOpen')}
-              </button>
-              <button type="button" className="btn" disabled={busy} onClick={onClose}>
+              </Button>
+              <Button type="button" disabled={busy} onClick={onClose}>
                 {t('common.close')}
-              </button>
+              </Button>
             </div>
             {oauth.workflow === 'manual_code' && (
               <form className="inline-form" onSubmit={submitCode}>
@@ -225,9 +226,9 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
                   <span>{t('add.oauthCode')}</span>
                   <input value={code} onChange={(e) => setCode(e.target.value)} autoComplete="off" spellCheck={false} />
                 </label>
-                <button type="submit" className="btn btn-primary" disabled={busy || !code.trim()}>
+                <Button type="submit" variant="primary" disabled={busy || !code.trim()}>
                   {t('add.oauthSubmit')}
-                </button>
+                </Button>
               </form>
             )}
           </div>
@@ -239,12 +240,12 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
           </p>
         )}
         {oauth?.status === 'failed' && (
-          <p className="inline-error" role="alert">
+          <InlineError>
             {t('common.failed', { msg: oauth.error ?? '' })}{' '}
             <button type="button" className="link-btn" disabled={busy} onClick={() => { rememberOAuth(null); setOauth(null); setCode(''); setError(null); setPollError(null); }}>
               {t('common.retry')}
             </button>
-          </p>
+          </InlineError>
         )}
       </section>
 
@@ -275,16 +276,16 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
               <span>{t('add.plan')}</span>
               <input value={manual.plan} onChange={(e) => setManual({ ...manual, plan: e.target.value })} />
             </label>
-            <button type="submit" className="btn" disabled={busy || !manual.label.trim()}>
+            <Button type="submit" disabled={busy || !manual.label.trim()}>
               {t('add.manualSubmit')}
-            </button>
+            </Button>
           </form>
         )}
       </section>
       {(error || pollError) && (
-        <p className="inline-error" role="alert">
+        <InlineError>
           {error ?? t('common.failed', { msg: pollError ?? '' })}
-        </p>
+        </InlineError>
       )}
     </Dialog>
   );
@@ -348,34 +349,34 @@ export function EditAccountDialog({ account, onClose }: { account: PublicAccount
           <Switch checked={enabled} onChange={setEnabled} label={t('edit.enabled')} />
         </div>
         {error && (
-          <p className="inline-error" role="alert">
+          <InlineError>
             {error}
-          </p>
+          </InlineError>
         )}
         <div className="dialog-actions">
           {confirming ? (
             <>
-              <span className="inline-error">{t('edit.removeConfirm')}</span>
-              <button type="button" className="btn btn-danger" disabled={busy} onClick={remove}>
+              <InlineError as="span" announce={false}>{t('edit.removeConfirm')}</InlineError>
+              <Button type="button" variant="danger" disabled={busy} onClick={remove}>
                 {t('edit.removeYes')}
-              </button>
-              <button type="button" className="btn" onClick={() => setConfirming(false)}>
+              </Button>
+              <Button type="button" onClick={() => setConfirming(false)}>
                 {t('common.cancel')}
-              </button>
+              </Button>
             </>
           ) : (
             <>
-              <button type="button" className="btn btn-danger-quiet" onClick={() => setConfirming(true)}>
+              <Button type="button" variant="danger-quiet" onClick={() => setConfirming(true)}>
                 <Trash2 size={14} aria-hidden="true" />
                 {t('edit.remove')}
-              </button>
+              </Button>
               <span className="grow" />
-              <button type="button" className="btn" onClick={onClose}>
+              <Button type="button" onClick={onClose}>
                 {t('common.cancel')}
-              </button>
-              <button type="submit" className="btn btn-primary" disabled={busy || !savedLabel}>
+              </Button>
+              <Button type="submit" variant="primary" disabled={busy || !savedLabel}>
                 {t('common.save')}
-              </button>
+              </Button>
             </>
           )}
         </div>

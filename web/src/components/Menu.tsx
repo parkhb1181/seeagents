@@ -1,8 +1,9 @@
-import { useEffect, useLayoutEffect, useRef, type ReactNode } from 'react';
+import { usePopoverDismiss } from './common';
+import { useEffect, useLayoutEffect, useRef, type ButtonHTMLAttributes, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { popoverPosition } from '../lib/popover';
 
-export const DISMISS_MENUS = 'seeagents:dismiss-menus';
+export { DISMISS_MENUS } from './common';
 
 export interface MenuItem {
   key: string;
@@ -18,6 +19,10 @@ export interface MenuItem {
   danger?: boolean;
   /** One key that picks this item while the menu is open (e.g. "P"). */
   shortcut?: string;
+}
+
+export function MenuItemButton(props: ButtonHTMLAttributes<HTMLButtonElement>) {
+  return <button type="button" role="menuitem" {...props} />;
 }
 
 /** Small popover menu anchored to its (position: relative) parent. Arrow keys move, Esc/outside click close. */
@@ -70,22 +75,18 @@ export function Menu({
   const itemsRef = useRef(items);
   itemsRef.current = items;
 
+  const previous = useRef<HTMLElement | null>(null);
+  usePopoverDismiss(ref, true, onClose, {
+    menu: true,
+    onEscape: () => previous.current?.focus?.({ preventScroll: true }),
+  });
   useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
+    previous.current = document.activeElement as HTMLElement | null;
     const buttons = () => Array.from(ref.current?.querySelectorAll<HTMLButtonElement>('button:not([disabled])') ?? []);
     const start = buttons();
     (start.find((b) => b.getAttribute('aria-current') === 'true') ?? start[0])?.focus({ preventScroll: true });
-    const onDown = (e: MouseEvent) => {
-      if (!ref.current?.contains(e.target as Node)) closeRef.current();
-    };
     const onKey = (e: KeyboardEvent) => {
       if (!ref.current?.contains(e.target as Node) || e.isComposing) return;
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        closeRef.current();
-        previous?.focus?.({ preventScroll: true });
-        return;
-      }
       if (e.key === 'Tab') {
         closeRef.current();
         return;
@@ -111,13 +112,8 @@ export function Menu({
         list[next]?.focus();
       }
     };
-    const dismiss = () => closeRef.current();
-    window.addEventListener(DISMISS_MENUS, dismiss);
-    document.addEventListener('mousedown', onDown, true);
     document.addEventListener('keydown', onKey, true);
     return () => {
-      window.removeEventListener(DISMISS_MENUS, dismiss);
-      document.removeEventListener('mousedown', onDown, true);
       document.removeEventListener('keydown', onKey, true);
     };
   }, []);
@@ -127,10 +123,8 @@ export function Menu({
       {items.map((item) => [
         item.separator ? <hr key={`${item.key}-sep`} className="menu-sep" aria-hidden="true" /> : null,
         item.heading ? <div key={`${item.key}-heading`} className="menu-heading">{item.heading}</div> : null,
-        <button
+        <MenuItemButton
           key={item.key}
-          type="button"
-          role="menuitem"
           className={item.danger ? 'menu-danger' : undefined}
           disabled={item.disabled}
           aria-current={item.current ? 'true' : undefined}
@@ -139,8 +133,10 @@ export function Menu({
             item.onSelect();
           }}
         >
-          {item.label}
-        </button>,
+          {item.shortcut ? (
+            <><span className="menu-text">{item.label}</span><kbd>{item.shortcut.toUpperCase()}</kbd></>
+          ) : item.label}
+        </MenuItemButton>,
       ])}
     </div>
   );

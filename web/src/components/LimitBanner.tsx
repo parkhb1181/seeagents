@@ -1,3 +1,4 @@
+import { InlineError, Button } from './common';
 import { useEffect, useRef, useState } from 'react';
 import { Clock } from 'lucide-react';
 import { api } from '../api';
@@ -88,23 +89,23 @@ function SessionLimitBanner({ session, onSwitch }: LimitBannerProps) {
         <span className="muted small">{t('limit.scheduled', { at: fmt.format(new Date(done)) })}</span>
       ) : lookupError !== null ? (
         <>
-          <span className="inline-error small">{scheduleError(t, lookupError)}</span>
-          <button type="button" className="btn" onClick={() => {
+          <InlineError as="span" className="small" announce={false}>{scheduleError(t, lookupError)}</InlineError>
+          <Button type="button" onClick={() => {
             setLookupError(null);
             setScheduleLoading(true);
             setAttempt(n => n + 1);
-          }}>{t('common.retry')}</button>
+          }}>{t('common.retry')}</Button>
         </>
       ) : !phoneMode() && (
-        <button type="button" className="btn btn-primary" disabled={scheduling || scheduleLoading} onClick={schedule}>
+        <Button type="button" variant="primary" disabled={scheduling || scheduleLoading} onClick={schedule}>
           {t('limit.continueLater')}
-        </button>
+        </Button>
       )}
-      {!phoneMode() && session.provider === 'claude' && <button type="button" className="btn btn-small" disabled={continuing} onClick={continueNow}>{t('profile.continue')}</button>}
+      {!phoneMode() && session.provider === 'claude' && <Button type="button" small disabled={continuing} onClick={continueNow}>{t('profile.continue')}</Button>}
       <a className="link-btn small" href="#/accounts">
         {t('limit.otherAccount')}
       </a>
-      {error && <span className="inline-error small">{error}</span>}
+      {error && <InlineError as="span" className="small" announce={false}>{error}</InlineError>}
     </div>
   );
 }

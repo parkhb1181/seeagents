@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { usePopoverDismiss, IconButton, InlineError, EmptyState, Button } from './common';
+import { useEffect, useMemo, useRef, useState, type RefObject, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { ArrowLeft, FolderOpen, History, Plus, Terminal as TerminalIcon, X } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
@@ -9,7 +10,7 @@ import { folderName, isTerminal, newTerminalRef, type TerminalState } from '../l
 import { paneKey } from '../lib/layout';
 import type { BoardProvider, BoardSession, HistoryItem, LayoutPane, PaneRef, TerminalRef } from '../types';
 import { ProviderMark, StatusDot } from './ui';
-import { DISMISS_MENUS } from './Menu';
+import { MenuItemButton } from './Menu';
 import './tabs.css';
 
 const AGENTS: { provider: BoardProvider; name: string }[] = [
@@ -51,6 +52,7 @@ export function TabStrip(props: TabStripProps) {
   const { panes, focus, byKey, terminalStates, onFocus, onClose, onMove } = props;
   const { t } = useT();
   const [adding, setAdding] = useState(false);
+  const addTrigger = useRef<HTMLButtonElement>(null);
   const strip = useRef<HTMLDivElement>(null);
   // Reorder by dragging: which tab, how far, and where it would land.
   const [drag, setDrag] = useState<{ from: number; dx: number; to: number } | null>(null);
@@ -190,6 +192,7 @@ export function TabStrip(props: TabStripProps) {
       <div className="tab-add-wrap">
         <button
           type="button"
+          ref={addTrigger}
           className="tab-add icon-btn"
           aria-label={t('tabs.add')}
           title={t('tabs.add')}
@@ -199,7 +202,7 @@ export function TabStrip(props: TabStripProps) {
         >
           <Plus size={16} aria-hidden="true" />
         </button>
-        {adding && <AddMenu {...props} onDone={() => setAdding(false)} />}
+        {adding && <AddMenu {...props} trigger={addTrigger} onDone={() => setAdding(false)} />}
       </div>
     </div>
   );
@@ -215,15 +218,14 @@ export function AddMenu({
   onTerminal,
   onOpenSession,
   onDone,
-}: TabStripProps & { onDone: () => void }) {
+  trigger,
+}: TabStripProps & { onDone: () => void; trigger?: RefObject<HTMLButtonElement | null> }) {
   const { t } = useT();
   const [view, setView] = useState<'root' | 'terminal' | 'sessions'>('root');
   const [query, setQuery] = useState('');
   const [history, setHistory] = useState<HistoryItem[]>([]);
   const [error, setError] = useState<string | null>(null);
   const box = useRef<HTMLDivElement>(null);
-  const doneRef = useRef(onDone);
-  doneRef.current = onDone;
   const phone = phoneMode();
   const { meta, settings } = useSettings();
   const [validating, setValidating] = useState(false);
@@ -235,27 +237,7 @@ export function AddMenu({
   }, []);
   const [folderPath, setFolderPath] = useState('');
 
-  useEffect(() => {
-    const onDown = (e: MouseEvent) => {
-      if (!box.current?.contains(e.target as Node) && !(e.target as HTMLElement).closest?.('.tab-add')) doneRef.current();
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (box.current?.contains(e.target as Node) && !e.isComposing && e.key === 'Escape') {
-        e.stopPropagation();
-        doneRef.current();
-        document.querySelector<HTMLElement>('.tab-add')?.focus();
-      }
-    };
-    const dismiss = () => doneRef.current();
-    window.addEventListener(DISMISS_MENUS, dismiss);
-    document.addEventListener('mousedown', onDown, true);
-    document.addEventListener('keydown', onKey, true);
-    return () => {
-      window.removeEventListener(DISMISS_MENUS, dismiss);
-      document.removeEventListener('mousedown', onDown, true);
-      document.removeEventListener('keydown', onKey, true);
-    };
-  }, []);
+  usePopoverDismiss(box, true, onDone, { menu: true, trigger, onEscape: () => trigger?.current?.focus() });
   useEffect(() => {
     // The first control of each view takes the focus.
     box.current?.querySelector<HTMLElement>('input, button:not([disabled])')?.focus();
@@ -322,10 +304,8 @@ export function AddMenu({
       {view === 'root' && (
         <>
           {AGENTS.filter(a => settings.providers[a.provider]).map((a) => (
-            <button
+            <MenuItemButton
               key={a.provider}
-              type="button"
-              role="menuitem"
               disabled={full}
               onClick={() => {
                 onDone();
@@ -334,19 +314,19 @@ export function AddMenu({
             >
               <ProviderMark provider={a.provider} size={12} />
               <span className="menu-text">{t('tabs.newSession', { agent: a.name })}</span>
-            </button>
+            </MenuItemButton>
           ))}
           <hr className="menu-sep" aria-hidden="true" />
           {!phone && (
-            <button type="button" role="menuitem" disabled={full} onClick={() => setView('terminal')}>
+            <MenuItemButton disabled={full} onClick={() => setView('terminal')}>
               <TerminalIcon size={14} aria-hidden="true" />
               <span className="menu-text">{t('tabs.terminal')}</span>
-            </button>
+            </MenuItemButton>
           )}
-          <button type="button" role="menuitem" onClick={() => setView('sessions')}>
+          <MenuItemButton onClick={() => setView('sessions')}>
             <History size={14} aria-hidden="true" />
             <span className="menu-text">{t('tabs.openSession')}</span>
-          </button>
+          </MenuItemButton>
         </>
       )}
       {view === 'terminal' && (
@@ -355,33 +335,33 @@ export function AddMenu({
             <ArrowLeft size={14} aria-hidden="true" />
             <span className="menu-text">{t('tabs.pickFolder')}</span>
           </button>
-          {folders.length === 0 && <p className="tab-menu-note muted small">{t('tabs.noFolders')}</p>}
+          {folders.length === 0 && <EmptyState className="tab-menu-note muted small">{t('tabs.noFolders')}</EmptyState>}
           {folders.slice(0, 12).map((f) => (
-            <button key={f} type="button" role="menuitem" title={f} disabled={validating} onClick={() => terminal(f)}>
+            <MenuItemButton key={f} title={f} disabled={validating} onClick={() => terminal(f)}>
               <FolderOpen size={14} aria-hidden="true" />
               <span className="menu-text">
                 {folderName(f)} <span className="muted">{f}</span>
               </span>
-            </button>
+            </MenuItemButton>
           ))}
           <hr className="menu-sep" aria-hidden="true" />
-          {meta?.platform === 'macos' ? <button type="button" role="menuitem" disabled={validating} onClick={browse}>
+          {meta?.platform === 'macos' ? <MenuItemButton disabled={validating} onClick={browse}>
             <FolderOpen size={14} aria-hidden="true" />
             <span className="menu-text">{t('tabs.browse')}</span>
-          </button> : <form className="tab-menu-note" onSubmit={e => { e.preventDefault(); if (folderPath.trim()) terminal(folderPath.trim()); }}>
+          </MenuItemButton> : <form className="tab-menu-note" onSubmit={e => { e.preventDefault(); if (folderPath.trim()) terminal(folderPath.trim()); }}>
             <label className="field"><span>{t('library.folderManual')}</span><input className="input" value={folderPath} onChange={e => setFolderPath(e.target.value)} /></label>
-            <button type="submit" className="btn btn-small" disabled={validating || !folderPath.trim()}>{t('tabs.terminal')}</button>
+            <Button type="submit" small disabled={validating || !folderPath.trim()}>{t('tabs.terminal')}</Button>
           </form>}
-          {error && <p className="inline-error small tab-menu-note" role="alert">{error}</p>}
+          {error && <InlineError className="small tab-menu-note">{error}</InlineError>}
         </>
       )}
       {view === 'sessions' && (
         <>
-          {error && <p className="inline-error small tab-menu-note" role="alert">{error}</p>}
+          {error && <InlineError className="small tab-menu-note">{error}</InlineError>}
           <div className="tab-menu-search">
-            <button type="button" className="icon-btn" aria-label={t('tabs.back')} title={t('tabs.back')} onClick={() => setView('root')}>
+            <IconButton label={t('tabs.back')} onClick={() => setView('root')}>
               <ArrowLeft size={14} aria-hidden="true" />
-            </button>
+            </IconButton>
             <input
               type="search"
               className="input"
@@ -398,15 +378,13 @@ export function AddMenu({
               }}
             />
           </div>
-          {matches.length === 0 && <p className="tab-menu-note muted small">{t('tabs.noMatch')}</p>}
+          {matches.length === 0 && <EmptyState className="tab-menu-note muted small">{t('tabs.noMatch')}</EmptyState>}
           {matches.map((s) => {
             const key = sessionKey(s);
             const here = open.has(key);
             return (
-              <button
+              <MenuItemButton
                 key={key}
-                type="button"
-                role="menuitem"
                 aria-current={here ? 'true' : undefined}
                 disabled={full && !here}
                 onClick={() => {
@@ -420,7 +398,7 @@ export function AddMenu({
                   {('status' in s ? folderOf(s) : s.folder || folderName(s.cwd || ''))} · {s.title || t('sidebar.untitled')}
                 </span>
                 {'status' in s && <span className="muted small">{t(`status.${s.status}`)}</span>}
-              </button>
+              </MenuItemButton>
             );
           })}
         </>

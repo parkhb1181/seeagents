@@ -1,3 +1,4 @@
+import { Button } from './common';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
@@ -143,14 +144,14 @@ export function TerminalPanel({
         </span>
         <span className="grow" />
         {resume && (
-          <button type="button" className="btn btn-small" disabled={state !== 'open'} onClick={resumeHere}>
+          <Button type="button" small disabled={state !== 'open'} onClick={resumeHere}>
             {t('terminal.resume')}
-          </button>
+          </Button>
         )}
         {(state === 'closed' || state === 'error') && (
-          <button type="button" className="btn btn-small btn-primary" onClick={() => setAttempt((n) => n + 1)}>
+          <Button type="button" small variant="primary" onClick={() => setAttempt((n) => n + 1)}>
             {t('terminal.reopen')}
-          </button>
+          </Button>
         )}
         {actions}
       </header>

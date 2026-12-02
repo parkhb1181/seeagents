@@ -1,3 +1,4 @@
+import { Button, IconButton } from './common';
 import { useState, type FormEvent } from 'react';
 import { Trash2 } from 'lucide-react';
 import { useT } from '../i18n';
@@ -18,7 +19,7 @@ export function ThresholdEditor({ levels, save }: { levels: number[]; save: (lev
   return <form className="quota-editor" onSubmit={(e) => { e.preventDefault(); if (parsed) save(parsed); }}>
     <label>{t('quota.threshold')}<input className="input" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="20, 10" /></label>
     <span className="muted small">{t('quota.thresholdHelp')}</span>
-    <button className="btn" disabled={parsed === null} type="submit">{t('quota.save')}</button>
+    <Button disabled={parsed === null} type="submit">{t('quota.save')}</Button>
   </form>;
 }
 
@@ -38,14 +39,14 @@ export function PriceEditor({ prices, save }: { prices: PriceOverride[]; save: (
     <h3>{t('quota.prices')}</h3><p className="muted small">{t('quota.priceHelp')}</p>
     <ul>{prices.map((p, i) => <li key={i}>
       <span>{p.model}: ${p.input} / ${p.output} {p.cacheWrite != null || p.cacheRead != null ? ` · ${p.cacheWrite ?? p.input} / ${p.cacheRead ?? p.input}` : ''}</span>
-      <button className="icon-btn" type="button" aria-label={t('quota.remove', { model: p.model })} onClick={() => save(prices.filter((_, j) => j !== i))}><Trash2 size={14}/></button>
+      <IconButton label={t('quota.remove', { model: p.model })} tooltip="none" onClick={() => save(prices.filter((_, j) => j !== i))}><Trash2 size={14}/></IconButton>
     </li>)}</ul>
     <form onSubmit={submit}>
       <label>{t('quota.model')}<input className="input" required maxLength={80} value={draft.model} onChange={(e) => setDraft({ ...draft, model: e.target.value })} /></label>
       {(['input', 'output', 'cacheWrite', 'cacheRead'] as const).map((key) => <label key={key}>{t(`quota.${key}`)}
         <input className="input" type="number" min={0} max={10000} step="any" required={key === 'input' || key === 'output'} value={draft[key]} onChange={(e) => setDraft({ ...draft, [key]: e.target.value })} />
       </label>)}
-      <button type="submit" className="btn" disabled={prices.length >= 40 && !prices.some((p) => p.model.toLowerCase() === draft.model.trim().toLowerCase())}>{t('quota.save')}</button>
+      <Button type="submit" disabled={prices.length >= 40 && !prices.some((p) => p.model.toLowerCase() === draft.model.trim().toLowerCase())}>{t('quota.save')}</Button>
     </form>
   </div>;
 }

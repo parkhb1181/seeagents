@@ -1,3 +1,4 @@
+import { SegmentedControl, InlineError, Button } from './common';
 import { useEffect, useMemo, useState } from 'react';
 import { Download } from 'lucide-react';
 import { api } from '../api';
@@ -82,20 +83,15 @@ export function UsageView() {
   }, [rows]);
 
   const range = (
-    <div className="segmented field" role="group" aria-label={t('usage.range')}>
-      {[7, 30, 90].map((n) => (
-        <button key={n} type="button" className={`seg${days === n ? ' on' : ''}`} aria-pressed={days === n} onClick={() => setDays(n)}>
-          {t('usage.days', { n })}
-        </button>
-      ))}
-    </div>
+    <SegmentedControl label={t('usage.range')} group="group" value={days} onChange={setDays}
+      options={[7, 30, 90].map(n => ({ value: n, label: t('usage.days', { n }) }))} />
   );
   if (error || !rows?.length) {
     return (
       <>
         <div className="library-toolbar">{range}</div>
         {paces}
-        {error ? <p className="inline-error" role="alert">{t('common.failed', { msg: error })} <button type="button" className="link-btn" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>
+        {error ? <InlineError>{t('common.failed', { msg: error })} <button type="button" className="link-btn" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></InlineError>
           : rows ? <StateCard title={t('usage.empty')} body={t('usage.emptyBody')} /> : <Skeleton lines={6} />}
       </>
     );
@@ -121,9 +117,9 @@ export function UsageView() {
       <div className="library-toolbar">
         {range}
         <span className="grow" />
-        <button type="button" className="btn" onClick={csv}>
+        <Button type="button" onClick={csv}>
           <Download size={14} aria-hidden="true" /> CSV
-        </button>
+        </Button>
       </div>
       {paces}
       <div className="usage-tiles">

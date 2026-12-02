@@ -1,0 +1,199 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { phoneMode } from '../lib/phone';
+import { api, ApiError, forgetRemembered } from '../api';
+import { earlierCursor, fillEventGap, mergeEvents } from '../lib/blocks';
+import { eventsInterval, usePoll } from '../lib/poll';
+import type { ChatEvent, PaneRef } from '../types';
+import { Lru, structuralShare } from '../lib/share';
+import { useSettings } from '../state/app';
+
+type OlderState = 'idle' | 'loading' | 'error';
+
+export interface SessionEventsState {
+  events: ChatEvent[];
+  hasOlder: boolean;
+  older: OlderState;
+  loading: boolean;
+  error: Error | null;
+  partial: boolean;
+  activeRun: boolean;
+  /** The newest page has been read at least once since this view opened (not only a cached copy). */
+  synced: boolean;
+  loadEarlier: () => void;
+  refresh: () => void;
+}
+
+/** The last events of recently viewed sessions: switching back paints at once, then refreshes. */
+interface CachedEvents {
+  events: ChatEvent[];
+  cursor?: number;
+  activeRun: boolean;
+  partial: boolean;
+}
+const eventsCache = new Lru<string, CachedEvents>(8);
+/** `privacy.redactSecrets` the cached copies were read under. */
+let cachedUnder: boolean | null = null;
+
+/** Copies read under the other redaction setting must never be shown again. */
+function syncRedaction(redact: boolean): void {
+  if (cachedUnder === redact) return;
+  if (cachedUnder !== null) {
+    eventsCache.clear();
+    forgetRemembered();
+  }
+  cachedUnder = redact;
+}
+const prefetching = new Set<string>();
+
+/** Read a session's newest events ahead of opening it (sidebar hover), unless already cached. */
+export function prefetchSessionEvents(ref: PaneRef): void {
+  const key = `${ref.provider}:${ref.id}`;
+  // A phone's relay counts requests: no speculative reads there.
+  if (eventsCache.has(key) || prefetching.has(key) || phoneMode()) return;
+  prefetching.add(key);
+  // Read under one redaction setting: an answer that comes back after it changed is dropped.
+  const under = cachedUnder;
+  api
+    .getSessionEvents(ref.provider, ref.id)
+    .then(
+      (page) => {
+        if (under !== null && cachedUnder === under && !eventsCache.has(key) && (page.events.length > 0 || earlierCursor(page) !== undefined)) {
+          eventsCache.set(key, { events: page.events, cursor: earlierCursor(page), activeRun: Boolean(page.active_run), partial: Boolean(page.partial) });
+        }
+      },
+      () => {},
+    )
+    .finally(() => prefetching.delete(key));
+}
+
+/** Newest page polled (fast for the focused pane), older pages fetched on demand and merged in. */
+export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, running = false, stopOnMissing = false): SessionEventsState {
+  const { provider, id } = ref;
+  const key = `${provider}:${id}`;
+  // What the server applies, not the optimistic switch: right after turning redaction
+  // on, pages read before the server has it are still raw and must not be kept as redacted.
+  const { settings, redactApplied } = useSettings();
+  const redact = redactApplied ?? settings.privacy.redactSecrets;
+  syncRedaction(redact);
+  const cached = useMemo(() => eventsCache.get(key), [key, redact]);
+  const interval = eventsInterval(fast, running, phoneMode());
+  const [events, setEvents] = useState<ChatEvent[]>(() => cached?.events ?? []);
+  const [cursor, setCursor] = useState(() => cached?.cursor);
+  const hasOlder = cursor !== undefined;
+  const cursorRef = useRef(cursor);
+  cursorRef.current = cursor;
+  const paging = useRef(false);
+  const readGeneration = useRef(0);
+  const [older, setOlder] = useState<OlderState>('idle');
+  // Turning redaction on (or off) drops what was read under the old rule, older pages too.
+  const [readUnder, setReadUnder] = useState(redact);
+  if (readUnder !== redact) {
+    setReadUnder(redact);
+    setEvents([]);
+    setCursor(undefined);
+    readGeneration.current++;
+    paging.current = false;
+    setOlder('idle');
+  }
+  const eventsRef = useRef(events);
+  eventsRef.current = events;
+  const [missing, setMissing] = useState(false);
+  const poll = usePoll(async (signal) => {
+    const read = (before?: number) => api.getSessionEvents(provider, id, before, signal);
+    const newest = await read();
+    return fillEventGap(newest, eventsRef.current.at(-1)?.offset, read);
+  }, interval, {
+    key: `${key}|${redact}`,
+    enabled: enabled && !(stopOnMissing && missing),
+    // A hidden window only keeps a slow heartbeat.
+    hiddenFloor: 60_000,
+  });
+
+  useEffect(() => {
+    if (!stopOnMissing) setMissing(false);
+    else if (poll.error instanceof ApiError && poll.error.status === 404) setMissing(true);
+  }, [poll.error, stopOnMissing]);
+  const newestApplied = useRef<typeof poll.data>(undefined);
+  useEffect(() => {
+    const page = poll.data;
+    if (!page || newestApplied.current === page) return;
+    newestApplied.current = page;
+    const prior = eventsRef.current;
+    const last = prior.at(-1);
+    // An empty newest scan can still have older pages. Do not discard a
+    // window obtained through that cursor on subsequent identical polls.
+    if (page.events.length === 0 && page.has_older && (last || cursorRef.current !== undefined)) return;
+    if (!last || !page.has_older || page.events[0]?.offset > last.offset) {
+      // The start was reached, or a gap still remains. Page from the oldest
+      // contiguous event so the user can always reach the intervening history.
+      setEvents(prev => structuralShare(prev, page.events));
+      setCursor(earlierCursor(page));
+    } else {
+      setEvents((prev) => mergeEvents(prev, page.events));
+    }
+  }, [poll.data]);
+
+  const loadEarlier = useCallback(() => {
+    const before = cursorRef.current;
+    if (before === undefined || paging.current) return;
+    const generation = readGeneration.current;
+    paging.current = true;
+    setOlder('loading');
+    api.getSessionEvents(provider, id, before).then(
+      (page) => {
+        if (generation !== readGeneration.current) return;
+        paging.current = false;
+        if (cursorRef.current !== before) {
+          setOlder('idle');
+          return;
+        }
+        const next = earlierCursor(page);
+        if (next !== undefined && next >= before) {
+          setOlder('error');
+          return;
+        }
+        setEvents((prev) => mergeEvents(page.events, prev));
+        setCursor(next);
+        setOlder('idle');
+      },
+      () => {
+        if (generation !== readGeneration.current) return;
+        paging.current = false;
+        setOlder('error');
+      },
+    );
+  }, [provider, id]);
+
+  const partial = poll.data ? Boolean(poll.data.partial) : Boolean(cached?.partial);
+  const activeRun = poll.data ? Boolean(poll.data.active_run) : Boolean(cached?.activeRun);
+  useEffect(() => {
+    if (events.length > 0 || hasOlder) {
+      // Reopening a very long chat starts with its latest pages, not thousands
+      // of synchronously parsed Markdown blocks. Never split a source record.
+      let start = partial ? 0 : Math.max(0, events.length - 800);
+      while (start > 0 && events[start - 1].offset === events[start].offset) start--;
+      eventsCache.set(key, {
+        events: start ? events.slice(start) : events,
+        cursor: start ? events[start].offset : cursor,
+        activeRun, partial,
+      });
+    } else if (poll.data) eventsCache.delete(key);
+  }, [key, events, hasOlder, cursor, activeRun, partial, poll.data]);
+
+  const synced = poll.data !== undefined;
+  return useMemo(
+    () => ({
+      events,
+      hasOlder,
+      older,
+      loading: poll.loading,
+      error: poll.error,
+      partial,
+      activeRun,
+      synced,
+      loadEarlier,
+      refresh: poll.refresh,
+    }),
+    [events, hasOlder, older, poll.loading, poll.error, partial, activeRun, synced, loadEarlier, poll.refresh],
+  );
+}

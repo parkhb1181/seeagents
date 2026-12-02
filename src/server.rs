@@ -407,6 +407,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     crate::schedules::init(&data_dir);
     crate::attachments::init(&data_dir);
     crate::search_index::init(&data_dir);
+    crate::worktree_setup::init(&data_dir);
     // Before anything can spawn an owned process: what the last run left behind.
     let previous_owned = owned::registry::init(&data_dir);
     if opts.log_to_file || opts.log_to_stdout {
@@ -794,6 +795,20 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/sessions/shell", post(post_session_shell))
         .route("/sessions/new", post(post_start_new_session))
         .route("/pick-folder", post(post_pick_folder))
+        .route(
+            "/worktrees",
+            get(crate::worktree_manage::get_list).post(crate::worktree_manage::post_create),
+        )
+        .route(
+            "/worktrees/remove",
+            post(crate::worktree_manage::post_remove),
+        )
+        .route("/worktrees/prune", post(crate::worktree_manage::post_prune))
+        .route("/worktrees/setup", post(crate::worktree_manage::post_setup))
+        .route(
+            "/worktrees/setup/{id}",
+            get(crate::worktree_manage::get_setup),
+        )
         .route("/setup/status", get(get_setup_status))
         .route("/setup/open-settings", post(post_open_settings))
         .route("/setup/install-cli", post(post_install_cli))

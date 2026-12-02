@@ -12,6 +12,8 @@ import {
 import { api } from '../api';
 import { scheduleError, scheduleInput } from '../lib/schedule';
 import { effortLabel } from './ModelCard';
+import { WorktreeSetup } from './Worktrees';
+import type { WorktreeCreated, WorktreeListing } from '../types';
 import { PermissionPicker, usePermissionModes } from './PermissionModes';
 import { withPick, type PermPicks } from '../lib/perm';
 import { phoneMode } from '../lib/phone';
@@ -705,37 +707,50 @@ export function NewSessionDialog({
   const [started, setStarted] = useState(false);
   const [useWorktree, setUseWorktree] = useState(false);
   const [branch, setBranch] = useState('');
+  const [base, setBase] = useState('');
+  const [repo, setRepo] = useState<WorktreeListing | null>(null);
+  const [baseError, setBaseError] = useState('');
+  const [created, setCreated] = useState<WorktreeCreated | null>(null);
+  const [setupRunning, setSetupRunning] = useState(false);
+  useEffect(() => {
+    setRepo(null); setBase(''); setBaseError('');
+    if (!useWorktree || !cwd || created) return;
+    let live = true;
+    api.getWorktrees(cwd).then(r => { if (live) setRepo(r); }, e => { if (live) setBaseError(errText(e)); });
+    return () => { live = false; };
+  }, [cwd, useWorktree, created]);
   // Nothing picked: the agent runs as it does today (Claude asks here, Codex on-request).
   const permCatalog = usePermissionModes();
   const [perm, setPerm] = useState<PermPicks>({});
   // A branch name from the first words of the message until the user types one.
   const suggested = useMemo(() => slugBranch(prompt), [prompt]);
-  const start = () => {
+  const start = async () => {
+    if (busy || setupRunning || (useWorktree && !created && !repo)) return;
     setBusy(true);
     setError(null);
-    const worktree = useWorktree ? (branch.trim() || suggested) : '';
-    api
-      .newSession({
-        provider: provider as BoardProvider,
-        cwd: cwd || null,
-        prompt,
+    try {
+      let target = created?.path || cwd;
+      if (useWorktree && !created) {
+        const worktree = branch.trim() || suggested;
+        const result = await api.createWorktree(cwd, worktree, base || 'HEAD');
+        setCreated(result);
+        setSetupRunning(Boolean(result.setup_job && !result.setup_job.done));
+        // Keep the dialog open for copy results, command approval and output.
+        target = result.path;
+        if (result.setup.run.length || result.copied.length || result.skipped.length || result.setup.error) return;
+      }
+      const r = await api.newSession({
+        provider, cwd: target || null, prompt,
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
-        ...(worktree ? { worktree } : {}),
         ...(Object.keys(perm).length > 0 ? { permission: perm } : {}),
-      })
-      .then(
-        (r) => {
-          if (r.session_id && onOpen) {
-            onOpen({ provider: provider as BoardProvider, id: r.session_id });
-            onClose();
-            return;
-          }
-          setStarted(true);
-        },
-        (e) => setError(errText(e)),
-      )
-      .finally(() => setBusy(false));
+      });
+      if (r.session_id && onOpen) {
+        onOpen({ provider, id: r.session_id });
+        onClose();
+      } else setStarted(true);
+    } catch (e) { setError(errText(e)); }
+    finally { setBusy(false); }
   };
   return (
     <Dialog title={t('library.newSession')} onClose={onClose} wide>
@@ -751,7 +766,7 @@ export function NewSessionDialog({
       ) : (
         <div className="form-stack">
           <ProviderField options={['claude', 'codex', 'antigravity'] as const} value={provider} onChange={(p) => { setProvider(p); setModel(''); setEffort(''); setPerm({}); }} />
-          <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />
+          {!created && <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />}
           <label className="field">
             <span>{t('library.firstMessage')}</span>
             <textarea
@@ -780,23 +795,34 @@ export function NewSessionDialog({
               </div>
             </div>
           )}
-          <label className="check-row">
+          {!created && <label className="check-row">
             <input type="checkbox" checked={useWorktree} onChange={(e) => setUseWorktree(e.target.checked)} />
             <span>
               {t('library.worktree')}
               <span className="muted small"> — {t('library.worktreeHint')}</span>
             </span>
-          </label>
-          {useWorktree && (
+          </label>}
+          {useWorktree && !created && (
             <label className="field">
               <span>{t('library.branch')}</span>
               <input className="input" value={branch} placeholder={suggested || 'feature/x'} onChange={(e) => setBranch(e.target.value)} />
             </label>
           )}
+          {useWorktree && !created && <>
+            <label className="field">
+              <span>{t('worktrees.base')}</span>
+              <select className="input" value={base} disabled={!repo || busy} onChange={e => setBase(e.target.value)}>
+                <option value="">HEAD</option>
+                {repo?.branches.map(b => <option key={b}>{b}</option>)}
+              </select>
+            </label>
+            {baseError && <p role="alert" className="inline-error">{baseError}</p>}
+          </>}
+          {created && <WorktreeSetup cwd={created.path} created={created} onRunning={setSetupRunning} />}
           {error && <p className="inline-error" role="alert">{t('common.failed', { msg: WT_ERR[error] ? t(WT_ERR[error]) : error })}</p>}
           <div className="btn-row">
-            <button type="button" className="btn btn-primary" disabled={busy || !prompt.trim()} onClick={start}>
-              {t('library.start')}
+            <button type="button" className="btn btn-primary" disabled={busy || setupRunning || !prompt.trim() || (useWorktree && !created && !repo)} onClick={start}>
+              {t(useWorktree && !created && repo?.setup.sources.length ? 'worktrees.create' : 'library.start')}
             </button>
             <button type="button" className="btn" onClick={onClose}>
               {t('common.cancel')}

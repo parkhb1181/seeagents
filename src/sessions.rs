@@ -324,6 +324,9 @@ pub struct StartNewSessionReq {
     /// Start in a new git worktree on this new branch (next to the repository).
     #[serde(default)]
     pub worktree: Option<String>,
+    /// The branch, tag or commit the new worktree starts from (default `HEAD`).
+    #[serde(default)]
+    pub worktree_base: Option<String>,
     /// Permission modes to start with (`perm`); none: as the CLI runs without one.
     #[serde(default)]
     pub permission: Option<perm::Picks>,
@@ -2585,7 +2588,7 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
         .map(str::trim)
         .filter(|n| !n.is_empty());
     if let Some(name) = worktree {
-        dir = crate::worktree::create(&dir, name).await?;
+        dir = crate::worktree::create(&dir, name, req.worktree_base.as_deref()).await?;
     }
     let created = worktree.map(|_| dir.clone());
     start_session_in(req, &bin, dir, &prompt).await.map_err(|e| match created {

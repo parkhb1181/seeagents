@@ -1,6 +1,7 @@
 import { promptHash } from '../lib/checkpoints';
 // In-browser stand-in for the backend, used only in mock mode (loaded lazily, never in a normal build path).
 import { ApiError } from '../api';
+import { mockWorktrees } from './worktrees';
 import { deepMerge } from '../lib/poll';
 import type { LiveSnapshot } from '../lib/live';
 import type { ChatEvent, DeepPartial, OAuthSessionView, PairingOffer, ProviderKind, PublicAccount, RemoteStatus, Settings } from '../types';
@@ -120,6 +121,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
       price_source: i % 3 === 2 ? 'estimate' : 'list',
     }));
   }
+  if (seg[0] === 'worktrees') return mockWorktrees(method, seg, q, data);
   if (seg[0] === 'models') {
     return {
       claude: { models: [{ id: 'fable', label: 'Fable', efforts: [], fast: [] }, { id: 'opus', label: 'Opus', efforts: [], fast: [] }, { id: 'sonnet', label: 'Sonnet', efforts: [], fast: [] }], efforts: ['low', 'medium', 'high', 'xhigh', 'max'], fast: [{ id: 'fast', name: 'Fast', description: 'Faster output' }], default_model: null, default_effort: null },

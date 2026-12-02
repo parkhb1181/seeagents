@@ -1,3 +1,4 @@
+import { IconButton, InlineError, Button } from './common';
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Copy, X } from 'lucide-react';
@@ -388,15 +389,35 @@ export function Dialog({
       <div ref={ref} role="dialog" aria-modal="true" aria-labelledby={id} tabIndex={-1} className={`dialog${wide ? ' dialog-wide' : ''}`}>
         <header className="dialog-head">
           <h2 id={id}>{title}</h2>
-          <button type="button" className="icon-btn" aria-label={t('common.close')} onClick={onClose}>
+          <IconButton label={t('common.close')} tooltip="none" onClick={onClose}>
             <X size={16} aria-hidden="true" />
-          </button>
+          </IconButton>
         </header>
         <div className="dialog-body">{children}</div>
       </div>
     </div>
   );
   return typeof document === 'undefined' ? dialog : createPortal(dialog, document.body);
+}
+
+export function ConfirmDialog({ title, onClose, confirmLabel, onConfirm, disabled, children }: {
+  title: string;
+  onClose: () => void;
+  confirmLabel: string;
+  onConfirm: () => void;
+  disabled?: boolean;
+  children: ReactNode;
+}) {
+  const { t } = useT();
+  return (
+    <Dialog title={title} onClose={onClose}>
+      {children}
+      <div className="btn-row">
+        <Button type="button" variant="danger" disabled={disabled} onClick={onConfirm}>{confirmLabel}</Button>
+        <Button type="button" onClick={onClose}>{t('common.cancel')}</Button>
+      </div>
+    </Dialog>
+  );
 }
 
 export function Skeleton({ lines = 3 }: { lines?: number }) {
@@ -429,12 +450,21 @@ export function StateCard({
       {body && <p>{body}</p>}
       {children}
       {action && (
-        <button type="button" className="btn" onClick={action.onClick}>
+        <Button type="button" onClick={action.onClick}>
           {action.label}
-        </button>
+        </Button>
       )}
     </div>
   );
+}
+
+export function ListState({ error, loading, title, body }: {
+  error: string | null; loading: boolean; title: string; body: string;
+}) {
+  const { t } = useT();
+  if (error) return <InlineError>{t('common.failed', { msg: error })}</InlineError>;
+  if (loading) return <Skeleton lines={6} />;
+  return <StateCard title={title} body={body} />;
 }
 
 /** Small copy button: the icon turns into a check (and the label into "Copied") for a moment. */
@@ -447,11 +477,9 @@ export function CopyButton({ text, label, className }: { text: string | (() => s
   }, []);
   const name = state === 'ok' ? t('act.copied') : state === 'fail' ? t('act.copyFailed') : (label ?? t('act.copy'));
   return (
-    <button
-      type="button"
-      className={`icon-btn icon-sm${state === 'ok' ? ' is-copied' : ''}${className ? ` ${className}` : ''}`}
-      aria-label={name}
-      title={name}
+    <IconButton
+      className={`icon-sm${state === 'ok' ? ' is-copied' : ''}${className ? ` ${className}` : ''}`}
+      label={name}
       onClick={() => {
         copyText(typeof text === 'function' ? text() : text).then(
           () => setState('ok'),
@@ -462,6 +490,6 @@ export function CopyButton({ text, label, className }: { text: string | (() => s
       }}
     >
       {state === 'ok' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-    </button>
+    </IconButton>
   );
 }

@@ -1,10 +1,11 @@
+import { InlineError, Button, IconButton } from './common';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, MessageSquarePlus, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
 import { notesPrompt, parseDiff, splitRows, type DiffFile, type DiffLine, type LineNote } from '../lib/diff';
 import type { BoardSession, ChatEvent, GitAction, PaneRef, ReviewArea, ReviewResp } from '../types';
-import { Dialog, Skeleton, StateCard } from './ui';
+import { Skeleton, StateCard, ConfirmDialog } from './ui';
 import { phoneMode } from '../lib/phone';
 import type { highlightLine, langOf } from '../lib/highlight';
 import { GitBar } from './GitBar';
@@ -65,9 +66,9 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
   };
   const actions = (path: string, staged: boolean, unstaged: boolean, hunk?: string) => (
     <div className="review-actions" aria-label={hunk ? hunk.split('\n')[0] : path}>
-      {unstaged && <button className="btn" disabled={busy || mutating || running} onClick={() => void operate('stage', path, hunk)}>{t('review.stage')}</button>}
-      {staged && <button className="btn" disabled={busy || mutating || running} onClick={() => void operate('unstage', path, hunk)}>{t('review.unstage')}</button>}
-      {unstaged && <button className="btn" disabled={busy || mutating || running} onClick={() => setDiscard({ path, hunk })}>{t('review.discard')}</button>}
+      {unstaged && <Button disabled={busy || mutating || running} onClick={() => void operate('stage', path, hunk)}>{t('review.stage')}</Button>}
+      {staged && <Button disabled={busy || mutating || running} onClick={() => void operate('unstage', path, hunk)}>{t('review.unstage')}</Button>}
+      {unstaged && <Button disabled={busy || mutating || running} onClick={() => setDiscard({ path, hunk })}>{t('review.discard')}</Button>}
     </div>
   );
   const code = (path: string, line: DiffLine) => syntax ? syntax.highlightLine(line.text, syntax.langOf(path)).map((token, i) => <span key={i} className={token.kind ? 'diff-syntax-' + token.kind : undefined}>{token.text}</span>) : line.text;
@@ -94,7 +95,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
     setEditing(null);
   };
 
-  if (error) return <div className="review-pad"><p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p><button className="btn" onClick={load}>{t('review.refresh')}</button></div>;
+  if (error) return <div className="review-pad"><InlineError>{t('common.failed', { msg: error })}</InlineError><Button onClick={load}>{t('review.refresh')}</Button></div>;
   if (!data) return <div className="review-pad"><Skeleton lines={6} /></div>;
   if (!data.repo) return <div className="review-pad"><StateCard title={t('review.noRepo')} body={t('review.noRepoBody')} /></div>;
 
@@ -110,24 +111,24 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
         <span className="grow" />
         {notes.size > 0 && (
           <>
-            <button type="button" className="icon-btn" title={t('review.clearNotes')} aria-label={t('review.clearNotes')} onClick={() => setNotes(new Map())}>
+            <IconButton label={t('review.clearNotes')} onClick={() => setNotes(new Map())}>
               <Trash2 size={14} aria-hidden="true" />
-            </button>
-            <button
+            </IconButton>
+            <Button
               type="button"
-              className="btn btn-primary"
+              variant="primary"
               onClick={() => {
                 onInsert(notesPrompt([...notes.values()], t('review.promptIntro')));
                 setNotes(new Map());
               }}
             >
               {t('review.sendNotes', { n: notes.size })}
-            </button>
+            </Button>
           </>
         )}
-        <button type="button" className="icon-btn" title={t('review.refresh')} aria-label={t('review.refresh')} disabled={busy} onClick={load}>
+        <IconButton label={t('review.refresh')} disabled={busy} onClick={load}>
           <RefreshCw size={14} aria-hidden="true" />
-        </button>
+        </IconButton>
       </header>
       <GitBar pane={pane} title={title} dirty={states.length > 0 || files.length > 0} staged={states.some((f) => f.staged !== ' ')} blocked={mutating || busy || running} session={session} events={events} revision={data} onInsert={onInsert} onChanged={load} />
       <div className="review-tools">
@@ -135,7 +136,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
           <option value="all">{t('review.all')}</option><option value="unstaged">{t('review.unstaged')}</option><option value="staged">{t('review.staged')}</option>
         </select>
         <input className="input" aria-label={t('review.filter')} placeholder={t('review.filter')} value={filter} onChange={(e) => setFilter(e.target.value)} />
-        <button className="btn" aria-pressed={split} onClick={() => setSplit(!split)}>{t('review.split')}</button>
+        <Button aria-pressed={split} onClick={() => setSplit(!split)}>{t('review.split')}</Button>
       </div>
       {actionError && <p className="review-pad small" role="status">{actionError}</p>}
       {files.length === 0 && <div className="review-pad"><StateCard title={t('review.clean')} body={area === 'all' ? t('review.cleanBody') : t('review.cleanScope')} /></div>}
@@ -201,14 +202,12 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
           );
         })}
       </div>
-      {discard && <Dialog title={t('review.discard')} onClose={() => setDiscard(null)}>
+      {discard && <ConfirmDialog title={t('review.discard')} onClose={() => setDiscard(null)}
+        confirmLabel={t('review.discard')} disabled={busy || mutating || running}
+        onConfirm={() => { const { path, hunk } = discard; setDiscard(null); void operate('discard', path, hunk); }}>
         <p>{t('review.confirmDiscard', { path: discard.path })}</p>
         {discard.hunk && <p className="muted small">{discard.hunk.split('\n')[0]}</p>}
-        <div className="btn-row">
-          <button className="btn btn-danger" disabled={busy || mutating || running} onClick={() => { const { path, hunk } = discard; setDiscard(null); void operate('discard', path, hunk); }}>{t('review.discard')}</button>
-          <button className="btn" onClick={() => setDiscard(null)}>{t('common.cancel')}</button>
-        </div>
-      </Dialog>}
+      </ConfirmDialog>}
     </section>
   );
 }
@@ -280,12 +279,12 @@ function NoteEditor({ initial, onSave, onCancel }: { initial: string; onSave: (d
         }}
       />
       <div className="btn-row">
-        <button type="button" className="btn btn-primary" onClick={() => onSave(draft)}>
+        <Button type="button" variant="primary" onClick={() => onSave(draft)}>
           {t('common.save')}
-        </button>
-        <button type="button" className="btn" onClick={onCancel}>
+        </Button>
+        <Button type="button" onClick={onCancel}>
           {t('common.cancel')}
-        </button>
+        </Button>
       </div>
     </div>
   );

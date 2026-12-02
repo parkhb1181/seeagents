@@ -1,0 +1,4 @@
+/* Long paths and server messages must fit narrow panes and dialogs. */
+:where(.inline-error) {
+  overflow-wrap: anywhere;
+}

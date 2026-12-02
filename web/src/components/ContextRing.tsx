@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { AnchoredPopover, ProgressRing, Button } from './common';
+import { useState } from 'react';
 import { useT } from '../i18n';
 import { useSettings } from '../state/app';
 
@@ -41,35 +42,16 @@ export function ContextRing({
   const { t } = useT();
   const { settings } = useSettings();
   const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
   const share = size > 0 ? Math.max(0, Math.min(1, used / size)) : 0;
   const pct = Math.round(share * 100);
   const level = contextLevel(share);
 
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (!ref.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onDown, true);
-    document.addEventListener('keydown', onKey, true);
-    return () => {
-      document.removeEventListener('mousedown', onDown, true);
-      document.removeEventListener('keydown', onKey, true);
-    };
-  }, [open]);
-
-  const r = 5.2;
-  const c = 2 * Math.PI * r;
   const s = settings.sessions;
   const auto = s.autoCompact !== false;
   const label = t('ctx.ring', { pct: String(pct), used: fmtTokens(used), size: fmtTokens(size) });
 
   return (
-    <div className="quota-ring-wrap" ref={ref}>
+    <AnchoredPopover className="quota-ring-wrap" open={open} onClose={() => setOpen(false)}>
       <button
         type="button"
         className={`ctx-ring lv-${level}${compacting ? ' busy' : ''}`}
@@ -79,20 +61,7 @@ export function ContextRing({
         data-tip={label}
         onClick={() => setOpen((v) => !v)}
       >
-        <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
-          <circle cx="7" cy="7" r={r} fill="none" stroke="currentColor" strokeOpacity="0.2" strokeWidth="2" />
-          <circle
-            cx="7"
-            cy="7"
-            r={r}
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeDasharray={`${c * share} ${c}`}
-            transform="rotate(-90 7 7)"
-          />
-        </svg>
+        <ProgressRing size={14} share={share} />
         <span className="ctx-pct">{pct}%</span>
       </button>
       {open && (
@@ -115,9 +84,9 @@ export function ContextRing({
                   ? t('ctx.auto', { minutes: String(s.compactIdleMinutes ?? 54), tokens: fmtTokens(compactThreshold(s.compactMinTokens ?? 200_000, size)) })
                   : t('ctx.autoOff')}
               </p>
-              <button
+              <Button
                 type="button"
-                className="btn btn-small"
+                small
                 disabled={compacting || disabled}
                 onClick={() => {
                   onCompact();
@@ -125,13 +94,13 @@ export function ContextRing({
                 }}
               >
                 {compacting ? t('ctx.compacting') : t('ctx.compactNow')}
-              </button>
+              </Button>
             </>
           ) : (
             <p className="muted small">{t('ctx.notOwned')}</p>
           )}
         </div>
       )}
-    </div>
+    </AnchoredPopover>
   );
 }

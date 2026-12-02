@@ -1,3 +1,4 @@
+import { IconButton } from './common';
 import { Suspense, lazy, memo, useCallback, type CSSProperties } from 'react';
 import { Terminal as TerminalIcon, X } from 'lucide-react';
 import { api } from '../api';
@@ -57,9 +58,9 @@ export const TerminalPane = memo(function TerminalPane({
           <span className="pane-title-text">{name}</span>
           <span className="terminal-pane-path muted small">{term.cwd}</span>
         </div>
-        <button type="button" className="icon-btn" aria-label={t('tabs.closeTerminal', { name })} title={t('tabs.closeTerminal', { name })} onClick={() => onClose(index)}>
+        <IconButton label={t('tabs.closeTerminal', { name })} onClick={() => onClose(index)}>
           <X size={16} aria-hidden="true" />
-        </button>
+        </IconButton>
       </header>
       {phoneMode() ? (
         <div className="tx-wrap">

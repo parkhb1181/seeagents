@@ -1,3 +1,4 @@
+import { InlineError, Button, IconButton } from './common';
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { ChevronDown, X } from 'lucide-react';
 import { api } from '../api';
@@ -136,9 +137,9 @@ export function TerminalDrawer({ pane, onCollapse }: { pane: PaneRef; onCollapse
         onPointerDown={onGrip}
         onKeyDown={onGripKey}
       />
-      {endError && <div className="inline-error" role="alert">
-        {endError} <button type="button" className="btn btn-small" onClick={end}>{t('common.retry')}</button>
-      </div>}
+      {endError && <InlineError as="div">
+        {endError} <Button type="button" small onClick={end}>{t('common.retry')}</Button>
+      </InlineError>}
       <Suspense fallback={<Skeleton lines={2} />}>
         <TerminalPanel
           connect={connect}
@@ -146,12 +147,12 @@ export function TerminalDrawer({ pane, onCollapse }: { pane: PaneRef; onCollapse
           resume={pane}
           actions={
             <>
-              <button type="button" className="icon-btn" aria-label={t('terminal.collapse')} title={t('terminal.collapse')} onClick={onCollapse}>
+              <IconButton label={t('terminal.collapse')} onClick={onCollapse}>
                 <ChevronDown size={16} aria-hidden="true" />
-              </button>
-              <button type="button" className="icon-btn" aria-label={t('terminal.end')} title={t('terminal.end')} disabled={ending} onClick={end}>
+              </IconButton>
+              <IconButton label={t('terminal.end')} disabled={ending} onClick={end}>
                 <X size={16} aria-hidden="true" />
-              </button>
+              </IconButton>
             </>
           }
         />

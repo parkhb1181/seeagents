@@ -1,0 +1,202 @@
+import { IconButton } from './common';
+import { useEffect, useState } from 'react';
+import { AppWindow, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Terminal as TerminalSquare, X } from 'lucide-react';
+import { phoneMode } from '../lib/phone';
+import { PortLinks } from './PortLinks';
+import { useT } from '../i18n';
+import { fmtDuration } from '../lib/format';
+import { folderOf, sessionKey } from '../lib/status';
+import type { BoardSession, PaneRef } from '../types';
+import { Menu, type MenuItem } from './Menu';
+import { StatusDot } from './ui';
+import { copyText, resumeCommand } from '../lib/actions';
+import { useFocusWindow, type Notice } from './useFocusWindow';
+
+/** The pane header's ⋯ menu: copy the session's id, resume command, folder and title. */
+function paneCopyItems(
+  session: BoardSession,
+  t: ReturnType<typeof useT>['t'],
+  copy: (text: string, done: string) => void,
+): MenuItem[] {
+  const resume = resumeCommand(session.provider, session.id, session.cwd);
+  return [
+    { key: 'id', label: t('act.copySessionId'), shortcut: 'i', onSelect: () => copy(session.id, t('act.copiedId')) },
+    ...(resume && !phoneMode()
+      ? [{ key: 'resume', label: t('act.copyResume'), shortcut: 'r', onSelect: () => copy(resume, t('act.copiedResume')) }]
+      : []),
+    ...(session.cwd
+      ? [{ key: 'cwd', label: t('act.copyFolder'), shortcut: 'f', onSelect: () => copy(session.cwd as string, t('act.copiedFolder')) }]
+      : []),
+    ...(session.title
+      ? [{ key: 'title', label: t('act.copyTitle'), shortcut: 't', onSelect: () => copy(session.title, t('act.copiedTitle')) }]
+      : []),
+  ];
+}
+
+/** The elapsed display is the sole consumer of the running session clock.
+ * Keep it ticking without waking the composer and transcript on every poll. */
+function RunningElapsed({ startedAt, fallback }: { startedAt: string | null; fallback: number }) {
+  const { lang } = useT();
+  const [now, setNow] = useState(Date.now);
+  const start = startedAt ? Date.parse(startedAt) : NaN;
+  useEffect(() => {
+    if (!Number.isFinite(start)) return;
+    const tick = () => { if (!document.hidden) setNow(Date.now()); };
+    tick();
+    const id = setInterval(tick, 1000);
+    document.addEventListener('visibilitychange', tick);
+    return () => { clearInterval(id); document.removeEventListener('visibilitychange', tick); };
+  }, [start]);
+  return <> · {fmtDuration(Number.isFinite(start) ? (now - start) / 1000 : fallback, lang)}</>;
+}
+
+interface PaneHeaderProps {
+  paneRef: PaneRef;
+  session: BoardSession | undefined;
+  getSessions: () => BoardSession[];
+  onSwitch: (ref: PaneRef) => void;
+  title: string;
+  n: number;
+  hasTranscript: boolean;
+  archive: boolean;
+  changesOnly: boolean;
+  review: boolean;
+  terminal: boolean;
+  onToggleChanges: () => void;
+  onToggleReview: () => void;
+  onToggleTerminal: () => void;
+  onClose?: () => void;
+}
+
+export function PaneHeader({
+  paneRef, session, getSessions, onSwitch, title, n, hasTranscript, archive,
+  changesOnly, review, terminal, onToggleChanges, onToggleReview, onToggleTerminal, onClose,
+}: PaneHeaderProps) {
+  const { t } = useT();
+  const [menu, setMenu] = useState(false);
+  const [more, setMore] = useState(false);
+  const [notice, setNotice] = useState<Notice>(null);
+  const focusWindow = useFocusWindow(session, setNotice);
+  useEffect(() => {
+    if (!notice) return;
+    const id = setTimeout(() => setNotice(null), 4000);
+    return () => clearTimeout(id);
+  }, [notice]);
+
+  return (
+    <>
+      <header className="pane-head">
+        <div className="pane-title-wrap">
+          <button
+            type="button"
+            className="pane-title"
+            aria-haspopup="menu"
+            aria-expanded={menu}
+            title={title}
+            onClick={() => setMenu((v) => !v)}
+          >
+            {session && <StatusDot status={session.status} researching={session.researching} />}
+            <span className="pane-title-text">{title}</span>
+            {session && <span className="sr-only">{t(`status.${session.status}`)}</span>}
+            <ChevronDown size={14} aria-hidden="true" />
+            <span className="sr-only">{t('pane.switch')}</span>
+          </button>
+          {menu && (
+            <Menu
+              label={t('pane.switch')}
+              onClose={() => setMenu(false)}
+              items={getSessions().map((s) => ({
+                key: sessionKey(s),
+                current: sessionKey(s) === sessionKey(paneRef),
+                onSelect: () => onSwitch({ provider: s.provider, id: s.id }),
+                label: (
+                  <>
+                    <StatusDot status={s.status} />
+                    <span className="menu-text">
+                      {folderOf(s)} · {s.title || t('sidebar.untitled')}
+                    </span>
+                    <span className="muted small">{t(`status.${s.status}`)}</span>
+                  </>
+                ),
+              }))}
+            />
+          )}
+        </div>
+        {session && !phoneMode() && <PortLinks cwd={session.cwd} />}
+        {session && (
+          <span className={`pane-status st-${session.status}`}>
+            {t(`status.${session.status}`)}
+            {session.status === 'running' && <RunningElapsed startedAt={session.started_at} fallback={session.elapsed_seconds} />}
+          </span>
+        )}
+        <IconButton
+          label={t('pane.changes')}
+          aria-pressed={changesOnly}
+          disabled={!hasTranscript || (!session && !archive)}
+          onClick={onToggleChanges}
+        >
+          <FileDiff size={16} aria-hidden="true" />
+        </IconButton>
+        <IconButton
+          label={t('review.title')}
+          aria-pressed={review}
+          disabled={!hasTranscript || !session}
+          onClick={onToggleReview}
+        >
+          <GitCompare size={16} aria-hidden="true" />
+        </IconButton>
+        {!phoneMode() && (
+          <IconButton
+            label={t('terminal.title')}
+            aria-pressed={terminal}
+            aria-expanded={terminal}
+            disabled={!session}
+            onClick={onToggleTerminal}
+          >
+            <TerminalSquare size={16} aria-hidden="true" />
+          </IconButton>
+        )}
+        {!phoneMode() && (
+          <IconButton label={t('pane.goWindow')} disabled={!session} onClick={focusWindow}>
+            <AppWindow size={16} aria-hidden="true" />
+          </IconButton>
+        )}
+        {session && (
+          <div className="pane-more">
+            <IconButton
+              label={t('pane.more')}
+              aria-haspopup="menu"
+              aria-expanded={more}
+              onClick={() => setMore((v) => !v)}
+            >
+              <MoreHorizontal size={16} aria-hidden="true" />
+            </IconButton>
+            {more && (
+              <Menu
+                label={t('pane.more')}
+                align="right"
+                onClose={() => setMore(false)}
+                items={paneCopyItems(session, t, (text, done) =>
+                  copyText(text).then(
+                    () => setNotice({ tone: 'ok', text: done }),
+                    () => setNotice({ tone: 'error', text: t('act.copyFailed') }),
+                  ),
+                )}
+              />
+            )}
+          </div>
+        )}
+        {onClose && (
+          <IconButton label={t('pane.close', { n })} onClick={onClose}>
+            <X size={16} aria-hidden="true" />
+          </IconButton>
+        )}
+      </header>
+      {notice && (
+        <p className={`pane-notice${notice.tone === 'error' ? ' inline-error' : ''}`} role="status">
+          {notice.text}
+        </p>
+      )}
+    </>
+  );
+}

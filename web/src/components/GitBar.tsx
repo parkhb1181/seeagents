@@ -1,3 +1,4 @@
+import { Button } from './common';
 import { useEffect, useState } from 'react';
 import { ExternalLink, GitBranch, GitCommitHorizontal, GitPullRequest, Upload } from 'lucide-react';
 import { api } from '../api';
@@ -145,10 +146,9 @@ export function GitBar({
         .filter((c) => c.run_id)
         .slice(0, 2)
         .map((c) => (
-          <button
+          <Button
             key={c.name}
             type="button"
-            className="btn"
             disabled={busy || blocked}
             onClick={() => {
               setBusy(true);
@@ -162,15 +162,15 @@ export function GitBar({
             }}
           >
             {t('git.sendLog', { name: c.name.slice(0, 30) })}
-          </button>
+          </Button>
         ))}
-      {desktop && git.pr && <button className="btn" disabled={busy || blocked} onClick={() => {
+      {desktop && git.pr && <Button disabled={busy || blocked} onClick={() => {
         setBusy(true); setMsg(null);
         api.prComments(pane.provider, pane.id).then((comments) => {
           if (comments.length) onInsert(commentsPrompt(comments, t('git.commentsPrompt')));
           else setMsg({ ok: true, text: t('git.noComments') });
         }, (e: unknown) => setMsg({ ok: false, text: errText(e) })).finally(() => setBusy(false));
-      }}>{t('git.comments')}</button>}
+      }}>{t('git.comments')}</Button>}
       <span className="grow" />
       {desktop && dirty && (
         <span className="git-commit">
@@ -183,10 +183,9 @@ export function GitBar({
             onChange={(e) => setCommitMsg(e.target.value)}
           />
           {staged && <label><input type="checkbox" checked={stagedOnly} onChange={(e) => setStagedOnly(e.target.checked)} />{t('git.stagedOnly')}</label>}
-          <button className="btn" disabled={busy || blocked || !!draft} onClick={() => void requestDraft('commit')}>{t('git.draftCommit')}</button>
-          <button
+          <Button disabled={busy || blocked || !!draft} onClick={() => void requestDraft('commit')}>{t('git.draftCommit')}</Button>
+          <Button
             type="button"
-            className="btn"
             disabled={busy || blocked || !!draft}
             onClick={() =>
               act(api.gitCommit(pane.provider, pane.id, commitMsg.trim() || fallbackTitle, staged && stagedOnly), (v) => {
@@ -196,40 +195,40 @@ export function GitBar({
             }
           >
             <GitCommitHorizontal size={13} aria-hidden="true" /> {staged && stagedOnly ? t('git.commitStaged') : t('git.commit')}
-          </button>
+          </Button>
         </span>
       )}
       {desktop && !dirty && (git.ahead > 0 || git.behind === 0) && (
-        <button type="button" className="btn" disabled={busy || blocked} onClick={() => setConfirm('push')}>
+        <Button type="button" disabled={busy || blocked} onClick={() => setConfirm('push')}>
           <Upload size={13} aria-hidden="true" /> {t('git.push')}
-        </button>
+        </Button>
       )}
       {desktop && !dirty && !git.pr && git.gh && branch !== 'main' && branch !== 'master' && (
         <>
-          <button className="btn" disabled={busy || blocked} onClick={() => { if (!prTitle) setPrTitle(title.slice(0, 120) || branch); setPrForm(!prForm); }}>
+          <Button disabled={busy || blocked} onClick={() => { if (!prTitle) setPrTitle(title.slice(0, 120) || branch); setPrForm(!prForm); }}>
             <GitPullRequest size={13} aria-hidden="true" /> {t('git.openPr')}
-          </button>
+          </Button>
           {prForm && <div className="git-pr-form">
             <input className="input" aria-label={t('git.prTitle')} placeholder={t('git.prTitle')} value={prTitle} onChange={(e) => setPrTitle(e.target.value)} />
             <textarea className="input" aria-label={t('git.prBody')} placeholder={t('git.prBody')} rows={3} value={prBody} onChange={(e) => setPrBody(e.target.value)} />
             <div className="review-actions">
-              <button className="btn" disabled={busy || blocked || !!draft} onClick={() => void requestDraft('pr')}>{t('git.draftPr')}</button>
-              <button className="btn btn-primary" disabled={busy || blocked || !!draft || !prTitle.trim()} onClick={() => setConfirm('pr')}>{t('git.openPr')}</button>
+              <Button disabled={busy || blocked || !!draft} onClick={() => void requestDraft('pr')}>{t('git.draftPr')}</Button>
+              <Button variant="primary" disabled={busy || blocked || !!draft || !prTitle.trim()} onClick={() => setConfirm('pr')}>{t('git.openPr')}</Button>
             </div>
           </div>}
         </>
       )}
-      {draft && <span className="muted small" role="status">{t('git.draftWaiting')} <button className="btn" onClick={() => setDraft(null)}>{t('common.cancel')}</button></span>}
+      {draft && <span className="muted small" role="status">{t('git.draftWaiting')} <Button onClick={() => setDraft(null)}>{t('common.cancel')}</Button></span>}
       {msg && <span className={msg.ok ? 'muted small' : 'inline-error small'}>{msg.text}</span>}
       {confirm && <Dialog title={t(confirm === 'push' ? 'git.push' : 'git.openPr')} onClose={() => setConfirm(null)}>
         <p>{confirm === 'push' ? t('git.confirmPush', { branch }) : t('git.confirmPr', { branch, title: prTitle })}</p>
         <div className="btn-row">
-          <button className="btn btn-primary" disabled={busy || blocked || dirty} onClick={() => {
+          <Button variant="primary" disabled={busy || blocked || dirty} onClick={() => {
             setConfirm(null);
             if (confirm === 'push') act(api.gitPush(pane.provider, pane.id), () => t('git.pushed'));
             else act(api.gitPush(pane.provider, pane.id).then(() => api.gitPr(pane.provider, pane.id, prTitle.trim(), prBody)), (v) => { setPrForm(false); return t('git.prOpened', { url: v.url }); });
-          }}>{t(confirm === 'push' ? 'git.push' : 'git.openPr')}</button>
-          <button className="btn" onClick={() => setConfirm(null)}>{t('common.cancel')}</button>
+          }}>{t(confirm === 'push' ? 'git.push' : 'git.openPr')}</Button>
+          <Button onClick={() => setConfirm(null)}>{t('common.cancel')}</Button>
         </div>
       </Dialog>}
     </div>

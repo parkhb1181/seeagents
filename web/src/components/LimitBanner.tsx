@@ -14,15 +14,23 @@ const CONTINUE = 'Continue where you left off before the usage limit stopped you
  * A session stopped on a usage limit: continue it by itself when the limit resets (a
  * one-time schedule that resumes this session), or look for another account.
  */
-export function LimitBanner({ session, onSwitch }: { session: BoardSession; onSwitch: (ref: PaneRef) => void }) {
+type LimitBannerProps = { session: BoardSession; onSwitch: (ref: PaneRef) => void };
+export function LimitBanner(props: LimitBannerProps) {
+  return <SessionLimitBanner key={`${props.session.provider}:${props.session.id}`} {...props} />;
+}
+
+function SessionLimitBanner({ session, onSwitch }: LimitBannerProps) {
   const { t, lang } = useT();
   const [continuing, setContinuing] = useState(false);
   const scheduleLock = useRef(false);
   const [scheduling, setScheduling] = useState(false);
   const [scheduleLoading, setScheduleLoading] = useState(!phoneMode());
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [done, setDone] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const reset = session.limit?.reset_at ? new Date(session.limit.reset_at) : null;
+  const resetMs = Date.parse(session.limit?.reset_at ?? '');
+  const reset = Number.isFinite(resetMs) ? new Date(resetMs) : null;
   const fmt = dateFormat(lang, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   useEffect(() => {
     if (phoneMode()) return;
@@ -31,16 +39,16 @@ export function LimitBanner({ session, onSwitch }: { session: BoardSession; onSw
       if (!active) return;
       const match = list.find(s => s.enabled && s.provider === session.provider && s.resume?.session_id === session.id && s.prompt === CONTINUE && s.when.kind === 'once' && s.next_run);
       if (match?.next_run) setDone(match.next_run);
-    }, () => {}).finally(() => { if (active) setScheduleLoading(false); });
+    }, e => { if (active) setLookupError(e instanceof Error ? e.message : String(e)); }).finally(() => { if (active) setScheduleLoading(false); });
     return () => { active = false; };
-  }, [session.id, session.provider]);
+  }, [session.id, session.provider, attempt]);
   const schedule = () => {
-    if (scheduleLock.current || scheduleLoading || done) return;
+    if (scheduleLock.current || scheduleLoading || lookupError !== null || done) return;
     scheduleLock.current = true;
     setScheduling(true);
     setError(null);
     // A couple of minutes after the reset; five hours when the error did not say.
-    const at = reset && reset.getTime() > Date.now() ? new Date(reset.getTime() + 2 * 60_000) : new Date(Date.now() + 5 * 3600_000);
+    const at = reset ? new Date(Math.max(Date.now(), resetMs + 2 * 60_000)) : new Date(Date.now() + 5 * 3600_000);
     api
       .createSchedule({
         name: t('limit.scheduleName', { title: (session.title || session.id).slice(0, 60) }),
@@ -78,6 +86,15 @@ export function LimitBanner({ session, onSwitch }: { session: BoardSession; onSw
       <span className="grow" />
       {done ? (
         <span className="muted small">{t('limit.scheduled', { at: fmt.format(new Date(done)) })}</span>
+      ) : lookupError !== null ? (
+        <>
+          <span className="inline-error small">{scheduleError(t, lookupError)}</span>
+          <button type="button" className="btn" onClick={() => {
+            setLookupError(null);
+            setScheduleLoading(true);
+            setAttempt(n => n + 1);
+          }}>{t('common.retry')}</button>
+        </>
       ) : !phoneMode() && (
         <button type="button" className="btn btn-primary" disabled={scheduling || scheduleLoading} onClick={schedule}>
           {t('limit.continueLater')}

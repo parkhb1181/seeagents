@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Check, ChevronRight, ExternalLink, Globe, Monitor, Trash2 } from 'lucide-react';
 import { ApiError, api } from '../api';
 import { useT } from '../i18n';
-import { accountName } from '../lib/format';
+import { accountName, maskEmails } from '../lib/format';
 import { useDashboard, useSettings } from '../state/app';
 import type { OAuthSessionView, ProviderKind, PublicAccount } from '../types';
 import { Dialog, ProviderMark, Switch } from './ui';
@@ -215,8 +215,8 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
                 <ExternalLink size={14} aria-hidden="true" />
                 {t('add.oauthOpen')}
               </button>
-              <button type="button" className="btn" disabled={busy} onClick={() => { rememberOAuth(null); setOauth(null); setCode(''); setError(null); setPollError(null); }}>
-                {t('common.cancel')}
+              <button type="button" className="btn" disabled={busy} onClick={onClose}>
+                {t('common.close')}
               </button>
             </div>
             {oauth.workflow === 'manual_code' && (
@@ -293,7 +293,10 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
 export function EditAccountDialog({ account, onClose }: { account: PublicAccount; onClose: () => void }) {
   const { t } = useT();
   const dashboard = useDashboard();
-  const [label, setLabel] = useState(account.label);
+  const { settings } = useSettings();
+  const [label, setLabel] = useState<string | null>(null);
+  const savedLabel = (label ?? account.label).trim();
+  const displayLabel = maskEmails(account.label, settings.privacy.mask);
   const [plan, setPlan] = useState(account.plan ?? '');
   const [enabled, setEnabled] = useState(account.enabled);
   const [confirming, setConfirming] = useState(false);
@@ -316,7 +319,7 @@ export function EditAccountDialog({ account, onClose }: { account: PublicAccount
     lock.current = true;
     setError(null);
     setBusy(true);
-    api.patchAccount(account.id, { label: label.trim(), plan: plan.trim(), enabled }).then(done, fail);
+    api.patchAccount(account.id, { label: savedLabel, plan: plan.trim(), enabled }).then(done, fail);
   };
   const remove = () => {
     if (lock.current) return;
@@ -327,11 +330,11 @@ export function EditAccountDialog({ account, onClose }: { account: PublicAccount
   };
 
   return (
-    <Dialog title={t('edit.title', { name: accountName(account) })} onClose={onClose}>
+    <Dialog title={t('edit.title', { name: maskEmails(accountName(account), settings.privacy.mask) })} onClose={onClose}>
       <form className="grid-form" onSubmit={save}>
         <label>
           <span>{t('add.label')}</span>
-          <input value={label} onChange={(e) => setLabel(e.target.value)} required />
+          <input value={label ?? (displayLabel === account.label ? account.label : '')} placeholder={displayLabel} onChange={(e) => setLabel(e.target.value)} required={label !== null || !account.label} />
         </label>
         <label>
           <span>{t('add.plan')}</span>
@@ -370,7 +373,7 @@ export function EditAccountDialog({ account, onClose }: { account: PublicAccount
               <button type="button" className="btn" onClick={onClose}>
                 {t('common.cancel')}
               </button>
-              <button type="submit" className="btn btn-primary" disabled={busy || !label.trim()}>
+              <button type="submit" className="btn btn-primary" disabled={busy || !savedLabel}>
                 {t('common.save')}
               </button>
             </>

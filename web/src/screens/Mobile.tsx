@@ -19,6 +19,7 @@ export function Mobile() {
   const [remote, setRemote] = useState<RemoteStatus | null>(null);
   const [offer, setOffer] = useState<PairingOffer | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [offerError, setOfferError] = useState<string | null>(null);
   const lock = useRef(false);
   const sequence = useRef(0);
   const [busy, setBusy] = useState(false);
@@ -30,12 +31,15 @@ export function Mobile() {
     sequence.current++;
     setBusy(true);
     setError(null);
-    api.pairPhone().then(async o => {
-      const status = await api.getRemote();
-      setRemote(status);
+    setOfferError(null);
+    api.pairPhone().then(o => {
       setOffer(o);
-      if (status.error) setError(status.error);
-    }).catch(e => setError(e instanceof Error ? e.message : String(e)))
+      setRemote(null);
+      return api.getRemote().then(status => {
+        setRemote(status);
+        setError(status.error ?? null);
+      }, e => setError(e instanceof Error ? e.message : String(e)));
+    }, e => setOfferError(e instanceof Error ? e.message : String(e)))
       .finally(() => { lock.current = false; setBusy(false); });
   }, []);
 
@@ -63,9 +67,9 @@ export function Mobile() {
   }, [newQr]);
 
   const expired = offer ? new Date(offer.expires_at).getTime() <= now : false;
-  // The QR is single-use: once a phone used it the desktop forgets the offer.
-  const used = Boolean(offer && remote && remote.enabled && !remote.offer_expires_at);
-  const fresh = offer && !expired && !used;
+  const inactive = offer && remote && (!remote.enabled || remote.offer_expires_at !== offer.expires_at);
+  const fresh = offer && !expired && !inactive;
+  const qrError = offerError ?? error;
   const clock = (iso: string) => fmtTime(iso, lang, settings.clock);
 
   return (
@@ -87,7 +91,7 @@ export function Mobile() {
               <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(offer.qr_svg)}`} alt={t('phone.qrAlt')} width={260} height={260} />
             ) : (
               <div className="mobile-qr-empty">
-                <p>{used ? t('mobile.used') : expired ? t('mobile.expired') : error ? pairingError(t, error) : t('common.loading')}</p>
+                <p>{expired ? t('mobile.expired') : inactive ? t('mobile.inactive') : qrError ? pairingError(t, qrError) : t('common.loading')}</p>
               </div>
             )}
             <div className="mobile-qr-foot">
@@ -96,7 +100,7 @@ export function Mobile() {
                 <RefreshCw size={14} aria-hidden="true" /> {t('mobile.newQr')}
               </button>
             </div>
-            {error && fresh && <p className="inline-error" role="alert">{pairingError(t, error)}</p>}
+            {qrError && offer && <p className="inline-error" role="alert">{pairingError(t, qrError)}</p>}
             {offer?.via === 'lan' && <p className="muted small">{t('mobile.lanOnly')}</p>}
           </section>
 

@@ -15,6 +15,7 @@ import {
   fmtRelative,
   fmtTime,
   maskEmail,
+  maskEmails,
   pickWindows,
   quotaLevel,
   rankedAccounts,
@@ -85,7 +86,7 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const { five, week } = pickWindows(account.windows);
-  const name = accountName(account);
+  const name = maskEmails(accountName(account), settings.privacy.mask);
   const email = maskEmail(account.email, settings.privacy.mask);
   // The plan only when the name does not already say it ("Codex Demo" + Plus, not "Max 5x" twice).
   const plan = account.plan && !name.toLowerCase().includes(account.plan.toLowerCase()) ? account.plan : '';
@@ -220,6 +221,7 @@ function Fold({ id, title, extra, children }: { id: string; title: string; extra
 }
 
 export function Accounts() {
+  const { settings } = useSettings();
   const { t, lang } = useT();
   const dashboard = useDashboard();
   const [adding, setAdding] = useState(false);
@@ -254,7 +256,7 @@ export function Accounts() {
   const timeline = (data?.timeline ?? []).filter((e) => e.days_from_now <= 14 && e.kind in TIMELINE_KEYS).slice(0, 12);
   const urgent = timeline.filter((e) => e.urgent).length;
   const news = data?.news.feed_items.slice(0, 5) ?? [];
-  const synced = data ? fmtRelative(data.generated_at, lang) : '';
+  const updated = data ? t('acct.dashboardUpdated', { when: fmtRelative(data.generated_at, lang) }) : '';
 
   return (
     <div className="app">
@@ -269,15 +271,15 @@ export function Accounts() {
           </h1>
           <span className="grow" />
           {data && (
-            <span className="acct-synced" title={t('acct.synced', { when: synced })}>
-              {synced}
+            <span className="acct-synced">
+              {updated}
             </span>
           )}
           {!phoneMode() && <><button
             type="button"
             className="icon-btn"
             aria-label={t('acct.syncNow')}
-            title={data ? `${t('acct.syncNow')} · ${t('acct.synced', { when: synced })}` : t('acct.syncNow')}
+            title={t('acct.syncNow')}
             disabled={syncing || !data}
             onClick={syncAll}
           >
@@ -328,7 +330,7 @@ export function Accounts() {
                 <li key={e.id}>
                   <span className="tl-date">{fmtDate(e.at, lang)}</span>
                   {e.provider ? <ProviderMark provider={e.provider} size={13} /> : <span className="tl-mark" aria-hidden="true" />}
-                  <span className="tl-text">{timelineText(e, t)}</span>
+                  <span className="tl-text">{maskEmails(timelineText(e, t), settings.privacy.mask)}</span>
                   {e.urgent && (
                     <span className="tl-warn" title={t('acct.atRisk')}>
                       ◆<span className="sr-only">{t('acct.atRisk')}</span>

@@ -116,7 +116,7 @@ result(after["id"], {"stopReason": "end_turn"})
     assert_eq!(fake.record("running").await, true);
     let choice = Choice {
         model: Some("other-model".into()),
-        effort: None,
+        ..Choice::default()
     };
     let (sent, ()) = tokio::join!(fake.send_with("changed model", &choice), async {
         assert_eq!(fake.record("config").await["value"], "other-model");

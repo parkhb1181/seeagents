@@ -39,12 +39,19 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Ended turn ids remembered per thread, to ignore late replies naming them.
 const ENDED_KEPT: usize = 16;
 
-/// Model, effort and service tier for a turn (already checked by `clean_choice`).
+/// Model, effort, service tier and permission policy for a turn (already checked by
+/// `clean_choice` / `perm::clean`).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Choice {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub service_tier: Option<String>,
+    /// `approvalPolicy`: `untrusted` / `on-request` / `never`.
+    pub approval: Option<String>,
+    /// `approvalsReviewer`: `user` / `auto_review`.
+    pub reviewer: Option<String>,
+    /// Sandbox mode: `read-only` / `workspace-write` / `danger-full-access`.
+    pub sandbox: Option<String>,
 }
 
 /// Whether `new` asks for something the running turn does not use. A field left
@@ -56,6 +63,9 @@ fn choice_differs(new: &Choice, applied: &Choice) -> bool {
     differs(&new.model, &applied.model)
         || differs(&new.effort, &applied.effort)
         || differs(&new.service_tier, &applied.service_tier)
+        || differs(&new.approval, &applied.approval)
+        || differs(&new.reviewer, &applied.reviewer)
+        || differs(&new.sandbox, &applied.sandbox)
 }
 
 /// Codex keeps a turn's overrides for the turns after it: fold them in.
@@ -64,6 +74,9 @@ fn merge_choice(applied: &mut Choice, new: &Choice) {
         (&mut applied.model, &new.model),
         (&mut applied.effort, &new.effort),
         (&mut applied.service_tier, &new.service_tier),
+        (&mut applied.approval, &new.approval),
+        (&mut applied.reviewer, &new.reviewer),
+        (&mut applied.sandbox, &new.sandbox),
     ] {
         if n.is_some() {
             a.clone_from(n);
@@ -631,9 +644,19 @@ fn input(prompt: &str) -> Value {
 }
 
 /// `thread/resume` / `thread/fork` (with `thread`) or `thread/start` parameters. The
-/// model is left to the turn, so a resumed thread keeps its own.
-fn open_params(thread: Option<&str>, cwd: Option<&Path>) -> Value {
-    let mut p = json!({ "approvalPolicy": "on-request" });
+/// model is left to the turn, so a resumed thread keeps its own. Approvals come to
+/// SeeAgents (`on-request`) unless another policy was picked; the sandbox is the
+/// user's `config.toml` one unless one was picked.
+fn open_params(thread: Option<&str>, cwd: Option<&Path>, choice: &Choice) -> Value {
+    let mut p = json!({
+        "approvalPolicy": choice.approval.as_deref().unwrap_or("on-request"),
+    });
+    if let Some(r) = &choice.reviewer {
+        p["approvalsReviewer"] = json!(r);
+    }
+    if let Some(s) = &choice.sandbox {
+        p["sandbox"] = json!(s);
+    }
     match thread {
         Some(id) => {
             p["threadId"] = json!(id);
@@ -658,7 +681,27 @@ fn turn_params(thread: &str, prompt: &str, choice: &Choice) -> Value {
     if let Some(t) = &choice.service_tier {
         p["serviceTier"] = json!(t);
     }
+    // Codex keeps these for the turns after this one too.
+    if let Some(a) = &choice.approval {
+        p["approvalPolicy"] = json!(a);
+    }
+    if let Some(r) = &choice.reviewer {
+        p["approvalsReviewer"] = json!(r);
+    }
+    if let Some(s) = choice.sandbox.as_deref().and_then(sandbox_policy) {
+        p["sandboxPolicy"] = s;
+    }
     p
+}
+
+/// `turn/start`'s `sandboxPolicy` for a sandbox mode (`thread/*` take the mode name).
+fn sandbox_policy(mode: &str) -> Option<Value> {
+    Some(match mode {
+        "read-only" => json!({ "type": "readOnly" }),
+        "workspace-write" => json!({ "type": "workspaceWrite" }),
+        "danger-full-access" => json!({ "type": "dangerFullAccess" }),
+        _ => return None,
+    })
 }
 
 fn steer_params(thread: &str, turn: &str, prompt: &str) -> Value {
@@ -1257,8 +1300,8 @@ fn holds(thread: &str) -> bool {
 }
 
 /// `thread/resume`, unarchiving first when Codex says the thread is archived.
-async fn resume(thread: &str, cwd: Option<&Path>) -> Result<(), String> {
-    let params = open_params(Some(thread), cwd);
+async fn resume(thread: &str, cwd: Option<&Path>, choice: &Choice) -> Result<(), String> {
+    let params = open_params(Some(thread), cwd, choice);
     let opened = match request("thread/resume", params.clone(), None, OPEN_TIMEOUT).await {
         Err(CallError::Rpc(e)) if e.contains("is archived") => {
             let _ = request(
@@ -1445,7 +1488,7 @@ pub async fn send(
     let target = if fork {
         let r = request(
             "thread/fork",
-            open_params(Some(thread), cwd),
+            open_params(Some(thread), cwd, choice),
             None,
             OPEN_TIMEOUT,
         )
@@ -1455,7 +1498,7 @@ pub async fn send(
             .to_owned()
     } else {
         if !holds(thread) {
-            resume(thread, cwd).await?;
+            resume(thread, cwd, choice).await?;
         }
         thread.to_owned()
     };
@@ -1473,7 +1516,7 @@ pub async fn start(
 ) -> Result<String, String> {
     let _ops = OPS.read().await;
     ensure(bin).await?;
-    let mut params = open_params(None, Some(cwd));
+    let mut params = open_params(None, Some(cwd), choice);
     if let Some(m) = &choice.model {
         params["model"] = json!(m);
     }
@@ -1662,11 +1705,15 @@ mod tests {
             model: Some("gpt-5.5".into()),
             effort: Some("high".into()),
             service_tier: Some("priority".into()),
+            ..Choice::default()
         };
         let p = turn_params("t", "x", &c);
         assert_eq!(p["model"], "gpt-5.5");
         assert_eq!(p["effort"], "high");
         assert_eq!(p["serviceTier"], "priority");
+        // Nothing picked: the thread's own policy stays.
+        assert!(p.get("approvalPolicy").is_none());
+        assert!(p.get("sandboxPolicy").is_none());
         let s = steer_params("t", "turn-1", "y");
         assert_eq!(s["expectedTurnId"], "turn-1");
         assert_eq!(s["input"][0]["text"], "y");
@@ -1674,16 +1721,65 @@ mod tests {
 
     #[test]
     fn threads_open_asking_for_approval() {
-        let r = open_params(Some("t"), Some(Path::new("/w")));
+        let r = open_params(Some("t"), Some(Path::new("/w")), &Choice::default());
         assert_eq!(r["approvalPolicy"], "on-request");
         assert_eq!(r["threadId"], "t");
         assert_eq!(r["excludeTurns"], true);
         assert_eq!(r["cwd"], "/w");
         assert!(r.get("model").is_none());
-        let s = open_params(None, None);
+        let s = open_params(None, None, &Choice::default());
         assert_eq!(s["approvalPolicy"], "on-request");
         assert_eq!(s["threadSource"], "user");
         assert!(s.get("threadId").is_none());
+        assert!(s.get("sandbox").is_none());
+        assert!(s.get("approvalsReviewer").is_none());
+    }
+
+    #[test]
+    fn permission_picks_reach_threads_and_turns() {
+        let policy = |picks: &[(&str, &str)]| {
+            let picks: crate::sessions::perm::Picks = picks
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect();
+            let c = crate::sessions::perm::codex_policy(&picks);
+            Choice {
+                approval: c.approval,
+                reviewer: c.reviewer,
+                sandbox: c.sandbox,
+                ..Choice::default()
+            }
+        };
+        let full = policy(&[("approval", "never"), ("sandbox", "danger-full-access")]);
+        let open = open_params(Some("t"), None, &full);
+        assert_eq!(open["approvalPolicy"], "never");
+        assert_eq!(open["approvalsReviewer"], "user");
+        assert_eq!(open["sandbox"], "danger-full-access");
+        let turn = turn_params("t", "x", &full);
+        assert_eq!(turn["approvalPolicy"], "never");
+        assert_eq!(turn["sandboxPolicy"], json!({ "type": "dangerFullAccess" }));
+
+        let review = policy(&[("approval", "auto-review"), ("sandbox", "workspace-write")]);
+        let turn = turn_params("t", "x", &review);
+        assert_eq!(turn["approvalPolicy"], "on-request");
+        assert_eq!(turn["approvalsReviewer"], "auto_review");
+        assert_eq!(turn["sandboxPolicy"], json!({ "type": "workspaceWrite" }));
+
+        let strict = policy(&[("approval", "untrusted"), ("sandbox", "read-only")]);
+        assert_eq!(
+            turn_params("t", "x", &strict)["approvalPolicy"],
+            "untrusted"
+        );
+        assert_eq!(
+            turn_params("t", "x", &strict)["sandboxPolicy"],
+            json!({ "type": "readOnly" })
+        );
+        // A running turn keeps its policy: a new one waits for the next turn.
+        assert!(choice_differs(&strict, &review));
+        let mut applied = review.clone();
+        merge_choice(&mut applied, &strict);
+        assert_eq!(applied.sandbox.as_deref(), Some("read-only"));
+        assert!(!choice_differs(&Choice::default(), &applied));
     }
 
     #[test]
@@ -2047,7 +2143,7 @@ mod tests {
             &Choice {
                 model: Some("gpt-5.5".into()),
                 effort: Some("high".into()),
-                service_tier: None,
+                ..Choice::default()
             },
         );
         t.running("u1");

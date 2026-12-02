@@ -22,7 +22,7 @@ use std::{
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
 };
 
@@ -56,6 +56,7 @@ impl TokenUsage {
 /// `[input, output, cache_creation, cache_read]` per `(message.id, requestId)`.
 #[derive(Debug, Clone, Default)]
 pub struct ClaudeUsage {
+    sums: [u64; 4],
     by_response: HashMap<(String, String), [u64; 4]>,
 }
 
@@ -87,32 +88,27 @@ impl ClaudeUsage {
             field("cache_creation_input_tokens"),
             field("cache_read_input_tokens"),
         ];
-        let slot = self
-            .by_response
-            .entry((message_id.to_owned(), request_id.to_owned()))
-            .or_insert([0; 4]);
-        for (kept, new) in slot.iter_mut().zip(seen) {
-            *kept = (*kept).max(new);
+        self.record_max((message_id.to_owned(), request_id.to_owned()), seen);
+    }
+
+    fn record_max(&mut self, key: (String, String), seen: [u64; 4]) {
+        let slot = self.by_response.entry(key).or_default();
+        for ((kept, new), sum) in slot.iter_mut().zip(seen).zip(&mut self.sums) {
+            if new > *kept {
+                *sum = sum.saturating_add(new - *kept);
+                *kept = new;
+            }
         }
     }
 
-    /// Merge another file's responses (same key keeps the per-field max).
     pub fn merge(&mut self, other: &ClaudeUsage) {
         for (key, seen) in &other.by_response {
-            let slot = self.by_response.entry(key.clone()).or_insert([0; 4]);
-            for (kept, new) in slot.iter_mut().zip(seen) {
-                *kept = (*kept).max(*new);
-            }
+            self.record_max(key.clone(), *seen);
         }
     }
 
     pub fn total(&self) -> TokenUsage {
-        let mut sum = [0u64; 4];
-        for seen in self.by_response.values() {
-            for (acc, v) in sum.iter_mut().zip(seen) {
-                *acc = acc.saturating_add(*v);
-            }
-        }
+        let sum = self.sums;
         TokenUsage {
             input: sum[0],
             output: sum[1],
@@ -205,7 +201,7 @@ fn claude_window(model: &str, used: u64) -> u64 {
 pub struct FileStats {
     /// Latest context size (None right after a compaction, until the next request).
     pub context: Option<ContextUse>,
-    pub claude_usage: ClaudeUsage,
+    pub claude_usage: Arc<ClaudeUsage>,
     pub codex_usage: Option<TokenUsage>,
     pub codex_requests: usize,
     codex_previous: Option<TokenUsage>,
@@ -276,7 +272,7 @@ impl FileStats {
                 if record.get("type").and_then(Value::as_str) != Some("assistant") {
                     return;
                 }
-                self.claude_usage.add_record(&record);
+                Arc::make_mut(&mut self.claude_usage).add_record(&record);
                 let sidechain = record.get("isSidechain").and_then(Value::as_bool) == Some(true);
                 if let Some(message) = record.get("message").filter(|_| !sidechain)
                     && let Some(usage) = message.get("usage").filter(|u| u.is_object())
@@ -516,7 +512,7 @@ pub fn scan_file(kind: LogKind, path: &Path) -> std::io::Result<FileStats> {
     Ok(stats)
 }
 
-type CacheEntry = (u64, Option<SystemTime>, Option<(u64, u64)>, FileStats);
+type CacheEntry = (u64, Option<SystemTime>, Option<(u64, u64)>, Arc<FileStats>);
 
 /// Which file this is (device and inode): a log replaced at the same path by a
 /// longer one is not the old file grown. `None` where it cannot be told.
@@ -540,12 +536,12 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
 
 /// Cached scan: transcripts are append-only, so an unchanged file costs nothing
 /// and a grown file is only read from where the previous scan stopped.
-pub fn scan_file_cached(kind: LogKind, path: &Path) -> FileStats {
+pub fn scan_file_cached(kind: LogKind, path: &Path) -> Arc<FileStats> {
     let Ok(file) = File::open(path) else {
-        return FileStats::default();
+        return Arc::default();
     };
     let Ok(meta) = file.metadata() else {
-        return FileStats::default();
+        return Arc::default();
     };
     scan_file_cached_at(kind, path, file, &meta)
 }
@@ -555,7 +551,7 @@ pub(super) fn scan_file_cached_at(
     path: &Path,
     file: File,
     meta: &std::fs::Metadata,
-) -> FileStats {
+) -> Arc<FileStats> {
     let signature = (meta.len(), meta.modified().ok());
     let identity = file_identity(meta);
     let previous = cache().lock().ok().and_then(|g| g.get(path).cloned());
@@ -565,9 +561,9 @@ pub(super) fn scan_file_cached_at(
         }
         Some((len, _, id, stats)) if id == identity && len < signature.0 => stats,
         // Shrunk, replaced or rewritten, including a previously unfinished suffix.
-        _ => FileStats::default(),
+        _ => Arc::default(),
     };
-    if scan_into(&mut stats, kind, file, signature.0).is_err() {
+    if scan_into(Arc::make_mut(&mut stats), kind, file, signature.0).is_err() {
         return stats;
     }
     if let Ok(mut guard) = cache().lock() {
@@ -781,6 +777,10 @@ mod tests {
         // Incremental: appended lines are added, an unfinished record is left for later.
         let cached = scan_file_cached(LogKind::Claude, &path);
         assert_eq!(cached.usage(LogKind::Claude).total, 135);
+        assert!(Arc::ptr_eq(
+            &cached,
+            &scan_file_cached(LogKind::Claude, &path)
+        ));
         let more = assistant("msg_3", "req_3", usage(1, 1, 1, 1), tool("toolu_3")).to_string();
         let partial = "{\"type\":\"assistant\",\"requestId\":\"req_4\",\"message\":{\"id\":\"msg_4\",\"usage\":{\"input_tokens\":5000";
         std::fs::write(&path, format!("{data}{more}\n{partial}")).unwrap();
@@ -867,7 +867,7 @@ mod tests {
         let before_append = reader.metadata().unwrap().len();
         writer.write_all(&call.as_bytes()[split..]).unwrap();
         writer.write_all(b"\n").unwrap();
-        scan_into(&mut stats, kind, reader, before_append).unwrap();
+        scan_into(Arc::make_mut(&mut stats), kind, reader, before_append).unwrap();
         assert_eq!((stats.consumed, stats.tool_calls), (last_complete, 0));
 
         for _ in 0..2 {

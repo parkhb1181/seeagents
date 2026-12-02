@@ -202,7 +202,11 @@ export const api = {
   getArtifacts: (days = 14) => request<Artifact[]>(`/api/artifacts?days=${days}`),
   getExtensions: () => request<Extension[]>('/api/extensions'),
   terminalTicket: (provider: string, id: string) =>
-    post<{ ticket: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/terminal`),
+    post<{ ticket: string; term?: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/terminal`),
+  /** A terminal tab of its own in `cwd` (the same `id` attaches to the same shell again). */
+  folderTerminalTicket: (id: string, cwd: string) => post<{ ticket: string; term: string }>('/api/terminal/ticket', { id, cwd }),
+  /** End a terminal: its shell stops. */
+  closeTerminal: (id: string) => request<{ closed: boolean }>(`/api/terminal/${enc(id)}`, { method: 'DELETE' }),
   getGit: (provider: string, id: string) => request<GitStatus>(`/api/sessions/${enc(provider)}/${enc(id)}/git`),
   failedLog: (provider: string, id: string, run: string) =>
     request<{ log: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/failed-log?run=${enc(run)}`),

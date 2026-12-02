@@ -1,21 +1,47 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import { api } from '../api';
+import { MOCK } from '../api';
 import { useT } from '../i18n';
 import type { PaneRef } from '../types';
+import type { TerminalState } from '../lib/terminals';
 
 /** Session ids are plain tokens; anything else is never typed into a shell. */
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
-/** A real terminal in the session's folder (desktop only). */
-export function TerminalPanel({ pane }: { pane: PaneRef }) {
+/**
+ * A real terminal (desktop only). The shell lives on the server under its terminal id:
+ * unmounting this only detaches, and attaching again replays the recent output.
+ */
+export function TerminalPanel({
+  connect,
+  connKey,
+  resume,
+  actions,
+  label,
+  onState,
+}: {
+  /** A single-use ticket for the terminal's WebSocket. */
+  connect: () => Promise<{ ticket: string }>;
+  /** Attach again when this changes. */
+  connKey: string;
+  /** The session whose CLI "Resume here" types in. */
+  resume?: PaneRef;
+  /** Extra header buttons (collapse, close). */
+  actions?: ReactNode;
+  /** Shown before the connection state. */
+  label?: ReactNode;
+  onState?: (state: TerminalState) => void;
+}) {
   const { t } = useT();
   const host = useRef<HTMLDivElement>(null);
   const sock = useRef<WebSocket | null>(null);
-  const [state, setState] = useState<'connecting' | 'open' | 'closed' | 'error'>('connecting');
+  const connectRef = useRef(connect);
+  connectRef.current = connect;
+  const [state, setState] = useState<TerminalState>('connecting');
   const [attempt, setAttempt] = useState(0);
+  useEffect(() => onState?.(state), [state, onState]);
 
   useEffect(() => {
     const el = host.current;
@@ -35,34 +61,46 @@ export function TerminalPanel({ pane }: { pane: PaneRef }) {
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(el);
-    fit.fit();
+    const safeFit = () => {
+      // A collapsed or hidden host has no size; fitting it would throw away the rows.
+      if (el.clientWidth > 0 && el.clientHeight > 0) fit.fit();
+    };
+    safeFit();
     let ws: WebSocket | null = null;
     let live = true;
     setState('connecting');
     const send = (msg: object) => ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify(msg));
     const resize = () => {
-      fit.fit();
+      safeFit();
       send({ t: 'resize', cols: term.cols, rows: term.rows });
     };
-    api.terminalTicket(pane.provider, pane.id).then(
-      ({ ticket }) => {
-        if (!live) return;
-        const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-        ws = new WebSocket(`${proto}://${location.host}/api/terminal/ws?ticket=${encodeURIComponent(ticket)}`);
-        ws.binaryType = 'arraybuffer';
-        sock.current = ws;
-        ws.onopen = () => {
-          setState('open');
-          resize();
-          term.focus();
-        };
-        ws.onmessage = (m) => term.write(typeof m.data === 'string' ? m.data : new Uint8Array(m.data as ArrayBuffer));
-        ws.onclose = () => live && setState('closed');
-        ws.onerror = () => live && setState('error');
-      },
-      () => live && setState('error'),
-    );
-    const typed = term.onData((d) => send({ t: 'in', d }));
+    let typed: { dispose(): void };
+    if (MOCK) {
+      // The mock has no server shell: a local echo so the panel can be looked at.
+      setState('open');
+      term.write('\x1b[2mmock terminal — no shell in the mock\x1b[0m\r\n$ ');
+      typed = term.onData((d) => term.write(d === '\r' ? '\r\n$ ' : d));
+    } else {
+      connectRef.current().then(
+        ({ ticket }) => {
+          if (!live) return;
+          const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+          ws = new WebSocket(`${proto}://${location.host}/api/terminal/ws?ticket=${encodeURIComponent(ticket)}`);
+          ws.binaryType = 'arraybuffer';
+          sock.current = ws;
+          ws.onopen = () => {
+            if (!live) return;
+            setState('open');
+            resize();
+          };
+          ws.onmessage = (m) => live && term.write(typeof m.data === 'string' ? m.data : new Uint8Array(m.data as ArrayBuffer));
+          ws.onclose = () => live && setState('closed');
+          ws.onerror = () => live && setState('error');
+        },
+        () => live && setState('error'),
+      );
+      typed = term.onData((d) => send({ t: 'in', d }));
+    }
     const ro = new ResizeObserver(() => resize());
     ro.observe(el);
     return () => {
@@ -73,30 +111,38 @@ export function TerminalPanel({ pane }: { pane: PaneRef }) {
       sock.current = null;
       term.dispose();
     };
-  }, [pane.provider, pane.id, attempt]);
+  }, [connKey, attempt]);
 
   const resumeHere = () => {
-    if (!SAFE_ID.test(pane.id)) return;
+    if (!resume || !SAFE_ID.test(resume.id)) return;
     const cmd =
-      pane.provider === 'codex' ? `codex resume ${pane.id}` : pane.provider === 'antigravity' ? `agy --conversation ${pane.id}` : `claude --resume ${pane.id}`;
+      resume.provider === 'codex'
+        ? `codex resume ${resume.id}`
+        : resume.provider === 'antigravity'
+          ? `agy --conversation ${resume.id}`
+          : `claude --resume ${resume.id}`;
     sock.current?.readyState === WebSocket.OPEN && sock.current.send(JSON.stringify({ t: 'in', d: `${cmd}\r` }));
   };
 
   return (
     <section className="terminal-panel" aria-label={t('terminal.title')}>
-      <header className="review-head">
-        <span className="review-sum">
+      <header className="terminal-bar">
+        {label}
+        <span className="terminal-state" role="status">
           {state === 'open' ? t('terminal.open') : state === 'connecting' ? t('terminal.connecting') : t('terminal.closed')}
         </span>
         <span className="grow" />
-        <button type="button" className="btn" disabled={state !== 'open'} onClick={resumeHere}>
-          {t('terminal.resume')}
-        </button>
+        {resume && (
+          <button type="button" className="btn btn-small" disabled={state !== 'open'} onClick={resumeHere}>
+            {t('terminal.resume')}
+          </button>
+        )}
         {(state === 'closed' || state === 'error') && (
-          <button type="button" className="btn btn-primary" onClick={() => setAttempt((n) => n + 1)}>
+          <button type="button" className="btn btn-small btn-primary" onClick={() => setAttempt((n) => n + 1)}>
             {t('terminal.reopen')}
           </button>
         )}
+        {actions}
       </header>
       <div ref={host} className="terminal-host" />
     </section>

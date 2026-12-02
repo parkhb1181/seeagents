@@ -30,11 +30,16 @@ printf '%s\n' "$response" > response
     })
     .await;
     let old = pane.borrow().approvals[0].id.clone();
+    let old_pid = OWNED.lock().await[&key(p, &fake.id)].pid;
     let old_turns = Arc::downgrade(&OWNED.lock().await[&key(p, &fake.id)].in_turn);
     let first = fake.read_json("first").await;
     assert_eq!(first["message"]["content"][0]["text"], "original");
 
     fake.send("retry me").await;
+    assert!(
+        !registry::alive(old_pid),
+        "replacement overlapped the old child"
+    );
     let resumed = fake.read_json("resumed").await;
     assert_eq!(resumed["type"], "user");
     assert_eq!(resumed["message"]["content"][0]["text"], "retry me");
@@ -46,8 +51,6 @@ printf '%s\n' "$response" > response
         pane.borrow().approvals.iter().any(|a| a.tool == "Write")
     })
     .await;
-    // Make the old reader finish *after* both processes have opened their asks.
-    fs::write(fake.dir.join("exit-old"), "").unwrap();
     wait_for("the retired child's reader to finish", || {
         old_turns.upgrade().is_none()
     })

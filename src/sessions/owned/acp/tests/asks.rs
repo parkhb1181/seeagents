@@ -7,12 +7,12 @@ async fn pending_ask(id: &str) -> approvals::Approval {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn permission_replies_select_the_offered_once_options() {
+async fn permission_replies_select_the_explicitly_chosen_options() {
     let fake = FakeAgy::new(
         r#"
 prompt = recv()
 assert prompt["method"] == "session/prompt"
-for request_id in ["approve", "deny"]:
+for request_id in ["approve", "deny", "approve-always"]:
     send({"method": "session/request_permission", "id": request_id, "params": {
         "sessionId": sid,
         "toolCall": {"toolCallId": "edit-file", "kind": "edit", "title": "Edit sample.txt"},
@@ -31,11 +31,13 @@ result(prompt["id"], {"stopReason": "end_turn"})
     for (request_id, decision, option) in [
         ("approve", Decision::Allow, "once"),
         ("deny", Decision::Deny, "skip"),
+        ("approve-always", Decision::AllowAlways, "always"),
     ] {
         let ask = pending_ask(&id).await;
         assert_eq!(ask.tool, "edit");
         assert_eq!(ask.detail, "Edit sample.txt");
         assert!(ask.questions.is_none());
+        assert!(ask.allow_always);
         let reply = Reply {
             decision,
             answers: None,
@@ -78,6 +80,17 @@ result(prompt["id"], {"stopReason": "end_turn"})
     let id = fake.start("choose parts").await.unwrap();
     let ask = pending_ask(&id).await;
     assert_eq!(ask.tool, approvals::ASK_TOOL);
+    assert!(!ask.allow_always);
+    assert!(
+        !approvals::answer(
+            &ask.id,
+            Reply {
+                decision: Decision::AllowAlways,
+                answers: None
+            }
+        )
+        .await
+    );
     let questions = ask.questions.unwrap();
     assert_eq!(questions.len(), 2);
     let color = questions.iter().find(|q| q.question == "Color?").unwrap();

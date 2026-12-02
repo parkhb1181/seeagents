@@ -96,6 +96,7 @@ mod tests {
             project: None,
             created_at: chrono::Utc::now(),
             questions: None,
+            allow_always: false,
         }
     }
 

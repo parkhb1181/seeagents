@@ -328,6 +328,8 @@ export interface Approval {
   created_at: string;
   /** Present when an agent asks a multiple-choice question (`AskUserQuestion`). */
   questions?: ApprovalQuestion[];
+  /** Provider explicitly offers session-scoped approval. */
+  allow_always?: boolean;
 }
 
 export interface ApprovalQuestion {

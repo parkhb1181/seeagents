@@ -622,6 +622,7 @@ mod tests {
                 detail: None,
                 input: &input,
                 questions: None,
+                allow_always: false,
                 cwd: None,
             },
             Box::new(|_| Box::pin(async { true })),

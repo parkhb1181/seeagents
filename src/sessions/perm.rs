@@ -274,6 +274,19 @@ fn save(path: &Path, p: &Picks) -> Result<(), String> {
     crate::store::write_private(path, &bytes).map_err(|e| e.to_string())
 }
 
+/// Whether the user picked, for this session, the mode in which the agent asks
+/// nothing (Claude `bypassPermissions`, Codex approval `never`, Antigravity skip).
+/// SeeAgents then answers that session's permission asks itself until the CLI runs
+/// with the mode (a restart waits for an idle moment).
+pub fn skips(provider: ProviderKind, id: &str) -> bool {
+    let p = get(provider, id);
+    match provider {
+        ProviderKind::Claude => p.get("mode").is_some_and(|m| m == CLAUDE_BYPASS),
+        ProviderKind::Codex => p.get("approval").is_some_and(|m| m == "never"),
+        ProviderKind::Antigravity => p.get("mode").is_some_and(|m| m == AGY_BYPASS),
+    }
+}
+
 /// What was picked for a session (empty: nothing).
 pub fn get(provider: ProviderKind, id: &str) -> Picks {
     let mut g = picks();
@@ -301,7 +314,19 @@ pub fn set(provider: ProviderKind, id: &str, new: Picks) -> Result<Picks, String
         save(&path, &entry)?;
     }
     g.insert(key(provider, id), entry.clone());
+    drop(g);
+    if skips(provider, id) {
+        crate::approvals::auto_allow_session(provider_slug(provider), id);
+    }
     Ok(entry)
+}
+
+fn provider_slug(provider: ProviderKind) -> &'static str {
+    match provider {
+        ProviderKind::Claude => "claude",
+        ProviderKind::Codex => "codex",
+        ProviderKind::Antigravity => "antigravity",
+    }
 }
 
 /// Store choices after a new conversation has already been sent. A metadata

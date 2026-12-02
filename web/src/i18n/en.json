@@ -557,6 +557,7 @@
     "title": "Permission requests",
     "wants": "waiting to run {tool}",
     "allow": "Allow",
+    "allowAlways": "Always allow in this session",
     "deny": "Deny",
     "failed": "Could not send the answer. Check the connection and try again.",
     "asks": "An agent is asking you",

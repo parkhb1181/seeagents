@@ -2154,6 +2154,7 @@ mod tests {
             project: None,
             created_at: chrono::Utc::now(),
             questions: None,
+            allow_always: false,
         };
         apply_owned_asks(&mut board, &[ask]);
         let own = board.groups.needs.iter().find(|s| s.id == "t-own").unwrap();

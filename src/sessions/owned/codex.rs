@@ -415,8 +415,12 @@ fn mcp_tool_approval(params: &Value) -> bool {
 /// A server request the user answers in SeeAgents.
 #[derive(Debug, PartialEq)]
 enum AskKind {
-    Command,
-    FileChange,
+    Command {
+        allow_always: bool,
+    },
+    FileChange {
+        allow_always: bool,
+    },
     McpTool,
     /// `requestUserInput`: question text → question id, to key the reply.
     Input(Vec<(String, String)>),
@@ -444,16 +448,38 @@ fn codex_ask(method: &str, params: &Value, file: Option<&str>) -> Option<CodexAs
     match method {
         "item/commandExecution/requestApproval" => Some(CodexAsk {
             thread,
-            kind: AskKind::Command,
+            kind: AskKind::Command {
+                // Do not infer this decision for a managed human checkpoint or an
+                // older server that has not advertised it.
+                allow_always: str_at(params, "/kind") != Some("humanCommand")
+                    && str_at(params, "/command").is_some()
+                    && params
+                        .get("networkApprovalContext")
+                        .is_none_or(Value::is_null)
+                    && params
+                        .get("availableDecisions")
+                        .and_then(Value::as_array)
+                        .is_some_and(|choices| {
+                            choices
+                                .iter()
+                                .any(|c| c.as_str() == Some("acceptForSession"))
+                        }),
+            },
             tool: "shell",
             detail: join(str_at(params, "/command"), reason),
             questions: None,
         }),
         "item/fileChange/requestApproval" => Some(CodexAsk {
             thread,
-            kind: AskKind::FileChange,
+            kind: AskKind::FileChange {
+                allow_always: str_at(params, "/grantRoot").is_some(),
+            },
             tool: "apply_patch",
-            detail: join(file.or(str_at(params, "/grantRoot")), reason),
+            detail: [file, str_at(params, "/grantRoot"), reason]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n"),
             questions: None,
         }),
         "mcpServer/elicitation/request" if mcp_tool_approval(params) => {
@@ -524,8 +550,13 @@ fn codex_ask(method: &str, params: &Value, file: Option<&str>) -> Option<CodexAs
 fn codex_reply(kind: &AskKind, reply: &crate::approvals::Reply) -> Value {
     let allow = reply.decision == crate::approvals::Decision::Allow;
     match kind {
-        AskKind::Command | AskKind::FileChange => {
-            json!({ "decision": if allow { "accept" } else { "decline" } })
+        AskKind::Command { allow_always } | AskKind::FileChange { allow_always } => {
+            let decision = match reply.decision {
+                crate::approvals::Decision::AllowAlways if *allow_always => "acceptForSession",
+                crate::approvals::Decision::Allow => "accept",
+                _ => "decline",
+            };
+            json!({ "decision": decision })
         }
         AskKind::McpTool if allow => json!({ "action": "accept", "content": null, "_meta": null }),
         AskKind::McpTool => json!({
@@ -1420,6 +1451,11 @@ fn list_ask(generation: u64, tx: &super::Wire, id: Value, ask: CodexAsk, params:
             detail: Some(ask.detail),
             input: &Value::Null,
             questions: ask.questions,
+            allow_always: matches!(
+                &kind,
+                AskKind::Command { allow_always: true }
+                    | AskKind::FileChange { allow_always: true }
+            ),
             cwd: cwd.as_deref(),
         },
         Box::new(move |reply| {
@@ -2079,7 +2115,12 @@ mod tests {
             Some("/w/a.rs\n+x"),
         )
         .unwrap();
-        assert_eq!(file.kind, AskKind::FileChange);
+        assert_eq!(
+            file.kind,
+            AskKind::FileChange {
+                allow_always: false
+            }
+        );
         assert_eq!(file.detail, "/w/a.rs\n+x");
         assert_eq!(codex_reply(&file.kind, &deny)["decision"], "decline");
         let seen = file_change_of(
@@ -2132,6 +2173,45 @@ mod tests {
             .is_none()
         );
         assert!(codex_ask("item/commandExecution/requestApproval", &json!({}), None).is_none());
+    }
+
+    #[test]
+    fn session_approval_requires_provider_support() {
+        use crate::approvals::{Decision, Reply};
+        let reply = Reply {
+            decision: Decision::AllowAlways,
+            answers: None,
+        };
+        let method = "item/commandExecution/requestApproval";
+        let mut params = json!({"threadId":"t","turnId":"u","command":"cat notes.txt",
+            "availableDecisions":["accept","acceptForSession","decline"]});
+        let ask = codex_ask(method, &params, None).unwrap();
+        assert_eq!(
+            codex_reply(&ask.kind, &reply),
+            json!({"decision":"acceptForSession"})
+        );
+        params["kind"] = json!("humanCommand");
+        let ask = codex_ask(method, &params, None).unwrap();
+        assert_eq!(
+            codex_reply(&ask.kind, &reply),
+            json!({"decision":"decline"})
+        );
+        params.as_object_mut().unwrap().remove("kind");
+        params["availableDecisions"] = json!(["accept", "decline"]);
+        let ask = codex_ask(method, &params, None).unwrap();
+        assert_eq!(
+            codex_reply(&ask.kind, &reply),
+            json!({"decision":"decline"})
+        );
+
+        let method = "item/fileChange/requestApproval";
+        let params = json!({"threadId":"t", "turnId":"u", "grantRoot":"/workspace/docs"});
+        let ask = codex_ask(method, &params, Some("notes.txt")).unwrap();
+        assert!(ask.detail.contains("/workspace/docs"));
+        assert_eq!(
+            codex_reply(&ask.kind, &reply),
+            json!({"decision":"acceptForSession"})
+        );
     }
 
     #[test]

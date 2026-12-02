@@ -54,6 +54,27 @@ async fn capture(repo: &Repo, prompt: &str) -> u32 {
 }
 
 #[tokio::test]
+async fn rewind_keeps_files_saved_after_the_undo_snapshot() {
+    let f = Fixture::new();
+    f.put("edited", "original");
+    f.git(&["add", "."]);
+    f.git(&["commit", "-qm", "initial"]);
+    let repo = f.repo("").await;
+    f.put("edited", "preview");
+    f.put("new", "preview");
+    let now = snapshot(&repo, KIND_REWIND, "test").await.unwrap();
+    let entries = diff(&repo, &now, "HEAD").await.unwrap();
+    for name in ["edited", "new"] {
+        f.put(name, "late save");
+    }
+    let (written, removed, failed) = restore_entries(&repo, "HEAD", &entries).await.unwrap();
+    assert_eq!((written, removed, failed.len()), (0, 0, 2));
+    for name in ["edited", "new"] {
+        assert_eq!(f.read(name), "late save");
+    }
+}
+
+#[tokio::test]
 async fn snapshot_restore_and_undo_preserve_head_index_ignored_and_sibling() {
     let f = Fixture::new();
     f.put(".gitignore", "*.ignored\n");

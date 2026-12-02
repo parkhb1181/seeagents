@@ -400,6 +400,20 @@ pub async fn remove(
             if e.changed.is_none() || e.unpushed.is_none() {
                 return Err(RemoveError::Other("worktree_unknown_status".into()));
             }
+            let ignored = git_raw(
+                &dir,
+                &[
+                    "ls-files",
+                    "--others",
+                    "--ignored",
+                    "--exclude-standard",
+                    "-z",
+                ],
+            )
+            .await?;
+            let changed = changed.saturating_add(
+                u32::try_from(ignored.bytes().filter(|&b| b == 0).count()).unwrap_or(u32::MAX),
+            );
             if changed > 0 || unpushed > 0 {
                 return Err(RemoveError::Unsafe { changed, unpushed });
             }
@@ -681,6 +695,22 @@ mod tests {
             &["commit", "-q", "--allow-empty", "-m", "main moves"],
         );
 
+        #[cfg(unix)]
+        {
+            let container = parent.join("app.worktrees");
+            let outside = parent.join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &container).unwrap();
+            assert_eq!(
+                crate::worktree::create_with(&repo, "linked", None)
+                    .await
+                    .unwrap_err(),
+                "unsafe_worktree_parent"
+            );
+            assert!(std::fs::read_dir(outside).unwrap().next().is_none());
+            std::fs::remove_file(container).unwrap();
+        }
+
         // From a base branch, with the ignored files copied and the rest skipped.
         let c = crate::worktree::create_with(&repo, "feat/one", Some("dev"))
             .await
@@ -728,7 +758,16 @@ mod tests {
             sh(&c.path, &["rev-parse", "HEAD"])
         );
         assert!(nested.path.join(".env").is_file());
-        remove(&repo, &nested.path, false, true).await.unwrap();
+        std::fs::write(nested.path.join(".env"), "only here").unwrap();
+        assert!(matches!(
+            remove(&repo, &nested.path, false, true).await,
+            Err(RemoveError::Unsafe { changed: 2, .. })
+        ));
+        assert_eq!(
+            std::fs::read(nested.path.join(".env")).unwrap(),
+            b"only here"
+        );
+        remove(&repo, &nested.path, true, true).await.unwrap();
 
         let two = crate::worktree::create_with(&repo, "feat/two", None)
             .await
@@ -765,7 +804,7 @@ mod tests {
         assert_eq!(
             remove(&repo, &two, false, true).await.unwrap_err(),
             RemoveError::Unsafe {
-                changed: 0,
+                changed: 2,
                 unpushed: 1
             }
         );
@@ -773,7 +812,7 @@ mod tests {
         assert_eq!(
             remove(&repo, &c.path, false, false).await.unwrap_err(),
             RemoveError::Unsafe {
-                changed: 1,
+                changed: 3,
                 unpushed: 0
             }
         );
@@ -796,6 +835,8 @@ mod tests {
             .unwrap();
         assert!(t.merged);
         assert_eq!(t.unpushed, Some(0));
+        std::fs::remove_file(two.join(".env")).unwrap();
+        std::fs::remove_dir_all(two.join("secrets")).unwrap();
         let r = remove(&repo, &two, false, true).await.unwrap();
         assert!(r.ok && r.branch_deleted);
         assert!(!two.exists());

@@ -100,6 +100,15 @@ pub(crate) async fn git_capped(
     args: &[&str],
     limit: usize,
 ) -> Result<(Vec<u8>, bool), String> {
+    git_capped_index(cwd, args, limit, None).await
+}
+
+async fn git_capped_index(
+    cwd: &Path,
+    args: &[&str],
+    limit: usize,
+    index: Option<&Path>,
+) -> Result<(Vec<u8>, bool), String> {
     use tokio::io::AsyncReadExt;
 
     let off = filters_off_async(cwd).await?;
@@ -123,6 +132,9 @@ pub(crate) async fn git_capped(
         .env("GIT_PAGER", "cat")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
     let mut child = cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -415,24 +427,41 @@ async fn capture_command(
     tail: bool,
     name: &str,
 ) -> Result<(std::process::Output, bool), String> {
+    crate::sessions::prepare_process_tree(cmd);
+    #[cfg(windows)]
+    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
     let mut child = cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("{name}: {e}"))?;
+    #[cfg(unix)]
+    let pid = child.id();
+    #[cfg(windows)]
+    let job = crate::terminal::resume_in_job(&child).map_err(|e| format!("{name}: {e}"))?;
     let stdout = child.stdout.take().ok_or("missing stdout")?;
     let stderr = child.stderr.take().ok_or("missing stderr")?;
-    let (status, (stdout, truncated), (stderr, _)) = tokio::time::timeout(timeout, async {
+    let result = tokio::time::timeout(timeout, async {
         tokio::try_join!(
             child.wait(),
             capture_pipe(stdout, limit, tail),
             capture_pipe(stderr, 4096, false)
         )
     })
-    .await
-    .map_err(|_| format!("{name}_timeout"))?
-    .map_err(|e| format!("{name}: {e}"))?;
+    .await;
+    if !matches!(result, Ok(Ok(_))) {
+        #[cfg(unix)]
+        if let Some(pid) = pid {
+            crate::sessions::kill_process_tree(pid).await;
+        }
+        #[cfg(windows)]
+        drop(job);
+        let _ = child.kill().await;
+    }
+    let (status, (stdout, truncated), (stderr, _)) = result
+        .map_err(|_| format!("{name}_timeout"))?
+        .map_err(|e| format!("{name}: {e}"))?;
     Ok((
         std::process::Output {
             status,
@@ -603,6 +632,9 @@ pub async fn commit(
 /// Commit the index as it is. Something staged outside the session's folder would go
 /// in too, so that is refused, as is an empty index.
 pub(crate) async fn commit_staged_dir(dir: &Path, msg: &str) -> Result<String, String> {
+    let _lock = crate::checkpoint::lock_for(&crate::git_ops::toplevel(dir).await?)
+        .lock_owned()
+        .await;
     if operation_in_progress(dir).await?
         && !git(dir, &["rev-parse", "--show-prefix"])
             .await?
@@ -611,7 +643,14 @@ pub(crate) async fn commit_staged_dir(dir: &Path, msg: &str) -> Result<String, S
     {
         return Err("operation_in_progress".into());
     }
-    let inside = git(
+    let tree = git(dir, &["write-tree"]).await?;
+    let tree = std::str::from_utf8(&tree)
+        .map_err(|_| "invalid_tree")?
+        .trim_end();
+    let index = crate::checkpoint::TempIndex::new();
+    let index = Some(index.0.as_path());
+    git_capped_index(dir, &["read-tree", tree], MAX_DIFF, index).await?;
+    let (inside, inside_truncated) = git_capped_index(
         dir,
         &[
             "diff",
@@ -623,9 +662,11 @@ pub(crate) async fn commit_staged_dir(dir: &Path, msg: &str) -> Result<String, S
             "--",
             ".",
         ],
+        MAX_DIFF,
+        index,
     )
     .await?;
-    let all = git(
+    let (all, all_truncated) = git_capped_index(
         dir,
         &[
             "diff",
@@ -635,15 +676,20 @@ pub(crate) async fn commit_staged_dir(dir: &Path, msg: &str) -> Result<String, S
             "--name-only",
             "-z",
         ],
+        MAX_DIFF,
+        index,
     )
     .await?;
+    if inside_truncated || all_truncated {
+        return Err("git_output_too_large".into());
+    }
     if all.is_empty() {
         return Err("nothing_staged".into());
     }
     if inside != all {
         return Err("staged_outside".into());
     }
-    git_plain(dir, &["commit", "-m", msg]).await?;
+    git_plain_index(dir, &["commit", "-m", msg], index).await?;
     let head = git(dir, &["rev-parse", "--short", "HEAD"]).await?;
     Ok(String::from_utf8_lossy(&head).trim().to_owned())
 }
@@ -652,6 +698,9 @@ async fn commit_dir(dir: &Path, msg: &str) -> Result<String, String> {
     // A merge, cherry-pick, revert or rebase in progress cannot be committed in part
     // (`--only`): at the repository root it is concluded with everything; from a
     // subfolder it is refused before anything is staged.
+    let _lock = crate::checkpoint::lock_for(&crate::git_ops::toplevel(dir).await?)
+        .lock_owned()
+        .await;
     if operation_in_progress(dir).await? {
         let prefix = git(dir, &["rev-parse", "--show-prefix"]).await?;
         if !prefix.trim_ascii().is_empty() {
@@ -868,12 +917,23 @@ pub(crate) async fn create_pr_at(
 
 /// Git as the user runs it (hooks on), for commit and push.
 pub(crate) async fn git_plain(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    git_plain_index(dir, args, None).await
+}
+
+async fn git_plain_index(
+    dir: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+) -> Result<Vec<u8>, String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
     // A successful commit/push remains successful even when its hook printed
     // more than the retained output limit; drain instead of killing the command.
     let (out, _) =
@@ -1070,6 +1130,58 @@ mod tests {
         run(dir, &["config", "user.email", "test@invalid"]);
         run(dir, &["config", "commit.gpgSign", "false"]);
         run(dir, &["config", "core.hooksPath", ".git/no-hooks"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn later_staging_does_not_enter_the_validated_commit() {
+        use std::os::unix::fs::PermissionsExt;
+        let _slot = crate::sessions::owned::test_gate::slot().await;
+        let repo = std::env::temp_dir().join(format!("seeagents-staged-{}", uuid::Uuid::new_v4()));
+        test_repo(&repo);
+        let sub = repo.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("inside"), "inside").unwrap();
+        std::fs::write(repo.join("outside"), "outside").unwrap();
+        run(&repo, &["add", "sub"]);
+        let hooks = repo.join(".git/no-hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nunset GIT_INDEX_FILE\ngit add outside\n").unwrap();
+        std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+        commit_staged_dir(&sub, "inside only").await.unwrap();
+        assert_eq!(
+            git(&repo, &["ls-tree", "-r", "--name-only", "HEAD"])
+                .await
+                .unwrap(),
+            b"sub/inside\n"
+        );
+        assert_eq!(
+            git(&repo, &["diff", "--cached", "--name-only"])
+                .await
+                .unwrap(),
+            b"outside\n"
+        );
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_terminates_a_helper_holding_the_pipe() {
+        let _slot = crate::sessions::owned::test_gate::slot().await;
+        let marker =
+            std::env::temp_dir().join(format!("seeagents-helper-{}", uuid::Uuid::new_v4()));
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", r#"(sleep 2; touch "$1") & exit 0"#, "helper"])
+            .arg(&marker);
+        assert_eq!(
+            capture_command(&mut cmd, Duration::from_millis(500), 256, false, "git")
+                .await
+                .unwrap_err(),
+            "git_timeout"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!marker.exists());
     }
 
     #[tokio::test]

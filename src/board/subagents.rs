@@ -136,17 +136,7 @@ pub fn subagent_files(session_file: &Path) -> Vec<(String, PathBuf, SystemTime)>
         };
         files.push((agent_id, path, modified));
     }
-    files.sort_by_key(|a| a.2);
     files
-}
-
-/// Last write to any subagent transcript: a parent that is waiting on a
-/// subagent is not writing to its own file.
-pub fn newest_subagent_mtime(session_file: &Path) -> Option<SystemTime> {
-    subagent_files(session_file)
-        .into_iter()
-        .map(|(_, _, m)| m)
-        .max()
 }
 
 fn read_meta(transcript: &Path) -> Option<SubagentMeta> {
@@ -292,7 +282,7 @@ pub fn summarize_claude_subagent(
     transcript: &Path,
     now: SystemTime,
     parent: impl Into<ParentCtx>,
-) -> Option<(SubagentSummary, ClaudeUsage)> {
+) -> Option<(SubagentSummary, std::sync::Arc<ClaudeUsage>)> {
     let file = File::open(transcript).ok()?;
     let snapshot = file.metadata().ok()?;
     summarize_at(transcript, now, parent.into(), file, &snapshot)
@@ -306,7 +296,7 @@ fn summarize_at(
     parent: ParentCtx,
     mut file: File,
     snapshot: &Metadata,
-) -> Option<(SubagentSummary, ClaudeUsage)> {
+) -> Option<(SubagentSummary, std::sync::Arc<ClaudeUsage>)> {
     let agent_id = agent_id_of(transcript)?;
     let modified = snapshot.modified().ok()?;
     let meta = read_meta(transcript).unwrap_or_default();
@@ -341,17 +331,20 @@ fn summarize_at(
         researching: status == Status::Running && tail_view.tail.researching,
         now_doing,
     };
-    Some((summary_row, stats.claude_usage))
+    Some((summary_row, stats.claude_usage.clone()))
 }
 
 /// Every subagent of a Claude session, oldest first.
+#[cfg(test)]
 pub fn list_claude_subagents(
     session_file: &Path,
     now: SystemTime,
     parent: impl Into<ParentCtx>,
-) -> Vec<(SubagentSummary, ClaudeUsage)> {
+) -> Vec<(SubagentSummary, std::sync::Arc<ClaudeUsage>)> {
     let parent = parent.into();
-    subagent_files(session_file)
+    let mut files = subagent_files(session_file);
+    files.sort_by_key(|child| child.2);
+    files
         .into_iter()
         .filter_map(|(_, path, _)| summarize_claude_subagent(&path, now, parent))
         .collect()
@@ -723,7 +716,7 @@ mod tests {
         let live = list_claude_subagents(&session, now, Writer::Alive);
         assert_eq!(live[0].0.status, Status::Needs);
 
-        assert!(newest_subagent_mtime(&session).is_some());
+        assert!(!subagent_files(&session).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

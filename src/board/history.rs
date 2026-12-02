@@ -4,7 +4,9 @@
 //! history can be listed and searched without parsing whole transcripts.
 
 use super::redact::{redact, summary};
-use super::{LogKind, Parsed, Roots, apply_record, folder_name, jsonl_files, title_of};
+use super::{
+    LogKind, Parsed, Roots, apply_record, desktop_title, folder_name, jsonl_files, transcript_title,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -63,7 +65,7 @@ pub fn clear_cache() {
 }
 
 /// Id, folder and first request from the head of a transcript.
-fn read_light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> {
+fn read_light(kind: LogKind, path: &Path) -> Option<Light> {
     use std::io::{Seek, SeekFrom};
     let mut file = File::open(path).ok()?;
     // The budget bounds the bytes read, not only the records kept: one giant line
@@ -114,7 +116,7 @@ fn read_light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> {
     if kind == LogKind::Claude && parsed.request.is_empty() && parsed.custom_title.is_empty() {
         return None;
     }
-    let title = title_of(roots, kind, &parsed);
+    let title = transcript_title(&parsed);
     Some(Light {
         id: parsed.id,
         cwd: parsed.cwd,
@@ -124,6 +126,14 @@ fn read_light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> {
 }
 
 pub(crate) fn light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> {
+    let mut light = cached_light(kind, path)?;
+    if let Some(title) = desktop_title(roots, kind, &light.id) {
+        light.title = title;
+    }
+    Some(light)
+}
+
+fn cached_light(kind: LogKind, path: &Path) -> Option<Light> {
     let meta = std::fs::metadata(path).ok()?;
     let signature = (meta.len(), meta.modified().ok());
     if let Some((len, modified, cached)) =
@@ -132,7 +142,7 @@ pub(crate) fn light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> 
     {
         return cached;
     }
-    let read = read_light(roots, kind, path);
+    let read = read_light(kind, path);
     if let Ok(mut guard) = light_cache().lock() {
         if guard.len() > 20_000 {
             guard.clear();

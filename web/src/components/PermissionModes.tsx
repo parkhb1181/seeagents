@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
+import { Menu } from './Menu';
+import { Check } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
 import type { BoardProvider } from '../types';
@@ -95,20 +97,26 @@ export function PermissionPicker({
 export function PermissionBar({ provider, sessionId }: { provider: BoardProvider; sessionId: string }) {
   const { t } = useT();
   const catalog = usePermissionModes();
+  const [open, setOpen] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [picks, setPicks] = useState<PermPicks>({});
   const [note, setNote] = useState<{ error: boolean; text: string } | null>(null);
   // Answers to an older click (or another session) must not undo a newer one.
   const seq = useRef(0);
 
   useEffect(() => {
+    setOpen(false);
+    setReady(false);
+    setSaving(false);
     setPicks({});
     setNote(null);
     const mine = ++seq.current;
     api.getPermission(provider, sessionId).then(
-      (s) => mine === seq.current && setPicks(s.picks),
-      () => {},
+      (s) => { if (mine === seq.current) { setPicks(s.picks); setReady(true); } },
+      (e: unknown) => { if (mine === seq.current) setNote({ error: true, text: t('perm.failed', { msg: e instanceof Error ? e.message : String(e) }) }); },
     );
-  }, [provider, sessionId]);
+  }, [provider, sessionId, t]);
 
   useEffect(() => {
     if (!note || note.error) return;
@@ -124,24 +132,43 @@ export function PermissionBar({ provider, sessionId }: { provider: BoardProvider
     const next = withPick(picks, axis, option);
     if (next === picks) return;
     setPicks(next);
+    setSaving(true);
     const mine = ++seq.current;
     api.setPermission(provider, sessionId, { [axis]: option }).then(
       (s) => {
         if (mine !== seq.current) return;
+        setSaving(false);
         setPicks(s.picks);
         setNote({ error: false, text: t(s.applies === 'now' ? 'perm.appliedNow' : 'perm.appliedNext') });
       },
       (e: unknown) => {
         if (mine !== seq.current) return;
+        setSaving(false);
         setPicks(before);
         setNote({ error: true, text: t('perm.failed', { msg: e instanceof Error ? e.message : String(e) }) });
       },
     );
   };
 
+  const summary = axes.map(axis => {
+    const option = axis.options.find(o => o.id === currentOption(axis, picks));
+    return option ? optionLabel(t, provider, option) : t('perm.fromConfig');
+  }).join(' · ');
+  const danger = axes.some(axis => axis.options.some(o => o.id === currentOption(axis, picks) && o.level === 'danger'));
   return (
-    <div className="perm-bar" role="group" aria-label={t('perm.title')}>
-      <PermissionPicker provider={provider} axes={axes} picks={picks} onPick={pick} />
+    <div className="perm-compact">
+      <button type="button" className={`foot-pick${danger ? ' perm-danger-text' : ''}`} title={t('perm.title')} aria-label={`${t('perm.title')}: ${summary}`}
+        disabled={!ready || saving} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(v => !v)}>{ready ? summary : t('perm.title')}</button>
+      {open && <Menu label={t('perm.title')} up align="right" onClose={() => setOpen(false)}
+        items={axes.flatMap((axis, i) => axis.options.map((o, j) => {
+          const current = currentOption(axis, picks) === o.id;
+          return { key: `${axis.id}:${o.id}`, separator: i > 0 && j === 0, heading: axes.length > 1 && j === 0 ? axisLabel(t, provider, axis) : undefined, current, danger: o.level === 'danger',
+            label: <><span className="perm-menu-text">
+              <span>{optionLabel(t, provider, o)}</span>
+              {o.level === 'danger' && <small>{optionTitle(t, provider, o)}</small>}
+            </span>{current && <Check size={14} aria-hidden="true" />}</>,
+            onSelect: () => { if (!current) pick(axis.id, o.id); } };
+        }))} />}
       {note && (
         <span className={`perm-note small${note.error ? ' inline-error' : ' muted'}`} role="status">
           {note.text}

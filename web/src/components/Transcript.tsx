@@ -1,7 +1,7 @@
 import { RewindAction } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ArrowDown, ChevronDown, ChevronRight, ExternalLink, Globe, Monitor, Pencil, RotateCcw } from 'lucide-react';
+import { ArrowDown, Bookmark, GitFork, X, ChevronDown, ChevronRight, ExternalLink, Globe, Monitor, Pencil, RotateCcw } from 'lucide-react';
 import { phoneMode } from '../lib/phone';
 import { api, ApiError, forgetRemembered } from '../api';
 import { useT } from '../i18n';
@@ -314,13 +314,13 @@ export interface PromptActions {
   onResend: (text: string) => void;
 }
 
-function UserBubble({ text, at, actions, editOnly, rewind }: { text: string; at?: string; actions?: PromptActions; editOnly?: boolean; rewind?: () => void }) {
+function UserBubble({ text, at, actions, editOnly, rewind, chapter, messageKey }: { text: string; at?: string; actions?: PromptActions; editOnly?: boolean; rewind?: () => void; chapter?: ReactNode; messageKey?: string }) {
   const { t } = useT();
   const long = text.length > USER_CLIP_CHARS || text.split('\n').length > USER_CLIP_LINES;
   const [open, setOpen] = useState(false);
   const clipped = long && !open;
   return (
-    <div className="tx-msg tx-msg-user">
+    <div className="tx-msg tx-msg-user" data-message-key={messageKey}>
       <div className={clipped ? 'tx-user tx-user-clipped' : 'tx-user'}>
         <span className="sr-only">{t('ev.user')}: </span>
         <RichText text={text} />
@@ -332,6 +332,7 @@ function UserBubble({ text, at, actions, editOnly, rewind }: { text: string; at?
       </div>
       <MsgActions text={text} at={at} end>
         {rewind && <RewindAction onClick={rewind} />}
+        {chapter}
         {actions && (
           <>
             <button type="button" className="icon-btn icon-sm" aria-label={t('act.edit')} title={t('act.edit')} onClick={() => actions.onEdit(text)}>
@@ -391,14 +392,21 @@ function LinkButtons({ text }: { text: string }) {
   );
 }
 
-const BlockView = memo(function BlockView({ block, actions, rewind }: { block: Block; actions?: PromptActions; rewind?: (target: RewindTarget) => void }) {
+const BlockView = memo(function BlockView({ block, actions, rewind, fork, chapterName, onChapter }: { block: Block; actions?: PromptActions; rewind?: (target: RewindTarget) => void; fork?: (target: RewindTarget) => void; chapterName?: string | null; onChapter?: (key: string, name: string | null) => void }) {
   const { t } = useT();
+  const chapterLabel = t(chapterName ? 'chapter.remove' : 'chapter.pin');
+  const chapter = onChapter && (block.kind === 'user' || block.kind === 'say') && (
+    <button type="button" className={`icon-btn icon-sm${chapterName ? ' chapter-pinned' : ''}`} aria-label={chapterLabel} title={chapterLabel}
+      aria-pressed={Boolean(chapterName)} onClick={() => onChapter(block.key, chapterName ? null : firstLine(block.text))}>
+      <Bookmark size={14} fill={chapterName ? 'currentColor' : 'none'} aria-hidden="true" />
+    </button>
+  );
   switch (block.kind) {
     case 'user':
-      return <UserBubble text={block.text} at={block.at} actions={actions} editOnly={block.editOnly} rewind={rewind && (() => rewind({ offset: Number(block.key.split(':')[0]), text: block.text, at: block.at, editOnly: block.editOnly }))} />;
+      return <UserBubble chapter={chapter} messageKey={block.key} text={block.text} at={block.at} actions={actions} editOnly={block.editOnly} rewind={rewind && (() => rewind({ offset: Number(block.key.split(':')[0]), text: block.text, at: block.at, editOnly: block.editOnly }))} />;
     case 'say':
       return (
-        <div className="tx-msg">
+        <div className="tx-msg" data-message-key={block.key}>
           <Suspense
             fallback={
               <div className="md md-plain">
@@ -409,7 +417,11 @@ const BlockView = memo(function BlockView({ block, actions, rewind }: { block: B
             <Markdown text={block.text} />
             <LinkButtons text={block.text} />
           </Suspense>
-          <MsgActions text={block.text} at={block.at} />
+          <MsgActions text={block.text} at={block.at}>
+            {fork && <button type="button" className="icon-btn icon-sm" aria-label={t('chapter.fork')} title={t('chapter.fork')}
+              onClick={() => fork({ offset: Number(block.key.split(':')[0]), text: block.text, at: block.at, after: true })}><GitFork size={14} aria-hidden="true" /></button>}
+            {chapter}
+          </MsgActions>
         </div>
       );
     case 'error':
@@ -452,7 +464,7 @@ const BlockView = memo(function BlockView({ block, actions, rewind }: { block: B
       );
   }
   // A transcript re-read builds new block objects: unchanged ones skip rendering.
-}, (a, b) => sameBlock(a.block, b.block) && a.actions === b.actions && a.rewind === b.rewind);
+}, (a, b) => sameBlock(a.block, b.block) && a.actions === b.actions && a.rewind === b.rewind && a.fork === b.fork && a.chapterName === b.chapterName && a.onChapter === b.onChapter);
 
 /** One finished paragraph of a streaming reply: rendered once, never again. */
 const StreamChunk = memo(function StreamChunk({ text }: { text: string }) {
@@ -609,6 +621,9 @@ export const Transcript = memo(function Transcript({
   prompt,
   rewind,
   onUndoRewind,
+  fork,
+  chapters,
+  onChapter,
 }: {
   state: SessionEventsState;
   /** Session is running: show the "following live" marker. */
@@ -624,6 +639,9 @@ export const Transcript = memo(function Transcript({
   prompt?: PromptActions;
   rewind?: (target: RewindTarget) => void;
   onUndoRewind?: () => void;
+  fork?: (target: RewindTarget) => void;
+  chapters?: Record<string, string | null>;
+  onChapter?: (key: string, name: string | null) => void;
 }) {
   const { t } = useT();
   const box = useRef<HTMLDivElement>(null);
@@ -733,11 +751,55 @@ export const Transcript = memo(function Transcript({
     state.loadEarlier();
   };
 
+  const [chapterOpen, setChapterOpen] = useState(false);
+  const [editingChapter, setEditingChapter] = useState<string | null>(null);
+  const [chapterDraft, setChapterDraft] = useState('');
+  const [jump, setJump] = useState<string | null>(null);
+  const [jumpFailed, setJumpFailed] = useState(false);
+  const chapterEntries = Object.entries(chapters ?? {}).filter((entry): entry is [string, string] => Boolean(entry[1]))
+    .sort(([a], [b]) => Number(a.split(':')[0]) - Number(b.split(':')[0]) || Number(a.split(':')[1]) - Number(b.split(':')[1]));
+  useLayoutEffect(() => {
+    if (!jump || changesOnly || !state.synced || state.loading) return;
+    const el = box.current;
+    const target = inner.current?.querySelector<HTMLElement>(`[data-message-key="${CSS.escape(jump)}"]`);
+    if (target && el) {
+      stick.current = false;
+      setFollowing(false);
+      target.scrollIntoView({ block: 'start' });
+      setJump(null);
+    } else if (state.older === 'error' || !state.hasOlder) {
+      setJumpFailed(true);
+      setJump(null);
+    } else if (state.older === 'idle') {
+      stick.current = false;
+      state.loadEarlier();
+    }
+  }, [jump, blocks, changesOnly, state.older, state.hasOlder, state.loadEarlier, state.synced, state.loading]);
+
   let lastUser = -1;
   if (pending.length === 0 && !showing) for (let i = blocks.length - 1; i >= 0 && lastUser < 0; i--) if (blocks[i].kind === 'user') lastUser = i;
   const empty = !state.loading && blocks.length === 0 && pending.length === 0 && !showing;
   return (
-    <div className="tx-wrap">
+    <div className="tx-wrap tx-with-chapters">
+      {!changesOnly && chapterEntries.length > 0 && <div className="chapter-bar">
+        <button type="button" className="foot-pick chapter-toggle" aria-expanded={chapterOpen} onClick={() => setChapterOpen(v => !v)}>
+          <Bookmark size={14} aria-hidden="true" /> {t('chapter.title')} ({chapterEntries.length}) <ChevronDown size={12} aria-hidden="true" />
+        </button>
+        {chapterOpen && <ul className="chapter-list">
+          {chapterEntries.map(([key, name]) => <li key={key}>
+            {editingChapter === key ? <form onSubmit={e => { e.preventDefault(); if (chapterDraft.trim()) onChapter?.(key, chapterDraft.trim()); setEditingChapter(null); }}>
+              <input aria-label={t('chapter.rename')} value={chapterDraft} onChange={e => setChapterDraft(e.target.value)} autoFocus onKeyDown={e => { if (e.key === 'Escape') setEditingChapter(null); }} />
+              <button type="submit" className="btn btn-small" disabled={!chapterDraft.trim()}>{t('common.save')}</button>
+            </form> : <>
+              <button type="button" className="chapter-link" title={name} onClick={() => { setChapterOpen(false); setJumpFailed(false); setJump(key); }}>{name}</button>
+              <button type="button" className="icon-btn icon-sm" aria-label={t('chapter.rename')} title={t('chapter.rename')} onClick={() => { setChapterDraft(name); setEditingChapter(key); }}><Pencil size={13} aria-hidden="true" /></button>
+              <button type="button" className="icon-btn icon-sm" aria-label={t('chapter.remove')} title={t('chapter.remove')} onClick={() => onChapter?.(key, null)}><X size={14} aria-hidden="true" /></button>
+            </>}
+          </li>)}
+        </ul>}
+      </div>}
+      {jump && !changesOnly && <p className="small muted chapter-status" role="status">{t('common.loading')}</p>}
+      {jumpFailed && !changesOnly && <p className="small inline-error chapter-status" role="alert">{t('chapter.missing')}</p>}
       <div ref={box} className="tx" onScroll={onScroll} tabIndex={0} role="log" aria-label={t('tx.label')} aria-live="off">
         <div ref={inner} className="tx-inner">
           {onUndoRewind && !changesOnly && <button className="link-btn small rewind-undo" onClick={onUndoRewind}>{t('rewind.undo')}</button>}
@@ -763,7 +825,7 @@ export const Transcript = memo(function Transcript({
           )}
           {empty && !state.error && <p className="muted">{changesOnly ? t('tx.noChanges') : t('tx.empty')}</p>}
           {blocks.map((b, i) => (
-            <BlockView key={b.key} block={b} actions={i === lastUser ? prompt : undefined} rewind={rewind} />
+            <BlockView key={b.key} block={b} actions={i === lastUser ? prompt : undefined} rewind={rewind} fork={fork} chapterName={chapters?.[b.key]} onChapter={onChapter} />
           ))}
           <LiveTail
             feed={feed}

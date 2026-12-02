@@ -255,6 +255,8 @@ export interface HistoryPage {
 
 /** What the user set on a session in SeeAgents (right-click menu). */
 export interface SessionMeta {
+  /** Stable transcript event keys; null removes just that chapter on the server. */
+  chapters?: Record<string, string | null>;
   /** Name shown instead of the first request. Empty = none. */
   title?: string;
   pinned?: boolean;

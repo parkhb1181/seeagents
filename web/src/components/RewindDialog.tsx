@@ -35,7 +35,7 @@ export function RewindDialog({ session, target, messages, onClose, onBranch }: {
   const [selected, setSelected] = useState<number>();
   const [files, setFiles] = useState(false);
   const [conversation, setConversation] = useState(false);
-  const [prompt, setPrompt] = useState(target?.editOnly ? '' : target?.text ?? '');
+  const [prompt, setPrompt] = useState(target?.after || target?.editOnly ? '' : target?.text ?? '');
   const [preview, setPreview] = useState<CheckpointPreview>();
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
@@ -48,7 +48,7 @@ export function RewindDialog({ session, target, messages, onClose, onBranch }: {
     api.getCheckpoints(session.provider, session.id, session.cwd).then((list) => {
       if (canceled) return;
       setListing(list);
-      const cp = target ? matchingCheckpoint(list.checkpoints, target, messagesRef.current) : list.checkpoints.filter((c) => c.kind === 'rewind').at(-1);
+      const cp = target?.after ? undefined : target ? matchingCheckpoint(list.checkpoints, target, messagesRef.current) : list.checkpoints.filter((c) => c.kind === 'rewind').at(-1);
       setSelected(cp?.n);
       setFiles(Boolean(cp));
       setConversation(Boolean(target && !cp && list.conversation));
@@ -79,16 +79,20 @@ export function RewindDialog({ session, target, messages, onClose, onBranch }: {
     try {
       const res = await api.rewindSession(session.provider, session.id, {
         cwd: session.cwd,
-        ...(files && preview ? { checkpoint: selected, expected_tree: preview.tree } : {}),
-        ...(conversation && target ? { conversation: { offset: target.offset, prompt, model: session.model ?? undefined, effort: session.effort ?? undefined } } : {}),
+        ...(!target?.after && files && preview ? { checkpoint: selected, expected_tree: preview.tree } : {}),
+        ...(conversation && target ? { conversation: { offset: target.offset, prompt, ...(target.after ? { after: true } : {}), model: session.model ?? undefined, effort: session.effort ?? undefined } } : {}),
       });
-      setResult(res);
-    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+      if (target?.after && res.session_id && !res.error) onBranch(res.session_id);
+      else setResult(res);
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      setError(target?.after && message.includes('conversation_unsupported') ? t('chapter.forkUnsupported') : message);
+    }
     finally { setPending(false); }
   };
   const date = (ms: number) => new Date(ms).toLocaleString(lang);
   const undos = listing?.checkpoints.filter((c) => c.kind === 'rewind') ?? [];
-  return <Dialog title={t(target ? 'rewind.here' : 'rewind.undo')} onClose={() => { if (!pending) onClose(); }} wide>
+  return <Dialog title={t(target?.after ? 'chapter.fork' : target ? 'rewind.here' : 'rewind.undo')} onClose={() => { if (!pending) onClose(); }} wide>
     {result ? <>
       {result.restored && <p role="status">{t('rewind.completed', { written: result.restored.written, removed: result.restored.removed, n: result.restored.undo })}</p>}
       {result.restored?.failed.map((f, i) => <p className="inline-error" key={i}>{f}</p>)}
@@ -105,18 +109,20 @@ export function RewindDialog({ session, target, messages, onClose, onBranch }: {
           <select value={selected} disabled={pending} onChange={(e) => { setSelected(Number(e.target.value)); setPreview(undefined); }}>
             {undos.map((c) => <option value={c.n} key={c.n}>#{c.n} · {date(c.at)}</option>)}
           </select></label>}
-        <label className="rewind-choice"><input type="checkbox" checked={files} disabled={!cp || pending} onChange={(e) => { setFiles(e.target.checked); setPreview(undefined); }} />{t('rewind.files')}</label>
-        {!cp && <p className="muted small">{t(!listing.repo ? 'rewind.noRepo' : 'rewind.noCheckpoint')}</p>}
-        {cp && <p className="muted small">#{cp.n} · {date(cp.at)}</p>}
-        {files && <>
-          <p className="muted small">{t('rewind.fileWarning')}</p>
-          {preview ? <RewindPreview preview={preview} /> : !error && <p role="status">{t('common.loading')}</p>}
+        {!target?.after && <>
+          <label className="rewind-choice"><input type="checkbox" checked={files} disabled={!cp || pending} onChange={(e) => { setFiles(e.target.checked); setPreview(undefined); }} />{t('rewind.files')}</label>
+          {!cp && <p className="muted small">{t(!listing.repo ? 'rewind.noRepo' : 'rewind.noCheckpoint')}</p>}
+          {cp && <p className="muted small">#{cp.n} · {date(cp.at)}</p>}
+          {files && <>
+            <p className="muted small">{t('rewind.fileWarning')}</p>
+            {preview ? <RewindPreview preview={preview} /> : !error && <p role="status">{t('common.loading')}</p>}
+          </>}
         </>}
         {target && <>
-          <label className="rewind-choice"><input type="checkbox" checked={conversation} disabled={!listing.conversation || pending} onChange={(e) => setConversation(e.target.checked)} />{t('rewind.conversation')}</label>
+          {!target.after && <label className="rewind-choice"><input type="checkbox" checked={conversation} disabled={!listing.conversation || pending} onChange={(e) => setConversation(e.target.checked)} />{t('rewind.conversation')}</label>}
           {!listing.conversation && <p className="muted small">{t('rewind.unsupported')}</p>}
           {conversation && <>
-            <p className="muted small">{t('rewind.branchWarning')}</p>
+            <p className="muted small">{t(target.after ? 'chapter.forkHint' : 'rewind.branchWarning')}</p>
             <label className="rewind-choice">{t('rewind.prompt')}<textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={4} disabled={pending} /></label>
           </>}
         </>}
@@ -125,7 +131,7 @@ export function RewindDialog({ session, target, messages, onClose, onBranch }: {
       {error && <p className="inline-error" role="alert">{t('rewind.failed')}: {error}</p>}
       <div className="dialog-actions">
         <button className="btn" disabled={pending} onClick={onClose}>{t('common.cancel')}</button>
-        <button className="btn btn-primary" disabled={!canConfirm} onClick={confirm}>{pending ? t('common.loading') : t('rewind.confirm')}</button>
+        <button className="btn btn-primary" disabled={!canConfirm} onClick={confirm}>{pending ? t('common.loading') : t(target?.after ? 'chapter.fork' : 'rewind.confirm')}</button>
       </div>
     </>}
   </Dialog>;

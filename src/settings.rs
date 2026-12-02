@@ -1410,6 +1410,21 @@ mod tests {
     }
 
     #[test]
+    fn chapter_changes_merge_independently_and_remove_by_key() {
+        let base = apply_patch(&Settings::default(), &json!({"sessionMeta":{"claude:a":{"pinned":true,"chapters":{"1:0":"First","2:0":"Second"}}}})).unwrap();
+        let saved = apply_patch(&base, &json!({"sessionMeta":{"claude:a":{"chapters":{"1:0":"Renamed","3:0":"Third"}},"codex:b":{"chapters":{"4:0":"Other"}}}})).unwrap();
+        let saved = apply_patch(
+            &saved,
+            &json!({"sessionMeta":{"claude:a":{"chapters":{"2:0":null}}}}),
+        )
+        .unwrap();
+        assert_eq!(
+            saved.to_value()["sessionMeta"],
+            json!({"claude:a":{"pinned":true,"chapters":{"1:0":"Renamed","3:0":"Third"}},"codex:b":{"chapters":{"4:0":"Other"}}})
+        );
+    }
+
+    #[test]
     fn stored_settings_are_read_leniently_and_unknown_keys_survive() {
         // Missing keys get defaults; an unknown top-level key is kept.
         let loaded = from_stored(

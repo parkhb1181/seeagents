@@ -189,6 +189,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
     send.then(
       (saved) => {
         confirmed.current = deepMerge(DEFAULT_SETTINGS, saved);
+        setSettings(deepMerge(confirmed.current, pending.current ?? undefined));
         setRedactApplied(confirmed.current.privacy.redactSecrets);
         setPricesApplied(p => structuralShare(p, confirmed.current.prices));
         setSaveError(null);

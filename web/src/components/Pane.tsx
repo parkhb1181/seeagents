@@ -2,7 +2,7 @@ import { PALETTE_KEY, type PaneCommand } from './CommandPalette';
 import { RewindDialog } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
 import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
-import { AppWindow, ArrowUp, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Plus, Terminal as TerminalSquare, Square, SquareArrowOutUpRight, X } from 'lucide-react';
+import { AppWindow, CornerDownLeft, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Plus, Terminal as TerminalSquare, Square, SquareArrowOutUpRight, X } from 'lucide-react';
 import { api, ApiError } from '../api';
 import { approvalsFor } from '../lib/approvals';
 import { QuestionForm } from './Phone';
@@ -866,7 +866,6 @@ const Composer = memo(function Composer({
             e.target.value = '';
           }}
         />
-        {!bash && <VoiceInput key={key} disabled={locked || busy} onText={(words) => setText((cur) => cur.trim() ? `${cur.trimEnd()} ${words}` : words)} />}
         {bash && <span className="bash-badge">bash</span>}
         {newNext && !bash && (
           <button type="button" className="bash-badge fork-badge" onClick={() => { setNewNext(false); setNotice(null); }}>
@@ -894,14 +893,13 @@ const Composer = memo(function Composer({
             disabled={locked || busy || attaching > 0 || (shellBusy && !bash) || ((!text.trim() || text.trim() === '!') && images.length === 0)}
             onClick={() => send()}
           >
-            <ArrowUp size={18} aria-hidden="true" />
+            <CornerDownLeft size={18} aria-hidden="true" />
           </button>
         )}
+        {!bash && <VoiceInput key={key} disabled={locked || busy} onText={(words) => setText((cur) => cur.trim() ? `${cur.trimEnd()} ${words}` : words)} />}
       </div>
-      {/* Messages run here (not handed to another app): every permission mode the CLI
-          offers, one click to switch. */}
-      {!live && <PermissionBar provider={session.provider} sessionId={session.id} />}
       <div className="composer-foot">
+        {account && <QuotaRing account={account} />}
         {list && (
           <ModelCard
             list={list}
@@ -912,7 +910,7 @@ const Composer = memo(function Composer({
             openSignal={cardOpen}
           />
         )}
-        <span className="grow" />
+        {!live && <PermissionBar provider={session.provider} sessionId={session.id} />}
         {session.context && session.context.window > 0 && (
           <ContextRing
             used={session.context.used}
@@ -922,7 +920,6 @@ const Composer = memo(function Composer({
             onCompact={canCompact ? compactNow : undefined}
           />
         )}
-        {account && <QuotaRing account={account} />}
       </div>
       {(compacting || (compacted && compacted.at > 0)) && (
         <p className="compact-note muted small" role="status">
@@ -999,6 +996,7 @@ export interface PaneProps {
   onFocus: (index: number) => void;
   onClose: (index: number) => void;
   onSwitch: (index: number, ref: PaneRef) => void;
+  onOpenBranch: (ref: PaneRef) => void;
   /** Width weight set by the splitters. */
   style?: CSSProperties;
 }
@@ -1028,6 +1026,7 @@ function PaneView({
   onFocus,
   onClose,
   onSwitch: switchAt,
+  onOpenBranch,
   style,
 }: PaneProps) {
   const { t } = useT();
@@ -1061,6 +1060,9 @@ function PaneView({
     [toComposer],
   );
   const here = sessionKey(paneRef);
+  const { meta, update } = useSessionMeta();
+  const chapters = meta[here]?.chapters;
+  const saveChapter = useCallback((key: string, name: string | null) => update(here, { chapters: { [key]: name } }), [here, update]);
   useEffect(() => setRewindTarget(undefined), [here]);
   const [pending, setPending] = useState<Pending[]>([]);
   const retries = useRef(new Map<number, () => void>());
@@ -1302,12 +1304,15 @@ function PaneView({
               onDiscard={discard}
               rewind={phoneMode() || session.status === 'running' || session.status === 'needs' || state.activeRun || pendingHere.length > 0 ? undefined : onRewind}
               onUndoRewind={phoneMode() || session.status === 'running' || session.status === 'needs' || state.activeRun || pendingHere.length > 0 ? undefined : () => setRewindTarget(null)}
+              chapters={chapters}
+              onChapter={saveChapter}
+              fork={!phone && session.provider !== 'antigravity' && session.status !== 'running' && session.status !== 'needs' && !state.activeRun && !pendingHere.length ? onRewind : undefined}
               prompt={session.status === 'needs' ? undefined : promptActions}
             />
           )}
           {rewindTarget !== undefined && <RewindDialog session={session} target={rewindTarget} messages={rewindMessages}
             onClose={() => setRewindTarget(undefined)}
-            onBranch={(id) => { setRewindTarget(undefined); onSwitch({ provider: session.provider, id }); }} />}
+            onBranch={(id) => { setRewindTarget(undefined); if (rewindTarget?.after) onOpenBranch({ provider: session.provider, id }); else onSwitch({ provider: session.provider, id }); }} />}
           {hasTranscript && showDock && session.subagents.length > 0 && (
             <SubagentDock provider={session.provider} sessionId={session.id} subs={session.subagents} />
           )}
@@ -1319,7 +1324,7 @@ function PaneView({
           )}
         </>
       ) : archive && !(state.error instanceof ApiError && state.error.status === 404) ? (
-        <Transcript state={state} live={false} changesOnly={changesOnly} />
+        <Transcript state={state} live={false} changesOnly={changesOnly} chapters={chapters} onChapter={saveChapter} />
       ) : (
         <div className="pane-missing">
           {boardReady || (archive && state.error instanceof ApiError && state.error.status === 404) ? (

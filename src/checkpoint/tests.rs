@@ -234,3 +234,48 @@ async fn crlf_worktree_bytes_are_restored_not_the_normalized_index() {
     assert!(res.failed.is_empty());
     assert_eq!(f.read("file.txt"), "before\r\n");
 }
+
+#[test]
+fn forks_after_assistant_record_without_including_later_replies() {
+    let f = Fixture::new();
+    f.put("log", r#"{"type":"assistant","uuid":"reply-one","message":{"content":[{"type":"text","text":"Hello"}]}}"#);
+    assert_eq!(
+        claude_assistant_point(fs::File::open(f.0.join("log")).unwrap(), 0).unwrap(),
+        "reply-one"
+    );
+    f.put("log", r#"{"type":"assistant","uuid":"reply-two","message":{"content":[{"type":"text","text":"Hello"},{"type":"tool_use"}]}}"#);
+    assert!(claude_assistant_point(fs::File::open(f.0.join("log")).unwrap(), 0).is_err());
+
+    let prefix = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"turn-one\"}}\n";
+    let reply =
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"Hello\"}}\n";
+    let mirror = "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"text\":\"Hello\"}]}}\n";
+    let done = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"turn_id\":\"turn-one\"}}\n";
+    let later =
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"Later\"}}\n";
+    f.put("log", &format!("{prefix}{reply}{mirror}{done}{later}"));
+    assert_eq!(
+        codex_assistant_point(
+            fs::File::open(f.0.join("log")).unwrap(),
+            prefix.len() as u64
+        )
+        .unwrap(),
+        "turn-one"
+    );
+    f.put("log", &format!("{prefix}{reply}{later}{done}"));
+    assert!(
+        codex_assistant_point(
+            fs::File::open(f.0.join("log")).unwrap(),
+            prefix.len() as u64
+        )
+        .is_err()
+    );
+    f.put("log", &format!("{prefix}{reply}"));
+    assert!(
+        codex_assistant_point(
+            fs::File::open(f.0.join("log")).unwrap(),
+            prefix.len() as u64
+        )
+        .is_err()
+    );
+}

@@ -955,6 +955,16 @@
       }
     }
   },
+  "chapter": {
+    "title": "Chapters",
+    "pin": "Pin chapter",
+    "remove": "Remove chapter",
+    "rename": "Rename chapter",
+    "fork": "Fork from here",
+    "forkUnsupported": "This response is not a supported branch point. Select a completed answer.",
+    "forkHint": "The original conversation and current files are kept. Enter the first message for the new branch; Codex supports only the end of a completed turn.",
+    "missing": "The bookmarked message could not be found."
+  },
   "rewind": {
     "here": "Rewind to here",
     "undo": "Undo a rewind",

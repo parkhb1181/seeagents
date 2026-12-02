@@ -18,6 +18,7 @@ describe('rewind', () => {
     expect(matchingCheckpoint([{ ...cp, partial: true }], target)).toBeUndefined();
     expect(matchingCheckpoint([{ ...cp, kind: 'rewind' }], target)).toBeUndefined();
     expect(matchingCheckpoint([cp], { ...target, editOnly: true })).toBeUndefined();
+    expect(matchingCheckpoint([cp], { ...target, after: true })).toBeUndefined();
   });
   it('renders an accessible message action and all preview change labels', () => {
     const button = renderToStaticMarkup(createElement(RewindAction, { onClick: () => {}, disabled: true }));

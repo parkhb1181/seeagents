@@ -6,9 +6,11 @@ import { HostSwitcher } from './Phone';
 
 afterEach(() => vi.unstubAllGlobals());
 
-it('hides dictation where no browser recognition API exists', () => {
+it('keeps a disabled microphone where no browser recognition API exists', () => {
   vi.stubGlobal('window', {});
-  expect(renderToStaticMarkup(createElement(VoiceInput, { disabled: false, onText: vi.fn() }))).toBe('');
+  const html = renderToStaticMarkup(createElement(VoiceInput, { disabled: false, onText: vi.fn() }));
+  expect(html).toContain('disabled=""');
+  expect(html).toContain('Speech recognition unavailable or denied.');
 });
 
 it('renders an accessible microphone for the prefixed browser API, disabled when the composer is locked', () => {

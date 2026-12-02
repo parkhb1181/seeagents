@@ -17,23 +17,34 @@ import {
 
 let catalogCache: Promise<PermCatalog> | null = null;
 
-/** Every permission mode each CLI offers, fetched once. Null until it arrives (or on an older server). */
-export function usePermissionModes(): PermCatalog | null {
+function useCatalog() {
   const [catalog, setCatalog] = useState<PermCatalog | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    catalogCache ??= api.getPermissionModes();
+    const request = catalogCache ??= api.getPermissionModes();
     let live = true;
-    catalogCache.then(
-      (c) => live && setCatalog(c),
+    setFailed(false);
+    request.then(
+      (c) => { if (live) setCatalog(c); },
       () => {
-        catalogCache = null;
+        if (catalogCache === request) catalogCache = null;
+        if (live) setFailed(true);
       },
     );
-    return () => {
-      live = false;
-    };
-  }, []);
-  return catalog;
+    return () => { live = false; };
+  }, [attempt]);
+  useEffect(() => {
+    if (!failed) return;
+    const retry = () => setAttempt(n => n + 1);
+    window.addEventListener('online', retry);
+    return () => window.removeEventListener('online', retry);
+  }, [failed]);
+  return { catalog, failed, retry: () => setAttempt(n => n + 1) };
+}
+
+export function usePermissionModes(): PermCatalog | null {
+  return useCatalog().catalog;
 }
 
 /**
@@ -96,7 +107,8 @@ export function PermissionPicker({
 /** The composer's permission row for one session: read, picked and applied at once. */
 export function PermissionBar({ provider, sessionId }: { provider: BoardProvider; sessionId: string }) {
   const { t } = useT();
-  const catalog = usePermissionModes();
+  const catalogState = useCatalog();
+  const [attempt, setAttempt] = useState(0);
   const [open, setOpen] = useState(false);
   const [ready, setReady] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -116,7 +128,16 @@ export function PermissionBar({ provider, sessionId }: { provider: BoardProvider
       (s) => { if (mine === seq.current) { setPicks(s.picks); setReady(true); } },
       (e: unknown) => { if (mine === seq.current) setNote({ error: true, text: t('perm.failed', { msg: e instanceof Error ? e.message : String(e) }) }); },
     );
-  }, [provider, sessionId, t]);
+    return () => { ++seq.current; };
+  }, [provider, sessionId, t, attempt]);
+
+  const loadFailed = !ready && Boolean(note?.error);
+  useEffect(() => {
+    if (!loadFailed) return;
+    const retry = () => setAttempt(n => n + 1);
+    window.addEventListener('online', retry);
+    return () => window.removeEventListener('online', retry);
+  }, [loadFailed]);
 
   useEffect(() => {
     if (!note || note.error) return;
@@ -124,7 +145,16 @@ export function PermissionBar({ provider, sessionId }: { provider: BoardProvider
     return () => clearTimeout(timer);
   }, [note]);
 
-  const axes = catalog?.[provider];
+  const axes = catalogState.catalog?.[provider];
+  if (catalogState.failed || loadFailed) {
+    return <div className="perm-compact">
+      <span className="small" role="status">{note?.text ?? t('perm.title')}</span>
+      <button type="button" className="link-btn small" onClick={() => {
+        if (catalogState.failed) catalogState.retry();
+        if (loadFailed) setAttempt(n => n + 1);
+      }}>{t('common.retry')}</button>
+    </div>;
+  }
   if (!axes || axes.length === 0) return null;
 
   const pick = (axis: string, option: string) => {

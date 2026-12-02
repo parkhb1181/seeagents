@@ -807,6 +807,8 @@ fn same_choice(a: &[String], b: &[String]) -> bool {
     let core = |v: &[String]| {
         v.iter()
             .filter(|x| !x.starts_with("--add-dir=") && !x.starts_with(perm::CLAUDE_MODE_ARG))
+            // Where a rewind branched only matters to the first start.
+            .filter(|x| !x.starts_with("--resume-session-at="))
             .cloned()
             .collect::<Vec<_>>()
     };
@@ -985,6 +987,11 @@ async fn spawn(
     prompt: &str,
     args: Vec<String>,
 ) -> Result<Option<Owned>, String> {
+    let checkpoint = if cli == Cli::Agy && resume.is_none() {
+        Some(crate::checkpoint::begin(cwd, prompt).await)
+    } else {
+        None
+    };
     let provider = cli.provider();
     let mut cmd = crate::platform::cli_command(bin);
     // `vars_os`: one variable that is not UTF-8 must not stop the start.
@@ -1141,6 +1148,7 @@ async fn spawn(
         cwd: cwd.map(|d| d.display().to_string()),
         watched: known,
         unnamed,
+        checkpoint,
         asks: HashMap::new(),
         in_turn,
         auth_stopped: false,
@@ -1289,6 +1297,7 @@ struct Reader {
     watched: Option<String>,
     /// A new Antigravity conversation, held until it names itself.
     unnamed: Option<Owned>,
+    checkpoint: Option<crate::checkpoint::Pending>,
     /// Claude control request id → approval id, while it waits.
     asks: HashMap<String, String>,
     in_turn: Arc<Turns>,
@@ -1319,6 +1328,9 @@ impl Reader {
             && let Some(run) = self.unnamed.take()
         {
             register(&mut *OWNED.lock().await, cli, &id, run);
+            if let Some(checkpoint) = self.checkpoint.take() {
+                checkpoint.finish(provider, &id).await;
+            }
             self.watched = Some(id);
         }
         let Some(id) = self.watched.clone() else {

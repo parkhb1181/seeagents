@@ -1,3 +1,4 @@
+import type { CheckpointListing, CheckpointPreview, RewindInput, RewindResult } from './lib/checkpoints';
 import type { PermCatalog, PermPicks, PermState } from './lib/perm';
 import type {
   UsageRow,
@@ -304,6 +305,12 @@ export const api = {
   /** Summarise (compact) a session this app runs, now. */
   compactSession: (provider: BoardProvider, id: string) =>
     post<{ ok: boolean }>(`/api/sessions/${enc(provider)}/${enc(id)}/compact`, {}),
+  getCheckpoints: (provider: BoardProvider, id: string, cwd?: string | null) =>
+    request<CheckpointListing>(`/api/sessions/${enc(provider)}/${enc(id)}/checkpoints?cwd=${enc(cwd ?? '')}`),
+  previewCheckpoint: (provider: BoardProvider, id: string, n: number, cwd?: string | null) =>
+    post<CheckpointPreview>(`/api/sessions/${enc(provider)}/${enc(id)}/checkpoints/preview`, { n, cwd }),
+  rewindSession: (provider: BoardProvider, id: string, input: RewindInput) =>
+    post<RewindResult>(`/api/sessions/${enc(provider)}/${enc(id)}/rewind`, input),
   stopRun: (provider: BoardProvider, sessionId: string) =>
     post<{ ok: boolean; stopped: boolean }>('/api/sessions/stop', { provider, session_id: sessionId }),
   newSession: (payload: { provider: BoardProvider; cwd?: string | null; prompt: string; model?: string; effort?: string; fast?: string; worktree?: string; permission?: PermPicks }) =>

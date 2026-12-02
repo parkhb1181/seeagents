@@ -2036,6 +2036,7 @@ pub fn session_events_json(
     session_id: &str,
     before: Option<u64>,
     limit: usize,
+    verify: bool,
 ) -> Option<(String, std::sync::Arc<Vec<u8>>)> {
     let pages = event_pages();
     let settings = crate::settings::current();
@@ -2055,7 +2056,8 @@ pub fn session_events_json(
         limit,
         redacted,
     );
-    if let Some((l, m, etag, body)) = pages.lock().ok().and_then(|p| p.get(&key).cloned())
+    if !verify
+        && let Some((l, m, etag, body)) = pages.lock().ok().and_then(|p| p.get(&key).cloned())
         && l == len
         && m == modified
     {

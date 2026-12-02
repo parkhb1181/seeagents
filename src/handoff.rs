@@ -515,6 +515,10 @@ mod tests {
             tool: String::new(),
             tool_use_id: String::new(),
             truncated: false,
+            message_id: None,
+            step_index: None,
+            turn_id: None,
+            body_hash: None,
         }
     }
 

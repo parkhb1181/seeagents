@@ -8,11 +8,17 @@ import type { Approval, ChatEvent } from '../types';
 /** What `GET /api/sessions/{provider}/{id}/live` sends on every change. */
 export interface LiveSnapshot {
   version: number;
+  generation?: string;
+  turn_id?: string;
+  message_id?: string;
+  end_reason?: 'completed' | 'interrupted';
+  cut?: boolean;
   running: boolean;
   user: { text: string; at: number } | null;
   /** The reply message streaming now (or the last one, with `done`). */
   text: string;
   done: boolean;
+  awaiting_record?: boolean;
   /** Counts reply messages: a new one replaces `text`. */
   segment: number;
   /** Approvals and questions the session waits on (owned sessions). */
@@ -23,9 +29,19 @@ export interface LiveSnapshot {
   compacted?: { at: number; auto: boolean; before: number | null; after: number | null } | null;
 }
 
+export function isLiveSnapshot(value: unknown): value is LiveSnapshot {
+  if (!value || typeof value !== 'object') return false;
+  const s = value as Partial<LiveSnapshot>;
+  return Number.isSafeInteger(s.version) && Number.isSafeInteger(s.segment) &&
+    typeof s.text === 'string' && typeof s.running === 'boolean' && typeof s.done === 'boolean';
+}
+
+export const segmentKey = (s: LiveSnapshot) => `${s.generation ?? ''}:${s.segment}`;
+
 export type PendingState = 'sending' | 'sent' | 'failed';
 
 type EventCursor = Pick<ChatEvent, 'offset' | 'index'>;
+const sentFrom = new Lru<string, { at: number; cursor: EventCursor }>(64);
 const newestPages = new Lru<string, { cursor: EventCursor; events: WeakRef<ChatEvent[]> }>(64);
 
 /** Remember only newest reads. An earlier-page read cannot acknowledge a send. */
@@ -35,8 +51,25 @@ export function observeNewestPage(key: string, events: ChatEvent[]) {
   newestPages.set(key, { cursor, events: new WeakRef(events) });
 }
 
+/** Capture file positions once, before later pages or queued prompts move the tail. */
+export function replyBoundary(session: string, snap: LiveSnapshot) {
+  const events = newestPages.get(session)?.events.deref() ?? [];
+  let user: ChatEvent | undefined;
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i].kind === 'user') { user = events[i]; break; }
+  }
+  const last = events.at(-1);
+  const key = (e: EventCursor) => `${e.offset}:${e.index}`;
+  const sent = sentFrom.get(session);
+  const cursor = sent && snap.user && Math.abs(snap.user.at - sent.at) < PENDING_TTL_MS ? sent.cursor : undefined;
+  const prompt = user && (!cursor || after(user, cursor)) && (!snap.user || sameMessage(user.text, snap.user.text))
+    ? key(user) : undefined;
+  return { prompt, sentAfter: cursor && key(cursor), tail: !snap.done && last ? key(last) : undefined, exclusive: !snap.text };
+}
+
 export function forgetNewestPages() {
   newestPages.clear();
+  sentFrom.clear();
 }
 
 function after(event: EventCursor, cursor: EventCursor): boolean {
@@ -145,6 +178,7 @@ function maskedRest(parts: string[], typed: string, start: number, sharedBefore:
 /** Capture the newest event before sending, independently of older pages in the pane. */
 export function addPending(list: Pending[], p: Pending, _userTexts: string[]): Pending[] {
   const cursor = newestPages.get(p.key)?.cursor;
+  if (cursor) sentFrom.set(p.key, { at: p.at, cursor });
   return [...list, { ...p, cursor }];
 }
 
@@ -196,64 +230,72 @@ export function reconcilePending(list: Pending[], key: string, _userTexts: strin
   return changed ? out : list;
 }
 
-/**
- * The part of a reply both copies share: the transcript masks paths and secrets
- * (the live text does not), so compare only what comes before the first path or
- * masked spot, at least a few words.
- */
-function comparable(text: string): string {
-  // Normalize only enough words to obtain the prefix, not the whole growing reply.
-  let n = '';
-  for (const match of text.matchAll(/\S+/g)) {
-    n += (n ? ' ' : '') + match[0].slice(0, PREFIX - n.length);
-    if (n.length >= PREFIX) break;
-  }
-  n = n.slice(0, PREFIX);
-  const cut = n.search(/[/\\⁣]|\[REDACTED\]/);
-  return (cut >= 0 ? n.slice(0, cut) : n).trim();
+type ReplyBlock = { kind: string; key?: string; text?: string; message_id?: string; step_index?: number; turn_id?: string; truncated?: boolean };
+interface MatchOptions {
+  since?: number;
+  previous?: string;
+  message_id?: string;
+  turn_id?: string;
+  until?: number;
 }
 
-/**
- * Whether the transcript already shows the live reply: one of the assistant messages
- * after the last user message starts like it. `pendingHere`: a sent message the
- * transcript lacks still, so its assistant messages are all older.
- *
- * `since`: how many transcript blocks there were when this reply message began.
- * Only a message that appeared after that point can be this one. Negative: the
- * start is unknown (the reply had ended before it was first seen), so any
- * reply after the prompt will do. `previous`: the reply message before this one; a
- * message that starts like it (written to the transcript late) is that one.
- */
-export function caughtUp(
-  liveText: string,
-  blocks: { kind: string; text?: string }[],
-  pendingHere: boolean,
-  { since = -1, previous = '' }: { since?: number; previous?: string } = {},
-): boolean {
-  if (pendingHere) return false;
-  if (!/\S/.test(liveText)) return true;
-  const want = comparable(liveText);
-  const before = comparable(previous);
-  let start = blocks.length;
+/** Some older transcripts mark a hidden path with invisible separators. Only
+ * that part of a single path word may differ; compare all surrounding prose. */
+function coversMaskedPath(have: string, want: string): boolean {
+  if (!have.includes('\u2063') && !have.includes(MASK)) return false;
+  const words = have.split(' ');
+  const live = want.split(' ');
+  if (words.length < live.length) return false;
+  return live.every((word, i) => {
+    const saved = words[i];
+    if (saved === word) return true;
+    const mask = /\u2063[^\u2063]+\u2063|\[REDACTED\]/.exec(saved);
+    if (!mask || (mask[0] !== MASK && !/[/\\]/.test(word))) return false;
+    const prefix = saved.slice(0, mask.index);
+    const suffix = saved.slice(mask.index + mask[0].length);
+    return word.length > prefix.length + suffix.length && word.startsWith(prefix) && word.endsWith(suffix);
+  });
+}
+
+/** Find the actual file record that covers the entire observed reply. Live and
+ * transcript text both come from the server under the same redaction setting. */
+export function replyRecord(
+  liveText: string, blocks: ReplyBlock[], pendingHere: boolean,
+  { since = -1, previous, message_id, turn_id, until = blocks.length }: MatchOptions = {},
+): ReplyBlock | undefined {
+  if (!liveText.trim()) return;
+  let start = Math.min(until, blocks.length);
   while (start > 0 && blocks[start - 1].kind !== 'user') start--;
-  let previousSeen = false;
-  for (let i = start; i < blocks.length; i++) {
-    const b = blocks[i];
-    if (i < since || b.kind !== 'say') continue;
-    const text = b.text ?? '';
-    const prefix = comparable(text);
-    const looksPrevious = before.length >= 6 && prefix.startsWith(before);
-    // A late copy of the previous reply can share the entire comparable prefix.
-    // Consume only a late arrival, not a block already present at segment start.
-    if (looksPrevious && !previousSeen) {
-      previousSeen = true;
-      const raw = normalize(text);
-      if (!raw.startsWith(normalize(liveText)) || raw.startsWith(normalize(previous))) continue;
+  const want = normalize(liveText);
+  let skipPrevious = normalize(previous ?? '');
+  for (let i = start; i < until; i++) {
+    const block = blocks[i];
+    if (block.kind !== 'say' || block.truncated) continue;
+    if (turn_id && block.turn_id && turn_id !== block.turn_id) continue;
+    // Antigravity's ACP messageId and JSONL step_index are independent.
+    const fileId = message_id?.startsWith('step:') && block.step_index !== undefined
+      ? `step:${block.step_index}` : block.message_id;
+    if (message_id && fileId && message_id !== fileId) continue;
+    const identified = Boolean(message_id && message_id === fileId);
+    if (pendingHere && !identified) continue;
+    const have = normalize(block.text ?? '');
+    if (!identified && i < since) {
+      if (have === skipPrevious) skipPrevious = '';
+      continue;
     }
-    if (want.length >= 6 && !prefix.startsWith(want)) continue;
-    return true;
+    if (!identified && skipPrevious && have === skipPrevious) {
+      skipPrevious = '';
+      continue;
+    }
+    if (have === want || have.startsWith(want) && (identified || want.length >= 6 || since >= 0)) return block;
+    // A provider's completed item may rewrite its wording. A shorter copy can
+    // still be a partial file write, even with the right id.
+    if (identified && have.length >= want.length || coversMaskedPath(have, want)) return block;
   }
-  return false;
+}
+
+export function caughtUp(liveText: string, blocks: ReplyBlock[], pending: boolean, options?: MatchOptions): boolean {
+  return Boolean(replyRecord(liveText, blocks, pending, options));
 }
 
 /**
@@ -332,16 +374,21 @@ export function extendStable(previous: { text: string; done: string[]; tail: str
 }
 
 /** Read complete SSE frames without losing a CRLF split between network chunks. */
-export function sseFrames(buffer: string): { data: string[]; rest: string } {
+export function sseFrames(buffer: string): { data: string[]; ids: string[]; rest: string } {
   const data: string[] = [];
+  const ids: string[] = [];
   let match: RegExpExecArray | null;
   const separator = /\r?\n\r?\n/g;
   let start = 0;
   while ((match = separator.exec(buffer))) {
-    const value = buffer.slice(start, match.index).split(/\r?\n/)
+    const lines = buffer.slice(start, match.index).split(/\r?\n/);
+    const value = lines
       .filter(line => line.startsWith('data:')).map(line => line.slice(5).replace(/^ /, '')).join('\n');
-    if (value) data.push(value);
+    if (value) {
+      data.push(value);
+      ids.push(lines.find(line => line.startsWith('id:'))?.slice(3).trim() ?? '');
+    }
     start = separator.lastIndex;
   }
-  return { data, rest: buffer.slice(start) };
+  return { data, ids, rest: buffer.slice(start) };
 }

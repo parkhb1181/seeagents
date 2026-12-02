@@ -20,7 +20,7 @@ export type DelegatedBlock = { kind: 'delegated'; key: string; count: number };
 
 export type Block =
   | { kind: 'user'; key: string; text: string; at?: string; editOnly?: boolean }
-  | { kind: 'say'; key: string; text: string; at?: string }
+  | { kind: 'say'; key: string; text: string; at?: string; message_id?: string; step_index?: number; turn_id?: string; truncated?: boolean; body_hash?: string }
   | { kind: 'error' | 'tool'; key: string; text: string }
   | CommandsBlock
   | FilesBlock
@@ -33,7 +33,7 @@ export function sameBlock(a: Block, b: Block): boolean {
   if (a === b) return true;
   if (a.kind !== b.kind || a.key !== b.key) return false;
   if (a.kind === 'user' && b.kind === 'user') return a.text === b.text && a.at === b.at && a.editOnly === b.editOnly;
-  if (a.kind === 'say' && b.kind === 'say') return a.text === b.text && a.at === b.at;
+  if (a.kind === 'say' && b.kind === 'say') return a.text === b.text && a.at === b.at && a.message_id === b.message_id && a.step_index === b.step_index && a.turn_id === b.turn_id && a.truncated === b.truncated && a.body_hash === b.body_hash;
   if ((a.kind === 'error' || a.kind === 'tool') && b.kind === a.kind) return a.text === b.text;
   if (a.kind === 'delegated' && b.kind === 'delegated') return a.count === b.count;
   if (a.kind === 'commands' && b.kind === 'commands') return a.items.length === b.items.length &&
@@ -164,7 +164,7 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
         const editOnly = e.truncated || /\[REDACTED\]|\[가림\]/.test(e.text);
         blocks.push({ kind: 'user', ...message, editOnly });
       } else {
-        blocks.push({ kind: 'say', ...message });
+        blocks.push({ kind: 'say', ...message, message_id: e.message_id, step_index: e.step_index, turn_id: e.turn_id, truncated: e.truncated, body_hash: e.body_hash });
       }
     } else if (e.kind === 'tool') {
       // Non-shell tool calls are visible too; their results are not always recorded.

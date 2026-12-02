@@ -49,3 +49,38 @@ it('offers earlier pages when loaded events contain no file changes', () => {
   expect(html).toContain('tx-earlier');
   expect(html).toContain('No file changes in the loaded history');
 });
+
+it('keeps the status row across disconnect and recovery and renders the confirmed final answer once', async () => {
+  const { createLiveStore } = await import('../lib/useLive');
+  const { I18nContext, translate } = await import('../i18n');
+  const feed = createLiveStore('fake');
+  feed.set({ generation: 'test', version: 4, segment: 1, text: '최종 문장', user: null, done: true, running: false });
+  const events = [{ offset: 42, index: 0, kind: 'assistant', text: '최종 문장', file: '', failed: false, timestamp: '' }];
+  const render = () => renderToStaticMarkup(<I18nContext.Provider value={{ lang: 'ko', t: (key, args) => translate('ko', key, args) }}>
+    <Transcript state={{ ...state, events }} feed={feed} live={false} changesOnly={false} />
+  </I18nContext.Provider>);
+  const now = vi.spyOn(Date, 'now');
+  try {
+    now.mockReturnValue(1000);
+    feed.setConnection('disconnected');
+    expect(render()).toContain('연결 끊김 · 다시 연결 중…');
+    expect(render()).not.toContain('>다시 연결</button>');
+    now.mockReturnValue(11_001);
+    const prolonged = render();
+    expect(prolonged).toContain('>다시 연결</button>');
+    expect(prolonged).toContain('>기록 다시 불러오기</button>');
+  } finally {
+    now.mockRestore();
+  }
+  feed.setConnection('auth');
+  const expired = render();
+  expect(expired).toContain('다시 인증');
+  expect(expired).toContain('>다시 연결</button>');
+  expect(expired).toContain('>기록 다시 불러오기</button>');
+  feed.setConnection('receiving');
+  const restored = render();
+  expect(restored).toContain('class="tx-connection"');
+  expect(restored).not.toContain('다시 연결');
+  expect(restored).toContain('data-message-key="42:0"');
+  expect(restored).not.toContain('class="md tx-stream');
+});

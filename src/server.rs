@@ -3215,6 +3215,12 @@ async fn get_subagent_events(
 
 #[derive(Deserialize, Default)]
 struct EventsQuery {
+    #[serde(default)]
+    verify: bool,
+    offset: Option<u64>,
+    index: Option<usize>,
+    start: Option<usize>,
+    hash: Option<String>,
     /// `next_before` of the page below; omit for the newest page.
     before: Option<u64>,
     /// 1..=400 (default 400).
@@ -3513,7 +3519,12 @@ async fn get_session_live(
             if board::redact::is_enabled() {
                 redact_live_text(&mut snap);
             }
-            let event = Event::default().json_data(&snap).unwrap_or_default();
+            // Always send the current full state, even if Last-Event-ID matches:
+            // the previous connection may have ended inside its final frame.
+            let event = Event::default()
+                .id(format!("{}:{}", snap.generation, snap.version))
+                .json_data(&snap)
+                .unwrap_or_default();
             Some((
                 Ok::<_, std::convert::Infallible>(event),
                 (rx, closing, false),
@@ -3558,10 +3569,36 @@ async fn get_session_events(
     headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
     let provider = provider.to_ascii_lowercase();
+    if let Some(offset) = q.offset {
+        let (Some(index), Some(start), Some(hash)) = (q.index, q.start, q.hash) else {
+            return error_json(
+                StatusCode::BAD_REQUEST,
+                "bad_cursor",
+                "Invalid message cursor.",
+            );
+        };
+        let chunk = tokio::task::spawn_blocking(move || {
+            let path = board::transcript_path(&provider, &id)?;
+            board::transcript::reply_chunk(&path, offset, index, &hash, start)
+        })
+        .await;
+        return match chunk {
+            Ok(Some(body)) => (
+                [(axum::http::header::CACHE_CONTROL, "no-store")],
+                Json(body),
+            )
+                .into_response(),
+            _ => error_json(
+                StatusCode::NOT_FOUND,
+                "record_changed",
+                "Message unavailable.",
+            ),
+        };
+    }
     let limit = q.limit.unwrap_or(400);
     let before = q.before;
     let result = tokio::task::spawn_blocking(move || {
-        board::session_events_json(&provider, &id, before, limit)
+        board::session_events_json(&provider, &id, before, limit, q.verify)
     })
     .await;
     match result {
@@ -3840,13 +3877,17 @@ mod tests {
                 .unwrap()
                 .starts_with("text/event-stream")
         );
-        let mut read = String::new();
-        let mut next_frame = async || -> Value {
+        async fn snapshot(resp: &mut reqwest::Response, read: &mut String) -> (String, Value) {
             loop {
                 if let Some(end) = read.find("\n\n") {
                     let frame: String = read.drain(..end + 2).collect();
                     if let Some(data) = frame.lines().find_map(|l| l.strip_prefix("data:")) {
-                        return serde_json::from_str(data.trim()).unwrap();
+                        let id = frame
+                            .lines()
+                            .find_map(|l| l.strip_prefix("id:"))
+                            .unwrap()
+                            .trim();
+                        return (id.to_owned(), serde_json::from_str(data.trim()).unwrap());
                     }
                     continue;
                 }
@@ -3857,9 +3898,10 @@ mod tests {
                     .unwrap();
                 read.push_str(&String::from_utf8_lossy(&chunk));
             }
-        };
+        }
+        let mut read = String::new();
         // The current (empty) snapshot comes at once, then each change.
-        let first = next_frame().await;
+        let (_, first) = snapshot(&mut resp, &mut read).await;
         assert_eq!(first["text"], "");
         live::sent(ProviderKind::Claude, id, "hi");
         live::apply(
@@ -3870,10 +3912,47 @@ mod tests {
                 text: "hello\n".into(),
             },
         );
-        let next = next_frame().await;
+        let (cursor, next) = snapshot(&mut resp, &mut read).await;
         assert_eq!(next["user"]["text"], "hi");
         assert_eq!(next["text"], "hello\n");
         assert_eq!(next["running"], true);
+        assert_eq!(
+            cursor,
+            format!(
+                "{}:{}",
+                next["generation"].as_str().unwrap(),
+                next["version"]
+            )
+        );
+        drop(resp);
+        live::apply(
+            ProviderKind::Claude,
+            id,
+            live::Ev::Append {
+                seg: None,
+                text: "the final sentence".into(),
+            },
+        );
+        live::apply(ProviderKind::Claude, id, live::Ev::End);
+        let mut resp = authed(&server)
+            .get(&path)
+            .header("Last-Event-ID", cursor)
+            .send()
+            .await
+            .unwrap();
+        let (cursor, done) = snapshot(&mut resp, &mut String::new()).await;
+        assert_eq!(done["text"], "hello\nthe final sentence");
+        assert_eq!(done["done"], true);
+        assert_eq!(done["end_reason"], "completed");
+        assert_eq!(done["generation"], next["generation"]);
+        assert_eq!(
+            cursor,
+            format!(
+                "{}:{}",
+                done["generation"].as_str().unwrap(),
+                done["version"]
+            )
+        );
         // An open feed does not hold up shutdown.
         let drain_feed = async { while resp.chunk().await.unwrap().is_some() {} };
         // Measure the feed independently of unrelated fake processes in this test binary.

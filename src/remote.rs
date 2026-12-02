@@ -1208,7 +1208,7 @@ impl Remote {
             if self.board_cwd(provider, id).is_none() {
                 return (404, json!({ "error": "session_not_on_board" }));
             }
-            crate::phone_live::watch(
+            let frame = crate::phone_live::watch(
                 self.events.clone(),
                 device,
                 kind,
@@ -1218,7 +1218,7 @@ impl Remote {
             );
             return (
                 200,
-                json!({ "ok": true, "ttl": crate::phone_live::TTL.as_secs() }),
+                json!({ "ok": true, "ttl": crate::phone_live::TTL.as_secs(), "frame": frame }),
             );
         }
         if method == "POST" && route == "/api/phone/approve" {

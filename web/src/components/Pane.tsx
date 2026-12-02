@@ -9,13 +9,13 @@ import { TerminalDrawer } from './TerminalDrawer';
 import { LimitBanner } from './LimitBanner';
 import { useT } from '../i18n';
 import { folderOf, sessionKey } from '../lib/status';
-import { useSessionMeta } from '../state/app';
+import { useSettings, useSessionMeta } from '../state/app';
 import type { BoardSession, QuotaWindow, PaneRef } from '../types';
 import { SubagentDock } from './Subagents';
 import { Transcript } from './Transcript';
 import { useSessionEvents } from './sessionEvents';
 import { addPending, reconcilePending, type Pending } from '../lib/live';
-import { useDocumentVisible, useFollowLive, useLiveSelect, useLinger, useLiveStore } from '../lib/useLive';
+import { useDocumentVisible, useFollowLive, useLiveSelect, useLiveStore } from '../lib/useLive';
 import { shallowEqualProps } from '../lib/share';
 import { Skeleton, StateCard } from './ui';
 import { phoneHasTranscript } from '../lib/pane';
@@ -112,7 +112,7 @@ export interface PaneProps {
 export const Pane = memo(PaneView, (a, b) => shallowEqualProps(a as unknown as Record<string, unknown>, b as unknown as Record<string, unknown>, ['style']));
 
 /** A session followed live this long after it stops (its last frames, the transcript catching up). */
-const FEED_LINGER_MS = 20_000;
+
 
 // A layout change can remount a session in a different split while a request is in flight.
 const paneLocations = new WeakMap<PaneProps['onSwitch'], Map<string, { index: number; openBranch: PaneProps['onOpenBranch'] }>>();
@@ -185,18 +185,23 @@ function PaneView({
   }, [here, switchAt, onOpenBranch]);
   // Owned sessions stream their reply; a message just sent from here may start one.
   // The feed is a store: each frame re-renders only what reads it (the reply), not the pane.
-  // No connection for a session that is neither owned nor streaming, nor while the window is hidden.
   const visible = useDocumentVisible();
-  const feed = useLiveStore();
+  const { settings, redactApplied } = useSettings();
+  const feed = useLiveStore(here, redactApplied ?? settings.privacy.redactSecrets);
   const liveRunning = useLiveSelect(feed, selRunning);
-  const wantFeed = useLinger(Boolean(session) && (Boolean(session?.managed) || pendingHere.length > 0), FEED_LINGER_MS);
-  useFollowLive(feed, paneRef.provider, paneRef.id, wantFeed && visible && (!phoneMode() || focused));
+  // Pane is keyed by session. Once followed, reopen it on return even if
+  // the turn finished while the tab was hidden.
+  const followed = useRef(false);
+  if (session?.managed || pendingHere.length > 0) followed.current = true;
   const phone = phoneMode();
   const hasTranscript = !phone || phoneHasTranscript(paneRef.provider);
   // The phone keeps its layout locally. Opening a past session there does not add
   // it to the desktop board, but its paged transcript is still available by id.
-  const archive = phone && hasTranscript && !session;
-  const state = useSessionEvents(paneRef, focused, hasTranscript && (Boolean(session) || archive), session?.status === 'running' || liveRunning, archive);
+  const recovering = followed.current && !session;
+  const archive = (phone || recovering) && hasTranscript && !session;
+  const state = useSessionEvents(paneRef, focused, hasTranscript && (Boolean(session) || archive), session?.status === 'running' || liveRunning, archive && !recovering);
+  const reconnect = useFollowLive(feed, paneRef.provider, paneRef.id,
+    followed.current && visible && (!phone || focused && Boolean(session)), state.refresh);
   const rewindMessages = useMemo(() => state.events.filter((e) => e.kind === 'user').map((e) => ({ offset: e.offset, text: e.text, at: e.timestamp })), [state.events]);
   const userTexts = useMemo(() => state.events.filter((e) => e.kind === 'user').map((e) => e.text), [state.events]);
   const userTextsRef = useRef(userTexts);
@@ -282,6 +287,7 @@ function PaneView({
               changesOnly={changesOnly}
               pending={pendingHere}
               feed={feed}
+              reconnect={reconnect}
               onRetry={retry}
               onDiscard={discard}
               rewind={phoneMode() || session.status === 'running' || session.status === 'needs' || state.activeRun || pendingHere.length > 0 ? undefined : onRewind}
@@ -303,8 +309,8 @@ function PaneView({
             <TerminalDrawer pane={paneRef} onCollapse={() => setTerminal(false)} />
           )}
         </>
-      ) : archive && !(state.error instanceof ApiError && state.error.status === 404) ? (
-        <Transcript state={state} live={false} changesOnly={changesOnly} chapters={chapters} onChapter={saveChapter} />
+      ) : archive && (recovering || !(state.error instanceof ApiError && state.error.status === 404)) ? (
+        <Transcript state={state} feed={feed} reconnect={reconnect} live={false} changesOnly={changesOnly} chapters={chapters} onChapter={saveChapter} />
       ) : (
         <div className="pane-missing">
           {boardReady || (archive && state.error instanceof ApiError && state.error.status === 404) ? (

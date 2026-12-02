@@ -156,6 +156,15 @@ pub struct ChatEvent {
     pub tool_use_id: String,
     /// The text was cut at 65,536 characters (it then ends with `…`).
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    /// Digest of a clipped assistant message after applying the current privacy setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_hash: Option<String>,
 }
 
 impl ChatEvent {
@@ -231,6 +240,7 @@ fn display(value: &Value) -> String {
 }
 
 struct Emitter {
+    full_assistant: bool,
     offset: u64,
     timestamp: String,
     /// Tool whose call is being emitted (empty outside `tool`).
@@ -263,7 +273,9 @@ impl Emitter {
         if safe.trim().is_empty() {
             return;
         }
-        let truncated = safe.chars().count() > MAX_EVENT_CHARS;
+        let truncated = !(self.full_assistant && kind == "assistant")
+            && safe.chars().nth(MAX_EVENT_CHARS).is_some();
+        let body_hash = (truncated && kind == "assistant").then(|| body_hash(&safe));
         if truncated {
             safe = safe.chars().take(MAX_EVENT_CHARS).collect();
             safe.push_str(TRUNCATED_NOTE);
@@ -282,6 +294,10 @@ impl Emitter {
                 String::new()
             },
             tool_use_id: self.tool_use_id.clone(),
+            message_id: None,
+            step_index: None,
+            turn_id: None,
+            body_hash,
             truncated,
         });
     }
@@ -387,10 +403,111 @@ impl Emitter {
 
 /// Turn parsed records into redacted conversation events.
 pub fn json_events(items: &[(u64, Value)]) -> Vec<ChatEvent> {
+    parse_events(items, false)
+}
+
+fn body_hash(safe: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(safe.as_bytes()))
+}
+
+/// Read one bounded chunk of the same redacted record previously returned by /events.
+pub fn reply_chunk(
+    path: &Path,
+    offset: u64,
+    index: usize,
+    hash: &str,
+    start: usize,
+) -> Option<Value> {
+    use std::sync::{Arc, Mutex};
+    // Redacting a multi-megabyte record on every 64 KiB phone request would
+    // make reading the whole reply quadratic. Retain at most one verified body.
+    #[derive(PartialEq)]
+    struct Key {
+        path: std::path::PathBuf,
+        identity: Option<(u64, u64)>,
+        len: u64,
+        modified: Option<std::time::SystemTime>,
+        offset: u64,
+        index: usize,
+        hash: String,
+        redacted: bool,
+    }
+    static LAST: Mutex<Option<(Key, Arc<String>)>> = Mutex::new(None);
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    let key = Key {
+        path: path.to_owned(),
+        identity: super::tokens::file_identity(&meta),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        offset,
+        index,
+        hash: hash.to_owned(),
+        redacted: super::redact::is_enabled(),
+    };
+    let saved = LAST
+        .lock()
+        .ok()?
+        .as_ref()
+        .filter(|(k, _)| *k == key)
+        .map(|(_, text)| Arc::clone(text));
+    let text = match saved {
+        Some(text) => text,
+        None => {
+            let text = Arc::new(read_reply(file, offset, index, hash)?);
+            if super::redact::is_enabled() != key.redacted {
+                return None;
+            }
+            *LAST.lock().ok()? = Some((key, Arc::clone(&text)));
+            text
+        }
+    };
+    let rest = text.get(start..)?;
+    let mut end = rest.len().min(64 * 1024);
+    while !rest.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(
+        serde_json::json!({"text": &rest[..end], "next": (end < rest.len()).then_some(start + end)}),
+    )
+}
+
+fn read_reply(mut file: File, offset: u64, index: usize, hash: &str) -> Option<String> {
+    use std::io::{BufRead, BufReader};
+    file.seek(SeekFrom::Start(offset.saturating_sub(1))).ok()?;
+    let mut reader = BufReader::new(file);
+    if offset > 0 {
+        if reader.fill_buf().ok()?.first() != Some(&b'\n') {
+            return None;
+        }
+        reader.consume(1);
+    }
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_RECORD_BYTES as u64)
+        .read_until(b'\n', &mut bytes)
+        .ok()?;
+    if bytes.last() != Some(&b'\n') {
+        return None;
+    }
+    let record = serde_json::from_slice(&bytes).ok()?;
+    let event = parse_events(&[(offset, record)], true)
+        .into_iter()
+        .nth(index)?;
+    if event.kind != "assistant" || body_hash(&event.text) != hash {
+        return None;
+    }
+    Some(event.text)
+}
+
+fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> {
     let mut events: Vec<ChatEvent> = Vec::new();
+    let mut turn_id = None;
     let mut previous_mirror: Option<(&str, String)> = None;
     for (offset, record) in items {
         let mut emit = Emitter {
+            full_assistant,
             offset: *offset,
             timestamp: record
                 .get("timestamp")
@@ -407,6 +524,12 @@ pub fn json_events(items: &[(u64, Value)]) -> Vec<ChatEvent> {
         // Antigravity steps carry `step_index` and an uppercase `type`; Claude and
         // Codex records never have that field.
         let antigravity = record.get("step_index").is_some();
+        if record_type == "turn_context" {
+            turn_id = record
+                .pointer("/payload/turn_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
         match (record_type, payload) {
             _ if antigravity => antigravity_record(&mut emit, record_type, record),
             ("response_item", Some(payload)) => {
@@ -479,15 +602,26 @@ pub fn json_events(items: &[(u64, Value)]) -> Vec<ChatEvent> {
                     continue;
                 };
                 match message.get("content") {
-                    Some(Value::String(text)) => emit.add(role, text, "", false),
+                    Some(Value::String(text)) => {
+                        emit.add(role, text, "", false);
+                        if let Some(event) = emit.out.first_mut() {
+                            event.message_id = message["id"].as_str().map(|m| format!("{m}:0"));
+                        }
+                    }
                     Some(Value::Array(blocks)) => {
-                        for block in blocks {
+                        for (block_index, block) in blocks.iter().enumerate() {
                             emit.tool_use_id.clear();
                             match block.get("type").and_then(Value::as_str) {
                                 Some("text") => {
                                     let text =
                                         block.get("text").and_then(Value::as_str).unwrap_or("");
+                                    let before = emit.out.len();
                                     emit.add(role, text, "", false);
+                                    if let Some(event) = emit.out.get_mut(before) {
+                                        event.message_id = message["id"]
+                                            .as_str()
+                                            .map(|m| format!("{m}:{block_index}"));
+                                    }
                                 }
                                 Some("tool_use") => {
                                     emit.tool_use_id = block
@@ -544,12 +678,37 @@ pub fn json_events(items: &[(u64, Value)]) -> Vec<ChatEvent> {
             _ => false,
         };
         let has_output = !emit.out.is_empty();
-        for event in emit.out {
+        for mut event in emit.out {
+            if event.kind == "assistant" {
+                if antigravity {
+                    event.step_index = record["step_index"].as_u64();
+                    event.message_id = record["messageId"]
+                        .as_str()
+                        .or(record["message_id"].as_str())
+                        .map(str::to_owned);
+                } else if let Some(p) = payload {
+                    event.message_id = p["id"]
+                        .as_str()
+                        .or(p["item_id"].as_str())
+                        .map(str::to_owned);
+                    event.turn_id = p["turn_id"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| turn_id.clone());
+                }
+            }
             if duplicate
                 && events.last().is_some_and(|previous| {
                     previous.kind == event.kind && previous.text == event.text
                 })
             {
+                let previous = events.last_mut().unwrap();
+                if previous.message_id.is_none() {
+                    previous.message_id = event.message_id;
+                }
+                if previous.turn_id.is_none() {
+                    previous.turn_id = event.turn_id;
+                }
                 continue;
             }
             events.push(event);
@@ -723,6 +882,10 @@ pub fn plain_events(data: &[u8], start: u64) -> Vec<ChatEvent> {
             tool: String::new(),
             tool_use_id: String::new(),
             truncated: false,
+            message_id: None,
+            step_index: None,
+            turn_id: None,
+            body_hash: None,
         });
     }
 
@@ -1210,6 +1373,36 @@ pub(crate) mod tests {
         assert_eq!(read_last_events(&path, true, 0).unwrap(), (vec![], true));
         drop(writer);
         drop(reader);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn continued_reply_matches_the_complete_redacted_record_and_message_id() {
+        let path = temp_transcript();
+        let text = "문장 ".repeat(MAX_EVENT_CHARS / 2) + " end";
+        let row = json!({"type":"assistant","message":{"id":"msg","content":[
+            {"type":"text","text":"intro"},{"type":"text","text":text}
+        ]}});
+        let bytes = jsonl(&[row]);
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(read_last_events(&path, true, 5).unwrap().0.is_empty());
+        std::fs::write(&path, bytes).unwrap();
+        let events = read_last_events(&path, true, 5).unwrap().0;
+        let e = &events[1];
+        assert_eq!(e.message_id.as_deref(), Some("msg:1"));
+        let hash = e.body_hash.as_deref().unwrap();
+        let mut full = String::new();
+        loop {
+            let chunk = reply_chunk(&path, e.offset, e.index, hash, full.len()).unwrap();
+            full.push_str(chunk["text"].as_str().unwrap());
+            if chunk["next"].is_null() {
+                break;
+            }
+            assert_eq!(chunk["next"].as_u64(), Some(full.len() as u64));
+        }
+        assert_eq!(full, redact(&text));
+        assert!(reply_chunk(&path, e.offset, e.index, "old-hash", 0).is_none());
+        assert!(reply_chunk(&path, 1, 0, hash, 0).is_none());
         std::fs::remove_file(path).unwrap();
     }
 

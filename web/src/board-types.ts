@@ -30,6 +30,10 @@ export interface ChatEvent {
   timestamp: string;
   /** True when the server returned only the start of the event. */
   truncated?: boolean;
+  body_hash?: string;
+  turn_id?: string;
+  message_id?: string;
+  step_index?: number;
   tool_use_id?: string;
 }
 

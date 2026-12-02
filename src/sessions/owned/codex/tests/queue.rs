@@ -252,7 +252,7 @@ async fn a_message_taken_off_the_queue_keeps_the_thread_held_until_it_starts() {
         queue_message(thread, "queued", &other).await;
         // The test runtime runs one task at a time: the start spawned by `finish`
         // has not run yet when it returns.
-        finish(thread, Some("one"), None);
+        finish(thread, Some("one"), None, false);
         assert!(state().threads[thread].active());
         assert!(is_busy(CODEX, thread));
         assert!(!close_if_idle().await, "the server must not be let go of");
@@ -263,4 +263,30 @@ async fn a_message_taken_off_the_queue_keeps_the_thread_held_until_it_starts() {
         assert!(!state().threads[thread].active());
     })
     .await;
+}
+
+#[tokio::test]
+async fn reconnect_recovers_a_completed_message_from_the_fake_process() {
+    with_server(async |server| {
+        let thread = "live-resume-fixture";
+        first_turn(server, thread, &Choice::default(), "t").await;
+        let view = live::subscribe(CODEX, thread);
+        server.emit(json!({"method":"turn/started","params":{"threadId":thread,"turn":{"id":"t"}}})).await;
+        server.emit(json!({"method":"item/agentMessage/delta","params":{"threadId":thread,"itemId":"message","delta":"first"}})).await;
+        server.barrier().await;
+        assert_eq!(view.borrow().text, "first");
+        drop(view);
+
+        server.emit(json!({"method":"item/completed","params":{"threadId":thread,"item":{"type":"agentMessage","id":"message","text":"first and last"}}})).await;
+        server.emit(json!({"method":"thread/status/changed","params":{"threadId":thread,"status":{"type":"idle"}}})).await;
+        server.barrier().await;
+        assert!(live::subscribe(CODEX, thread).borrow().awaiting_record);
+        complete(server, thread, "t", "completed").await;
+        server.barrier().await;
+        let view = live::subscribe(CODEX, thread);
+        let final_reply = view.borrow();
+        assert_eq!(final_reply.text, "first and last");
+        assert!(final_reply.done && !final_reply.running);
+        assert_eq!(final_reply.turn_id.as_deref(), Some("t"));
+    }).await;
 }

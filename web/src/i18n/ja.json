@@ -109,6 +109,15 @@
     "more": "その他の操作"
   },
   "tx": {
+    "disconnected": "接続が切れました · 再接続中…",
+    "reconnect": "再接続",
+    "reloadHistory": "履歴を再読み込み",
+    "connecting": "接続中…",
+    "awaitingRecord": "履歴への反映待ち…",
+    "reauth": "再認証するにはデスクトップアプリを開くか、seeagents open を実行してください。",
+    "interrupted": "応答が中断されました。",
+    "cut": "長い応答の続きは履歴への反映後に読めます。",
+    "readMore": "続きを読む",
     "hidden": "非表示",
     "label": "会話",
     "ranCommands": "実行コマンド {n} 件",

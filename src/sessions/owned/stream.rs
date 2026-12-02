@@ -1547,6 +1547,12 @@ impl Reader {
                 .lock()
                 .map(|g| g.cancelled.contains_key(&key(provider, &id)))
                 .unwrap_or(false);
+            if busy && cli == Cli::Claude {
+                live::apply(provider, &id, live::Ev::CheckRecord);
+            }
+            if (cancelled || end.is_some()) && !busy {
+                live::apply(provider, &id, live::Ev::Interrupted);
+            }
             if let Some(msg) = end
                 && !cancelled
             {

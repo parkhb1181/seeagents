@@ -1170,7 +1170,7 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                 };
                 drop(st);
                 if let Some(e) = refused {
-                    finish(&thread, None, Some(e));
+                    finish(&thread, None, Some(e), false);
                 }
                 return None;
             };
@@ -1263,8 +1263,12 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
             Some(TurnEvent::Started { thread, turn }) => {
                 if let Some(t) = state().threads.get_mut(&thread) {
                     t.running(&turn);
-                    t.opened = Some(turn);
+                    if t.turn.as_deref() != Some(turn.as_str()) {
+                        return None;
+                    }
+                    t.opened = Some(turn.clone());
                 }
+                live::apply(CODEX, &thread, live::Ev::Turn(turn));
                 registry::touch(CODEX_SERVER);
                 set_busy(CODEX, &thread, true);
             }
@@ -1272,7 +1276,12 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                 thread,
                 turn,
                 error,
-            }) => finish(&thread, turn.as_deref(), error),
+            }) => finish(
+                &thread,
+                turn.as_deref(),
+                error,
+                str_at(&params, "/turn/status") == Some("interrupted"),
+            ),
             Some(TurnEvent::Stopped { thread, error }) => {
                 // Not while a new turn is being started (the idle of the turn
                 // before it may still be on the way).
@@ -1282,7 +1291,15 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                     .filter(|t| t.starting == 0 && stopped_ends(t, error.is_some()))
                     .map(|t| t.turn.clone());
                 if let Some(turn) = turn {
-                    finish(&thread, turn.as_deref(), error);
+                    finish(&thread, turn.as_deref(), error, false);
+                } else if state()
+                    .threads
+                    .get(&thread)
+                    .is_some_and(|t| t.starting == 0 && t.opened.is_some())
+                {
+                    // An idle notification can precede (or outlive) turn/completed.
+                    // Reconcile the display without releasing the next queued turn.
+                    live::apply(CODEX, &thread, live::Ev::CheckRecord);
                 }
             }
             Some(TurnEvent::Failed {
@@ -1296,7 +1313,7 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                         && (t.turn.as_deref() == Some(turn.as_str()) || t.starting > 0 || t.unsure)
                 });
                 if ends {
-                    finish(&thread, Some(&turn), Some(error));
+                    finish(&thread, Some(&turn), Some(error), false);
                 }
             }
             Some(TurnEvent::Closed { thread }) => {
@@ -1342,7 +1359,7 @@ fn stopped_ends(t: &Thread, system_error: bool) -> bool {
 
 /// The end of a turn (or of whatever runs in `thread`): busy off, the live view
 /// ended, asks dropped, a failure noted; then the next queued message starts.
-fn finish(thread: &str, turn: Option<&str>, error: Option<String>) {
+fn finish(thread: &str, turn: Option<&str>, error: Option<String>, interrupted: bool) {
     let (current, next) = {
         let mut st = state();
         match st.threads.get_mut(thread) {
@@ -1362,13 +1379,21 @@ fn finish(thread: &str, turn: Option<&str>, error: Option<String>) {
     if next.is_none() {
         set_busy(CODEX, thread, false);
     }
-    live::apply(CODEX, thread, live::Ev::End);
     let cancelled = run_tracker()
         .lock()
         .map(|mut g| g.cancelled.remove(&key(CODEX, thread)))
         .ok()
         .flatten()
         .unwrap_or(false);
+    live::apply(
+        CODEX,
+        thread,
+        if interrupted || cancelled || error.is_some() {
+            live::Ev::Interrupted
+        } else {
+            live::Ev::End
+        },
+    );
     if let Some(e) = error
         && !cancelled
     {
@@ -1437,7 +1462,7 @@ pub(super) async fn compact(
         // On timeout the operation may still be running; only an explicit
         // refusal/connection loss can release the reservation.
         if !matches!(e, CallError::Timeout(_)) {
-            finish(thread, None, None);
+            finish(thread, None, None, true);
         }
         return Err(e.into());
     }

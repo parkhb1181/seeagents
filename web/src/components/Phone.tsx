@@ -181,7 +181,8 @@ function PhoneBridge() {
           try { new Notification('SeeAgents', { body: t('phoneApp.noticeBody'), tag: 'seeagents' }); } catch { /* unsupported */ }
         }
       }
-    }, () => window.dispatchEvent(new Event('seeagents:phone-live-ready')));
+    }, () => window.dispatchEvent(new Event('seeagents:phone-live-ready')),
+    () => window.dispatchEvent(new Event('seeagents:phone-live-lost')));
     return stop;
   }, [t]);
 

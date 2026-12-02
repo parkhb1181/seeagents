@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { phoneMode } from '../lib/phone';
 import { api, ApiError, forgetRemembered } from '../api';
-import { earlierCursor, fillEventGap, mergeEvents } from '../lib/blocks';
+import { earlierCursor, eventKey, fillEventGap, mergeEvents } from '../lib/blocks';
 import { eventsInterval, usePoll } from '../lib/poll';
 import type { ChatEvent, PaneRef } from '../types';
 import { Lru, structuralShare } from '../lib/share';
@@ -20,6 +20,7 @@ export interface SessionEventsState {
   /** The newest page has been read at least once since this view opened (not only a cached copy). */
   synced: boolean;
   loadEarlier: () => void;
+  readMore?: (key: string) => void;
   refresh: () => void;
 }
 
@@ -98,8 +99,11 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
   const eventsRef = useRef(events);
   eventsRef.current = events;
   const [missing, setMissing] = useState(false);
+  const verify = useRef(false);
   const poll = usePoll(async (signal) => {
-    const read = (before?: number) => api.getSessionEvents(provider, id, before, signal);
+    const fresh = verify.current;
+    verify.current = false;
+    const read = (before?: number) => api.getSessionEvents(provider, id, before, signal, fresh && before === undefined);
     const newest = await read();
     return fillEventGap(newest, eventsRef.current.at(-1)?.offset, read);
   }, interval, {
@@ -180,10 +184,59 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
     } else if (poll.data) eventsCache.delete(key);
   }, [key, events, hasOlder, cursor, activeRun, partial, poll.data]);
 
+  // Expanded bodies belong to one session and privacy setting. The hash
+  // from the clipped record also guards against a file rewritten in place.
+  const bodies = useMemo(() => ({
+    complete: new Map<string, string>(), loading: new Map<string, AbortController>(),
+  }), [key, redact]);
+  const [revision, setRevision] = useState(0);
+  useEffect(() => () => {
+    for (const ctl of bodies.loading.values()) ctl.abort();
+    bodies.loading.clear();
+  }, [bodies]);
+  const expand = useCallback((event: ChatEvent) => {
+    const hash = event.body_hash;
+    if (!hash || bodies.loading.has(hash) || bodies.complete.has(hash)) return;
+    const ctl = new AbortController();
+    bodies.loading.set(hash, ctl);
+    void api.readReply(provider, id, event, ctl.signal)
+      .then(text => {
+        if (!ctl.signal.aborted) {
+          bodies.complete.set(hash, text);
+          setRevision(r => r + 1);
+        }
+      }).catch(() => {}).finally(() => {
+        if (bodies.loading.get(hash) === ctl) bodies.loading.delete(hash);
+      });
+  }, [bodies, provider, id]);
+  const readMore = useCallback((key: string) => {
+    const event = eventsRef.current.find(e => eventKey(e) === key);
+    if (event) expand(event);
+  }, [expand]);
+  const latest = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i--) if (events[i].kind === 'assistant') return events[i];
+  }, [events]);
+  useEffect(() => {
+    if (!latest?.body_hash || !enabled || bodies.complete.has(latest.body_hash)) return;
+    expand(latest);
+    const timer = setInterval(() => expand(latest), 15_000);
+    return () => clearInterval(timer);
+  }, [latest, enabled, expand, bodies, revision]);
+  const displayed = useMemo(() => bodies.complete.size ? events.map(event => {
+    const text = event.body_hash && bodies.complete.get(event.body_hash);
+    return text ? { ...event, text, truncated: false } : event;
+  }) : events, [events, bodies, revision]);
+
+  const refresh = useCallback(() => {
+    verify.current = true;
+    if (stopOnMissing) setMissing(false);
+    poll.refresh();
+  }, [poll.refresh, stopOnMissing]);
   const synced = poll.data !== undefined;
   return useMemo(
     () => ({
-      events,
+      events: displayed,
+      readMore,
       hasOlder,
       older,
       loading: poll.loading,
@@ -192,8 +245,8 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
       activeRun,
       synced,
       loadEarlier,
-      refresh: poll.refresh,
+      refresh,
     }),
-    [events, hasOlder, older, poll.loading, poll.error, partial, activeRun, synced, loadEarlier, poll.refresh],
+    [displayed, readMore, hasOlder, older, poll.loading, poll.error, partial, activeRun, synced, loadEarlier, refresh],
   );
 }

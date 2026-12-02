@@ -1,6 +1,7 @@
 import type { CheckpointListing, CheckpointPreview, RewindInput, RewindResult } from './lib/checkpoints';
 import type { PermCatalog, PermPicks, PermState } from './lib/perm';
 import type {
+  ChatEvent,
   UsageRow,
   GitStatus,
   ReviewResp,
@@ -47,7 +48,7 @@ import type {
 import type { Lang } from './lib/format';
 import { phoneMode, phoneRequest } from './lib/phone';
 import { currentToken } from './lib/auth';
-import { forgetNewestPages, observeNewestPage, sseFrames, type LiveSnapshot } from './lib/live';
+import { forgetNewestPages, observeNewestPage, isLiveSnapshot, sseFrames, type LiveSnapshot } from './lib/live';
 import { Lru } from './lib/share';
 
 /** `VITE_MOCK=1` at build/dev time, or `?mock=1` in the URL, serves fixtures instead of the backend. */
@@ -168,7 +169,7 @@ const enc = encodeURIComponent;
  * aborts or the stream ends. Read with fetch, not EventSource, so it can carry the
  * token header. Resolves when the stream closes; rejects on HTTP or network errors.
  */
-async function followLive(provider: BoardProvider, id: string, onSnap: (s: LiveSnapshot) => void, signal: AbortSignal): Promise<void> {
+async function followLive(provider: BoardProvider, id: string, onSnap: (s: LiveSnapshot, eventId?: string) => void, signal: AbortSignal, lastEventId?: string): Promise<void> {
   if (MOCK) {
     const { mockLive } = await import('./mock/server');
     return mockLive(provider, id, onSnap, signal);
@@ -176,23 +177,33 @@ async function followLive(provider: BoardProvider, id: string, onSnap: (s: LiveS
   const headers: Record<string, string> = { Accept: 'text/event-stream' };
   const token = currentToken();
   if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(`/api/sessions/${enc(provider)}/${enc(id)}/live`, { headers, signal });
-  if (!res.ok || !res.body) throw new ApiError(res.status, `HTTP ${res.status}`);
-  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buf = '';
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) return;
-    buf += value;
-    const frames = sseFrames(buf);
-    buf = frames.rest;
-    for (const data of frames.data) {
-      try {
-        onSnap(JSON.parse(data) as LiveSnapshot);
-      } catch {
-        // A malformed frame is skipped; the next snapshot carries everything again.
+  if (lastEventId) headers['Last-Event-ID'] = lastEventId;
+  const idle = new AbortController();
+  const connection = AbortSignal.any([signal, idle.signal]);
+  // Includes opening the response. Server comments arrive at least every 15s.
+  const expire = () => idle.abort();
+  let deadline = setTimeout(expire, 40_000);
+  try {
+    const res = await fetch(`/api/sessions/${enc(provider)}/${enc(id)}/live`, { headers, signal: connection, cache: 'no-store' });
+    if (!res.ok || !res.body) throw new ApiError(res.status, `HTTP ${res.status}`);
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      clearTimeout(deadline);
+      deadline = setTimeout(expire, 40_000);
+      const frames = sseFrames(buf + value);
+      buf = frames.rest;
+      for (const [i, data] of frames.data.entries()) {
+        let snap: unknown;
+        try { snap = JSON.parse(data); } catch { continue; }
+        if (isLiveSnapshot(snap)) onSnap(snap, frames.ids[i]);
       }
     }
+  } finally {
+    clearTimeout(deadline);
+    idle.abort();
   }
 }
 const post = <T>(path: string, body?: unknown) => request<T>(path, { method: 'POST', body });
@@ -249,13 +260,13 @@ export const api = {
    * Newest page of events, or the page before `before` (a ChatEvent offset).
    * Falls back to the legacy message-only detail route when the paged route does not exist.
    */
-  async getSessionEvents(provider: BoardProvider, id: string, before?: number, signal?: AbortSignal): Promise<SessionEvents> {
+  async getSessionEvents(provider: BoardProvider, id: string, before?: number, signal?: AbortSignal, verify = false): Promise<SessionEvents> {
     const generation = cacheGeneration;
     const base = `/api/sessions/${enc(provider)}/${enc(id)}`;
     let missing: ApiError | null = null;
     if (!eventsRouteMissing || phoneMode()) {
       try {
-        const q = before === undefined ? '' : `&before=${before}`;
+        const q = before !== undefined ? `&before=${before}` : verify ? '&verify=true' : '';
         const page = await request<SessionEvents>(`${base}/events?limit=${PAGE_SIZE}${q}`, { remember: before === undefined, signal });
         if (generation !== cacheGeneration) throw new DOMException('Settings changed', 'AbortError');
         if (before === undefined && !signal?.aborted) observeNewestPage(`${provider}:${id}`, page.events);
@@ -287,6 +298,19 @@ export const api = {
     if (generation !== cacheGeneration) throw new DOMException('Settings changed', 'AbortError');
     if (!signal?.aborted) observeNewestPage(`${provider}:${id}`, page.events);
     return page;
+  },
+  async readReply(provider: BoardProvider, id: string, event: ChatEvent, signal: AbortSignal): Promise<string> {
+    const base = `/api/sessions/${enc(provider)}/${enc(id)}/events?offset=${event.offset}&index=${event.index}&hash=${enc(event.body_hash!)}`;
+    const parts: string[] = [];
+    let start = 0;
+    for (;;) {
+      const part = await request<{ text: string; next: number | null }>(`${base}&start=${start}`, { signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) });
+      if (typeof part.text !== 'string') throw new Error('Invalid message body');
+      parts.push(part.text);
+      if (part.next === null) return parts.join('');
+      if (!Number.isSafeInteger(part.next) || part.next <= start) throw new Error('Invalid message cursor');
+      start = part.next;
+    }
   },
   /** Desktop app: open one session in a window of its own. `ok: false` in a browser. */
   openWindow: (provider: BoardProvider, id: string, x?: number, y?: number) =>

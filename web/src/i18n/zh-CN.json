@@ -109,6 +109,15 @@
     "more": "更多操作"
   },
   "tx": {
+    "disconnected": "连接已断开 · 正在重新连接…",
+    "reconnect": "重新连接",
+    "reloadHistory": "重新加载记录",
+    "connecting": "正在连接…",
+    "awaitingRecord": "正在等待写入记录…",
+    "reauth": "请打开桌面应用或运行 seeagents open 重新登录。",
+    "interrupted": "回答已中断。",
+    "cut": "记录写入后即可阅读这段回答的剩余部分。",
+    "readMore": "继续阅读",
     "hidden": "已隐藏",
     "label": "对话",
     "ranCommands": "执行命令 {n} 条",

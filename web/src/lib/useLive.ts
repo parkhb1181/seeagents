@@ -1,37 +1,92 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { api, ApiError } from '../api';
 import type { BoardProvider } from '../types';
-import { cutAt, revealStep, type LiveSnapshot } from './live';
-import { phoneMode, phoneRequest } from './phone';
+import { cutAt, replyBoundary, revealStep, segmentKey, type LiveSnapshot } from './live';
+import { phoneWatchReady, phoneMode, renewPhoneWatch, resetPhoneWatch } from './phone';
+import { onNewCredentials } from './auth';
 
 /**
  * A session's live feed, held outside React state: every SSE frame would otherwise
  * re-render the whole pane. Components read the slice they need with `useLiveSelect`,
  * so only the one drawing the reply follows each text delta.
  */
-export interface LiveStore {
-  get: () => LiveSnapshot | null;
-  subscribe: (onChange: () => void) => () => void;
+export type Connection = 'idle' | 'connecting' | 'receiving' | 'disconnected' | 'auth';
+export interface LiveReply {
+  snap: LiveSnapshot;
+  startedAt: number;
+  boundary: ReturnType<typeof replyBoundary>;
+  previous: string;
+  recorded?: string;
 }
 
-export function createLiveStore(): LiveStore & { set: (s: LiveSnapshot | null) => void } {
+export function createLiveStore(session = '') {
   let snap: LiveSnapshot | null = null;
+  let connection: Connection = 'idle';
+  let since = Date.now();
+  let replies: LiveReply[] = [];
+  let cursor = '';
+  let boundary: ReturnType<typeof replyBoundary>;
+  let previous = '';
   const subs = new Set<() => void>();
+  const notify = () => { for (const fn of subs) fn(); };
   return {
     get: () => snap,
-    set: (next) => {
-      if (next === snap) return;
-      snap = next;
-      for (const fn of [...subs]) fn();
+    replies: () => replies,
+    connection: () => connection,
+    connectionSince: () => since,
+    cursor: () => cursor,
+    setConnection(next: Connection) {
+      if (next === connection) return;
+      connection = next;
+      since = Date.now();
+      notify();
     },
-    subscribe: (fn) => {
+    set(next: LiveSnapshot, eventId = '') {
+      const last = replies.at(-1);
+      const changed = snap && segmentKey(next) !== segmentKey(snap);
+      if (!snap || changed || (!snap.text && !snap.user && next.user)) {
+        boundary = replyBoundary(session, next);
+        const prior = last?.snap;
+        const sameTurn = prior && !prior.done && prior.generation === next.generation &&
+          prior.turn_id === next.turn_id && prior.user?.at === next.user?.at;
+        previous = sameTurn ? prior.text : '';
+      }
+      if (changed && last && !last.snap.done) {
+        replies = [...replies.slice(0, -1), { ...last, snap: { ...last.snap, running: false, done: true,
+          end_reason: next.generation !== last.snap.generation ? 'interrupted' : 'completed' } }];
+      }
+      if (changed) replies = replies.filter(r => !r.recorded);
+      if (next.text) {
+        if (last && segmentKey(last.snap) === segmentKey(next)) {
+          replies = [...replies.slice(0, -1), { ...last, snap: next,
+            recorded: last.snap.text === next.text ? last.recorded : undefined }];
+        } else {
+          replies = [...replies, { snap: next, startedAt: Date.now(), boundary, previous }];
+        }
+      }
+      if (!changed && !next.text && last && segmentKey(last.snap) === segmentKey(next)) {
+        replies = replies.slice(0, -1);
+      }
+      snap = next;
+      cursor = eventId;
+      notify();
+    },
+    confirm(reply: LiveReply, record: string | undefined) {
+      const i = replies.indexOf(reply);
+      if (i < 0 || reply.recorded === record) return;
+      replies = [...replies];
+      if (!record || snap && segmentKey(snap) === segmentKey(reply.snap)) replies[i] = { ...reply, recorded: record };
+      else replies.splice(i, 1);
+      notify();
+    },
+    subscribe: (fn: () => void) => {
       subs.add(fn);
       return () => void subs.delete(fn);
     },
   };
 }
-
-const NO_STORE: LiveStore = { get: () => null, subscribe: () => () => {} };
+export type LiveStore = ReturnType<typeof createLiveStore>;
+export const NO_STORE = createLiveStore();
 
 /** Wait for the next reconnect, releasing the abort listener even when the timer wins. */
 export function waitForReconnect(signal: AbortSignal, ms: number): Promise<void> {
@@ -89,103 +144,133 @@ export function useDocumentVisible(): boolean {
   return visible;
 }
 
-/** `flag`, kept true for `ms` after it turns false (a reply's last frames, the transcript catching up). */
-export function useLinger(flag: boolean, ms: number): boolean {
-  const [held, setHeld] = useState(flag);
-  useEffect(() => {
-    if (flag) {
-      setHeld(true);
-      return;
-    }
-    const timer = setTimeout(() => setHeld(false), ms);
-    return () => clearTimeout(timer);
-  }, [flag, ms]);
-  return flag || held;
+export function useLiveStore(session: string, redact: boolean) {
+  return useMemo(() => createLiveStore(session), [session, redact]);
 }
 
-/** Follows a session's live feed while `enabled` (reconnects with backoff); the snapshots land in the returned store. */
-export function useLiveFeed(provider: BoardProvider, id: string, enabled: boolean): LiveStore {
-  const store = useLiveStore();
-  useFollowLive(store, provider, id, enabled);
-  return store;
-}
-
-/** A store for one live feed, kept for the component's life. */
-export function useLiveStore(): LiveStore & { set: (s: LiveSnapshot | null) => void } {
-  return useMemo(createLiveStore, []);
-}
-
-// The desktop keeps a single watch for this phone. Finish the previous request
-// before starting one for the newly focused pane.
+// One server-side watch per phone, including when the focused pane changes.
 let phoneRenewal = Promise.resolve();
 
-/** Fill `store` from the session's live feed while `enabled`; empty otherwise. */
-export function useFollowLive(
-  store: LiveStore & { set: (s: LiveSnapshot | null) => void },
-  provider: BoardProvider,
-  id: string,
-  enabled: boolean,
-): void {
-  useEffect(() => {
-    store.set(null);
-    if (!enabled) return;
-    if (phoneMode()) {
-      let stopped = false;
-      let queued = false;
-      const path = `/api/sessions/${provider}/${encodeURIComponent(id)}/live`;
-      const receive = (event: Event) => {
-        const data = (event as CustomEvent<{ provider: string; id: string; snap: LiveSnapshot }>).detail;
-        if (data?.provider === provider && data.id === id && data.snap) store.set(data.snap);
-      };
-      window.addEventListener('seeagents:phone-live', receive);
-      const renew = () => {
-        if (queued) return;
-        queued = true;
-        phoneRenewal = phoneRenewal.then(async () => {
-          if (!stopped) await phoneRequest('GET', path, undefined, AbortSignal.timeout(10_000));
-        }).catch(() => {}).finally(() => { queued = false; });
-      };
-      window.addEventListener('seeagents:phone-live-ready', renew);
-      renew();
-      const timer = setInterval(renew, 15_000);
-      return () => {
-        stopped = true;
-        clearInterval(timer);
-        window.removeEventListener('seeagents:phone-live', receive);
-        window.removeEventListener('seeagents:phone-live-ready', renew);
-        // The server expires the old watch; an out-of-order stop must not cancel
-        // another pane's newly started watch.
-        store.set(null);
-      };
+/** Own one connection attempt and its retries until the pane sleeps or switches. */
+export function startLiveFollow(store: LiveStore, provider: BoardProvider, id: string, refresh: () => void) {
+  const life = new AbortController();
+  const phone = phoneMode();
+  let attempt = new AbortController();
+  let fails = 0;
+  let lastTick = Date.now();
+  let first = true;
+  let waitingForWatch = false;
+  store.setConnection('connecting');
+  const receive = (snap: LiveSnapshot, eventId?: string) => {
+    if (life.signal.aborted) return;
+    const prev = store.get();
+    const reconcile = first || !prev || segmentKey(prev) !== segmentKey(snap) || (!prev.done && snap.done) ||
+      (!prev.awaiting_record && snap.awaiting_record);
+    first = false;
+    fails = 0;
+    store.set(snap, eventId);
+    store.setConnection(!phone || phoneWatchReady() ? 'receiving' : 'disconnected');
+    if (reconcile) refresh();
+  };
+  const onFrame = (event: Event) => {
+    const data = (event as CustomEvent).detail;
+    if (data?.provider === provider && data.id === id && data.snap) {
+      waitingForWatch = false;
+      receive({ ...data.snap, cut: data.cut === true });
     }
-    const ctl = new AbortController();
-    let fails = 0;
-    void (async () => {
-      while (!ctl.signal.aborted) {
-        try {
-          await api.followLive(
-            provider,
-            id,
-            (s) => {
-              fails = 0;
-              if (!ctl.signal.aborted) store.set(s);
-            },
-            ctl.signal,
-          );
-        } catch (e) {
-          if (ctl.signal.aborted) return;
-          // An older backend without the route: nothing to follow.
-          if (e instanceof ApiError && (e.status === 404 || e.status === 405)) return;
-          fails += 1;
+  };
+  const wake = () => {
+    first = true;
+    attempt.abort();
+    refresh();
+  };
+  const reconnect = () => {
+    if (phone) window.dispatchEvent(new Event('seeagents:phone-reconnect'));
+    wake();
+  };
+  const lost = () => {
+    first = true;
+    store.setConnection('disconnected');
+  };
+  const listen = (event: string, fn: EventListener) => window.addEventListener(event, fn, { signal: life.signal });
+  listen('online', reconnect);
+  listen('pageshow', reconnect);
+  listen('offline', lost);
+  const removeAuth = phone ? () => {} : onNewCredentials(wake);
+  if (phone) {
+    resetPhoneWatch();
+    listen('seeagents:phone-live', onFrame);
+    listen('seeagents:phone-live-ready', wake);
+    listen('seeagents:phone-live-lost', lost);
+  }
+  // Timers and sockets can both be frozen across system sleep.
+  const clock = setInterval(() => {
+    const now = Date.now();
+    if (now - lastTick > 20_000) reconnect();
+    lastTick = now;
+  }, 5000);
+  void (async () => {
+    while (!life.signal.aborted) {
+      attempt = new AbortController();
+      const signal = attempt.signal;
+      if (!phone) first = true;
+      let delay = 0;
+      try {
+        if (phone) {
+          if (waitingForWatch) lost();
+          waitingForWatch = true;
+          const run = phoneRenewal.then(async () => {
+            if (!signal.aborted) {
+              // Let a dispatched RPC settle before another pane replaces its
+              // server watch. The old pane already stopped listening locally.
+              await renewPhoneWatch(`/api/sessions/${provider}/${encodeURIComponent(id)}/live`, AbortSignal.timeout(10_000));
+            }
+          });
+          phoneRenewal = run.catch(() => {});
+          await run;
+          delay = 15_000;
+        } else {
+          await api.followLive(provider, id, (s, cursor) => {
+            if (!signal.aborted) receive(s, cursor);
+          }, signal, store.cursor());
+          if (!signal.aborted) lost();
         }
-        await waitForReconnect(ctl.signal, Math.min(1000 * 2 ** fails, 15_000));
+      } catch (e) {
+        if (!signal.aborted) {
+          first = true;
+          const status = e instanceof Error && 'status' in e ? e.status : 0;
+          store.setConnection(status === 401 ? 'auth' : 'disconnected');
+          if (status === 401 || e instanceof ApiError && (status === 404 || status === 405)) {
+            if (status !== 401) store.setConnection('idle');
+            // Wake on a new ticket, foreground, or explicit reconnect.
+            await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+          }
+        }
       }
-    })();
-    return () => {
-      ctl.abort();
-      store.set(null);
-    };
-  }, [provider, id, enabled, store]);
+      if (!delay) delay = Math.min(15_000, 1000 * 2 ** Math.min(fails++, 4)) * (0.8 + Math.random() * 0.2);
+      await waitForReconnect(signal, delay);
+    }
+  })();
+  return { reconnect, stop() {
+    life.abort();
+    attempt.abort();
+    removeAuth();
+    clearInterval(clock);
+    store.setConnection('idle');
+  } };
+}
+
+export function useFollowLive(store: LiveStore, provider: BoardProvider, id: string, enabled: boolean, refresh: () => void) {
+  const follow = useRef<ReturnType<typeof startLiveFollow> | null>(null);
+  useEffect(() => {
+    if (!enabled) return;
+    follow.current = startLiveFollow(store, provider, id, refresh);
+    return () => { follow.current?.stop(); follow.current = null; };
+  }, [store, provider, id, enabled, refresh]);
+  return useCallback(() => {
+    if (follow.current) follow.current.reconnect();
+    else refresh();
+  }, [refresh]);
 }
 
 export function useReducedMotion(): boolean {
@@ -263,54 +348,4 @@ export function useTypewriter(target: string, finished: boolean, reset: unknown)
     };
   }, []);
   return shown;
-}
-
-/** A sent turn's reply stays on screen at most this long after it ended, if the transcript never shows it. */
-const STALE_MS = 15_000;
-
-export interface LiveReply {
-  text: string;
-  finished: boolean;
-  segment: number;
-  /** When this reply message began (client clock): later messages go below it. */
-  startedAt: number;
-}
-
-/**
- * The reply to show from a live snapshot, and `onTurnEvent` called when a message or
- * a turn ends, so the transcript can be re-read right away.
- */
-export function useLiveReply(snap: LiveSnapshot | null, onTurnEvent: () => void): LiveReply | null {
-  const [stale, setStale] = useState(false);
-  const seg = useRef<{ segment: number; startedAt: number; done: boolean } | null>(null);
-  const cb = useRef(onTurnEvent);
-  cb.current = onTurnEvent;
-
-  const segment = snap?.segment ?? -1;
-  const done = Boolean(snap?.done);
-  if (snap && (!seg.current || seg.current.segment !== segment)) {
-    seg.current = { segment, startedAt: Date.now(), done };
-  }
-
-  useEffect(() => {
-    if (segment < 0) return;
-    setStale(false);
-    // The message before this one is complete: the transcript likely has it.
-    cb.current();
-  }, [segment]);
-
-  useEffect(() => {
-    if (!done) return;
-    cb.current();
-    // One more read once the file is surely written.
-    const again = setTimeout(() => cb.current(), 1200);
-    const drop = setTimeout(() => setStale(true), STALE_MS);
-    return () => {
-      clearTimeout(again);
-      clearTimeout(drop);
-    };
-  }, [done, segment]);
-
-  if (!snap || !snap.text || stale || !seg.current) return null;
-  return { text: snap.text, finished: !snap.running || snap.done, segment, startedAt: seg.current.startedAt };
 }

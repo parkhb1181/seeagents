@@ -28,7 +28,7 @@ impl FakeClaude {
         let bin = dir.join("claude");
         fs::write(
             &bin,
-            format!("#!/bin/sh\nset -eu\nPATH=/usr/bin:/bin\n{script}\n"),
+            format!("#!/bin/sh\nset -eu\nPATH=/usr/bin:/bin\n: > fake-started\n{script}\n"),
         )
         .unwrap();
         fs::set_permissions(bin, fs::Permissions::from_mode(0o700)).unwrap();
@@ -51,6 +51,20 @@ impl FakeClaude {
         )
         .await
         .unwrap();
+        self.wait_started().await;
+    }
+
+    // A successful pipe write can precede the shell running its first line.
+    // Measure protocol deadlines only once the fake executable is ready.
+    async fn wait_started(&self) {
+        let marker = self.dir.join("fake-started");
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !marker.is_file() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the fake CLI did not start");
     }
 
     async fn send(&self, prompt: &str) {

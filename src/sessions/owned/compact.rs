@@ -12,7 +12,6 @@ use super::{codex, key, stream};
 use crate::board::tokens::{ContextUse, LogKind, scan_file_cached};
 use crate::models::ProviderKind;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -53,6 +52,7 @@ pub async fn now(provider: ProviderKind, id: &str) -> Result<(), String> {
 
 /// The idle check, run every minute from the owned sweep.
 pub(super) async fn sweep() {
+    super::live::sweep();
     let (enabled, minutes, tokens) = {
         let s = &crate::settings::current().sessions;
         (s.auto_compact, s.compact_idle_minutes, s.compact_min_tokens)
@@ -141,39 +141,11 @@ fn context_of(provider: ProviderKind, id: &str) -> Option<ContextUse> {
             scan_file_cached(LogKind::Claude, &path).context
         }
         ProviderKind::Codex => {
-            let root = dirs::home_dir()?.join(".codex").join("sessions");
-            let path = find_rollout(&root, id, 4)?;
+            let path = crate::board::transcript_path("codex", id)?;
             scan_file_cached(LogKind::Codex, &path).context
         }
         ProviderKind::Antigravity => None,
     }
-}
-
-/// `rollout-…-<id>.jsonl` under `~/.codex/sessions/<y>/<m>/<d>/`, newest days first.
-fn find_rollout(dir: &Path, id: &str, depth: u8) -> Option<PathBuf> {
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    entries.sort();
-    entries.reverse();
-    for p in entries {
-        if p.is_dir() {
-            if depth > 0
-                && let Some(found) = find_rollout(&p, id, depth - 1)
-            {
-                return Some(found);
-            }
-        } else if p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(&format!("{id}.jsonl")))
-        {
-            return Some(p);
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -191,15 +163,20 @@ mod tests {
     }
 
     #[test]
-    fn finds_a_rollout_by_id() {
-        let base = std::env::temp_dir().join(format!("rollouts-{}", std::process::id()));
-        let day = base.join("2026/12/01");
-        std::fs::create_dir_all(&day).unwrap();
-        let f = day.join("rollout-2026-12-01T10-00-00-abc-123.jsonl");
-        std::fs::write(&f, "").unwrap();
-        assert_eq!(find_rollout(&base, "abc-123", 4), Some(f));
-        assert_eq!(find_rollout(&base, "zzz", 4), None);
-        std::fs::remove_dir_all(base).unwrap();
+    fn a_followup_during_compaction_can_be_compacted_again() {
+        let id = "compact-followup";
+        let p = ProviderKind::Claude;
+        super::super::live::compacting(p, id, true);
+        super::super::live::sent(p, id, "follow up");
+        super::super::live::apply(
+            p,
+            id,
+            super::super::live::Ev::Compacted {
+                before: None,
+                after: None,
+            },
+        );
+        assert!(!done(&key(p, id)));
     }
 
     #[test]

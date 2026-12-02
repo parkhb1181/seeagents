@@ -44,6 +44,12 @@ pub struct Snapshot {
     /// Which provider message `text` belongs to (Codex item, Antigravity step).
     #[serde(skip)]
     seg_id: Option<String>,
+    #[serde(skip)]
+    sent_generation: u64,
+    #[serde(skip)]
+    compact_generation: Option<u64>,
+    #[serde(skip)]
+    quiet_since: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -134,6 +140,7 @@ impl Snapshot {
     }
 
     fn sent(&mut self, prompt: &str, at: i64) {
+        self.sent_generation += 1;
         self.user = Some(UserMsg {
             text: prompt.to_owned(),
             at,
@@ -147,8 +154,8 @@ impl Snapshot {
     }
 }
 
-/// How long a finished summary keeps a quiet session's snapshot.
-const COMPACTED_KEPT_MS: i64 = 60 * 60 * 1000;
+const KEEP_QUIET: std::time::Duration = std::time::Duration::from_secs(3600);
+const MAX_QUIET: usize = 256;
 
 static LIVE: LazyLock<Mutex<HashMap<String, watch::Sender<Snapshot>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -158,7 +165,10 @@ fn with(provider: ProviderKind, id: &str, f: impl FnOnce(&mut Snapshot)) {
     let tx = map
         .entry(key(provider, id))
         .or_insert_with(|| watch::channel(Snapshot::default()).0);
-    tx.send_modify(f);
+    tx.send_modify(|s| {
+        f(s);
+        s.quiet_since = (!s.running && s.approvals.is_empty()).then(std::time::Instant::now);
+    });
 }
 
 /// What the session now waits on (`approvals::open_owned` and friends). `k`: `provider:id`.
@@ -178,6 +188,7 @@ pub fn set_approvals(k: &str, list: Vec<crate::approvals::Approval>) {
         .or_insert_with(|| watch::channel(Snapshot::default()).0);
     tx.send_modify(|s| {
         s.approvals = list;
+        s.quiet_since = (!s.running && s.approvals.is_empty()).then(std::time::Instant::now);
         s.version += 1;
     });
 }
@@ -185,6 +196,7 @@ pub fn set_approvals(k: &str, list: Vec<crate::approvals::Approval>) {
 /// SeeAgents asked the session to summarise itself (`auto`: on its own, idle).
 pub fn compacting(provider: ProviderKind, id: &str, auto: bool) {
     with(provider, id, |s| {
+        s.compact_generation = Some(s.sent_generation);
         s.compacting = true;
         s.running = true;
         s.done = false;
@@ -201,16 +213,27 @@ pub fn compacting(provider: ProviderKind, id: &str, auto: bool) {
 
 /// SeeAgents wrote `prompt` to the session.
 pub fn sent(provider: ProviderKind, id: &str, prompt: &str) {
-    let at = chrono::Utc::now().timestamp_millis();
-    super::compact::forget(&key(provider, id));
-    with(provider, id, |s| s.sent(prompt, at));
+    sent_at(provider, id, prompt, chrono::Utc::now().timestamp_millis());
+}
+
+pub(super) fn sent_at(provider: ProviderKind, id: &str, prompt: &str, at: i64) {
+    with(provider, id, |s| {
+        super::compact::forget(&key(provider, id));
+        s.sent(prompt, at);
+    });
 }
 
 pub fn apply(provider: ProviderKind, id: &str, ev: Ev) {
-    if matches!(ev, Ev::Compacted { .. }) {
-        super::compact::mark(&key(provider, id));
-    }
-    with(provider, id, |s| s.apply(ev));
+    with(provider, id, |s| {
+        if matches!(ev, Ev::Compacted { .. })
+            && s.compact_generation
+                .take()
+                .is_none_or(|g| g == s.sent_generation)
+        {
+            super::compact::mark(&key(provider, id));
+        }
+        s.apply(ev);
+    });
 }
 
 /// The process holding the session ended: nothing runs in it any more.
@@ -227,25 +250,41 @@ pub fn ended(provider: ProviderKind, id: &str) {
 pub fn subscribe(provider: ProviderKind, id: &str) -> watch::Receiver<Snapshot> {
     let mut map = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let k = key(provider, id);
-    let now = chrono::Utc::now().timestamp_millis();
-    // Let go of quiet sessions nobody watches, so the map stays small; never the one
-    // asked for (a pane coming back wants its last reply), and a finished summary
-    // only for a while.
-    map.retain(|other, tx| {
-        let s = tx.borrow();
-        *other == k
-            || tx.receiver_count() > 0
-            || s.running
-            || !s.approvals.is_empty()
-            // One still pending (`at` 0) runs, so `running` keeps it; one whose
-            // turn ended without a summary is not kept for ever.
-            || s.compacted
-                .as_ref()
-                .is_some_and(|c| c.at != 0 && now - c.at < COMPACTED_KEPT_MS)
-    });
     map.entry(k)
-        .or_insert_with(|| watch::channel(Snapshot::default()).0)
+        .or_insert_with(|| {
+            watch::channel(Snapshot {
+                quiet_since: Some(std::time::Instant::now()),
+                ..Snapshot::default()
+            })
+            .0
+        })
         .subscribe()
+}
+
+pub(super) fn sweep() {
+    let mut map = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    prune(&mut map, std::time::Instant::now());
+}
+
+fn prune(map: &mut HashMap<String, watch::Sender<Snapshot>>, now: std::time::Instant) {
+    let mut quiet = Vec::new();
+    map.retain(|k, tx| {
+        if tx.receiver_count() == 0
+            && let Some(at) = tx.borrow().quiet_since
+        {
+            if now.saturating_duration_since(at) >= KEEP_QUIET {
+                return false;
+            }
+            quiet.push((at, k.clone()));
+        }
+        true
+    });
+    if quiet.len() > MAX_QUIET {
+        quiet.sort_unstable();
+        for (_, k) in quiet.drain(..quiet.len() - MAX_QUIET) {
+            map.remove(&k);
+        }
+    }
 }
 
 // ---- reading the agents' output (pure) ----
@@ -602,10 +641,31 @@ mod tests {
         );
         ended(p, id);
         // Nobody watched while the turn ended; the session is quiet now.
+        drop(subscribe(p, "live-test-other-pane"));
         let rx = subscribe(p, id);
         let s = rx.borrow();
         assert!(s.done && !s.running);
         assert_eq!(s.text, "the reply");
+    }
+
+    #[test]
+    fn sweep_bounds_unwatched_snapshots_and_expires_them() {
+        let now = std::time::Instant::now();
+        let mut map = HashMap::new();
+        for i in 0..=MAX_QUIET {
+            let mut s = Snapshot::default();
+            s.sent("queued", 0);
+            s.apply(Ev::End);
+            s.quiet_since = Some(now - std::time::Duration::from_millis(i as u64));
+            map.insert(i.to_string(), watch::channel(s).0);
+        }
+        prune(&mut map, now);
+        assert_eq!(map.len(), MAX_QUIET);
+        assert!(!map.contains_key(&MAX_QUIET.to_string()));
+        let _watching = map["0"].subscribe();
+        prune(&mut map, now + KEEP_QUIET);
+        assert_eq!(map.len(), 1);
+        assert!(map.contains_key("0"));
     }
 
     #[test]

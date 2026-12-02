@@ -54,6 +54,8 @@ IFS= read -r second
 printf '%s\n' "$second" > second
 # The first turn's idle, read only after the second message was written.
 printf '%s\n' '{"type":"system","subtype":"session_state_changed","state":"idle"}'
+IFS= read -r third
+printf '%s\n' "$third" > third
 IFS= read -r interrupt
 printf '%s\n' "$interrupt" > interrupt
 "#,
@@ -64,6 +66,23 @@ printf '%s\n' "$interrupt" > interrupt
     fake.send("second").await;
     fake.read_json("second").await;
     wait_for("the stale idle", || !is_busy(p, &fake.id)).await;
+    let pid = OWNED.lock().await[&key(p, &fake.id)].pid;
+    send(
+        Cli::Claude,
+        &fake.dir.join("claude"),
+        Some(&fake.dir),
+        &fake.id,
+        "third",
+        vec!["--model=other".into()],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fake.read_json("third").await["message"]["content"][0]["text"],
+        "third"
+    );
+    assert_eq!(OWNED.lock().await[&key(p, &fake.id)].pid, pid);
     assert!(stop(p, &fake.id).await);
     let interrupt = fake.read_json("interrupt").await;
     assert_eq!(interrupt["request"]["subtype"], "interrupt");
@@ -208,6 +227,13 @@ sleep 30
 "#,
     );
     fake.start("first").await;
+    wait_for("the first process to start", || {
+        fake.dir.join("runs").is_file()
+    })
+    .await;
+    let stdin = OWNED.lock().await[&key(ProviderKind::Claude, &fake.id)]
+        .stdin
+        .clone();
     // Far more than a pipe holds: the write waits on the process, which never reads.
     let big = "x".repeat(1 << 20);
     let (bin, dir, id) = (fake.dir.join("claude"), fake.dir.clone(), fake.id.clone());
@@ -215,7 +241,7 @@ sleep 30
         tokio::spawn(
             async move { send(Cli::Claude, &bin, Some(&dir), &id, &big, vec![], false).await },
         );
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_for("the blocked stdin write", || stdin.try_lock().is_err()).await;
     assert!(!blocked.is_finished());
     assert!(stop(ProviderKind::Claude, &fake.id).await);
     let sent = tokio::time::timeout(Duration::from_secs(10), blocked)
@@ -231,4 +257,154 @@ sleep 30
         1,
         "a new process ran the stopped message"
     );
+}
+
+#[tokio::test]
+async fn mode_receipt_controls_dispatch_and_records_only_accepted_modes() {
+    let fake = FakeClaude::new(
+        r#"
+IFS= read -r first
+for verdict in error error success; do
+    IFS= read -r req
+    printf '%s\n' "$req" > "req-$verdict"
+    id=$(printf '%s' "$req" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+    printf '{"type":"control_response","response":{"subtype":"%s","request_id":"%s","error":"denied"}}\n' "$verdict" "$id"
+done
+IFS= read -r msg
+printf '%s\n' "$msg" > accepted
+"#,
+    );
+    fake.start("first").await;
+    let bin = fake.dir.join("claude");
+    assert!(!set_claude_mode(&fake.id, "plan").await);
+    let send_mode = |prompt| {
+        send(
+            Cli::Claude,
+            &bin,
+            Some(&fake.dir),
+            &fake.id,
+            prompt,
+            vec!["--permission-mode=plan".into()],
+            false,
+        )
+    };
+    assert!(
+        send_mode("rejected")
+            .await
+            .err()
+            .unwrap()
+            .contains("denied")
+    );
+    assert!(
+        OWNED.lock().await[&key(ProviderKind::Claude, &fake.id)]
+            .mode
+            .is_none()
+    );
+    send_mode("accepted").await.unwrap();
+    for file in ["req-error", "req-success"] {
+        assert_eq!(fake.read_json(file).await["request"]["mode"], "plan");
+    }
+    assert_eq!(
+        fake.read_json("accepted").await["message"]["content"][0]["text"],
+        "accepted"
+    );
+    fake.wait_exit().await;
+}
+
+#[tokio::test]
+async fn stdout_eof_reaps_a_process_waiting_on_stdin() {
+    let fake = FakeClaude::new("IFS= read -r first\nexec 1>&-\nIFS= read -r more");
+    fake.start("first").await;
+    fake.wait_exit().await;
+    assert!(!holds(ProviderKind::Claude, &fake.id).await);
+}
+
+#[tokio::test]
+async fn a_stopped_mode_change_does_not_dispatch_or_restart() {
+    let fake = FakeClaude::new(
+        r#"
+echo run >> runs
+IFS= read -r first
+IFS= read -r req
+printf '%s\n' "$req" > pending
+IFS= read -r interrupt
+id=$(printf '%s' "$req" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id"
+IFS= read -r finish
+printf '%s\n' "$finish" > final
+"#,
+    );
+    fake.start("first").await;
+    let bin = fake.dir.join("claude");
+    let send_pending = send(
+        Cli::Claude,
+        &bin,
+        Some(&fake.dir),
+        &fake.id,
+        "stopped",
+        vec!["--permission-mode=plan".into()],
+        false,
+    );
+    let (result, ()) = tokio::join!(send_pending, async {
+        fake.read_json("pending").await;
+        assert!(stop(ProviderKind::Claude, &fake.id).await);
+    });
+    assert!(result.is_err());
+    fake.send("finish").await;
+    assert_eq!(
+        fake.read_json("final").await["message"]["content"][0]["text"],
+        "finish"
+    );
+    assert_eq!(fs::read_to_string(fake.dir.join("runs")).unwrap(), "run\n");
+    fake.wait_exit().await;
+}
+
+#[tokio::test]
+async fn agy_init_publishes_the_first_message_before_any_reply() {
+    let id = new_uuid();
+    let fake = FakeClaude::new(&format!(
+        r#"
+IFS= read -r first
+echo '{{"event":"init","conversation_id":"{id}"}}'
+IFS= read -r finish
+"#
+    ));
+    let _slot = crate::sessions::owned::test_gate::slot().await;
+    let p = ProviderKind::Antigravity;
+    let rx = live::subscribe(p, &id);
+    start(
+        Cli::Agy,
+        &fake.dir.join("claude"),
+        &fake.dir,
+        "hello",
+        vec![],
+    )
+    .await
+    .unwrap();
+    fake.wait_started().await;
+    wait_for("the first user message at init", || {
+        rx.borrow().user.is_some()
+    })
+    .await;
+    assert_eq!(rx.borrow().user.as_ref().unwrap().text, "hello");
+    assert!(rx.borrow().running);
+    send(
+        Cli::Agy,
+        &fake.dir.join("claude"),
+        Some(&fake.dir),
+        &id,
+        "finish",
+        vec![],
+        false,
+    )
+    .await
+    .unwrap();
+    wait_for("the named process to finish", || {
+        !run_tracker()
+            .lock()
+            .unwrap()
+            .pids
+            .contains_key(&key(p, &id))
+    })
+    .await;
 }

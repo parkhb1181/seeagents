@@ -201,24 +201,58 @@ fn delegate_skill_targets() -> Vec<PathBuf> {
         .collect()
 }
 
-/// `autoDelegate`: put the delegate skill (and the `seeagents` link it calls) in
-/// place, or take the skill away. Files are only written when they differ.
+/// Recognize the bundled file and previously shipped revisions without taking
+/// ownership of a user's edited copy. Add the outgoing digest when updating the bundle.
+fn bundled_delegate_skill(bytes: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    bytes == EMBEDDED_DELEGATE_SKILL_MD.as_bytes()
+        || matches!(
+            format!("{:x}", Sha256::digest(bytes)).as_str(),
+            "3eeeef341c85057422e4d89e6aab0a487ea4f207c8a67c5af4e43ad64e8b41bd"
+                | "93101a76c80de8fe1bc758b138d914ed1eb6c424c5b32a638a5cb5bcb1520cec"
+        )
+}
+
+fn sync_delegate_file(dest: &Path, enabled: bool) -> Result<bool, String> {
+    use std::io::ErrorKind;
+    // The agent root, skills folder, skill directory or leaf may link into dotfiles.
+    for path in dest.ancestors().take(4) {
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_symlink() => return Ok(false),
+            Ok(m) if path == dest && !m.is_file() => return Ok(false),
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.to_string()),
+            _ => {}
+        }
+    }
+    let parent = dest.parent().ok_or("bad skill path")?;
+    match std::fs::read(dest) {
+        Ok(bytes) if !bundled_delegate_skill(&bytes) => return Ok(false),
+        Ok(bytes) if enabled && bytes == EMBEDDED_DELEGATE_SKILL_MD.as_bytes() => return Ok(false),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if !enabled {
+                return Ok(false);
+            }
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+    if enabled {
+        write_atomic_target(dest, EMBEDDED_DELEGATE_SKILL_MD)?;
+    } else {
+        std::fs::remove_file(dest).map_err(|e| e.to_string())?;
+        // Leave a nonempty directory and any other user files in place.
+        let _ = std::fs::remove_dir(parent);
+    }
+    Ok(true)
+}
+
+/// Install, update or remove only unmodified copies of the delegate skill.
 pub fn sync_delegate_skill(enabled: bool) -> Result<Vec<String>, String> {
+    static SYNC: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SYNC.lock().unwrap_or_else(|e| e.into_inner());
     let mut changed = Vec::new();
     for dest in delegate_skill_targets() {
-        if enabled {
-            if std::fs::read_to_string(&dest).ok().as_deref() == Some(EMBEDDED_DELEGATE_SKILL_MD) {
-                continue;
-            }
-            let parent = dest.parent().ok_or("bad skill path")?;
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            std::fs::write(&dest, EMBEDDED_DELEGATE_SKILL_MD).map_err(|e| e.to_string())?;
-            changed.push(dest.display().to_string());
-        } else if dest.exists() {
-            let _ = std::fs::remove_file(&dest);
-            if let Some(parent) = dest.parent() {
-                let _ = std::fs::remove_dir(parent);
-            }
+        if sync_delegate_file(&dest, enabled)? {
             changed.push(dest.display().to_string());
         }
     }
@@ -464,8 +498,24 @@ fn replace_symlink(target: &Path, link: &Path) -> Result<(), String> {
 
 /// The command Claude Code runs for permission prompts when `phoneApprovals` is on.
 fn approval_hook_command() -> Option<String> {
-    let exe = detect_cli_path().or_else(|| cli_target().ok().map(|p| p.display().to_string()))?;
-    Some(format!("\"{exe}\" approve-hook"))
+    let exe = cli_target().ok()?;
+    hook_command_for(&exe)
+}
+
+fn hook_command_for(exe: &Path) -> Option<String> {
+    let path = exe.to_str()?;
+    #[cfg(unix)]
+    let quoted = format!("'{}'", path.replace('\'', "'\\''"));
+    #[cfg(windows)]
+    let quoted = {
+        // Expansion in a quoted path differs between Windows command shells.
+        // Decline ambiguous paths instead of persisting an executable command.
+        if path.contains(['%', '!', '$', '`', '"', '\r', '\n']) {
+            return None;
+        }
+        format!("\"{path}\"")
+    };
+    Some(format!("{quoted} approve-hook"))
 }
 
 /// Is this hook command the one SeeAgents writes (`"<…/seeagents>" approve-hook`)?
@@ -475,7 +525,7 @@ fn is_our_hook_command(command: &str) -> bool {
     let Some(exe) = command
         .trim()
         .strip_suffix(" approve-hook")
-        .map(|exe| exe.trim().trim_matches('"'))
+        .map(|exe| exe.trim().trim_matches(['"', '\'']))
     else {
         return false;
     };
@@ -540,10 +590,13 @@ fn write_target(file: &Path) -> PathBuf {
 /// hold secrets in `env`) are never readable by others in between, and a read-only
 /// file is left alone.
 fn write_atomically(file: &Path, text: &str) -> Result<(), String> {
+    write_atomic_target(&write_target(file), text)
+}
+
+fn write_atomic_target(file: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
-    let file = write_target(file);
     let fail = |e: std::io::Error| format!("cannot write {}: {e}", file.display());
-    let existing = match std::fs::metadata(&file) {
+    let existing = match std::fs::metadata(file) {
         Ok(meta) => Some(meta.permissions()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(fail(e)),
@@ -569,7 +622,7 @@ fn write_atomically(file: &Path, text: &str) -> Result<(), String> {
         }
         out.sync_all()
     });
-    let result = result.and_then(|()| std::fs::rename(&temp, &file));
+    let result = result.and_then(|()| std::fs::rename(&temp, file));
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -728,6 +781,54 @@ mod approval_hook_tests {
         // Nothing of ours left: a second pass changes nothing.
         assert!(!sync_approval_hook_in(&file, false, None).unwrap());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn delegate_sync_preserves_custom_files_and_links() {
+        let root = std::env::temp_dir().join(format!("seeagents-skill-{}", uuid::Uuid::new_v4()));
+        let dest = root.join("skills/seeagents-delegate/SKILL.md");
+        assert!(sync_delegate_file(&dest, true).unwrap());
+        assert!(!sync_delegate_file(&dest, true).unwrap());
+        assert!(sync_delegate_file(&dest, false).unwrap());
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&dest, "my skill").unwrap();
+        for enabled in [true, false] {
+            assert!(!sync_delegate_file(&dest, enabled).unwrap());
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), "my skill");
+        }
+        #[cfg(unix)]
+        {
+            let original = root.join("dotfiles");
+            std::fs::rename(&dest, &original).unwrap();
+            std::os::unix::fs::symlink(&original, &dest).unwrap();
+            for enabled in [true, false] {
+                assert!(!sync_delegate_file(&dest, enabled).unwrap());
+                assert!(dest.is_symlink());
+                assert_eq!(std::fs::read_to_string(&original).unwrap(), "my skill");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_quotes_the_current_executable_as_one_shell_word() {
+        let path = Path::new("/some user's/$tools/seeagents");
+        let command = hook_command_for(path).unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("set -- {command}; printf '%s\\n' \"$@\"")])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "/some user's/$tools/seeagents\napprove-hook\n"
+        );
+        assert!(is_our_hook_command(&command));
+        assert_eq!(
+            approval_hook_command(),
+            hook_command_for(&cli_target().unwrap())
+        );
     }
 
     #[test]

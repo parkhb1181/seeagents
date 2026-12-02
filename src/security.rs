@@ -15,7 +15,7 @@
 //!    must carry `Authorization: Bearer <token>`. The token is random, lives in
 //!    `<data dir>/api-token` (mode 0600, directory 0700) and is only readable by the
 //!    user running SeeAgents. Local tools (CLI, MCP, hooks) read the file; the web UI
-//!    receives it from the desktop shell (`?token=`) or from a one-time ticket that
+//!    receives a separate per-run credential from the desktop shell (`?token=`) or from a one-time ticket that
 //!    `seeagents open` mints (`?ticket=`), and keeps it in its origin's storage.
 //!    Exempt: `/api/health`, the Google OAuth redirect (protected by its `state`), and
 //!    `/api/auth/exchange` (needs a single-use ticket). Static UI files carry no data.
@@ -351,11 +351,20 @@ pub fn load_or_create_token(data_dir: &Path) -> std::io::Result<String> {
     };
     #[cfg(not(any(unix, windows)))]
     let private = true;
-    if private && let Some(token) = read_token(data_dir) {
+    // Older releases gave the disk token to browsers. Rotate it once on upgrade.
+    // Keep the token file format compatible with existing CLI clients.
+    use sha2::{Digest, Sha256};
+    let marker = data_dir.join("api-token-generation");
+    let fingerprint = |token: &str| format!("{:x}", Sha256::digest(token.as_bytes()));
+    if private
+        && let Some(token) = read_token(data_dir)
+        && std::fs::read_to_string(&marker).ok().as_deref() == Some(&fingerprint(&token))
+    {
         return Ok(token);
     }
     let token = random_hex(32);
     crate::store::write_private(&path, format!("{token}\n").as_bytes())?;
+    crate::store::write_private(&marker, fingerprint(&token).as_bytes())?;
     Ok(token)
 }
 
@@ -386,6 +395,7 @@ pub fn new_challenge() -> String {
 pub struct Guard {
     addr: SocketAddr,
     token: Arc<str>,
+    browser_token: Arc<str>,
     /// One-time tickets for `seeagents open` → when they stop working.
     tickets: Arc<Mutex<HashMap<String, Instant>>>,
     /// Unix seconds of the last authenticated `/api` request (drives the adaptive quota refresh).
@@ -406,6 +416,7 @@ impl Guard {
         Self {
             addr,
             token: token.into(),
+            browser_token: random_hex(32).into(),
             tickets: Arc::default(),
             last_api_request: Arc::new(AtomicI64::new(0)),
         }
@@ -413,6 +424,10 @@ impl Guard {
 
     pub fn token(&self) -> &str {
         &self.token
+    }
+
+    pub(crate) fn browser_token(&self) -> &str {
+        &self.browser_token
     }
 
     /// A single-use ticket that [`Guard::redeem_ticket`] trades for the token within
@@ -444,7 +459,7 @@ impl Guard {
             .find(|k| crate::phone_crypto::same(k.as_bytes(), ticket.trim().as_bytes()))
             .cloned()?;
         tickets.remove(&key);
-        Some(self.token.to_string())
+        Some(self.browser_token.to_string())
     }
 
     /// Did a client talk to the API within the last `seconds`?
@@ -478,6 +493,7 @@ pub async fn guard(State(guard): State<Guard>, request: Request, next: Next) -> 
         if in_process
             || !needs_token(request.uri().path())
             || token_matches(&guard.token, bearer(authorization))
+            || token_matches(&guard.browser_token, bearer(authorization))
         {
             Ok(())
         } else {
@@ -702,14 +718,20 @@ mod tests {
         let guard = Guard::new(4747, "t".repeat(64));
         let ticket = guard.issue_ticket();
         assert_eq!(guard.redeem_ticket("wrong"), None);
-        assert_eq!(guard.redeem_ticket(&ticket).as_deref(), Some(guard.token()));
+        assert_eq!(
+            guard.redeem_ticket(&ticket).as_deref(),
+            Some(guard.browser_token())
+        );
         assert_eq!(guard.redeem_ticket(&ticket), None);
     }
 
     #[test]
     fn token_file_is_private_and_stable() {
         let dir = std::env::temp_dir().join(format!("seeagents-token-{}", uuid::Uuid::new_v4()));
+        let legacy = random_hex(32);
+        crate::store::write_private(&token_path(&dir), legacy.as_bytes()).unwrap();
         let first = load_or_create_token(&dir).unwrap();
+        assert_ne!(first, legacy);
         assert!(valid_token(&first));
         assert_eq!(load_or_create_token(&dir).unwrap(), first);
         assert_eq!(read_token(&dir).as_deref(), Some(first.as_str()));

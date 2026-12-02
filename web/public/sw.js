@@ -13,26 +13,26 @@ const TEXT = {
   ja: { allow: '許可', deny: '拒否', needs: '応答待ち', approval: '許可待ち', failed: '失敗', done: '完了', generic: 'エージェントが待っているか、作業を終えました。', more: 'ほか{n}件' },
   zh: { allow: '允许', deny: '拒绝', needs: '需要你', approval: '等待许可', failed: '失败', done: '完成', generic: '有智能体在等你，或已完成工作。', more: '另有 {n} 条' },
 };
-const lang = (() => {
-  const l = (self.navigator.language || 'en').toLowerCase();
+function language(locale) {
+  const l = (locale || 'en').toLowerCase();
   return l.startsWith('ko') ? 'ko' : l.startsWith('ja') ? 'ja' : l.startsWith('zh') ? 'zh' : 'en';
-})();
+}
 
 function unb64(s) {
   const b = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4));
   return Uint8Array.from(b, (c) => c.charCodeAt(0));
 }
 
-function hosts() {
+function readPreference(key) {
   return new Promise((resolve) => {
     const req = indexedDB.open('seeagents', 1);
     req.onupgradeneeded = () => req.result.createObjectStore('kv');
-    req.onerror = () => resolve([]);
+    req.onerror = () => resolve(null);
     req.onsuccess = () => {
       const db = req.result;
-      const get = db.transaction('kv').objectStore('kv').get('phone_hosts');
-      get.onsuccess = () => { db.close(); resolve(Array.isArray(get.result) ? get.result : []); };
-      get.onerror = () => { db.close(); resolve([]); };
+      const get = db.transaction('kv').objectStore('kv').get(key);
+      get.onsuccess = () => { db.close(); resolve(get.result); };
+      get.onerror = () => { db.close(); resolve(null); };
     };
   });
 }
@@ -43,7 +43,8 @@ function b64(bytes) {
 
 async function contents(env) {
   if (!env || !env.n || !env.c) return null;
-  for (const host of await hosts()) {
+  const hosts = await readPreference('phone_hosts').catch(() => null);
+  for (const host of Array.isArray(hosts) ? hosts : []) {
     try {
       if (host.via !== self.location.origin) continue;
       const plain = self.nacl.secretbox.open(unb64(env.c), unb64(env.n), unb64(host.key));
@@ -100,7 +101,8 @@ self.addEventListener('push', (event) => {
   event.waitUntil(
     Promise.resolve().then(() => event.data && event.data.json()).catch(() => null).then(async (env) => {
       const item = await contents(env);
-      const t = TEXT[lang];
+      const preferred = await readPreference('phone_language').catch(() => null);
+      const t = TEXT[language(typeof preferred === 'string' ? preferred : self.navigator.language)];
       const base = { icon: '/icons/icon-192.png', badge: '/icons/icon-192.png', renotify: true };
       if (!item) {
         return self.registration.showNotification('SeeAgents', { ...base, body: t.generic, tag: 'seeagents' });

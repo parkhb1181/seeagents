@@ -191,6 +191,22 @@ export function workerHosts(hosts: PhoneCreds[]): Promise<void> {
   });
 }
 
+/** Store only the resolved UI language for push notices when no app window is open. */
+export function workerLanguage(lang: string): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof indexedDB === 'undefined') return resolve();
+    const req = indexedDB.open('seeagents', 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('kv');
+    req.onerror = () => resolve();
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction('kv', 'readwrite');
+      tx.objectStore('kv').put(lang, 'phone_language');
+      tx.oncomplete = tx.onerror = tx.onabort = () => { db.close(); resolve(); };
+    };
+  });
+}
+
 /** Phone mode: on a phone origin with a pairing. */
 /** Where the Android app is published (a GitHub release asset of this repository). */
 export const APK_URL = 'https://github.com/parkhb1181/seeagents/releases/latest/download/seeagents-android.apk';

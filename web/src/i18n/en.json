@@ -151,6 +151,7 @@
     "failed": "{n} failed"
   },
   "composer": {
+    "resendDraft": "The composer is busy. Try again when it is ready.",
     "voiceStart": "Start dictation",
     "voiceStop": "Stop dictation",
     "voiceFailed": "Speech recognition unavailable or denied.",
@@ -666,7 +667,8 @@
     "worktree": "Start in a new git worktree",
     "worktreeHint": "its own branch and folder, so parallel agents don't collide",
     "branch": "Branch name",
-    "browse": "Browse…"
+    "browse": "Browse…",
+    "folderManual": "Enter the folder path directly."
   },
   "notices": {
     "title": "While you were away",
@@ -725,6 +727,7 @@
     "scheduleName": "Continue: {title}"
   },
   "terminal": {
+    "error": "Could not connect to the shell.",
     "title": "Terminal in this folder",
     "open": "Shell connected",
     "connecting": "Opening…",

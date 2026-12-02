@@ -191,21 +191,37 @@ let shellSeq = 0;
  */
 function PaneAsks({ asks }: { asks: Approval[] }) {
   const { t } = useT();
-  const [busy, setBusy] = useState<string | null>(null);
-  const [failed, setFailed] = useState<string | null>(null);
+  const busy = useRef(new Set<string>());
+  const [blocked, setBlocked] = useState<Set<string>>(() => new Set());
+  const [failed, setFailed] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    const ids = new Set(asks.map(a => a.id));
+    for (const id of busy.current) if (!ids.has(id)) busy.current.delete(id);
+    setBlocked(prev => prev.size === busy.current.size ? prev : new Set(busy.current));
+    setFailed(prev => {
+      const next = new Set([...prev].filter(id => ids.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [asks]);
   const answer = (id: string, decision: 'allow' | 'deny', answers?: Record<string, string>) => {
-    setBusy(id);
-    setFailed(null);
+    if (busy.current.has(id)) return;
+    busy.current.add(id);
+    setBlocked(new Set(busy.current));
+    setFailed((prev) => { const next = new Set(prev); next.delete(id); return next; });
     api
       .answerApproval(id, decision, answers)
       .then(
         () => undefined,
         // 404: already answered elsewhere (phone) or withdrawn; the live feed drops it.
-        (e: unknown) => {
-          if (!(e instanceof ApiError && e.status === 404)) setFailed(id);
+        async (e: unknown) => {
+          if (e instanceof ApiError && e.status === 404) {
+            try { if (!(await api.getApprovals()).some(a => a.id === id)) return; } catch { /* show failure */ }
+          }
+          busy.current.delete(id);
+          setBlocked(new Set(busy.current));
+          setFailed((prev) => new Set(prev).add(id));
         },
-      )
-      .finally(() => setBusy(null));
+      );
   };
   return (
     <>
@@ -215,21 +231,21 @@ function PaneAsks({ asks }: { asks: Approval[] }) {
             <StatusDot status="needs" /> {a.questions ? t('approvals.asks') : t('approvals.wants', { tool: a.tool })}
           </span>
           {a.questions ? (
-            <QuestionForm questions={a.questions} busy={busy === a.id} onSend={(ans) => answer(a.id, 'allow', ans)} onSkip={() => answer(a.id, 'deny')} />
+            <QuestionForm questions={a.questions} busy={blocked.has(a.id)} onSend={(ans) => answer(a.id, 'allow', ans)} onSkip={() => answer(a.id, 'deny')} />
           ) : (
             <>
               {a.detail && <pre className="needs-ask pane-ask-detail">{a.detail}</pre>}
               <div className="approval-actions pane-ask-actions">
-                <button type="button" className="btn btn-danger-quiet" disabled={busy === a.id} onClick={() => answer(a.id, 'deny')}>
+                <button type="button" className="btn btn-danger-quiet" disabled={blocked.has(a.id)} onClick={() => answer(a.id, 'deny')}>
                   {t('approvals.deny')}
                 </button>
-                <button type="button" className="btn btn-primary" disabled={busy === a.id} onClick={() => answer(a.id, 'allow')}>
+                <button type="button" className="btn btn-primary" disabled={blocked.has(a.id)} onClick={() => answer(a.id, 'allow')}>
                   {t('approvals.allow')}
                 </button>
               </div>
             </>
           )}
-          {failed === a.id && (
+          {failed.has(a.id) && (
             <span className="approval-error" role="alert">
               {t('approvals.failed')}
             </span>
@@ -260,6 +276,7 @@ const Composer = memo(function Composer({
   insert,
   getHistory,
   feed,
+  refreshBoard,
 }: {
   session: BoardSession;
   account: PaneAccount | null;
@@ -274,6 +291,7 @@ const Composer = memo(function Composer({
   getHistory: () => string[];
   /** The owned session's live feed: approvals and questions answered right here, summary state. */
   feed: LiveStore;
+  refreshBoard: () => void;
 }) {
   const { t } = useT();
   const approvals = useLiveSelect(feed, selApprovals, jsonEqual);
@@ -282,6 +300,11 @@ const Composer = memo(function Composer({
   const compacted = useLiveSelect(feed, selCompacted, jsonEqual);
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
+  const sendLock = useRef(false);
+  const stopLock = useRef(false);
+  const compactLock = useRef(false);
+  const [stopping, setStopping] = useState(false);
+  const [requestCompact, setRequestCompact] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
   const [runs, setRuns] = useState<ShellRun[]>([]);
   const [images, setImages] = useState<{ path: string; preview: string }[]>([]);
@@ -295,7 +318,12 @@ const Composer = memo(function Composer({
   useEffect(() => {
     if (!insert) return;
     recall.current = -1;
-    if (insert.mode === 'send') send(insert.text);
+    if (insert.mode === 'send') {
+      if (sendLock.current || busy || locked || attaching > 0 || shellBusy) {
+        setText(cur => cur || insert.text);
+        setNotice({ tone: 'ok', text: t('composer.resendDraft') });
+      } else send(insert.text);
+    }
     else if (insert.mode === 'replace') setText(insert.text);
     else setText((cur) => (cur.trim() ? `${cur.trimEnd()}\n\n${insert.text}` : insert.text));
     input.current?.focus();
@@ -421,7 +449,7 @@ const Composer = memo(function Composer({
 
   const send = (override?: string) => {
     const raw = (override ?? text).trim();
-    if ((!raw && images.length === 0) || busy || locked || attaching > 0) return;
+    if ((!raw && images.length === 0) || busy || sendLock.current || locked || attaching > 0) return;
     if (override === undefined && bash) {
       const command = raw.slice(1).trim();
       if (command) runShell(command);
@@ -460,7 +488,12 @@ const Composer = memo(function Composer({
     if (!mayNeedPaste) clearSubmitted();
     setForkNext(false);
     setNotice(null);
-    const deliver = () => {
+    const deliver = (): void => {
+      if (sendLock.current) {
+        outbox.failed(pendingId, t('composer.resendDraft'), deliver);
+        return;
+      }
+      sendLock.current = true;
       setBusy(true);
       api
         .sendPrompt(payload)
@@ -500,7 +533,7 @@ const Composer = memo(function Composer({
           if (mayNeedPaste) clearSubmitted();
           outbox.failed(pendingId, e instanceof Error ? e.message : String(e), deliver);
         })
-        .finally(() => setBusy(false));
+        .finally(() => { sendLock.current = false; setBusy(false); });
     };
     deliver();
   };
@@ -514,7 +547,8 @@ const Composer = memo(function Composer({
       input.current?.focus();
       return;
     }
-    if (busy || shellBusy || attaching > 0) return;
+    if (busy || sendLock.current || shellBusy || attaching > 0) return;
+    sendLock.current = true;
     setBusy(true);
     api
       .newSession({ provider: session.provider, cwd: session.cwd, prompt: withContext(prompt), ...choice })
@@ -526,15 +560,19 @@ const Composer = memo(function Composer({
         // Known at once (Claude): show the new conversation here.
         if (r.session_id) onSwitch({ provider: session.provider, id: r.session_id });
         else setNotice({ tone: 'ok', text: t('composer.newStarted') });
+        refreshBoard();
       }, fail)
-      .finally(() => setBusy(false));
+      .finally(() => { sendLock.current = false; setBusy(false); });
   };
 
   const stop = () => {
+    if (stopLock.current) return;
+    stopLock.current = true;
+    setStopping(true);
     api.stopRun(session.provider, session.id).then(
       (r) => setNotice({ tone: 'ok', text: r.stopped ? t('composer.stopped') : t('composer.notRunning') }),
       fail,
-    );
+    ).finally(() => { stopLock.current = false; setStopping(false); refreshBoard(); });
   };
 
   const pick = (c: SlashCommand) => {
@@ -610,7 +648,7 @@ const Composer = memo(function Composer({
     }
   };
 
-  const canStop = running && images.length === 0;
+  const canStop = running || (managed && needs);
   const prefill = (prefix: string) => {
     setText(prefix);
     requestAnimationFrame(() => {
@@ -623,6 +661,9 @@ const Composer = memo(function Composer({
   const resume = resumeCommand(session.provider, session.id);
   const canCompact = !onPhone && managed && session.provider !== 'antigravity';
   const compactNow = () => {
+    if (compactLock.current || compacting || running || needs) return;
+    compactLock.current = true;
+    setRequestCompact(true);
     setNotice(null);
     api.compactSession(session.provider, session.id).then(
       () => setNotice({ tone: 'ok', text: t('ctx.started') }),
@@ -630,7 +671,7 @@ const Composer = memo(function Composer({
         const msg = e instanceof Error ? e.message : String(e);
         setNotice({ tone: 'error', text: msg === 'not_compacted' ? t('ctx.notCompacted') : msg });
       },
-    );
+    ).finally(() => { compactLock.current = false; setRequestCompact(false); });
   };
   const plusItems: MenuItem[] = [
     { key: 'attach', label: <MenuLabel text={t('composer.attach')} keys="I" />, shortcut: 'i', disabled: locked || images.length >= 6, onSelect: () => fileInput.current?.click() },
@@ -641,7 +682,7 @@ const Composer = memo(function Composer({
       ? [{ key: 'fork', label: <MenuLabel text={forkNext ? t('composer.forkOff') : t('composer.plusFork')} keys="B" />, shortcut: 'b', disabled: locked, onSelect: () => { setNewNext(false); setForkNext((v) => !v); input.current?.focus(); } }]
       : []),
     ...(canCompact
-      ? [{ key: 'compact', label: <MenuLabel text={t('ctx.compactNow')} keys="C" />, shortcut: 'c', disabled: compacting || session.status === 'running', onSelect: compactNow }]
+      ? [{ key: 'compact', label: <MenuLabel text={t('ctx.compactNow')} keys="C" />, shortcut: 'c', disabled: compacting || requestCompact || running || needs, onSelect: compactNow }]
       : []),
     { key: 'new', separator: true, label: <MenuLabel text={t('composer.new')} keys="N" />, shortcut: 'n', disabled: busy || shellBusy || attaching > 0, onSelect: startNew },
     ...(resume && !onPhone
@@ -838,8 +879,9 @@ const Composer = memo(function Composer({
         )}
         {/* Working and nothing typed: the send spot stops the turn (as in the Claude app).
             Once there is text, it sends again, and the message waits its turn. */}
-        {canStop && !text.trim() ? (
-          <button type="button" className="icon-btn icon-act btn-send btn-stop" aria-label={t('composer.stop')} title={t('composer.stop')} onClick={stop}>
+        {canStop && (text.trim() || images.length > 0) && <button type="button" className="icon-btn icon-act btn-stop" aria-label={t('composer.stop')} title={t('composer.stop')} disabled={stopping} onClick={stop}><Square size={14} fill="currentColor" aria-hidden="true" /></button>}
+        {canStop && !text.trim() && images.length === 0 ? (
+          <button type="button" className="icon-btn icon-act btn-send btn-stop" aria-label={t('composer.stop')} title={t('composer.stop')} disabled={stopping} onClick={stop}>
             <Square size={14} fill="currentColor" aria-hidden="true" />
           </button>
         ) : (
@@ -874,7 +916,8 @@ const Composer = memo(function Composer({
           <ContextRing
             used={session.context.used}
             window={session.context.window}
-            compacting={compacting}
+            compacting={compacting || requestCompact}
+            disabled={running || needs}
             onCompact={canCompact ? compactNow : undefined}
           />
         )}
@@ -920,6 +963,23 @@ function paneCopyItems(
   ];
 }
 
+/** The elapsed display is the sole consumer of the running session clock.
+ * Keep it ticking without waking the composer and transcript on every poll. */
+function RunningElapsed({ startedAt, fallback }: { startedAt: string | null; fallback: number }) {
+  const { lang } = useT();
+  const [now, setNow] = useState(Date.now);
+  const start = startedAt ? Date.parse(startedAt) : NaN;
+  useEffect(() => {
+    if (!Number.isFinite(start)) return;
+    const tick = () => { if (!document.hidden) setNow(Date.now()); };
+    tick();
+    const id = setInterval(tick, 1000);
+    document.addEventListener('visibilitychange', tick);
+    return () => { clearInterval(id); document.removeEventListener('visibilitychange', tick); };
+  }, [start]);
+  return <> · {fmtDuration(Number.isFinite(start) ? (now - start) / 1000 : fallback, lang)}</>;
+}
+
 export interface PaneProps {
   paneRef: PaneRef;
   session: BoardSession | undefined;
@@ -933,6 +993,7 @@ export interface PaneProps {
   showClose: boolean;
   account: PaneAccount | null;
   boardReady: boolean;
+  refreshBoard: () => void;
   drag: { canSplit: boolean; hover: DropZone | null; onHover: (zone: DropZone | null) => void } | null;
   onFocus: (index: number) => void;
   onClose: (index: number) => void;
@@ -961,13 +1022,14 @@ function PaneView({
   showClose,
   account,
   boardReady,
+  refreshBoard,
   drag,
   onFocus,
   onClose,
   onSwitch: switchAt,
   style,
 }: PaneProps) {
-  const { t, lang } = useT();
+  const { t } = useT();
   const [menu, setMenu] = useState(false);
   const [changesOnly, setChangesOnly] = useState(false);
   const [review, setReview] = useState(false);
@@ -1016,7 +1078,7 @@ function PaneView({
   // The phone keeps its layout locally. Opening a past session there does not add
   // it to the desktop board, but its paged transcript is still available by id.
   const archive = phone && hasTranscript && !session;
-  const state = useSessionEvents(paneRef, focused, hasTranscript && (Boolean(session) || archive), session?.status === 'running' || liveRunning);
+  const state = useSessionEvents(paneRef, focused, hasTranscript && (Boolean(session) || archive), session?.status === 'running' || liveRunning, archive);
   const rewindMessages = useMemo(() => state.events.filter((e) => e.kind === 'user').map((e) => ({ offset: e.offset, text: e.text, at: e.timestamp })), [state.events]);
   const userTexts = useMemo(() => state.events.filter((e) => e.kind === 'user').map((e) => e.text), [state.events]);
   const userTextsRef = useRef(userTexts);
@@ -1133,7 +1195,7 @@ function PaneView({
         {session && (
           <span className={`pane-status st-${session.status}`}>
             {t(`status.${session.status}`)}
-            {session.status === 'running' && ` · ${fmtDuration(session.elapsed_seconds, lang)}`}
+            {session.status === 'running' && <RunningElapsed startedAt={session.started_at} fallback={session.elapsed_seconds} />}
           </span>
         )}
         <button
@@ -1248,18 +1310,18 @@ function PaneView({
           {hasTranscript && showDock && session.subagents.length > 0 && (
             <SubagentDock provider={session.provider} sessionId={session.id} subs={session.subagents} />
           )}
-          <Composer session={session} account={account} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} />
+          <Composer session={session} account={account} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} refreshBoard={refreshBoard} />
           {terminal && !phoneMode() && (
             <Suspense fallback={null}>
               <TerminalDrawer pane={paneRef} onCollapse={() => setTerminal(false)} />
             </Suspense>
           )}
         </>
-      ) : archive ? (
+      ) : archive && !(state.error instanceof ApiError && state.error.status === 404) ? (
         <Transcript state={state} live={false} changesOnly={changesOnly} />
       ) : (
         <div className="pane-missing">
-          {boardReady ? (
+          {boardReady || (archive && state.error instanceof ApiError && state.error.status === 404) ? (
             <StateCard title={t('pane.missingTitle')} body={t('pane.missingBody')} action={{ label: t('pane.close', { n }), onClick: () => onClose(index) }} />
           ) : (
             <StateCard title={t('common.loading')} />

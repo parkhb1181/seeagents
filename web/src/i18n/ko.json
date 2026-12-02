@@ -151,6 +151,7 @@
     "failed": "실패 {n}"
   },
   "composer": {
+    "resendDraft": "입력창이 사용 중입니다. 준비되면 다시 시도하세요.",
     "voiceStart": "음성 입력 시작",
     "voiceStop": "음성 입력 중지",
     "voiceFailed": "음성 인식을 사용할 수 없거나 권한이 거부되었습니다.",
@@ -666,7 +667,8 @@
     "worktree": "새 git worktree에서 시작",
     "worktreeHint": "브랜치와 폴더를 따로 만들어 여러 에이전트가 서로 부딪히지 않게",
     "branch": "브랜치 이름",
-    "browse": "찾아보기"
+    "browse": "찾아보기",
+    "folderManual": "폴더 경로를 직접 입력하세요."
   },
   "notices": {
     "title": "자리 비운 사이",
@@ -725,6 +727,7 @@
     "scheduleName": "이어서 하기: {title}"
   },
   "terminal": {
+    "error": "셸에 연결하지 못했습니다.",
     "title": "이 폴더에서 터미널",
     "open": "셸 연결됨",
     "connecting": "여는 중…",

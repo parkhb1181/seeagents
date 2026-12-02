@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { useSettings } from '../state/app';
 import { scheduleError, scheduleInput } from '../lib/schedule';
 import { effortLabel } from './ModelCard';
 import { WorktreeSetup } from './Worktrees';
@@ -444,28 +445,38 @@ function toLocalInput(iso: string): string {
 function FolderField({ value, onChange, folders, label }: { value: string; onChange: (v: string) => void; folders: string[]; label: string }) {
   const { t } = useT();
   const id = useMemo(() => `folders-${Math.random().toString(36).slice(2)}`, []);
+  const { meta } = useSettings();
   const [picking, setPicking] = useState(false);
+  const [pickError, setPickError] = useState<string | null>(null);
   const pick = () => {
     setPicking(true);
+    setPickError(null);
     api
       .pickFolder()
       .then((r) => {
         if (r.path) onChange(r.path);
       })
-      .catch(() => {})
+      .catch((e) => setPickError(errText(e)))
       .finally(() => setPicking(false));
   };
   return (
     <label className="field">
       <span>{label}</span>
       <span className="folder-row">
-        <input className="input" list={id} value={value} placeholder="~/project" onChange={(e) => onChange(e.target.value)} />
-        {!phoneMode() && (
+        {phoneMode() ? (
+          <select className="input" value={value} onChange={e => onChange(e.target.value)}>
+            {folders.length === 0 && <option value="">{t('tabs.noFolders')}</option>}
+            {folders.map(folder => <option key={folder} value={folder}>{folder}</option>)}
+          </select>
+        ) : <input className="input" list={id} value={value} placeholder="~/project" onChange={(e) => onChange(e.target.value)} />}
+        {!phoneMode() && meta?.platform === 'macos' && (
           <button type="button" className="btn btn-small" disabled={picking} onClick={pick}>
             {t('library.browse')}
           </button>
         )}
       </span>
+      {!phoneMode() && meta && meta.platform !== 'macos' && <span className="muted small">{t('library.folderManual')}</span>}
+      {pickError && <span className="inline-error" role="alert">{pickError}</span>}
       <datalist id={id}>
         {folders.map((f) => (
           <option key={f} value={f} />
@@ -731,8 +742,10 @@ export function NewSessionDialog({
   const account = selectedAccount(readyAccounts, pickedAccount);
   // A branch name from the first words of the message until the user types one.
   const suggested = useMemo(() => slugBranch(prompt), [prompt]);
+  const startLock = useRef(false);
   const start = async () => {
-    if (busy || setupRunning || (useWorktree && !created && !repo)) return;
+    if (startLock.current || busy || (phoneMode() && !folders.includes(cwd)) || setupRunning || (useWorktree && !created && !repo)) return;
+    startLock.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -758,7 +771,7 @@ export function NewSessionDialog({
         onClose();
       } else setStarted(true);
     } catch (e) { setError(errText(e)); }
-    finally { setBusy(false); }
+    finally { startLock.current = false; setBusy(false); }
   };
   return (
     <Dialog title={t('library.newSession')} onClose={onClose} wide>
@@ -775,7 +788,7 @@ export function NewSessionDialog({
         <div className="form-stack">
           <ProviderField options={['claude', 'codex', 'antigravity'] as const} value={provider} onChange={(p) => { setProvider(p); setAccount(null); setModel(''); setEffort(''); setPerm({}); }} />
           {readyList === undefined && <p className="muted small">{t('common.loading')}</p>}
-          <AccountField ready={readyAccounts} value={account} onChange={setAccount} />
+          {!phoneMode() && <AccountField ready={readyAccounts} value={account} onChange={setAccount} />}
           {!created && <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />}
           <label className="field">
             <span>{t('library.firstMessage')}</span>
@@ -805,7 +818,7 @@ export function NewSessionDialog({
               </div>
             </div>
           )}
-          {!created && <label className="check-row">
+          {!phoneMode() && !created && <label className="check-row">
             <input type="checkbox" checked={useWorktree} onChange={(e) => setUseWorktree(e.target.checked)} />
             <span>
               {t('library.worktree')}
@@ -831,7 +844,7 @@ export function NewSessionDialog({
           {created && <WorktreeSetup cwd={created.path} created={created} onRunning={setSetupRunning} />}
           {error && <p className="inline-error" role="alert">{t('common.failed', { msg: WT_ERR[error] ? t(WT_ERR[error]) : error })}</p>}
           <div className="btn-row">
-            <button type="button" className="btn btn-primary" disabled={busy || readyList === undefined || setupRunning || !prompt.trim() || (useWorktree && !created && !repo)} onClick={start}>
+            <button type="button" className="btn btn-primary" disabled={busy || readyList === undefined || (phoneMode() && !folders.includes(cwd)) || setupRunning || !prompt.trim() || (useWorktree && !created && !repo)} onClick={start}>
               {t(useWorktree && !created && repo?.setup.sources.length ? 'worktrees.create' : 'library.start')}
             </button>
             <button type="button" className="btn" onClick={onClose}>

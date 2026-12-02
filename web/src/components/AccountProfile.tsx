@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { KeyRound, RefreshCw } from 'lucide-react';
 import { api } from '../api';
+import { phoneMode } from '../lib/phone';
 import { useT } from '../i18n';
 import { accountName, maskEmail, maskEmails } from '../lib/format';
-import { useData, useSettings } from '../state/app';
+import { useDashboard, useSettings } from '../state/app';
 import type { AccountProfile, BoardProvider, PublicAccount, DashboardResponse } from '../types';
 import { CopyButton } from './ui';
 
@@ -34,6 +35,7 @@ export function reloadProfiles(): Promise<AccountProfile[]> {
 export function useProfiles(): AccountProfile[] | null {
   const [list, setList] = useState(cache);
   useEffect(() => {
+    if (phoneMode()) return;
     listeners.add(setList);
     reloadProfiles().catch(() => { if (!cache) publish([]); });
     return () => {
@@ -48,7 +50,8 @@ type ReadyAccount = PublicAccount & { profileRank?: number };
 
 export function useReadyAccounts(provider: BoardProvider): ReadyAccount[] | undefined {
   const profiles = useProfiles();
-  const { dashboard } = useData();
+  const dashboard = useDashboard();
+  if (phoneMode()) return [];
   if (provider === 'claude' && (profiles === null || dashboard.loading)) return undefined;
   return readyAccounts(provider, profiles, dashboard.data);
 }

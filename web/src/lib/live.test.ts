@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { addPending, caughtUp, cutAt, PENDING_TTL_MS, reconcilePending, revealStep, sameMessage, sinceIndex, splitStable, type Pending } from './live';
+import { addPending, caughtUp, cutAt, PENDING_TTL_MS, reconcilePending, revealStep, sameMessage, sinceIndex, splitStable, extendStable, sseFrames, type Pending } from './live';
 
 const K = 'claude:s1';
 const base = { key: K, at: 1000, state: 'sent' as const };
@@ -157,4 +157,27 @@ describe('live reply', () => {
     expect(splitStable('a\n\n```\nx\n\ny\n```\n\nb')).toEqual({ done: ['a', '```\nx\n\ny\n```'], tail: 'b' });
     expect(splitStable('```\nx\n\ny')).toEqual({ done: [], tail: '```\nx\n\ny' });
   });
+});
+
+it('parses incremental Markdown identically to a fresh parse, including fences and rewrites', () => {
+  const text = 'one\n\n\n```js\nx\n\n```\n\nthree\n\nfour';
+  let state = { text: '', done: [] as string[], tail: '' };
+  for (let i = 1; i <= text.length; i++) {
+    state = extendStable(state, text.slice(0, i));
+    expect({ done: state.done, tail: state.tail }).toEqual(splitStable(state.text));
+  }
+  expect(extendStable(state, 'rewrite')).toEqual({ text: 'rewrite', ...splitStable('rewrite') });
+});
+
+it('does not consume a late previous segment with an older similar prefix', () => {
+  const blocks = [{ kind: 'user', text: 'q' }, { kind: 'say', text: 'See path /alpha' }, { kind: 'say', text: 'See path /beta' }];
+  expect(caughtUp('See path /gamma', blocks, false, { since: 2, previous: 'See path /beta' })).toBe(false);
+});
+
+it('accepts LF and CRLF SSE frames split across chunks', () => {
+  const a = sseFrames(': keepalive\r\n\r\ndata: {"text":"x"}\r\n\r');
+  expect(a.data).toEqual([]);
+  const b = sseFrames(a.rest + '\ndata: {"text":"y"}\n\n');
+  expect(b.data).toEqual(['{"text":"x"}', '{"text":"y"}']);
+  expect(b.rest).toBe('');
 });

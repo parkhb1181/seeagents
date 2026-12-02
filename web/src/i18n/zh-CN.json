@@ -151,6 +151,7 @@
     "failed": "失败 {n}"
   },
   "composer": {
+    "resendDraft": "输入框正忙，请在准备就绪后重试。",
     "voiceStart": "开始语音输入",
     "voiceStop": "停止语音输入",
     "voiceFailed": "语音识别不可用或权限被拒绝。",
@@ -666,7 +667,8 @@
     "worktree": "在新的 git worktree 中开始",
     "worktreeHint": "单独的分支和文件夹，并行的智能体互不干扰",
     "branch": "分支名",
-    "browse": "浏览…"
+    "browse": "浏览…",
+    "folderManual": "请直接输入文件夹路径。"
   },
   "notices": {
     "title": "离开期间",
@@ -725,6 +727,7 @@
     "scheduleName": "继续：{title}"
   },
   "terminal": {
+    "error": "无法连接到终端。",
     "title": "在此文件夹打开终端",
     "open": "Shell 已连接",
     "connecting": "正在打开…",

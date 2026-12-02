@@ -1,3 +1,5 @@
+import type { BoardSnapshot } from '../types';
+
 // Small helpers that keep object identity stable across polls, so memoized
 // components skip rendering when nothing they show has changed.
 
@@ -95,4 +97,33 @@ export class Lru<K, V> {
   get size(): number {
     return this.map.size;
   }
+}
+
+/** Age is server bookkeeping; no view uses it. Preserve rows when only that field
+ * changes, including rows which moved within a status group. */
+export function shareBoard(prev: BoardSnapshot | undefined, next: BoardSnapshot): BoardSnapshot {
+  if (!prev) return next;
+  const old = new Map(Object.values(prev.groups).flat().map(s => [s.provider + ':' + s.id, s]));
+  const groups = { ...next.groups };
+  const statuses = Object.keys(groups) as (keyof typeof groups)[];
+  for (const status of statuses) {
+    groups[status] = groups[status].map(s => {
+      const prior = old.get(s.provider + ':' + s.id);
+      if (!prior) return s;
+      const elapsed = s.status === 'running' && prior.status === 'running' &&
+        s.started_at === prior.started_at && s.started_at && Number.isFinite(Date.parse(s.started_at))
+        ? prior.elapsed_seconds : s.elapsed_seconds;
+      return structuralShare(prior, { ...s, age_seconds: prior.age_seconds, ...(elapsed === s.elapsed_seconds ? {} : { elapsed_seconds: elapsed }) });
+    });
+  }
+  // The groups have already been shared by identity, not by array index.
+  for (const status of statuses) {
+    const oldGroup = prev.groups[status];
+    if (oldGroup.length === groups[status].length && groups[status].every((s, i) => s === oldGroup[i])) groups[status] = oldGroup;
+  }
+  const stableGroups = statuses.every(status => groups[status] === prev.groups[status]) ? prev.groups : groups;
+  const { groups: oldGroups, ...oldRest } = prev;
+  const { groups: _nextGroups, ...nextRest } = next;
+  const rest = shareSnapshot(oldRest, nextRest, ['generated_at']);
+  return stableGroups === oldGroups && rest === oldRest ? prev : { ...rest, generated_at: next.generated_at, groups: stableGroups };
 }

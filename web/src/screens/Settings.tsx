@@ -1,6 +1,7 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { api } from '../api';
+import { phoneMode } from '../lib/phone';
 import { PriceEditor, ThresholdEditor } from '../components/QuotaSettings';
 import { AddAccountDialog } from '../components/AccountDialogs';
 import { Mark, Switch } from '../components/ui';
@@ -8,15 +9,15 @@ import { LANGS, LANG_NAMES, useT, type TKey } from '../i18n';
 import { compactMinuteOptions, diagnostics } from '../state/settings';
 import { fmtTime } from '../lib/format';
 import { pairingError } from '../lib/pairing';
-import { useData, useSettings } from '../state/app';
+import { useDashboard, useSettings } from '../state/app';
 import type { LangSetting, PairingOffer, QuotaRefresh, RemoteStatus, Settings as SettingsShape } from '../types';
 
 type Row =
   | { kind: 'toggle'; label: string; desc?: string; disabled?: boolean; value: boolean; set: (v: boolean) => void }
-  | { kind: 'select'; label: string; desc?: string; value: string; options: { value: string; label: string }[]; set: (v: string) => void }
+  | { kind: 'select'; label: string; desc?: string; disabled?: boolean; value: string; options: { value: string; label: string }[]; set: (v: string) => void }
   | { kind: 'text'; label: string; desc?: string; value: string; placeholder?: string; set: (v: string) => void }
   | { kind: 'time'; label: string; desc?: string; start: string; end: string; disabled: boolean; set: (start: string, end: string) => void }
-  | { kind: 'button'; label: string; desc?: string; action: string; primary?: boolean; onClick: () => void }
+  | { kind: 'button'; label: string; desc?: string; disabled?: boolean; action: string; primary?: boolean; onClick: () => void }
   | { kind: 'info'; label: string; desc?: string; value: string; mono?: boolean };
 
 interface Section {
@@ -47,7 +48,7 @@ function TextRow({ row }: { row: Extract<Row, { kind: 'text' }> }) {
       spellCheck={false}
       onChange={(e) => setDraft(e.target.value)}
       onBlur={commit}
-      onKeyDown={(e) => e.key === 'Enter' && commit()}
+      onKeyDown={(e) => (e.key === 'Enter' || e.key === 'Escape') && !e.nativeEvent.isComposing && commit()}
     />
   );
 }
@@ -59,7 +60,7 @@ function RowControl({ row }: { row: Row }) {
       return <Switch checked={row.value} onChange={row.set} label={row.label} disabled={row.disabled} />;
     case 'select':
       return (
-        <select className="input" aria-label={row.label} value={row.value} onChange={(e) => row.set(e.target.value)}>
+        <select className="input" aria-label={row.label} disabled={row.disabled} value={row.value} onChange={(e) => row.set(e.target.value)}>
           {row.options.map((o) => (
             <option key={o.value} value={o.value}>
               {o.label}
@@ -79,7 +80,7 @@ function RowControl({ row }: { row: Row }) {
       );
     case 'button':
       return (
-        <button type="button" className={`btn${row.primary ? ' btn-primary' : ''}`} onClick={row.onClick}>
+        <button type="button" className={`btn${row.primary ? ' btn-primary' : ''}`} disabled={row.disabled} onClick={row.onClick}>
           {row.action}
         </button>
       );
@@ -90,8 +91,9 @@ function RowControl({ row }: { row: Row }) {
 
 export function Settings() {
   const { t, lang } = useT();
+  const phone = phoneMode();
   const { settings: s, meta, patch, saveError } = useSettings();
-  const { dashboard } = useData();
+  const dashboard = useDashboard();
   const [tab, setTab] = useState<SectionId>(() => (new URLSearchParams(location.hash.split('?')[1] ?? '').get('tab') === 'phone' ? 'phone' : 'general'));
   const [query, setQuery] = useState('');
   const [adding, setAdding] = useState(false);
@@ -100,19 +102,30 @@ export function Settings() {
   const [remote, setRemote] = useState<RemoteStatus | null>(null);
   const [offer, setOffer] = useState<PairingOffer | null>(null);
   const [phoneError, setPhoneError] = useState<string | null>(null);
+  const [phoneBusy, setPhoneBusy] = useState(false);
+  const phoneLock = useRef(false);
+  const [remoteError, setRemoteError] = useState<string | null>(null);
+  const remoteSequence = useRef(0);
 
   // Phone access status, polled only while its tab is open (a paired phone shows up here).
   useEffect(() => {
-    if (tab !== 'phone' && !query) return;
+    if (phone || (tab !== 'phone' && !query)) return;
     let live = true;
-    const load = () => api.getRemote().then((r) => live && setRemote(r), () => {});
+    const load = () => {
+      if (phoneLock.current) return;
+      const seq = ++remoteSequence.current;
+      api.getRemote().then(
+        r => { if (live && seq === remoteSequence.current) { setRemote(r); setRemoteError(r.error ?? null); } },
+        e => { if (live && seq === remoteSequence.current) setRemoteError(e instanceof Error ? e.message : String(e)); },
+      );
+    };
     load();
     const timer = setInterval(load, 3000);
     return () => {
       live = false;
       clearInterval(timer);
     };
-  }, [tab, query]);
+  }, [tab, query, phone]);
   useEffect(() => {
     // Drop the QR once it was used (a new phone appeared) or expired.
     if (offer && remote && (!remote.enabled || !remote.offer_expires_at)) setOffer(null);
@@ -163,34 +176,36 @@ export function Settings() {
   };
 
   const errorText = (e: unknown) => pairingError(t, e);
-  const pairPhone = () => {
+  const phoneAction = async (action: () => Promise<void>) => {
+    if (phoneLock.current) return;
+    phoneLock.current = true;
+    remoteSequence.current++;
+    setPhoneBusy(true);
     setPhoneError(null);
-    api.pairPhone().then(
-      // Show the QR only together with a status that knows about it, or the
-      // "used or expired" check below would drop it at once.
-      (o) =>
-        api.getRemote().then(
-          (r) => {
-            setRemote(r);
-            setOffer(o);
-          },
-          () => setOffer(o),
-        ),
-      (e: unknown) => setPhoneError(errorText(e)),
-    );
+    try { await action(); } catch (e) { setPhoneError(errorText(e)); }
+    finally { phoneLock.current = false; setPhoneBusy(false); }
   };
-  const disablePhone = () => {
+  const updateRemote = (r: RemoteStatus) => {
+    setRemote(r);
+    setRemoteError(r.error ?? null);
+  };
+  const pairPhone = () => void phoneAction(async () => {
+    const o = await api.pairPhone();
+    updateRemote(await api.getRemote());
+    setOffer(o);
+  });
+  const disablePhone = () => void phoneAction(async () => {
+    updateRemote(await api.disableRemote());
     setOffer(null);
-    api.disableRemote().then(setRemote, (e: unknown) => setPhoneError(errorText(e)));
-  };
-  const removePhone = (id: string) => api.removePhone(id).then(setRemote, (e: unknown) => setPhoneError(errorText(e)));
+  });
+  const removePhone = (id: string) => void phoneAction(async () => updateRemote(await api.removePhone(id)));
   const clock = (iso: string) => fmtTime(iso, lang, s.clock);
   const phoneRows: Row[] = [
     {
       kind: 'info',
       label: t('phone.status'),
       desc: t('phone.firewall'),
-      value: remote?.enabled
+      value: !remote ? (remoteError ? t('common.failed', { msg: remoteError }) : t('common.loading')) : remote.enabled
         ? [remote.address && t('phone.statusOn', { address: remote.address }), remote.relay_url && (remote.relay_connected ? t('phone.relayOn') : t('phone.relayConnecting'))]
             .filter(Boolean)
             .join(' · ') || t('phone.statusOnRelay')
@@ -202,14 +217,15 @@ export function Settings() {
       desc: t('phone.relayDesc'),
       value: remote?.relay_url ?? '',
       placeholder: 'https://relay.example.com',
-      set: (v) => api.setRelay(v.trim() || null).then(setRemote, (e: unknown) => setPhoneError(errorText(e))),
+      set: (v) => void phoneAction(async () => updateRemote(await api.setRelay(v.trim() || null))),
     },
     {
       kind: 'toggle',
       label: t('phone.lanHttp'),
       desc: t('phone.lanHttpDesc'),
       value: remote?.lan_http ?? false,
-      set: (v) => api.setLanHttp(v).then(setRemote, (e: unknown) => setPhoneError(errorText(e))),
+      disabled: phoneBusy || !remote,
+      set: (v) => void phoneAction(async () => updateRemote(await api.setLanHttp(v))),
     },
     { kind: 'toggle', label: t('phone.approvals'), desc: t('phone.approvalsDesc'), value: s.phoneApprovals, set: (v) => patch({ phoneApprovals: v }) },
     { kind: 'toggle', label: t('phone.pushNeeds'), value: s.phoneNotify.needs, set: (v) => patch({ phoneNotify: { needs: v } }) },
@@ -242,18 +258,18 @@ export function Settings() {
     { kind: 'toggle', label: t('phone.pushWhenActive'), desc: t('phone.pushWhenActiveDesc'), value: s.phoneNotify.whenActive, set: (v) => patch({ phoneNotify: { whenActive: v } }) },
     { kind: 'toggle', label: t('phone.pushQuietHours'), value: s.phoneNotify.quietHours ?? true, set: (v) => patch({ phoneNotify: { quietHours: v } }) },
     { kind: 'text', label: t('phone.mutedProjects'), desc: t('phone.mutedProjectsDesc'), value: (s.phoneNotify.mutedProjects ?? []).join(', '), set: (v) => patch({ phoneNotify: { mutedProjects: splitList(v) } }) },
-    { kind: 'button', label: t('phone.pair'), desc: phoneError ?? t('phone.pairDesc'), action: t('phone.pairAction'), primary: true, onClick: pairPhone },
+    { kind: 'button', label: t('phone.pair'), desc: t('phone.pairDesc'), disabled: phoneBusy, action: t('phone.pairAction'), primary: true, onClick: pairPhone },
     ...(remote?.devices ?? []).map(
       (d): Row => ({
         kind: 'button',
         label: d.name,
         desc: d.last_seen ? t('phone.lastSeen', { time: clock(d.last_seen) }) : t('phone.neverSeen'),
-        action: t('phone.remove'),
+        action: t('phone.remove'), disabled: phoneBusy,
         onClick: () => removePhone(d.id),
       }),
     ),
     ...(remote?.enabled
-      ? [{ kind: 'button', label: t('phone.turnOff'), desc: t('phone.turnOffDesc'), action: t('phone.turnOffAction'), onClick: disablePhone } as Row]
+      ? [{ kind: 'button', label: t('phone.turnOff'), desc: t('phone.turnOffDesc'), action: t('phone.turnOffAction'), disabled: phoneBusy, onClick: disablePhone } as Row]
       : []),
   ];
   const phoneQr = offer && (
@@ -381,13 +397,13 @@ export function Settings() {
         { kind: 'toggle', label: t('set.restore'), desc: t('set.restoreDesc'), value: s.sessions.restoreLayout, set: (v) => patch({ sessions: { restoreLayout: v } }) },
         {
           kind: 'toggle', label: t('ctx.setAuto'), desc: t('ctx.setAutoDesc'), value: s.sessions.autoCompact !== false,
-          disabled: compactOptions.length === 0,
+          disabled: compactOptions.length === 0 && s.sessions.autoCompact === false,
           set: (autoCompact) => patch({ sessions: {
             autoCompact,
             ...(autoCompact && !compactOptions.includes(compactMinutes) && { compactIdleMinutes: compactOptions[compactOptions.length - 1] }),
           } }),
         },
-        { kind: 'select', label: t('ctx.setMinutes'), value: String(compactMinutes), options: minutes(compactOptions), set: (v) => patch({ sessions: { compactIdleMinutes: Number(v) } }) },
+        { kind: 'select', label: t('ctx.setMinutes'), value: String(compactMinutes), disabled: compactOptions.length === 0, options: minutes(compactOptions.length ? compactOptions : [compactMinutes]), set: (v) => patch({ sessions: { compactIdleMinutes: Number(v) } }) },
         {
           kind: 'select',
           label: t('ctx.setTokens'),
@@ -487,12 +503,24 @@ export function Settings() {
     },
   };
 
+  // Paired phones store display/workspace preferences locally. Desktop-only
+  // runtime settings and management requests would otherwise appear to succeed
+  // in the phone UI while never reaching the desktop.
+  const sectionIds: readonly SectionId[] = phone ? ['general', 'sessions', 'privacy', 'shortcuts', 'about'] : SECTION_IDS;
+  if (phone) {
+    const localGeneral = new Set([t('set.language'), t('set.theme'), t('set.defaultView'), t('set.clock')]);
+    sections.general.rows = sections.general.rows.filter(row => localGeneral.has(row.label));
+    sections.sessions.rows = sections.sessions.rows.filter(row => row.label === t('set.restore'));
+    sections.privacy.rows = sections.privacy.rows.filter(row => row.label === t('set.mask'));
+    sections.privacy.note = undefined;
+  }
+  const selectedTab = sectionIds.includes(tab) ? tab : 'general';
   const q = query.trim().toLowerCase();
   const shown: Section[] = q
-    ? SECTION_IDS.map((id) => sections[id])
+    ? sectionIds.map((id) => sections[id])
         .map((sec) => ({ ...sec, rows: sec.rows.filter((r) => `${r.label} ${r.desc ?? ''} ${sec.label}`.toLowerCase().includes(q)) }))
         .filter((sec) => sec.rows.length > 0)
-    : [sections[tab]];
+    : [sections[selectedTab]];
 
   return (
     <div className="settings">
@@ -507,11 +535,11 @@ export function Settings() {
         </div>
         <input className="input" type="search" placeholder={t('set.search')} aria-label={t('set.search')} value={query} onChange={(e) => setQuery(e.target.value)} />
         <div className="settings-tabs">
-          {SECTION_IDS.map((id) => (
+          {sectionIds.map((id) => (
             <button
               key={id}
               type="button"
-              aria-current={!q && id === tab ? 'page' : undefined}
+              aria-current={!q && id === selectedTab ? 'page' : undefined}
               onClick={() => {
                 setTab(id);
                 setQuery('');
@@ -523,6 +551,7 @@ export function Settings() {
         </div>
       </nav>
       <main id="main" className="settings-main">
+        {(phoneError || (tab === 'phone' && remoteError)) && <p className="inline-error" role="alert">{phoneError ?? t('common.failed', { msg: remoteError ?? '' })}</p>}
         {saveError && (
           <p className="inline-error" role="alert">
             {t('set.saveError', { msg: saveError })}

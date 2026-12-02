@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboa
 import { ArrowLeft, FolderOpen, History, Plus, Terminal as TerminalIcon, X } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
+import { useSettings } from '../state/app';
 import { phoneMode } from '../lib/phone';
 import { folderOf, sessionKey } from '../lib/status';
 import { folderName, isTerminal, type TerminalState } from '../lib/terminals';
@@ -218,6 +219,8 @@ export function AddMenu({
   const doneRef = useRef(onDone);
   doneRef.current = onDone;
   const phone = phoneMode();
+  const { meta } = useSettings();
+  const [folderPath, setFolderPath] = useState('');
 
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
@@ -246,10 +249,11 @@ export function AddMenu({
     if (view !== 'sessions' || phone) return;
     let active = true;
     setHistory([]);
+    setError(null);
     const timer = setTimeout(() => {
       api.getHistory(query.trim()).then(
         (page) => { if (active) setHistory(page.items); },
-        () => { if (active) setHistory([]); },
+        e => { if (active) { setHistory([]); setError(e instanceof Error ? e.message : String(e)); } },
       );
     }, 180);
     return () => { active = false; clearTimeout(timer); };
@@ -332,15 +336,19 @@ export function AddMenu({
             </button>
           ))}
           <hr className="menu-sep" aria-hidden="true" />
-          <button type="button" role="menuitem" onClick={browse}>
+          {meta?.platform === 'macos' ? <button type="button" role="menuitem" onClick={browse}>
             <FolderOpen size={14} aria-hidden="true" />
             <span className="menu-text">{t('tabs.browse')}</span>
-          </button>
+          </button> : <form className="tab-menu-note" onSubmit={e => { e.preventDefault(); if (folderPath.trim()) terminal(folderPath.trim()); }}>
+            <label className="field"><span>{t('library.folderManual')}</span><input className="input" value={folderPath} onChange={e => setFolderPath(e.target.value)} /></label>
+            <button type="submit" className="btn btn-small" disabled={!folderPath.trim()}>{t('tabs.terminal')}</button>
+          </form>}
           {error && <p className="inline-error small tab-menu-note">{error}</p>}
         </>
       )}
       {view === 'sessions' && (
         <>
+          {error && <p className="inline-error small tab-menu-note" role="alert">{error}</p>}
           <div className="tab-menu-search">
             <button type="button" className="icon-btn" aria-label={t('tabs.back')} title={t('tabs.back')} onClick={() => setView('root')}>
               <ArrowLeft size={14} aria-hidden="true" />

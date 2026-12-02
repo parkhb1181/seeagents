@@ -46,8 +46,10 @@ export function matchingCheckpoint(list: Checkpoint[], target: RewindTarget, mes
   const at = Date.parse(target.at ?? '');
   if (!Number.isFinite(at) || target.editOnly) return;
   const hash = promptHash(target.text);
+  const endOfTimestamp = (m: RewindTarget) => Date.parse(m.at ?? '') +
+    (/T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$/.test(m.at ?? '') ? 999 : 0);
   const matches = list.filter((c) => c.kind === 'turn' && !c.partial && !c.skipped &&
-    c.prompt_hash === hash && c.at <= at && at - c.at <= 30_000 &&
-    !messages.some((m) => m.offset < target.offset && Date.parse(m.at ?? '') >= c.at && promptHash(m.text) === hash));
+    c.prompt_hash === hash && c.at <= endOfTimestamp(target) && at - c.at <= 30_000 &&
+    !messages.some((m) => m.offset < target.offset && endOfTimestamp(m) >= c.at && promptHash(m.text) === hash));
   return matches.length === 1 ? matches[0] : undefined;
 }

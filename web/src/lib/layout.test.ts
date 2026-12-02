@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { EMPTY_LAYOUT, columnsOf, MAX_PANES, layoutReducer, normalizeLayout, paneKey, type LayoutAction } from './layout';
+import { EMPTY_LAYOUT, columnsOf, MAX_PANES, layoutReducer, normalizeLayout, paneKey, phoneLayout, type LayoutAction } from './layout';
 import type { LayoutState, PaneRef } from '../types';
 
 const ref = (id: string, provider: PaneRef['provider'] = 'claude'): PaneRef => ({ provider, id });
@@ -330,5 +330,21 @@ describe('terminal tabs', () => {
   it('rejects a terminal without a folder and deduplicates restored tabs', () => {
     const bad = { ...term, cwd: '' };
     expect(normalizeLayout({ panes: [bad, term, term] }).panes).toEqual([term]);
+  });
+});
+
+
+describe('phone layout restoration', () => {
+  const term = (id: string) => ({ provider: 'terminal' as const, id, cwd: '/demo' });
+  it('discards an all-terminal desktop layout, allowing a session to open', () => {
+    const layout = phoneLayout({ ...EMPTY_LAYOUT, panes: ['a', 'b', 'c', 'd'].map(term), focus: 3 });
+    expect(layout.panes).toEqual([]);
+    expect(run(layout, { type: 'open', ref: ref('session') }).panes).toEqual([ref('session')]);
+  });
+  it('preserves focused sessions and flattens incompatible rows', () => {
+    const layout = phoneLayout({ ...EMPTY_LAYOUT, panes: [term('a'), ref('b'), ref('c'), ref('d')], focus: 2, rows: [4] });
+    expect(layout.panes).toEqual([ref('b'), ref('c'), ref('d')]);
+    expect(layout.focus).toBe(1);
+    expect(columnsOf(layout).every(c => c.panes.length <= 2)).toBe(true);
   });
 });

@@ -166,6 +166,9 @@ function PhoneBridge() {
     if (creds && creds.via !== 'lan' && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
       enablePush().then((ok) => !ok && setPush('off'), () => setPush('off'));
     }
+  }, []);
+  useEffect(() => {
+    const creds = loadCreds();
     const stop = subscribe((e) => {
       if (e.type === 'live') {
         window.dispatchEvent(new CustomEvent('seeagents:phone-live', { detail: e.data }));
@@ -267,7 +270,8 @@ export function ApprovalsBar({ skip }: { skip?: (a: Approval) => boolean } = {})
     };
   }, []);
   const shown = skip ? list.filter((a) => !skip(a)) : list;
-  if (shown.length === 0) return null;
+  const missingFailure = [...failed].some(id => !shown.some(a => a.id === id));
+  if (shown.length === 0 && !missingFailure) return null;
   // An answer that does not reach the computer must not look sent: the card stays and
   // says so. One quiet retry covers a dropped request on a flaky mobile network.
   const answer = (id: string, decision: 'allow' | 'deny', answers?: Record<string, string>) => {
@@ -285,7 +289,11 @@ export function ApprovalsBar({ skip }: { skip?: (a: Approval) => boolean } = {})
         },
       );
     send()
-      .catch(() => new Promise((r) => setTimeout(r, 800)).then(send))
+      .catch((e: unknown) => {
+        // A confirmed failed delivery cannot become a success on a later 404.
+        if (e instanceof ApiError && e.status === 502) throw e;
+        return new Promise((r) => setTimeout(r, 800)).then(send);
+      })
       .then(
         () => { answered.current.add(id); setList((l) => l.filter((a) => a.id !== id)); },
         () => setFailed(prev => new Set(prev).add(id)),
@@ -294,6 +302,7 @@ export function ApprovalsBar({ skip }: { skip?: (a: Approval) => boolean } = {})
   };
   return (
     <section className="approvals" aria-label={t('approvals.title')}>
+      {missingFailure && <div className="approval-error" role="alert">{t('approvals.failed')} <button type="button" className="link-btn" onClick={() => setFailed(prev => new Set([...prev].filter(id => shown.some(a => a.id === id))))}>{t('common.close')}</button></div>}
       {shown.map((a) => (
         <div key={a.id} className="approval">
           <div className="approval-text">

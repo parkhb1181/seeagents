@@ -29,7 +29,12 @@ export function VoiceInput({ disabled, onText }: { disabled: boolean; onText: (t
   const append = useRef(onText);
   append.current = onText;
   useEffect(() => {
-    if (disabled) current.current?.abort();
+    if (!disabled || !current.current) return;
+    const r = current.current;
+    current.current = null;
+    r.onresult = r.onerror = r.onend = null;
+    setListening(false);
+    r.abort();
   }, [disabled]);
   useEffect(() => () => {
     const r = current.current;

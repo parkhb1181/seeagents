@@ -86,6 +86,9 @@ export function usePoll<T>(fetcher: (signal: AbortSignal) => Promise<T>, interva
   const last = useRef<{ key: string; enabled: boolean } | null>(null);
   /** An answer arrived for the current key (a StrictMode re-run must still fetch at once). */
   const answered = useRef(false);
+  const scope = useMemo(() => ({ revision: 0 }), [key]);
+  const currentScope = useRef(scope);
+  currentScope.current = scope;
 
   useEffect(() => {
     const prev = last.current;
@@ -123,19 +126,20 @@ export function usePoll<T>(fetcher: (signal: AbortSignal) => Promise<T>, interva
         again = true;
         return;
       }
+      const revision = scope.revision;
       const controller = new AbortController();
       inFlight = controller;
       clearTimeout(timer);
       try {
         const value = await readPoll(fetcherRef.current, controller);
-        if (stopped) return;
+        if (stopped || scope !== currentScope.current || revision !== scope.revision) return;
         fails = 0;
         answered.current = true;
         const share = shareRef.current;
         setData((cur) => (share ? share(cur, value) : value));
         setError((e) => (e === null ? e : null));
       } catch (e) {
-        if (stopped) return;
+        if (stopped || scope !== currentScope.current || revision !== scope.revision) return;
         fails += 1;
         setError(e instanceof Error ? e : new Error(String(e)));
       } finally {
@@ -168,12 +172,15 @@ export function usePoll<T>(fetcher: (signal: AbortSignal) => Promise<T>, interva
       document.removeEventListener('visibilitychange', wake);
       window.removeEventListener('online', wake);
     };
-  }, [enabled, intervalMs, key, hiddenFloor]);
+  }, [enabled, intervalMs, key, hiddenFloor, scope]);
 
   const refresh = useCallback(() => kick.current(), []);
   const set = useCallback((value: T) => {
+    if (currentScope.current !== scope) return;
+    scope.revision++;
+    setLoading(false);
     setData(value);
     setError(null);
-  }, []);
+  }, [scope]);
   return useMemo(() => ({ data, error, loading, refresh, set }), [data, error, loading, refresh, set]);
 }

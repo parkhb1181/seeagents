@@ -58,3 +58,26 @@ describe('phone preferences', () => {
     expect(deepMerge(newDesktop, overrides)).toMatchObject({ language: 'ja', theme: 'dark', layout });
   });
 });
+
+it('replays an outstanding window patch and removes it only after acknowledgement', async () => {
+  const { vi } = await import('vitest');
+  const { recordUnconfirmed, replayUnconfirmed } = await import('./settings');
+  const data: Record<string, string> = {};
+  vi.stubGlobal('localStorage', new Proxy(data, { get(target, name) {
+    if (name === 'getItem') return (k: string) => target[k] ?? null;
+    if (name === 'setItem') return (k: string, v: string) => { target[k] = v; };
+    if (name === 'removeItem') return (k: string) => { delete target[k]; };
+    return Reflect.get(target, name);
+  } }));
+  vi.stubGlobal('navigator', {});
+  try {
+    const body = { theme: 'dark' as const, clock: '24h' as const };
+    const key = recordUnconfirmed(null, body)!;
+    await expect(replayUnconfirmed(async () => { throw Error('offline'); })).rejects.toThrow('offline');
+    expect(JSON.parse(data[key])).toEqual(body);
+    const send = vi.fn().mockResolvedValue(undefined);
+    await replayUnconfirmed(send);
+    expect(send).toHaveBeenCalledWith(body);
+    expect(data[key]).toBeUndefined();
+  } finally { vi.unstubAllGlobals(); }
+});

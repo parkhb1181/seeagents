@@ -395,14 +395,19 @@ export function subscribe(onEvent: (e: PhoneEvent) => void, onOpen?: () => void)
 
 /**
  * Ask for Web Push through the relay (secure origins only). Returns whether it is on.
- * Each call hands the relay a new subscription: the relay drops one the push service
- * reports gone, and an old one kept in the browser would be sent back dead.
+ * Replace a possibly stale subscription once, then retry failed relay registrations.
  */
 let pushInflight: Promise<boolean> | null = null;
 export function enablePush(): Promise<boolean> {
   pushInflight ??= renewPush().finally(() => { pushInflight = null; });
   return pushInflight;
 }
+
+interface PushRetry {
+  endpoint: string;
+  registered: string[];
+}
+let pendingPush: PushRetry | null = null;
 
 async function renewPush(): Promise<boolean> {
   const creds = loadCreds();
@@ -414,22 +419,34 @@ async function renewPush(): Promise<boolean> {
   const { public_key } = (await vapid.json()) as { public_key: string };
   const serverKey = unb64(public_key);
   const existing = await reg.pushManager.getSubscription();
-  // Even a matching key can have a dead endpoint cached by the browser.
-  // Renew and register the replacement for every PC on this relay.
-  if (existing) await existing.unsubscribe();
-  const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: serverKey });
+  // Keep the replacement subscription across retries, including a page reload.
+  const retryKey = `seeagents.push-retry.${creds.via}`;
+  let retry = pendingPush;
+  try { retry ??= JSON.parse(localStorage.getItem(retryKey) ?? 'null'); } catch { /* memory fallback */ }
+  const reuse = Boolean(existing && retry && existing.endpoint === retry.endpoint && Array.isArray(retry.registered));
+  if (existing && !reuse) await existing.unsubscribe();
+  const sub = reuse ? existing! : await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: serverKey });
+  const registered = new Set<string>(reuse ? retry!.registered : []);
   const hosts = readHosts().hosts.filter((h) => h.via === creds.via);
   const results = await Promise.all(hosts.map(async (h) => {
+    if (registered.has(h.device + '/' + h.desktop)) return true;
     try {
       const res = await fetch(`${h.via}/v1/push/${h.desktop}`, {
         method: 'POST',
         headers: relayHeaders(h, keyOf(h)),
         body: JSON.stringify({ device: h.device, subscription: sub.toJSON() }),
       });
-      return h.desktop === creds.desktop ? res.ok : true;
+      if (res.ok) registered.add(h.device + '/' + h.desktop);
+      return res.ok;
     } catch {
-      return h.desktop !== creds.desktop;
+      return false;
     }
   }));
-  return results.every(Boolean);
+  const complete = hosts.some(h => h.desktop === creds.desktop) && results.every(Boolean);
+  pendingPush = complete ? null : { endpoint: sub.endpoint, registered: [...registered] };
+  try {
+    if (pendingPush) localStorage.setItem(retryKey, JSON.stringify(pendingPush));
+    else localStorage.removeItem(retryKey);
+  } catch { /* memory fallback */ }
+  return complete;
 }

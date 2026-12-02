@@ -16,10 +16,11 @@ import { shareBoard, shareSnapshot, structuralShare } from '../lib/share';
 import type { BoardSnapshot, DashboardResponse, DeepPartial, Meta, SessionMeta, Settings } from '../types';
 import { DEFAULT_SETTINGS } from './defaults';
 
-import { legacyPhonePreferences, withoutInvalidField } from './settings';
+import { legacyPhonePreferences, recordUnconfirmed, replayUnconfirmed, withoutInvalidField } from './settings';
 
 const LOCAL_KEY = 'seeagents.settings';
 const PHONE_OVERRIDES_KEY = 'seeagents.phone.settings-overrides';
+const REDACTION_NOTICE = 'seeagents.settings.redaction';
 const SAVE_DEBOUNCE_MS = 400;
 
 interface SettingsCtx {
@@ -104,7 +105,12 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const pending = useRef<DeepPartial<Settings> | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const confirmed = useRef(DEFAULT_SETTINGS);
-  const saving = useRef(false);
+  const saving = useRef<DeepPartial<Settings> | null>(null);
+  const journal = useRef<string | null>(null);
+  const persist = (patch: DeepPartial<Settings> | null) => {
+    try { journal.current = recordUnconfirmed(journal.current, patch); }
+    catch (e) { setSaveError(e instanceof Error ? e.message : String(e)); }
+  };
   const phoneOverrides = useRef<DeepPartial<Settings>>({});
 
   useEffect(() => {
@@ -112,6 +118,8 @@ export function AppProviders({ children }: { children: ReactNode }) {
     let retry: ReturnType<typeof setTimeout> | undefined;
     const load = async () => {
       try {
+        if (!phoneMode()) await replayUnconfirmed(api.patchSettings);
+        if (cancelled) return;
         const remote = await api.getSettings();
         if (cancelled) return;
         // A phone reads the desktop's settings but keeps its own changes to itself.
@@ -158,9 +166,37 @@ export function AppProviders({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  const { data: observedRedaction, set: confirmRedaction, refresh: refreshRedaction } = usePoll(
+    async signal => (await api.getSettings(signal)).privacy?.redactSecrets ?? DEFAULT_SETTINGS.privacy.redactSecrets,
+    15_000,
+    { enabled: loaded && store.current !== 'local' },
+  );
+  useEffect(() => {
+    if (observedRedaction === undefined) return;
+    setRedactApplied(observedRedaction);
+    if (store.current === 'remote' && pending.current?.privacy?.redactSecrets === undefined &&
+        saving.current?.privacy?.redactSecrets === undefined) {
+      setSettings(s => s.privacy.redactSecrets === observedRedaction ? s :
+        deepMerge(s, { privacy: { redactSecrets: observedRedaction } }));
+    }
+  }, [observedRedaction]);
+  useEffect(() => {
+    const notice = (event: StorageEvent) => {
+      if (event.key !== REDACTION_NOTICE || store.current !== 'remote') return;
+      const applied = event.newValue?.split('@')[0];
+      if (applied === 'true' || applied === 'false') confirmRedaction(applied === 'true');
+      refreshRedaction();
+    };
+    window.addEventListener('storage', notice);
+    return () => window.removeEventListener('storage', notice);
+  }, [confirmRedaction, refreshRedaction]);
+
   const flush = useCallback((keepalive = false) => {
     clearTimeout(timer.current);
     const body = pending.current;
+    if (keepalive && store.current === 'remote' && (saving.current || body)) {
+      persist(deepMerge(saving.current ?? {}, body ?? undefined));
+    }
     if (!body || saving.current) return;
     if (store.current === 'local' || store.current === 'phone') {
       const phone = store.current === 'phone';
@@ -181,7 +217,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
       return;
     }
     pending.current = null;
-    saving.current = true;
+    saving.current = body;
     let flushRemaining = true;
     // The backend merges session metadata by key. Send only this window's patch,
     // including on pagehide (no preliminary non-keepalive request).
@@ -190,6 +226,11 @@ export function AppProviders({ children }: { children: ReactNode }) {
       (saved) => {
         confirmed.current = deepMerge(DEFAULT_SETTINGS, saved);
         setSettings(deepMerge(confirmed.current, pending.current ?? undefined));
+        confirmRedaction(confirmed.current.privacy.redactSecrets);
+        if (body.privacy?.redactSecrets !== undefined) {
+          try { localStorage.setItem(REDACTION_NOTICE, `${confirmed.current.privacy.redactSecrets}@${Date.now()}`); }
+          catch { /* Other clients still poll the server. */ }
+        }
         setRedactApplied(confirmed.current.privacy.redactSecrets);
         setPricesApplied(p => structuralShare(p, confirmed.current.prices));
         setSaveError(null);
@@ -207,10 +248,11 @@ export function AppProviders({ children }: { children: ReactNode }) {
         setSaveError(e instanceof Error ? e.message : String(e));
       },
     ).finally(() => {
-      saving.current = false;
+      saving.current = null;
+      if (journal.current) persist(pending.current);
       if (flushRemaining && pending.current) timer.current = setTimeout(flush, SAVE_DEBOUNCE_MS);
     });
-  }, []);
+  }, [confirmRedaction]);
 
   const patch = useCallback(
     (partial: DeepPartial<Settings>) => {

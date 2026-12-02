@@ -401,6 +401,7 @@ async fn start(s: Schedule) {
             fast: None,
             route: None,
             fork: false,
+            resume_at: None,
         };
         match crate::sessions::send_prompt_to_session(req)
             .await

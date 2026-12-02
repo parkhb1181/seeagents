@@ -26,7 +26,7 @@ use crate::models::ProviderKind;
 use crate::sessions::{enriched_path, run_tracker};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1304,7 +1304,7 @@ fn clear_asks(thread: &str) {
     crate::approvals::clear_owned("codex", Some(thread));
 }
 
-fn hold(thread: &str) {
+fn hold_with_cwd(thread: &str, cwd: Option<&Path>) {
     {
         let mut st = state();
         st.threads
@@ -1316,7 +1316,7 @@ fn hold(thread: &str) {
     match registry::get(&key(CODEX, thread)) {
         Some(r) if r.state.live() => registry::touch(&r.key),
         _ => {
-            let mut rec = Record::new(CODEX, thread, Role::Thread);
+            let mut rec = Record::new(CODEX, thread, Role::Thread).with_cwd(cwd);
             rec.host = Some(CODEX_SERVER.to_owned());
             rec.state = registry::State::Idle;
             registry::put(rec);
@@ -1325,12 +1325,21 @@ fn hold(thread: &str) {
     registry::touch(CODEX_SERVER);
 }
 
+#[cfg(test)]
+fn hold(thread: &str) {
+    hold_with_cwd(thread, None);
+}
+
 fn holds(thread: &str) -> bool {
     state().threads.contains_key(thread)
 }
 
 /// `thread/resume`, unarchiving first when Codex says the thread is archived.
-async fn resume(thread: &str, cwd: Option<&Path>, choice: &Choice) -> Result<(), String> {
+async fn resume(
+    thread: &str,
+    cwd: Option<&Path>,
+    choice: &Choice,
+) -> Result<Option<PathBuf>, String> {
     let params = open_params(Some(thread), cwd, choice);
     let opened = match request("thread/resume", params.clone(), None, OPEN_TIMEOUT).await {
         Err(CallError::Rpc(e)) if e.contains("is archived") => {
@@ -1346,7 +1355,7 @@ async fn resume(thread: &str, cwd: Option<&Path>, choice: &Choice) -> Result<(),
         other => other?,
     };
     match str_at(&opened, "/thread/id") {
-        Some(id) if id == thread => Ok(()),
+        Some(id) if id == thread => Ok(str_at(&opened, "/thread/cwd").map(PathBuf::from)),
         Some(id) => Err(format!("codex app-server resumed {id} instead of {thread}")),
         None => Err("codex app-server did not name the thread it opened".into()),
     }
@@ -1453,6 +1462,10 @@ async fn start_turn(
     if !reserved && let Some(t) = state().threads.get_mut(thread) {
         t.starting += 1;
     }
+    let cwd = registry::get(&key(CODEX, thread)).and_then(|r| r.cwd);
+    // A held thread records the actual app-server cwd when it opens. Without
+    // it, decline a snapshot instead of guessing or scanning unrelated logs.
+    let checkpoint = crate::checkpoint::begin(cwd.as_deref().map(Path::new), prompt).await;
     let r = request(
         "turn/start",
         turn_params(thread, prompt, choice),
@@ -1464,6 +1477,9 @@ async fn start_turn(
         && let Some(t) = state().threads.get_mut(thread)
     {
         merge_choice(&mut t.applied, choice);
+    }
+    if matches!(r, Ok(_) | Err(CallError::Timeout(_))) {
+        checkpoint.finish(CODEX, thread).await;
     }
     match r {
         Ok(_) => Ok(()),
@@ -1520,6 +1536,7 @@ pub async fn send(
 ) -> Result<String, String> {
     let _ops = OPS.read().await;
     ensure(bin).await?;
+    let mut actual_cwd = None;
     let target = if fork {
         let r = request(
             "thread/fork",
@@ -1528,16 +1545,46 @@ pub async fn send(
             OPEN_TIMEOUT,
         )
         .await?;
+        actual_cwd = str_at(&r, "/thread/cwd").map(PathBuf::from);
         str_at(&r, "/thread/id")
             .ok_or("codex app-server did not name the fork")?
             .to_owned()
     } else {
         if !holds(thread) {
-            resume(thread, cwd, choice).await?;
+            actual_cwd = resume(thread, cwd, choice).await?;
         }
         thread.to_owned()
     };
-    hold(&target);
+    if fork && target == thread {
+        return Err("Codex did not return a new thread for the fork".into());
+    }
+    hold_with_cwd(&target, actual_cwd.as_deref().or(cwd));
+    turn(&target, prompt, choice).await?;
+    Ok(target)
+}
+
+/// Branch Codex thread `thread` after turn `last_turn` (a rewind: the turns after it
+/// are left out of the branch) and send `prompt` there. Returns the branch's id.
+pub async fn send_fork_at(
+    bin: &Path,
+    cwd: Option<&Path>,
+    thread: &str,
+    last_turn: &str,
+    prompt: &str,
+    choice: &Choice,
+) -> Result<String, String> {
+    let _ops = OPS.read().await;
+    ensure(bin).await?;
+    let mut params = open_params(Some(thread), cwd, choice);
+    params["lastTurnId"] = json!(last_turn);
+    let r = request("thread/fork", params, None, OPEN_TIMEOUT).await?;
+    let target = str_at(&r, "/thread/id")
+        .ok_or("codex app-server did not name the fork")?
+        .to_owned();
+    if target == thread {
+        return Err("Codex did not return a new thread for the fork".into());
+    }
+    hold_with_cwd(&target, str_at(&r, "/thread/cwd").map(Path::new).or(cwd));
     turn(&target, prompt, choice).await?;
     Ok(target)
 }
@@ -1559,7 +1606,7 @@ pub async fn start(
     let id = str_at(&r, "/thread/id")
         .ok_or("codex app-server did not name the thread it started")?
         .to_owned();
-    hold(&id);
+    hold_with_cwd(&id, Some(cwd));
     turn(&id, prompt, choice).await?;
     Ok(id)
 }

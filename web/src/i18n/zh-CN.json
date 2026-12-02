@@ -892,5 +892,28 @@
         "bypass": "批准所有工具请求 (--dangerously-skip-permissions)"
       }
     }
+  },
+  "rewind": {
+    "here": "回退到这里",
+    "undo": "撤销回退",
+    "savedState": "已保存的状态",
+    "files": "恢复文件",
+    "conversation": "分支对话",
+    "noRepo": "不在 Git 仓库中，无法使用文件检查点。",
+    "noCheckpoint": "没有匹配的检查点。",
+    "unsupported": "此提供商不支持对话回退。",
+    "fileWarning": "恢复或删除此检查点之后变动的文件。先保存当前状态。忽略的文件和子模块内容不会恢复。",
+    "branchWarning": "保留原对话，从此消息之前创建新分支并发送下面的消息。",
+    "prompt": "要发送的消息",
+    "fileCount": "影响 {n} 个文件",
+    "modify": "修改",
+    "remove": "删除",
+    "restore": "恢复",
+    "more": "另有 {n} 个文件",
+    "busy": "请等待会话空闲。",
+    "confirm": "确认回退",
+    "completed": "已恢复 {written} 个，删除 {removed} 个。撤销检查点：#{n}。",
+    "failed": "回退失败或未完全完成",
+    "openBranch": "打开新对话"
   }
 }

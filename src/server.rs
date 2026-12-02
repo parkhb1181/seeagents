@@ -760,6 +760,15 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
             "/sessions/{provider}/{id}/compact",
             post(post_session_compact),
         )
+        .route(
+            "/sessions/{provider}/{id}/checkpoints",
+            get(get_checkpoints),
+        )
+        .route(
+            "/sessions/{provider}/{id}/checkpoints/preview",
+            post(post_checkpoint_preview),
+        )
+        .route("/sessions/{provider}/{id}/rewind", post(post_rewind))
         .route("/sessions/{provider}/{id}/diff", get(get_session_diff))
         .route("/sessions/{provider}/{id}/git", get(get_session_git))
         .route(
@@ -2354,11 +2363,20 @@ struct TrashSessionReq {
 
 /// Move a session's transcript to the OS Trash (restorable there).
 async fn post_trash_session(Json(req): Json<TrashSessionReq>) -> impl IntoResponse {
+    let (provider, id) = (req.provider.clone(), req.id.clone());
+    let kind = parse_provider(&provider);
+    let repo = match kind {
+        Some(p) => crate::checkpoint::cleanup_location(p, &id).await,
+        None => None,
+    };
     let result = tokio::task::spawn_blocking(move || board::trash_session(&req.provider, &req.id))
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
     match result {
         Ok(moved) => {
+            if let (Some(p), Some(repo)) = (kind, repo) {
+                crate::checkpoint::forget(&repo, p, &id).await;
+            }
             invalidate_board_cache();
             Json(serde_json::json!({ "ok": true, "moved": moved.len() })).into_response()
         }
@@ -2367,6 +2385,61 @@ async fn post_trash_session(Json(req): Json<TrashSessionReq>) -> impl IntoRespon
             Json(serde_json::json!({ "error": e })),
         )
             .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CheckpointQuery {
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+/// A session's turn checkpoints (`checkpoint`).
+async fn get_checkpoints(
+    Path((provider, id)): Path<(String, String)>,
+    Query(q): Query<CheckpointQuery>,
+) -> axum::response::Response {
+    let Some(provider) = parse_provider(&provider) else {
+        return error_json(StatusCode::NOT_FOUND, "not_found", "No such provider.");
+    };
+    Json(crate::checkpoint::list(provider, &id, q.cwd.as_deref()).await).into_response()
+}
+
+#[derive(Deserialize)]
+struct CheckpointPreviewReq {
+    n: u32,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+/// What rewinding the files to a checkpoint would change.
+async fn post_checkpoint_preview(
+    Path((provider, id)): Path<(String, String)>,
+    Json(req): Json<CheckpointPreviewReq>,
+) -> axum::response::Response {
+    let Some(provider) = parse_provider(&provider) else {
+        return error_json(StatusCode::NOT_FOUND, "not_found", "No such provider.");
+    };
+    match crate::checkpoint::preview(provider, &id, req.n, req.cwd.as_deref()).await {
+        Ok(p) => Json(p).into_response(),
+        Err(e) => error_json(StatusCode::BAD_REQUEST, &e, e.clone()),
+    }
+}
+
+/// Rewind a session's files to a checkpoint, its conversation to a message, or both.
+async fn post_rewind(
+    Path((provider, id)): Path<(String, String)>,
+    Json(req): Json<crate::checkpoint::RewindReq>,
+) -> axum::response::Response {
+    let Some(provider) = parse_provider(&provider) else {
+        return error_json(StatusCode::NOT_FOUND, "not_found", "No such provider.");
+    };
+    let result = crate::checkpoint::rewind(provider, &id, req).await;
+    invalidate_board_cache();
+    match result {
+        Ok(r) => Json(r).into_response(),
+        Err(e) if e == "session_busy" => error_json(StatusCode::CONFLICT, &e, e.clone()),
+        Err(e) => error_json(StatusCode::BAD_REQUEST, &e, e.clone()),
     }
 }
 

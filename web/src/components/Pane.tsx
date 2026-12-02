@@ -1,4 +1,6 @@
 import { PALETTE_KEY, type PaneCommand } from './CommandPalette';
+import { RewindDialog } from './RewindDialog';
+import type { RewindTarget } from '../lib/checkpoints';
 import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import { ArrowUp, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Plus, Terminal as TerminalSquare, Square, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
 import { api, ApiError } from '../api';
@@ -972,6 +974,8 @@ function PaneView({
   const [insert, setInsert] = useState<ComposerInsert | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
   const [more, setMore] = useState(false);
+  const [rewindTarget, setRewindTarget] = useState<RewindTarget | null | undefined>(undefined);
+  const onRewind = useCallback((target: RewindTarget) => setRewindTarget(target), []);
   const toComposer = useCallback(
     (text: string, mode: ComposerInsert['mode']) => setInsert((cur) => ({ text, mode, seq: (cur?.seq ?? 0) + 1 })),
     [],
@@ -981,6 +985,7 @@ function PaneView({
     [toComposer],
   );
   const here = sessionKey(paneRef);
+  useEffect(() => setRewindTarget(undefined), [here]);
   const [pending, setPending] = useState<Pending[]>([]);
   const retries = useRef(new Map<number, () => void>());
   const pendingHere = useMemo(() => pending.filter((p) => p.key === here), [pending, here]);
@@ -999,6 +1004,7 @@ function PaneView({
   // it to the desktop board, but its paged transcript is still available by id.
   const archive = phone && hasTranscript && !session;
   const state = useSessionEvents(paneRef, focused, hasTranscript && (Boolean(session) || archive), session?.status === 'running' || liveRunning);
+  const rewindMessages = useMemo(() => state.events.filter((e) => e.kind === 'user').map((e) => ({ offset: e.offset, text: e.text, at: e.timestamp })), [state.events]);
   const userTexts = useMemo(() => state.events.filter((e) => e.kind === 'user').map((e) => e.text), [state.events]);
   const userTextsRef = useRef(userTexts);
   userTextsRef.current = userTexts;
@@ -1225,9 +1231,14 @@ function PaneView({
               feed={feed}
               onRetry={retry}
               onDiscard={discard}
+              rewind={phoneMode() || session.status === 'running' || session.status === 'needs' || state.activeRun || pendingHere.length > 0 ? undefined : onRewind}
+              onUndoRewind={phoneMode() || session.status === 'running' || session.status === 'needs' || state.activeRun || pendingHere.length > 0 ? undefined : () => setRewindTarget(null)}
               prompt={session.status === 'needs' ? undefined : promptActions}
             />
           )}
+          {rewindTarget !== undefined && <RewindDialog session={session} target={rewindTarget} messages={rewindMessages}
+            onClose={() => setRewindTarget(undefined)}
+            onBranch={(id) => { setRewindTarget(undefined); onSwitch({ provider: session.provider, id }); }} />}
           {hasTranscript && showDock && session.subagents.length > 0 && (
             <SubagentDock provider={session.provider} sessionId={session.id} subs={session.subagents} />
           )}

@@ -1,0 +1,1429 @@
+//! Turn checkpoints and rewind.
+//!
+//! Before SeeAgents sends a message to a session it runs, the session's folder (when
+//! it is inside a git repository) is saved as a commit object kept under
+//! `refs/seeagents/checkpoints/<provider>/<session>/<n>`. The user's branch, index,
+//! stash and working tree are never touched: the snapshot is built in a temporary
+//! index (`git add -A` → `write-tree` → `commit-tree`). Git's own ignore rules apply,
+//! so ignored files (`node_modules`, build output) are neither saved nor restored.
+//!
+//! A rewind puts the folder back the way a checkpoint saw it: files changed since are
+//! written back, files created since are removed, files removed since come back. The
+//! present state is saved first as another checkpoint, so the rewind can be undone.
+//!
+//! Follows the idea of Orca (stablyai/orca, MIT): src/main/native-chat/agent-session-wire/rewind/,
+//! with git objects instead of a file store.
+
+use crate::models::ProviderKind;
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::{BufRead, Read, Seek};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+
+/// Checkpoints kept per session; the oldest go first.
+pub const MAX_PER_SESSION: usize = 50;
+/// A snapshot that takes longer is given up (a huge untracked tree, a slow disk).
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
+const BEFORE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// Refuse a snapshot with very large untracked files rather than silently omit data.
+const MAX_UNTRACKED_FILE: u64 = 20 * 1024 * 1024;
+/// Git's empty tree: `GIT_ATTR_SOURCE` pointing at it switches off the repository's
+/// `.gitattributes` (end-of-line conversion), so files come back byte for byte.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const REF_ROOT: &str = "refs/seeagents/checkpoints";
+/// Turn checkpoint (before a message) or the state saved by a rewind (its undo).
+const KIND_TURN: &str = "turn";
+const KIND_REWIND: &str = "rewind";
+
+fn slug(provider: ProviderKind) -> &'static str {
+    match provider {
+        ProviderKind::Claude => "claude",
+        ProviderKind::Codex => "codex",
+        ProviderKind::Antigravity => "antigravity",
+    }
+}
+
+fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with(['-', '.'])
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn prefix_ref(provider: ProviderKind, session: &str) -> String {
+    format!("{REF_ROOT}/{}/{session}/", slug(provider))
+}
+
+// ── git ─────────────────────────────────────────────────────────────────────
+
+/// Git as SeeAgents needs it here: no content filters, no fsmonitor command, no
+/// end-of-line conversion, no hooks (none of these commands runs any), no pager or
+/// prompt, and killed when it runs past `timeout`.
+async fn git(
+    dir: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let (ok, out, err) = git_status(dir, args, index, input, timeout).await?;
+    if !ok {
+        return Err(first_line(&err));
+    }
+    Ok(out)
+}
+
+async fn git_status(
+    dir: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+) -> Result<(bool, Vec<u8>, String), String> {
+    let off = {
+        let dir = dir.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::review::filters_off(&dir))
+            .await
+            .unwrap_or_default()
+    };
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.current_dir(dir)
+        .args(&off)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.attributesFile=/dev/null",
+            "-c",
+            "core.safecrlf=false",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.splitIndex=false",
+            "--no-pager",
+        ])
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_ATTR_SOURCE", EMPTY_TREE)
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", "SeeAgents")
+        .env("GIT_AUTHOR_EMAIL", "checkpoint@seeagents.local")
+        .env("GIT_COMMITTER_NAME", "SeeAgents")
+        .env("GIT_COMMITTER_EMAIL", "checkpoint@seeagents.local")
+        .stdin(if input.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("git: {e}"))?;
+    if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&data).await;
+        });
+    }
+    let out = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| "git_timeout".to_owned())?
+        .map_err(|e| format!("git: {e}"))?;
+    Ok((
+        out.status.success(),
+        out.stdout,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+fn first_line(s: &str) -> String {
+    s.lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("git failed")
+        .trim()
+        .chars()
+        .take(300)
+        .collect()
+}
+
+fn text(out: &[u8]) -> String {
+    String::from_utf8_lossy(out).trim().to_owned()
+}
+
+const QUICK: Duration = Duration::from_secs(10);
+
+/// The repository a folder is in.
+#[derive(Debug, Clone)]
+pub struct Repo {
+    /// Top of the working tree.
+    pub top: PathBuf,
+    /// The session folder, relative to `top`, with a trailing `/` (empty at the top).
+    pub prefix: String,
+    /// The session folder itself.
+    pub dir: PathBuf,
+}
+
+async fn repo_of(dir: &Path) -> Option<Repo> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let out = git(
+        dir,
+        &[
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--show-toplevel",
+            "--show-prefix",
+        ],
+        None,
+        None,
+        QUICK,
+    )
+    .await
+    .ok()?;
+    let out = String::from_utf8_lossy(&out).into_owned();
+    let mut lines = out.lines();
+    if lines.next()? != "true" {
+        return None;
+    }
+    let top = PathBuf::from(lines.next()?);
+    if !top.is_absolute() || !top.is_dir() {
+        return None;
+    }
+    let prefix = lines.next().unwrap_or("").to_owned();
+    if dir.canonicalize().ok()? != top.join(&prefix).canonicalize().ok()? {
+        return None;
+    }
+    Some(Repo {
+        top,
+        prefix,
+        dir: dir.to_path_buf(),
+    })
+}
+
+/// One lock per repository: snapshots and rewinds of the same tree never overlap.
+fn lock_for(top: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(Default::default);
+    let mut m = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    m.entry(top.to_path_buf()).or_default().clone()
+}
+
+pub fn session_lock(provider: ProviderKind, session: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(Default::default);
+    LOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(format!("{}:{session}", slug(provider)))
+        .or_default()
+        .clone()
+}
+
+/// A temporary index file, removed (with its lock) when dropped.
+struct TempIndex(PathBuf);
+
+impl TempIndex {
+    fn new() -> TempIndex {
+        TempIndex(std::env::temp_dir().join(format!(
+            "seeagents-checkpoint-{}.index",
+            uuid::Uuid::new_v4().simple()
+        )))
+    }
+}
+
+impl Drop for TempIndex {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(self.0.with_extension("index.lock"));
+    }
+}
+
+async fn head(repo: &Repo) -> Option<String> {
+    git(
+        &repo.top,
+        &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+        None,
+        None,
+        QUICK,
+    )
+    .await
+    .ok()
+    .map(|o| text(&o))
+    .filter(|s| !s.is_empty())
+}
+
+/// The session folder's files as a tree object (the rest of the repository as the
+/// user's index has it). `partial`: some file could not be read.
+struct Tree {
+    id: String,
+    partial: bool,
+    skipped: usize,
+}
+
+async fn write_tree(repo: &Repo) -> Result<Tree, String> {
+    let index = TempIndex::new();
+    let info = text(
+        &git(
+            &repo.dir,
+            &["rev-parse", "--git-path", "info/attributes"],
+            None,
+            None,
+            QUICK,
+        )
+        .await?,
+    );
+    if std::fs::metadata(repo.dir.join(info)).is_ok_and(|m| m.len() > 0) {
+        return Err("unsupported_info_attributes".into());
+    }
+    // Start from the user's index: its stat data lets `add` skip unchanged files.
+    let real = git(
+        &repo.dir,
+        &["rev-parse", "--git-path", "index"],
+        None,
+        None,
+        QUICK,
+    )
+    .await?;
+    let real = repo.dir.join(text(&real));
+    if real.is_file() {
+        std::fs::copy(&real, &index.0).map_err(|e| e.to_string())?;
+    }
+    if !index.0.exists()
+        && let Some(h) = head(repo).await
+    {
+        git(&repo.top, &["read-tree", &h], Some(&index.0), None, QUICK).await?;
+    }
+    let flags = git(
+        &repo.dir,
+        &["ls-files", "-v", "-z", "--", "."],
+        Some(&index.0),
+        None,
+        QUICK,
+    )
+    .await?;
+    if flags.split(|b| *b == 0).any(|p| {
+        p.first()
+            .is_some_and(|c| *c == b'S' || c.is_ascii_lowercase())
+    }) {
+        return Err("unsupported_index_flags".into());
+    }
+    // Refuse large untracked files: an incomplete undo snapshot is unsafe.
+    let untracked = git(
+        &repo.dir,
+        &["ls-files", "-z", "-o", "--exclude-standard", "--", "."],
+        Some(&index.0),
+        None,
+        SNAPSHOT_TIMEOUT,
+    )
+    .await?;
+    let spec: Vec<u8> = b".\0".to_vec();
+    for rel in untracked.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let rel = std::str::from_utf8(rel).map_err(|_| "unsupported_path")?;
+        let big = std::fs::symlink_metadata(repo.dir.join(rel))
+            .is_ok_and(|m| m.is_file() && m.len() > MAX_UNTRACKED_FILE);
+        if big {
+            return Err("large_untracked_file".into());
+        }
+    }
+    let (ok, _, err) = git_status(
+        &repo.dir,
+        &[
+            "add",
+            "-A",
+            "--ignore-errors",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ],
+        Some(&index.0),
+        Some(spec),
+        SNAPSHOT_TIMEOUT,
+    )
+    .await?;
+    if !ok {
+        return Err(first_line(&err));
+    }
+    // The copied index may contain a normalized blob (CRLF or LFS pointer) with
+    // an unchanged stat entry. Re-read tracked content with conversions disabled.
+    // The outer pre-send deadline keeps large repositories from delaying a turn.
+    git(
+        &repo.dir,
+        &["add", "--renormalize", "--", "."],
+        Some(&index.0),
+        None,
+        SNAPSHOT_TIMEOUT,
+    )
+    .await?;
+    let id = text(&git(&repo.top, &["write-tree"], Some(&index.0), None, QUICK).await?);
+    Ok(Tree {
+        id,
+        partial: false,
+        skipped: 0,
+    })
+}
+
+fn prompt_hash(prompt: &str) -> String {
+    format!("{:x}", Sha256::digest(prompt.trim().as_bytes()))
+}
+
+/// Save the session folder as a commit object (not yet named by any ref).
+async fn snapshot(repo: &Repo, kind: &str, prompt: &str) -> Result<String, String> {
+    let tree = write_tree(repo).await?;
+    let msg = format!(
+        "SeeAgents checkpoint\n\nkind: {kind}\nat: {}\nscope: {}\nworktree: {}\npartial: {}\nskipped: {}\nprompt_hash: {}\n",
+        chrono::Utc::now().timestamp_millis(),
+        repo.prefix,
+        repo.top.display(),
+        tree.partial,
+        tree.skipped,
+        prompt_hash(prompt),
+    );
+    let mut args = vec!["commit-tree", "--no-gpg-sign", tree.id.as_str()];
+    let parent = head(repo).await;
+    if let Some(p) = &parent {
+        args.extend(["-p", p.as_str()]);
+    }
+    args.extend(["-F", "-"]);
+    let out = git(&repo.top, &args, None, Some(msg.into_bytes()), QUICK).await?;
+    Ok(text(&out))
+}
+
+/// Name a snapshot as the session's next checkpoint and drop the oldest past the cap.
+async fn record(
+    repo: &Repo,
+    provider: ProviderKind,
+    session: &str,
+    commit: &str,
+) -> Result<u32, String> {
+    let prefix = prefix_ref(provider, session);
+    let mut have = numbers(repo, &prefix).await?;
+    let n = have
+        .last()
+        .copied()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or("checkpoint_limit")?;
+    // Created only when absent; a failure is not necessarily a collision.
+    let name = format!("{prefix}{n}");
+    git(
+        &repo.top,
+        &["update-ref", &name, commit, ""],
+        None,
+        None,
+        QUICK,
+    )
+    .await?;
+    have.push(n);
+    have.sort_unstable();
+    have.dedup();
+    if have.len() > MAX_PER_SESSION {
+        let drop: String = have[..have.len() - MAX_PER_SESSION]
+            .iter()
+            .map(|old| format!("delete {prefix}{old}\n"))
+            .collect();
+        let _ = git(
+            &repo.top,
+            &["update-ref", "--stdin"],
+            None,
+            Some(drop.into_bytes()),
+            QUICK,
+        )
+        .await;
+    }
+    Ok(n)
+}
+
+async fn numbers(repo: &Repo, prefix: &str) -> Result<Vec<u32>, String> {
+    let out = git(
+        &repo.top,
+        &["for-each-ref", "--format=%(refname)", prefix],
+        None,
+        None,
+        QUICK,
+    )
+    .await?;
+    let mut v: Vec<u32> = String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|l| l.strip_prefix(prefix)?.parse().ok())
+        .collect();
+    v.sort_unstable();
+    Ok(v)
+}
+
+// ── before a message ───────────────────────────────────────────────────────
+
+/// A completed pre-send snapshot, named only after the message was accepted.
+pub struct Pending(Option<(Repo, String)>);
+
+pub async fn begin(cwd: Option<&Path>, prompt: &str) -> Pending {
+    let Some(dir) = cwd else { return Pending(None) };
+    // The timeout covers the lock as well. Never keep capturing after the turn starts.
+    let taken = tokio::time::timeout(BEFORE_SEND_TIMEOUT, async {
+        let repo = repo_of(dir).await?;
+        let lock = lock_for(&repo.top);
+        let _held = lock.lock().await;
+        match snapshot(&repo, KIND_TURN, prompt).await {
+            Ok(commit) => Some((repo, commit)),
+            Err(e) => {
+                tracing::warn!(error = %e, "checkpoint not saved");
+                None
+            }
+        }
+    })
+    .await;
+    if taken.is_err() {
+        tracing::warn!("checkpoint skipped: pre-send deadline exceeded");
+    }
+    Pending(taken.ok().flatten())
+}
+
+impl Pending {
+    pub async fn finish(self, provider: ProviderKind, session: &str) {
+        if !safe_id(session) {
+            return;
+        }
+        let Some((repo, commit)) = self.0 else { return };
+        let lock = lock_for(&repo.top);
+        let _held = lock.lock().await;
+        if let Err(e) = record(&repo, provider, session, &commit).await {
+            tracing::warn!(error = %e, "checkpoint not recorded");
+        }
+    }
+}
+
+/// `send_prompt_to_session`'s hook: a snapshot before a message that goes to a
+/// process SeeAgents runs (not one handed to another app).
+pub async fn before_send(req: &crate::sessions::SendSessionPromptReq) -> Pending {
+    if req.provider == ProviderKind::Codex
+        || req.prompt.trim().is_empty()
+        || !req.auto_send
+        || req.route.as_deref() == Some("live")
+        || !safe_id(&req.session_id)
+        || (crate::sessions::owned::owns(req.provider, &req.session_id)
+            && !crate::sessions::owned::owned_idle(req.provider, &req.session_id)
+            && !req.fork)
+    {
+        return Pending(None);
+    }
+    let registered = crate::sessions::owned::registry::get(&format!(
+        "{}:{}",
+        slug(req.provider),
+        req.session_id
+    ))
+    .and_then(|r| r.cwd);
+    let supplied = req
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && !c.contains(crate::board::redact::MASK));
+    let cwd = match registered
+        .as_deref()
+        .filter(|_| !req.fork)
+        .or(supplied)
+        .filter(|c| Path::new(&crate::sessions::expand_dir(c)).is_dir())
+    {
+        Some(c) => Some(PathBuf::from(crate::sessions::expand_dir(c))),
+        None => crate::remote::board_cwd(slug(req.provider), &req.session_id)
+            .await
+            .map(PathBuf::from),
+    };
+    begin(cwd.as_deref(), &req.prompt).await
+}
+
+/// After `send_prompt_to_session`: name the snapshot when the message went to an
+/// owned process (the fork's id when it made one).
+pub async fn after_send(
+    pending: Pending,
+    req_provider: ProviderKind,
+    req_session: &str,
+    resp: &Result<crate::sessions::SendSessionPromptResp, String>,
+) {
+    if let Ok(r) = resp
+        && r.mode == "owned"
+    {
+        let id = r.session_id.as_deref().unwrap_or(req_session);
+        pending.finish(req_provider, id).await;
+    }
+}
+
+// ── listing ─────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Checkpoint {
+    pub n: u32,
+    /// `turn` (before a message) or `rewind` (the state a rewind replaced).
+    pub kind: String,
+    /// Unix milliseconds.
+    pub at: i64,
+    /// A digest of the exact prompt, without storing conversation text in Git.
+    pub prompt_hash: String,
+    /// Some file could not be read when it was taken.
+    pub partial: bool,
+    /// Untracked files left out for their size.
+    pub skipped: u32,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Listing {
+    /// The session folder is in a git repository (checkpoints are possible).
+    pub repo: bool,
+    /// The conversation can be rewound too (Claude, Codex).
+    pub conversation: bool,
+    /// Oldest first.
+    pub checkpoints: Vec<Checkpoint>,
+}
+
+fn parse_message(n: u32, msg: &str) -> Checkpoint {
+    let field = |k: &str| {
+        msg.lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix(": "))
+            .unwrap_or("")
+            .to_owned()
+    };
+    Checkpoint {
+        n,
+        kind: match field("kind").as_str() {
+            KIND_REWIND => KIND_REWIND.into(),
+            _ => KIND_TURN.into(),
+        },
+        at: field("at").parse().unwrap_or(0),
+        prompt_hash: field("prompt_hash"),
+        partial: field("partial") == "true",
+        skipped: field("skipped").parse().unwrap_or(0),
+    }
+}
+
+fn valid_scope(repo: &Repo, msg: &str) -> bool {
+    msg.lines().any(|l| l == format!("scope: {}", repo.prefix))
+        && msg
+            .lines()
+            .any(|l| l == format!("worktree: {}", repo.top.display()))
+        && msg.lines().any(|l| l == "partial: false")
+        && msg.lines().any(|l| l == "skipped: 0")
+}
+
+async fn checkpoints(repo: &Repo, provider: ProviderKind, session: &str) -> Vec<Checkpoint> {
+    let prefix = prefix_ref(provider, session);
+    let Ok(out) = git(
+        &repo.top,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(contents)%1e",
+            &prefix,
+        ],
+        None,
+        None,
+        QUICK,
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    let out = String::from_utf8_lossy(&out).into_owned();
+    let mut v: Vec<Checkpoint> = out
+        .split('\u{1e}')
+        .filter_map(|rec| {
+            let (name, msg) = rec.trim_start_matches('\n').split_once('\0')?;
+            let n: u32 = name.strip_prefix(&prefix)?.parse().ok()?;
+            valid_scope(repo, msg).then(|| parse_message(n, msg))
+        })
+        .collect();
+    v.sort_by_key(|c| c.n);
+    v
+}
+
+/// The repository of a session: the board's folder for it, else the one the page
+/// passed, but the latter only when it already holds this session's checkpoints.
+async fn locate(provider: ProviderKind, session: &str, cwd: Option<&str>) -> Option<Repo> {
+    let registered =
+        crate::sessions::owned::registry::get(&format!("{}:{session}", slug(provider)))
+            .and_then(|r| r.cwd);
+    let board = match registered.or(crate::remote::board_cwd(slug(provider), session).await) {
+        Some(dir) => Some(dir),
+        None => {
+            let id = session.to_owned();
+            tokio::task::spawn_blocking(move || {
+                crate::board::session_owner(slug(provider), &id).cwd
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+    };
+    for (dir, trusted) in [(board, true), (cwd.map(str::to_owned), false)] {
+        let Some(dir) = dir.filter(|d| !d.trim().is_empty()) else {
+            continue;
+        };
+        let Some(repo) = repo_of(Path::new(&crate::sessions::expand_dir(&dir))).await else {
+            continue;
+        };
+        let has = !numbers(&repo, &prefix_ref(provider, session))
+            .await
+            .unwrap_or_default()
+            .is_empty();
+        if has || trusted {
+            return Some(repo);
+        }
+    }
+    None
+}
+
+pub async fn list(provider: ProviderKind, session: &str, cwd: Option<&str>) -> Listing {
+    let conversation = matches!(provider, ProviderKind::Claude | ProviderKind::Codex);
+    if !safe_id(session) {
+        return Listing {
+            repo: false,
+            conversation,
+            checkpoints: Vec::new(),
+        };
+    }
+    match locate(provider, session, cwd).await {
+        Some(repo) => Listing {
+            repo: true,
+            conversation,
+            checkpoints: checkpoints(&repo, provider, session).await,
+        },
+        None => Listing {
+            repo: false,
+            conversation,
+            checkpoints: Vec::new(),
+        },
+    }
+}
+
+// ── rewind ──────────────────────────────────────────────────────────────────
+
+/// What a rewind does to one file, as the user sees it.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Change {
+    /// Its contents go back to the saved ones.
+    Modify,
+    /// It did not exist then: it is removed.
+    Remove,
+    /// It existed then and is gone now: it comes back.
+    Restore,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct FileChange {
+    /// Relative to the session folder.
+    pub path: String,
+    pub change: Change,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Preview {
+    pub tree: String,
+    pub files: Vec<FileChange>,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Restored {
+    /// The checkpoint holding the state before this rewind (rewind to it to undo).
+    pub undo: u32,
+    pub written: usize,
+    pub removed: usize,
+    /// Files that could not be put back (with git's reason).
+    pub failed: Vec<String>,
+}
+
+const GITLINK: &str = "160000";
+
+struct Entry {
+    old_mode: String,
+    new_mode: String,
+    path: String,
+}
+
+/// `git diff-tree -r -z --raw` between two trees, inside the session folder.
+async fn diff(repo: &Repo, from: &str, to: &str) -> Result<Vec<Entry>, String> {
+    let scope = format!(":(literal){}", repo.prefix);
+    let mut args = vec!["diff-tree", "-r", "-z", "--raw", "--no-renames", from, to];
+    if !repo.prefix.is_empty() {
+        args.extend(["--", scope.as_str()]);
+    }
+    let out = git(&repo.top, &args, None, None, SNAPSHOT_TIMEOUT).await?;
+    let mut entries = Vec::new();
+    let mut parts = out.split(|b| *b == 0);
+    while let (Some(meta), Some(path)) = (parts.next(), parts.next()) {
+        let meta = String::from_utf8_lossy(meta);
+        let mut f = meta.trim_start_matches(':').split(' ');
+        let (Some(old_mode), Some(new_mode)) = (f.next(), f.next()) else {
+            continue;
+        };
+        entries.push(Entry {
+            old_mode: old_mode.to_owned(),
+            new_mode: new_mode.to_owned(),
+            path: std::str::from_utf8(path)
+                .map_err(|_| "unsupported_path")?
+                .to_owned(),
+        });
+    }
+    Ok(entries)
+}
+
+fn absent(mode: &str) -> bool {
+    mode.bytes().all(|b| b == b'0')
+}
+
+fn user_change(e: &Entry) -> Option<Change> {
+    if e.old_mode == GITLINK || e.new_mode == GITLINK {
+        return None;
+    }
+    Some(if absent(&e.new_mode) {
+        Change::Remove
+    } else if absent(&e.old_mode) {
+        Change::Restore
+    } else {
+        Change::Modify
+    })
+}
+
+async fn commit_of(
+    repo: &Repo,
+    provider: ProviderKind,
+    session: &str,
+    n: u32,
+) -> Result<String, String> {
+    let name = format!("{}{n}^{{commit}}", prefix_ref(provider, session));
+    let commit = text(
+        &git(
+            &repo.top,
+            &["rev-parse", "-q", "--verify", &name],
+            None,
+            None,
+            QUICK,
+        )
+        .await
+        .map_err(|_| "no_checkpoint")?,
+    );
+    let msg = text(
+        &git(
+            &repo.top,
+            &["show", "-s", "--format=%B", &commit],
+            None,
+            None,
+            QUICK,
+        )
+        .await?,
+    );
+    if !valid_scope(repo, &msg) {
+        return Err("checkpoint_scope".into());
+    }
+    Ok(commit)
+}
+
+/// What rewinding to checkpoint `n` would change, without changing anything.
+pub async fn preview(
+    provider: ProviderKind,
+    session: &str,
+    n: u32,
+    cwd: Option<&str>,
+) -> Result<Preview, String> {
+    if !safe_id(session) {
+        return Err("bad_id".into());
+    }
+    let repo = locate(provider, session, cwd).await.ok_or("no_repo")?;
+    preview_at(&repo, provider, session, n).await
+}
+
+async fn preview_at(
+    repo: &Repo,
+    provider: ProviderKind,
+    session: &str,
+    n: u32,
+) -> Result<Preview, String> {
+    let target = commit_of(repo, provider, session, n).await?;
+    let lock = lock_for(&repo.top);
+    let _held = lock.lock().await;
+    let now = tokio::time::timeout(SNAPSHOT_TIMEOUT, write_tree(repo))
+        .await
+        .map_err(|_| "git_timeout".to_owned())??;
+    let entries = diff(repo, &now.id, &format!("{target}^{{tree}}")).await?;
+    let mut files: Vec<FileChange> = entries
+        .iter()
+        .filter_map(|e| {
+            Some(FileChange {
+                path: e
+                    .path
+                    .strip_prefix(&repo.prefix)
+                    .unwrap_or(&e.path)
+                    .to_owned(),
+                change: user_change(e)?,
+            })
+        })
+        .collect();
+    let total = files.len();
+    files.truncate(500);
+    Ok(Preview {
+        files,
+        total,
+        tree: now.id,
+    })
+}
+
+/// Put the session folder back as checkpoint `n` saw it, after saving the present
+/// state as a checkpoint of its own (returned as `undo`).
+pub async fn restore(
+    provider: ProviderKind,
+    session: &str,
+    n: u32,
+    cwd: Option<&str>,
+    expected_tree: &str,
+) -> Result<Restored, String> {
+    if !safe_id(session) {
+        return Err("bad_id".into());
+    }
+    let repo = locate(provider, session, cwd).await.ok_or("no_repo")?;
+    restore_at(&repo, provider, session, n, expected_tree).await
+}
+
+async fn restore_at(
+    repo: &Repo,
+    provider: ProviderKind,
+    session: &str,
+    n: u32,
+    expected_tree: &str,
+) -> Result<Restored, String> {
+    let target = commit_of(repo, provider, session, n).await?;
+    let lock = lock_for(&repo.top);
+    let _held = lock.lock().await;
+    let now = tokio::time::timeout(
+        SNAPSHOT_TIMEOUT,
+        snapshot(repo, KIND_REWIND, &format!("#{n}")),
+    )
+    .await
+    .map_err(|_| "git_timeout".to_owned())??;
+    let tree = text(
+        &git(
+            &repo.top,
+            &["rev-parse", &format!("{now}^{{tree}}")],
+            None,
+            None,
+            QUICK,
+        )
+        .await?,
+    );
+    if tree != expected_tree {
+        return Err("preview_changed".into());
+    }
+    let entries = diff(repo, &now, &target).await?;
+    // Don't overwrite an ignored/untracked file that was not in the undo snapshot.
+    for e in &entries {
+        if user_change(e) == Some(Change::Restore)
+            && let Ok(m) = std::fs::symlink_metadata(repo.top.join(&e.path))
+            && !m.is_dir()
+        {
+            return Err("restore_conflict".into());
+        }
+    }
+    let undo = record(repo, provider, session, &now).await?;
+    let (written, removed, failed) = restore_entries(repo, &target, &entries)
+        .await
+        .unwrap_or_else(|e| (0, 0, vec![e]));
+    Ok(Restored {
+        undo,
+        written,
+        removed,
+        failed,
+    })
+}
+
+async fn restore_entries(
+    repo: &Repo,
+    target: &str,
+    entries: &[Entry],
+) -> Result<(usize, usize, Vec<String>), String> {
+    let mut failed = Vec::new();
+    let mut removed = 0;
+    // Files created since go first: a file may stand where a folder comes back.
+    for e in entries {
+        if user_change(e) == Some(Change::Remove) {
+            match remove_inside(&repo.top, &repo.top.join(&repo.prefix), &e.path) {
+                Ok(true) => removed += 1,
+                Ok(false) => {}
+                Err(err) => failed.push(format!("{}: {err}", e.path)),
+            }
+        }
+    }
+    let mut write = Vec::new();
+    for e in entries
+        .iter()
+        .filter(|e| matches!(user_change(e), Some(Change::Modify | Change::Restore)))
+    {
+        match safe_destination(&repo.top, &e.path) {
+            Ok(()) => write.push(e.path.as_str()),
+            Err(err) => failed.push(format!("{}: {err}", e.path)),
+        }
+    }
+    if write.is_empty() {
+        return Ok((0, removed, failed));
+    }
+    let index = TempIndex::new();
+    git(
+        &repo.top,
+        &["read-tree", target],
+        Some(&index.0),
+        None,
+        QUICK,
+    )
+    .await?;
+    let mut input = Vec::new();
+    for p in &write {
+        input.extend_from_slice(p.as_bytes());
+        input.push(0);
+    }
+    let (ok, _, err) = git_status(
+        &repo.top,
+        &["checkout-index", "-f", "-z", "--stdin"],
+        Some(&index.0),
+        Some(input),
+        SNAPSHOT_TIMEOUT,
+    )
+    .await?;
+    if !ok {
+        failed.extend(
+            err.lines()
+                .filter(|l| !l.trim().is_empty())
+                .take(20)
+                .map(str::to_owned),
+        );
+    }
+    Ok((if ok { write.len() } else { 0 }, removed, failed))
+}
+
+/// Never let checkout remove unrelated directories or follow symlink ancestors.
+fn safe_destination(top: &Path, rel: &str) -> Result<(), String> {
+    let parts: Vec<_> = rel.split('/').collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == ".." || p.eq_ignore_ascii_case(".git"))
+    {
+        return Err("unsafe path".into());
+    }
+    let mut at = top.to_path_buf();
+    for part in &parts[..parts.len() - 1] {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err("a link or file stands in the path".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    if std::fs::symlink_metadata(top.join(rel)).is_ok_and(|m| m.is_dir()) {
+        std::fs::remove_dir(top.join(rel)).map_err(|_| "a nonempty folder stands there")?;
+    }
+    Ok(())
+}
+
+/// Remove `rel` (a file or link inside `top`), then the folders it leaves empty.
+/// Never follows a link on the way: a folder replaced by a link to elsewhere is left
+/// alone.
+fn remove_inside(top: &Path, scope: &Path, rel: &str) -> Result<bool, String> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
+        return Err("unsafe path".into());
+    }
+    let mut at = top.to_path_buf();
+    for p in &parts[..parts.len() - 1] {
+        at.push(p);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err("a link or file stands in the path".into()),
+            Err(_) => return Ok(false),
+        }
+    }
+    let file = top.join(rel);
+    match std::fs::symlink_metadata(&file) {
+        Ok(m) if m.is_dir() => return Err("a folder stands there".into()),
+        Ok(_) => std::fs::remove_file(&file).map_err(|e| e.to_string())?,
+        Err(_) => return Ok(false),
+    }
+    let mut dir = file.parent().map(Path::to_path_buf);
+    while let Some(d) = dir {
+        if d == scope || d == top || !d.starts_with(scope) || std::fs::remove_dir(&d).is_err() {
+            break;
+        }
+        dir = d.parent().map(Path::to_path_buf);
+    }
+    Ok(true)
+}
+
+/// Resolve the checkpoint repository while the transcript still exists.
+pub async fn cleanup_location(provider: ProviderKind, session: &str) -> Option<Repo> {
+    if !safe_id(session) {
+        return None;
+    }
+    locate(provider, session, None).await
+}
+
+/// Drop every checkpoint of a successfully deleted session.
+pub async fn forget(repo: &Repo, provider: ProviderKind, session: &str) {
+    if !safe_id(session) {
+        return;
+    }
+    let lock = lock_for(&repo.top);
+    let _held = lock.lock().await;
+    let prefix = prefix_ref(provider, session);
+    let Ok(have) = numbers(repo, &prefix).await else {
+        return;
+    };
+    if have.is_empty() {
+        return;
+    }
+    let lines: String = have
+        .iter()
+        .map(|n| format!("delete {prefix}{n}\n"))
+        .collect();
+    if let Err(e) = git(
+        &repo.top,
+        &["update-ref", "--stdin"],
+        None,
+        Some(lines.into_bytes()),
+        QUICK,
+    )
+    .await
+    {
+        tracing::warn!(error = %e, "could not clean up session checkpoints");
+    }
+}
+
+// ── rewind: files, conversation or both ────────────────────────────────────
+
+#[derive(Debug, serde::Deserialize)]
+pub struct RewindConversation {
+    /// Byte offset of the user message in the transcript (the board event's offset).
+    pub offset: u64,
+    /// What to send in its place (the message itself, or an edit of it).
+    pub prompt: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub fast: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct RewindReq {
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Put the files back as this checkpoint saw them.
+    #[serde(default)]
+    pub checkpoint: Option<u32>,
+    #[serde(default)]
+    pub expected_tree: Option<String>,
+    /// Branch the conversation before that message and send `prompt` there.
+    #[serde(default)]
+    pub conversation: Option<RewindConversation>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RewindResp {
+    pub restored: Option<Restored>,
+    /// The new branch of the conversation.
+    pub session_id: Option<String>,
+    /// The files were put back but the conversation could not be branched.
+    pub error: Option<String>,
+}
+
+/// `POST /api/sessions/{provider}/{id}/rewind`.
+pub async fn rewind(
+    provider: ProviderKind,
+    session_id: &str,
+    req: RewindReq,
+) -> Result<RewindResp, String> {
+    if !safe_id(session_id) {
+        return Err("bad_id".into());
+    }
+    if req.checkpoint.is_none() && req.conversation.is_none() {
+        return Err("nothing_to_do".into());
+    }
+    let lock = session_lock(provider, session_id);
+    let _held = lock.lock().await;
+    // Never under a running turn: the agent would keep writing over the result.
+    let owned = crate::sessions::owned::owns(provider, session_id);
+    if owned && !crate::sessions::owned::owned_idle(provider, session_id) {
+        return Err("session_busy".into());
+    }
+    if !owned {
+        let id = session_id.to_owned();
+        if tokio::task::spawn_blocking(move || {
+            crate::board::session_owner(slug(provider), &id)
+                .pid
+                .is_some()
+        })
+        .await
+        .unwrap_or(true)
+        {
+            return Err("session_busy".into());
+        }
+    }
+    // Where the conversation branches is settled before any file changes.
+    let point = match &req.conversation {
+        Some(c) => {
+            if c.prompt.trim().is_empty() {
+                return Err("empty_prompt".into());
+            }
+            let (provider, id, offset) = (provider, session_id.to_owned(), c.offset);
+            Some(
+                tokio::task::spawn_blocking(move || conversation_point(provider, &id, offset))
+                    .await
+                    .map_err(|e| e.to_string())??,
+            )
+        }
+        None => None,
+    };
+    let restored = match req.checkpoint {
+        Some(n) => Some(
+            restore(
+                provider,
+                session_id,
+                n,
+                req.cwd.as_deref(),
+                req.expected_tree.as_deref().ok_or("preview_required")?,
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    if restored.as_ref().is_some_and(|r| !r.failed.is_empty()) {
+        return Ok(RewindResp {
+            restored,
+            session_id: None,
+            error: Some("restore_incomplete".into()),
+        });
+    }
+    let (Some(c), Some(point)) = (req.conversation, point) else {
+        return Ok(RewindResp {
+            restored,
+            session_id: None,
+            error: None,
+        });
+    };
+    if point.is_empty() {
+        let cwd = match crate::remote::board_cwd(slug(provider), session_id).await {
+            Some(cwd) => Some(cwd),
+            None => req.cwd.filter(|d| !d.contains(crate::board::redact::MASK)),
+        };
+        let result = crate::sessions::start_new_session(crate::sessions::StartNewSessionReq {
+            provider,
+            cwd,
+            prompt: c.prompt,
+            model: c.model,
+            effort: c.effort,
+            fast: c.fast,
+            worktree: None,
+            permission: Some(crate::sessions::session_picks(
+                provider, session_id, session_id,
+            )),
+        })
+        .await;
+        return match result {
+            Ok(r) if r.session_id.is_some() => Ok(RewindResp {
+                restored,
+                session_id: r.session_id,
+                error: None,
+            }),
+            Ok(_) => Ok(RewindResp {
+                restored,
+                session_id: None,
+                error: Some("no_branch".into()),
+            }),
+            Err(e) if restored.is_some() => Ok(RewindResp {
+                restored,
+                session_id: None,
+                error: Some(e),
+            }),
+            Err(e) => Err(e),
+        };
+    }
+    let send = serde_json::from_value::<crate::sessions::SendSessionPromptReq>(serde_json::json!({
+        "provider": provider,
+        "session_id": session_id,
+        "resume_id": session_id,
+        "cwd": req.cwd,
+        "prompt": c.prompt,
+        "model": c.model,
+        "effort": c.effort,
+        "fast": c.fast,
+        "fork": true,
+        "resume_at": point,
+    }))
+    .map_err(|e| e.to_string())?;
+    match crate::sessions::send_prompt_with_checkpoint(send).await {
+        Ok(r) if r.session_id.is_some() => Ok(RewindResp {
+            restored,
+            session_id: r.session_id,
+            error: None,
+        }),
+        Ok(_) => Ok(RewindResp {
+            restored,
+            session_id: None,
+            error: Some("no_branch".into()),
+        }),
+        Err(e) if restored.is_some() => Ok(RewindResp {
+            restored,
+            session_id: None,
+            error: Some(e),
+        }),
+        Err(e) => Err(e),
+    }
+}
+
+// ── the conversation ────────────────────────────────────────────────────────
+
+/// Where to branch the conversation so it ends just before the user message whose
+/// record starts at byte `offset` of the transcript (the board's event offset):
+/// Claude, the message's parent entry (`--resume-session-at`); Codex, the turn before
+/// the message's turn (`thread/fork` `lastTurnId`).
+pub fn conversation_point(
+    provider: ProviderKind,
+    session: &str,
+    offset: u64,
+) -> Result<String, String> {
+    if !safe_id(session) {
+        return Err("bad_id".into());
+    }
+    if provider == ProviderKind::Antigravity {
+        return Err("conversation_unsupported".into());
+    }
+    let path = crate::board::transcript_path(slug(provider), session).ok_or("no_transcript")?;
+    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    match provider {
+        ProviderKind::Claude => claude_point(file, offset),
+        _ => codex_point(file, offset),
+    }
+}
+
+/// A line of at most 64 MiB (pasted images make long ones).
+fn read_line<R: BufRead>(r: &mut R, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+    buf.clear();
+    r.take(64 * 1024 * 1024).read_until(b'\n', buf)
+}
+
+fn claude_point(mut file: std::fs::File, offset: u64) -> Result<String, String> {
+    file.seek(std::io::SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
+    let mut r = std::io::BufReader::new(file);
+    let mut buf = Vec::new();
+    read_line(&mut r, &mut buf).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_slice(&buf).map_err(|_| "not_a_message".to_owned())?;
+    if v["type"] != "user" {
+        return Err("not_a_message".into());
+    }
+    match v["parentUuid"]
+        .as_str()
+        .or_else(|| v["logicalParentUuid"].as_str())
+    {
+        Some(p) if safe_id(p) => Ok(p.to_owned()),
+        Some(_) => Err("bad_id".into()),
+        // Nothing before it: the conversation would start empty.
+        None => Ok(String::new()),
+    }
+}
+
+fn codex_user_text(v: &Value) -> Option<String> {
+    let p = &v["payload"];
+    if v["type"] == "event_msg" && p["type"] == "user_message" {
+        return p["message"].as_str().map(str::to_owned);
+    }
+    if v["type"] == "response_item" && p["type"] == "message" && p["role"] == "user" {
+        return Some(
+            p["content"]
+                .as_array()?
+                .iter()
+                .filter_map(|item| item["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    None
+}
+
+fn codex_point(file: std::fs::File, offset: u64) -> Result<String, String> {
+    let mut r = std::io::BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut at = 0u64;
+    let mut turns: Vec<String> = Vec::new();
+    let mut first_user: Option<String> = None;
+    while at < offset {
+        let n = read_line(&mut r, &mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        at += n as u64;
+        let Ok(v) = serde_json::from_slice::<Value>(&buf) else {
+            continue;
+        };
+        let turn = match (v["type"].as_str(), v["payload"]["type"].as_str()) {
+            (Some("turn_context"), _)
+            | (Some("event_msg"), Some("task_started" | "turn_started")) => {
+                v["payload"]["turn_id"].as_str()
+            }
+            _ => None,
+        };
+        if let Some(t) = turn
+            && turns.last().map(String::as_str) != Some(t)
+        {
+            turns.push(t.to_owned());
+            first_user = None;
+        }
+        if !turns.is_empty()
+            && first_user.is_none()
+            && let Some(msg) = codex_user_text(&v)
+        {
+            first_user = Some(msg);
+        }
+    }
+    if at != offset {
+        return Err("not_a_message".into());
+    }
+    read_line(&mut r, &mut buf).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_slice(&buf).map_err(|_| "not_a_message")?;
+    let selected = codex_user_text(&v).ok_or("not_a_message")?;
+    if first_user.as_ref().is_some_and(|first| first != &selected) {
+        return Err("conversation_unsupported".into());
+    }
+    // The message belongs to the last turn begun; the branch keeps the one before.
+    match turns.len() {
+        0 => Err("conversation_unsupported".into()),
+        1 => Ok(String::new()),
+        n => {
+            let t = &turns[n - 2];
+            if safe_id(t) {
+                Ok(t.clone())
+            } else {
+                Err("bad_id".into())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

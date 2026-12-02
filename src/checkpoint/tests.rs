@@ -1,0 +1,211 @@
+use super::*;
+use std::fs;
+use std::process::Command;
+
+const PROVIDER: ProviderKind = ProviderKind::Claude;
+const SESSION: &str = "test-session";
+
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("rewind-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let fixture = Self(dir);
+        fixture.git(&["init", "-q"]);
+        fixture.git(&["config", "user.name", "Test"]);
+        fixture.git(&["config", "user.email", "test@example.invalid"]);
+        fixture.git(&["config", "commit.gpgsign", "false"]);
+        fixture
+    }
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        text(&out.stdout)
+    }
+    fn put(&self, path: &str, content: &str) {
+        let path = self.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    fn read(&self, path: &str) -> String {
+        fs::read_to_string(self.0.join(path)).unwrap()
+    }
+    async fn repo(&self, path: &str) -> Repo {
+        repo_of(&self.0.join(path)).await.unwrap()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn capture(repo: &Repo, prompt: &str) -> u32 {
+    let commit = snapshot(repo, KIND_TURN, prompt).await.unwrap();
+    record(repo, PROVIDER, SESSION, &commit).await.unwrap()
+}
+
+#[tokio::test]
+async fn snapshot_restore_and_undo_preserve_head_index_ignored_and_sibling() {
+    let f = Fixture::new();
+    f.put(".gitignore", "*.ignored\n");
+    f.put("work/changed", "head");
+    f.put("work/deleted", "keep me");
+    f.put("outside", "outside head");
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-qm", "initial"]);
+    f.put("work/changed", "staged");
+    f.git(&["add", "work/changed"]);
+    f.put("work/changed", "before prompt");
+    f.put("work/untracked", "untracked before prompt");
+    f.put("work/cache.ignored", "ignored");
+    let index = fs::read(f.0.join(".git/index")).unwrap();
+    let branch = f.git(&["symbolic-ref", "HEAD"]);
+    let head = f.git(&["rev-parse", "HEAD"]);
+    let repo = f.repo("work").await;
+    let n = capture(&repo, "fix it").await;
+    assert_eq!(n, 1);
+    assert_eq!(
+        checkpoints(&repo, PROVIDER, SESSION).await[0].prompt_hash,
+        prompt_hash("fix it")
+    );
+    assert_eq!(fs::read(f.0.join(".git/index")).unwrap(), index);
+    f.put("work/changed", "after");
+    f.put("work/new", "new file");
+    fs::remove_file(f.0.join("work/deleted")).unwrap();
+    f.put("outside", "leave untouched");
+    f.put("work/cache.ignored", "ignored after");
+    let p = preview_at(&repo, PROVIDER, SESSION, n).await.unwrap();
+    assert_eq!(p.total, 3);
+    assert!(p.files.contains(&FileChange {
+        path: "new".into(),
+        change: Change::Remove
+    }));
+    f.put("work/changed", "changed after preview");
+    assert_eq!(
+        restore_at(&repo, PROVIDER, SESSION, n, &p.tree)
+            .await
+            .unwrap_err(),
+        "preview_changed"
+    );
+    let p = preview_at(&repo, PROVIDER, SESSION, n).await.unwrap();
+    let restored = restore_at(&repo, PROVIDER, SESSION, n, &p.tree)
+        .await
+        .unwrap();
+    assert!(restored.failed.is_empty(), "{:?}", restored.failed);
+    assert_eq!(restored.undo, 2);
+    assert_eq!(f.read("work/changed"), "before prompt");
+    assert_eq!(f.read("work/deleted"), "keep me");
+    assert_eq!(f.read("work/untracked"), "untracked before prompt");
+    assert!(!f.0.join("work/new").exists());
+    assert_eq!(f.read("work/cache.ignored"), "ignored after");
+    assert_eq!(f.read("outside"), "leave untouched");
+    let p = preview_at(&repo, PROVIDER, SESSION, restored.undo)
+        .await
+        .unwrap();
+    let undo = restore_at(&repo, PROVIDER, SESSION, restored.undo, &p.tree)
+        .await
+        .unwrap();
+    assert!(undo.failed.is_empty(), "{:?}", undo.failed);
+    assert_eq!(f.read("work/changed"), "changed after preview");
+    assert_eq!(f.read("work/new"), "new file");
+    assert!(!f.0.join("work/deleted").exists());
+    assert_eq!(fs::read(f.0.join(".git/index")).unwrap(), index);
+    assert_eq!(f.git(&["symbolic-ref", "HEAD"]), branch);
+    assert_eq!(f.git(&["rev-parse", "HEAD"]), head);
+}
+
+#[tokio::test]
+async fn retention_scope_and_unborn_repository() {
+    let f = Fixture::new();
+    f.put("work/file", "first");
+    let repo = f.repo("work").await;
+    let n = capture(&repo, "first").await;
+    let commit = commit_of(&repo, PROVIDER, SESSION, n).await.unwrap();
+    assert!(
+        commit_of(&f.repo("").await, PROVIDER, SESSION, n)
+            .await
+            .is_err()
+    );
+    for _ in 0..MAX_PER_SESSION {
+        record(&repo, PROVIDER, SESSION, &commit).await.unwrap();
+    }
+    let list = checkpoints(&repo, PROVIDER, SESSION).await;
+    assert_eq!(list.len(), MAX_PER_SESSION);
+    assert_eq!(list[0].n, 2);
+    assert_eq!(list.last().unwrap().n as usize, MAX_PER_SESSION + 1);
+    assert!(!f.0.join(".git/index").exists());
+    forget(&repo, PROVIDER, SESSION).await;
+    assert!(checkpoints(&repo, PROVIDER, SESSION).await.is_empty());
+}
+
+#[test]
+fn picks_conversation_point_only_from_user_record() {
+    let f = Fixture::new();
+    let claude = r#"{"type":"user","parentUuid":"assistant-previous"}"#;
+    f.put("log", claude);
+    assert_eq!(
+        claude_point(fs::File::open(f.0.join("log")).unwrap(), 0).unwrap(),
+        "assistant-previous"
+    );
+    f.put("log", r#"{"type":"user","parentUuid":null}"#);
+    assert_eq!(
+        claude_point(fs::File::open(f.0.join("log")).unwrap(), 0).unwrap(),
+        ""
+    );
+    let preceding = concat!(
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"turn-one\"}}\n",
+        "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-one\"}}\n",
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"turn-two\"}}\n"
+    );
+    f.put("log", &format!("{preceding}{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"hello\"}}}}\n"));
+    assert_eq!(
+        codex_point(
+            fs::File::open(f.0.join("log")).unwrap(),
+            preceding.len() as u64
+        )
+        .unwrap(),
+        "turn-one"
+    );
+    assert!(codex_point(fs::File::open(f.0.join("log")).unwrap(), 0).is_err());
+}
+
+#[tokio::test]
+async fn no_repo_and_large_untracked_snapshot_is_refused() {
+    let f = Fixture::new();
+    assert!(repo_of(&f.0.join("missing")).await.is_none());
+    let file = fs::File::create(f.0.join("large")).unwrap();
+    file.set_len(MAX_UNTRACKED_FILE + 1).unwrap();
+    let repo = f.repo("").await;
+    assert_eq!(
+        snapshot(&repo, KIND_TURN, "test").await.unwrap_err(),
+        "large_untracked_file"
+    );
+}
+
+#[tokio::test]
+async fn crlf_worktree_bytes_are_restored_not_the_normalized_index() {
+    let f = Fixture::new();
+    f.git(&["config", "core.autocrlf", "true"]);
+    f.put(".gitattributes", "*.txt text eol=crlf\n");
+    f.put("file.txt", "before\r\n");
+    f.git(&["add", "-A"]);
+    f.git(&["commit", "-qm", "initial"]);
+    let repo = f.repo("").await;
+    let n = capture(&repo, "edit").await;
+    f.put("file.txt", "after\n");
+    let p = preview_at(&repo, PROVIDER, SESSION, n).await.unwrap();
+    let res = restore_at(&repo, PROVIDER, SESSION, n, &p.tree)
+        .await
+        .unwrap();
+    assert!(res.failed.is_empty());
+    assert_eq!(f.read("file.txt"), "before\r\n");
+}

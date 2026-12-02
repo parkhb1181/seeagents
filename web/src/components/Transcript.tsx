@@ -1,3 +1,5 @@
+import { RewindAction } from './RewindDialog';
+import type { RewindTarget } from '../lib/checkpoints';
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowDown, ChevronDown, ChevronRight, ExternalLink, Globe, Monitor, Pencil, RotateCcw } from 'lucide-react';
 import { phoneMode } from '../lib/phone';
@@ -272,7 +274,7 @@ export interface PromptActions {
   onResend: (text: string) => void;
 }
 
-function UserBubble({ text, at, actions, editOnly }: { text: string; at?: string; actions?: PromptActions; editOnly?: boolean }) {
+function UserBubble({ text, at, actions, editOnly, rewind }: { text: string; at?: string; actions?: PromptActions; editOnly?: boolean; rewind?: () => void }) {
   const { t } = useT();
   const long = text.length > USER_CLIP_CHARS || text.split('\n').length > USER_CLIP_LINES;
   const [open, setOpen] = useState(false);
@@ -289,6 +291,7 @@ function UserBubble({ text, at, actions, editOnly }: { text: string; at?: string
         )}
       </div>
       <MsgActions text={text} at={at} end>
+        {rewind && <RewindAction onClick={rewind} />}
         {actions && (
           <>
             <button type="button" className="icon-btn icon-sm" aria-label={t('act.edit')} title={t('act.edit')} onClick={() => actions.onEdit(text)}>
@@ -348,11 +351,11 @@ function LinkButtons({ text }: { text: string }) {
   );
 }
 
-const BlockView = memo(function BlockView({ block, actions }: { block: Block; actions?: PromptActions }) {
+const BlockView = memo(function BlockView({ block, actions, rewind }: { block: Block; actions?: PromptActions; rewind?: (target: RewindTarget) => void }) {
   const { t } = useT();
   switch (block.kind) {
     case 'user':
-      return <UserBubble text={block.text} at={block.at} actions={actions} editOnly={block.editOnly} />;
+      return <UserBubble text={block.text} at={block.at} actions={actions} editOnly={block.editOnly} rewind={rewind && (() => rewind({ offset: Number(block.key.split(':')[0]), text: block.text, at: block.at, editOnly: block.editOnly }))} />;
     case 'say':
       return (
         <div className="tx-msg">
@@ -407,7 +410,7 @@ const BlockView = memo(function BlockView({ block, actions }: { block: Block; ac
       );
   }
   // A transcript re-read builds new block objects: unchanged ones skip rendering.
-}, (a, b) => sameBlock(a.block, b.block) && a.actions === b.actions);
+}, (a, b) => sameBlock(a.block, b.block) && a.actions === b.actions && a.rewind === b.rewind);
 
 /** One finished paragraph of a streaming reply: rendered once, never again. */
 const StreamChunk = memo(function StreamChunk({ text }: { text: string }) {
@@ -557,6 +560,8 @@ export const Transcript = memo(function Transcript({
   onRetry = noop,
   onDiscard = noop,
   prompt,
+  rewind,
+  onUndoRewind,
 }: {
   state: SessionEventsState;
   /** Session is running: show the "following live" marker. */
@@ -570,6 +575,8 @@ export const Transcript = memo(function Transcript({
   onDiscard?: (id: number) => void;
   /** Edit / send again for the last prompt (absent where sending is not possible). */
   prompt?: PromptActions;
+  rewind?: (target: RewindTarget) => void;
+  onUndoRewind?: () => void;
 }) {
   const { t } = useT();
   const box = useRef<HTMLDivElement>(null);
@@ -681,6 +688,7 @@ export const Transcript = memo(function Transcript({
     <div className="tx-wrap">
       <div ref={box} className="tx" onScroll={onScroll} tabIndex={0} role="log" aria-label={t('tx.label')} aria-live="off">
         <div ref={inner} className="tx-inner">
+          {onUndoRewind && !changesOnly && <button className="link-btn small rewind-undo" onClick={onUndoRewind}>{t('rewind.undo')}</button>}
           {state.hasOlder && !changesOnly && (
             <button type="button" className="btn btn-small tx-earlier" disabled={state.older === 'loading'} onClick={loadEarlier}>
               {state.older === 'loading' ? t('common.loading') : t('tx.loadEarlier')}
@@ -703,7 +711,7 @@ export const Transcript = memo(function Transcript({
           )}
           {empty && !state.error && <p className="muted">{changesOnly ? t('tx.noChanges') : t('tx.empty')}</p>}
           {blocks.map((b, i) => (
-            <BlockView key={b.key} block={b} actions={i === lastUser ? prompt : undefined} />
+            <BlockView key={b.key} block={b} actions={i === lastUser ? prompt : undefined} rewind={rewind} />
           ))}
           <LiveTail
             feed={feed}

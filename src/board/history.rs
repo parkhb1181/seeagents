@@ -3,7 +3,7 @@
 //! transcript (id, folder, first request), memoized on (size, mtime), so the full
 //! history can be listed and searched without parsing whole transcripts.
 
-use super::redact::summary;
+use super::redact::{redact, summary};
 use super::{LogKind, Parsed, Roots, apply_record, folder_name, jsonl_files, title_of};
 use serde::Serialize;
 use serde_json::Value;
@@ -69,6 +69,11 @@ fn read_light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> {
     // must not be read through to its end.
     let mut reader = BufReader::with_capacity(128 * 1024, std::io::Read::take(file, HEAD_BUDGET));
     let mut parsed = Parsed::default();
+    if kind == LogKind::Codex
+        && let Some(first) = super::read_first_record(path, 8 * 1024 * 1024)
+    {
+        apply_record(&mut parsed, kind, &first);
+    }
     let mut consumed: u64 = 0;
     let mut line = Vec::new();
     while consumed < HEAD_BUDGET {
@@ -136,7 +141,7 @@ pub(crate) fn light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> 
 }
 
 /// Every session file under the roots, newest first.
-pub(crate) fn all_files(roots: &Roots) -> Vec<(LogKind, PathBuf, SystemTime)> {
+fn files_in_root_order(roots: &Roots) -> Vec<(LogKind, PathBuf, SystemTime)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for root in roots.claude_dirs() {
@@ -158,6 +163,12 @@ pub(crate) fn all_files(roots: &Roots) -> Vec<(LogKind, PathBuf, SystemTime)> {
             }
         }
     }
+
+    out
+}
+
+pub(crate) fn all_files(roots: &Roots) -> Vec<(LogKind, PathBuf, SystemTime)> {
+    let mut out = files_in_root_order(roots);
     out.sort_by_key(|(_, _, modified)| std::cmp::Reverse(*modified));
     out
 }
@@ -195,7 +206,7 @@ pub fn history_from(
     let mut items = Vec::new();
     let mut total = 0usize;
     let mut ids = HashSet::new();
-    for (kind, path, modified) in all_files(roots) {
+    for (kind, path, modified) in files_in_root_order(roots) {
         let name = match kind {
             LogKind::Claude => "claude",
             LogKind::Codex => "codex",
@@ -209,7 +220,7 @@ pub fn history_from(
         if light.subagent || !ids.insert((name, light.id.clone())) {
             continue;
         }
-        let item = HistoryItem {
+        let mut item = HistoryItem {
             provider: name,
             folder: folder_name(&light.cwd),
             title: summary(&light.title, 120),
@@ -221,8 +232,15 @@ pub fn history_from(
             continue;
         }
         total += 1;
-        if items.len() < limit {
-            items.push(item);
+        item.cwd = redact(&item.cwd);
+        item.folder = item.folder.map(|f| redact(&f));
+        let insert =
+            items.partition_point(|existing: &HistoryItem| existing.updated_at >= item.updated_at);
+        if insert < limit {
+            items.insert(insert, item);
+            if items.len() > limit {
+                items.pop();
+            }
         }
     }
     HistoryPage { items, total }

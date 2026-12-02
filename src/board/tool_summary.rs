@@ -98,6 +98,36 @@ pub fn wrapped_calls(code: &str) -> Vec<(CallKind, String)> {
     for found in CALL.captures_iter(code) {
         let whole = found.get(0).expect("match");
         let tail = &code[whole.end()..];
+        // Stop at the matching closing parenthesis, ignoring quoted literals.
+        let mut depth = 1usize;
+        let mut quote = None;
+        let mut escaped = false;
+        let mut end = tail.len();
+        for (i, c) in tail.char_indices() {
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    quote = None;
+                }
+            } else {
+                match c {
+                    '"' | '\'' | '`' => quote = Some(c),
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = i;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let tail = &tail[..end];
         if &found[1] == "exec_command" {
             if let Some(command) = CMD_ARG.captures(tail) {
                 calls.push((CallKind::Command, literal(&command[1])));
@@ -268,5 +298,13 @@ mod tests {
             "Script completed\nOutput: 3 passed"
         );
         assert_eq!(result_text("plain output"), "plain output");
+    }
+
+    #[test]
+    fn variable_argument_does_not_steal_later_call_literal() {
+        let calls = wrapped_calls(
+            r#"tools.exec_command({cmd: variable}); tools.exec_command({cmd: "echo hi"})"#,
+        );
+        assert_eq!(calls, vec![(CallKind::Command, "echo hi".to_owned())]);
     }
 }

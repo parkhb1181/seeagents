@@ -111,7 +111,11 @@ impl Roots {
         let home = dirs::home_dir();
         Self {
             claude_projects: home.as_ref().map(|h| h.join(".claude").join("projects")),
-            codex_sessions: home.as_ref().map(|h| h.join(".codex").join("sessions")),
+            codex_sessions: std::env::var_os("CODEX_HOME")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| home.as_ref().map(|h| h.join(".codex")))
+                .map(|h| h.join("sessions")),
             antigravity: home
                 .as_ref()
                 .map(|h| {
@@ -119,6 +123,14 @@ impl Roots {
                     vec![g.join("antigravity"), g.join("antigravity-cli")]
                 })
                 .unwrap_or_default(),
+            extra_codex_sessions: if std::env::var_os("CODEX_HOME").is_some_and(|p| !p.is_empty()) {
+                home.as_ref()
+                    .map(|h| h.join(".codex/sessions"))
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            },
             desktop_titles: true,
             ..Self::default()
         }
@@ -140,12 +152,14 @@ impl Roots {
             roots.claude_projects = None;
         }
         if settings.providers.codex {
-            roots.extra_codex_sessions = sessions
-                .extra_codex_roots
-                .iter()
-                .map(|raw| resolve_extra_root(raw, "sessions"))
-                .collect();
+            roots.extra_codex_sessions.extend(
+                sessions
+                    .extra_codex_roots
+                    .iter()
+                    .map(|raw| resolve_extra_root(raw, "sessions")),
+            );
         } else {
+            roots.extra_codex_sessions.clear();
             roots.codex_sessions = None;
         }
         if !settings.providers.antigravity {
@@ -392,7 +406,7 @@ struct Parsed {
     codex_subagent: bool,
     codex_parent: String,
     codex_agent_label: String,
-    events: Vec<ChatEvent>,
+    lines: Vec<EventLine>,
     tail: TailState,
 }
 
@@ -421,6 +435,43 @@ fn read_first_record(path: &Path, cap: u64) -> Option<Value> {
     serde_json::from_slice::<Value>(&line)
         .ok()
         .filter(Value::is_object)
+}
+
+type CodexIdCache = HashMap<PathBuf, (u64, Option<SystemTime>, Option<(u64, u64)>, String)>;
+
+fn codex_file_id(path: &Path) -> String {
+    static CACHE: OnceLock<Mutex<CodexIdCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let signature = std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok(), tokens::file_identity(&m)));
+    if let Some((len, modified, identity, id)) =
+        cache.lock().ok().and_then(|g| g.get(path).cloned())
+        && signature == Some((len, modified, identity))
+    {
+        return id;
+    }
+    let id = read_first_record(path, 8 * 1024 * 1024)
+        .and_then(|v| {
+            v.pointer("/payload/id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        });
+    if let Some((len, modified, identity)) = signature
+        && let Ok(mut guard) = cache.lock()
+    {
+        if guard.len() > 20_000 {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), (len, modified, identity, id.clone()));
+    }
+    id
 }
 
 fn apply_record(parsed: &mut Parsed, kind: LogKind, record: &Value) {
@@ -454,6 +505,16 @@ fn apply_record(parsed: &mut Parsed, kind: LogKind, record: &Value) {
                             _ => String::new(),
                         };
                         set_if_present(&mut parsed.codex_agent_label, &label);
+                        for node in std::iter::once(sub)
+                            .chain(sub.as_object().into_iter().flat_map(|m| m.values()))
+                        {
+                            if parsed.codex_parent.is_empty() {
+                                set_if_present(
+                                    &mut parsed.codex_parent,
+                                    str_field(node, "parent_thread_id"),
+                                );
+                            }
+                        }
                     }
                 }
                 "turn_context" => {
@@ -567,8 +628,10 @@ fn disambiguate_titles(sessions: &mut [&mut BoardSession], lines: &HashMap<Strin
 /// First request per file: its title line and its prompt lines (both redacted).
 type FirstRequest = (String, Vec<String>);
 
-fn title_cache() -> &'static Mutex<HashMap<PathBuf, FirstRequest>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, FirstRequest>>> = OnceLock::new();
+type TitleCache = HashMap<PathBuf, (u64, Option<SystemTime>, Option<(u64, u64)>, FirstRequest)>;
+
+fn title_cache() -> &'static Mutex<TitleCache> {
+    static CACHE: OnceLock<Mutex<TitleCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -576,7 +639,15 @@ fn title_cache() -> &'static Mutex<HashMap<PathBuf, FirstRequest>> {
 /// it with a 16 MiB budget, skipping oversized records. Only the redacted first
 /// request line is cached, never conversation content.
 fn first_request(path: &Path, kind: LogKind) -> FirstRequest {
-    if let Some(hit) = title_cache().lock().ok().and_then(|g| g.get(path).cloned()) {
+    let signature = std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), m.modified().ok(), tokens::file_identity(&m)));
+    if let Some((len, modified, identity, hit)) =
+        title_cache().lock().ok().and_then(|g| g.get(path).cloned())
+        && signature.is_some_and(|(size, stamp, id)| {
+            id == identity && (size > len || (size, stamp) == (len, modified))
+        })
+    {
         return hit;
     }
     let mut found: FirstRequest = (String::new(), Vec::new());
@@ -609,12 +680,13 @@ fn first_request(path: &Path, kind: LogKind) -> FirstRequest {
         }
     }
     if !found.0.is_empty()
+        && let Some((len, modified, identity)) = signature
         && let Ok(mut guard) = title_cache().lock()
     {
         if guard.len() > 4096 {
             guard.clear();
         }
-        guard.insert(path.to_path_buf(), found.clone());
+        guard.insert(path.to_path_buf(), (len, modified, identity, found.clone()));
     }
     found
 }
@@ -675,13 +747,21 @@ fn parse_session_uncached(kind: LogKind, path: &Path) -> Option<Parsed> {
         LogKind::Codex if parsed.id.is_empty() => parsed.id = stem,
         LogKind::Codex => {}
     }
-    parsed.events = json_events(&items);
+    parsed.lines = feed(&json_events(&items), 6);
     parsed.tail = tail_state(&items);
-    if parsed.id.is_empty() && parsed.events.is_empty() {
+    if parsed.id.is_empty() && parsed.lines.is_empty() {
         return None;
     }
-    if parsed.request.is_empty() {
-        (parsed.request, parsed.request_lines) = first_request(path, kind);
+    // The tail may contain a later prompt, not the title's first prompt.
+    if items
+        .iter()
+        .any(|(offset, _)| *offset >= transcript::HEAD_BYTES)
+        || parsed.request.is_empty()
+    {
+        let first = first_request(path, kind);
+        if !first.0.is_empty() {
+            (parsed.request, parsed.request_lines) = first;
+        }
     }
     Some(parsed)
 }
@@ -705,7 +785,9 @@ fn jsonl_files(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, SystemTime)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
         let path = entry.path();
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -731,6 +813,7 @@ struct Candidate {
 fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
     let mut found = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut ids = HashSet::new();
     let fresh = |t: SystemTime| seconds_between(now, t) <= roots.thresholds.expire_seconds;
 
     for root in roots.claude_dirs() {
@@ -738,6 +821,10 @@ fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
         let mut files = Vec::new();
         jsonl_files(root, 2, &mut files);
         for (path, modified) in files {
+            let id = path.file_stem().unwrap_or_default().to_os_string();
+            if !ids.insert(id) {
+                continue;
+            }
             let activity =
                 subagents::newest_subagent_mtime(&path).map_or(modified, |sub| sub.max(modified));
             if !(fresh(activity) || roots.kept(LogKind::Claude, &path))
@@ -755,12 +842,16 @@ fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
             }
         }
     }
+    let mut ids = HashSet::new();
     for root in roots.codex_dirs() {
         let mut files = Vec::new();
         jsonl_files(root, 5, &mut files);
         for (path, modified) in files {
-            if !(fresh(modified) || roots.kept(LogKind::Codex, &path)) || !seen.insert(path.clone())
-            {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let id = codex_file_id(&path);
+            if !ids.insert(id) || !(fresh(modified) || roots.kept(LogKind::Codex, &path)) {
                 continue;
             }
             if let Some(parsed) = parse_session(LogKind::Codex, &path) {
@@ -845,7 +936,7 @@ fn codex_subagent_summary(
         elapsed_seconds: seconds_between(end, started.unwrap_or(candidate.activity)) as u64,
         tool_calls: stats.tool_calls,
         tokens: stats.usage(LogKind::Codex),
-        now_doing: doing_line(&feed(&parsed.events, 1)),
+        now_doing: doing_line(&parsed.lines),
         researching: status == Status::Running && parsed.tail.researching,
     }
 }
@@ -870,20 +961,34 @@ pub fn build_board_from(
     let writers = attribute_writers(&probes, snapshot);
 
     // Codex subagent rollouts hang off their parent thread when it is on the board.
-    let main_codex_ids: Vec<&str> = candidates
+    let codex_ids: HashMap<&str, usize> = candidates
         .iter()
-        .filter(|c| c.kind == LogKind::Codex && !c.parsed.codex_subagent)
-        .map(|c| c.parsed.id.as_str())
+        .enumerate()
+        .filter(|(_, c)| c.kind == LogKind::Codex)
+        .map(|(i, c)| (c.parsed.id.as_str(), i))
         .collect();
-    let mut codex_children: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut codex_children: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
     let mut is_child = vec![false; candidates.len()];
     for (i, candidate) in candidates.iter().enumerate() {
-        let parent = candidate.parsed.codex_parent.as_str();
-        if candidate.kind == LogKind::Codex
-            && candidate.parsed.codex_subagent
-            && main_codex_ids.contains(&parent)
-        {
-            codex_children.entry(parent.to_owned()).or_default().push(i);
+        if candidate.kind != LogKind::Codex || !candidate.parsed.codex_subagent {
+            continue;
+        }
+        let mut ancestor = i;
+        let mut visited = HashSet::from([i]);
+        let mut depth = 0;
+        while let Some(&parent) = codex_ids.get(candidates[ancestor].parsed.codex_parent.as_str()) {
+            if !visited.insert(parent) {
+                ancestor = i;
+                break;
+            }
+            ancestor = parent;
+            depth += 1;
+        }
+        if ancestor != i {
+            codex_children
+                .entry(candidates[ancestor].parsed.id.clone())
+                .or_default()
+                .push((i, depth));
             is_child[i] = true;
         }
     }
@@ -931,14 +1036,18 @@ pub fn build_board_from(
                 tokens = merged.total();
             }
             LogKind::Codex => {
-                for index in codex_children.get(&parsed.id).into_iter().flatten() {
+                for (index, depth) in codex_children.get(&parsed.id).into_iter().flatten() {
                     let child = &candidates[*index];
                     let age = seconds_between(now, child.activity);
                     let child_status = classify(&Probe {
                         stale_seconds,
                         ..Probe::new(age, writers[*index], &child.parsed.tail)
                     });
-                    let row = codex_subagent_summary(child, child_status, now);
+                    let mut row = codex_subagent_summary(child, child_status, now);
+                    row.depth = (*depth).try_into().unwrap_or(u32::MAX);
+                    if *depth > 1 {
+                        row.parent_agent_id = Some(child.parsed.codex_parent.clone());
+                    }
                     tokens = tokens.plus(row.tokens);
                     tool_calls += row.tool_calls;
                     children.push(row);
@@ -972,10 +1081,12 @@ pub fn build_board_from(
             LogKind::Codex => crate::models::ProviderKind::Codex,
         };
         if status == Status::Running
-            && age > 5.0
+            && (age > 5.0 || parsed.tail.ended_with_error)
             && crate::sessions::owned::owned_idle(provider_kind, &parsed.id)
         {
-            status = if parsed.tail.final_response {
+            status = if parsed.tail.ended_with_error {
+                Status::Failed
+            } else if parsed.tail.final_response {
                 Status::Done
             } else {
                 Status::Stopped
@@ -1011,7 +1122,7 @@ pub fn build_board_from(
         } else {
             candidate.activity
         };
-        let lines = feed(&parsed.events, 6);
+        let lines = parsed.lines.clone();
         if !parsed.request_lines.is_empty() {
             prompt_lines.insert(parsed.id.clone(), parsed.request_lines.clone());
         }
@@ -1230,6 +1341,9 @@ pub fn clear_caches() {
     if let Ok(mut guard) = event_pages().lock() {
         guard.clear();
     }
+    if let Ok(mut guard) = path_cache().lock() {
+        guard.clear();
+    }
     subagents::clear_cache();
     history::clear_cache();
     antigravity::clear_cache();
@@ -1295,7 +1409,7 @@ pub fn session_owner_from(
             .is_some_and(|e| e.to_ascii_lowercase().contains("desktop"));
         return owner;
     }
-    let (Some(target), Some(cwd)) = (target, owner.cwd.as_deref()) else {
+    let (Some(_), Some(cwd)) = (target, owner.cwd.as_deref()) else {
         return owner;
     };
     let cwd = process::normalize_path(cwd);
@@ -1312,7 +1426,7 @@ pub fn session_owner_from(
         .map(|e| e.session_id.as_str())
         .collect();
     // Sessions of this kind in this directory that the registry does not explain, newest first.
-    let mut peers: Vec<&Candidate> = candidates
+    let peers: Vec<&Candidate> = candidates
         .iter()
         .filter(|c| {
             c.kind == kind
@@ -1320,8 +1434,7 @@ pub fn session_owner_from(
                 && !registered_sessions.contains(&c.parsed.id.as_str())
         })
         .collect();
-    peers.sort_by_key(|c| std::cmp::Reverse(c.activity));
-    let mut owners: Vec<&process::AgentProcess> = snapshot
+    let owners: Vec<&process::AgentProcess> = snapshot
         .processes
         .iter()
         .filter(|p| {
@@ -1334,9 +1447,17 @@ pub fn session_owner_from(
                     .is_some_and(|dir| process::normalize_path(dir) == cwd)
         })
         .collect();
-    owners.sort_by_key(|p| std::cmp::Reverse(p.start_time));
-    let rank = peers.iter().position(|c| std::ptr::eq(*c, target));
-    owner.pid = rank.and_then(|r| owners.get(r)).map(|p| p.pid);
+    // A recent mtime is not a process identity; either CLI can write last.
+    if peers.len() == 1
+        && owners.len() == 1
+        && snapshot.reliable(kind)
+        && !snapshot
+            .processes
+            .iter()
+            .any(|p| p.kind == kind && p.multi_session_host)
+    {
+        owner.pid = Some(owners[0].pid);
+    }
     owner
 }
 
@@ -1467,9 +1588,11 @@ fn session_file(roots: &Roots, provider: &str, session_id: &str) -> Option<(LogK
     }
     match provider {
         "claude" => roots.claude_dirs().into_iter().find_map(|root| {
-            std::fs::read_dir(root).ok()?.flatten().find_map(|project| {
-                let path = project.path().join(format!("{session_id}.jsonl"));
-                path.is_file().then_some((LogKind::Claude, path))
+            let mut files = Vec::new();
+            jsonl_files(root, 2, &mut files);
+            files.into_iter().find_map(|(path, _)| {
+                (path.file_stem().and_then(|s| s.to_str()) == Some(session_id))
+                    .then_some((LogKind::Claude, path))
             })
         }),
         "codex" => {
@@ -1478,17 +1601,10 @@ fn session_file(roots: &Roots, provider: &str, session_id: &str) -> Option<(LogK
                 jsonl_files(root, 5, &mut files);
             }
             // Rollout file names end with the thread id; confirm against session_meta.
-            files
-                .into_iter()
-                .filter(|(path, _)| {
-                    path.file_stem()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| s.ends_with(session_id))
-                })
-                .find_map(|(path, _)| {
-                    let parsed = parse_session(LogKind::Codex, &path)?;
-                    (parsed.id == session_id).then_some((LogKind::Codex, path))
-                })
+            files.into_iter().find_map(|(path, _)| {
+                let id = codex_file_id(&path);
+                (id == session_id).then_some((LogKind::Codex, path))
+            })
         }
         _ => None,
     }
@@ -1509,30 +1625,98 @@ pub fn trash_session_from(
     }
     let (_, path) = session_file(roots, provider, session_id).ok_or("session not found")?;
     std::fs::create_dir_all(trash).map_err(|e| e.to_string())?;
-    let mut moved = Vec::new();
+    let mut moved: Vec<(PathBuf, PathBuf, Option<PathBuf>)> = Vec::new();
     let mut targets = vec![path.clone()];
     // Claude keeps subagent transcripts in `<project>/<sessionId>/`.
     let sibling = path.with_extension("");
     if provider == "claude" && sibling.is_dir() {
         targets.push(sibling);
     }
+    let info_dir = if cfg!(target_os = "linux") && trash.file_name().is_some_and(|n| n == "files") {
+        trash.parent().map(|p| p.join("info"))
+    } else {
+        None
+    };
+    if let Some(dir) = &info_dir {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
     for src in targets {
-        let name = src
-            .file_name()
-            .ok_or("bad path")?
-            .to_string_lossy()
-            .into_owned();
-        let mut dest = trash.join(&name);
-        let mut n = 1;
-        while dest.exists() {
-            dest = trash.join(format!("{name}.{n}"));
-            n += 1;
+        let result = (|| -> std::io::Result<(PathBuf, Option<PathBuf>)> {
+            let name = src
+                .file_name()
+                .ok_or(std::io::ErrorKind::InvalidInput)?
+                .to_string_lossy();
+            let mut n = 0;
+            loop {
+                let name = if n == 0 {
+                    name.to_string()
+                } else {
+                    format!("{name}.{n}")
+                };
+                let dest = trash.join(&name);
+                let info = info_dir
+                    .as_ref()
+                    .map(|dir| dir.join(format!("{name}.trashinfo")));
+                n += 1;
+                if dest.exists() {
+                    continue;
+                }
+                if let Some(info) = &info {
+                    let encoded = trash_info(&src)?;
+                    use std::io::Write;
+                    match std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(info)
+                    {
+                        Ok(mut file) => {
+                            if let Err(error) = file.write_all(encoded.as_bytes()) {
+                                let _ = std::fs::remove_file(info);
+                                return Err(error);
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                if let Err(error) = std::fs::rename(&src, &dest) {
+                    if let Some(info) = &info {
+                        let _ = std::fs::remove_file(info);
+                    }
+                    return Err(error);
+                }
+                return Ok((dest, info));
+            }
+        })();
+        match result {
+            Ok((dest, info)) => moved.push((src, dest, info)),
+            Err(e) => {
+                let mut error = format!("could not move to Trash: {e}");
+                for (original, trashed, info) in moved.iter().rev() {
+                    if let Err(rollback) = std::fs::rename(trashed, original) {
+                        error.push_str(&format!("; rollback failed: {rollback}"));
+                    } else if let Some(info) = info {
+                        let _ = std::fs::remove_file(info);
+                    }
+                }
+                clear_caches();
+                return Err(error);
+            }
         }
-        std::fs::rename(&src, &dest).map_err(|e| format!("could not move to Trash: {e}"))?;
-        moved.push(dest);
     }
     clear_caches();
-    Ok(moved)
+    Ok(moved.into_iter().map(|(_, dest, _)| dest).collect())
+}
+
+// Freedesktop Trash metadata uses an absolute, URL-encoded original path.
+fn trash_info(path: &Path) -> std::io::Result<String> {
+    let absolute = std::path::absolute(path)?;
+    let uri = url::Url::from_file_path(absolute).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    Ok(format!(
+        "[Trash Info]\nPath={}\nDeletionDate={}\n",
+        uri.path(),
+        chrono::Local::now().format("%Y-%m-%dT%H:%M:%S")
+    ))
 }
 
 pub(crate) fn trash_dir() -> Option<PathBuf> {
@@ -1594,12 +1778,41 @@ pub fn session_events_from(
 /// Where a session's transcript is (validated on every use: a moved file is looked
 /// up again). Finding it means walking every project folder (Claude) or the whole
 /// rollout tree (Codex), which is too slow to repeat on every poll.
+type PathKey = (String, String, Vec<PathBuf>);
+fn path_cache() -> &'static Mutex<HashMap<PathKey, PathBuf>> {
+    static PATHS: OnceLock<Mutex<HashMap<PathKey, PathBuf>>> = OnceLock::new();
+    PATHS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn cached_session_path(roots: &Roots, provider: &str, session_id: &str) -> Option<PathBuf> {
-    static PATHS: OnceLock<Mutex<HashMap<(String, String), PathBuf>>> = OnceLock::new();
-    let paths = PATHS.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (provider.to_owned(), session_id.to_owned());
+    if !is_safe_id(session_id) {
+        return None;
+    }
+    let paths = path_cache();
+    let dirs: Vec<PathBuf> = match provider {
+        "claude" => roots
+            .claude_dirs()
+            .into_iter()
+            .map(Path::to_path_buf)
+            .collect(),
+        "codex" => roots
+            .codex_dirs()
+            .into_iter()
+            .map(Path::to_path_buf)
+            .collect(),
+        antigravity::PROVIDER => roots.antigravity.clone(),
+        _ => return None,
+    };
+    let allowed = |p: &Path| {
+        p.canonicalize().ok().is_some_and(|p| {
+            dirs.iter()
+                .any(|root| root.canonicalize().ok().is_some_and(|r| p.starts_with(r)))
+        })
+    };
+    let key = (provider.to_owned(), session_id.to_owned(), dirs.clone());
     if let Some(p) = paths.lock().ok().and_then(|m| m.get(&key).cloned())
         && p.is_file()
+        && allowed(&p)
     {
         return Some(p);
     }
@@ -1608,6 +1821,9 @@ fn cached_session_path(roots: &Roots, provider: &str, session_id: &str) -> Optio
     } else {
         session_file(roots, provider, session_id)?.1
     };
+    if !allowed(&path) {
+        return None;
+    }
     if let Ok(mut m) = paths.lock() {
         if m.len() > 512 {
             m.clear();
@@ -1623,7 +1839,15 @@ pub fn transcript_path(provider: &str, session_id: &str) -> Option<PathBuf> {
     cached_session_path(&Roots::from_settings(&settings), provider, session_id)
 }
 
-type EventPageKey = (String, String, Option<u64>, usize, bool);
+type EventPageKey = (
+    String,
+    String,
+    PathBuf,
+    Option<(u64, u64)>,
+    Option<u64>,
+    usize,
+    bool,
+);
 type EventPage = (u64, Option<SystemTime>, String, std::sync::Arc<Vec<u8>>);
 
 fn event_pages() -> &'static Mutex<HashMap<EventPageKey, EventPage>> {
@@ -1651,6 +1875,8 @@ pub fn session_events_json(
     let key = (
         provider.to_owned(),
         session_id.to_owned(),
+        path.clone(),
+        tokens::file_identity(&meta),
         before,
         limit,
         redacted,
@@ -1663,12 +1889,10 @@ pub fn session_events_json(
     }
     let page = session_events_from(&roots, provider, session_id, before, limit)?;
     let body = std::sync::Arc::new(serde_json::to_vec(&page).ok()?);
-    let stamp = modified
-        .and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
+    use sha2::{Digest, Sha256};
     let etag = format!(
-        "\"{len:x}-{stamp:x}-{}-{}\"",
-        before.unwrap_or(u64::MAX),
+        "\"{:x}-{}\"",
+        Sha256::digest(body.as_slice()),
         if redacted { "r" } else { "p" }
     );
     if let Ok(mut p) = pages.lock() {
@@ -1712,16 +1936,25 @@ pub fn subagent_events_from(
     }
     match provider {
         "claude" => {
-            let transcript = roots.claude_dirs().into_iter().find_map(|root| {
-                std::fs::read_dir(root).ok()?.flatten().find_map(|project| {
-                    let path = project
-                        .path()
-                        .join(session_id)
-                        .join("subagents")
-                        .join(format!("agent-{agent_id}.jsonl"));
-                    path.is_file().then_some(path)
+            let filename = format!("agent-{agent_id}.jsonl");
+            let transcript = if let Some((_, parent)) = session_file(roots, "claude", session_id) {
+                let path = subagents::subagents_dir(&parent).join(&filename);
+                path.is_file().then_some(path)
+            } else {
+                // The parent transcript can already be gone while its children remain.
+                roots.claude_dirs().into_iter().find_map(|root| {
+                    let mut projects: Vec<_> = std::fs::read_dir(root).ok()?.flatten().collect();
+                    projects.sort_by_key(|entry| entry.file_name());
+                    projects.into_iter().find_map(|project| {
+                        let path = project
+                            .path()
+                            .join(session_id)
+                            .join("subagents")
+                            .join(&filename);
+                        path.is_file().then_some(path)
+                    })
                 })
-            })?;
+            }?;
             let probe = [SessionProbe {
                 kind: LogKind::Claude,
                 session_id,
@@ -1754,25 +1987,24 @@ pub fn subagent_events_from(
             })
         }
         "codex" => {
-            let mut files = Vec::new();
-            for root in roots.codex_dirs() {
-                jsonl_files(root, 5, &mut files);
+            let (_, path) = session_file(roots, "codex", agent_id)?;
+            let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+            let parsed = parse_session(LogKind::Codex, &path)?;
+            if !parsed.codex_subagent {
+                return None;
             }
-            // Rollout file names end with the thread id; confirm against session_meta.
-            let (path, modified, parsed) = files
-                .into_iter()
-                .filter(|(path, _)| {
-                    path.file_stem()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| s.ends_with(agent_id))
-                })
-                .find_map(|(path, modified)| {
-                    let parsed = parse_session(LogKind::Codex, &path)?;
-                    let matches = parsed.id == agent_id
-                        && parsed.codex_subagent
-                        && (parsed.codex_parent == session_id || parsed.codex_parent.is_empty());
-                    matches.then_some((path, modified, parsed))
-                })?;
+            let mut parent = parsed.codex_parent.clone();
+            let mut depth = 1u32;
+            let mut seen = HashSet::from([agent_id.to_owned()]);
+            while !parent.is_empty() && parent != session_id && seen.insert(parent.clone()) {
+                let (_, p) = session_file(roots, "codex", &parent)?;
+                let meta = parse_session(LogKind::Codex, &p)?;
+                parent = meta.codex_parent;
+                depth = depth.saturating_add(1);
+            }
+            if parent != session_id && !parsed.codex_parent.is_empty() {
+                return None;
+            }
             let probe = [SessionProbe {
                 kind: LogKind::Codex,
                 session_id: agent_id,
@@ -1791,11 +2023,16 @@ pub fn subagent_events_from(
                 activity: modified,
                 parsed,
             };
+            let mut summary = codex_subagent_summary(&candidate, status, now);
+            summary.depth = depth;
+            if depth > 1 {
+                summary.parent_agent_id = Some(candidate.parsed.codex_parent.clone());
+            }
             Some(SubagentDetail {
                 provider: "codex",
                 session_id: session_id.to_owned(),
                 agent_id: agent_id.to_owned(),
-                summary: Some(codex_subagent_summary(&candidate, status, now)),
+                summary: Some(summary),
                 events,
                 has_older,
             })
@@ -2248,14 +2485,14 @@ mod tests {
             (true, Some(77), true)
         );
         assert_eq!(owner.cwd.as_deref(), Some("/synthetic/claude-project"));
-        // Newest session <-> newest process in the same directory.
+        // Two indistinguishable processes must not focus an arbitrary window.
         assert_eq!(
             session_owner_from(&roots, "codex", "codex-new", now, &snapshot).pid,
-            Some(202)
+            None
         );
         assert_eq!(
             session_owner_from(&roots, "codex", "codex-old", now, &snapshot).pid,
-            Some(201)
+            None
         );
         let missing = session_owner_from(&roots, "codex", "nope", now, &snapshot);
         assert_eq!(missing, SessionOwner::default());
@@ -2635,5 +2872,120 @@ mod tests {
             subagent_events_from(&roots, "antigravity", "sess", "kid", now, &snapshot).is_none()
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn duplicate_roots_use_same_session_and_cache_respects_root_changes() {
+        let (base, mut roots) = temp_roots("representative");
+        let first = roots
+            .claude_projects
+            .clone()
+            .unwrap()
+            .join("p/duplicate.jsonl");
+        let extra = base.join("extra");
+        let second = extra.join("p/duplicate.jsonl");
+        write(&first, &claude_rows("duplicate", "first prompt"), 5);
+        write(&second, &claude_rows("duplicate", "second prompt"), 1);
+        roots.extra_claude_projects.push(extra);
+        let board = build_board_from(
+            &roots,
+            SystemTime::now(),
+            &ProcessSnapshot::reliable_empty(),
+            true,
+        );
+        assert_eq!(board.total_sessions, 1);
+        assert_eq!(
+            cached_session_path(&roots, "claude", "duplicate"),
+            Some(first.clone())
+        );
+        let history = history::history_from(&roots, "", None, 10);
+        assert_eq!(history.total, 1);
+        roots.claude_projects = None;
+        assert_eq!(
+            cached_session_path(&roots, "claude", "duplicate"),
+            Some(second)
+        );
+        roots.extra_claude_projects.clear();
+        assert!(cached_session_path(&roots, "claude", "duplicate").is_none());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn empty_child_does_not_refresh_parent_activity() {
+        let (base, roots) = temp_roots("empty-child");
+        let path = roots
+            .claude_projects
+            .as_ref()
+            .unwrap()
+            .join("p/parent.jsonl");
+        write(&path, &claude_rows("parent", "finished"), 400);
+        let child = path.with_extension("").join("subagents/agent-empty.jsonl");
+        std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+        std::fs::write(&child, "").unwrap();
+        assert!(subagents::newest_subagent_mtime(&path).is_none());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn nested_codex_metadata_and_history_large_meta_are_resolved() {
+        let (base, roots) = temp_roots("nested-meta");
+        let root = roots.codex_sessions.as_ref().unwrap();
+        let make = |id: &str, parent: &str| {
+            let mut rows = codex_rows(id);
+            if !parent.is_empty() {
+                rows[0]["payload"]["source"] =
+                    json!({"subagent":{"thread_spawn":{"parent_thread_id":parent}}});
+            }
+            rows
+        };
+        let mut main = make("main", "");
+        main[0]["payload"]["base_instructions"] = json!("x".repeat(2 * 1024 * 1024));
+        write(&root.join("rollout-main.jsonl"), &main, 4);
+        write(&root.join("rollout-child.jsonl"), &make("child", "main"), 4);
+        write(
+            &root.join("rollout-grandchild.jsonl"),
+            &make("grandchild", "child"),
+            4,
+        );
+        let now = SystemTime::now();
+        let snapshot = ProcessSnapshot::reliable_empty();
+        let board = build_board_from(&roots, now, &snapshot, true);
+        assert_eq!(board.total_sessions, 1);
+        let card = all(&board)[0];
+        assert_eq!(card.subagents.len(), 2);
+        let grand = card
+            .subagents
+            .iter()
+            .find(|s| s.agent_id == "grandchild")
+            .unwrap();
+        assert_eq!(grand.depth, 2);
+        assert_eq!(grand.parent_agent_id.as_deref(), Some("child"));
+        assert!(
+            subagent_events_from(&roots, "codex", "main", "grandchild", now, &snapshot).is_some()
+        );
+        let page = history::history_from(&roots, "", None, 10);
+        assert_eq!(page.items[0].id, "main");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+    #[test]
+    fn title_uses_first_prompt_even_when_only_later_prompt_is_in_tail() {
+        let (base, roots) = temp_roots("first-prompt-gap");
+        let path = roots
+            .codex_sessions
+            .as_ref()
+            .unwrap()
+            .join("rollout-title.jsonl");
+        let rows = [
+            json!({"type":"session_meta","payload":{"id":"title","cwd":"/synthetic","base_instructions":"x".repeat(100*1024)}}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Original request"}}),
+            json!({"type":"padding","value":"x".repeat(300*1024)}),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Later followup"}}),
+        ];
+        write(&path, &rows, 5);
+        assert_eq!(
+            parse_session(LogKind::Codex, &path).unwrap().request,
+            "Original request"
+        );
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

@@ -125,7 +125,13 @@ pub fn subagent_files(session_file: &Path) -> Vec<(String, PathBuf, SystemTime)>
         let Some(agent_id) = agent_id_of(&path) else {
             continue;
         };
-        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+        let Ok(modified) = entry.metadata().and_then(|m| {
+            if m.is_file() && m.len() > 0 {
+                m.modified()
+            } else {
+                Err(std::io::ErrorKind::InvalidData.into())
+            }
+        }) else {
             continue;
         };
         files.push((agent_id, path, modified));

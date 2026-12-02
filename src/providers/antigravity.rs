@@ -4,6 +4,7 @@ use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 pub const AGY_CLIENT_ID: &str =
@@ -165,6 +166,8 @@ async fn probe_local_rpc(
     let email = status
         .pointer("/userStatus/email")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
         .ok_or_else(|| "no email".to_owned())?
         .to_owned();
     let plan = status
@@ -177,7 +180,7 @@ async fn probe_local_rpc(
     let windows = parse_summary_windows(&quota)?;
 
     Ok(AccountRecord {
-        id: format!("antigravity-local-{}", sanitize_id(&email)),
+        id: local_account_id(&email),
         provider: ProviderKind::Antigravity,
         source: AccountSource::LocalAuto,
         label: email.clone(),
@@ -636,21 +639,26 @@ fn parse_bucket_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
     Ok(windows)
 }
 
-pub fn sanitize_id(input: &str) -> String {
-    input
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect()
+fn local_account_id(email: &str) -> String {
+    format!(
+        "antigravity-rpc-{:x}",
+        Sha256::digest(email.trim().to_ascii_lowercase())
+    )
 }
 
 #[cfg(test)]
 mod plan_tests {
+    #[test]
+    fn local_id_preserves_address_punctuation() {
+        assert_ne!(
+            super::local_account_id("a.b@example.org"),
+            super::local_account_id("a+b@example.org")
+        );
+        assert_eq!(
+            super::local_account_id("A.B@EXAMPLE.ORG"),
+            super::local_account_id("a.b@example.org")
+        );
+    }
     use super::plan_of;
     use serde_json::json;
 

@@ -39,8 +39,8 @@ struct Index {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Bound {
-    account: String,
-    email: String,
+    account: Option<String>,
+    email: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Continuation {
@@ -125,7 +125,7 @@ fn claude_login_email(dir: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
-pub fn default_claude_email() -> Option<String> {
+fn default_claude_email() -> Option<String> {
     if let Some(dir) = std::env::var_os(CLAUDE_ENV).filter(|s| !s.is_empty()) {
         return claude_login_email(Path::new(&dir));
     }
@@ -296,8 +296,8 @@ pub fn bind(provider: ProviderKind, session: &str, account: &str) -> Result<(), 
         i.sessions.insert(
             session.to_owned(),
             Bound {
-                account: account.to_owned(),
-                email,
+                account: Some(account.to_owned()),
+                email: Some(email),
             },
         );
         Ok(((), true))
@@ -327,11 +327,46 @@ fn binding(provider: ProviderKind, session: &str) -> Result<Option<Bound>, Strin
     index(|i| Ok((i.sessions.get(session).cloned(), false)))
 }
 pub fn account_of(provider: ProviderKind, session: &str) -> Result<Option<String>, String> {
-    Ok(binding(provider, session)?.map(|b| b.account))
+    Ok(binding(provider, session)?.and_then(|b| b.account))
 }
-pub fn session_email(provider: ProviderKind, session: &str) -> Result<Option<String>, String> {
-    Ok(binding(provider, session)?.map(|b| b.email))
+
+pub fn session_login(
+    provider: ProviderKind,
+    session: &str,
+) -> Result<(Option<String>, Option<String>), String> {
+    Ok(binding(provider, session)?
+        .map(|b| (b.account, b.email))
+        .unwrap_or_default())
 }
+
+// Remember the login at managed process launch. A resumed default session that
+// has run under different logins is ambiguous and needs manual account selection.
+fn observe_default(i: &mut Index, session: &str, email: Option<String>) -> bool {
+    use std::collections::btree_map::Entry;
+    match i.sessions.entry(session.to_owned()) {
+        Entry::Vacant(entry) => {
+            entry.insert(Bound {
+                account: None,
+                email,
+            });
+            true
+        }
+        Entry::Occupied(mut entry) => {
+            let bound = entry.get_mut();
+            if bound.account.is_none()
+                && let Some(original) = &bound.email
+                && !email
+                    .as_ref()
+                    .is_some_and(|e| original.eq_ignore_ascii_case(e))
+            {
+                bound.email = None;
+                return true;
+            }
+            false
+        }
+    }
+}
+
 pub fn launch_env(
     provider: ProviderKind,
     session: Option<&str>,
@@ -339,11 +374,27 @@ pub fn launch_env(
     let Some(session) = session else {
         return Ok(None);
     };
-    let Some(bound) = binding(provider, session)? else {
+    if !supported(provider) {
+        return Ok(None);
+    }
+    let bound = index(|i| {
+        if let Some(bound) = i.sessions.get(session)
+            && bound.account.is_some()
+        {
+            return Ok((Some(bound.clone()), false));
+        }
+        let changed = observe_default(i, session, default_claude_email());
+        Ok((None, changed))
+    })?;
+    let Some(Bound {
+        account: Some(account),
+        email,
+    }) = bound
+    else {
         return Ok(None);
     };
-    let dir = profile_dir(&bound.account);
-    if state(&dir, Some(&bound.email)) != "ready" {
+    let dir = profile_dir(&account);
+    if state(&dir, email.as_deref()) != "ready" {
         return Err("Sign in to the original account profile before resuming".into());
     }
     Ok(Some((CLAUDE_ENV, dir)))
@@ -352,6 +403,17 @@ pub fn launch_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mixed_default_logins_require_manual_selection() {
+        let mut index = Index::default();
+        assert!(observe_default(&mut index, "s", Some("a@x.org".into())));
+        assert!(!observe_default(&mut index, "s", Some("A@x.org".into())));
+        assert_eq!(index.sessions["s"].email.as_deref(), Some("a@x.org"));
+        assert!(observe_default(&mut index, "s", Some("b@x.org".into())));
+        assert!(index.sessions["s"].email.is_none());
+        assert!(!observe_default(&mut index, "s", Some("b@x.org".into())));
+    }
+
     #[test]
     fn folder_names_are_safe_and_distinct() {
         assert!(!folder_name("../a/b").contains('/'));

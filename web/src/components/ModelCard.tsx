@@ -132,7 +132,7 @@ export function ModelCard({
         className="foot-pick"
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={`${t('composer.model')} · ${t('composer.effort')}`}
+        title={`${modelName} · ${effortName(current.effort)}`}
         onClick={() => {
           setOpen((v) => !v);
           setView('main');
@@ -140,7 +140,7 @@ export function ModelCard({
       >
         <Zap size={12} className={tier ? 'fast-on' : 'fast-off'} aria-hidden="true" />
         {tier && <span className="sr-only">{fastName(t, tier)}</span>}
-        <span>{modelName}</span> <span className="model-effort-label">{effortName(current.effort)}</span>
+        <span className="model-label">{modelName}</span> <span className="model-effort-label">{effortName(current.effort)}</span>
       </button>
       {open && (
         <div className="model-card" role="dialog" aria-label={`${t('composer.model')} · ${t('composer.effort')}`}>

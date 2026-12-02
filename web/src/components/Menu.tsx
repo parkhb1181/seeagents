@@ -1,4 +1,6 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+import { popoverPosition } from '../lib/popover';
 
 export interface MenuItem {
   key: string;
@@ -32,6 +34,35 @@ export function Menu({
   up?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  const marker = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const menu = ref.current;
+    const parent = marker.current?.parentElement;
+    if (!menu || !parent) return;
+    const anchor = parent.querySelector<HTMLElement>('button[aria-expanded="true"]') ?? parent;
+    let frame = 0;
+    const place = () => {
+      const rect = anchor.getBoundingClientRect();
+      const size = { width: menu.offsetWidth, height: menu.scrollHeight + 2 };
+      const position = popoverPosition(rect, size, { width: window.innerWidth, height: window.innerHeight }, align, up);
+      Object.assign(menu.style, { left: position.left + 'px', top: position.top + 'px', maxHeight: Math.min(380, position.maxHeight) + 'px', visibility: 'visible' });
+      // Above placement must use the actual capped height, not the full scroll height.
+      if (position.top < rect.top) menu.style.top = Math.max(8, rect.top - 4 - menu.offsetHeight) + 'px';
+    };
+    const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(place); };
+    place();
+    const resize = new ResizeObserver(schedule);
+    resize.observe(anchor);
+    resize.observe(menu);
+    window.addEventListener('resize', schedule);
+    window.addEventListener('scroll', schedule, true);
+    return () => {
+      cancelAnimationFrame(frame);
+      resize.disconnect();
+      window.removeEventListener('resize', schedule);
+      window.removeEventListener('scroll', schedule, true);
+    };
+  }, [align, up, items.length]);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   const itemsRef = useRef(items);
@@ -41,7 +72,7 @@ export function Menu({
     const previous = document.activeElement as HTMLElement | null;
     const buttons = () => Array.from(ref.current?.querySelectorAll<HTMLButtonElement>('button:not([disabled])') ?? []);
     const start = buttons();
-    (start.find((b) => b.getAttribute('aria-current') === 'true') ?? start[0])?.focus();
+    (start.find((b) => b.getAttribute('aria-current') === 'true') ?? start[0])?.focus({ preventScroll: true });
     const onDown = (e: MouseEvent) => {
       if (!ref.current?.contains(e.target as Node)) closeRef.current();
     };
@@ -49,7 +80,7 @@ export function Menu({
       if (e.key === 'Escape') {
         e.stopPropagation();
         closeRef.current();
-        previous?.focus?.();
+        previous?.focus?.({ preventScroll: true });
         return;
       }
       if (e.key === 'Tab') {
@@ -85,8 +116,8 @@ export function Menu({
     };
   }, []);
 
-  return (
-    <div ref={ref} role="menu" aria-label={label} className={`menu menu-${align}${up ? ' menu-up' : ''}`}>
+  const menu = (
+    <div ref={ref} role="menu" aria-label={label} className="menu menu-floating">
       {items.map((item) => [
         item.separator ? <hr key={`${item.key}-sep`} className="menu-sep" aria-hidden="true" /> : null,
         item.heading ? <div key={`${item.key}-heading`} className="menu-heading">{item.heading}</div> : null,
@@ -107,4 +138,6 @@ export function Menu({
       ])}
     </div>
   );
+  if (typeof document === 'undefined') return menu;
+  return <><span ref={marker} hidden />{createPortal(menu, document.body)}</>;
 }

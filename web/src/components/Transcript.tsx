@@ -1,6 +1,6 @@
 import { RewindAction } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
-import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowDown, Bookmark, GitFork, X, ChevronDown, ChevronRight, ExternalLink, Globe, Monitor, Pencil, RotateCcw } from 'lucide-react';
 import { phoneMode } from '../lib/phone';
 import { api, ApiError, forgetRemembered } from '../api';
@@ -16,8 +16,9 @@ import { Lru, structuralShare } from '../lib/share';
 import { useClock, useSettings } from '../state/app';
 import { CopyButton, RichText, Skeleton } from './ui';
 
-// The Markdown renderer is the heaviest dependency; load it on demand and show plain text meanwhile.
-const Markdown = lazy(() => import('./Markdown').then((m) => ({ default: m.Markdown })));
+// Workspace itself is lazy-loaded. Load its renderer with it so a visible message
+// never jumps from raw source text to a differently sized Markdown document.
+import { Markdown } from './Markdown';
 
 type OlderState = 'idle' | 'loading' | 'error';
 
@@ -407,16 +408,8 @@ const BlockView = memo(function BlockView({ block, actions, rewind, fork, chapte
     case 'say':
       return (
         <div className="tx-msg" data-message-key={block.key}>
-          <Suspense
-            fallback={
-              <div className="md md-plain">
-                <RichText text={block.text} />
-              </div>
-            }
-          >
-            <Markdown text={block.text} />
-            <LinkButtons text={block.text} />
-          </Suspense>
+          <Markdown text={block.text} />
+          <LinkButtons text={block.text} />
           <MsgActions text={block.text} at={block.at}>
             {fork && <button type="button" className="icon-btn icon-sm" aria-label={t('chapter.fork')} title={t('chapter.fork')}
               onClick={() => fork({ offset: Number(block.key.split(':')[0]), text: block.text, at: block.at, after: true })}><GitFork size={14} aria-hidden="true" /></button>}
@@ -468,17 +461,7 @@ const BlockView = memo(function BlockView({ block, actions, rewind, fork, chapte
 
 /** One finished paragraph of a streaming reply: rendered once, never again. */
 const StreamChunk = memo(function StreamChunk({ text }: { text: string }) {
-  return (
-    <Suspense
-      fallback={
-        <div className="md md-plain">
-          <RichText text={text} />
-        </div>
-      }
-    >
-      <Markdown text={text} />
-    </Suspense>
-  );
+  return <Markdown text={text} />;
 });
 
 /** The growing paragraph of a streaming reply: plain text, so no Markdown parse each frame. */

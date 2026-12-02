@@ -47,7 +47,7 @@ export function Mobile() {
       if (lock.current) return;
       const seq = ++sequence.current;
       api.getRemote().then(
-        r => { if (live && seq === sequence.current) { setRemote(r); if (r.error) setError(r.error); } },
+        r => { if (live && seq === sequence.current) { setRemote(r); setError(r.error ?? null); } },
         e => { if (live && seq === sequence.current) setError(e instanceof Error ? e.message : String(e)); },
       );
     };

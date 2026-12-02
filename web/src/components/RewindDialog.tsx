@@ -1,5 +1,5 @@
 import { matchingCheckpoint, type CheckpointListing, type CheckpointPreview, type RewindResult, type RewindTarget } from '../lib/checkpoints';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { History } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
@@ -41,18 +41,20 @@ export function RewindDialog({ session, target, messages, onClose, onBranch }: {
   const [pending, setPending] = useState(false);
   const [result, setResult] = useState<RewindResult>();
 
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
   useEffect(() => {
     let canceled = false;
     api.getCheckpoints(session.provider, session.id, session.cwd).then((list) => {
       if (canceled) return;
       setListing(list);
-      const cp = target ? matchingCheckpoint(list.checkpoints, target, messages) : list.checkpoints.filter((c) => c.kind === 'rewind').at(-1);
+      const cp = target ? matchingCheckpoint(list.checkpoints, target, messagesRef.current) : list.checkpoints.filter((c) => c.kind === 'rewind').at(-1);
       setSelected(cp?.n);
       setFiles(Boolean(cp));
       setConversation(Boolean(target && !cp && list.conversation));
     }, (e: Error) => { if (!canceled) setError(e.message); });
     return () => { canceled = true; };
-  }, [session.provider, session.id, session.cwd, target, messages]);
+  }, [session.provider, session.id, session.cwd, target]);
 
   useEffect(() => {
     setPreview(undefined);

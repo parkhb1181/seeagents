@@ -5,9 +5,9 @@ import { useT } from '../i18n';
 import { useSettings } from '../state/app';
 import { phoneMode } from '../lib/phone';
 import { folderOf, sessionKey } from '../lib/status';
-import { folderName, isTerminal, type TerminalState } from '../lib/terminals';
+import { folderName, isTerminal, newTerminalRef, type TerminalState } from '../lib/terminals';
 import { paneKey } from '../lib/layout';
-import type { BoardProvider, BoardSession, HistoryItem, LayoutPane, PaneRef } from '../types';
+import type { BoardProvider, BoardSession, HistoryItem, LayoutPane, PaneRef, TerminalRef } from '../types';
 import { ProviderMark, StatusDot } from './ui';
 import './tabs.css';
 
@@ -31,7 +31,7 @@ export interface TabStripProps {
   onClose: (index: number) => void;
   onMove: (from: number, to: number) => void;
   onNewSession: (provider: BoardProvider) => void;
-  onTerminal: (cwd: string) => void;
+  onTerminal: (term: TerminalRef) => void;
   onOpenSession: (ref: PaneRef) => void;
 }
 
@@ -76,9 +76,9 @@ export function TabStrip(props: TabStripProps) {
         el.setPointerCapture(ev.pointerId);
       }
       const mid = rects[index].left + rects[index].width / 2 + dx;
-      let to = 0;
+      let to = index;
       rects.forEach((r, i) => {
-        if (mid > r.left + r.width / 2) to = i;
+        if (dx > 0 && mid > r.left + r.width / 2) to = Math.max(to, i);
       });
       if (dx < 0) {
         to = rects.findIndex((r) => mid < r.left + r.width / 2);
@@ -219,7 +219,14 @@ export function AddMenu({
   const doneRef = useRef(onDone);
   doneRef.current = onDone;
   const phone = phoneMode();
-  const { meta } = useSettings();
+  const { meta, settings } = useSettings();
+  const [validating, setValidating] = useState(false);
+  const validationLock = useRef(false);
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [folderPath, setFolderPath] = useState('');
 
   useEffect(() => {
@@ -274,14 +281,27 @@ export function AddMenu({
       .slice(0, 60);
   }, [sessions, history, query]);
 
-  const terminal = (cwd: string) => {
-    onTerminal(cwd);
-    onDone();
+  const terminal = async (cwd: string) => {
+    if (validationLock.current || !mounted.current) return;
+    validationLock.current = true;
+    setValidating(true);
+    setError(null);
+    const term = newTerminalRef(cwd);
+    try {
+      // The ticket endpoint checks the absolute directory without starting a shell.
+      await api.folderTerminalTicket(term.id, cwd);
+      if (mounted.current) { onTerminal(term); onDone(); }
+    } catch (e) {
+      setError(e instanceof Error && e.message === 'bad_folder' ? t('tabs.invalidFolder') : e instanceof Error ? e.message : String(e));
+    } finally {
+      validationLock.current = false;
+      setValidating(false);
+    }
   };
   const browse = () => {
     setError(null);
     api.pickFolder().then(
-      (r) => r.path && terminal(r.path),
+      (r) => { if (r.path) void terminal(r.path); },
       () => setError(t('tabs.pickFailed')),
     );
   };
@@ -292,7 +312,7 @@ export function AddMenu({
       {full && <p className="tab-menu-note muted small">{t('tabs.full', { n: max })}</p>}
       {view === 'root' && (
         <>
-          {AGENTS.map((a) => (
+          {AGENTS.filter(a => settings.providers[a.provider]).map((a) => (
             <button
               key={a.provider}
               type="button"
@@ -322,13 +342,13 @@ export function AddMenu({
       )}
       {view === 'terminal' && (
         <>
-          <button type="button" className="tab-menu-back" onClick={() => setView('root')}>
+          <button type="button" className="tab-menu-back" disabled={validating} onClick={() => { setError(null); setView('root'); }}>
             <ArrowLeft size={14} aria-hidden="true" />
             <span className="menu-text">{t('tabs.pickFolder')}</span>
           </button>
           {folders.length === 0 && <p className="tab-menu-note muted small">{t('tabs.noFolders')}</p>}
           {folders.slice(0, 12).map((f) => (
-            <button key={f} type="button" role="menuitem" title={f} onClick={() => terminal(f)}>
+            <button key={f} type="button" role="menuitem" title={f} disabled={validating} onClick={() => terminal(f)}>
               <FolderOpen size={14} aria-hidden="true" />
               <span className="menu-text">
                 {folderName(f)} <span className="muted">{f}</span>
@@ -336,14 +356,14 @@ export function AddMenu({
             </button>
           ))}
           <hr className="menu-sep" aria-hidden="true" />
-          {meta?.platform === 'macos' ? <button type="button" role="menuitem" onClick={browse}>
+          {meta?.platform === 'macos' ? <button type="button" role="menuitem" disabled={validating} onClick={browse}>
             <FolderOpen size={14} aria-hidden="true" />
             <span className="menu-text">{t('tabs.browse')}</span>
           </button> : <form className="tab-menu-note" onSubmit={e => { e.preventDefault(); if (folderPath.trim()) terminal(folderPath.trim()); }}>
             <label className="field"><span>{t('library.folderManual')}</span><input className="input" value={folderPath} onChange={e => setFolderPath(e.target.value)} /></label>
-            <button type="submit" className="btn btn-small" disabled={!folderPath.trim()}>{t('tabs.terminal')}</button>
+            <button type="submit" className="btn btn-small" disabled={validating || !folderPath.trim()}>{t('tabs.terminal')}</button>
           </form>}
-          {error && <p className="inline-error small tab-menu-note">{error}</p>}
+          {error && <p className="inline-error small tab-menu-note" role="alert">{error}</p>}
         </>
       )}
       {view === 'sessions' && (

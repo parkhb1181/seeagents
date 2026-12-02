@@ -404,3 +404,17 @@ it('rebuilds only the latest message segment on an appended event', () => {
   const result = [...next, { ...next[5000], offset: 5001, kind: 'result', text: 'done' }];
   expect(buildBlocksIncremental({ events: next, blocks: updated }, result)).toEqual(buildBlocks(result));
 });
+
+
+it('matches parallel command results by call id, ignoring results of other tools', () => {
+  const blocks = buildBlocks([
+    { ...ev('command', 'first'), tool_use_id: 'a' },
+    { ...ev('command', 'second'), tool_use_id: 'b' },
+    { ...ev('result', 'unrelated'), tool_use_id: 'other' },
+    { ...ev('result', 'first result'), tool_use_id: 'a' },
+    { ...ev('result', 'second result'), tool_use_id: 'b' },
+  ]);
+  expect(blocks[0]).toMatchObject({ kind: 'commands', items: [
+    { cmd: 'first', result: 'first result' }, { cmd: 'second', result: 'second result' },
+  ] });
+});

@@ -189,7 +189,7 @@ let shellSeq = 0;
  * What an owned session waits on, answered here: Allow / Deny for a tool, or the
  * question's choices (and typed text) for a question. Keys do nothing on purpose.
  */
-function PaneAsks({ asks }: { asks: Approval[] }) {
+function PaneAsks({ asks, onFailure }: { asks: Approval[]; onFailure: () => void }) {
   const { t } = useT();
   const busy = useRef(new Set<string>());
   const [blocked, setBlocked] = useState<Set<string>>(() => new Set());
@@ -220,6 +220,7 @@ function PaneAsks({ asks }: { asks: Approval[] }) {
           busy.current.delete(id);
           setBlocked(new Set(busy.current));
           setFailed((prev) => new Set(prev).add(id));
+          onFailure();
         },
       );
   };
@@ -570,7 +571,7 @@ const Composer = memo(function Composer({
     stopLock.current = true;
     setStopping(true);
     api.stopRun(session.provider, session.id).then(
-      (r) => setNotice({ tone: 'ok', text: r.stopped ? t('composer.stopped') : t('composer.notRunning') }),
+      (r) => setNotice(r.ok ? { tone: 'ok', text: r.stopped ? t('composer.stopped') : t('composer.notRunning') } : { tone: 'error', text: t('composer.stopFailed') }),
       fail,
     ).finally(() => { stopLock.current = false; setStopping(false); refreshBoard(); });
   };
@@ -702,7 +703,7 @@ const Composer = memo(function Composer({
           </button>
         </p>
       )}
-      {asks.length > 0 && <PaneAsks asks={asks} />}
+      {asks.length > 0 && <PaneAsks asks={asks} onFailure={() => setNotice({ tone: 'error', text: t('approvals.failed') })} />}
       {needs && asks.length === 0 && (
         <div className="needs-card" role="group" aria-label={t('composer.needsTitle')}>
           <span className="needs-title">
@@ -1040,8 +1041,8 @@ function PaneView({
     if (!focused || !session || phoneMode()) return;
     const onCommand = (event: Event) => {
       const command = (event as CustomEvent<PaneCommand>).detail;
-      if (command === 'review') { setReview((v) => !v); setTerminal(false); }
-      if (command === 'terminal') { setTerminal(!terminal); setReview(false); }
+      if (command === 'review') setReview((v) => !v);
+      if (command === 'terminal') setTerminal(!terminal);
     };
     window.addEventListener(PALETTE_KEY, onCommand);
     return () => window.removeEventListener(PALETTE_KEY, onCommand);

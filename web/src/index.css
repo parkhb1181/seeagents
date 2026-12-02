@@ -810,10 +810,11 @@
 }
 
 /* ───────── app shell ───────── */
+#root { display: flex; flex-direction: column; }
 .app {
   display: flex;
   flex-direction: column;
-  height: 100%;
+  flex: 1;
   min-height: 0;
 }
 .app.dragging {
@@ -2315,7 +2316,7 @@ html.mask .needs-ask:hover {
 /* ───────── settings ───────── */
 .settings {
   display: flex;
-  height: 100%;
+  flex: 1;
   min-height: 0;
 }
 .settings-nav {
@@ -3866,6 +3867,7 @@ body.is-tray {
   text-align: center;
 }
 .phone-banner {
+  flex: 0 0 auto;
   padding: 8px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--surface-2);

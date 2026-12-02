@@ -1,7 +1,7 @@
 import { createElement as h } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
-import { AccountField, readyAccounts, selectedAccount } from './AccountProfile';
+import { describe, expect, it, vi } from 'vitest';
+import { AccountField, readyAccounts, selectedAccount, reloadProfiles, useProfiles } from './AccountProfile';
 import { LimitBanner } from './LimitBanner';
 import { buildAccounts, buildBoard, buildDashboard } from '../mock/fixtures';
 import { I18nContext, translate, LANGS } from '../i18n';
@@ -61,4 +61,23 @@ describe('CLI account profiles', () => {
       expect(render('codex')).not.toContain(translate(lang, 'profile.continue'));
     }
   });
+});
+
+
+it('does not publish an older profile request after a forced reload', async () => {
+  const { api } = await import('../api');
+  const base: AccountProfile = { account_id: 'example', provider: 'claude', state: 'none', dir: null, login_command: null, logout_command: null, login_email: null };
+  let resolveOld!: (p: AccountProfile[]) => void;
+  const get = vi.spyOn(api, 'getProfiles')
+    .mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }))
+    .mockResolvedValueOnce([{ ...base, state: 'ready' }]);
+  function Snapshot() { return h('span', null, useProfiles()?.[0]?.state); }
+  try {
+    const first = reloadProfiles();
+    await reloadProfiles(true);
+    resolveOld([base]);
+    await first;
+    expect(renderToStaticMarkup(h(Snapshot))).toContain('ready');
+    expect(get).toHaveBeenCalledTimes(2);
+  } finally { get.mockRestore(); }
 });

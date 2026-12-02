@@ -1,4 +1,14 @@
 {
+  "palette": {
+    "title": "Command palette",
+    "placeholder": "Find a command or session",
+    "newSession": "New session: {provider}",
+    "diff": "Toggle diff",
+    "terminal": "Toggle terminal",
+    "empty": "No matching commands or sessions",
+    "filters": "Filters: provider:codex · project:billing · date:today (or YYYY-MM-DD)",
+    "indexing": "Building the search index. Showing transcript scan results while it runs."
+  },
   "common": {
     "close": "Close",
     "loading": "Loading…",

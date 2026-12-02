@@ -10,6 +10,7 @@ const GROUPS: { title: TKey; rows: [TKey, string[]][] }[] = [
     title: 'keys.workspace',
     rows: [
       ['set.scSearch', [MOD, 'K']],
+      ['palette.title', [MOD, 'Shift', 'P']],
       ['set.scSplit', [MOD, '\\']],
       ['set.scNeeds', [MOD, 'Shift', 'U']],
       ['set.scFocus', [MOD, '1–4']],

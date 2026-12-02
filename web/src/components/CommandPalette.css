@@ -1,0 +1,9 @@
+.palette { display: flex; flex-direction: column; min-width: 0; gap: 10px; }
+.palette-search { margin: 0; }
+.palette-list { list-style: none; padding: 0; margin: 0; overflow: auto; max-height: min(52vh, 380px); }
+.palette-list li { display: flex; align-items: center; gap: 10px; padding: 9px 10px; min-width: 0; border-radius: 5px; cursor: pointer; }
+.palette-list li > svg { flex-shrink: 0; color: var(--text-2); }
+.palette-list li.palette-active { background: var(--surface-2); outline: 1px solid var(--border-strong); outline-offset: -1px; }
+.palette-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.palette-detail { max-width: 35%; color: var(--text-2); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.palette-hint { text-align: end; margin: 0; }

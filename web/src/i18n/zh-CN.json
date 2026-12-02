@@ -1,4 +1,14 @@
 {
+  "palette": {
+    "title": "命令面板",
+    "placeholder": "查找命令或会话",
+    "newSession": "新建会话：{provider}",
+    "diff": "切换差异视图",
+    "terminal": "切换终端",
+    "empty": "没有匹配的命令或会话",
+    "filters": "筛选：provider:codex · project:billing · date:today（或 YYYY-MM-DD）",
+    "indexing": "正在建立搜索索引。完成前显示记录扫描结果。"
+  },
   "common": {
     "close": "关闭",
     "loading": "加载中…",

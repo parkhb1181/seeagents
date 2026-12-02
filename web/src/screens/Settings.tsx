@@ -441,6 +441,7 @@ export function Settings() {
       desc: t('set.shortcutsDesc'),
       rows: [
         { kind: 'info', mono: true, label: t('set.scSearch'), value: 'Ctrl + K' },
+        { kind: 'info', mono: true, label: t('palette.title'), value: 'Ctrl / ⌘ + Shift + P' },
         { kind: 'info', mono: true, label: t('set.scSplit'), value: 'Ctrl + \\' },
         { kind: 'info', mono: true, label: t('set.scNeeds'), value: 'Ctrl + Shift + U' },
         { kind: 'info', mono: true, label: t('set.scFocus'), value: 'Ctrl + 1 – 4' },

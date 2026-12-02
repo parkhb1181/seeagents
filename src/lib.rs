@@ -41,6 +41,7 @@ mod providers;
 pub mod remote;
 mod review;
 pub mod schedules;
+mod search_index;
 pub mod security;
 pub mod server;
 mod sessions;

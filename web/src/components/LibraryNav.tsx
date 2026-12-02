@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { Clock, Copy, Plug, Plus, Smartphone } from 'lucide-react';
+import { Command, Clock, Copy, Plug, Plus, Smartphone } from 'lucide-react';
 import { useT } from '../i18n';
 
 // The library's entry points, on first paint in the sidebar; the pages themselves
@@ -8,10 +8,12 @@ import { useT } from '../i18n';
 export type LibraryView = 'search' | 'artifacts' | 'scheduled' | 'plugins' | 'usage';
 
 let searchSeed = '';
+export const SEARCH_SEED_EVENT = 'seeagents:search-seed';
 
 /** Words typed in the sidebar's session filter, handed to the conversation search it opens. */
 export function seedSearch(q: string) {
   searchSeed = q;
+  window.dispatchEvent(new Event(SEARCH_SEED_EVENT));
 }
 
 /** The seeded words, once: the search page starts with them. */
@@ -27,10 +29,12 @@ export function SidebarNav({
   active,
   onNew,
   onView,
+  onPalette,
 }: {
   active: LibraryView | null;
   onNew: () => void;
   onView: (view: LibraryView) => void;
+  onPalette: () => void;
 }) {
   const { t } = useT();
   const item = (view: LibraryView, icon: ReactNode, label: string) => (
@@ -52,6 +56,12 @@ export function SidebarNav({
         <button type="button" className="nav-item" onClick={onNew}>
           <Plus size={16} aria-hidden="true" />
           <span>{t('library.new')}</span>
+        </button>
+      </li>
+      <li>
+        <button type="button" className="nav-item" aria-keyshortcuts="Control+Shift+P Meta+Shift+P" onClick={onPalette}>
+          <Command size={16} aria-hidden="true" />
+          <span>{t('palette.title')}</span>
         </button>
       </li>
       {item('artifacts', <Copy size={16} aria-hidden="true" />, t('library.artifacts'))}

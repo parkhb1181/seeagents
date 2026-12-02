@@ -1,4 +1,14 @@
 {
+  "palette": {
+    "title": "명령 팔레트",
+    "placeholder": "명령 또는 세션 찾기",
+    "newSession": "새 세션: {provider}",
+    "diff": "변경 사항 비교 접기/펴기",
+    "terminal": "터미널 접기/펴기",
+    "empty": "일치하는 명령 또는 세션이 없습니다",
+    "filters": "필터: provider:codex · project:billing · date:today (또는 YYYY-MM-DD)",
+    "indexing": "검색 색인 구축 중입니다. 완료될 때까지 기록 스캔 결과를 표시합니다."
+  },
   "common": {
     "close": "닫기",
     "loading": "불러오는 중…",

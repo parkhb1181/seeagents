@@ -29,7 +29,7 @@ import type {
 import { Dialog, ProviderMark, Skeleton, StateCard, Switch } from './ui';
 import { UsageView } from './UsageView';
 
-import { takeSearchSeed, type LibraryView } from './LibraryNav';
+import { SEARCH_SEED_EVENT, takeSearchSeed, type LibraryView } from './LibraryNav';
 
 export type { LibraryView } from './LibraryNav';
 
@@ -106,15 +106,23 @@ function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }
   const [q, setQ] = useState(takeSearchSeed);
   const [hits, setHits] = useState<SearchHit[] | null>(null);
   const [partial, setPartial] = useState(false);
+  const [indexing, setIndexing] = useState(false);
+  const [retry, setRetry] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
-  useEffect(() => input.current?.focus(), []);
+  useEffect(() => {
+    input.current?.focus();
+    const reseed = () => { setQ(takeSearchSeed()); input.current?.focus(); };
+    window.addEventListener(SEARCH_SEED_EVENT, reseed);
+    return () => window.removeEventListener(SEARCH_SEED_EVENT, reseed);
+  }, []);
   useEffect(() => {
     const query = q.trim();
     if (query.length < 2) {
       setHits(null);
       setPartial(false);
+      setIndexing(false);
       setBusy(false);
       setError(null);
       return;
@@ -127,6 +135,7 @@ function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }
           if (!live) return;
           setHits(page.hits);
           setPartial(page.partial);
+          setIndexing(Boolean(page.indexing));
           setError(null);
         },
         (e) => live && setError(errText(e)),
@@ -136,7 +145,12 @@ function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }
       live = false;
       clearTimeout(id);
     };
-  }, [q]);
+  }, [q, retry]);
+  useEffect(() => {
+    if (!indexing || busy) return;
+    const id = setTimeout(() => setRetry((v) => v + 1), 5000);
+    return () => clearTimeout(id);
+  }, [indexing, busy, retry]);
   return (
     <>
       <div className="search library-search">
@@ -150,6 +164,8 @@ function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }
           onChange={(e) => setQ(e.target.value)}
         />
       </div>
+      <p className="muted small">{t('palette.filters')}</p>
+      {indexing && <p className="muted small" role="status">{t('palette.indexing')}</p>}
       {error && <p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p>}
       {busy && hits === null && <Skeleton lines={4} />}
       {hits && hits.length === 0 && !busy && <p className="muted small">{t('library.noResults', { q: q.trim() })}</p>}
@@ -163,11 +179,11 @@ function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }
                   <span className="library-title">{h.title || t('sidebar.untitled')}</span>
                   <span className="muted small">{folderOf(h.cwd)} · {fmt.format(new Date(h.updated_at))}</span>
                 </span>
-                <span className="library-snippet">
+                {h.snippet && <span className="library-snippet">
                   <span className="muted">{h.role === 'user' ? t('library.you') : t('library.agent')}: </span>
                   {h.snippet}
                   {h.matches > 1 && <span className="muted"> {t('library.more', { n: h.matches - 1 })}</span>}
-                </span>
+                </span>}
               </button>
             </li>
           ))}
@@ -665,7 +681,9 @@ export function NewSessionDialog({
   folders,
   onClose,
   onOpen,
+  initialProvider = 'claude',
 }: {
+  initialProvider?: BoardProvider;
   folders: string[];
   onClose: () => void;
   /** Open the new session in a pane right away (when its id is known at once). */
@@ -673,7 +691,7 @@ export function NewSessionDialog({
 }) {
   const { t } = useT();
   const models = useModels();
-  const [provider, setProvider] = useState<BoardProvider>('claude');
+  const [provider, setProvider] = useState<BoardProvider>(initialProvider);
   const [cwd, setCwd] = useState(folders[0] ?? '');
   // The board may still be loading when the dialog opens.
   useEffect(() => {

@@ -396,7 +396,7 @@ Body `{ "provider": "claude" | "codex" | "antigravity", "id": "<session id>" }` 
 | `POST /api/sessions/{provider}/{id}/compact` | — | Requests compaction for a managed Claude or Codex session. Returns `{ ok: true }` or `409 not_compacted` if unavailable. |
 | `GET /api/sessions/{provider}/{id}/checkpoints?cwd=…` | — | `{ repo, conversation, checkpoints: [{ n, kind, at, prompt_hash, partial, skipped }] }`; newest 50 per session. |
 | `POST /api/sessions/{provider}/{id}/checkpoints/preview` | `{ n, cwd? }` | `{ tree, total, files: [{ path, change }] }`; `tree` identifies the current snapshot for confirmation. |
-| `POST /api/sessions/{provider}/{id}/rewind` | `{ cwd?, checkpoint?, expected_tree?, conversation?: { offset, prompt, model?, effort?, fast? } }` | Files require a matching preview tree; a stale preview is refused. Returns `{ restored: { undo, written, removed, failed } \| null, session_id, error }`. Conversation rewind branches rather than truncating the original. |
+| `POST /api/sessions/{provider}/{id}/rewind` | `{ cwd?, checkpoint?, expected_tree?, conversation?: { offset, prompt, after?, model?, effort?, fast? } }` | Files require a matching preview tree; a stale preview is refused. Returns `{ restored: { undo, written, removed, failed } \| null, session_id, error }`. Conversation rewind branches rather than truncating the original. With `after: true`, offset is an assistant record; no file checkpoint is allowed. Claude branches at the message UUID, Codex at a completed turn boundary. The prompt starts the branch. |
 
 `SessionSummary { id, resume_id, provider, provider_name, title, project, cwd, last_user_message,
 last_assistant_message, updated_at, status: "active" | "recent" | "idle", message_count, model, native_app }`.

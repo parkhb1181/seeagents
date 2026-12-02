@@ -8,6 +8,8 @@ export interface MenuItem {
   current?: boolean;
   /** Draw a divider above this item. */
   separator?: boolean;
+  /** Optional heading before the first item in a section. */
+  heading?: string;
   /** Destructive action: shown in the failure colour. */
   danger?: boolean;
   /** One key that picks this item while the menu is open (e.g. "P"). */
@@ -87,6 +89,7 @@ export function Menu({
     <div ref={ref} role="menu" aria-label={label} className={`menu menu-${align}${up ? ' menu-up' : ''}`}>
       {items.map((item) => [
         item.separator ? <hr key={`${item.key}-sep`} className="menu-sep" aria-hidden="true" /> : null,
+        item.heading ? <div key={`${item.key}-heading`} className="menu-heading">{item.heading}</div> : null,
         <button
           key={item.key}
           type="button"

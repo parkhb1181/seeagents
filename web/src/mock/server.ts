@@ -390,8 +390,23 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
         { n: messages.length + 1, kind: 'rewind', at: Date.now(), prompt_hash: promptHash('#1'), partial: false, skipped: 0 },
       ] };
     }
-    if (seg[3] === 'rewind') return { restored: data.checkpoint ? { undo: 99, written: 2, removed: 1, failed: [] } : null,
-      session_id: data.conversation ? m.session.id : null, error: null };
+    if (seg[3] === 'rewind') {
+      const conversation = data.conversation as { offset: number; prompt: string; after?: boolean } | undefined;
+      let id: string | null = null;
+      if (conversation) {
+        const history = [...sessionEvents(m), ...(extra.get(`${m.session.provider}:${m.session.id}`) ?? [])]
+          .filter(e => conversation.after ? e.offset <= conversation.offset : e.offset < conversation.offset);
+        id = `mock-fork-${Date.now()}`;
+        const offset = (history.at(-1)?.offset ?? 0) + 1;
+        const timestamp = new Date().toISOString();
+        const base = [...history,
+          { offset, index: 0, kind: 'user', text: conversation.prompt, file: '', failed: false, timestamp },
+          { offset: offset + 1, index: 0, kind: 'assistant', text: REPLY, file: '', failed: false, timestamp },
+        ];
+        SESSIONS.push({ ...m, session: { ...m.session, id, status: 'done', writer: 'absent', managed: false, subagents: [] }, ageSeconds: 0, base, live: undefined, subEvents: {} });
+      }
+      return { restored: data.checkpoint ? { undo: 99, written: 2, removed: 1, failed: [] } : null, session_id: id, error: null };
+    }
     if (seg[3] === 'events') {
       const all = [...sessionEvents(m), ...(extra.get(`${m.session.provider}:${m.session.id}`) ?? [])];
       const limit = Number(q.get('limit') ?? 400);

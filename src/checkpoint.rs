@@ -1158,9 +1158,12 @@ pub async fn forget(repo: &Repo, provider: ProviderKind, session: &str) {
 
 #[derive(Debug, serde::Deserialize)]
 pub struct RewindConversation {
-    /// Byte offset of the user message in the transcript (the board event's offset).
+    /// Byte offset of the user or assistant message in the transcript (the board event's offset).
     pub offset: u64,
-    /// What to send in its place (the message itself, or an edit of it).
+    /// Branch after an assistant reply rather than before a user prompt.
+    #[serde(default)]
+    pub after: bool,
+    /// First prompt on the branch (or the original/edited user message for a rewind).
     pub prompt: String,
     #[serde(default)]
     pub model: Option<String>,
@@ -1205,6 +1208,9 @@ pub async fn rewind(
     if req.checkpoint.is_none() && req.conversation.is_none() {
         return Err("nothing_to_do".into());
     }
+    if req.checkpoint.is_some() && req.conversation.as_ref().is_some_and(|c| c.after) {
+        return Err("fork_conversation_only".into());
+    }
     let lock = session_lock(provider, session_id);
     let _held = lock.lock().await;
     // Never under a running turn: the agent would keep writing over the result.
@@ -1231,11 +1237,18 @@ pub async fn rewind(
             if c.prompt.trim().is_empty() {
                 return Err("empty_prompt".into());
             }
-            let (provider, id, offset) = (provider, session_id.to_owned(), c.offset);
+            let (provider, id, offset, after) =
+                (provider, session_id.to_owned(), c.offset, c.after);
             Some(
-                tokio::task::spawn_blocking(move || conversation_point(provider, &id, offset))
-                    .await
-                    .map_err(|e| e.to_string())??,
+                tokio::task::spawn_blocking(move || {
+                    if after {
+                        assistant_point(provider, &id, offset)
+                    } else {
+                        conversation_point(provider, &id, offset)
+                    }
+                })
+                .await
+                .map_err(|e| e.to_string())??,
             )
         }
         None => None,
@@ -1372,6 +1385,146 @@ pub fn conversation_point(
         ProviderKind::Claude => claude_point(file, offset),
         _ => codex_point(file, offset),
     }
+}
+
+/// Resolve an assistant record to the provider's native branch boundary.
+/// Codex only forks at turn boundaries: never silently include a later reply.
+fn assistant_point(provider: ProviderKind, session: &str, offset: u64) -> Result<String, String> {
+    if !safe_id(session) || provider == ProviderKind::Antigravity {
+        return Err("conversation_unsupported".into());
+    }
+    let path = crate::board::transcript_path(slug(provider), session).ok_or("no_transcript")?;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    match provider {
+        ProviderKind::Claude => claude_assistant_point(file, offset),
+        _ => codex_assistant_point(file, offset),
+    }
+}
+
+fn claude_assistant_point(mut file: std::fs::File, offset: u64) -> Result<String, String> {
+    file.seek(std::io::SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
+    let mut r = std::io::BufReader::new(file);
+    let mut buf = Vec::new();
+    read_line(&mut r, &mut buf).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_slice(&buf).map_err(|_| "not_a_message")?;
+    if v["type"] != "assistant" || v["isMeta"] == true {
+        return Err("not_a_message".into());
+    }
+    let text_only = match &v["message"]["content"] {
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(blocks) => {
+            blocks.iter().filter(|b| b["type"] == "text").count() == 1
+                && !blocks.iter().any(|b| b["type"] == "tool_use")
+        }
+        _ => false,
+    };
+    if !text_only {
+        return Err("conversation_unsupported".into());
+    }
+    v["uuid"]
+        .as_str()
+        .filter(|id| safe_id(id))
+        .map(str::to_owned)
+        .ok_or_else(|| "not_a_message".into())
+}
+
+fn codex_assistant_text(v: &Value) -> Option<String> {
+    let p = &v["payload"];
+    match (v["type"].as_str(), p["type"].as_str(), p["role"].as_str()) {
+        (Some("event_msg"), Some("agent_message"), _) => p["message"].as_str().map(str::to_owned),
+        (Some("response_item"), Some("message"), Some("assistant")) => Some(
+            p["content"]
+                .as_array()?
+                .iter()
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        _ => None,
+    }
+}
+
+fn codex_assistant_point(file: std::fs::File, offset: u64) -> Result<String, String> {
+    let mut r = std::io::BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut at = 0;
+    let mut turn = String::new();
+    let mut selected: Option<(String, String)> = None;
+    let mut mirrored = false;
+    while read_line(&mut r, &mut buf).map_err(|e| e.to_string())? > 0 {
+        let start = at;
+        at += buf.len() as u64;
+        let Ok(v) = serde_json::from_slice::<Value>(&buf) else {
+            continue;
+        };
+        let p = &v["payload"];
+        let kind = (v["type"].as_str(), p["type"].as_str());
+        if start < offset {
+            if matches!(
+                kind,
+                (Some("turn_context"), _)
+                    | (Some("event_msg"), Some("task_started" | "turn_started"))
+            ) && let Some(id) = p["turn_id"].as_str()
+            {
+                turn = id.to_owned();
+            }
+            continue;
+        }
+        if start == offset {
+            let text = codex_assistant_text(&v)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("not_a_message")?;
+            if !safe_id(&turn) {
+                return Err("conversation_unsupported".into());
+            }
+            selected = Some((text, v["type"].as_str().unwrap_or("").to_owned()));
+            continue;
+        }
+        let Some((text, source)) = &mut selected else {
+            return Err("not_a_message".into());
+        };
+        if matches!(
+            kind,
+            (Some("event_msg"), Some("task_complete" | "turn_complete"))
+        ) {
+            if p["turn_id"].as_str().is_some_and(|id| id != turn) {
+                return Err("conversation_unsupported".into());
+            }
+            return Ok(turn);
+        }
+        if let Some(next) = codex_assistant_text(&v) {
+            // The same message can appear as both event_msg and response_item.
+            let next_source = v["type"].as_str().unwrap_or("");
+            if mirrored || next != *text || next_source == source {
+                return Err("conversation_unsupported".into());
+            }
+            *source = next_source.to_owned();
+            mirrored = true;
+            continue;
+        }
+        if matches!(
+            kind,
+            (Some("turn_context"), _)
+                | (
+                    Some("event_msg"),
+                    Some("task_started" | "turn_started" | "user_message")
+                )
+                | (
+                    Some("response_item"),
+                    Some(
+                        "function_call"
+                            | "custom_tool_call"
+                            | "function_call_output"
+                            | "custom_tool_call_output"
+                    )
+                )
+        ) || codex_user_text(&v).is_some()
+        {
+            return Err("conversation_unsupported".into());
+        }
+    }
+    Err("conversation_unsupported".into())
 }
 
 /// A line of at most 64 MiB (pasted images make long ones).

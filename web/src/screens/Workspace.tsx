@@ -299,7 +299,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     [focus, layout, expectArrival],
   );
 
-  const addTab = (ref: LayoutPane) => {
+  const addTab = useCallback((ref: LayoutPane) => {
     autoOpened.current = true;
     setLibraryView(null);
     const existing = layout.panes.findIndex((p) => paneKey(p) === paneKey(ref));
@@ -310,7 +310,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       dispatch({ type: 'split', index: focus, ref, side: 'right' });
     }
     if (window.matchMedia('(max-width: 760px)').matches) dispatch({ type: 'sidebar', open: false });
-  };
+  }, [layout.panes, focus, expectArrival]);
 
   /** A window of its own for one session: the desktop app opens it; a browser opens a tab. */
   const openInWindow = useCallback((ref: PaneRef, x?: number, y?: number) => {
@@ -321,6 +321,11 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       () => window.open(soloHash(ref.provider, ref.id), '_blank'),
     );
   }, []);
+
+  const openBranch = useCallback((next: PaneRef) => {
+    if (layout.panes.length < MAX_PANES || layout.panes.some(p => paneKey(p) === paneKey(next))) addTab(next);
+    else openInWindow(next);
+  }, [layout.panes, addTab, openInWindow]);
 
   // ── drag a sidebar row onto a pane (mouse events, not HTML5 drag-and-drop) ──
   const onDragStart = useCallback((session: BoardSession, e: ReactMouseEvent) => {
@@ -551,6 +556,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         onFocus={focusPane}
         onClose={closePane}
         onSwitch={switchPane}
+        onOpenBranch={openBranch}
         style={style}
       />
     );

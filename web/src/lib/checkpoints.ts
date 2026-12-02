@@ -22,7 +22,7 @@ export interface RewindInput {
   cwd?: string | null;
   checkpoint?: number;
   expected_tree?: string;
-  conversation?: { offset: number; prompt: string; model?: string; effort?: string };
+  conversation?: { offset: number; prompt: string; after?: boolean; model?: string; effort?: string };
 }
 export interface RewindResult {
   restored: { undo: number; written: number; removed: number; failed: string[] } | null;
@@ -34,6 +34,8 @@ export interface RewindTarget {
   text: string;
   at?: string;
   editOnly?: boolean;
+  /** Branch after an assistant record, without restoring files. */
+  after?: boolean;
 }
 
 export function promptHash(text: string): string {
@@ -44,7 +46,7 @@ export function promptHash(text: string): string {
  * its first matching user event (never a later repeat of the same prompt). */
 export function matchingCheckpoint(list: Checkpoint[], target: RewindTarget, messages: RewindTarget[] = [target]): Checkpoint | undefined {
   const at = Date.parse(target.at ?? '');
-  if (!Number.isFinite(at) || target.editOnly) return;
+  if (!Number.isFinite(at) || target.editOnly || target.after) return;
   const hash = promptHash(target.text);
   const endOfTimestamp = (m: RewindTarget) => Date.parse(m.at ?? '') +
     (/T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$/.test(m.at ?? '') ? 999 : 0);

@@ -44,8 +44,8 @@ export function VoiceInput({ disabled, onText }: { disabled: boolean; onText: (t
       r.abort();
     }
   }, []);
-  if (!ctor) return null;
   const toggle = () => {
+    if (!ctor) return;
     if (current.current) {
       current.current.stop();
       return;
@@ -79,8 +79,8 @@ export function VoiceInput({ disabled, onText }: { disabled: boolean; onText: (t
     }
   };
   const label = listening ? t('composer.voiceStop') : t('composer.voiceStart');
-  return <button type="button" className="icon-btn icon-act" disabled={disabled} aria-label={label} aria-pressed={listening}
-    title={failed ? t('composer.voiceFailed') : label} onClick={toggle}>
+  return <button type="button" className="icon-btn icon-act" disabled={disabled || !ctor} aria-label={label} aria-pressed={listening}
+    title={failed || !ctor ? t('composer.voiceFailed') : label} onClick={toggle}>
     {listening ? <MicOff size={17} aria-hidden="true" /> : <Mic size={17} aria-hidden="true" />}
   </button>;
 }

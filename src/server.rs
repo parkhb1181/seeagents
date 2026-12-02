@@ -1936,18 +1936,27 @@ struct SessionsQuery {
 struct CommandsQuery {
     provider: Option<String>,
     cwd: Option<String>,
+    session_id: Option<String>,
 }
 
 /// What `/` offers in the composer for one agent and folder.
 async fn get_commands(Query(q): Query<CommandsQuery>) -> impl IntoResponse {
     let provider = match q.provider.as_deref() {
         Some("codex") => ProviderKind::Codex,
+        Some("antigravity") => ProviderKind::Antigravity,
         _ => ProviderKind::Claude,
     };
-    let list =
+    let mut list =
         tokio::task::spawn_blocking(move || sessions::slash_commands(provider, q.cwd.as_deref()))
             .await
             .unwrap_or_default();
+    if provider == ProviderKind::Antigravity
+        && let Some(id) = q.session_id.filter(|id| sessions::is_session_id(id))
+    {
+        let advertised = sessions::owned::acp::commands(&id).await;
+        let names: std::collections::HashSet<_> = list.iter().map(|c| c.name.clone()).collect();
+        list.extend(advertised.into_iter().filter(|c| !names.contains(&c.name)));
+    }
     Json(list)
 }
 

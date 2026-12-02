@@ -36,6 +36,8 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
+mod metadata;
+
 const AGY: ProviderKind = ProviderKind::Antigravity;
 const INIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Loading replays the whole history: give it time.
@@ -971,6 +973,7 @@ struct Peer {
     wake: Mutex<Wake>,
     /// `configOptions` of the open session (`session/new`, `session/load`, updates).
     options: Mutex<Vec<Value>>,
+    metadata: Mutex<metadata::SessionMetadata>,
     /// Held by Stop while it bumps the epoch and writes `session/cancel`, and by the
     /// turn driver while it checks the epoch and writes `session/prompt`: a message
     /// Stop dropped never reaches agy after the cancel.
@@ -1180,6 +1183,34 @@ pub(super) struct Session {
 static OWNED: LazyLock<tokio::sync::Mutex<HashMap<String, Session>>> =
     LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
 
+/// Metadata from the held conversation only; no process is started to discover it.
+pub fn context(id: &str) -> Option<crate::board::tokens::ContextUse> {
+    let owned = OWNED.try_lock().ok()?;
+    let run = owned.get(&key(AGY, id)).filter(|run| alive(run))?;
+    lock(&run.peer.metadata).context(id)
+}
+
+pub async fn commands(id: &str) -> Vec<crate::sessions::SlashCommand> {
+    let owned = OWNED.lock().await;
+    let Some(run) = owned.get(&key(AGY, id)).filter(|run| alive(run)) else {
+        return Vec::new();
+    };
+    lock(&run.peer.metadata).commands(id)
+}
+
+/// The most recent failed turn, including quota notices that do not become
+/// transcript ERROR_MESSAGE records. Cleared when a new message is queued.
+pub fn quota_error(id: &str) -> Option<(String, Option<std::time::SystemTime>)> {
+    let owned = OWNED.try_lock().ok()?;
+    let key = key(AGY, id);
+    owned.get(&key).filter(|run| alive(run))?;
+    let error = lock(run_tracker()).last_error.get(&key).cloned()?;
+    let at = registry::get(&key)
+        .and_then(|record| chrono::DateTime::from_timestamp_millis(record.last_used))
+        .map(std::time::SystemTime::from);
+    Some((error, at))
+}
+
 /// Registry key of a new conversation until `session/new` names it.
 fn pending_key(token: &str) -> String {
     format!("antigravity:pending-{token}")
@@ -1249,6 +1280,7 @@ async fn spawn(
         turns: Arc::new(AtomicUsize::new(0)),
         wake: Mutex::new(Wake::default()),
         options: Mutex::new(Vec::new()),
+        metadata: Mutex::new(metadata::SessionMetadata::default()),
         gate: Mutex::new(()),
         fatal: Mutex::new(None),
         driven: tokio::sync::watch::Sender::new(false),
@@ -1342,13 +1374,19 @@ async fn read(
                 }
             }
             Frame::Notification { method, params } if method == "session/update" => {
-                if peer.replaying.load(Ordering::SeqCst) {
-                    continue;
-                }
                 let (Some(id), Some(update)) = (s(&params, "sessionId"), params.get("update"))
                 else {
                     continue;
                 };
+                // Metadata can arrive during session/load, before its response.
+                if crate::sessions::is_session_id(id)
+                    && lock(&peer.session).as_deref().is_none_or(|held| held == id)
+                {
+                    lock(&peer.metadata).update(id, update);
+                }
+                if peer.replaying.load(Ordering::SeqCst) {
+                    continue;
+                }
                 if update.get("sessionUpdate").and_then(Value::as_str)
                     == Some("config_option_update")
                     && let Some(o) = update.get("configOptions").and_then(Value::as_array)
@@ -2034,6 +2072,8 @@ mod tests {
     mod asks;
     #[cfg(unix)]
     mod errors;
+    #[cfg(unix)]
+    mod metadata_updates;
     #[cfg(unix)]
     mod perm;
     #[cfg(unix)]

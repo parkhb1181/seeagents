@@ -407,15 +407,22 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
                 | "commands" | "approvals" | "notices" | "permission-modes",
             ],
         ) => true,
-        ("GET", ["api", "sessions", "claude" | "codex", id, "events" | "diff"]) => safe(id),
-        // The board lists Antigravity sessions too; their transcript is readable.
-        ("GET", ["api", "sessions", "antigravity", id, "events"]) => safe(id),
         (
             "GET",
             [
                 "api",
                 "sessions",
-                "claude" | "codex",
+                "claude" | "codex" | "antigravity",
+                id,
+                "events" | "diff",
+            ],
+        ) => safe(id),
+        (
+            "GET",
+            [
+                "api",
+                "sessions",
+                "claude" | "codex" | "antigravity",
                 id,
                 "subagents",
                 agent,
@@ -1177,8 +1184,21 @@ impl Remote {
             let provider = query.get("provider").cloned().unwrap_or_default();
             let cwd = query.get("cwd").cloned().unwrap_or_default();
             let known = !cwd.is_empty() && board_cwds().await.contains(&cwd);
+            let session_id = query
+                .get("session_id")
+                .filter(|id| crate::sessions::is_session_id(id));
+            let session_known = if let Some(id) = session_id {
+                board_cwd(&provider, id)
+                    .await
+                    .is_some_and(|folder| folder == cwd)
+            } else {
+                false
+            };
             let mut q = url::form_urlencoded::Serializer::new(String::new());
             q.append_pair("provider", &provider);
+            if session_known && let Some(id) = session_id {
+                q.append_pair("session_id", id);
+            }
             if known {
                 q.append_pair("cwd", &cwd);
             }
@@ -1995,6 +2015,8 @@ mod tests {
             ("POST", "/api/attachments"),
             ("POST", "/api/sessions/new"),
             ("GET", "/api/sessions/antigravity/x/events"),
+            ("GET", "/api/sessions/antigravity/x/diff"),
+            ("GET", "/api/sessions/antigravity/x/subagents/c-1"),
             ("GET", "/api/permission-modes"),
             ("GET", "/api/sessions/codex/abc/permission-mode"),
             ("POST", "/api/sessions/claude/abc-1/permission-mode"),
@@ -2013,7 +2035,7 @@ mod tests {
             ("DELETE", "/api/accounts/x"),
             ("GET", "/api/sessions/claude/../x/events"),
             ("GET", "/api/sessions/claude/a b/events"),
-            ("GET", "/api/sessions/antigravity/x/diff"),
+            ("GET", "/api/sessions/gemini/x/diff"),
             ("GET", "/m/api/board"),
             ("GET", "api/board"),
             ("POST", "/api/approvals/request"),

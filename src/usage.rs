@@ -2,9 +2,10 @@
 //!
 //! Claude: each assistant response's `usage` (deduplicated by message id + request id,
 //! like the board). Codex: the growth of its cumulative `token_count` between records.
+//! Antigravity: the counts on each model response of its transcripts (app and `agy`).
 //! Cost is what the same tokens would cost on the Anthropic API (list prices, cache write
 //! = 1.25× input); subscriptions are billed differently, so this is a size estimate, not a
-//! bill. Codex models get no price (not guessed).
+//! bill. Codex and Gemini models get no price (not guessed).
 
 use crate::board::{Roots, history::all_files, tokens::LogKind};
 use chrono::{DateTime, Local, Utc};
@@ -213,29 +214,89 @@ fn scan(kind: LogKind, path: &Path, modified: SystemTime, acc: &mut HashMap<Key,
 }
 
 type FileUsage = Vec<(Key, [u64; 4])>;
-type UsageCache = std::sync::Mutex<HashMap<std::path::PathBuf, (u64, SystemTime, FileUsage)>>;
+type UsageCache =
+    std::sync::Mutex<HashMap<(std::path::PathBuf, String), (u64, SystemTime, FileUsage)>>;
 
-/// One file's usage, cached by (size, mtime): only changed transcripts are read again.
-fn scan_cached(kind: LogKind, path: &Path, modified: SystemTime) -> FileUsage {
+/// One Antigravity transcript: each model response (`PLANNER_RESPONSE`) carries its own
+/// token counts; `input_tokens` excludes the cached part, like Claude's.
+fn scan_agy(path: &Path, modified: SystemTime, cwd: &str, acc: &mut HashMap<Key, [u64; 4]>) {
+    let Ok(file) = File::open(path) else { return };
+    for line in crate::library::transcript_lines(BufReader::new(file), LINE_CAP, || false) {
+        let Ok(v) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+            continue;
+        }
+        let f = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let t = [
+            f("input_tokens"),
+            f("output_tokens"),
+            0,
+            f("cache_read_tokens"),
+        ];
+        if t.iter().all(|n| *n == 0) {
+            continue;
+        }
+        let model = v
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("antigravity");
+        let ts = v.get("created_at").and_then(Value::as_str).unwrap_or("");
+        add(
+            acc,
+            (
+                local_day(ts, modified),
+                "antigravity",
+                model.to_owned(),
+                cwd.to_owned(),
+            ),
+            t,
+        );
+    }
+}
+
+/// Which reader a transcript needs.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Log(LogKind),
+    /// Antigravity, with the conversation's working folder.
+    Agy(&'a str),
+}
+
+/// One file's usage, cached by (size, mtime, Antigravity cwd): the Antigravity
+/// database can learn the workspace even when the transcript itself is unchanged.
+fn scan_cached(source: Source<'_>, path: &Path, modified: SystemTime) -> FileUsage {
     use std::sync::OnceLock;
     static CACHE: OnceLock<UsageCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let cache_key = (
+        path.to_path_buf(),
+        match source {
+            Source::Log(_) => String::new(),
+            Source::Agy(cwd) => cwd.to_owned(),
+        },
+    );
     let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if let Ok(c) = cache.lock()
-        && let Some((l, m, rows)) = c.get(path)
+        && let Some((l, m, rows)) = c.get(&cache_key)
         && *l == len
         && *m == modified
     {
         return rows.clone();
     }
     let mut acc = HashMap::new();
-    scan(kind, path, modified, &mut acc);
+    match source {
+        Source::Log(kind) => scan(kind, path, modified, &mut acc),
+        Source::Agy(cwd) => scan_agy(path, modified, cwd, &mut acc),
+    }
     let rows: FileUsage = acc.into_iter().collect();
     if let Ok(mut c) = cache.lock() {
         if c.len() > 20_000 {
             c.clear();
         }
-        c.insert(path.to_path_buf(), (len, modified, rows.clone()));
+        c.insert(cache_key, (len, modified, rows.clone()));
     }
     rows
 }
@@ -252,7 +313,18 @@ pub fn report_from(roots: &Roots, days: u64) -> Vec<UsageRow> {
         if DateTime::<Local>::from(modified).date_naive() < first_day {
             break;
         }
-        for (key, t) in scan_cached(kind, &path, modified) {
+        for (key, t) in scan_cached(Source::Log(kind), &path, modified) {
+            if key.0 >= first_day_label && key.0 <= last_day_label {
+                add(&mut acc, key, t);
+            }
+        }
+    }
+    let since = first_day
+        .and_hms_opt(0, 0, 0)
+        .and_then(|d| d.and_local_timezone(Local).earliest())
+        .map_or(SystemTime::UNIX_EPOCH, SystemTime::from);
+    for (path, modified, cwd) in crate::board::antigravity::transcripts_since(roots, since) {
+        for (key, t) in scan_cached(Source::Agy(&cwd), &path, modified) {
             if key.0 >= first_day_label && key.0 <= last_day_label {
                 add(&mut acc, key, t);
             }
@@ -362,6 +434,67 @@ mod tests {
             6
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn counts_antigravity_model_responses() {
+        let dir =
+            std::env::temp_dir().join(format!("seeagents-usage-agy-{}", uuid::Uuid::new_v4()));
+        let root = dir.join("antigravity");
+        let path = crate::board::antigravity::transcript_path(&root, "c1");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let resp = |input: u64, out: u64, cached: u64| {
+            serde_json::json!({"type":"PLANNER_RESPONSE","created_at":now,"model":"gemini-x-high",
+                "input_tokens":input,"output_tokens":out,"cache_read_tokens":cached})
+        };
+        let user = serde_json::json!({"type":"USER_INPUT","created_at":now,"content":"hi"});
+        let mut old = resp(999, 0, 0);
+        old["created_at"] =
+            serde_json::json!((Utc::now() - chrono::Duration::days(10)).to_rfc3339());
+        fs::write(
+            &path,
+            format!(
+                "{user}\n{old}\n{}\n{}\n",
+                resp(1000, 50, 0),
+                resp(200, 30, 900)
+            ),
+        )
+        .unwrap();
+        // The same conversation can exist under both the app and CLI roots.
+        let cli_root = dir.join("antigravity-cli");
+        let copy = crate::board::antigravity::transcript_path(&cli_root, "c1");
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::copy(&path, &copy).unwrap();
+        let roots = Roots {
+            antigravity: vec![root.clone(), cli_root],
+            ..Roots::default()
+        };
+        let rows = report_from(&roots, 7);
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!(
+            (
+                r.provider,
+                r.model.as_str(),
+                r.input,
+                r.output,
+                r.cache_read
+            ),
+            ("antigravity", "gemini-x-high", 1200, 80, 900)
+        );
+        assert!(r.cost.is_none(), "Gemini prices are not guessed");
+        assert_eq!(r.project, "?");
+        // The summaries DB may learn the workspace without changing either log.
+        let db = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+        db.execute_batch("CREATE TABLE conversation_summaries (
+            conversation_id TEXT, title TEXT, status TEXT, not_fully_idle INTEGER, killed INTEGER,
+            workspace_uris TEXT, parent_conversation_id TEXT, last_modified_time TEXT);
+            INSERT INTO conversation_summaries VALUES ('c1', '', '', 0, 0, 'file:///work/demo', '', '');"
+        ).unwrap();
+        assert_eq!(report_from(&roots, 7)[0].project, "demo");
+        drop(db);
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

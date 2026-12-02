@@ -8,7 +8,7 @@ export function deliveredTo(source: PaneRef, response: SendSessionPromptResp): P
 
 /** The paired-phone API exposes transcript and diff routes for these providers. */
 export function phoneHasTranscript(provider: BoardProvider): boolean {
-  return provider === 'claude' || provider === 'codex';
+  return provider === 'claude' || provider === 'codex' || provider === 'antigravity';
 }
 
 export function canStopTurn(managed: boolean, status: AgentStatus, liveRunning: boolean): boolean {

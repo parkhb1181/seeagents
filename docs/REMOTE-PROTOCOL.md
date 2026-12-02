@@ -145,8 +145,9 @@ last-seen time (registrations not seen for 90 days are forgotten), and one push 
 
 `GET`: `/api/health`, `/api/meta`, `/api/board`, `/api/dashboard`, `/api/settings`, `/api/models`,
 `/api/history`, `/api/commands`, `/api/approvals`, `/api/sessions/{provider}/{id}/events`,
-`/api/sessions/{provider}/{id}/subagents/{agent}`, `/api/permission-modes`,
+`/api/sessions/{provider}/{id}/subagents/{agent}`, `/api/sessions/{provider}/{id}/diff`, `/api/permission-modes`,
 `/api/sessions/{provider}/{id}/permission-mode`.
+Session transcript, subagent and diff reads accept `claude`, `codex` and `antigravity`.
 
 `POST`: `/api/sessions/send` (no `cwd` from the phone: the desktop uses the board's),
 `/api/sessions/stop`, `/api/approvals/{id}`, `/api/sessions/{provider}/{id}/permission-mode`

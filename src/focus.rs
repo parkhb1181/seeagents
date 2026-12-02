@@ -347,12 +347,14 @@ async fn focus_window(pid: u32, cwd: Option<&str>) -> Option<&'static str> {
 /// Focus the window that owns `id`, or open it in its native app.
 pub async fn focus_session(provider: ProviderKind, id: &str) -> FocusResult {
     if provider == ProviderKind::Antigravity {
-        // Antigravity has no per-conversation link and keeps no session logs we attribute.
-        return if platform::open_app("Antigravity").await {
-            FocusResult::done("app")
-        } else {
-            FocusResult::failed("unsupported")
-        };
+        // Antigravity has no per-conversation link and keeps no session logs we attribute:
+        // open the app that hosts it (Antigravity, or Gemini where `agy` ships inside).
+        for app in platform::ANTIGRAVITY_APPS {
+            if platform::open_app(app).await {
+                return FocusResult::done("app");
+            }
+        }
+        return FocusResult::failed("unsupported");
     }
     let code = provider_code(provider);
     let lookup_id = id.to_owned();

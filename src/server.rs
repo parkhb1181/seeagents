@@ -782,6 +782,12 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         )
         .route("/sessions/{provider}/{id}/git/push", post(post_git_push))
         .route("/sessions/{provider}/{id}/git/pr", post(post_git_pr))
+        .route("/sessions/{provider}/{id}/git/files", post(post_git_files))
+        .route("/sessions/{provider}/{id}/git/hunk", post(post_git_hunk))
+        .route(
+            "/sessions/{provider}/{id}/git/pr-comments",
+            get(get_git_pr_comments),
+        )
         .route(
             "/sessions/{provider}/{id}/terminal",
             post(post_terminal_ticket),
@@ -2907,6 +2913,9 @@ async fn get_failed_log(
 #[derive(Deserialize)]
 struct CommitReq {
     message: String,
+    /// Commit only what is staged (default: everything in the folder).
+    #[serde(default)]
+    staged_only: bool,
 }
 
 fn git_result<T: serde::Serialize>(r: std::result::Result<T, String>) -> axum::response::Response {
@@ -2925,9 +2934,14 @@ async fn post_git_commit(
     Json(req): Json<CommitReq>,
 ) -> axum::response::Response {
     git_result(
-        crate::review::commit(&provider.to_ascii_lowercase(), &id, &req.message)
-            .await
-            .map(|sha| serde_json::json!({ "commit": sha })),
+        crate::review::commit(
+            &provider.to_ascii_lowercase(),
+            &id,
+            &req.message,
+            req.staged_only,
+        )
+        .await
+        .map(|sha| serde_json::json!({ "commit": sha })),
     )
 }
 
@@ -2955,6 +2969,55 @@ async fn post_git_pr(
             .await
             .map(|url| serde_json::json!({ "url": url })),
     )
+}
+
+#[derive(Deserialize)]
+struct GitFilesReq {
+    /// `stage` | `unstage` | `discard`
+    action: String,
+    paths: Vec<String>,
+}
+
+/// Stage, unstage or discard (a copy to the Trash first) whole files.
+async fn post_git_files(
+    Path((provider, id)): Path<(String, String)>,
+    Json(req): Json<GitFilesReq>,
+) -> axum::response::Response {
+    git_result(
+        crate::git_ops::files(&provider.to_ascii_lowercase(), &id, &req.action, &req.paths).await,
+    )
+}
+
+#[derive(Deserialize)]
+struct GitHunkReq {
+    action: String,
+    path: String,
+    /// The hunk as shown (header and lines); it must match the current diff.
+    hunk: String,
+}
+
+/// Stage, unstage or discard one hunk.
+async fn post_git_hunk(
+    Path((provider, id)): Path<(String, String)>,
+    Json(req): Json<GitHunkReq>,
+) -> axum::response::Response {
+    git_result(
+        crate::git_ops::hunk(
+            &provider.to_ascii_lowercase(),
+            &id,
+            &req.action,
+            &req.path,
+            &req.hunk,
+        )
+        .await,
+    )
+}
+
+/// The current branch's pull request review comments (`gh`).
+async fn get_git_pr_comments(
+    Path((provider, id)): Path<(String, String)>,
+) -> axum::response::Response {
+    git_result(crate::git_ops::pr_comments(&provider.to_ascii_lowercase(), &id).await)
 }
 
 /// A single-use ticket for a terminal in the session's folder.
@@ -2995,10 +3058,18 @@ async fn get_terminal_ws(
 }
 
 /// What a session changed in its folder (`git diff HEAD` + new files).
+#[derive(Deserialize, Default)]
+struct DiffQuery {
+    /// `unstaged` | `staged`; everything against `HEAD` when absent.
+    area: Option<String>,
+}
+
 async fn get_session_diff(
     Path((provider, id)): Path<(String, String)>,
+    Query(q): Query<DiffQuery>,
 ) -> axum::response::Response {
-    match crate::review::review_session(&provider.to_ascii_lowercase(), &id).await {
+    let area = crate::review::Area::parse(q.area.as_deref());
+    match crate::review::review_session(&provider.to_ascii_lowercase(), &id, area).await {
         Ok(r) => Json(r).into_response(),
         Err(e) if e == "not_found" => (
             StatusCode::NOT_FOUND,

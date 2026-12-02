@@ -1534,7 +1534,7 @@ pub fn trash_session_from(
     Ok(moved)
 }
 
-fn trash_dir() -> Option<PathBuf> {
+pub(crate) fn trash_dir() -> Option<PathBuf> {
     let home = dirs::home_dir()?;
     if cfg!(target_os = "macos") {
         Some(home.join(".Trash"))

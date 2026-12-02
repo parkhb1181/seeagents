@@ -88,7 +88,18 @@ fn spec(path: &str) -> String {
 
 pub(crate) async fn toplevel(dir: &Path) -> Result<PathBuf, String> {
     let top = git(dir, &["rev-parse", "--show-toplevel"]).await?;
-    Ok(PathBuf::from(String::from_utf8_lossy(&top).trim_end()))
+    let path = top.strip_suffix(b"\n").ok_or("invalid_git_path")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(PathBuf::from(
+            std::str::from_utf8(path).map_err(|_| "invalid_git_path")?,
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +154,15 @@ pub async fn files_dir(
     paths: &[String],
     trash: Option<&Path>,
 ) -> Result<Outcome, String> {
+    let _index = if action != Action::Discard {
+        Some(
+            crate::checkpoint::lock_for(&toplevel(dir).await?)
+                .lock_owned()
+                .await,
+        )
+    } else {
+        None
+    };
     let picked = pick(dir, paths).await?;
     let specs: Vec<String> = picked.iter().map(|s| spec(&s.path)).collect();
     let mut outcome = Outcome::default();
@@ -257,23 +277,27 @@ fn trash_name(trash: &Path, src: &Path) -> Result<PathBuf, String> {
         .ok_or("bad_path")?
         .to_string_lossy()
         .into_owned();
-    let mut dest = trash.join(format!("{name}.discarded"));
-    let mut n = 2;
-    while std::fs::symlink_metadata(&dest).is_ok()
-        || (cfg!(target_os = "linux")
-            && trash.parent().is_some_and(|p| {
-                p.join("info")
-                    .join(format!(
-                        "{}.trashinfo",
-                        dest.file_name().unwrap_or_default().to_string_lossy()
-                    ))
-                    .exists()
-            }))
-    {
-        dest = trash.join(format!("{name}.discarded.{n}"));
-        n += 1;
+    for n in 1usize.. {
+        let item = if n == 1 {
+            format!("{name}.discarded")
+        } else {
+            format!("{name}.discarded.{n}")
+        };
+        let dest = trash.join(&item);
+        if cfg!(target_os = "linux")
+            && trash
+                .parent()
+                .is_some_and(|p| p.join("info").join(format!("{item}.trashinfo")).exists())
+        {
+            continue;
+        }
+        match std::fs::File::create_new(&dest) {
+            Ok(_) => return Ok(dest),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("trash: {e}")),
+        }
     }
-    Ok(dest)
+    unreachable!()
 }
 
 fn register_trash(trash: &Path, src: &Path, dest: &Path) -> Result<Option<PathBuf>, String> {
@@ -307,8 +331,11 @@ fn register_trash(trash: &Path, src: &Path, dest: &Path) -> Result<Option<PathBu
 
 fn copy_to(trash: &Path, src: &Path) -> Result<String, String> {
     let dest = trash_name(trash, src)?;
-    let info = register_trash(trash, src, &dest)?;
+    let info = register_trash(trash, src, &dest).inspect_err(|_| {
+        let _ = std::fs::remove_file(&dest);
+    })?;
     if let Err(e) = std::fs::copy(src, &dest) {
+        let _ = std::fs::remove_file(&dest);
         if let Some(info) = info {
             let _ = std::fs::remove_file(info);
         }
@@ -323,10 +350,13 @@ fn move_to(trash: &Path, src: &Path) -> Result<String, String> {
         return Err("bad_path".into());
     }
     let dest = trash_name(trash, src)?;
-    let info = register_trash(trash, src, &dest)?;
+    let info = register_trash(trash, src, &dest).inspect_err(|_| {
+        let _ = std::fs::remove_file(&dest);
+    })?;
     if std::fs::rename(src, &dest).is_err() {
         // Another volume: copy, then remove.
         if let Err(e) = std::fs::copy(src, &dest) {
+            let _ = std::fs::remove_file(&dest);
             if let Some(info) = info {
                 let _ = std::fs::remove_file(info);
             }
@@ -362,6 +392,15 @@ pub async fn hunk_dir(
     hunk: &str,
     trash: Option<&Path>,
 ) -> Result<Outcome, String> {
+    let _index = if action != Action::Discard {
+        Some(
+            crate::checkpoint::lock_for(&toplevel(dir).await?)
+                .lock_owned()
+                .await,
+        )
+    } else {
+        None
+    };
     let picked = pick(dir, &[path.to_owned()]).await?;
     let state = &picked[0];
     if state.untracked && action != Action::Unstage {
@@ -720,6 +759,49 @@ mod tests {
                 .unwrap(),
         )
         .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discard_keeps_the_spelling_of_the_repository_root() {
+        let sibling = repo();
+        let mut name = sibling.as_os_str().to_os_string();
+        name.push(" ");
+        let real = PathBuf::from(name);
+        std::fs::rename(&sibling, &real).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(real.join("draft"), "discard me").unwrap();
+        std::fs::write(sibling.join("draft"), "keep me").unwrap();
+        let trash = sibling.join("trash");
+        let result = files_dir(&real, Action::Discard, &["draft".into()], Some(&trash))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&result.backups[0]).unwrap(), b"discard me");
+        assert_eq!(std::fs::read(sibling.join("draft")).unwrap(), b"keep me");
+        assert!(!real.join("draft").exists());
+        std::fs::remove_dir_all(real).unwrap();
+        std::fs::remove_dir_all(sibling).unwrap();
+    }
+
+    #[test]
+    fn simultaneous_discard_backups_are_distinct() {
+        let dir = repo();
+        let trash = dir.join("trash");
+        let copies: Vec<_> = (0..8)
+            .map(|n| {
+                let folder = dir.join(n.to_string());
+                std::fs::create_dir(&folder).unwrap();
+                let file = folder.join("draft");
+                std::fs::write(&file, [n]).unwrap();
+                let trash = trash.clone();
+                std::thread::spawn(move || (n, move_to(&trash, &file).unwrap()))
+            })
+            .collect();
+        for copy in copies {
+            let (n, path) = copy.join().unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), [n]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

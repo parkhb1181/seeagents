@@ -80,6 +80,10 @@ fn app_scheme(app: &str) -> Option<&'static str> {
     }
 }
 
+/// Apps that host Antigravity conversations, in the order they are tried: the
+/// stand-alone app, then Gemini for Mac (which bundles `agy` and its Code mode).
+pub const ANTIGRAVITY_APPS: [&str; 2] = ["Antigravity", "Gemini"];
+
 /// Bring a native desktop app to the front. Returns true when the launch request succeeded.
 pub async fn open_app(app: &str) -> bool {
     #[cfg(target_os = "macos")]

@@ -258,11 +258,11 @@ a final answer is `done`, a final runtime error is `failed`, and inactivity past
 | `POST /api/open-url` | `{ url }` | Opens an HTTP(S) address with a host in the default browser. Returns `{ ok: true }` or `400`. |
 | `POST /api/attachments` | `{ data }` with base64 image data or a base64 data URL | Saves a PNG, JPEG, GIF or WebP image (up to 10 MiB decoded) and returns its local `{ path }`. |
 | `GET /api/notices` | Optional `since`, default 0 | `{ notices: [{ seq, at, kind, key, project, title }], last }`. Use `last` as the next cursor. Sequence numbers are per server run. |
-| `GET /api/usage` | Optional `days` (default 30, range 1–120) | Array of `{ day, provider, model, project, input, output, cache_write, cache_read, cost }` from local logs. `day` is a local date. `cost` is estimated USD or null. |
+| `GET /api/usage` | Optional `days` (default 30, range 1–120) | Array of `{ day, provider, model, project, input, output, cache_write, cache_read, cost }` from Claude, Codex and Antigravity local logs. `day` is a local date. `cost` is estimated USD or null. |
 | `GET /api/ports` | — | Array of listening TCP ports with `{ port, pid, command, cwd, local_only }`. |
 | `GET /api/owned` | — | Array of SeeAgents-managed sessions and processes with `{ provider, session_id, role, state, pid, cwd, started_at, last_used, last_error }`. `started_at` is Unix seconds or null. `last_used` is Unix milliseconds. |
 | `GET /api/models` | — | `{ claude, codex, antigravity }` (Antigravity from `agy models`, cached 10 minutes; a slug ending in a level such as `gemini-4-neon-high` is listed as model `gemini-4-neon` with that effort, and joined again when sent). Each entry has `models`, `efforts`, `fast`, `default_model` and `default_effort`. Each model supplies its `id`, `label`, `efforts` and `fast` tiers. |
-| `GET /api/commands` | Optional `provider` (`codex` selects Codex, default Claude) and project `cwd` | Array of composer slash commands with `{ name, description, kind, scope, insert }`. |
+| `GET /api/commands` | Optional `provider` (`claude`, `codex`, `antigravity`; default Claude), project `cwd`, and `session_id` | Array of composer slash commands with `{ name, description, kind, scope, insert }`. For Antigravity, includes workspace and user skills/workflows, plus commands advertised by the held ACP session when available. |
 | `POST /api/pick-folder` | — | Opens the macOS folder picker. Returns `{ path }` with a string or null on cancellation, or `501 no_picker` when unavailable. |
 | `POST /api/app/window` | `{ session: "claude:<id>" }` or `{ session: "codex:<id>" }`, with optional numeric `x` and `y` | Requests a desktop window at the given position when both coordinates are supplied. Returns `{ ok }`, false without an attached shell. |
 
@@ -277,7 +277,7 @@ a final answer is `done`, a final runtime error is `failed`, and inactivity past
 | `POST /api/schedules/{id}/enabled` | `{ enabled: true }` or `{ enabled: false }` | Returns the updated view. |
 | `POST /api/schedules/{id}/run` | — | Attempts a run immediately, even for a disabled schedule. Returns the updated view. Check `last_error` for launch failures. |
 
-Schedule input requires `name`, `provider` (`claude` or `codex`), an existing `cwd`, a
+Schedule input requires `name`, `provider` (`claude`, `codex` or `antigravity`), an existing `cwd`, a
 nonempty `prompt`, and `when`. Optional fields are `model`, `effort`, `enabled` (default true)
 and `resume: { session_id }`. The current scheduler can fall back to opening the app and
 copying the prompt when asked to resume an existing session. A view adds `id`, `created_at`,
@@ -300,7 +300,7 @@ keep one source record together. For repeated reads of the same page, send its `
 `If-None-Match` to receive `304` when unchanged. Missing sessions return `404 session_not_found`.
 
 ### `GET /api/sessions/{provider}/{id}/subagents/{agent_id}`
-Newest 400 events of one subagent transcript, redacted. `provider`: `claude` | `codex`.
+Newest 400 events of one subagent transcript, redacted. `provider`: `claude` | `codex` | `antigravity`.
 `404 { "error": "subagent not found" }`.
 
 ```
@@ -363,7 +363,7 @@ Body `{ "provider": "claude" | "codex" | "antigravity", "id": "<session id>" }` 
 - `flash`: Windows refused to hand over focus; the window's taskbar button flashes instead.
 - `deeplink`: the session is hosted by the desktop app, or nothing is running it: opened through
   `claude://…` / `codex://threads/…`.
-- `app`: only the app could be activated (Antigravity has no per-conversation link).
+- `app`: only the app could be activated (Antigravity has no per-conversation link; on macOS Gemini is tried when Antigravity is unavailable).
 - `ok: false`, `reason`: `session_not_found` | `window_not_found` | `unsupported`.
   A session that a terminal process is running is never deep-linked into the desktop app when its
   window can not be found: that would fork the conversation.
@@ -566,7 +566,7 @@ the pairing QR and use their per-device key for RPC and events.
 | `GET /m/api/events?device=…&n=…&c=…` | fresh device-key proof for the event stream | SSE, one encrypted `{n,c}` envelope per data event |
 
 RPC allows selected reads and writes. Transcript events, subagents and diffs are
-available for Claude and Codex. The owned-session live stream is desktop-only.
+available for Claude, Codex and Antigravity. The owned-session live stream is desktop-only.
 The relay has its own transport endpoints. [Phone protocol and transport details](REMOTE-PROTOCOL.md)
 
 ## Data directory and logs

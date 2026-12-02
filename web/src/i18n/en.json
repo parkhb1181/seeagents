@@ -192,6 +192,7 @@
       "fork": "Send the next message as a new branch of this conversation"
     },
     "scopeUser": "Yours",
+    "scopeSession": "Session",
     "scopeProject": "Project",
     "scopeApp": "App",
     "fast": "Fast mode",

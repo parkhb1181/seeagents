@@ -281,7 +281,7 @@ export interface SlashCommand {
   name: string;
   description: string;
   kind: 'app' | 'command' | 'skill' | 'prompt';
-  scope: 'app' | 'user' | 'project';
+  scope: 'app' | 'user' | 'project' | 'session';
   insert: string;
 }
 /** `POST /api/sessions/shell`: the composer's `!command` mode. */
@@ -344,7 +344,7 @@ export interface ReviewResp {
 /** `GET /api/usage?days=`: tokens per day, model and project from local logs. */
 export interface UsageRow {
   day: string;
-  provider: 'claude' | 'codex';
+  provider: BoardProvider;
   model: string;
   project: string;
   input: number;
@@ -427,7 +427,7 @@ export type ScheduleWhen =
 
 export interface ScheduleInput {
   name: string;
-  provider: 'claude' | 'codex';
+  provider: BoardProvider;
   cwd: string;
   prompt: string;
   model?: string | null;

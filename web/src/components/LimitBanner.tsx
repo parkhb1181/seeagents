@@ -25,7 +25,7 @@ export function LimitBanner({ session }: { session: BoardSession }) {
     api
       .createSchedule({
         name: t('limit.scheduleName', { title: (session.title || session.id).slice(0, 60) }),
-        provider: session.provider === 'codex' ? 'codex' : 'claude',
+        provider: session.provider,
         cwd: session.cwd ?? '~',
         prompt: CONTINUE,
         when: { kind: 'once', at: at.toISOString() },

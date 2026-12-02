@@ -354,12 +354,18 @@ const Composer = memo(function Composer({
     }
   }, [text]);
 
-  // The `/` list: fetched once per agent and folder when `/` is first typed.
+  // Refresh when opening the picker: an ACP session may advertise commands later.
   const wantCommands = slashQuery !== null;
   useEffect(() => {
-    if (!wantCommands || commands) return;
-    api.getCommands(session.provider, session.cwd).then(setCommands, () => setCommands([]));
-  }, [wantCommands, commands, session.provider, session.cwd]);
+    setCommands(null);
+    if (!wantCommands) return;
+    let active = true;
+    api.getCommands(session.provider, session.cwd, session.id).then(
+      (list) => { if (active) setCommands(list); },
+      () => { if (active) setCommands([]); },
+    );
+    return () => { active = false; };
+  }, [wantCommands, session.provider, session.cwd, session.id]);
   const shown =
     slashQuery === null || !commands
       ? []
@@ -637,7 +643,7 @@ const Composer = memo(function Composer({
   ];
 
   const scopeLabel = (c: SlashCommand) =>
-    c.scope === 'project' ? t('composer.scopeProject') : c.scope === 'user' ? t('composer.scopeUser') : t('composer.scopeApp');
+    c.scope === 'session' ? t('composer.scopeSession') : c.scope === 'project' ? t('composer.scopeProject') : c.scope === 'user' ? t('composer.scopeUser') : t('composer.scopeApp');
   return (
     <div className="composer">
       {external && session.provider === 'claude' && !needs && (

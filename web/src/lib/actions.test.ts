@@ -5,7 +5,8 @@ describe('resumeCommand', () => {
   it('builds per-agent commands', () => {
     expect(resumeCommand('claude', 'abc')).toBe('claude --resume abc');
     expect(resumeCommand('codex', 'abc')).toBe('codex resume abc');
-    expect(resumeCommand('antigravity', 'abc')).toBeNull();
+    expect(resumeCommand('antigravity', 'abc')).toBe('agy --conversation abc');
+    expect(resumeCommand('other', 'abc')).toBeNull();
   });
   it('changes into the folder, quoted when needed', () => {
     expect(resumeCommand('claude', 'x', '/a/b')).toBe('cd /a/b && claude --resume x');

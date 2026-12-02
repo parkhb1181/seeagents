@@ -482,9 +482,20 @@ async fn run_one(job: &Arc<Mutex<JobView>>, cmd: &str, dir: &Path, root: &Path) 
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     crate::sessions::prepare_process_tree(&mut c);
+    #[cfg(windows)]
+    c.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
     let mut child = match c.spawn() {
         Ok(c) => c,
         Err(e) => {
+            push_output(job, &format!("{e}\n"));
+            return false;
+        }
+    };
+    #[cfg(windows)]
+    let process_job = match crate::terminal::resume_in_job(&child) {
+        Ok(handle) => handle,
+        Err(e) => {
+            let _ = child.kill().await;
             push_output(job, &format!("{e}\n"));
             return false;
         }
@@ -503,6 +514,7 @@ async fn run_one(job: &Arc<Mutex<JobView>>, cmd: &str, dir: &Path, root: &Path) 
     };
     let out = child.stdout.take().map(|s| pump(Box::new(s)));
     let err = child.stderr.take().map(|s| pump(Box::new(s)));
+    #[cfg(unix)]
     let pid = child.id();
     let mut drain = tokio::spawn(async move {
         tokio::join!(
@@ -520,9 +532,10 @@ async fn run_one(job: &Arc<Mutex<JobView>>, cmd: &str, dir: &Path, root: &Path) 
     });
     let status = tokio::time::timeout(COMMAND_TIMEOUT, child.wait()).await;
     // A shell may exit while descendants still hold its output pipes.
-    if let Some(pid) = pid
-        && (cfg!(unix) || !matches!(&status, Ok(Ok(_))))
-    {
+    #[cfg(windows)]
+    drop(process_job);
+    #[cfg(unix)]
+    if let Some(pid) = pid {
         crate::sessions::kill_process_tree(pid).await;
     }
     if !matches!(&status, Ok(Ok(_))) {
@@ -673,6 +686,65 @@ pub(crate) async fn start_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn completed_setup_shell_ends_its_background_child() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        let _slot = crate::sessions::owned::test_gate::slot().await;
+        let dir = std::env::temp_dir().join(format!("seeagents-setup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let job = Arc::new(Mutex::new(JobView {
+            id: String::new(),
+            path: String::new(),
+            commands: vec![],
+            step: 0,
+            done: false,
+            ok: None,
+            output: String::new(),
+        }));
+        // Keep the shell alive until the observer has a handle to its child.
+        let script = r#"start "" /b powershell.exe -NoProfile -Command "[IO.File]::WriteAllText('pid', [string]$PID); Start-Sleep -Seconds 30"
+:waiting
+@if not exist release goto waiting
+"#;
+        std::fs::write(dir.join("setup.cmd"), script).unwrap();
+        let run = run_one(&job, "setup.cmd", &dir, &dir);
+        let observe = async {
+            let pid = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(pid) = std::fs::read_to_string(dir.join("pid"))
+                        .ok()
+                        .and_then(|p| p.trim().parse::<u32>().ok())
+                    {
+                        break pid;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            let handle = pid.ok().and_then(|pid| {
+                // SAFETY: wrap the new process handle only when OpenProcess succeeds.
+                let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+                (!raw.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(raw) })
+            });
+            std::fs::write(dir.join("release"), "").unwrap();
+            handle
+        };
+        let (ok, handle) = tokio::join!(run, observe);
+        assert!(ok);
+        let handle = handle.expect("background process started");
+        // SAFETY: the test retains the owned process handle until the wait returns.
+        assert_eq!(
+            unsafe { WaitForSingleObject(handle.as_raw_handle(), 3000) },
+            WAIT_OBJECT_0
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn entries_are_normalized() {

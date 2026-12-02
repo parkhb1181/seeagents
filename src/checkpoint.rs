@@ -235,10 +235,10 @@ pub fn session_lock(provider: ProviderKind, session: &str) -> Arc<tokio::sync::M
 }
 
 /// A temporary index file, removed (with its lock) when dropped.
-struct TempIndex(PathBuf);
+pub(crate) struct TempIndex(pub(crate) PathBuf);
 
 impl TempIndex {
-    fn new() -> TempIndex {
+    pub(crate) fn new() -> TempIndex {
         TempIndex(std::env::temp_dir().join(format!(
             "seeagents-checkpoint-{}.index",
             uuid::Uuid::new_v4().simple()
@@ -746,6 +746,7 @@ pub struct Restored {
 const GITLINK: &str = "160000";
 
 struct Entry {
+    old_blob: String,
     old_mode: String,
     new_mode: String,
     path: String,
@@ -754,7 +755,16 @@ struct Entry {
 /// `git diff-tree -r -z --raw` between two trees, inside the session folder.
 async fn diff(repo: &Repo, from: &str, to: &str) -> Result<Vec<Entry>, String> {
     let scope = format!(":(literal){}", repo.prefix);
-    let mut args = vec!["diff-tree", "-r", "-z", "--raw", "--no-renames", from, to];
+    let mut args = vec![
+        "diff-tree",
+        "-r",
+        "-z",
+        "--raw",
+        "--no-abbrev",
+        "--no-renames",
+        from,
+        to,
+    ];
     if !repo.prefix.is_empty() {
         args.extend(["--", scope.as_str()]);
     }
@@ -764,10 +774,12 @@ async fn diff(repo: &Repo, from: &str, to: &str) -> Result<Vec<Entry>, String> {
     while let (Some(meta), Some(path)) = (parts.next(), parts.next()) {
         let meta = String::from_utf8_lossy(meta);
         let mut f = meta.trim_start_matches(':').split(' ');
-        let (Some(old_mode), Some(new_mode)) = (f.next(), f.next()) else {
+        let (Some(old_mode), Some(new_mode), Some(old_blob)) = (f.next(), f.next(), f.next())
+        else {
             continue;
         };
         entries.push(Entry {
+            old_blob: old_blob.to_owned(),
             old_mode: old_mode.to_owned(),
             new_mode: new_mode.to_owned(),
             path: std::str::from_utf8(path)
@@ -1000,20 +1012,59 @@ async fn restore_entries(
     .await?;
     let mut failed = Vec::new();
     let mut removed = 0;
-    // Files created since go first: a file may stand where a folder comes back.
-    for e in entries {
-        if user_change(e) == Some(Change::Remove) {
-            match remove_inside(&repo.top, &repo.top.join(&repo.prefix), &e.path) {
-                Ok(true) => removed += 1,
-                Ok(false) => {}
-                Err(err) => failed.push(format!("{}: {err}", e.path)),
+    let recovery = repo
+        .top
+        .join(format!(".seeagents-rewind-{}", uuid::Uuid::new_v4()));
+    let builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    };
+    builder.create(&recovery).map_err(|e| e.to_string())?;
+    let mut write = Vec::new();
+    for (n, e) in entries.iter().enumerate() {
+        let change = user_change(e);
+        if !matches!(change, Some(Change::Remove | Change::Modify)) {
+            continue;
+        }
+        let file = repo.top.join(&e.path);
+        let backup = recovery.join(n.to_string());
+        let result = async {
+            check_ancestors(&repo.top, &e.path)?;
+            let m = std::fs::symlink_metadata(&file).map_err(|e| e.to_string())?;
+            if !(m.is_file() || m.is_symlink()) {
+                return Err("restore_conflict".into());
             }
+            std::fs::rename(&file, &backup).map_err(|e| e.to_string())?;
+            if !matches!(matches_undo(repo, &backup, e).await, Ok(true)) {
+                // Link back only if the original name is still free.
+                if std::fs::hard_link(&backup, &file).is_ok() {
+                    std::fs::remove_file(&backup).map_err(|e| e.to_string())?;
+                    return Err("restore_conflict".into());
+                }
+                return Err(format!("restore_conflict; backup: {}", backup.display()));
+            }
+            std::fs::remove_file(&backup)
+                .map_err(|err| format!("{err}; backup: {}", backup.display()))?;
+            Ok(())
+        }
+        .await;
+        match result {
+            Err(err) => failed.push(format!("{}: {err}", e.path)),
+            Ok(()) if change == Some(Change::Remove) => {
+                removed += 1;
+                prune_empty_parents(&file, &repo.top.join(&repo.prefix), &repo.top);
+            }
+            Ok(()) => write.push(e.path.as_str()),
         }
     }
-    let mut write = Vec::new();
+    let _ = std::fs::remove_dir(&recovery); // A conflict may have left a recovery file.
     for e in entries
         .iter()
-        .filter(|e| matches!(user_change(e), Some(Change::Modify | Change::Restore)))
+        .filter(|e| user_change(e) == Some(Change::Restore))
     {
         match safe_destination(&repo.top, &e.path) {
             Ok(()) => write.push(e.path.as_str()),
@@ -1030,7 +1081,7 @@ async fn restore_entries(
     }
     let (ok, _, err) = match git_status(
         &repo.top,
-        &["checkout-index", "-f", "-z", "--stdin"],
+        &["checkout-index", "-z", "--stdin"],
         Some(&index.0),
         Some(input),
         SNAPSHOT_TIMEOUT,
@@ -1056,6 +1107,14 @@ async fn restore_entries(
 
 /// Never let checkout remove unrelated directories or follow symlink ancestors.
 fn safe_destination(top: &Path, rel: &str) -> Result<(), String> {
+    check_ancestors(top, rel)?;
+    if std::fs::symlink_metadata(top.join(rel)).is_ok_and(|m| m.is_dir()) {
+        std::fs::remove_dir(top.join(rel)).map_err(|_| "a nonempty folder stands there")?;
+    }
+    Ok(())
+}
+
+fn check_ancestors(top: &Path, rel: &str) -> Result<(), String> {
     let parts: Vec<_> = rel.split('/').collect();
     if parts
         .iter()
@@ -1073,38 +1132,49 @@ fn safe_destination(top: &Path, rel: &str) -> Result<(), String> {
             Err(e) => return Err(e.to_string()),
         }
     }
-    if std::fs::symlink_metadata(top.join(rel)).is_ok_and(|m| m.is_dir()) {
-        std::fs::remove_dir(top.join(rel)).map_err(|_| "a nonempty folder stands there")?;
-    }
     Ok(())
 }
 
-/// Remove `rel` (a file or link inside `top`), then the folders it leaves empty.
-/// Never follows a link on the way: a folder replaced by a link to elsewhere is left
-/// alone.
-fn remove_inside(top: &Path, scope: &Path, rel: &str) -> Result<bool, String> {
-    let parts: Vec<&str> = rel.split('/').collect();
-    if parts
-        .iter()
-        .any(|p| p.is_empty() || *p == "." || *p == "..")
-    {
-        return Err("unsafe path".into());
-    }
-    let mut at = top.to_path_buf();
-    for p in &parts[..parts.len() - 1] {
-        at.push(p);
-        match std::fs::symlink_metadata(&at) {
-            Ok(m) if m.is_dir() => {}
-            Ok(_) => return Err("a link or file stands in the path".into()),
-            Err(_) => return Ok(false),
+async fn matches_undo(repo: &Repo, backup: &Path, entry: &Entry) -> Result<bool, String> {
+    let m = std::fs::symlink_metadata(backup).map_err(|e| e.to_string())?;
+    let blob = if m.is_symlink() && entry.old_mode == "120000" {
+        let target = std::fs::read_link(backup).map_err(|e| e.to_string())?;
+        git(
+            &repo.top,
+            &["hash-object", "--stdin"],
+            None,
+            Some(target.as_os_str().as_encoded_bytes().to_vec()),
+            QUICK,
+        )
+        .await?
+    } else if m.is_file() && matches!(entry.old_mode.as_str(), "100644" | "100755") {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if (m.permissions().mode() & 0o100 != 0) != (entry.old_mode == "100755") {
+                return Ok(false);
+            }
         }
-    }
-    let file = top.join(rel);
-    match std::fs::symlink_metadata(&file) {
-        Ok(m) if m.is_dir() => return Err("a folder stands there".into()),
-        Ok(_) => std::fs::remove_file(&file).map_err(|e| e.to_string())?,
-        Err(_) => return Ok(false),
-    }
+        git(
+            &repo.top,
+            &[
+                "hash-object",
+                "--no-filters",
+                "--",
+                backup.to_str().ok_or("unsupported_path")?,
+            ],
+            None,
+            None,
+            SNAPSHOT_TIMEOUT,
+        )
+        .await?
+    } else {
+        return Ok(false);
+    };
+    Ok(text(&blob) == entry.old_blob)
+}
+
+fn prune_empty_parents(file: &Path, scope: &Path, top: &Path) {
     let mut dir = file.parent().map(Path::to_path_buf);
     while let Some(d) = dir {
         if d == scope || d == top || !d.starts_with(scope) || std::fs::remove_dir(&d).is_err() {
@@ -1112,7 +1182,6 @@ fn remove_inside(top: &Path, scope: &Path, rel: &str) -> Result<bool, String> {
         }
         dir = d.parent().map(Path::to_path_buf);
     }
-    Ok(true)
 }
 
 /// Resolve the checkpoint repository while the transcript still exists.

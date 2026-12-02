@@ -34,3 +34,18 @@ it('offers chapter actions on both message roles and forks only assistant replie
   expect(html.match(/aria-label="Fork from here"/g)).toHaveLength(1);
   expect(html).toContain('data-message-key="2:0"');
 });
+
+it('keeps a prompt and its actions visible when its timestamp is malformed', () => {
+  const events = [{ offset: 12, index: 0, kind: 'user', text: 'Retain this prompt', file: '', failed: false, timestamp: 'bad-time' }];
+  const html = renderToStaticMarkup(<Transcript state={{ ...state, events }} live={false} changesOnly={false}
+    prompt={{ onEdit: vi.fn(), onResend: vi.fn() }} />);
+  expect(html).toContain('Retain this prompt');
+  expect(html).toContain('aria-label="Send again"');
+  expect(html).not.toContain('<time');
+});
+
+it('offers earlier pages when loaded events contain no file changes', () => {
+  const html = renderToStaticMarkup(<Transcript state={state} live={false} changesOnly />);
+  expect(html).toContain('tx-earlier');
+  expect(html).toContain('No file changes in the loaded history');
+});

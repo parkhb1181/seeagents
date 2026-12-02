@@ -179,7 +179,9 @@ fn claude() -> String {
 }
 
 /// Hands an answer to whoever waits for it; `false` when nobody does any more.
-pub type Responder = Box<dyn FnOnce(Reply) -> bool + Send>;
+pub type Responder = Box<
+    dyn FnOnce(Reply) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send,
+>;
 
 struct Pending {
     approval: Approval,
@@ -352,11 +354,16 @@ fn project_of(cwd: Option<&str>) -> Option<String> {
 pub async fn idle_seconds() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
-        let out = tokio::process::Command::new("/usr/sbin/ioreg")
-            .args(["-c", "IOHIDSystem", "-d", "4"])
-            .output()
-            .await
-            .ok()?;
+        let out = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::process::Command::new("/usr/sbin/ioreg")
+                .args(["-c", "IOHIDSystem", "-d", "4"])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
         let line = text.lines().find(|l| l.contains("\"HIDIdleTime\""))?;
         let ns: u64 = line.rsplit('=').next()?.trim().parse().ok()?;
@@ -481,7 +488,9 @@ pub async fn request(req: HookRequest, has_phone: bool) -> (Reply, Option<Approv
             approval.id.clone(),
             Pending {
                 approval: approval.clone(),
-                answer: Some(Box::new(move |r| tx.send(r).is_ok())),
+                answer: Some(Box::new(move |r| {
+                    Box::pin(async move { tx.send(r).is_ok() })
+                })),
                 created: Instant::now(),
             },
         );
@@ -515,10 +524,16 @@ pub fn pending() -> Vec<Approval> {
     list
 }
 
-/// Answer one request. `false` when it is unknown, already answered, or the answers do
-/// not fit its questions (a question can only be answered with its own choices, or
-/// typed text where it takes that).
-pub fn answer(id: &str, mut reply: Reply) -> bool {
+/// Delivery outcome: invalid/withdrawn requests are distinct from pipe failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerResult {
+    Delivered,
+    NotFound,
+    DeliveryFailed,
+}
+
+/// Answer once, waiting for the receiver to confirm actual delivery.
+pub async fn answer_result(id: &str, mut reply: Reply) -> AnswerResult {
     let taken = table().lock().ok().and_then(|mut t| {
         let p = t.get_mut(id)?;
         let owned = p.approval.source == OWNED;
@@ -545,10 +560,20 @@ pub fn answer(id: &str, mut reply: Reply) -> bool {
             if let Some(a) = gone {
                 owned_changed(&a.provider, &a.session_id);
             }
-            tx(reply)
+            // Once taken, delivery must finish even if the HTTP requester disconnects.
+            if tokio::spawn(tx(reply)).await.unwrap_or(false) {
+                AnswerResult::Delivered
+            } else {
+                AnswerResult::DeliveryFailed
+            }
         }
-        None => false,
+        None => AnswerResult::NotFound,
     }
+}
+
+#[cfg(test)]
+pub async fn answer(id: &str, reply: Reply) -> bool {
+    answer_result(id, reply).await == AnswerResult::Delivered
 }
 
 /// What an owned session asks: the tool, its input and, for a question, the questions.
@@ -810,27 +835,29 @@ mod tests {
                     .collect(),
             ),
         };
-        assert!(!answer(&a.id, allow()), "an allow without answers");
+        assert!(!answer(&a.id, allow()).await, "an allow without answers");
         assert!(
-            !answer(&a.id, with(&[("Which color?", "Red")])),
+            !answer(&a.id, with(&[("Which color?", "Red")])).await,
             "every question"
         );
         assert!(
             !answer(
                 &a.id,
                 with(&[("Which color?", "Green"), ("Which parts?", "A")])
-            ),
+            )
+            .await,
             "own choices"
         );
         assert!(
             !answer(
                 &a.id,
                 with(&[("Which color?", "Red, Blue"), ("Which parts?", "A")])
-            ),
+            )
+            .await,
             "one pick"
         );
         let good = with(&[("Which color?", "Blue"), ("Which parts?", "A, C")]);
-        assert!(answer(&a.id, good.clone()));
+        assert!(answer(&a.id, good.clone()).await);
         let (reply, _) = waiting.await.unwrap();
         assert_eq!(reply, good);
         let out: serde_json::Value =
@@ -891,8 +918,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let id = id.expect("listed");
-        assert!(answer(&id, deny()));
-        assert!(!answer(&id, allow()), "only once");
+        assert!(answer(&id, deny()).await);
+        assert!(!answer(&id, allow()).await, "only once");
         let (reply, _) = waiting.await.unwrap();
         assert_eq!(reply.decision, Decision::Deny);
         assert!(pending().iter().all(|a| a.id != id));
@@ -921,7 +948,7 @@ mod tests {
         waiting.abort();
         let _ = waiting.await;
         assert!(pending().iter().all(|a| a.id != id), "gone with its waiter");
-        assert!(!answer(&id, deny()));
+        assert!(!answer(&id, deny()).await);
     }
 
     #[tokio::test]
@@ -959,8 +986,10 @@ mod tests {
         let responder = |got: &Arc<M<Vec<Reply>>>| -> Responder {
             let got = got.clone();
             Box::new(move |r| {
-                got.lock().unwrap().push(r);
-                true
+                Box::pin(async move {
+                    got.lock().unwrap().push(r);
+                    true
+                })
             })
         };
         let input = serde_json::json!({ "command": "touch b.txt" });
@@ -978,9 +1007,9 @@ mod tests {
         assert_eq!((a.source, a.detail.as_str()), (OWNED, "touch b.txt"));
         assert_eq!(a.project.as_deref(), Some("app"));
         assert!(waiting("claude", "own-1"));
-        assert!(!answer(&id, Reply::NONE), "nobody may answer 'none'");
-        assert!(answer(&id, deny()));
-        assert!(!answer(&id, allow()), "only once");
+        assert!(!answer(&id, Reply::NONE).await, "nobody may answer 'none'");
+        assert!(answer(&id, deny()).await);
+        assert!(!answer(&id, allow()).await, "only once");
         assert_eq!(*got.lock().unwrap(), vec![deny()]);
         assert!(!waiting("claude", "own-1"));
 
@@ -988,13 +1017,41 @@ mod tests {
         let a2 = open_owned(ask("own-2"), responder(&got));
         let a3 = open_owned(ask("own-2"), responder(&got));
         clear_owned("claude", Some("own-2"));
-        assert!(!answer(&a2, allow()) && !answer(&a3, allow()));
+        assert!(!answer(&a2, allow()).await && !answer(&a3, allow()).await);
         assert_eq!(got.lock().unwrap().len(), 1);
 
         // Withdrawn by the agent.
         let a4 = open_owned(ask("own-3"), responder(&got));
         close_owned(&a4);
         assert!(owned_for("claude", "own-3").is_empty());
+    }
+
+    #[tokio::test]
+    async fn answer_waits_for_delivery_and_reports_failure() {
+        let (started, waiting) = oneshot::channel();
+        let (finish, result) = oneshot::channel();
+        let id = open_owned(
+            Ask {
+                provider: "claude",
+                session_id: "owned-write-failure",
+                tool: "Read",
+                detail: None,
+                input: &serde_json::Value::Null,
+                questions: None,
+                cwd: None,
+            },
+            Box::new(move |_| {
+                Box::pin(async move {
+                    let _ = started.send(());
+                    result.await.unwrap_or(false)
+                })
+            }),
+        );
+        let task = tokio::spawn(async move { answer_result(&id, deny()).await });
+        waiting.await.unwrap();
+        assert!(!task.is_finished());
+        finish.send(false).unwrap();
+        assert_eq!(task.await.unwrap(), AnswerResult::DeliveryFailed);
     }
 
     #[tokio::test]
@@ -1010,7 +1067,7 @@ mod tests {
                 questions: None,
                 cwd: None,
             },
-            Box::new(|_| true),
+            Box::new(|_| Box::pin(async { true })),
         );
         let a = owned_for("claude", "own-q").pop().unwrap();
         assert!(a.questions.as_ref().unwrap().iter().all(|q| q.other));
@@ -1024,8 +1081,8 @@ mod tests {
                     .collect(),
             ),
         };
-        assert!(!answer(&id, allow()), "answers needed");
-        assert!(answer(&id, typed));
+        assert!(!answer(&id, allow()).await, "answers needed");
+        assert!(answer(&id, typed).await);
     }
 
     #[test]

@@ -140,3 +140,57 @@ async fn late_refusal_of_an_unanswered_start_settles_the_thread_and_starts_the_n
     })
     .await;
 }
+
+#[tokio::test]
+async fn late_thread_start_is_registered_for_idle_cleanup() {
+    with_server(async |server| {
+        let (result, id) = tokio::join!(
+            request("thread/start", json!({}), None, REQUEST_TIMEOUT),
+            async {
+                let frame = server.recv().await;
+                assert_eq!(frame["method"], "thread/start");
+                expire_request().await;
+                frame["id"].clone()
+            }
+        );
+        assert!(matches!(result, Err(CallError::Timeout(_))));
+        server
+            .emit(json!({"id":id,"result":{"thread":{"id":"late-open","cwd":"/tmp"}}}))
+            .await;
+        server.barrier().await;
+        assert!(holds("late-open"));
+        assert!(registry::get(&key(CODEX, "late-open")).is_some());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn compaction_blocks_idle_eviction_and_queues_next_message() {
+    with_server(async |server| {
+        let thread = "compaction-test";
+        hold(thread);
+        let (result, ()) = tokio::join!(compact(thread, false, None), async {
+            let request = server.recv().await;
+            assert_eq!(request["method"], "thread/compact/start");
+            assert!(state().threads[thread].active());
+            server.emit(json!({"id":request["id"],"result":{}})).await;
+        });
+        result.unwrap();
+        assert!(state().threads[thread].active());
+        assert!(!close_if_idle().await);
+        turn(thread, "next", &Choice::default()).await.unwrap();
+        assert_eq!(state().threads[thread].queued.len(), 1);
+        server
+            .emit(json!({"method":"thread/compacted","params":{"threadId":thread}}))
+            .await;
+        let start = server.recv().await;
+        assert_eq!(start["method"], "turn/start");
+        assert_eq!(start["params"]["input"][0]["text"], "next");
+        server
+            .emit(json!({"id":start["id"],"result":{"turn":{"id":"after-compact"}}}))
+            .await;
+        server.barrier().await;
+        assert!(state().threads[thread].active());
+    })
+    .await;
+}

@@ -25,6 +25,100 @@ use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// Serialized, bounded stdin writes. Approval replies wait for the pipe write
+/// (including flush), not merely admission to the queue.
+type WireMessage = (String, Option<tokio::sync::oneshot::Sender<bool>>);
+
+#[derive(Clone)]
+struct Wire {
+    tx: tokio::sync::mpsc::Sender<WireMessage>,
+    task: tokio::task::AbortHandle,
+    failed: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Wire {
+    fn send(&self, line: String) -> Result<(), ()> {
+        self.tx.try_send((line, None)).map_err(|_| {
+            self.close();
+        })
+    }
+
+    fn enqueue_confirmed(&self, line: String) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .try_send((line, Some(tx)))
+            .map_err(|_| self.close())
+            .ok()?;
+        Some(rx)
+    }
+
+    fn close(&self) {
+        self.task.abort();
+    }
+
+    async fn failure(&self) {
+        let mut failed = self.failed.clone();
+        let _ = failed.wait_for(|f| *f).await;
+    }
+}
+
+fn writer(mut stdin: tokio::process::ChildStdin) -> Wire {
+    use tokio::io::AsyncWriteExt;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<WireMessage>(32);
+    let (failure, failed) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(async move {
+        while let Some((line, receipt)) = rx.recv().await {
+            let ok = tokio::time::timeout(Duration::from_secs(5), async {
+                stdin.write_all(line.as_bytes()).await?;
+                stdin.flush().await
+            })
+            .await
+            .is_ok_and(|r| r.is_ok());
+            if let Some(r) = receipt {
+                let _ = r.send(ok);
+            }
+            if !ok {
+                drop(rx);
+                failure.send_replace(true);
+                break;
+            }
+        }
+    })
+    .abort_handle();
+    Wire { tx, task, failed }
+}
+
+/// Cap each wire frame before parsing. The partially read bytes stay in `buf`
+/// if the child-exit select cancels a read, just as with read_until.
+async fn read_frame(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    buf: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    use tokio::io::AsyncBufReadExt;
+    const MAX: usize = 16 * 1024 * 1024;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(buf.len());
+        }
+        let (n, end) = match available.iter().position(|&b| b == b'\n') {
+            Some(i) => (i + 1, true),
+            None => (available.len(), false),
+        };
+        if buf.len() + n > MAX {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "agent frame exceeds 16 MiB",
+            ));
+        }
+        buf.extend_from_slice(&available[..n]);
+        reader.consume(n);
+        if end {
+            return Ok(buf.len());
+        }
+    }
+}
+
 /// Set while `stop_all` runs: no owned process is spawned meanwhile.
 static CLOSING: AtomicBool = AtomicBool::new(false);
 
@@ -107,7 +201,7 @@ fn max_owned() -> usize {
 /// already holds its lock.
 async fn make_room(
     held: Option<&mut std::collections::HashMap<String, stream::Owned>>,
-) -> Result<(), String> {
+) -> Result<registry::Reservation, String> {
     if CLOSING.load(Ordering::SeqCst) {
         return Err("SeeAgents is shutting down".into());
     }
@@ -118,54 +212,78 @@ async fn make_room(
             "SeeAgents is still cleaning up after its last run; try again in a moment".into(),
         );
     }
+    if CLOSING.load(Ordering::SeqCst) {
+        return Err("SeeAgents is shutting down".into());
+    }
     let max = max_owned();
     let mut held = held;
     // One eviction, then a fresh look: a let-go that did not happen (the session
     // became busy meanwhile) must not count as room.
     for _ in 0..2 {
-        match registry::room_with(&registry::list(), max, registry::reserved()) {
-            registry::Room::Free => {
-                registry::reserve();
-                return Ok(());
-            }
-            registry::Room::Full => return Err(registry::full_error(max)),
-            registry::Room::Evict(k) if k == registry::CODEX_SERVER => {
+        match registry::admit(max) {
+            Ok(reservation) => return Ok(reservation),
+            Err(registry::Room::Full) => return Err(registry::full_error(max)),
+            Err(registry::Room::Evict(k)) if k == registry::CODEX_SERVER => {
                 tracing::info!("owned cap reached; letting go of the idle codex app-server");
                 if !codex::close_if_idle().await {
                     return Err(registry::full_error(max));
                 }
             }
-            registry::Room::Evict(k) => {
+            Err(registry::Room::Evict(k)) => {
                 tracing::info!(key = %k, "owned cap reached; letting go of an idle session");
-                if let Some(id) = k.strip_prefix("antigravity:")
+                let pid = if let Some(id) = k.strip_prefix("antigravity:")
                     && acp::holds(id).await
                 {
-                    acp::release(&k).await;
+                    acp::release(&k).await
                 } else {
                     match held.as_deref_mut() {
                         Some(map) => stream::release(map, &k),
                         None => stream::release(&mut *stream::OWNED.lock().await, &k),
                     }
+                };
+                if let Some(pid) = pid {
+                    terminate(pid).await;
+                    // The leader must actually stop before its slot is reused.
+                    if !wait_gone(vec![pid], Duration::from_secs(1))
+                        .await
+                        .is_empty()
+                    {
+                        return Err(registry::full_error(max));
+                    }
+                    registry::ending(&k, pid);
                 }
             }
+            Err(registry::Room::Free) => unreachable!(),
         }
     }
-    match registry::room_with(&registry::list(), max, registry::reserved()) {
-        registry::Room::Free => {
-            registry::reserve();
-            Ok(())
-        }
+    match registry::admit(max) {
+        Ok(reservation) => Ok(reservation),
         _ => Err(registry::full_error(max)),
     }
 }
 
-/// Stop the current turn of an owned session. `false` when it is not ours (or, for
-/// Codex, nothing is running), so the caller tries its other ways.
-pub async fn stop(provider: ProviderKind, id: &str) -> bool {
+/// Distinguish a session we don't own from an owned stop that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopResult {
+    NotOwned,
+    Stopped,
+    Failed,
+}
+
+pub async fn stop(provider: ProviderKind, id: &str) -> StopResult {
     match provider {
-        ProviderKind::Codex => codex::stop(id).await,
-        ProviderKind::Antigravity => acp::stop(id).await || stream::stop(provider, id).await,
-        ProviderKind::Claude => stream::stop(provider, id).await,
+        ProviderKind::Codex => codex::stop_result(id).await,
+        ProviderKind::Antigravity => match acp::stop_result(id).await {
+            StopResult::NotOwned if stream::stop(provider, id).await => StopResult::Stopped,
+            result => result,
+        },
+        ProviderKind::Claude => {
+            if stream::stop(provider, id).await {
+                StopResult::Stopped
+            } else {
+                StopResult::NotOwned
+            }
+        }
     }
 }
 
@@ -319,6 +437,22 @@ pub fn list() -> Vec<OwnedView> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn frames_are_bounded_and_partial_final_frames_survive() {
+        use tokio::io::BufReader;
+        let mut reader = BufReader::new(&b"one\ntwo"[..]);
+        let mut buf = Vec::new();
+        assert_eq!(read_frame(&mut reader, &mut buf).await.unwrap(), 4);
+        assert_eq!(buf, b"one\n");
+        buf.clear();
+        assert_eq!(read_frame(&mut reader, &mut buf).await.unwrap(), 3);
+        assert_eq!(buf, b"two");
+        buf.clear();
+        let mut huge = BufReader::new(tokio::io::repeat(b'x'));
+        assert!(read_frame(&mut huge, &mut buf).await.is_err());
+        assert!(buf.len() <= 16 * 1024 * 1024);
+    }
 
     #[test]
     fn keys_match_the_run_tracker() {

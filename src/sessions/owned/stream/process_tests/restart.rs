@@ -57,10 +57,10 @@ printf '%s\n' "$response" > response
         decision: Decision::Deny,
         answers: None,
     };
-    assert!(!approvals::answer(&old, deny()));
+    assert!(!approvals::answer(&old, deny()).await);
     let pending = pane.borrow().approvals.clone();
     assert_eq!(pending.len(), 1);
-    assert!(approvals::answer(&pending[0].id, deny()));
+    assert!(approvals::answer(&pending[0].id, deny()).await);
     let response = fake.read_json("response").await;
     // A duplicated user message would have occupied this next line.
     assert_eq!(response["type"], "control_response");

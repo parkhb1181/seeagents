@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
-import { BarChart3, ChevronRight, CornerDownLeft, Eye, EyeOff, Folder, Gauge, MoreHorizontal, PanelLeft, Pin, Rows2, Search, Settings as Gear, Zap } from 'lucide-react';
+import { BarChart3, ChevronRight, CornerDownLeft, Eye, EyeOff, Folder, GitBranch, Gauge, MoreHorizontal, PanelLeft, Pin, Rows2, Search, Settings as Gear, Zap } from 'lucide-react';
 import { useT } from '../i18n';
 import { dateFormat, fmtDuration, fmtPercent, fmtTime, maskEmails, quotaLevel, rankedAccounts, headlineWindow, secondsUntil, type Lang } from '../lib/format';
 import { displayTitle, sameTitle } from '../lib/title';
@@ -13,6 +13,7 @@ import { PastSessions } from './History';
 import { SidebarNav, seedSearch, type LibraryView } from './LibraryNav';
 import { SubagentTally } from './SubagentTally';
 import { Menu } from './Menu';
+import { WorktreesDialog } from './Worktrees';
 import { AgentMark, Dialog, Mark, ProviderMark, Skeleton, StatusDot, Wordmark } from './ui';
 
 /** Subagents listed under their session, minus the ones that only repeat its title
@@ -512,6 +513,7 @@ export const Sidebar = memo(function Sidebar({
 }) {
   const { t } = useT();
   const [query, setQuery] = useState('');
+  const [worktreeCwd, setWorktreeCwd] = useState<string | null>(null);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const { meta, update, baseline } = useSessionMeta();
   const onPhone = phoneMode();
@@ -777,13 +779,14 @@ export const Sidebar = memo(function Sidebar({
             const collapsed = closed.has(g.key) && trimmed === '';
             return (
               <section key={g.key} className="group project-group">
-                <h2>
+                <h2 className="wt-folder-head">
                   <button type="button" aria-expanded={!collapsed} title={g.sessions[0]?.cwd ?? undefined} onClick={() => toggleGroup(g.key)}>
                     <Folder size={13} aria-hidden="true" />
                     <span className="group-title">{g.title}</span>
                     {(g.top === 'needs' || g.top === 'failed' || g.top === 'running') && <StatusDot status={g.top} size={6} />}
                     <span className="count">{g.sessions.length}</span>
                   </button>
+                  {g.sessions[0]?.cwd && <button type="button" className="wt-folder-button" title={t('worktrees.title')} aria-label={t('worktrees.title')} onClick={() => setWorktreeCwd(g.sessions[0].cwd)}><GitBranch size={14} /></button>}
                 </h2>
                 {!collapsed && <ul>{g.sessions.map((s) => renderRow(s))}</ul>}
               </section>
@@ -803,6 +806,7 @@ export const Sidebar = memo(function Sidebar({
         <PastSessions query={query} hide={boardKeys} paneNumbers={paneNumbers} onOpen={onOpen} onOpenNew={onOpenNew} />
       </div>
       {foot}
+      {worktreeCwd && <WorktreesDialog cwd={worktreeCwd} sessions={sessions} onOpen={onOpen} onClose={() => setWorktreeCwd(null)} />}
       {trashing && (
         <Dialog title={t('sidebar.trashTitle')} onClose={() => setTrashing(null)}>
           <p>{t('sidebar.trashBody', { title: meta[sessionKey(trashing)]?.title?.trim() || trashing.title || t('sidebar.untitled') })}</p>

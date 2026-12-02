@@ -380,7 +380,7 @@ Body `{ "provider": "claude" | "codex" | "antigravity", "id": "<session id>" }` 
 | `POST /api/sessions/open` | `{ provider, prompt?, app_override?, resume_id?, cwd?, auto_paste?, auto_send? }` | `{ ok, app_opened, deep_linked, copied_prompt, auto_pasted, auto_sent, paste_hint }` |
 | `POST /api/sessions/send` | `{ provider, session_id, prompt, resume_id?, cwd?, model?, effort?, fast?, route?, fork?, auto_send? }` | `{ ok, mode, target, auto_sent, hint, session_id? }` |
 | `POST /api/sessions/stop` | `{ provider, session_id }` | `{ ok, stopped }` |
-| `POST /api/sessions/new` | `{ provider, prompt, cwd?, model?, effort?, fast?, worktree?, permission? }` | `{ ok, provider, cwd, hint, session_id? }`. A nonempty `worktree` requests a new Git worktree and branch of that name. `permission` is a picks object as below. |
+| `POST /api/sessions/new` | `{ provider, prompt, cwd?, model?, effort?, fast?, worktree?, worktree_base?, permission? }` | `{ ok, provider, cwd, hint, session_id? }`. A nonempty `worktree` requests a new Git worktree and branch of that name, from `worktree_base` (default: the current checkout’s HEAD). `permission` is a picks object as below. |
 | `GET /api/permission-modes` | — | `{ claude, codex, antigravity }`: each a list of axes `{ id, label, default, options: [{ id, label, description, level: safe\|caution\|danger }] }`. Claude: `mode` (manual, acceptEdits, plan, auto, dontAsk, bypassPermissions). Codex: `approval` (untrusted, on-request, auto-review, never) and `sandbox` (read-only, workspace-write, danger-full-access; `default` null = `config.toml`). Antigravity: `mode` (default, accept-edits, plan, auto, bypass = `--dangerously-skip-permissions`). |
 | `GET /api/sessions/{provider}/{id}/permission-mode` | — | `{ picks }`: axis → option picked for the session (in memory; empty = as the CLI runs without one). |
 | `POST /api/sessions/{provider}/{id}/permission-mode` | `{ picks }` | `{ picks, applies: now\|next_turn }`. Claude switches a running process with `set_permission_mode` (bypass restarts it before the next message); Antigravity sets its ACP mode at once (skipping permissions restarts `agy acp` before the next message); Codex applies it on the next `turn/start`. `400` for a mode the CLI does not offer. |
@@ -604,3 +604,29 @@ following patterns are replaced with `[REDACTED]`.
 
 Ordinary prose ("token count", "the password field"), dates, IP addresses, commit hashes, UUIDs
 and `git@host:repo` remotes are left alone.
+
+
+### Git worktree lifecycle
+
+All routes use the existing local API authentication and write header. Paired phones
+may only list worktrees for a repository containing one of the board's folders;
+setup commands and outputs are desktop-only.
+
+| Route | Request | Response |
+| --- | --- | --- |
+| `GET /api/worktrees` | query `cwd`, optional `base` | `{ root, base, branches, worktrees, setup }`; paths, branches, ahead/behind, changed count, unintegrated commits, lock/prune state and last activity in Unix milliseconds |
+| `POST /api/worktrees` | `{ cwd, name, base? }` | `{ path, branch, copied, skipped, setup, setup_job? }` |
+| `POST /api/worktrees/remove` | `{ cwd, path, force?, delete_branch? }` | `{ ok, branch_deleted, branch_note }`; 409 `worktree_unsafe` with changed/unpushed counts before force |
+| `POST /api/worktrees/prune` | `{ cwd }` | `{ ok, pruned }`; stale registrations only |
+| `POST /api/worktrees/setup` | `{ cwd, path, approve?, commands? }` | setup job; approval must include the exact displayed command list |
+| `GET /api/worktrees/setup/{id}` | — | `{ id, path, commands, step, done, ok, output }` |
+
+In the main repository checkout, put `{ "worktree": { "copy": [".env"], "setup": ["npm ci"] } }`
+in `.seeagents.json`, and/or list literal relative paths in `.worktreeinclude` (one
+per line, comments start with `#`). Only git-ignored, existing files inside the
+repository are copied, never over an existing path. Symlinks, Git metadata and
+oversized copies are skipped. Shell commands run in the new checkout after the
+user approves the exact command list for that repository. A changed command
+list requires approval again. Approved hooks run on subsequent creation;
+the UI polls the job to show progress and output. The UI keeps branches when
+removing checkouts and never force-removes a batch.

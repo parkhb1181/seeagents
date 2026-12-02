@@ -34,6 +34,9 @@ import type {
   Settings,
   SubagentDetail,
   UpdateStatus,
+  WorktreeCreated,
+  WorktreeListing,
+  WorktreeSetupJob,
 } from './types';
 import type { Lang } from './lib/format';
 import { phoneMode, phoneRequest } from './lib/phone';
@@ -51,6 +54,7 @@ export class ApiError extends Error {
     public status: number,
     message: string,
     public field?: string,
+    public details?: unknown,
   ) {
     super(message);
     this.name = 'ApiError';
@@ -60,7 +64,7 @@ export class ApiError extends Error {
 function responseError(status: number, body: unknown): ApiError {
   const err = body as { error?: unknown; field?: unknown } | null | undefined;
   return new ApiError(status, typeof err?.error === 'string' ? err.error : `HTTP ${status}`,
-    typeof err?.field === 'string' ? err.field : undefined);
+    typeof err?.field === 'string' ? err.field : undefined, body);
 }
 
 export const PAGE_SIZE = 400;
@@ -306,13 +310,32 @@ export const api = {
     post<{ ok: boolean }>(`/api/sessions/${enc(provider)}/${enc(id)}/compact`, {}),
   stopRun: (provider: BoardProvider, sessionId: string) =>
     post<{ ok: boolean; stopped: boolean }>('/api/sessions/stop', { provider, session_id: sessionId }),
-  newSession: (payload: { provider: BoardProvider; cwd?: string | null; prompt: string; model?: string; effort?: string; fast?: string; worktree?: string; permission?: PermPicks }) =>
+  newSession: (payload: { provider: BoardProvider; cwd?: string | null; prompt: string; model?: string; effort?: string; fast?: string; worktree?: string; worktree_base?: string; permission?: PermPicks }) =>
     post<{ ok: boolean; provider: ProviderKind; cwd: string; hint: string | null; session_id?: string }>(
       '/api/sessions/new',
       payload,
     ),
   focusWindow: (provider: BoardProvider, id: string) =>
     post<FocusResp>('/api/sessions/focus', { provider, id }),
+
+  // ── worktrees (src/worktree_manage.rs) ──
+  getWorktrees: (cwd: string, base?: string) =>
+    request<WorktreeListing>(`/api/worktrees?cwd=${enc(cwd)}${base ? `&base=${enc(base)}` : ''}`),
+  createWorktree: (cwd: string, name: string, base?: string) =>
+    post<WorktreeCreated>('/api/worktrees', { cwd, name, ...(base ? { base } : {}) }),
+  /** 409 `worktree_unsafe` (with `changed`, `unpushed`) unless `force`. */
+  removeWorktree: (cwd: string, path: string, force: boolean, deleteBranch: boolean) =>
+    post<{ ok: boolean; branch_deleted: boolean; branch_note: string | null }>('/api/worktrees/remove', {
+      cwd,
+      path,
+      force,
+      delete_branch: deleteBranch,
+    }),
+  pruneWorktrees: (cwd: string) => post<{ ok: boolean; pruned: string[] }>('/api/worktrees/prune', { cwd }),
+  /** 409 `setup_not_approved` until `approve` once for these commands. */
+  runWorktreeSetup: (cwd: string, path: string, approve: boolean, commands: string[]) =>
+    post<WorktreeSetupJob>('/api/worktrees/setup', { cwd, path, approve, commands }),
+  getWorktreeSetup: (id: string) => request<WorktreeSetupJob>(`/api/worktrees/setup/${enc(id)}`),
 
   // ── settings / meta ──
   getSettings: () => request<Settings>('/api/settings'),

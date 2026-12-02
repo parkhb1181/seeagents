@@ -78,6 +78,10 @@ function Shell() {
       <a href="#main" className="skip-link" onClick={(e) => {
         e.preventDefault();
         const main = document.getElementById('main');
+        if (main?.inert) {
+          document.querySelector<HTMLButtonElement>('.sidebar-head button')?.focus();
+          return;
+        }
         if (main) {
           main.tabIndex = -1;
           main.focus();

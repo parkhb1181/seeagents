@@ -62,7 +62,7 @@ export function UsageView() {
   const [attempt, retry] = useState(0);
   const [rows, setRows] = useState<UsageRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [hover, setHover] = useState<string | null>(null);
+  const [selectedDay, setSelectedDay] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
     setRows(null);
@@ -110,7 +110,8 @@ export function UsageView() {
     a.click();
     URL.revokeObjectURL(a.href);
   };
-  const hovered = byDay.find((d) => d.day === hover);
+  const selectedIndex = byDay.findIndex(d => d.day === selectedDay);
+  const selected = byDay[Math.max(0, selectedIndex)];
 
   return (
     <>
@@ -140,18 +141,26 @@ export function UsageView() {
         <figcaption className="small">
           {t('usage.perDay')}
           <span className="muted">
-            {hovered ? ` · ${hovered.day}: ${compact(hovered.tokens, lang)}` : ''}
+            {selectedIndex >= 0 ? ` · ${selected.day}: ${compact(selected.tokens, lang)}` : ''}
           </span>
         </figcaption>
-        <div className="usage-bars" onMouseLeave={() => setHover(null)}>
+        <div className="usage-bars">
+          <input type="range" className="usage-day-picker" aria-label={t('usage.perDay')}
+            min={0} max={byDay.length - 1} value={Math.max(0, selectedIndex)}
+            aria-valuetext={`${selected.day} · ${selected.tokens.toLocaleString(lang)} ${t('usage.tokens')}`}
+            onFocus={() => setSelectedDay(selected.day)} onBlur={() => setSelectedDay(null)}
+            onChange={event => setSelectedDay(byDay[event.currentTarget.valueAsNumber].day)}
+            onPointerMove={event => {
+              if (event.pointerType !== 'mouse' || event.buttons) return;
+              const rect = event.currentTarget.getBoundingClientRect();
+              const index = Math.floor((event.clientX - rect.left) / rect.width * byDay.length);
+              setSelectedDay(byDay[Math.max(0, Math.min(index, byDay.length - 1))].day);
+            }}
+            onPointerLeave={event => { if (document.activeElement !== event.currentTarget) setSelectedDay(null); }}
+          />
           {byDay.map((d) => (
-            <div
-              key={d.day}
-              className="usage-slot"
-              onMouseEnter={() => setHover(d.day)}
-              title={`${d.day}: ${compact(d.tokens, lang)}`}
-            >
-              <div className={`usage-bar${hover === d.day ? ' on' : ''}`} style={{ height: `${(d.tokens / max) * 100}%` }} />
+            <div key={d.day} className="usage-slot" aria-hidden="true">
+              <div className={`usage-bar${selectedDay === d.day ? ' on' : ''}`} style={{ height: `${(d.tokens / max) * 100}%` }} />
             </div>
           ))}
         </div>
@@ -159,6 +168,13 @@ export function UsageView() {
           <span>{byDay[0]?.day.slice(5)}</span>
           <span>{byDay[byDay.length - 1]?.day.slice(5)}</span>
         </div>
+        <details className="daily-values">
+          <summary>{t('a11y.dailyValues')}</summary>
+          <table className="usage-table">
+            <thead><tr><th scope="col">{t('a11y.date')}</th><th scope="col">{t('usage.tokens')}</th></tr></thead>
+            <tbody>{byDay.map(d => <tr key={d.day}><th scope="row">{d.day}</th><td>{d.tokens.toLocaleString(lang)}</td></tr>)}</tbody>
+          </table>
+        </details>
       </figure>
       <div className="usage-tables">
         {[

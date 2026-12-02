@@ -1,3 +1,4 @@
+import { MaskedContent } from './MaskedContent';
 import { SegmentButton, Button } from './common';
 import { useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api';
@@ -78,7 +79,8 @@ function ApprovalCard({ approval, pane = false, busy, failed, answer }: {
   const title = questions ? t('approvals.asks') : t('approvals.wants', { tool });
   const error = failed && <span className="approval-error" role="alert">{t('approvals.failed')}</span>;
   const description = !questions && (!pane || detail) && (
-    <pre className={pane ? 'needs-ask pane-ask-detail' : 'approval-detail'}>{detail}</pre>
+    pane ? <MaskedContent><pre className="needs-ask pane-ask-detail">{detail}</pre></MaskedContent>
+      : <pre className="approval-detail">{detail}</pre>
   );
   const actions = questions ? (
     <QuestionForm questions={questions} busy={busy}

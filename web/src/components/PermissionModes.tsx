@@ -49,8 +49,8 @@ export function usePermissionModes(): PermCatalog | null {
 }
 
 /**
- * Segmented buttons, one row per axis: every mode the CLI offers, the one in effect
- * pressed, a dangerous one in red with its warning in the tooltip. One click picks.
+ * One native radio group per axis. The selected mode and any dangerous choice
+ * keep their segmented appearance.
  */
 export function PermissionPicker({
   provider,

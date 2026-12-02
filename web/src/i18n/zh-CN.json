@@ -1,4 +1,19 @@
 {
+  "a11y": {
+    "terminalFocus": "按 F6 在终端输入区和工具栏之间切换。",
+    "showContent": "显示此内容",
+    "hideContent": "隐藏此内容",
+    "dailyValues": "每日 Token 数",
+    "date": "日期",
+    "noteOld": "在更改前的第 {n} 行添加备注",
+    "noteNew": "在更改后的第 {n} 行添加备注",
+    "left": "在左侧打开",
+    "right": "在右侧打开",
+    "top": "在上方打开",
+    "bottom": "在下方打开",
+    "movePinUp": "在置顶列表中上移",
+    "movePinDown": "在置顶列表中下移"
+  },
   "palette": {
     "title": "命令面板",
     "placeholder": "查找命令或会话",

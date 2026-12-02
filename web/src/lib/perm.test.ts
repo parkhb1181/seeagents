@@ -51,11 +51,11 @@ describe('PermissionPicker', () => {
   const render = (axes: PermAxis[], picks: Record<string, string>, provider: 'claude' | 'codex' = 'claude') =>
     renderToStaticMarkup(createElement(PermissionPicker, { provider, axes, picks, onPick() {} }));
 
-  it('shows every mode as a button and presses the one in effect', () => {
+  it('groups native radios by axis and checks the mode in effect', () => {
     const html = render(claude, { mode: 'acceptEdits' });
-    expect(html.match(/role="radio"/g)).toHaveLength(6);
-    expect(html.match(/aria-checked="true"/g)).toHaveLength(1);
-    expect(html).toMatch(/aria-checked="true" class="perm-opt perm-caution on"[^>]*>Accept edits</);
+    expect(html.match(/type="radio"/g)).toHaveLength(6);
+    expect(html.match(/checked=""/g)).toHaveLength(1);
+    expect(html).toMatch(/<label class="perm-opt perm-caution on"[^>]*><input [^>]*checked=""[^>]*\/>Accept edits<\//);
     // The dangerous one is marked and says why in its tooltip.
     expect(html).toMatch(/class="perm-opt perm-danger"[^>]*title="Dangerous: [^"]+"/);
   });
@@ -64,7 +64,7 @@ describe('PermissionPicker', () => {
     const html = render(codex, {}, 'codex');
     expect(html).toContain('Approval');
     expect(html).toContain('Sandbox');
-    expect(html.match(/aria-checked="true"/g)).toHaveLength(1);
+    expect(html.match(/checked=""/g)).toHaveLength(1);
     expect(html).toContain('perm-config');
     expect(render(claude, {})).not.toContain('perm-axis-name');
   });

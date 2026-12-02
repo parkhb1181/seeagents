@@ -1,16 +1,35 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
-import { sessionKey } from '../lib/status';
+import { groupByProject, sessionKey } from '../lib/status';
 import type { BoardSession, SessionMeta } from '../types';
 
 export function usePinnedDrag(
   pinned: BoardSession[],
+  sessions: BoardSession[],
   meta: Record<string, SessionMeta>,
   update: (key: string, change: SessionMeta) => void,
 ) {
   const pinnedRef = useRef(pinned);
   pinnedRef.current = pinned;
-  const metaRef = useRef(meta);
-  metaRef.current = meta;
+  const rowData = useRef({ sessions, meta });
+  rowData.current = { sessions, meta };
+  const placePin = useCallback((key: string, before: string | null) => {
+    if (key === before) return;
+    // Include pins outside the current sidebar search when assigning positions.
+    const { sessions, meta } = rowData.current;
+    const all = groupByProject(sessions, meta).groups.find(group => group.key === 'pinned');
+    const order = (all?.sessions ?? []).map(sessionKey).filter(k => k !== key);
+    const at = before ? order.indexOf(before) : -1;
+    order.splice(at < 0 ? order.length : at, 0, key);
+    order.forEach((k, i) => {
+      if (k === key) update(k, { pinned: true, archived: false, pinOrder: i });
+      else if (meta[k]?.pinOrder !== i) update(k, { pinOrder: i });
+    });
+  }, [update]);
+  const movePin = useCallback((key: string, step: -1 | 1) => {
+    const visible = pinnedRef.current.map(sessionKey);
+    const at = visible.indexOf(key);
+    if (at >= 0 && visible[at + step]) placePin(key, visible[at + (step < 0 ? -1 : 2)] ?? null);
+  }, [placePin]);
   const press = useRef<{ key: string; x: number; y: number } | null>(null);
   const dragKeyRef = useRef<string | null>(null);
   const [dragKey, setDragKey] = useState<string | null>(null);
@@ -36,7 +55,7 @@ export function usePinnedDrag(
         setDragKey(p.key);
       }
       const target = targetAt(e.clientX, e.clientY);
-      const isPinned = Boolean(metaRef.current[p.key]?.pinned);
+      const isPinned = Boolean(rowData.current.meta[p.key]?.pinned);
       // Dropping an unpinned row on the list it is already in does nothing.
       setDrop(target?.kind === 'unpin' && !isPinned ? null : target);
     };
@@ -52,11 +71,7 @@ export function usePinnedDrag(
         update(key, { pinned: false });
         return;
       }
-      if (target.before === key) return;
-      const order = pinnedRef.current.map(sessionKey).filter((k) => k !== key);
-      const at = target.before ? order.indexOf(target.before) : -1;
-      order.splice(at < 0 ? order.length : at, 0, key);
-      order.forEach((k, i) => update(k, k === key ? { pinned: true, archived: false, pinOrder: i } : { pinOrder: i }));
+      placePin(key, target.before);
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
@@ -64,9 +79,9 @@ export function usePinnedDrag(
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
-  }, [update]);
+  }, [placePin, update]);
   const start = useCallback((session: BoardSession, e: ReactMouseEvent) => {
     if (e.button === 0) press.current = { key: sessionKey(session), x: e.clientX, y: e.clientY };
   }, []);
-  return { dragKey, drop, start };
+  return { dragKey, drop, start, movePin };
 }

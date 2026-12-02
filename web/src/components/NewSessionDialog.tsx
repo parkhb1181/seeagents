@@ -121,7 +121,7 @@ export function NewSessionDialog({
               className="input"
               rows={5}
               value={prompt}
-              autoFocus
+              data-dialog-initial
               placeholder={t('library.firstMessagePlaceholder')}
               onChange={(e) => setPrompt(e.target.value)}
               onKeyDown={(e) => {

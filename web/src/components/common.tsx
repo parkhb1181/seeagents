@@ -1,10 +1,11 @@
-import { useEffect, useRef, type ButtonHTMLAttributes, type ReactNode, type RefObject } from 'react';
+import { useId, useRef, type ButtonHTMLAttributes, type ComponentPropsWithRef, type ReactNode } from 'react';
+import { usePopoverFocus } from './usePopoverFocus';
 import { useT } from '../i18n';
 import './common.css';
 
 export function Button({
   variant, small, className, ...props
-}: ButtonHTMLAttributes<HTMLButtonElement> & {
+}: ComponentPropsWithRef<'button'> & {
   variant?: 'primary' | 'danger' | 'danger-quiet';
   small?: boolean;
 }) {
@@ -14,7 +15,7 @@ export function Button({
 
 export function IconButton({
   label, tooltip = 'title', className, ...props
-}: Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'aria-label'> & {
+}: Omit<ComponentPropsWithRef<'button'>, 'aria-label'> & {
   label: string;
   tooltip?: 'title' | 'tip' | 'none';
 }) {
@@ -62,18 +63,26 @@ export function SegmentedControl<T extends string | number>({
   disabled?: boolean;
   onChange: (value: T) => void;
 }) {
-  const radio = group === 'radiogroup';
+  const name = useId();
+  if (group === 'radiogroup') {
+    return <div className="perm-seg" role={group} aria-label={label}>
+      {options.map(option => (
+        <label key={option.value} className={`${option.className ?? 'seg'}${value === option.value ? ' on' : ''}`} title={option.title}>
+          <input type="radio" className="sr-only" name={name} checked={value === option.value}
+            disabled={disabled} onChange={() => onChange(option.value)} />
+          {option.label}
+        </label>
+      ))}
+    </div>;
+  }
   const buttons = options.map(option => (
     <SegmentButton
       key={option.value}
       selected={value === option.value}
-      role={radio ? 'radio' : undefined}
       className={option.className}
       title={option.title}
       disabled={disabled}
-      onClick={() => {
-        if (!radio || value !== option.value) onChange(option.value);
-      }}
+      onClick={() => onChange(option.value)}
     >
       {option.label}
     </SegmentButton>
@@ -81,7 +90,7 @@ export function SegmentedControl<T extends string | number>({
   if (group === 'fieldset') {
     return <fieldset className="field segmented"><legend>{label}</legend>{buttons}</fieldset>;
   }
-  return <div className={radio ? 'perm-seg' : 'segmented field'} role={group} aria-label={label}>{buttons}</div>;
+  return <div className="segmented field" role={group} aria-label={label}>{buttons}</div>;
 }
 
 export function InlineError({
@@ -101,57 +110,11 @@ export function LoadingMessage({ className }: { className?: string }) {
   return <p className={className} role="status">{t('common.loading')}</p>;
 }
 
-export const DISMISS_MENUS = 'seeagents:dismiss-menus';
-
-/** Inline cards include their trigger in the boundary. Menus handle Escape from inside. */
-export function usePopoverDismiss(
-  ref: RefObject<HTMLDivElement | null>,
-  open: boolean,
-  onClose: () => void,
-  options?: {
-    menu?: boolean;
-    trigger?: RefObject<HTMLButtonElement | null>;
-    onEscape?: () => void;
-  },
-) {
-  const latest = useRef({ onClose, options });
-  latest.current = { onClose, options };
-  const menu = options?.menu;
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (event: MouseEvent) => {
-      const target = event.target as Node;
-      if (!ref.current?.contains(target) && !latest.current.options?.trigger?.current?.contains(target)) {
-        latest.current.onClose();
-      }
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      const { onClose, options } = latest.current;
-      if (options?.menu) {
-        if (event.isComposing || !ref.current?.contains(event.target as Node)) return;
-        event.stopPropagation();
-      }
-      onClose();
-      options?.onEscape?.();
-    };
-    const dismissMenus = () => latest.current.onClose();
-    if (menu) window.addEventListener(DISMISS_MENUS, dismissMenus);
-    document.addEventListener('mousedown', onDown, true);
-    document.addEventListener('keydown', onKey, true);
-    return () => {
-      if (menu) window.removeEventListener(DISMISS_MENUS, dismissMenus);
-      document.removeEventListener('mousedown', onDown, true);
-      document.removeEventListener('keydown', onKey, true);
-    };
-  }, [open, ref, menu]);
-}
-
 export function AnchoredPopover({ open, onClose, className, children }: {
   open: boolean; onClose: () => void; className: string; children: ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  usePopoverDismiss(ref, open, onClose);
+  usePopoverFocus(ref, open, onClose);
   return <div className={className} ref={ref}>{children}</div>;
 }
 

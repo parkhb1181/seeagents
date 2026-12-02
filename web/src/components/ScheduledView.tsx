@@ -88,15 +88,15 @@ export function ScheduledView({ folders }: { folders: string[] }) {
                 <span className="library-title">{s.name}</span>
                 <span className="muted small">{whenText(s.when, t, fmt)}</span>
                 <span className="grow" />
-                <Switch checked={s.enabled} label={t('library.enabled')} onChange={(on) => act(api.setScheduleEnabled(s.id, on))} />
-                <IconButton label={t('library.runNow')} disabled={running.has(s.id)} onClick={() => void run(s.id)}>
+                <Switch checked={s.enabled} label={`${t('library.enabled')} · ${s.name}`} onChange={(on) => act(api.setScheduleEnabled(s.id, on))} />
+                <IconButton label={`${t('library.runNow')} · ${s.name}`} title={t('library.runNow')} disabled={running.has(s.id)} onClick={() => void run(s.id)}>
                   <Play size={14} aria-hidden="true" />
                 </IconButton>
                 {running.has(s.id) && <small role="status">{t('library.starting')}</small>}
-                <IconButton label={t('library.edit')} onClick={() => setEditing(s)}>
+                <IconButton label={`${t('library.edit')} · ${s.name}`} title={t('library.edit')} onClick={() => setEditing(s)}>
                   <Pencil size={14} aria-hidden="true" />
                 </IconButton>
-                <IconButton label={t('library.delete')} onClick={() => setDeleting(s)}>
+                <IconButton label={`${t('library.delete')} · ${s.name}`} title={t('library.delete')} onClick={() => setDeleting(s)}>
                   <Trash2 size={14} aria-hidden="true" />
                 </IconButton>
               </span>

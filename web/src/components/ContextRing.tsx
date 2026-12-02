@@ -1,5 +1,5 @@
 import { AnchoredPopover, ProgressRing, Button } from './common';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { useT } from '../i18n';
 import { useSettings } from '../state/app';
 
@@ -42,6 +42,7 @@ export function ContextRing({
   const { t } = useT();
   const { settings } = useSettings();
   const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
   const share = size > 0 ? Math.max(0, Math.min(1, used / size)) : 0;
   const pct = Math.round(share * 100);
   const level = contextLevel(share);
@@ -55,6 +56,7 @@ export function ContextRing({
       <button
         type="button"
         className={`ctx-ring lv-${level}${compacting ? ' busy' : ''}`}
+        ref={trigger}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={label}
@@ -65,7 +67,7 @@ export function ContextRing({
         <span className="ctx-pct">{pct}%</span>
       </button>
       {open && (
-        <div className="quota-card ctx-card" role="dialog" aria-label={t('ctx.title')}>
+        <div className="quota-card ctx-card" role="dialog" tabIndex={-1} aria-label={t('ctx.title')}>
           <div className="qr-head">
             <span className="muted">{t('ctx.title')}</span>
           </div>
@@ -89,6 +91,7 @@ export function ContextRing({
                 small
                 disabled={compacting || disabled}
                 onClick={() => {
+                  trigger.current?.focus();
                   onCompact();
                   setOpen(false);
                 }}

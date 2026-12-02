@@ -121,7 +121,7 @@ export function WorktreeSetup({ cwd, created, onRunning }: {
 
 export function WorktreeRows({ listing, sessions, readOnly, days, selected, onSelect, onRemove, onOpen, busy }: {
   listing: WorktreeListing; sessions: BoardSession[]; readOnly: boolean; days: number;
-  selected: Set<string>; onSelect: (path: string) => void; onRemove: (entry: WorktreeEntry) => void;
+  selected: Set<string>; onSelect: (path: string) => void; onRemove: (entry: WorktreeEntry, trigger: HTMLButtonElement) => void;
   onOpen: (ref: PaneRef) => void; busy: boolean;
 }) {
   const { t, lang } = useT();
@@ -134,11 +134,11 @@ export function WorktreeRows({ listing, sessions, readOnly, days, selected, onSe
       const active = linked.some(isActive);
       return <li className="wt-row" key={entry.path}>
         <div className="wt-row-head">
-          {!readOnly && candidate && <input type="checkbox" aria-label={t('worktrees.select', { branch: entry.branch ?? entry.path })} checked={selected.has(entry.path)} disabled={busy} onChange={() => onSelect(entry.path)} />}
+          {!readOnly && candidate && <label className="wt-select"><input type="checkbox" aria-label={t('worktrees.select', { branch: entry.branch ?? entry.path })} checked={selected.has(entry.path)} disabled={busy} onChange={() => onSelect(entry.path)} /></label>}
           <GitBranch size={15} aria-hidden="true" />
           <strong>{entry.branch ?? entry.head.slice(0, 8) ?? missing}</strong>
           {entry.main && <span className="muted">{t('worktrees.main')}</span>}
-          {!readOnly && !entry.main && !entry.prunable && entry.locked === null && <IconButton className="wt-remove" label={t('worktrees.remove')} disabled={busy || active} onClick={() => onRemove(entry)}><Trash2 size={15} /></IconButton>}
+          {!readOnly && !entry.main && !entry.prunable && entry.locked === null && <IconButton className="wt-remove" label={`${t('worktrees.remove')} · ${entry.branch ?? entry.path}`} title={t('worktrees.remove')} disabled={busy || active} onClick={event => onRemove(entry, event.currentTarget)}><Trash2 size={15} /></IconButton>}
         </div>
         <small className="muted wt-path">{entry.path}</small>
         <div className="wt-meta">
@@ -185,7 +185,18 @@ export function WorktreesDialog({ cwd, sessions, onOpen, onClose }: {
   useEffect(() => { if (created) setupRef.current?.scrollIntoView({ block: 'nearest' }); }, [created]);
   const [confirm, setConfirm] = useState<{ paths: string[]; force: boolean; prune?: boolean; batch?: boolean; counts?: { changed: number; unpushed: number } } | null>(null);
   const confirmationRef = useRef<HTMLElement>(null);
-  useEffect(() => { if (confirm) confirmationRef.current?.scrollIntoView({ block: 'nearest' }); }, [confirm]);
+  const removalTrigger = useRef<HTMLButtonElement | null>(null);
+  const cancelRemoval = useRef<HTMLButtonElement>(null);
+  const askRemoval = (trigger: HTMLButtonElement, next: NonNullable<typeof confirm>) => {
+    removalTrigger.current = trigger;
+    setConfirm(next);
+  };
+  useEffect(() => {
+    if (confirm) {
+      cancelRemoval.current?.focus({ preventScroll: true });
+      confirmationRef.current?.scrollIntoView({ block: 'nearest' });
+    }
+  }, [confirm]);
   const refresh = async (requested = base) => {
     const l = await api.getWorktrees(readOnly ? cwd : rootRef.current, requested || undefined);
     rootRef.current = l.root;
@@ -264,19 +275,19 @@ export function WorktreesDialog({ cwd, sessions, onOpen, onClose }: {
           </div>
           <div className="wt-toolbar">
             <label className="field grow"><span>{t('worktrees.cleanupDays')}</span><input className="input" type="number" min={1} max={3650} value={days} onChange={e => { setDays(Math.min(3650, Math.max(1, Number(e.target.value) || 1))); setSelected(new Set()); }} /></label>
-            <Button disabled={busy || setupRunning || !candidates.length} onClick={() => setConfirm({ paths: candidates.map(e => e.path), force: false, batch: true })}>{t('worktrees.cleanup', { n: candidates.length })}</Button>
-            <Button disabled={busy || setupRunning} onClick={() => setConfirm({ paths: [], force: false, prune: true })}>{t('worktrees.prune')}</Button>
+            <Button disabled={busy || setupRunning || !candidates.length} onClick={event => askRemoval(event.currentTarget, { paths: candidates.map(e => e.path), force: false, batch: true })}>{t('worktrees.cleanup', { n: candidates.length })}</Button>
+            <Button disabled={busy || setupRunning} onClick={event => askRemoval(event.currentTarget, { paths: [], force: false, prune: true })}>{t('worktrees.prune')}</Button>
           </div>
           <small className="muted">{t('worktrees.cleanupHint')}</small>
         </>}
-        <WorktreeRows listing={listing} sessions={sessions} readOnly={readOnly} days={days} selected={selected} onSelect={path => setSelected(prev => { const next = new Set(prev); if (next.has(path)) next.delete(path); else next.add(path); return next; })} onRemove={e => setConfirm({ paths: [e.path], force: false })} onOpen={ref => { onOpen(ref); onClose(); }} busy={busy || setupRunning} />
+        <WorktreeRows listing={listing} sessions={sessions} readOnly={readOnly} days={days} selected={selected} onSelect={path => setSelected(prev => { const next = new Set(prev); if (next.has(path)) next.delete(path); else next.add(path); return next; })} onRemove={(e, trigger) => askRemoval(trigger, { paths: [e.path], force: false })} onOpen={ref => { onOpen(ref); onClose(); }} busy={busy || setupRunning} />
       </>}
       {created && !readOnly && <div ref={setupRef}><WorktreeSetup key={created.path} cwd={created.path} created={created} onRunning={setSetupRunning} /></div>}
       {confirm && !readOnly && <section className="wt-confirm" role="alert" ref={confirmationRef}>
         <strong>{t(confirm.prune ? 'worktrees.pruneConfirm' : confirm.force ? 'worktrees.forceConfirm' : 'worktrees.removeConfirm', { n: confirm.paths.length })}</strong>
         {confirm.counts && <p>{t('worktrees.changed', { n: confirm.counts.changed })} · {t('worktrees.unpushed', { n: confirm.counts.unpushed })}</p>}
         {confirm.paths.map(path => <small className="wt-path" key={path}>{path}</small>)}
-        <div className="btn-row"><Button variant="danger" disabled={busy} onClick={remove}>{t(confirm.force ? 'worktrees.force' : confirm.prune ? 'worktrees.prune' : 'worktrees.remove')}</Button><Button onClick={() => setConfirm(null)}>{t('common.cancel')}</Button></div>
+        <div className="btn-row"><Button variant="danger" disabled={busy} onClick={remove}>{t(confirm.force ? 'worktrees.force' : confirm.prune ? 'worktrees.prune' : 'worktrees.remove')}</Button><Button ref={cancelRemoval} onClick={() => { setConfirm(null); removalTrigger.current?.focus(); }}>{t('common.cancel')}</Button></div>
       </section>}
       {notice && <p role="status">{notice}</p>}
       {error && <InlineError className="wt-path">{t('common.failed', { msg: error })}</InlineError>}

@@ -156,6 +156,7 @@ export const Transcript = memo(function Transcript({
     state.loadEarlier();
   };
 
+  const chapterToggle = useRef<HTMLButtonElement>(null);
   const [chapterOpen, setChapterOpen] = useState(false);
   const [editingChapter, setEditingChapter] = useState<string | null>(null);
   const [chapterDraft, setChapterDraft] = useState('');
@@ -170,9 +171,11 @@ export const Transcript = memo(function Transcript({
     if (target && el) {
       stick.current = false;
       setFollowing(false);
+      target.focus({ preventScroll: true });
       target.scrollIntoView({ block: 'start' });
       setJump(null);
     } else if (state.older === 'error' || !state.hasOlder) {
+      chapterToggle.current?.focus();
       setJumpFailed(true);
       setJump(null);
     } else if (state.older === 'idle') {
@@ -187,7 +190,7 @@ export const Transcript = memo(function Transcript({
   return (
     <div className="tx-wrap tx-with-chapters">
       {!changesOnly && chapterEntries.length > 0 && <div className="chapter-bar">
-        <button type="button" className="foot-pick chapter-toggle" aria-expanded={chapterOpen} onClick={() => setChapterOpen(v => !v)}>
+        <button type="button" className="foot-pick chapter-toggle" ref={chapterToggle} aria-expanded={chapterOpen} onClick={() => setChapterOpen(v => !v)}>
           <Bookmark size={14} aria-hidden="true" /> {t('chapter.title')} ({chapterEntries.length}) <ChevronDown size={12} aria-hidden="true" />
         </button>
         {chapterOpen && <ul className="chapter-list">
@@ -197,8 +200,8 @@ export const Transcript = memo(function Transcript({
               <Button type="submit" small disabled={!chapterDraft.trim()}>{t('common.save')}</Button>
             </form> : <>
               <button type="button" className="chapter-link" title={name} onClick={() => { setChapterOpen(false); setJumpFailed(false); setJump(key); }}>{name}</button>
-              <IconButton className="icon-sm" label={t('chapter.rename')} onClick={() => { setChapterDraft(name); setEditingChapter(key); }}><Pencil size={13} aria-hidden="true" /></IconButton>
-              <IconButton className="icon-sm" label={t('chapter.remove')} onClick={() => onChapter?.(key, null)}><X size={14} aria-hidden="true" /></IconButton>
+              <IconButton className="icon-sm" label={`${t('chapter.rename')} · ${name}`} title={t('chapter.rename')} onClick={() => { setChapterDraft(name); setEditingChapter(key); }}><Pencil size={13} aria-hidden="true" /></IconButton>
+              <IconButton className="icon-sm" label={`${t('chapter.remove')} · ${name}`} title={t('chapter.remove')} onClick={() => onChapter?.(key, null)}><X size={14} aria-hidden="true" /></IconButton>
             </>}
           </li>)}
         </ul>}

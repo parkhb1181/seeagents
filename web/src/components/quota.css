@@ -8,7 +8,10 @@
   overflow-wrap: anywhere;
 }
 .quota-detail-track { height: 4px; background: var(--border); border-radius: var(--r-xs); overflow: hidden; }
-.quota-detail-track > span { display: block; height: 100%; background: var(--bar); }
+.quota-detail.lv-low { --quota-warning: var(--needs); }
+.quota-detail.lv-critical { --quota-warning: var(--failed); }
+.quota-detail-heading strong { color: var(--quota-warning, var(--text)); }
+.quota-detail-track > span { display: block; height: 100%; background: var(--quota-warning, var(--bar)); }
 .quota-pace {
   display: grid;
   grid-template-columns: minmax(0,1fr) minmax(70px, 110px);

@@ -47,9 +47,9 @@ export function QuotaDetails({ account, clock, pacesOnly = false }: { account: P
         const pace = paces.get(w.id);
         const resetIn = secondsUntil(w.resets_at);
         const resetAt = `${fmtDate(w.resets_at, lang)} ${fmtTime(w.resets_at, lang, clock)}`;
-        return <div key={w.id} className="quota-detail">
+        return <div key={w.id} className={`quota-detail lv-${quotaLevel(w.remaining_percent)}`}>
           <div className="quota-detail-heading">
-            <span>{w.label}</span><strong className={`lv-${quotaLevel(w.remaining_percent)}`}>{fmtPercent(w.remaining_percent)}</strong>
+            <span>{w.label}</span><strong>{fmtPercent(w.remaining_percent)}</strong>
           </div>
           <div className="quota-detail-track" role="meter" aria-label={w.label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={w.remaining_percent ?? undefined}>
             <span style={{ width: `${Math.max(0, Math.min(100, w.remaining_percent ?? 0))}%` }} />

@@ -1,5 +1,6 @@
+import { MaskedContent } from './MaskedContent';
 import { IconButton, EmptyState } from './common';
-import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { memo, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { CornerDownLeft, Plus, Square, SquareArrowOutUpRight, X } from 'lucide-react';
 import { api } from '../api';
 import { approvalsFor } from '../lib/approvals';
@@ -176,6 +177,7 @@ export const SessionComposer = memo(function SessionComposer({
   const fileInput = useRef<HTMLInputElement>(null);
   const [cardOpen, setCardOpen] = useState(0);
   const [commands, setCommands] = useState<SlashCommand[] | null>(null);
+  const slashId = useId();
   const [slashAt, setSlashAt] = useState(0);
   const input = useRef<HTMLTextAreaElement>(null);
   const key = sessionKey(session);
@@ -253,7 +255,11 @@ export const SessionComposer = memo(function SessionComposer({
       : [...localCommands, ...(commands ?? []).filter(c => c.kind !== 'app' || !appNames.includes(c.name))]
           .filter((c) => c.name.toLowerCase().includes(slashQuery))
           .slice(0, 50);
+  const activeSlash = Math.min(slashAt, shown.length - 1);
   useEffect(() => setSlashAt(0), [slashQuery]);
+  useEffect(() => {
+    if (activeSlash >= 0) document.getElementById(`${slashId}-${activeSlash}`)?.scrollIntoView({ block: 'nearest' });
+  }, [slashId, activeSlash]);
 
   const fail = (e: unknown) =>
     setNotice({ tone: 'error', text: t('composer.sendError', { msg: e instanceof Error ? e.message : String(e) }) });
@@ -470,6 +476,7 @@ export const SessionComposer = memo(function SessionComposer({
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (e.key === 'Escape' && (menuDraft.current || slashQuery !== null)) {
       e.preventDefault();
       finishMenu();
@@ -488,7 +495,7 @@ export const SessionComposer = memo(function SessionComposer({
       }
       if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.nativeEvent.isComposing) {
         e.preventDefault();
-        pick(shown[Math.min(slashAt, shown.length - 1)]);
+        pick(shown[activeSlash]);
         return;
       }
     }
@@ -587,9 +594,9 @@ export const SessionComposer = memo(function SessionComposer({
             <StatusDot status="needs" /> {t('composer.needsTitle')}
           </span>
           {session.doing && (
-            <code className="needs-ask">
+            <MaskedContent><code className="needs-ask">
               <RichText text={session.doing} />
-            </code>
+            </code></MaskedContent>
           )}
           <div className="needs-foot">
             <span>{session.managed ? t('composer.needsOwnedHelp') : t('composer.needsHelp')}</span>
@@ -674,12 +681,16 @@ export const SessionComposer = memo(function SessionComposer({
         }}
       >
         {shown.length > 0 && (
-          <ul className="slash-list" role="listbox" aria-label="/">
+          <ul id={slashId} className="slash-list" role="listbox" aria-label={t('composer.plusCommands')}>
             {shown.map((c, i) => (
-              <li key={`${c.kind}:${c.name}`} role="option" aria-selected={i === slashAt}>
+              <li key={`${c.kind}:${c.name}`} role="presentation">
                 <button
                   type="button"
-                  className={i === slashAt ? 'active' : undefined}
+                  id={`${slashId}-${i}`}
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={i === activeSlash}
+                  className={i === activeSlash ? 'active' : undefined}
                   onMouseEnter={() => setSlashAt(i)}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => pick(c)}
@@ -708,6 +719,9 @@ export const SessionComposer = memo(function SessionComposer({
         </div>
         <textarea
           ref={input}
+          aria-autocomplete={slashQuery !== null ? 'list' : undefined}
+          aria-controls={shown.length ? slashId : undefined}
+          aria-activedescendant={activeSlash >= 0 ? `${slashId}-${activeSlash}` : undefined}
           rows={1}
           value={bash ? text.slice(1) : text}
           disabled={locked}

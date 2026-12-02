@@ -65,7 +65,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
     finally { setMutating(false); load(); }
   };
   const actions = (path: string, staged: boolean, unstaged: boolean, hunk?: string) => (
-    <div className="review-actions" aria-label={hunk ? hunk.split('\n')[0] : path}>
+    <div className="review-actions" role="group" aria-label={hunk ? hunk.split('\n')[0] : path}>
       {unstaged && <Button disabled={busy || mutating || running} onClick={() => void operate('stage', path, hunk)}>{t('review.stage')}</Button>}
       {staged && <Button disabled={busy || mutating || running} onClick={() => void operate('unstage', path, hunk)}>{t('review.unstage')}</Button>}
       {unstaged && <Button disabled={busy || mutating || running} onClick={() => setDiscard({ path, hunk })}>{t('review.discard')}</Button>}
@@ -73,7 +73,13 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
   );
   const code = (path: string, line: DiffLine) => syntax ? syntax.highlightLine(line.text, syntax.langOf(path)).map((token, i) => <span key={i} className={token.kind ? 'diff-syntax-' + token.kind : undefined}>{token.text}</span>) : line.text;
 
-  const startNote = (file: DiffFile, l: DiffLine) => {
+  const noteTrigger = useRef<HTMLButtonElement | null>(null);
+  const closeNote = () => {
+    setEditing(null);
+    noteTrigger.current?.focus({ preventScroll: true });
+  };
+  const startNote = (file: DiffFile, l: DiffLine, trigger: HTMLButtonElement | null) => {
+    noteTrigger.current = trigger;
     const key = noteKey(file.path, l);
     setEditing(key);
   };
@@ -92,7 +98,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
       } else next.delete(key);
       return next;
     });
-    setEditing(null);
+    closeNote();
   };
 
   if (error) return <div className="review-pad"><InlineError>{t('common.failed', { msg: error })}</InlineError><Button onClick={load}>{t('review.refresh')}</Button></div>;
@@ -184,14 +190,14 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
                         <SplitLine key={li} left={left} right={right} render={(l) => code(f.path, l)}
                           noteFor={(l) => notes.get(noteKey(f.path, l))?.note}
                           editing={(l) => editing === noteKey(f.path, l)}
-                          onStart={(l) => startNote(f, l)} onSave={(l, draft) => saveNote(f, l, draft)}
-                          onCancel={() => setEditing(null)} />
+                          onStart={(l, trigger) => startNote(f, l, trigger)} onSave={(l, draft) => saveNote(f, l, draft)}
+                          onCancel={closeNote} />
                       )) : h.lines.map((l, li) => {
                         const key = noteKey(f.path, l);
                         const note = notes.get(key);
                         return (
                           <LineRow key={li} line={l} code={code(f.path, l)} note={note?.note} editing={editing === key}
-                            onStart={() => startNote(f, l)} onSave={(draft) => saveNote(f, l, draft)} onCancel={() => setEditing(null)} />
+                            onStart={trigger => startNote(f, l, trigger)} onSave={(draft) => saveNote(f, l, draft)} onCancel={closeNote} />
                         );
                       })}
                     </tbody>
@@ -225,11 +231,13 @@ function LineRow({
   code: React.ReactNode;
   note?: string;
   editing: boolean;
-  onStart: () => void;
+  onStart: (trigger: HTMLButtonElement | null) => void;
   onSave: (draft: string) => void;
   onCancel: () => void;
 }) {
   const { t } = useT();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const start = () => onStart(trigger.current);
   const sign = line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ' ';
   return (
     <>
@@ -237,7 +245,7 @@ function LineRow({
         <td className="diff-no">{line.kind === 'add' ? '' : line.old}</td>
         <td className="diff-no">{line.kind === 'del' ? '' : line.new}</td>
         <td className="diff-code">
-          <button type="button" className="diff-note-btn" title={t('review.addNote')} aria-label={t('review.addNote')} onClick={onStart}>
+          <button ref={trigger} type="button" className="diff-note-btn" title={t('review.addNote')} aria-label={t(line.kind === 'del' ? 'a11y.noteOld' : 'a11y.noteNew', { n: line.new ?? line.old! })} onClick={start}>
             <MessageSquarePlus size={12} aria-hidden="true" />
           </button>
           <span className="diff-sign" aria-hidden="true">{sign}</span>
@@ -250,7 +258,7 @@ function LineRow({
             {editing ? (
               <NoteEditor initial={note ?? ''} onSave={onSave} onCancel={onCancel} />
             ) : (
-              <button type="button" className="diff-note-show" onClick={onStart}>
+              <button type="button" className="diff-note-show" onClick={start}>
                 {note}
               </button>
             )}
@@ -271,6 +279,7 @@ function NoteEditor({ initial, onSave, onCancel }: { initial: string; onSave: (d
         rows={2}
         autoFocus
         value={draft}
+        aria-label={t('review.addNote')}
         placeholder={t('review.notePlaceholder')}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {
@@ -293,22 +302,24 @@ function NoteEditor({ initial, onSave, onCancel }: { initial: string; onSave: (d
 export function SplitLine({ left, right, render, noteFor, editing, onStart, onSave, onCancel }: {
   left: DiffLine | null; right: DiffLine | null; render: (line: DiffLine) => React.ReactNode;
   noteFor?: (line: DiffLine) => string | undefined; editing?: (line: DiffLine) => boolean;
-  onStart?: (line: DiffLine) => void; onSave?: (line: DiffLine, draft: string) => void; onCancel?: () => void;
+  onStart?: (line: DiffLine, trigger: HTMLButtonElement | null) => void; onSave?: (line: DiffLine, draft: string) => void; onCancel?: () => void;
 }) {
   const { t } = useT();
+  const triggers = useRef<(HTMLButtonElement | null)[]>([null, null]);
+  const start = (line: DiffLine) => onStart?.(line, triggers.current[line === right ? 1 : 0]);
   const lines = left === right ? [right] : [left, right];
   return <>
-    <tr>{([left, right] as const).map((l, side) => (
+    <tr className="diff-line">{([left, right] as const).map((l, side) => (
       <React.Fragment key={side}>
         <td className="diff-no">{side === 0 ? l?.old : l?.new}</td>
         <td className={`diff-code diff-side-${l?.kind ?? 'empty'}`}>
-          {l && onStart && (side === 1 || left !== right) && <button type="button" className="diff-note-btn" title={t('review.addNote')} aria-label={t('review.addNote')} onClick={() => onStart(l)}><MessageSquarePlus size={12} /></button>}
-          {l && render(l)}
+          {l && onStart && (side === 1 || left !== right) && <button type="button" ref={button => { triggers.current[side] = button; }} className="diff-note-btn" title={t('review.addNote')} aria-label={t(side === 0 ? 'a11y.noteOld' : 'a11y.noteNew', { n: (side === 0 ? l.old : l.new)! })} onClick={() => start(l)}><MessageSquarePlus size={12} /></button>}
+          {l && <><span className="diff-sign">{l.kind === 'add' ? '+' : l.kind === 'del' ? '−' : ' '}</span>{render(l)}</>}
         </td>
       </React.Fragment>
     ))}</tr>
     {lines.map((l, i) => l && (editing?.(l) || noteFor?.(l)) && <tr key={i} className="diff-note-row"><td colSpan={4}>
-      {editing?.(l) ? <NoteEditor initial={noteFor?.(l) ?? ''} onSave={(draft) => onSave?.(l, draft)} onCancel={() => onCancel?.()} /> : <button className="diff-note-show" onClick={() => onStart?.(l)}>{noteFor?.(l)}</button>}
+      {editing?.(l) ? <NoteEditor initial={noteFor?.(l) ?? ''} onSave={(draft) => onSave?.(l, draft)} onCancel={() => onCancel?.()} /> : <button className="diff-note-show" onClick={() => start(l)}>{noteFor?.(l)}</button>}
     </td></tr>)}
   </>;
 }

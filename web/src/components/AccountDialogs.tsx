@@ -301,6 +301,9 @@ export function EditAccountDialog({ account, onClose }: { account: PublicAccount
   const [plan, setPlan] = useState(account.plan ?? '');
   const [enabled, setEnabled] = useState(account.enabled);
   const [confirming, setConfirming] = useState(false);
+  const removeTrigger = useRef<HTMLButtonElement>(null);
+  const removeCancel = useRef<HTMLButtonElement>(null);
+  useEffect(() => { if (confirming) removeCancel.current?.focus(); }, [confirming]);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
   const [error, setError] = useState<string | null>(null);
@@ -360,13 +363,16 @@ export function EditAccountDialog({ account, onClose }: { account: PublicAccount
               <Button type="button" variant="danger" disabled={busy} onClick={remove}>
                 {t('edit.removeYes')}
               </Button>
-              <Button type="button" onClick={() => setConfirming(false)}>
+              <Button type="button" ref={removeCancel} onClick={() => {
+                setConfirming(false);
+                requestAnimationFrame(() => removeTrigger.current?.focus());
+              }}>
                 {t('common.cancel')}
               </Button>
             </>
           ) : (
             <>
-              <Button type="button" variant="danger-quiet" onClick={() => setConfirming(true)}>
+              <Button type="button" variant="danger-quiet" ref={removeTrigger} onClick={() => setConfirming(true)}>
                 <Trash2 size={14} aria-hidden="true" />
                 {t('edit.remove')}
               </Button>

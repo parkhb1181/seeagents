@@ -1,3 +1,4 @@
+import { MaskedContent } from './MaskedContent';
 import { IconButton, InlineError } from './common';
 import { RewindAction } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
@@ -78,11 +79,11 @@ const CommandGroup = memo(function CommandGroup({ block }: { block: Extract<Bloc
         {failed && <span className="st-failed"> ▲ {t('status.failed')}</span>} <span aria-hidden="true">{open ? '⌄' : '›'}</span>
       </button>
       {open && (
-        <ul className="tx-cmd-list">
+        <MaskedContent><ul className="tx-cmd-list">
           {block.items.map((item) => (
             <CommandRow key={item.key} item={item} />
           ))}
-        </ul>
+        </ul></MaskedContent>
       )}
     </div>
   );
@@ -124,8 +125,8 @@ function UserBubble({ text, at, actions, editOnly, rewind, chapter, messageKey }
   const [open, setOpen] = useState(false);
   const clipped = long && !open;
   return (
-    <div className="tx-msg tx-msg-user" data-message-key={messageKey}>
-      <div className={clipped ? 'tx-user tx-user-clipped' : 'tx-user'}>
+    <div className="tx-msg tx-msg-user" tabIndex={-1} data-message-key={messageKey}>
+      <MaskedContent><div className={clipped ? 'tx-user tx-user-clipped' : 'tx-user'}>
         <span className="sr-only">{t('ev.user')}: </span>
         <RichText text={text} />
         {long && (
@@ -133,7 +134,7 @@ function UserBubble({ text, at, actions, editOnly, rewind, chapter, messageKey }
             {open ? t('tx.showLess') : t('tx.showMore')}
           </button>
         )}
-      </div>
+      </div></MaskedContent>
       <MsgActions text={text} at={at} end>
         {rewind && <RewindAction onClick={rewind} />}
         {chapter}
@@ -210,8 +211,8 @@ export const BlockView = memo(function BlockView({ block, actions, rewind, fork,
       return <UserBubble chapter={chapter} messageKey={block.key} text={block.text} at={block.at} actions={actions} editOnly={block.editOnly} rewind={rewind && (() => rewind({ offset: Number(block.key.split(':')[0]), text: block.text, at: block.at, editOnly: block.editOnly }))} />;
     case 'say':
       return (
-        <div className="tx-msg" data-message-key={block.key}>
-          <Markdown text={block.text} />
+        <div className="tx-msg" tabIndex={-1} data-message-key={block.key}>
+          <MaskedContent><Markdown text={block.text} /></MaskedContent>
           <LinkButtons text={block.text} />
           <MsgActions text={block.text} at={block.at}>
             {fork && <IconButton className="icon-sm" label={t('chapter.fork')}

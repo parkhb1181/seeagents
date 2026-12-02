@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { GitBranch, RefreshCw, Trash2 } from 'lucide-react';
 import { api, ApiError } from '../api';
 import { useT, type TFn, type TKey } from '../i18n';
@@ -44,10 +44,12 @@ export function sessionsForWorktree(entry: WorktreeEntry, all: WorktreeEntry[], 
 export function lastActivity(entry: WorktreeEntry, sessions: BoardSession[]) {
   return Math.max(entry.last_activity ?? 0, ...sessions.map(s => Date.parse(s.updated_at) || 0));
 }
+const isActive = (s: BoardSession) => s.writer === 'alive' || s.status === 'running' || s.status === 'needs';
+
 export function cleanupCandidate(entry: WorktreeEntry, linked: BoardSession[], days: number, now = Date.now()) {
   const last = lastActivity(entry, linked);
   return !entry.main && entry.locked === null && entry.prunable === null
-    && !linked.some(s => s.writer === 'alive' || s.status === 'running' || s.status === 'needs')
+    && !linked.some(isActive)
     && (entry.merged || (last > 0 && last <= now - days * 86_400_000));
 }
 
@@ -55,6 +57,7 @@ export function WorktreeSetup({ cwd, created, onRunning }: {
   cwd: string; created: WorktreeCreated; onRunning?: (running: boolean) => void;
 }) {
   const { t } = useT();
+  const [plan, setPlan] = useState(created.setup);
   const [job, setJob] = useState<WorktreeSetupJob | null>(created.setup_job ?? null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -64,16 +67,35 @@ export function WorktreeSetup({ cwd, created, onRunning }: {
     if (!job || job.done) return;
     let live = true;
     const id = job.id;
-    const poll = setInterval(() => {
-      api.getWorktreeSetup(id).then(next => {
-        if (live) { setJob(next); setError(''); }
-      }, e => { if (live) setError(errorText(e, t)); });
-    }, 900);
-    return () => { live = false; clearInterval(poll); };
-  }, [job?.id, job?.done]);
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const next = await api.getWorktreeSetup(id);
+        if (!live) return;
+        setJob(next); setError('');
+        if (next.done) return;
+      } catch (e) {
+        if (!live) return;
+        if (e instanceof ApiError && e.status === 404) {
+          try {
+            const listing = await api.getWorktrees(cwd);
+            if (live) { setPlan(listing.setup); setError(t('worktrees.setupLost')); }
+          } catch (refreshError) {
+            if (live) setError(t('worktrees.setupLost') + ' ' + errorText(refreshError, t));
+          }
+          if (live) setJob(null);
+          return;
+        }
+        setError(errorText(e, t));
+      }
+      timer = setTimeout(poll, 900);
+    };
+    timer = setTimeout(poll, 900);
+    return () => { live = false; clearTimeout(timer); };
+  }, [job?.id, job?.done, cwd, t]);
   const start = async () => {
     setBusy(true); setError('');
-    try { setJob(await api.runWorktreeSetup(cwd, created.path, true, created.setup.run)); }
+    try { setJob(await api.runWorktreeSetup(cwd, created.path, true, plan.run)); }
     catch (e) { setError(errorText(e, t)); }
     finally { setBusy(false); }
   };
@@ -82,10 +104,10 @@ export function WorktreeSetup({ cwd, created, onRunning }: {
     <small className="muted wt-path">{created.path}</small>
     {created.copied.length > 0 && <p>{t('worktrees.copied')}: {created.copied.join(', ')}</p>}
     {created.skipped.length > 0 && <ul className="wt-skipped">{created.skipped.map(s => <li key={s.path}>{s.path} — {skipKeys[s.reason] ? t(skipKeys[s.reason]) : s.reason}</li>)}</ul>}
-    {created.setup.error && <p role="alert" className="inline-error">{created.setup.error}</p>}
-    {created.setup.run.length > 0 && <>
+    {plan.error && <p role="alert" className="inline-error">{plan.error}</p>}
+    {plan.run.length > 0 && <>
       <p>{t('worktrees.setupReview')}</p>
-      <pre className="wt-output">{created.setup.run.join('\n')}</pre>
+      <pre className="wt-output">{plan.run.join('\n')}</pre>
       {!job && <button className="btn" disabled={busy} onClick={start}>{t('worktrees.approveRun')}</button>}
     </>}
     {job && <>
@@ -108,7 +130,7 @@ export function WorktreeRows({ listing, sessions, readOnly, days, selected, onSe
       const linked = sessionsForWorktree(entry, listing.worktrees, sessions);
       const last = lastActivity(entry, linked);
       const candidate = cleanupCandidate(entry, linked, days);
-      const active = linked.some(s => s.writer === 'alive' || s.status === 'running' || s.status === 'needs');
+      const active = linked.some(isActive);
       return <li className="wt-row" key={entry.path}>
         <div className="wt-row-head">
           {!readOnly && candidate && <input type="checkbox" aria-label={t('worktrees.select', { branch: entry.branch ?? entry.path })} checked={selected.has(entry.path)} disabled={busy} onChange={() => onSelect(entry.path)} />}
@@ -147,6 +169,8 @@ export function WorktreesDialog({ cwd, sessions, onOpen, onClose }: {
   const readOnly = phoneMode();
   const [listing, setListing] = useState<WorktreeListing | null>(null);
   const rootRef = useRef(cwd);
+  const latestSessions = useRef(sessions);
+  useLayoutEffect(() => { latestSessions.current = sessions; }, [sessions]);
   const [base, setBase] = useState('');
   const [name, setName] = useState('');
   const [days, setDays] = useState(30);
@@ -195,7 +219,17 @@ export function WorktreesDialog({ cwd, sessions, onOpen, onClose }: {
         const failures: string[] = [];
         let removed = 0;
         for (const path of request.paths) {
-          try { await api.removeWorktree(listing.root, path, request.force, false); removed += 1; }
+          try {
+            const entry = listing.worktrees.find(e => e.path === path);
+            if (!entry) continue;
+            const board = await api.getBoard();
+            if (sessionsForWorktree(entry, listing.worktrees, [...latestSessions.current, ...Object.values(board.groups).flat()]).some(isActive)) {
+              failures.push(path + ': ' + t('worktrees.active'));
+              continue;
+            }
+            await api.removeWorktree(listing.root, path, request.force, false);
+            removed += 1;
+          }
           catch (e) {
             if (e instanceof ApiError && e.message === 'worktree_unsafe' && !request.batch && request.paths.length === 1 && !request.force) {
               setConfirm({ paths: [path], force: true, counts: e.details as { changed: number; unpushed: number } | undefined });

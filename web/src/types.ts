@@ -344,3 +344,52 @@ export interface PairingOffer {
   /** Where the QR points: the local network or the relay. */
   via: 'lan' | 'relay';
 }
+
+// ── worktrees (src/worktree_manage.rs) ──
+export interface WorktreeEntry {
+  path: string;
+  branch: string | null;
+  head: string;
+  main: boolean;
+  locked: string | null;
+  prunable: string | null;
+  ahead: number | null;
+  behind: number | null;
+  changed: number | null;
+  unpushed: number | null;
+  merged: boolean;
+  /** Unix ms. */
+  last_activity: number | null;
+  subject: string | null;
+}
+export interface WorktreeSetupPlan {
+  sources: string[];
+  copy: string[];
+  run: string[];
+  trusted: boolean;
+  error: string | null;
+}
+export interface WorktreeListing {
+  root: string;
+  base: string | null;
+  branches: string[];
+  worktrees: WorktreeEntry[];
+  setup: WorktreeSetupPlan;
+}
+export interface WorktreeCreated {
+  setup_job?: WorktreeSetupJob | null;
+  path: string;
+  branch: string;
+  copied: string[];
+  skipped: { path: string; reason: string }[];
+  setup: WorktreeSetupPlan;
+}
+export interface WorktreeSetupJob {
+  id: string;
+  path: string;
+  commands: string[];
+  step: number;
+  done: boolean;
+  ok: boolean | null;
+  output: string;
+}

@@ -54,6 +54,8 @@ mod terminal;
 mod updater;
 mod usage;
 mod worktree;
+mod worktree_manage;
+mod worktree_setup;
 
 pub use server::{DEFAULT_PORT, ServerError, ServerHandle, ServerOptions, run};
 pub use settings::Settings;

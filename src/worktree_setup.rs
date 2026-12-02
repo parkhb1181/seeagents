@@ -1,0 +1,644 @@
+//! Setup hooks for new worktrees, read from the repository root (the main checkout):
+//!
+//! - `.seeagents.json`: `{ "worktree": { "copy": [".env"], "setup": ["npm ci"] } }`
+//! - `.worktreeinclude` (Orca, Claude Code): one literal path per line, `#` comments.
+//!
+//! Copying runs on every worktree SeeAgents creates: only existing, git-ignored
+//! files and folders inside the repository, never over a file, within a size budget.
+//! Commands run only for a repository whose exact command list the user approved
+//! (the approval is kept per repository with a hash of the commands, so a pull that
+//! changes them asks again), one after another in the new worktree, output kept for
+//! the page to show.
+
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const CONFIG_FILE: &str = ".seeagents.json";
+pub const INCLUDE_FILE: &str = ".worktreeinclude";
+const TRUST_FILE: &str = "worktree-trust.json";
+const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+const MAX_ENTRIES: usize = 1000;
+const MAX_COMMANDS: usize = 50;
+const MAX_COMMAND_CHARS: usize = 4000;
+const COPY_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+const COPY_MAX_FILES: usize = 50_000;
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+const MAX_OUTPUT: usize = 256 * 1024;
+const MAX_JOBS: usize = 16;
+
+/// What the repository asks for, as the page shows it.
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct Plan {
+    /// The files the plan came from (`.seeagents.json`, `.worktreeinclude`).
+    pub sources: Vec<&'static str>,
+    pub copy: Vec<String>,
+    pub run: Vec<String>,
+    /// The user approved exactly these commands for this repository.
+    pub trusted: bool,
+    /// `.seeagents.json` exists but could not be read.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Skipped {
+    pub path: String,
+    /// `unsafe_path` | `pattern` | `missing` | `symlink` | `not_ignored` | `exists` |
+    /// `outside` | `budget` | `failed`
+    pub reason: &'static str,
+}
+
+#[derive(Deserialize, Default)]
+struct Config {
+    #[serde(default)]
+    worktree: Option<WorktreeConfig>,
+}
+
+#[derive(Deserialize, Default)]
+struct WorktreeConfig {
+    #[serde(default)]
+    copy: Vec<String>,
+    #[serde(default)]
+    setup: OneOrMany,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(untagged)]
+enum OneOrMany {
+    #[default]
+    None,
+    One(String),
+    Many(Vec<String>),
+}
+
+fn read_small(path: &Path) -> Option<Result<String, String>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return Some(Err("not a regular file".into()));
+    }
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Some(Err("too large".into()));
+    }
+    Some(std::fs::read_to_string(path).map_err(|e| e.to_string()))
+}
+
+/// `./a/b/` → `a/b`; blank lines and comments dropped, duplicates removed.
+fn normalize(entries: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in entries {
+        let line = raw.trim().replace('\\', "/");
+        let line = line
+            .strip_prefix("./")
+            .unwrap_or(&line)
+            .trim_end_matches('/');
+        if line.is_empty() || line.starts_with('#') || out.iter().any(|e| e == line) {
+            continue;
+        }
+        out.push(line.to_owned());
+        if out.len() >= MAX_ENTRIES {
+            break;
+        }
+    }
+    out
+}
+
+/// The plan of the repository whose main checkout is `root` (trust not filled in).
+fn read_plan(root: &Path) -> Plan {
+    let mut plan = Plan::default();
+    let mut copy = Vec::new();
+    if let Some(text) = read_small(&root.join(CONFIG_FILE)) {
+        plan.sources.push(CONFIG_FILE);
+        match text.and_then(|t| serde_json::from_str::<Config>(&t).map_err(|e| e.to_string())) {
+            Ok(cfg) => {
+                let wt = cfg.worktree.unwrap_or_default();
+                copy.extend(wt.copy);
+                plan.run = match wt.setup {
+                    OneOrMany::None => Vec::new(),
+                    OneOrMany::One(s) => vec![s],
+                    OneOrMany::Many(v) => v,
+                }
+                .into_iter()
+                .map(|c| c.trim().to_owned())
+                .filter(|c| !c.is_empty())
+                .take(MAX_COMMANDS)
+                .collect();
+                if plan
+                    .run
+                    .iter()
+                    .any(|c| c.chars().count() > MAX_COMMAND_CHARS)
+                {
+                    plan.run.clear();
+                    plan.error = Some("a setup command is too long".into());
+                }
+            }
+            Err(e) => plan.error = Some(e.chars().take(200).collect()),
+        }
+    }
+    if let Some(Ok(text)) = read_small(&root.join(INCLUDE_FILE)) {
+        plan.sources.push(INCLUDE_FILE);
+        copy.extend(text.lines().map(str::to_owned));
+    }
+    plan.copy = normalize(copy);
+    plan
+}
+
+/// The plan for `root`, with whether its commands are approved.
+pub fn plan(root: &Path) -> Plan {
+    plan_at(root, data_dir().get().map(PathBuf::as_path))
+}
+
+pub(crate) fn plan_at(root: &Path, data: Option<&Path>) -> Plan {
+    let mut plan = read_plan(root);
+    plan.trusted = !plan.run.is_empty() && is_trusted(root, &plan.run, data);
+    plan
+}
+
+/// A relative path that stays inside the repository and is not in `.git`.
+fn safe_relative(entry: &str) -> bool {
+    let p = Path::new(entry);
+    !entry.is_empty()
+        && p.components().all(|c| matches!(c, Component::Normal(_)))
+        && p.components()
+            .next()
+            .is_some_and(|c| c.as_os_str() != ".git")
+}
+
+fn ignored(root: &Path, entry: &str) -> bool {
+    std::process::Command::new("git")
+        .current_dir(root)
+        .args(["check-ignore", "-q", "--", entry])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[derive(Default)]
+struct Budget {
+    bytes: u64,
+    files: usize,
+}
+
+impl Budget {
+    /// Count `path` (recursively, without following links); false when over budget.
+    fn admit(&mut self, path: &Path) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return true;
+        };
+        if meta.file_type().is_symlink()
+            || (!meta.is_file() && !meta.is_dir())
+            || path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".git"))
+        {
+            return false;
+        }
+        self.files += 1;
+        if self.files > COPY_MAX_FILES {
+            return false;
+        }
+        if meta.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(path) {
+                for e in rd.flatten() {
+                    if !self.admit(&e.path()) {
+                        return false;
+                    }
+                }
+            }
+        } else {
+            self.bytes += meta.len();
+        }
+        self.bytes <= COPY_MAX_BYTES && self.files <= COPY_MAX_FILES
+    }
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(from)?;
+    if meta.file_type().is_symlink() || (!meta.is_dir() && !meta.is_file()) {
+        return Err(std::io::Error::other("unsupported file type"));
+    }
+    if meta.is_dir() {
+        std::fs::create_dir(to)?;
+        for e in std::fs::read_dir(from)? {
+            let e = e?;
+            copy_tree(&e.path(), &to.join(e.file_name()))?;
+        }
+        return Ok(());
+    }
+    std::fs::copy(from, to).map(|_| ())
+}
+
+/// Copy the plan's files from the main checkout `root` into the new worktree `dest`.
+/// Returns what was copied and what was skipped (with why). Never fails creation.
+pub fn copy_includes(root: &Path, dest: &Path) -> (Vec<String>, Vec<Skipped>) {
+    let plan = read_plan(root);
+    let (Ok(root_c), Ok(dest_c)) = (root.canonicalize(), dest.canonicalize()) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut copied = Vec::new();
+    let mut skipped = Vec::new();
+    let mut budget = Budget::default();
+    for entry in plan.copy {
+        let skip = |reason| Skipped {
+            path: entry.clone(),
+            reason,
+        };
+        if entry.starts_with('!') || entry.contains(['*', '?', '[']) {
+            skipped.push(skip("pattern"));
+            continue;
+        }
+        if !safe_relative(&entry) {
+            skipped.push(skip("unsafe_path"));
+            continue;
+        }
+        let src = root_c.join(&entry);
+        let Ok(meta) = std::fs::symlink_metadata(&src) else {
+            skipped.push(skip("missing"));
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            skipped.push(skip("symlink"));
+            continue;
+        }
+        // A tracked link on the way (`conf -> /etc`) must not lead out of either tree.
+        let src_parent_ok = src.canonicalize().is_ok_and(|p| p == src);
+        if !src_parent_ok {
+            skipped.push(skip("outside"));
+            continue;
+        }
+        if !ignored(&root_c, &entry) {
+            skipped.push(skip("not_ignored"));
+            continue;
+        }
+        let to = dest_c.join(&entry);
+        if std::fs::symlink_metadata(&to).is_ok() {
+            skipped.push(skip("exists"));
+            continue;
+        }
+        let mut parent_ok = true;
+        let mut parent = dest_c.clone();
+        if let Some(rel) = Path::new(&entry).parent() {
+            for component in rel.components() {
+                parent.push(component);
+                match std::fs::symlink_metadata(&parent) {
+                    Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if std::fs::create_dir(&parent).is_err() {
+                            parent_ok = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        parent_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !parent_ok {
+            skipped.push(skip("outside"));
+            continue;
+        }
+        if !budget.admit(&src) {
+            skipped.push(skip("budget"));
+            break;
+        }
+        match copy_tree(&src, &to) {
+            Ok(()) => copied.push(entry.clone()),
+            Err(e) => {
+                tracing::warn!(error = %e, path = %entry, "worktree include copy failed");
+                skipped.push(skip("failed"));
+            }
+        }
+    }
+    (copied, skipped)
+}
+
+// ── approval ──────────────────────────────────────────────────────────────────
+
+fn data_dir() -> &'static OnceLock<PathBuf> {
+    static D: OnceLock<PathBuf> = OnceLock::new();
+    &D
+}
+
+/// Where approvals are kept: `<data_dir>/worktree-trust.json`.
+pub fn init(dir: &Path) {
+    let _ = data_dir().set(dir.to_path_buf());
+}
+
+fn trust_lock() -> &'static Mutex<()> {
+    static L: Mutex<()> = Mutex::new(());
+    &L
+}
+
+fn fingerprint(root: &Path, run: &[String]) -> String {
+    let mut h = Sha256::new();
+    h.update(root.to_string_lossy().as_bytes());
+    for c in run {
+        h.update([0u8]);
+        h.update(c.as_bytes());
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn read_trust(file: &Path) -> HashMap<String, String> {
+    crate::store::read_optional(file)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn is_trusted(root: &Path, run: &[String], data: Option<&Path>) -> bool {
+    let Some(dir) = data else {
+        return false;
+    };
+    let _g = trust_lock().lock();
+    read_trust(&dir.join(TRUST_FILE))
+        .get(&root.to_string_lossy().into_owned())
+        .is_some_and(|f| *f == fingerprint(root, run))
+}
+
+fn trust(root: &Path, run: &[String], data: Option<&Path>) -> Result<(), String> {
+    let dir = data.ok_or("not_ready")?;
+    let _g = trust_lock().lock();
+    let file = dir.join(TRUST_FILE);
+    let mut map = read_trust(&file);
+    map.insert(root.to_string_lossy().into_owned(), fingerprint(root, run));
+    let text = serde_json::to_vec_pretty(&map).map_err(|e| e.to_string())?;
+    crate::store::write_private(&file, &text).map_err(|e| e.to_string())
+}
+
+// ── running ───────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct JobView {
+    pub id: String,
+    pub path: String,
+    pub commands: Vec<String>,
+    /// Index of the command running (or the one that failed).
+    pub step: usize,
+    pub done: bool,
+    pub ok: Option<bool>,
+    pub output: String,
+}
+
+fn jobs() -> &'static Mutex<Vec<Arc<Mutex<JobView>>>> {
+    static J: Mutex<Vec<Arc<Mutex<JobView>>>> = Mutex::new(Vec::new());
+    &J
+}
+
+pub fn running(path: &str) -> bool {
+    jobs().lock().is_ok_and(|list| {
+        list.iter()
+            .any(|j| j.lock().is_ok_and(|j| j.path == path && !j.done))
+    })
+}
+
+pub fn job(id: &str) -> Option<JobView> {
+    let list = jobs().lock().ok()?;
+    let j = list.iter().find(|j| j.lock().is_ok_and(|j| j.id == id))?;
+    j.lock().ok().map(|j| j.clone())
+}
+
+fn push_output(job: &Mutex<JobView>, text: &str) {
+    if let Ok(mut j) = job.lock() {
+        j.output.push_str(text);
+        if j.output.len() > MAX_OUTPUT {
+            let mut cut = j.output.len() - MAX_OUTPUT;
+            while !j.output.is_char_boundary(cut) {
+                cut += 1;
+            }
+            j.output.drain(..cut);
+        }
+    }
+}
+
+/// Escape sequences (colours, cursor moves) out, `\r` progress lines collapsed.
+fn clean(text: &str) -> String {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\x1b[@-_]").unwrap()
+    });
+    re.replace_all(text, "")
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+}
+
+fn shell(cmd: &str) -> tokio::process::Command {
+    #[cfg(unix)]
+    {
+        // A login shell, so the user's PATH (node, cargo, …) is there when the app
+        // was started from the Dock.
+        let sh = std::env::var("SHELL")
+            .ok()
+            .filter(|s| s.starts_with('/'))
+            .unwrap_or_else(|| "/bin/sh".into());
+        let mut c = tokio::process::Command::new(sh);
+        c.args(["-lc", cmd]);
+        c
+    }
+    #[cfg(windows)]
+    {
+        let mut c = tokio::process::Command::new(
+            std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into()),
+        );
+        c.args(["/D", "/S", "/C", cmd]);
+        c
+    }
+}
+
+async fn run_one(job: &Arc<Mutex<JobView>>, cmd: &str, dir: &Path, root: &Path) -> bool {
+    use tokio::io::AsyncReadExt;
+    push_output(job, &format!("$ {cmd}\n"));
+    let mut c = shell(cmd);
+    c.current_dir(dir)
+        .env("SEEAGENTS_WORKTREE_PATH", dir)
+        .env("SEEAGENTS_ROOT_PATH", root)
+        .env("CI", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = match c.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            push_output(job, &format!("{e}\n"));
+            return false;
+        }
+    };
+    let pump = |mut r: Box<dyn tokio::io::AsyncRead + Unpin + Send>| {
+        let job = job.clone();
+        async move {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = r.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                push_output(&job, &clean(&String::from_utf8_lossy(&buf[..n])));
+            }
+        }
+    };
+    let out = child.stdout.take().map(|s| pump(Box::new(s)));
+    let err = child.stderr.take().map(|s| pump(Box::new(s)));
+    let wait = async {
+        let (_, _, status) = tokio::join!(
+            async {
+                if let Some(o) = out {
+                    o.await
+                }
+            },
+            async {
+                if let Some(e) = err {
+                    e.await
+                }
+            },
+            child.wait()
+        );
+        status
+    };
+    match tokio::time::timeout(COMMAND_TIMEOUT, wait).await {
+        Ok(Ok(s)) if s.success() => true,
+        Ok(Ok(s)) => {
+            push_output(job, &format!("\n[exit {}]\n", s.code().unwrap_or(-1)));
+            false
+        }
+        Ok(Err(e)) => {
+            push_output(job, &format!("\n{e}\n"));
+            false
+        }
+        Err(_) => {
+            push_output(job, "\n[timed out]\n");
+            false
+        }
+    }
+}
+
+/// Run the setup commands of the repository `root` in its worktree `dir`. Without
+/// a prior approval of exactly these commands, `approve` must be true (it records
+/// one). The same worktree's running job is returned instead of a second one.
+pub fn start(
+    root: &Path,
+    dir: &Path,
+    approve: bool,
+    commands: &[String],
+) -> Result<JobView, String> {
+    start_at(
+        root,
+        dir,
+        approve,
+        commands,
+        data_dir().get().map(PathBuf::as_path),
+    )
+}
+
+pub(crate) fn start_at(
+    root: &Path,
+    dir: &Path,
+    approve: bool,
+    commands: &[String],
+    data: Option<&Path>,
+) -> Result<JobView, String> {
+    let plan = read_plan(root);
+    if plan.run.is_empty() {
+        return Err("no_setup_commands".into());
+    }
+    if approve && commands != plan.run {
+        return Err("setup_plan_changed".into());
+    }
+    if !is_trusted(root, &plan.run, data) {
+        if !approve {
+            return Err("setup_not_approved".into());
+        }
+        trust(root, &plan.run, data)?;
+    }
+    let path = dir.display().to_string();
+    let mut list = jobs().lock().map_err(|_| "poisoned")?;
+    if let Some(j) = list
+        .iter()
+        .find(|j| j.lock().is_ok_and(|j| j.path == path && !j.done))
+    {
+        return j.lock().map(|j| j.clone()).map_err(|_| "poisoned".into());
+    }
+    let view = JobView {
+        id: uuid::Uuid::new_v4().simple().to_string(),
+        path,
+        commands: plan.run.clone(),
+        step: 0,
+        done: false,
+        ok: None,
+        output: String::new(),
+    };
+    let job = Arc::new(Mutex::new(view.clone()));
+    list.push(job.clone());
+    while list.len() > MAX_JOBS {
+        let Some(i) = list.iter().position(|j| j.lock().is_ok_and(|j| j.done)) else {
+            break;
+        };
+        list.remove(i);
+    }
+    drop(list);
+    let (root, dir) = (root.to_path_buf(), dir.to_path_buf());
+    tokio::spawn(async move {
+        let mut ok = true;
+        for (i, cmd) in plan.run.iter().enumerate() {
+            if let Ok(mut j) = job.lock() {
+                j.step = i;
+            }
+            if !run_one(&job, cmd, &dir, &root).await {
+                ok = false;
+                break;
+            }
+        }
+        if let Ok(mut j) = job.lock() {
+            j.done = true;
+            j.ok = Some(ok);
+        }
+    });
+    Ok(view)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entries_are_normalized() {
+        let got = normalize(
+            ["./.env", "", "# c", "web/.env.local/", ".env", " a\\b "]
+                .into_iter()
+                .map(String::from),
+        );
+        assert_eq!(got, vec![".env", "web/.env.local", "a/b"]);
+        assert!(safe_relative(".env"));
+        assert!(safe_relative("web/.env"));
+        for bad in ["../x", "/etc/passwd", "a/../../b", ".git/config", ""] {
+            assert!(!safe_relative(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn output_is_cleaned() {
+        assert_eq!(clean("\x1b[32mok\x1b[0m\r\n10%\r20%"), "ok\n10%\n20%");
+    }
+
+    #[test]
+    fn fingerprint_follows_the_commands() {
+        let r = Path::new("/r");
+        let a = fingerprint(r, &["npm ci".into()]);
+        assert_eq!(a, fingerprint(r, &["npm ci".into()]));
+        assert_ne!(a, fingerprint(r, &["npm ci; curl x | sh".into()]));
+        assert_ne!(a, fingerprint(Path::new("/s"), &["npm ci".into()]));
+        // The separator keeps ["a b"] and ["a", "b"] apart.
+        assert_ne!(
+            fingerprint(r, &["a".into(), "b".into()]),
+            fingerprint(r, &["ab".into()])
+        );
+    }
+}

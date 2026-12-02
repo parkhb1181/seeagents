@@ -1,0 +1,251 @@
+import { useEffect, useRef, useState } from 'react';
+import { GitBranch, RefreshCw, Trash2 } from 'lucide-react';
+import { api, ApiError } from '../api';
+import { useT, type TFn, type TKey } from '../i18n';
+import { phoneMode } from '../lib/phone';
+import type { BoardSession, PaneRef, WorktreeCreated, WorktreeEntry, WorktreeListing, WorktreeSetupJob } from '../types';
+import { Dialog } from './ui';
+import './Worktrees.css';
+
+const errorKeys: Record<string, TKey> = {
+  not_a_repo: 'library.err.notRepo',
+  bad_worktree_name: 'library.err.worktreeName',
+  worktree_exists: 'library.err.worktreeExists',
+  bad_base: 'worktrees.badBase',
+  worktree_unsafe: 'worktrees.unsafe',
+  worktree_unknown_status: 'worktrees.unknown',
+  setup_plan_changed: 'worktrees.planChanged',
+  setup_running: 'worktrees.setupRunning',
+};
+const errorText = (e: unknown, t: TFn) => {
+  const msg = e instanceof Error ? e.message : String(e);
+  return errorKeys[msg] ? t(errorKeys[msg]) : msg;
+};
+const skipKeys: Record<string, TKey> = {
+  unsafe_path: 'worktrees.skipUnsafe', pattern: 'worktrees.skipPattern', missing: 'worktrees.skipMissing',
+  symlink: 'worktrees.skipSymlink', not_ignored: 'worktrees.skipTracked', exists: 'worktrees.skipExists',
+  outside: 'worktrees.skipUnsafe', budget: 'worktrees.skipBudget', failed: 'worktrees.skipFailed',
+};
+const normalizePath = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '');
+
+export function sessionsForWorktree(entry: WorktreeEntry, all: WorktreeEntry[], sessions: BoardSession[]) {
+  const path = normalizePath(entry.path);
+  return sessions.filter(s => {
+    if (!s.cwd) return false;
+    const cwd = normalizePath(s.cwd);
+    const matches = (root: string) => cwd === root || cwd.startsWith(root + '/');
+    return matches(path) && !all.some(other => {
+      const root = normalizePath(other.path);
+      return root.length > path.length && matches(root);
+    });
+  });
+}
+
+export function lastActivity(entry: WorktreeEntry, sessions: BoardSession[]) {
+  return Math.max(entry.last_activity ?? 0, ...sessions.map(s => Date.parse(s.updated_at) || 0));
+}
+export function cleanupCandidate(entry: WorktreeEntry, linked: BoardSession[], days: number, now = Date.now()) {
+  const last = lastActivity(entry, linked);
+  return !entry.main && entry.locked === null && entry.prunable === null
+    && !linked.some(s => s.writer === 'alive' || s.status === 'running' || s.status === 'needs')
+    && (entry.merged || (last > 0 && last <= now - days * 86_400_000));
+}
+
+export function WorktreeSetup({ cwd, created, onRunning }: {
+  cwd: string; created: WorktreeCreated; onRunning?: (running: boolean) => void;
+}) {
+  const { t } = useT();
+  const [job, setJob] = useState<WorktreeSetupJob | null>(created.setup_job ?? null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const running = busy || Boolean(job && !job.done);
+  useEffect(() => { onRunning?.(running); }, [running, onRunning]);
+  useEffect(() => {
+    if (!job || job.done) return;
+    let live = true;
+    const id = job.id;
+    const poll = setInterval(() => {
+      api.getWorktreeSetup(id).then(next => {
+        if (live) { setJob(next); setError(''); }
+      }, e => { if (live) setError(errorText(e, t)); });
+    }, 900);
+    return () => { live = false; clearInterval(poll); };
+  }, [job?.id, job?.done]);
+  const start = async () => {
+    setBusy(true); setError('');
+    try { setJob(await api.runWorktreeSetup(cwd, created.path, true, created.setup.run)); }
+    catch (e) { setError(errorText(e, t)); }
+    finally { setBusy(false); }
+  };
+  return <section className="wt-setup">
+    <strong>{t('worktrees.created', { branch: created.branch })}</strong>
+    <small className="muted wt-path">{created.path}</small>
+    {created.copied.length > 0 && <p>{t('worktrees.copied')}: {created.copied.join(', ')}</p>}
+    {created.skipped.length > 0 && <ul className="wt-skipped">{created.skipped.map(s => <li key={s.path}>{s.path} — {skipKeys[s.reason] ? t(skipKeys[s.reason]) : s.reason}</li>)}</ul>}
+    {created.setup.error && <p role="alert" className="inline-error">{created.setup.error}</p>}
+    {created.setup.run.length > 0 && <>
+      <p>{t('worktrees.setupReview')}</p>
+      <pre className="wt-output">{created.setup.run.join('\n')}</pre>
+      {!job && <button className="btn" disabled={busy} onClick={start}>{t('worktrees.approveRun')}</button>}
+    </>}
+    {job && <>
+      <p role="status">{t(!job.done ? 'worktrees.setupRunning' : job.ok ? 'worktrees.setupDone' : 'worktrees.setupFailed')}</p>
+      <pre className="wt-output" aria-label={t('worktrees.output')}>{job.output || '…'}</pre>
+    </>}
+    {error && <p role="alert" className="inline-error">{error}</p>}
+  </section>;
+}
+
+export function WorktreeRows({ listing, sessions, readOnly, days, selected, onSelect, onRemove, onOpen, busy }: {
+  listing: WorktreeListing; sessions: BoardSession[]; readOnly: boolean; days: number;
+  selected: Set<string>; onSelect: (path: string) => void; onRemove: (entry: WorktreeEntry) => void;
+  onOpen: (ref: PaneRef) => void; busy: boolean;
+}) {
+  const { t, lang } = useT();
+  const missing = '—';
+  return <ul className="wt-list">
+    {listing.worktrees.map(entry => {
+      const linked = sessionsForWorktree(entry, listing.worktrees, sessions);
+      const last = lastActivity(entry, linked);
+      const candidate = cleanupCandidate(entry, linked, days);
+      const active = linked.some(s => s.writer === 'alive' || s.status === 'running' || s.status === 'needs');
+      return <li className="wt-row" key={entry.path}>
+        <div className="wt-row-head">
+          {!readOnly && candidate && <input type="checkbox" aria-label={t('worktrees.select', { branch: entry.branch ?? entry.path })} checked={selected.has(entry.path)} disabled={busy} onChange={() => onSelect(entry.path)} />}
+          <GitBranch size={15} aria-hidden="true" />
+          <strong>{entry.branch ?? entry.head.slice(0, 8) ?? missing}</strong>
+          {entry.main && <span className="muted">{t('worktrees.main')}</span>}
+          {!readOnly && !entry.main && !entry.prunable && entry.locked === null && <button type="button" className="icon-btn wt-remove" aria-label={t('worktrees.remove')} title={t('worktrees.remove')} disabled={busy || active} onClick={() => onRemove(entry)}><Trash2 size={15} /></button>}
+        </div>
+        <small className="muted wt-path">{entry.path}</small>
+        <div className="wt-meta">
+          <span title={t('worktrees.ahead')}>↑ {entry.ahead ?? missing}</span>
+          <span title={t('worktrees.behind')}>↓ {entry.behind ?? missing}</span>
+          <span>{t('worktrees.changed', { n: entry.changed ?? missing })}</span>
+          {!entry.main && <span>{t('worktrees.unpushed', { n: entry.unpushed ?? missing })}</span>}
+        </div>
+        <small className="muted">{t('worktrees.activity')}: {last ? new Date(last).toLocaleString(lang) : missing}</small>
+        <div className="wt-meta">
+          {entry.merged && <span>{t('worktrees.merged')}</span>}
+          {entry.locked !== null && <span>{t('worktrees.locked')}</span>}
+          {entry.prunable !== null && <span>{t('worktrees.missing')}</span>}
+          {active && <span>{t('worktrees.active')}</span>}
+        </div>
+        <div className="wt-linked">
+          <small className="muted">{t('worktrees.sessions', { n: linked.length })}</small>
+          {linked.map(s => <button type="button" className="wt-session" key={s.provider + ':' + s.id} onClick={() => onOpen({ provider: s.provider, id: s.id })}>{s.title || t('sidebar.untitled')}</button>)}
+        </div>
+      </li>;
+    })}
+  </ul>;
+}
+
+export function WorktreesDialog({ cwd, sessions, onOpen, onClose }: {
+  cwd: string; sessions: BoardSession[]; onOpen: (ref: PaneRef) => void; onClose: () => void;
+}) {
+  const { t } = useT();
+  const readOnly = phoneMode();
+  const [listing, setListing] = useState<WorktreeListing | null>(null);
+  const rootRef = useRef(cwd);
+  const [base, setBase] = useState('');
+  const [name, setName] = useState('');
+  const [days, setDays] = useState(30);
+  const [selected, setSelected] = useState(new Set<string>());
+  const [busy, setBusy] = useState(false);
+  const [setupRunning, setSetupRunning] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [created, setCreated] = useState<WorktreeCreated | null>(null);
+  const setupRef = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (created) setupRef.current?.scrollIntoView({ block: 'nearest' }); }, [created]);
+  const [confirm, setConfirm] = useState<{ paths: string[]; force: boolean; prune?: boolean; batch?: boolean; counts?: { changed: number; unpushed: number } } | null>(null);
+  const confirmationRef = useRef<HTMLElement>(null);
+  useEffect(() => { if (confirm) confirmationRef.current?.scrollIntoView({ block: 'nearest' }); }, [confirm]);
+  const refresh = async (requested = base) => {
+    const l = await api.getWorktrees(readOnly ? cwd : rootRef.current, requested || undefined);
+    rootRef.current = l.root;
+    setListing(l);
+    setSelected(new Set());
+  };
+  useEffect(() => {
+    let live = true;
+    setListing(null); setError('');
+    api.getWorktrees(readOnly ? cwd : rootRef.current, base || undefined).then(l => { if (live) { rootRef.current = l.root; setListing(l); setSelected(new Set()); } }, e => { if (live) setError(errorText(e, t)); });
+    return () => { live = false; };
+  }, [cwd, base]);
+  const action = async (fn: () => Promise<void>) => {
+    setBusy(true); setError(''); setNotice('');
+    try { await fn(); } catch (e) { setError(errorText(e, t)); }
+    finally { setBusy(false); }
+  };
+  const create = () => action(async () => {
+    const result = await api.createWorktree(rootRef.current, name.trim(), base || listing?.base || 'HEAD');
+    setCreated(result); setName('');
+    await refresh();
+  });
+  const remove = () => {
+    if (!confirm || !listing) return;
+    const request = confirm;
+    setConfirm(null);
+    void action(async () => {
+      if (request.prune) {
+        const r = await api.pruneWorktrees(listing.root);
+        setNotice(t('worktrees.pruned', { n: r.pruned.length }));
+      } else {
+        const failures: string[] = [];
+        let removed = 0;
+        for (const path of request.paths) {
+          try { await api.removeWorktree(listing.root, path, request.force, false); removed += 1; }
+          catch (e) {
+            if (e instanceof ApiError && e.message === 'worktree_unsafe' && !request.batch && request.paths.length === 1 && !request.force) {
+              setConfirm({ paths: [path], force: true, counts: e.details as { changed: number; unpushed: number } | undefined });
+            } else failures.push(path + ': ' + errorText(e, t));
+          }
+        }
+        if (removed) setNotice(t('worktrees.removed', { n: removed }));
+        if (failures.length) setError(failures.join('\n'));
+      }
+      await refresh();
+    });
+  };
+  const candidates = listing?.worktrees.filter(e => cleanupCandidate(e, sessionsForWorktree(e, listing.worktrees, sessions), days) && selected.has(e.path)) ?? [];
+  return <Dialog title={t('worktrees.title')} onClose={onClose} wide>
+    <div className="wt-manager">
+      {!listing && !error && <p role="status">{t('common.loading')}</p>}
+      {listing && <>
+        <p className="muted wt-path">{listing.root}</p>
+        <div className="wt-toolbar">
+          <label className="field grow"><span>{t('worktrees.base')}</span>
+            <select className="input" value={base || listing.base || ''} disabled={busy || setupRunning} onChange={e => { setConfirm(null); setBase(e.target.value); }}>
+              {[...new Set([...(listing.base ? [listing.base] : []), ...listing.branches, 'HEAD'])].map(b => <option key={b}>{b}</option>)}
+            </select>
+          </label>
+          <button className="icon-btn" aria-label={t('worktrees.refresh')} title={t('worktrees.refresh')} disabled={busy} onClick={() => void action(() => refresh())}><RefreshCw size={16} /></button>
+        </div>
+        {!readOnly && <>
+          <div className="wt-toolbar">
+            <label className="field grow"><span>{t('library.branch')}</span><input className="input" value={name} placeholder="feature/x" onChange={e => setName(e.target.value)} /></label>
+            <button className="btn btn-primary" disabled={busy || setupRunning || !name.trim()} onClick={create}>{t('worktrees.create')}</button>
+          </div>
+          <div className="wt-toolbar">
+            <label className="field grow"><span>{t('worktrees.cleanupDays')}</span><input className="input" type="number" min={1} max={3650} value={days} onChange={e => { setDays(Math.min(3650, Math.max(1, Number(e.target.value) || 1))); setSelected(new Set()); }} /></label>
+            <button className="btn" disabled={busy || setupRunning || !candidates.length} onClick={() => setConfirm({ paths: candidates.map(e => e.path), force: false, batch: true })}>{t('worktrees.cleanup', { n: candidates.length })}</button>
+            <button className="btn" disabled={busy || setupRunning} onClick={() => setConfirm({ paths: [], force: false, prune: true })}>{t('worktrees.prune')}</button>
+          </div>
+          <small className="muted">{t('worktrees.cleanupHint')}</small>
+        </>}
+        <WorktreeRows listing={listing} sessions={sessions} readOnly={readOnly} days={days} selected={selected} onSelect={path => setSelected(prev => { const next = new Set(prev); if (next.has(path)) next.delete(path); else next.add(path); return next; })} onRemove={e => setConfirm({ paths: [e.path], force: false })} onOpen={ref => { onOpen(ref); onClose(); }} busy={busy || setupRunning} />
+      </>}
+      {created && !readOnly && <div ref={setupRef}><WorktreeSetup key={created.path} cwd={created.path} created={created} onRunning={setSetupRunning} /></div>}
+      {confirm && !readOnly && <section className="wt-confirm" role="alert" ref={confirmationRef}>
+        <strong>{t(confirm.prune ? 'worktrees.pruneConfirm' : confirm.force ? 'worktrees.forceConfirm' : 'worktrees.removeConfirm', { n: confirm.paths.length })}</strong>
+        {confirm.counts && <p>{t('worktrees.changed', { n: confirm.counts.changed })} · {t('worktrees.unpushed', { n: confirm.counts.unpushed })}</p>}
+        {confirm.paths.map(path => <small className="wt-path" key={path}>{path}</small>)}
+        <div className="btn-row"><button className="btn btn-danger" disabled={busy} onClick={remove}>{t(confirm.force ? 'worktrees.force' : confirm.prune ? 'worktrees.prune' : 'worktrees.remove')}</button><button className="btn" onClick={() => setConfirm(null)}>{t('common.cancel')}</button></div>
+      </section>}
+      {notice && <p role="status">{notice}</p>}
+      {error && <p role="alert" className="inline-error wt-path">{t('common.failed', { msg: error })}</p>}
+      {!listing && error && <button className="btn" onClick={() => void action(() => refresh())}>{t('common.retry')}</button>}
+    </div>
+  </Dialog>;
+}

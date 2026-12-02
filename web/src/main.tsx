@@ -3,6 +3,9 @@ import { createRoot } from 'react-dom/client';
 import './index.css';
 import App from './App';
 import { bootstrapAuth } from './lib/auth';
+import { selectNotificationHost } from './lib/phone';
+
+selectNotificationHost();
 
 void bootstrapAuth().finally(() => {
   createRoot(document.getElementById('root')!).render(

@@ -141,6 +141,9 @@
     "failed": "{n} failed"
   },
   "composer": {
+    "voiceStart": "Start dictation",
+    "voiceStop": "Stop dictation",
+    "voiceFailed": "Speech recognition unavailable or denied.",
     "label": "Message to {title}",
     "phQueue": "Enter: add to queue",
     "phIdle": "Message · / for commands",
@@ -446,6 +449,9 @@
     "weeklyOnly": "No 5-hour limit on this plan · weekly left"
   },
   "phone": {
+    "pushQuietHours": "Respect quiet hours for phone and external notifications",
+    "mutedProjects": "Muted projects",
+    "mutedProjectsDesc": "Project folder names, separated by commas. Notices remain in history.",
     "title": "Phone",
     "desc": "See agents, send messages, stop runs and answer permission prompts from your phone",
     "note": "Off by default. Only a phone that scanned a QR shown on this computer can connect, and what travels between them is encrypted so only that phone and this computer can read it. Shell commands, Trash and settings changes are not available from the phone. Turning this off stops listening; paired phones are kept until you remove them.",
@@ -494,6 +500,7 @@
     }
   },
   "phoneApp": {
+    "host": "Computer",
     "pairing": "Connecting this phone",
     "pairingBody": "Talking to your computer. One moment.",
     "pairFailed": "Could not connect",
@@ -505,8 +512,8 @@
     "forget": "Connect again",
     "pushOffer": "Turn on notifications to hear when an agent needs you.",
     "pushOn": "Turn on",
-    "replaceTitle": "Connect to another computer?",
-    "replaceBody": "This phone is already connected to a computer. Cancel unless you scanned this QR yourself.",
+    "replaceTitle": "Add this computer?",
+    "replaceBody": "The existing connection is kept. Cancel unless you scanned this QR yourself.",
     "replaceOk": "Connect",
     "installApp": "The Android app is handier. Once installed it opens with this connection.",
     "installAction": "Install app (APK)"

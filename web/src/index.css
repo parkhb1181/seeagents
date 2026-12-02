@@ -5277,3 +5277,14 @@ body.is-tray {
 }
 
 
+
+.phone-hosts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.phone-hosts select {
+  flex: 1;
+  min-width: 0;
+  max-width: 100%;
+}

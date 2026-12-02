@@ -26,7 +26,7 @@ Plaintext is UTF-8 JSON.
 
 - Request: `{ "ts": <unix ms>, "rid": "<random>", "method": "GET|POST", "path": "/api/...", "body": <json|null> }`
 - Response: `{ "rid": "<same>", "status": <http status>, "body": <json|null> }`
-- Event: `{ "ts": <unix ms>, "type": "board" | "notice", ... }`
+- Event: `{ "ts": <unix ms>, "type": "board" | "notice" | "live", ... }`
 
 The desktop rejects a request whose `ts` is more than 120 s away from its clock, or whose
 `rid` it has seen in the last 10 minutes (replay).
@@ -41,7 +41,7 @@ The QR holds `<origin>/m/#p=<pair_secret>&d=<desktop_id>[&r=<relay origin>]`.
    (LAN: `POST /m/api/pair`; relay: `POST /v1/pair/<desktop_id>`).
 3. Desktop checks `proof` (single use, 5 minutes, 5 wrong tries), creates `device_id` and
    `device_key`, and answers `{ "device_id": ..., "box": { "n", "c" } }` where `box` is
-   `secretbox({ "device_key": "<base64url>" }, key = wrap)`.
+   `secretbox({ "device_key": "<base64url>", "desktop_name": "<name>" }, key = wrap)`.
 
 Someone who sees the pairing traffic sees a one-time proof and a box they cannot open:
 `pair_secret` only travels optically, in the QR.
@@ -82,7 +82,7 @@ connection replaces the old one. Text frames, JSON:
 | relay → desktop | `{ "type": "pair", "rid": "…", "proof": "…", "name": "…" }` |
 | desktop → relay | `{ "type": "pair_reply", "rid": "…", "status": 200, "body": {…} }` |
 | desktop → relay | `{ "type": "event", "device": "<device_id>", "env": {…} }` |
-| desktop → relay | `{ "type": "push", "device": "<device_id>" }` |
+| desktop → relay | `{ "type": "push", "device": "<device_id>", "env": {…} }` |
 | desktop → relay | `{ "type": "devices", "devices": [{ "id": "<device_id>", "auth": "<64 hex>" }, …] }` |
 | both | `{ "type": "ping" }` / `{ "type": "pong" }` |
 
@@ -113,8 +113,8 @@ per-device limit, SSE slot or push-subscription write: a device not listed for t
 - `GET  /v1/vapid` → `{ "public_key": "<base64url>" }`
 - `POST /v1/push/<desktop_id>` `{ "device", "subscription": <PushSubscription JSON> }` → `204`; stores
   one subscription per (desktop, device), replacing an older one; a desktop `push` frame sends a
-  Web Push with **no payload** (TTL 600, urgency high) to it (the phone's service worker shows
-  "SeeAgents: something needs you"). `404` if the device is not listed, `413` if the subscription
+  Web Push with the sealed envelope (TTL 600, urgency high) to it; a missing or oversized
+  envelope falls back to a generic notice. `404` if the device is not listed, `413` if the subscription
   JSON is over 4 KiB, `400` unless the endpoint is `https` on port 443 at `fcm.googleapis.com`,
   `*.push.apple.com`, `web.push.apple.com`, `updates.push.services.mozilla.com`,
   `*.notify.windows.com` or `*.wns.windows.com`. A 404/410 from the push service drops it.
@@ -146,11 +146,53 @@ last-seen time (registrations not seen for 90 days are forgotten), and one push 
 `GET`: `/api/health`, `/api/meta`, `/api/board`, `/api/dashboard`, `/api/settings`, `/api/models`,
 `/api/history`, `/api/commands`, `/api/approvals`, `/api/sessions/{provider}/{id}/events`,
 `/api/sessions/{provider}/{id}/subagents/{agent}`, `/api/permission-modes`,
-`/api/sessions/{provider}/{id}/permission-mode`.
+`/api/sessions/{provider}/{id}/permission-mode`, `/api/sessions/{provider}/{id}/live`.
 
 `POST`: `/api/sessions/send` (no `cwd` from the phone: the desktop uses the board's),
 `/api/sessions/stop`, `/api/approvals/{id}`, `/api/sessions/{provider}/{id}/permission-mode`
-(a session on the board only).
+(a session on the board only), `/api/phone/approve` (single-use ticket only).
 
 Never: shell commands, Trash, new sessions, settings changes, accounts, OAuth, updates, quit,
 windows, phone management.
+
+## Phone live replies, notification rules and multiple computers
+
+A paired phone starts or renews a live watch using the normal sealed RPC
+`GET /api/sessions/{provider}/{id}/live` (Claude, Codex or Antigravity; session
+must be on the board). The immediate reply is `{"ok":true,"ttl":45}`; live
+snapshots follow over the existing encrypted SSE event channel as
+`{"type":"live","data":{"provider":"...","id":"...","snap":{...}},"ts":...}`.
+The snapshot uses desktop live-feed redaction, including holding back an
+unfinished word when masking is enabled. Long reply text is capped at 96 KiB
+(`data.cut=true`); the transcript remains the source for the full reply.
+Only the requesting device receives these frames. One watch per device is
+renewed every 15 seconds while its pane is focused and visible, replaced on
+session switch, or expires after 45 seconds (`?stop=1` also stops it).
+
+Phone and external notifications apply the existing kind/away rules plus
+`phoneNotify.quietHours` (default true; desktop local quiet hours) and
+`phoneNotify.mutedProjects` (case-insensitive project folder names, default
+empty). Muting suppresses pushes and external delivery, not notice history.
+
+A relay push includes a sealed notice envelope. A single approval for an
+explicitly recognized short Claude read-only tool can carry
+`approval: {"id":"...","ticket":"..."}` inside the sealed notice. All shell
+commands, edits, unknown tools, questions and grouped notices require opening
+the application. The service worker can send a normal encrypted
+`POST /api/phone/approve` with `{id, ticket, decision: "allow"|"deny"}`.
+The ticket is random, single-use, bound to the phone and approval, and expires
+after five minutes. The normal request timestamp, replay and allow-list
+checks still apply; the existing approval handler consumes the pending request.
+An unsuccessful or expired action opens the app instead. Notification action
+support depends on the browser and OS.
+
+A pairing response additionally includes an optional encrypted `desktop_name`.
+The phone migrates its old single credential to a host list; scanning another
+QR adds or replaces only that computer, and the top selector switches using
+stored credentials. Each host has its own device ID and key, and the service
+worker selects the matching key for each push and replies to that host, not
+the currently displayed host. Multiple computers must use the same relay origin
+(browser storage is origin-scoped; separate LAN origins remain separate).
+Dictation uses the browser's Speech Recognition API when available; no
+SeeAgents transcription endpoint or API key is used. The browser may use
+its own speech recognition service.

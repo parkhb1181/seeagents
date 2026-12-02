@@ -141,6 +141,9 @@
     "failed": "失败 {n}"
   },
   "composer": {
+    "voiceStart": "开始语音输入",
+    "voiceStop": "停止语音输入",
+    "voiceFailed": "语音识别不可用或权限被拒绝。",
     "label": "{title} 输入",
     "phQueue": "Enter：加入队列",
     "phIdle": "输入消息 · / 命令",
@@ -446,6 +449,9 @@
     "weeklyOnly": "此套餐无 5 小时限额 · 显示每周剩余"
   },
   "phone": {
+    "pushQuietHours": "手机和外部通知遵守免打扰时段",
+    "mutedProjects": "静音项目",
+    "mutedProjectsDesc": "项目文件夹名称，以逗号分隔。通知仍保留在历史记录中。",
     "title": "手机",
     "desc": "在手机上查看智能体、发送消息、停止运行并答复权限请求",
     "note": "默认关闭。只有扫描了本机二维码的手机才能连接，往来内容经过加密，只有该手机和本机能读取。手机上不能执行 shell 命令、移到废纸篓或更改设置。关闭后停止监听，已配对的手机会保留到你删除为止。",
@@ -494,6 +500,7 @@
     }
   },
   "phoneApp": {
+    "host": "电脑",
     "pairing": "正在连接这部手机",
     "pairingBody": "正在与电脑通信，请稍候。",
     "pairFailed": "无法连接",
@@ -505,8 +512,8 @@
     "forget": "重新连接",
     "pushOffer": "开启通知后，智能体等待你时会通知到手机。",
     "pushOn": "开启通知",
-    "replaceTitle": "连接到另一台电脑？",
-    "replaceBody": "这部手机已经连接了一台电脑。如果不是你自己扫描的二维码，请取消。",
+    "replaceTitle": "添加这台电脑？",
+    "replaceBody": "保留现有连接。如果不是您亲自扫描的二维码，请取消。",
     "replaceOk": "连接",
     "installApp": "使用 Android 应用更方便。安装后会以当前连接打开。",
     "installAction": "安装应用 (APK)"

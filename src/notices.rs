@@ -40,6 +40,9 @@ pub struct Notice {
     pub project: Option<String>,
     /// The session's title, or what the prompt asks (short).
     pub title: String,
+    /// For an approval: the id of the waiting request (to answer it from a push).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
 }
 
 #[derive(Default)]
@@ -56,6 +59,17 @@ fn log() -> &'static Mutex<Log> {
 
 /// Record a notice; returns it with its sequence number.
 pub fn record(kind: Kind, key: Option<String>, project: Option<String>, title: &str) -> Notice {
+    record_with(kind, key, project, title, None)
+}
+
+/// [`record`] with the id of the approval it is about.
+fn record_with(
+    kind: Kind,
+    key: Option<String>,
+    project: Option<String>,
+    title: &str,
+    approval: Option<String>,
+) -> Notice {
     let mut l = log().lock().unwrap_or_else(|e| e.into_inner());
     l.seq += 1;
     let n = Notice {
@@ -65,6 +79,7 @@ pub fn record(kind: Kind, key: Option<String>, project: Option<String>, title: &
         key,
         project: project.map(|p| p.chars().take(60).collect()),
         title: crate::board::redact::summary(title, 120),
+        approval,
     };
     l.list.push_back(n.clone());
     while l.list.len() > KEEP {
@@ -90,6 +105,44 @@ pub fn wanted(kind: Kind, prefs: &crate::settings::PhoneNotify) -> bool {
         Kind::Failed => prefs.failed,
         Kind::Done => prefs.done,
     }
+}
+
+/// Whether this notice may reach the phone or ntfy / webhook: a kind the user wants,
+/// from a project that is not muted.
+pub fn push_allowed(n: &Notice, prefs: &crate::settings::PhoneNotify) -> bool {
+    wanted(n.kind, prefs)
+        && !n.project.as_deref().is_some_and(|p| {
+            prefs.muted_projects.iter().any(|m| {
+                m.trim().chars().take(60).collect::<String>().to_lowercase()
+                    == p.trim().to_lowercase()
+            })
+        })
+}
+
+/// When an approval and a generic Needs notice describe the same session,
+/// push the more informative approval instead. Both stay in notice history.
+pub fn phone_candidates<'a>(
+    fresh: &'a [Notice],
+    prefs: &crate::settings::PhoneNotify,
+) -> Vec<&'a Notice> {
+    let wanted: Vec<_> = fresh.iter().filter(|n| push_allowed(n, prefs)).collect();
+    wanted
+        .iter()
+        .copied()
+        .filter(|n| {
+            n.kind != Kind::Needs
+                || !wanted
+                    .iter()
+                    .any(|a| a.kind == Kind::Approval && a.key.is_some() && a.key == n.key)
+        })
+        .collect()
+}
+
+/// Inside the quiet hours, when the phone keeps them (local time).
+pub fn quiet_now(s: &crate::settings::Settings) -> bool {
+    use chrono::Timelike;
+    let now = chrono::Local::now();
+    s.phone_notify.quiet_hours && s.in_quiet_hours(now.hour() * 60 + now.minute())
 }
 
 /// `false` when `dedupe` pushed within [`COOLDOWN`]; otherwise remembers it.
@@ -184,11 +237,12 @@ pub fn ensure_watcher() {
                         .and_then(|q| q.first())
                         .map(|q| q.question.clone())
                         .unwrap_or_else(|| format!("{}: {}", a.tool, a.detail));
-                    fresh.push(record(
+                    fresh.push(record_with(
                         Kind::Approval,
                         Some(format!("{}:{}", a.provider, a.session_id)),
                         a.project.clone(),
                         &what,
+                        Some(a.id.clone()),
                     ));
                 }
             }
@@ -219,9 +273,9 @@ async fn send_external(fresh: &[Notice]) {
     }
     let wanted: Vec<&Notice> = fresh
         .iter()
-        .filter(|n| wanted(n.kind, &s.phone_notify))
+        .filter(|n| push_allowed(n, &s.phone_notify))
         .collect();
-    if wanted.is_empty() || !(s.phone_notify.when_active || user_away().await) {
+    if wanted.is_empty() || quiet_now(&s) || !(s.phone_notify.when_active || user_away().await) {
         return;
     }
     let Ok(url) = url::Url::parse(ext.url.trim()) else {
@@ -276,8 +330,16 @@ async fn send_external(fresh: &[Notice]) {
             .header("Tags", "robot")
             .body(body)
     } else {
+        let notices: Vec<_> = wanted
+            .iter()
+            .map(|n| {
+                let mut n = (*n).clone();
+                n.approval = None;
+                n
+            })
+            .collect();
         http.post(url)
-            .json(&serde_json::json!({ "source": "seeagents", "notices": wanted }))
+            .json(&serde_json::json!({ "source": "seeagents", "notices": notices }))
     };
     match req.send().await {
         Ok(r) if r.status().is_success() => {
@@ -352,5 +414,70 @@ mod tests {
             !wanted(Kind::Done, &prefs),
             "finished sessions are off by default"
         );
+    }
+
+    #[test]
+    fn muted_projects_never_push() {
+        let prefs = crate::settings::PhoneNotify {
+            muted_projects: vec!["Side-Project".into()],
+            ..Default::default()
+        };
+        let n = |project: Option<&str>| Notice {
+            seq: 1,
+            at: Utc::now(),
+            kind: Kind::Needs,
+            key: None,
+            project: project.map(str::to_owned),
+            title: String::new(),
+            approval: None,
+        };
+        assert!(!push_allowed(&n(Some("side-project")), &prefs));
+        assert!(push_allowed(&n(Some("main-app")), &prefs));
+        assert!(push_allowed(&n(None), &prefs));
+    }
+
+    #[test]
+    fn approval_push_takes_priority_over_generic_needs_for_same_session() {
+        let notice = |kind, key: &str| Notice {
+            seq: 1,
+            at: Utc::now(),
+            kind,
+            key: Some(key.into()),
+            project: None,
+            title: String::new(),
+            approval: None,
+        };
+        let fresh = [
+            notice(Kind::Needs, "same"),
+            notice(Kind::Approval, "same"),
+            notice(Kind::Needs, "other"),
+        ];
+        let prefs = crate::settings::PhoneNotify::default();
+        assert_eq!(
+            phone_candidates(&fresh, &prefs)
+                .iter()
+                .map(|n| n.kind)
+                .collect::<Vec<_>>(),
+            [Kind::Approval, Kind::Needs]
+        );
+        let prefs = crate::settings::PhoneNotify {
+            approvals: false,
+            ..prefs
+        };
+        assert_eq!(phone_candidates(&fresh, &prefs).len(), 2);
+    }
+
+    #[test]
+    fn quiet_hours_hold_phone_pushes_only_when_kept() {
+        let mut s = crate::settings::Settings::default();
+        s.notifications.quiet_hours.enabled = true;
+        s.notifications.quiet_hours.start = "00:00".into();
+        s.notifications.quiet_hours.end = "23:59".into();
+        use chrono::Timelike;
+        let now = chrono::Local::now();
+        let inside = now.hour() * 60 + now.minute() < 23 * 60 + 59;
+        assert_eq!(quiet_now(&s), inside);
+        s.phone_notify.quiet_hours = false;
+        assert!(!quiet_now(&s));
     }
 }

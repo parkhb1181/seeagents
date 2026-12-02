@@ -457,7 +457,7 @@ fn is_absolute_or_home(path: &str) -> bool {
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/');
     drive
-        || path.starts_with('~')
+        || home_suffix(path).is_some()
         || path.starts_with('/')
         || path.starts_with("\\\\")
         || std::path::Path::new(path).is_absolute()
@@ -490,13 +490,18 @@ fn parse_hhmm(value: &str) -> Option<u32> {
     (h < 24 && m < 60).then_some(h * 60 + m)
 }
 
+fn home_suffix(raw: &str) -> Option<&str> {
+    if raw == "~" {
+        Some("")
+    } else {
+        raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+    }
+}
+
 /// `~` and `~/x` expanded against the home directory.
 pub fn expand_home(raw: &str) -> PathBuf {
     let raw = raw.trim();
-    if raw == "~" {
-        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(raw));
-    }
-    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+    if let Some(rest) = home_suffix(raw)
         && let Some(home) = dirs::home_dir()
     {
         return home.join(rest);
@@ -1040,6 +1045,14 @@ pub fn set_current(settings: Settings) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_expandable_home_prefixes_are_valid() {
+        for path in ["~", "~/bin", "~\\bin"] {
+            assert!(super::valid_path("cli", path).is_ok());
+        }
+        assert!(super::valid_path("cli", "~name/bin").is_err());
+    }
+
     use super::*;
     use serde_json::json;
 

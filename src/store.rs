@@ -11,6 +11,45 @@ pub struct Store {
     load_error: Option<String>,
 }
 
+fn legacy_local_login(old: &AccountRecord, new: &AccountRecord) -> bool {
+    use crate::models::{AccountSource, ProviderKind};
+    if old.source != AccountSource::LocalAuto
+        || new.source != old.source
+        || old.provider != new.provider
+    {
+        return false;
+    }
+    match new.provider {
+        ProviderKind::Claude
+            if old.id.starts_with("claude-local-")
+                && !old.id.starts_with("claude-local-account-")
+                && new.id.starts_with("claude-local-account-") =>
+        {
+            old.credentials
+                .as_ref()
+                .and_then(|c| c.external_account_id.as_deref())
+                .zip(
+                    new.credentials
+                        .as_ref()
+                        .and_then(|c| c.external_account_id.as_deref()),
+                )
+                .is_some_and(|(a, b)| !a.is_empty() && a == b)
+        }
+        ProviderKind::Antigravity
+            if old.id.starts_with("antigravity-local-")
+                && new.id.starts_with("antigravity-rpc-") =>
+        {
+            old.email
+                .as_deref()
+                .zip(new.email.as_deref())
+                .is_some_and(|(a, b)| {
+                    !a.trim().is_empty() && a.trim().eq_ignore_ascii_case(b.trim())
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Only the fields supplied in a notifications PATCH are changed.
 #[derive(serde::Deserialize)]
 pub struct NotificationPatch {
@@ -248,11 +287,41 @@ impl Store {
         self.data.read().await.clone()
     }
 
-    pub async fn upsert_account(&self, account: AccountRecord) -> Result<AccountRecord, String> {
+    pub async fn upsert_account(
+        &self,
+        mut account: AccountRecord,
+    ) -> Result<AccountRecord, String> {
         let guard = self.data.clone().write_owned().await;
         let mut staged = guard.clone();
         if let Some(existing) = staged.accounts.iter_mut().find(|a| a.id == account.id) {
+            // Discovery syncs a fresh record, so its parser has no cached quota to retain.
+            if account.provider == crate::models::ProviderKind::Codex
+                && account.source == crate::models::AccountSource::LocalAuto
+                && account.last_error.is_some()
+            {
+                account.windows.clone_from(&existing.windows);
+                account.extra_credits_balance = existing.extra_credits_balance;
+            }
             *existing = account.clone();
+        } else if let Some(previous) = staged
+            .accounts
+            .iter_mut()
+            .find(|old| legacy_local_login(old, &account))
+        {
+            // Retain the legacy id: profiles and existing sessions reference it.
+            account.id = previous.id.clone();
+            account.enabled = previous.enabled;
+            account.billing = previous.billing.clone();
+            account.manual_banked_resets = previous.manual_banked_resets.clone();
+            if !previous.label.is_empty()
+                && !crate::providers::is_placeholder_label(&previous.label)
+            {
+                account.label = previous.label.clone();
+            }
+            if previous.native_app_note.is_some() {
+                account.native_app_note = previous.native_app_note.clone();
+            }
+            *previous = account.clone();
         } else {
             staged.accounts.push(account.clone());
         }
@@ -363,6 +432,38 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("seeagents-store-{tag}-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[tokio::test]
+    async fn rediscovery_preserves_only_a_verified_legacy_login() {
+        let dir = temp_dir("account-identity");
+        let store = Store::load_from(&dir);
+        let make = |id: &str, uuid: &str, label: &str| {
+            serde_json::from_value(json!({
+                "id": id, "provider": "claude", "source": "local_auto", "label": label, "enabled": true,
+                "credentials": {"external_account_id":uuid}
+            }))
+            .unwrap()
+        };
+        store
+            .upsert_account(make("claude-local-default", "a", "Custom A"))
+            .await
+            .unwrap();
+        let separate = store
+            .upsert_account(make("claude-local-account-b", "b", "B"))
+            .await
+            .unwrap();
+        assert_eq!(separate.label, "B");
+        let same = store
+            .upsert_account(make("claude-local-account-a", "a", "A"))
+            .await
+            .unwrap();
+        assert_eq!(
+            (same.id.as_str(), same.label.as_str()),
+            ("claude-local-default", "Custom A")
+        );
+        assert_eq!(store.snapshot().await.accounts.len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

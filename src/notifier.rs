@@ -5,11 +5,31 @@ use std::collections::HashMap;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
+#[derive(Default)]
+struct Recovery {
+    previous: Option<f64>,
+    pending: Option<f64>,
+}
+
+impl Recovery {
+    fn observe(&mut self, current: Option<f64>) {
+        if let Some(current) = current
+            && self
+                .previous
+                .replace(current)
+                .is_some_and(|old| old <= 15.0)
+            && current >= 95.0
+        {
+            self.pending = Some(current);
+        }
+    }
+}
+
 pub struct Notifier {
     /// Next attempt for each alert (short for in-flight/failed delivery, full cooldown on success).
     retry_at: Mutex<HashMap<String, DateTime<Utc>>>,
     /// Track previous session % per account to detect 5h recovery
-    prev_session: Mutex<HashMap<String, f64>>,
+    prev_session: Mutex<HashMap<String, Recovery>>,
 }
 
 impl Notifier {
@@ -91,28 +111,32 @@ impl Notifier {
                         w.window_seconds == Some(18000) || w.label.to_lowercase().contains("5h")
                     })
                     .and_then(|w| w.remaining_percent);
-                if let Some(curr) = session_rem {
-                    let mut prev_map = self.prev_session.lock().await;
-                    let prev = prev_map.insert(acc.id.clone(), curr);
-                    drop(prev_map);
-                    if let Some(p) = prev
-                        && p <= 15.0
-                        && curr >= 95.0
-                    {
-                        let key = format!("recovery-{}", acc.id);
-                        self.send_if_due(
+                let pending = {
+                    let mut sessions = self.prev_session.lock().await;
+                    let recovery = sessions.entry(acc.id.clone()).or_default();
+                    recovery.observe(session_rem);
+                    recovery.pending
+                };
+                if let Some(curr) = pending {
+                    let key = format!("recovery-{}", acc.id);
+                    if self
+                        .send_if_due(
                             &key,
                             now,
                             3,
                             send_desktop_notification(
                                 &format!("5h Quota Recovered · {}", acc.label),
                                 &format!(
-                                    "{} session window is back to {:.0}%.",
+                                    "{} session window recovered to {:.0}%.",
                                     acc.provider_name, curr
                                 ),
                             ),
                         )
-                        .await;
+                        .await
+                        && let Some(recovery) = self.prev_session.lock().await.get_mut(&acc.id)
+                        && recovery.pending == pending
+                    {
+                        recovery.pending = None;
                     }
                 }
             }
@@ -172,11 +196,11 @@ impl Notifier {
         now: DateTime<Utc>,
         cooldown_hours: i64,
         send: impl Future<Output = Result<(), String>>,
-    ) {
+    ) -> bool {
         {
             let mut retry_at = self.retry_at.lock().await;
             if retry_at.get(key).is_some_and(|until| *until > now) {
-                return;
+                return false;
             }
             // Delivery has a 10-second timeout. Reserve this attempt so concurrent
             // evaluations cannot both send it; a failed/cancelled attempt can retry.
@@ -187,6 +211,9 @@ impl Notifier {
                 key.to_owned(),
                 now + chrono::Duration::hours(cooldown_hours),
             );
+            true
+        } else {
+            false
         }
     }
 }
@@ -575,6 +602,15 @@ mod tests {
         a.iter()
             .map(|x| x.key.rsplit(':').next().unwrap().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn pending_recovery_survives_following_readings() {
+        let mut recovery = Recovery::default();
+        for reading in [10.0, 100.0, 90.0] {
+            recovery.observe(Some(reading));
+        }
+        assert_eq!(recovery.pending, Some(100.0));
     }
 
     #[tokio::test]

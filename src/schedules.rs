@@ -322,7 +322,7 @@ pub fn update(id: &str, input: ScheduleInput) -> Result<ScheduleView, String> {
         s.model = input.model.filter(|m| !m.trim().is_empty());
         s.effort = input.effort.filter(|e| !e.trim().is_empty());
         s.when = input.when;
-        s.enabled = input.enabled;
+        apply_enabled(s, input.enabled);
         s.resume = input.resume;
         if timing_changed {
             // A new timing counts from now: editing must not fire it immediately.
@@ -333,17 +333,21 @@ pub fn update(id: &str, input: ScheduleInput) -> Result<ScheduleView, String> {
     })
 }
 
+fn apply_enabled(s: &mut Schedule, enabled: bool) {
+    if enabled && !s.enabled {
+        // Turning it back on does not catch up on runs missed while it was off.
+        s.created_at = Utc::now();
+        if !matches!(s.when, When::Once { .. }) {
+            s.last_run = None;
+        }
+    }
+    s.enabled = enabled;
+}
+
 pub fn set_enabled(id: &str, enabled: bool) -> Result<ScheduleView, String> {
     with(|list| {
         let s = list.iter_mut().find(|s| s.id == id).ok_or("not_found")?;
-        if enabled && !s.enabled {
-            // Turning it back on does not catch up on runs missed while it was off.
-            s.created_at = Utc::now();
-            if !matches!(s.when, When::Once { .. }) {
-                s.last_run = None;
-            }
-        }
-        s.enabled = enabled;
+        apply_enabled(s, enabled);
         Ok(view(s))
     })
 }
@@ -764,6 +768,21 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+        let interval = When::Interval { hours: 2 };
+        update(&id, input("interval", interval.clone())).unwrap();
+        set_enabled(&id, false).unwrap();
+        with(|list| {
+            let s = list.iter_mut().find(|s| s.id == id).unwrap();
+            s.last_run = Some(Utc::now() - chrono::Duration::hours(6));
+            Ok(())
+        })
+        .unwrap();
+        let before = Utc::now();
+        let next = update(&id, input("interval", interval))
+            .unwrap()
+            .next_run
+            .unwrap();
+        assert!(next >= before + chrono::Duration::hours(2));
         delete(&id).unwrap();
         assert!(list().iter().all(|v| v.schedule.id != id));
         std::fs::remove_dir_all(&dir).ok();

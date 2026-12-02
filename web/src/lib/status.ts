@@ -121,7 +121,9 @@ export function orderSubagents(subs: SubagentSummary[]): SubagentSummary[] {
   for (const s of subs) {
     const parent = s.parent_agent_id;
     if (parent && parent !== s.agent_id && ids.has(parent)) {
-      children.set(parent, [...(children.get(parent) ?? []), s]);
+      const siblings = children.get(parent) ?? [];
+      siblings.push(s);
+      children.set(parent, siblings);
     } else {
       roots.push(s);
     }
@@ -183,11 +185,11 @@ export function groupByProject(
   const order = (list: BoardSession[]) =>
     list.sort((a, b) => URGENCY.indexOf(a.status) - URGENCY.indexOf(b.status) || byRecent(a, b));
   const groups: ProjectGroup[] = [...byFolder.entries()]
-    .map(([title, list]) => ({ key: `project:${title}`, title, sessions: order(list), top: URGENCY[rank(list)] }))
+    .map(([title, list]) => ({ key: `project:${title}`, title, sessions: order(list), top: URGENCY[rank(list)], newest: newest(list) }))
     .sort((a, b) => {
       const wait = (g: ProjectGroup) => (g.top === 'needs' || g.top === 'failed' ? 0 : 1);
-      return wait(a) - wait(b) || newest(b.sessions) - newest(a.sessions) || a.title.localeCompare(b.title);
-    });
+      return wait(a) - wait(b) || b.newest - a.newest || a.title.localeCompare(b.title);
+    }).map(({ newest: _, ...group }) => group);
   if (pinned.length) {
     // Pinned sessions keep the order the user dragged them into.
     const place = (s: BoardSession) => meta[sessionKey(s)]?.pinOrder ?? Number.POSITIVE_INFINITY;

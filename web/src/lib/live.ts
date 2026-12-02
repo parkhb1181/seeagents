@@ -151,7 +151,13 @@ export function reconcilePending(list: Pending[], key: string, userTexts: string
  * masked spot, at least a few words.
  */
 function comparable(text: string): string {
-  const n = normalize(text).slice(0, PREFIX);
+  // Normalize only enough words to obtain the prefix, not the whole growing reply.
+  let n = '';
+  for (const match of text.matchAll(/\S+/g)) {
+    n += (n ? ' ' : '') + match[0].slice(0, PREFIX - n.length);
+    if (n.length >= PREFIX) break;
+  }
+  n = n.slice(0, PREFIX);
   const cut = n.search(/[/\\⁣]|\[REDACTED\]/);
   return (cut >= 0 ? n.slice(0, cut) : n).trim();
 }
@@ -174,7 +180,7 @@ export function caughtUp(
   { since = -1, previous = '' }: { since?: number; previous?: string } = {},
 ): boolean {
   if (pendingHere) return false;
-  if (!normalize(liveText)) return true;
+  if (!/\S/.test(liveText)) return true;
   const want = comparable(liveText);
   const before = comparable(previous);
   let start = blocks.length;
@@ -182,18 +188,18 @@ export function caughtUp(
   let previousSeen = false;
   for (let i = start; i < blocks.length; i++) {
     const b = blocks[i];
-    if (b.kind !== 'say') continue;
+    if (i < since || b.kind !== 'say') continue;
     const text = b.text ?? '';
     const prefix = comparable(text);
     const looksPrevious = before.length >= 6 && prefix.startsWith(before);
     // A late copy of the previous reply can share the entire comparable prefix.
-    // Consume it once, whether it arrived before or after the new segment began.
+    // Consume only a late arrival, not a block already present at segment start.
     if (looksPrevious && !previousSeen) {
       previousSeen = true;
       const raw = normalize(text);
       if (!raw.startsWith(normalize(liveText)) || raw.startsWith(normalize(previous))) continue;
     }
-    if (i < since || (want.length >= 6 && !prefix.startsWith(want))) continue;
+    if (want.length >= 6 && !prefix.startsWith(want)) continue;
     return true;
   }
   return false;
@@ -263,4 +269,28 @@ export function splitStable(text: string): { done: string[]; tail: string } {
     }
   }
   return { done, tail: lines.slice(start).join('\n') };
+}
+
+/** Reuse completed Markdown paragraphs when a streamed reply only grows. A
+ * rewrite resets the parser; the unconfirmed tail is always parsed again. */
+export function extendStable(previous: { text: string; done: string[]; tail: string }, text: string) {
+  if (previous.text === text) return previous;
+  if (!text.startsWith(previous.text)) return { text, ...splitStable(text) };
+  const next = splitStable(previous.tail + text.slice(previous.text.length));
+  return { text, done: next.done.length ? [...previous.done, ...next.done] : previous.done, tail: next.tail };
+}
+
+/** Read complete SSE frames without losing a CRLF split between network chunks. */
+export function sseFrames(buffer: string): { data: string[]; rest: string } {
+  const data: string[] = [];
+  let match: RegExpExecArray | null;
+  const separator = /\r?\n\r?\n/g;
+  let start = 0;
+  while ((match = separator.exec(buffer))) {
+    const value = buffer.slice(start, match.index).split(/\r?\n/)
+      .filter(line => line.startsWith('data:')).map(line => line.slice(5).replace(/^ /, '')).join('\n');
+    if (value) data.push(value);
+    start = separator.lastIndex;
+  }
+  return { data, rest: buffer.slice(start) };
 }

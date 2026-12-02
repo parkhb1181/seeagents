@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Clock } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
+import { phoneMode } from '../lib/phone';
 import { dateFormat } from '../lib/format';
 import { scheduleError } from '../lib/schedule';
 import type { BoardSession, PaneRef } from '../types';
@@ -16,11 +17,28 @@ const CONTINUE = 'Continue where you left off before the usage limit stopped you
 export function LimitBanner({ session, onSwitch }: { session: BoardSession; onSwitch: (ref: PaneRef) => void }) {
   const { t, lang } = useT();
   const [continuing, setContinuing] = useState(false);
+  const scheduleLock = useRef(false);
+  const [scheduling, setScheduling] = useState(false);
+  const [scheduleLoading, setScheduleLoading] = useState(!phoneMode());
   const [done, setDone] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const reset = session.limit?.reset_at ? new Date(session.limit.reset_at) : null;
   const fmt = dateFormat(lang, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  useEffect(() => {
+    if (phoneMode()) return;
+    let active = true;
+    api.getSchedules().then(list => {
+      if (!active) return;
+      const match = list.find(s => s.enabled && s.provider === session.provider && s.resume?.session_id === session.id && s.prompt === CONTINUE && s.when.kind === 'once' && s.next_run);
+      if (match?.next_run) setDone(match.next_run);
+    }, () => {}).finally(() => { if (active) setScheduleLoading(false); });
+    return () => { active = false; };
+  }, [session.id, session.provider]);
   const schedule = () => {
+    if (scheduleLock.current || scheduleLoading || done) return;
+    scheduleLock.current = true;
+    setScheduling(true);
+    setError(null);
     // A couple of minutes after the reset; five hours when the error did not say.
     const at = reset && reset.getTime() > Date.now() ? new Date(reset.getTime() + 2 * 60_000) : new Date(Date.now() + 5 * 3600_000);
     api
@@ -34,9 +52,9 @@ export function LimitBanner({ session, onSwitch }: { session: BoardSession; onSw
         resume: { session_id: session.id },
       })
       .then(
-        () => setDone(fmt.format(at)),
+        () => setDone(at.toISOString()),
         (e: unknown) => setError(scheduleError(t, e)),
-      );
+      ).finally(() => { scheduleLock.current = false; setScheduling(false); });
   };
   const continueNow = async () => {
     setContinuing(true);
@@ -59,13 +77,13 @@ export function LimitBanner({ session, onSwitch }: { session: BoardSession; onSw
       </span>
       <span className="grow" />
       {done ? (
-        <span className="muted small">{t('limit.scheduled', { at: done })}</span>
-      ) : (
-        <button type="button" className="btn btn-primary" onClick={schedule}>
+        <span className="muted small">{t('limit.scheduled', { at: fmt.format(new Date(done)) })}</span>
+      ) : !phoneMode() && (
+        <button type="button" className="btn btn-primary" disabled={scheduling || scheduleLoading} onClick={schedule}>
           {t('limit.continueLater')}
         </button>
       )}
-      {session.provider === 'claude' && <button type="button" className="btn btn-small" disabled={continuing} onClick={continueNow}>{t('profile.continue')}</button>}
+      {!phoneMode() && session.provider === 'claude' && <button type="button" className="btn btn-small" disabled={continuing} onClick={continueNow}>{t('profile.continue')}</button>}
       <a className="link-btn small" href="#/accounts">
         {t('limit.otherAccount')}
       </a>

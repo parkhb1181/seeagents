@@ -1,4 +1,5 @@
 import type { ChatEvent, SessionEvents } from '../types';
+import { structuralShare } from './share';
 
 export interface CommandItem {
   key: string;
@@ -20,7 +21,7 @@ export type DelegatedBlock = { kind: 'delegated'; key: string; count: number };
 export type Block =
   | { kind: 'user'; key: string; text: string; at?: string; editOnly?: boolean }
   | { kind: 'say'; key: string; text: string; at?: string }
-  | { kind: 'error'; key: string; text: string }
+  | { kind: 'error' | 'tool'; key: string; text: string }
   | CommandsBlock
   | FilesBlock
   | DelegatedBlock;
@@ -32,18 +33,53 @@ export function sameBlock(a: Block, b: Block): boolean {
   if (a === b) return true;
   if (a.kind !== b.kind || a.key !== b.key) return false;
   if (a.kind === 'user' && b.kind === 'user') return a.text === b.text && a.at === b.at && a.editOnly === b.editOnly;
-  if ('text' in a && 'text' in b) return a.text === b.text;
-  return JSON.stringify(a) === JSON.stringify(b);
+  if (a.kind === 'say' && b.kind === 'say') return a.text === b.text && a.at === b.at;
+  if ((a.kind === 'error' || a.kind === 'tool') && b.kind === a.kind) return a.text === b.text;
+  if (a.kind === 'delegated' && b.kind === 'delegated') return a.count === b.count;
+  if (a.kind === 'commands' && b.kind === 'commands') return a.items.length === b.items.length &&
+    a.items.every((x, i) => {
+      const y = b.items[i];
+      return x.key === y.key && x.cmd === y.cmd && x.result === y.result && x.failed === y.failed;
+    });
+  if (a.kind === 'files' && b.kind === 'files') return a.items.length === b.items.length &&
+    a.items.every((x, i) => {
+      const y = b.items[i];
+      return x.name === y.name && x.added === y.added && x.removed === y.removed;
+    });
+  return false;
 }
 
 /** Merge two pages of events: de-duplicated by key (newer copy wins), ordered by file position. */
 export function mergeEvents(prev: ChatEvent[], next: ChatEvent[]): ChatEvent[] {
   if (prev.length === 0) return next;
   if (next.length === 0) return prev;
+  const cmp = (a: ChatEvent, b: ChatEvent) => a.offset - b.offset || a.index - b.index;
+  const ordered = (events: ChatEvent[]) => events.every((e, i) => i === 0 || cmp(events[i - 1], e) < 0);
+  // Polls return ordered pages. Merge overlapping pages in linear time and keep
+  // unchanged event objects (including the whole array on an unchanged poll).
+  if (ordered(prev) && ordered(next)) {
+    if (cmp(prev.at(-1)!, next[0]) < 0) return [...prev, ...next];
+    const out: ChatEvent[] = [];
+    let i = 0, j = 0;
+    while (i < prev.length && j < next.length) {
+      const order = cmp(prev[i], next[j]);
+      if (order < 0) out.push(prev[i++]);
+      else if (order > 0) out.push(next[j++]);
+      else out.push(structuralShare(prev[i++], next[j++]));
+    }
+    while (i < prev.length) out.push(prev[i++]);
+    while (j < next.length) out.push(next[j++]);
+    return out.length === prev.length && out.every((e, k) => e === prev[k]) ? prev : out;
+  }
   const map = new Map<string, ChatEvent>();
   for (const e of prev) map.set(eventKey(e), e);
   for (const e of next) map.set(eventKey(e), e);
-  return [...map.values()].sort((a, b) => a.offset - b.offset || a.index - b.index);
+  return [...map.values()].sort(cmp);
+}
+
+export function earlierCursor(page: SessionEvents): number | undefined {
+  if (!page.has_older) return undefined;
+  return page.next_before === undefined ? page.events[0]?.offset : page.next_before ?? undefined;
 }
 
 /** Bridge pages missed between polls. After a long absence leave older history
@@ -55,8 +91,8 @@ export async function fillEventGap(
 ): Promise<SessionEvents> {
   let page = newest;
   const pages = [newest.events];
-  while (lastOffset !== undefined && page.has_older && page.events[0]?.offset > lastOffset && pages.length < 5) {
-    const before = page.events[0].offset;
+  let before = earlierCursor(page);
+  while (lastOffset !== undefined && before !== undefined && before > lastOffset && pages.length < 5) {
     let older: SessionEvents;
     try {
       older = await readBefore(before);
@@ -64,11 +100,13 @@ export async function fillEventGap(
       // We already have the latest events; the pager can retry this gap later.
       break;
     }
-    if (!older.events.length || older.events[0].offset >= before) break;
+    const cursor = earlierCursor(older);
+    if ((cursor !== undefined && cursor >= before) || (older.events.at(-1)?.offset ?? -1) >= before) break;
     pages.push(older.events);
     page = older;
+    before = cursor;
   }
-  return page === newest ? newest : { ...newest, events: pages.reverse().flat(), has_older: page.has_older };
+  return page === newest ? newest : { ...newest, events: pages.reverse().flat(), has_older: page.has_older, next_before: before ?? null };
 }
 
 /** A command event that spawns a subagent (Claude `Task`/`Agent` tool, Codex `spawn_agent`). */
@@ -126,6 +164,10 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
       } else {
         blocks.push({ kind: 'say', ...message });
       }
+    } else if (e.kind === 'tool') {
+      // Non-shell tool calls are visible too; their results are not always recorded.
+      closeAll();
+      if (e.text.trim()) blocks.push({ kind: 'tool', key, text: e.text });
     } else if (e.kind === 'command') {
       files = null;
       if (isDelegation(e.text)) {
@@ -177,10 +219,29 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
   return blocks;
 }
 
+/** Keep the immutable prefix of a transcript. A visible user/assistant event
+ * closes every open command/file/delegation block, so it is a safe rebuild
+ * boundary even if the next poll adds results to an unfinished command. */
+export function buildBlocksIncremental(previous: { events: ChatEvent[]; blocks: Block[] }, events: ChatEvent[]): Block[] {
+  if (previous.events === events) return previous.blocks;
+  let shared = 0;
+  while (shared < previous.events.length && shared < events.length && previous.events[shared] === events[shared]) shared++;
+  if (shared === previous.events.length && shared === events.length) return previous.blocks;
+  for (let i = shared - 1; i >= 0; i--) {
+    const event = events[i];
+    if ((event.kind !== 'user' && event.kind !== 'assistant') || !event.text.trim()) continue;
+    const key = eventKey(event);
+    const at = previous.blocks.findIndex(block => block.key === key);
+    if (at >= 0) return [...previous.blocks.slice(0, at), ...buildBlocks(events.slice(i))];
+  }
+  return buildBlocks(events);
+}
+
 export const REDACTION = /\[REDACTED\]|\[가림\]/g;
 
 /** Split text around redaction markers: odd entries are markers. */
 export function splitRedacted(text: string): string[] {
+  if (!text.includes('[')) return [text];
   const out: string[] = [];
   let last = 0;
   for (const m of text.matchAll(REDACTION)) {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, Clock } from 'lucide-react';
 import { useT } from '../i18n';
 import { dateFormat, fmtPercent, fmtTime, headlineWindow, pickWindows, quotaLevel } from '../lib/format';
@@ -7,14 +7,14 @@ import type { QuotaWindow } from '../types';
 import type { PaneAccount } from './Pane';
 
 /** How much of the 5-hour limit is left, as a small ring; click for the details. */
-export function QuotaRing({ account }: { account: PaneAccount }) {
+export const QuotaRing = memo(function QuotaRing({ account }: { account: PaneAccount }) {
   const { t, lang } = useT();
   const { settings } = useSettings();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const left = account.five;
   const level = quotaLevel(left);
-  const { five, week } = pickWindows(account.windows ?? []);
+  const { five, week } = useMemo(() => pickWindows(account.windows ?? []), [account.windows]);
   // Plans without a 5-hour limit (Codex above $100) ring their weekly figure.
   const ringWindow = headlineWindow(account.windows ?? []).weekly ? t('acct.week') : t('acct.five');
 
@@ -118,4 +118,4 @@ export function QuotaRing({ account }: { account: PaneAccount }) {
       )}
     </div>
   );
-}
+});

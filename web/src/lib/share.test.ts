@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { autosizeStep } from './autosize';
 import { eventsInterval, nextDelay } from './poll';
-import { Lru, shallowEqualProps, shareSnapshot, structuralShare } from './share';
+import { Lru, shallowEqualProps, shareBoard, shareSnapshot, structuralShare } from './share';
 
 describe('structural sharing', () => {
   it('keeps unchanged parts and returns the old value when nothing changed', () => {
@@ -89,4 +89,24 @@ describe('composer autosize', () => {
     expect(step('x'.repeat(10))).toBe('full');
     expect(step('')).toBe('full');
   });
+});
+
+it('retains all 500 unchanged rows on an age-only board poll, even across reordering', () => {
+  const rows = Array.from({ length: 500 }, (_, i) => ({ id: String(i), provider: 'claude', age_seconds: 1, elapsed_seconds: 42, started_at: null, status: 'done' }));
+  const board = { generated_at: 'a', groups: { done: rows, stopped: [], needs: [], running: [], failed: [] } } as unknown as import('../types').BoardSnapshot;
+  const next = { ...board, generated_at: 'b', groups: { ...board.groups, done: board.groups.done.map(s => ({ ...s, age_seconds: 2 })) } };
+  expect(shareBoard(board, next)).toBe(board);
+  next.groups.done.reverse();
+  const reordered = shareBoard(board, next);
+  expect(reordered.groups.done[0]).toBe(board.groups.done[499]);
+  expect(reordered.groups.done.filter((s, i) => s === board.groups.done[499-i])).toHaveLength(500);
+});
+
+it('leaves a running pane stable when only its displayed elapsed time changes', () => {
+  const row = { id: 'run', provider: 'codex', status: 'running', started_at: '2026-01-01T12:00:00Z', elapsed_seconds: 50, age_seconds: 5 };
+  const board = { generated_at: 'a', groups: { done: [], stopped: [], needs: [], running: [row], failed: [] } } as unknown as import('../types').BoardSnapshot;
+  const next = { ...board, generated_at: 'b', groups: { ...board.groups, running: [{ ...board.groups.running[0], elapsed_seconds: 51, age_seconds: 6 }] } };
+  expect(shareBoard(board, next)).toBe(board);
+  const realChange = { ...next, groups: { ...next.groups, running: [{ ...next.groups.running[0], doing: 'new activity' }] } };
+  expect(shareBoard(board, realChange).groups.running[0].doing).toBe('new activity');
 });

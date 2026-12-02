@@ -3,11 +3,12 @@
     "title": "Command palette",
     "placeholder": "Find a command or session",
     "newSession": "New session: {provider}",
-    "diff": "Toggle diff",
+    "diff": "Review Git changes",
     "terminal": "Toggle terminal",
-    "empty": "No matching commands or sessions",
+    "empty": "No matches. Try another command or session name.",
     "filters": "Filters: provider:codex · project:billing · date:today (or YYYY-MM-DD)",
-    "indexing": "Building the search index. Showing transcript scan results while it runs."
+    "indexing": "Building the search index. Showing transcript scan results while it runs.",
+    "hint": "Open the command palette ({shortcut})"
   },
   "common": {
     "close": "Close",
@@ -22,7 +23,7 @@
     "running": "Running",
     "needs": "Needs input",
     "failed": "Failed",
-    "stopped": "Stopped",
+    "stopped": "Inactive",
     "done": "Done"
   },
   "nav": {
@@ -50,7 +51,7 @@
     "historyEmpty": "No past sessions",
     "historyLimited": "Search to narrow the past sessions shown.",
     "historyMore": "{n} more · search to narrow down",
-    "historyError": "Could not load past sessions",
+    "historyError": "Couldn’t load past sessions. Reopen the list or change your search.",
     "pinned": "Pinned",
     "pin": "Pin",
     "unpin": "Unpin",
@@ -64,7 +65,7 @@
     "archived": "Hidden",
     "trash": "Move to Trash",
     "trashTitle": "Move this session to the Trash?",
-    "trashBody": "The transcript of “{title}” moves to the Trash. You can restore it from there.",
+    "trashBody": "Move the original transcript for “{title}” to Trash. You can restore it from Trash.",
     "trashConfirm": "Move to Trash",
     "agent": "Agent",
     "openWindow": "Open in new window",
@@ -74,7 +75,8 @@
     "hideHidden": "Hide hidden sessions",
     "pinDrop": "Drop here to pin",
     "searchAll": "Search conversations for “{q}”",
-    "subToggle": "Subagents of {title}"
+    "subToggle": "Subagents of {title}",
+    "trashClaudeBody": "Move the original transcript for “{title}” and any subagent records to Trash. You can restore them from Trash."
   },
   "pane": {
     "label": "Pane {n}",
@@ -82,7 +84,7 @@
     "dropSplit": "Split view",
     "switch": "Switch session",
     "changes": "File changes only",
-    "goWindow": "Go to window",
+    "goWindow": "Go to original app window",
     "close": "Close pane {n}",
     "resize": "Resize panes {a} and {b} (drag, arrow keys; double-click to split evenly)",
     "phoneTranscriptUnavailable": "Antigravity history is available on the desktop.",
@@ -102,10 +104,10 @@
     "delegated": "{n} subagents delegated · see bar below",
     "delegated_one": "1 subagent delegated · see bar below",
     "loadEarlier": "Load earlier",
-    "earlierError": "Couldn't load earlier history",
+    "earlierError": "Couldn’t load earlier messages. Try loading the earlier history again.",
     "partial": "Messages only · no command or file-change records",
     "error": "Couldn't load session",
-    "noLoadedChanges": "No file changes in the loaded history",
+    "noLoadedChanges": "No file changes in the loaded history. Load earlier messages to check older changes.",
     "noChanges": "No file changes",
     "empty": "No history",
     "following": "Working",
@@ -121,7 +123,8 @@
     "cmdOk": "Done",
     "newCount": "{n} new",
     "newCount_one": "1 new",
-    "toBottom": "Jump to latest"
+    "toBottom": "Jump to latest",
+    "emptyBookmark": "No messages yet. When a message appears, use its bookmark icon to return to it later."
   },
   "ev": {
     "user": "Request",
@@ -173,9 +176,9 @@
     "notRunning": "Nothing running",
     "stopFailed": "Could not stop the run.",
     "needsTitle": "Awaiting input",
-    "needsHelp": "Answer here if the request is in the permission list; otherwise answer in its own window.",
+    "needsHelp": "Respond in the permission requests list. If the request is missing, answer in the original app window.",
     "needsOwnedHelp": "Waiting for an answer you can give here in SeeAgents",
-    "goWindow": "Go to window",
+    "goWindow": "Go to original app window",
     "liveQueued": "Queued into the running Codex conversation",
     "livePasted": "Sent to {app}",
     "appTerminal": "a terminal",
@@ -184,7 +187,7 @@
     "focusOk": "Window brought to front",
     "focusFail": "Window not found · switch manually",
     "model": "Model",
-    "effort": "Effort",
+    "effort": "Reasoning effort",
     "modelDefault": "Default",
     "effortLevels": {
       "low": "Low",
@@ -203,10 +206,10 @@
     "slashEmpty": "No matching command",
     "slashApp": {
       "model": "Change the model for the next messages",
-      "effort": "Change the effort for the next messages",
+      "effort": "Change reasoning effort starting with the next message",
       "new": "Start a new session in this folder",
       "stop": "Stop the run started from here",
-      "fork": "Send the next message as a new branch of this conversation"
+      "fork": "Send the next message in a branch from the end of this conversation"
     },
     "scopeUser": "Yours",
     "scopeSession": "Session",
@@ -221,8 +224,8 @@
     "imagesSkipped": "Up to 6 images can be attached. Skipped {n}.",
     "imageAlt": "Attached image",
     "removeImage": "Remove image",
-    "fork": "New branch",
-    "forkOff": "Send normally instead",
+    "fork": "Branch conversation",
+    "forkOff": "Send in this conversation",
     "takeoverNote": "Open in {app}. Sending brings this conversation over to SeeAgents (as a copy) and continues it here; no window comes up.",
     "toAppNote": "Pastes into {app}, which comes to the front for a moment.",
     "sendToApp": "Send to {app} instead",
@@ -233,7 +236,7 @@
     "plusCommands": "Commands",
     "plusShell": "Run a shell command",
     "plusModel": "Model and reasoning effort",
-    "plusFork": "Send next as a new branch",
+    "plusFork": "Branch from the end of this conversation",
     "imageUnreadable": "This image could not be read."
   },
   "acct": {
@@ -262,7 +265,7 @@
     "refresh": "Refresh",
     "edit": "Edit",
     "emptyTitle": "No accounts",
-    "emptyBody": "Connect an account to see what is left and when it resets",
+    "emptyBody": "Choose Add account to find a local login or sign in with a browser. You’ll see the remaining quota and reset time here.",
     "timeline": "14-day schedule",
     "tlBanked": "{name} banked resets expire",
     "tlRenewal": "{name} renews",
@@ -273,7 +276,9 @@
     "resetSignal": "reset signal",
     "newsRefresh": "Refresh news",
     "topPick": "Best account to use now",
-    "details": "Details"
+    "details": "Details",
+    "profileDetails": "Account details and CLI profile",
+    "emptyPhone": "Open Add account on your computer to connect an account and see its remaining quota here."
   },
   "add": {
     "title": "Add account",
@@ -303,25 +308,26 @@
   },
   "onboard": {
     "title": "Every agent, one window",
-    "body": "Claude Code · Codex sessions, subagent status, and next account to use",
+    "body": "Follow your Claude Code, Codex and Antigravity sessions and see which account to use next.",
     "detect": "Detect local logins",
-    "readsTitle": "What SeeAgents reads",
-    "reads1": "Session logs on this computer · read-only",
-    "reads2": "Each provider's official usage page · for limits",
-    "reads3": "Conversations, tokens and logins stay on this computer · with external notifications on, session titles go to the address you set"
+    "readsTitle": "How SeeAgents uses your data",
+    "reads1": "SeeAgents reads local history to show sessions and conversations. Moving a session to Trash moves its original transcript.",
+    "reads2": "Login details are stored on this computer. SeeAgents checks quotas through each provider’s official API.",
+    "reads3": "External notifications, when enabled, send the project name and a session title or a summary of a permission request or question. Webhooks also include the session ID and time."
   },
   "state": {
     "emptyTitle": "No agents running",
-    "emptyBody": "Appears automatically when Claude Code or Codex runs in a terminal",
+    "emptyBody": "Start a Claude Code, Codex or Antigravity session on your computer to see it here.",
     "pickTitle": "Select a session",
-    "pickBody": "Click one in the list or drag it here",
+    "pickBody": "Select a session in the list or drag it here. You can also find it by name in the command palette.",
     "offlineTitle": "Can't reach SeeAgents",
-    "offlineBody": "Background service not responding · may be starting",
+    "offlineBody": "Check that SeeAgents is running on your computer, then retry.",
     "reconnecting": "Disconnected · showing last state, reconnecting…",
     "noNeeds": "No sessions awaiting input",
     "crashTitle": "Screen error",
     "reload": "Reload",
-    "mock": "Demo data"
+    "mock": "Demo data",
+    "pickPhone": "Select a session from the list."
   },
   "tray": {
     "overall": "{pct}% left",
@@ -380,8 +386,8 @@
     "codexPath": "codex executable",
     "pathDesc": "Empty: auto-detect",
     "auto": "Automatic",
-    "stale": "Mark as “Stopped” after",
-    "staleDesc": "No new records for this long → stopped",
+    "stale": "Mark a session inactive after",
+    "staleDesc": "Applies when there’s no running process or new activity in the log.",
     "doneHide": "Hide finished sessions after",
     "doneHideDesc": "Removed from list this long after finishing",
     "never": "Never hide",
@@ -401,7 +407,7 @@
     "nFailedDesc": "Ended with an error",
     "nDoneDesc": "Work finished in an unwatched pane",
     "nLimit": "Limit warning",
-    "nLimitDesc": "5h limit below 20% · 5%",
+    "nLimitDesc": "Notify when remaining quota falls to or below {levels}.",
     "nBank": "Banked reset expiring",
     "nBankDesc": "24h before expiry",
     "quiet": "Quiet hours",
@@ -411,7 +417,7 @@
     "quietEnd": "Quiet hours end",
     "privacy": "Privacy",
     "privacyDesc": "Data stays on this computer · external notifications are sent only when turned on",
-    "privacyNote": "Conversations: read-only, kept on this computer (with external notifications on, only session titles go to the address you set) · Limits: official provider APIs only",
+    "privacyNote": "The session list reads local transcripts. Moving a session to Trash moves the original file. Quota checks use each provider’s official API. External notifications send project names and session titles or request summaries, including questions. Webhooks also include session IDs and times.",
     "mask": "Screen-safe mode",
     "maskDesc": "Hides e-mails · blurs conversations (for screenshots)",
     "redact": "Hide secrets automatically",
@@ -454,15 +460,16 @@
     "delegate": "Automatic cross-model delegation",
     "delegateDesc": "Claude Code and Codex hand reviews and independent tasks to each other on their own (only a short answer comes back; the one with more quota left is picked)",
     "nReset": "Limit reset countdown",
-    "nResetDesc": "A used-up 5h or weekly limit: 15, 5 and 1 minutes before it is back, and when it is",
-    "nEvaporate": "Unused quota warning",
-    "nEvaporateDesc": "A weekly limit with 30% or more left resets in 24 or 3 hours; a 5h limit with half or more left resets in 30 minutes"
+    "nResetDesc": "When a 5-hour or weekly quota has 5% or less left, notify within 15, 5 and 1 minute of reset, and just after it resets.",
+    "nEvaporate": "Unused quota reset reminder",
+    "nEvaporateDesc": "A weekly limit with 30% or more left resets in 24 or 3 hours; a 5h limit with half or more left resets in 30 minutes",
+    "nLimitEmpty": "Add a remaining-quota threshold to receive alerts."
   },
   "quota": {
     "credits": "Credits remaining",
     "rate": "{rate}% / hour",
     "recent": "recent readings",
-    "average": "window average",
+    "average": "Quota period average",
     "eta": "Estimated depletion: {when}",
     "noEta": "Not expected to run out before reset",
     "chart": "Usage over window; dashed line: uniform use",
@@ -518,7 +525,7 @@
     "relayDesc": "To reach this computer away from home, enter a relay address (https). The relay only passes ciphertext along. Left empty, phones connect only on the same Wi-Fi, and only with same-Wi-Fi access allowed below.",
     "lanHttp": "Allow on the same Wi-Fi (plain HTTP)",
     "lanHttpDesc": "The phone app is loaded over unencrypted HTTP on the local network, so someone on the same network could alter it and take over the pairing. Turn on only on a network you trust; a relay (https) is safer.",
-    "approvals": "Answer permission prompts from the phone",
+    "approvals": "Respond to permission requests by phone",
     "approvalsDesc": "While you are away (no input for 2 minutes), Claude Code permission prompts go to your phone to allow or deny. Turning this on adds a hook to ~/.claude/settings.json.",
     "pushNeeds": "Phone notification: a session needs you",
     "pushApprovals": "Phone notification: permission prompts and questions",
@@ -527,7 +534,7 @@
     "pushWhenActive": "Notify the phone while I use this computer",
     "pushWhenActiveDesc": "Off: nothing pushes while there was input here in the last two minutes. The phone still lists everything.",
     "external": "Also notify through",
-    "externalDesc": "Sends the same notices (kinds above) to an ntfy topic or a webhook. Session titles leave this computer: use a private topic. https only.",
+    "externalDesc": "Selected notices send the project name and a session title or a summary of a permission request or question. Webhooks also send the session ID and time. Use an HTTPS webhook or ntfy topic whose recipients you know.",
     "externalOff": "Off",
     "externalUrl": "Address",
     "errors": {
@@ -559,7 +566,7 @@
   },
   "approvals": {
     "title": "Permission requests",
-    "wants": "waiting to run {tool}",
+    "wants": "Permission requested to run {tool}",
     "allow": "Allow",
     "allowAlways": "Always allow in this session",
     "deny": "Deny",
@@ -578,7 +585,7 @@
     "plugins": "Plugins",
     "searchPlaceholder": "Search what you and the agents wrote",
     "searchHint": "Searches the messages of every past session on this computer (two letters or more).",
-    "noResults": "Nothing matches “{q}”.",
+    "noResults": "No conversations match “{q}”. Try another word or a shorter phrase.",
     "partial": "Stopped early to stay fast: older sessions were not all searched.",
     "indexPaused": "Indexing is taking longer than expected. Automatic retries paused.",
     "you": "You",
@@ -588,8 +595,8 @@
     "reveal": "Show in folder",
     "filter": "Filter by file or session",
     "artifactsHint": "Files your agents created or changed in the last 14 days.",
-    "noArtifacts": "No files yet",
-    "noArtifactsBody": "Files agents write in the next sessions will show up here.",
+    "noArtifacts": "No file changes in the last 14 days",
+    "noArtifactsBody": "Ask an agent to create or edit a file in a session. Its changes will appear here.",
     "missing": "Deleted",
     "action": {
       "created": "Created",
@@ -672,18 +679,20 @@
     "firstMessagePlaceholder": "What should the agent do? (⌘/Ctrl + Enter to start)",
     "start": "Start",
     "started": "Started. It shows up in the list as soon as the agent writes its first message.",
-    "worktree": "Start in a new git worktree",
-    "worktreeHint": "its own branch and folder, so parallel agents don't collide",
+    "worktree": "Start in a new Git worktree",
+    "worktreeHint": "Work in a separate branch and folder. To manage worktrees, use the branch icon beside the project in the session list.",
     "branch": "Branch name",
     "browse": "Browse…",
-    "folderManual": "Enter the folder path directly."
+    "folderManual": "Enter the folder path directly.",
+    "artifactsError": "Couldn’t load recent file changes. Reopen Artifacts to retry. {msg}",
+    "artifactsNoMatch": "No files match “{q}”. Clear the filter or enter another filename."
   },
   "notices": {
     "title": "While you were away",
-    "clear": "Mark all seen",
+    "clear": "Mark all as read",
     "kind": {
       "needs": "Needs you",
-      "approval": "Permission",
+      "approval": "Permission request or question",
       "failed": "Failed",
       "done": "Done"
     },
@@ -704,7 +713,7 @@
     "maskedHunk": "This block contains masked text. Use the file actions above.",
     "confirmDiscard": "Discard unstaged changes in {path}? Existing regular file contents are backed up to a recovery folder.",
     "backups": "Backups: {paths}",
-    "title": "Review changes",
+    "title": "Review Git changes",
     "summary": "{n} files changed",
     "refresh": "Refresh",
     "sendNotes": "Put {n} notes in the message",
@@ -737,22 +746,24 @@
   },
   "terminal": {
     "error": "Could not connect to the shell.",
-    "title": "Terminal in this folder",
+    "title": "Terminal in the current folder",
     "open": "Shell connected",
     "connecting": "Opening…",
     "closed": "The terminal closed.",
-    "resume": "Resume this session here",
+    "resume": "Resume session in this terminal",
     "reopen": "Open again",
     "resize": "Resize terminal",
-    "collapse": "Collapse terminal",
-    "end": "End terminal"
+    "collapse": "Hide terminal and keep shell running",
+    "end": "End shell",
+    "toggle": "Show or hide the current folder’s terminal",
+    "endFailed": "Couldn’t end the shell. Try again. {msg}"
   },
   "tabs": {
     "label": "Open tabs",
     "add": "Add tab",
     "close": "Close {title}",
     "newSession": "New {agent} session",
-    "terminal": "Terminal",
+    "terminal": "New terminal tab",
     "openSession": "Open existing session",
     "full": "All {n} panes are open. Close a tab to add another.",
     "pickFolder": "Choose a folder",
@@ -763,7 +774,7 @@
     "back": "Back",
     "searchSessions": "Search sessions",
     "noMatch": "No matching sessions",
-    "closeTerminal": "Close terminal in {name}",
+    "closeTerminal": "Close {name} tab and end its shell",
     "phoneNoTerminal": "Terminals are unavailable remotely."
   },
   "git": {
@@ -925,7 +936,7 @@
         "auto-review": "Auto review",
         "never": "Never ask",
         "read-only": "Read only",
-        "workspace-write": "Workspace",
+        "workspace-write": "Allow workspace writes",
         "danger-full-access": "Full access"
       },
       "antigravity": {
@@ -943,13 +954,13 @@
         "plan": "Reads and plans only; changes nothing",
         "auto": "A classifier approves safe actions and asks about the rest",
         "dontAsk": "Never asks: anything that needs approval is denied",
-        "bypassPermissions": "Runs every tool without asking. Use only in a sandbox"
+        "bypassPermissions": "Runs tools without asking and immediately allows pending tool requests in this session. Use only in an isolated environment."
       },
       "codex": {
         "untrusted": "Asks before any command not known to be safe",
         "on-request": "The model asks when it needs to",
         "auto-review": "A reviewer agent answers the approval requests",
-        "never": "Never asks; failures go back to the model",
+        "never": "Immediately allows pending tool requests in this session. Codex then follows the selected sandbox policy without asking.",
         "read-only": "Commands can read files but not change them",
         "workspace-write": "Commands can change files in the project folder",
         "danger-full-access": "No sandbox: commands can change anything and use the network"
@@ -959,31 +970,31 @@
         "accept-edits": "Edits files without asking",
         "plan": "Plans first; changes nothing until the plan is handed off",
         "auto": "Edits in the workspace and runs commands in the terminal sandbox",
-        "bypass": "Approves every tool request (--dangerously-skip-permissions)"
+        "bypass": "Runs tools without asking and immediately allows pending tool requests in this session."
       }
     }
   },
   "chapter": {
-    "title": "Chapters",
-    "pin": "Pin chapter",
-    "remove": "Remove chapter",
-    "rename": "Rename chapter",
-    "fork": "Fork from here",
+    "title": "Conversation bookmarks",
+    "pin": "Bookmark this message",
+    "remove": "Remove bookmark",
+    "rename": "Rename bookmark",
+    "fork": "Branch after this reply",
     "forkUnsupported": "This response is not a supported branch point. Select a completed answer.",
-    "forkHint": "The original conversation and current files are kept. Enter the first message for the new branch; Codex supports only the end of a completed turn.",
-    "missing": "The bookmarked message could not be found."
+    "forkHint": "Enter the first message for the new conversation. It includes the history through this reply and keeps your current files. In Codex, select the last reply of a completed turn.",
+    "missing": "Couldn’t find the bookmarked message. Try reopening the conversation."
   },
   "rewind": {
     "here": "Rewind to here",
-    "undo": "Undo a rewind",
+    "undo": "Undo file restore…",
     "savedState": "Saved state",
     "files": "Restore files",
-    "conversation": "Branch conversation",
+    "conversation": "Branch from before this message",
     "noRepo": "No Git repository — file checkpoints are unavailable.",
-    "noCheckpoint": "No matching checkpoint is available.",
+    "noCheckpoint": "No file checkpoint matches this message. Choose another message to restore files.",
     "unsupported": "Conversation rewind is not supported by this provider.",
     "fileWarning": "Files changed since this checkpoint will be restored or removed. The current state is saved first. Ignored files and submodule contents are not restored.",
-    "branchWarning": "The original conversation is kept. A new conversation starts before this message and sends the prompt below.",
+    "branchWarning": "Copies the history up to, but excluding, this message into a new conversation and sends the message below.",
     "prompt": "Prompt to send",
     "fileCount": "{n} affected files",
     "modify": "Modify",
@@ -991,10 +1002,20 @@
     "restore": "Restore",
     "more": "{n} more files",
     "busy": "Wait until the session is idle.",
-    "confirm": "Confirm rewind",
-    "completed": "Restored {written}, removed {removed}. Undo checkpoint: #{n}.",
+    "confirm": "Select an action",
+    "completed": "Restored {written}, removed {removed}. To undo, choose #{n} in “Undo file restore”.",
     "failed": "Rewind failed or incomplete",
-    "openBranch": "Open new conversation"
+    "openBranch": "Open new conversation",
+    "noUndo": "There’s no file restore to undo in this session.",
+    "applyFiles": "Restore file state",
+    "sendBranch": "Branch and send",
+    "applyBoth": "Restore files, then branch and send",
+    "applyFileCount": "Apply restore to {n} files",
+    "applyFileCount_one": "Apply restore to 1 file",
+    "removals": "The {n} files marked “Remove” in the preview will be deleted.",
+    "removals_one": "The file marked “Remove” in the preview will be deleted.",
+    "more_one": "1 more file",
+    "hereHint": "Rewind to this message and choose whether to restore files or branch"
   },
   "worktrees": {
     "badBase": "Invalid base branch",
@@ -1009,7 +1030,7 @@
     "skipExists": "Destination exists",
     "skipBudget": "Copy limit or unsupported file type",
     "skipFailed": "Copy failed",
-    "title": "Git worktrees",
+    "title": "Manage Git worktrees",
     "base": "Base branch",
     "refresh": "Refresh",
     "create": "Create worktree",
@@ -1036,9 +1057,9 @@
     "active": "Active session",
     "sessions": "Sessions: {n}",
     "cleanupDays": "Inactive days",
-    "cleanup": "Clean up ({n})",
+    "cleanup": "Delete selected worktrees ({n})",
     "cleanupHint": "Select merged or inactive worktrees. Active/locked worktrees are excluded. Cleanup skips unsafe removals.",
-    "prune": "Prune",
+    "prune": "Clear registrations for missing folders",
     "pruneConfirm": "Prune stale git worktree registrations? Existing checkouts and branches are kept.",
     "removeConfirm": "Remove {n} selected worktree(s)? Branches are kept; ignored files (including copied files) may be deleted.",
     "forceConfirm": "Changes or commits not in the default base/remotes were detected. Force removal will discard local files; the branch is kept. Continue?",
@@ -1048,7 +1069,7 @@
   },
   "profile": {
     "title": "CLI account profile",
-    "explain": "Set up this account with a separate CLI home. Sign in yourself; the default login stays unchanged.",
+    "explain": "To start a new Claude session with this account, set up its profile and sign in from a terminal. Your default CLI login stays in place.",
     "create": "Set up profile",
     "loginHint": "Run this command in your terminal and sign in to this account.",
     "mismatch": "Signed in as {email}. Sign in again with the correct account.",
@@ -1056,13 +1077,13 @@
     "check": "Check sign-in",
     "readyHint": "New sessions can use {name}.",
     "manage": "Manage sign-in",
-    "account": "Account",
+    "account": "Account for this session",
     "topPick": "Recommended",
     "defaultLogin": "Default CLI login",
     "unsupported": "Separate profiles are not supported for this provider yet.",
     "emailRequired": "An account email is required to verify the CLI login.",
     "continue": "Continue on another account",
-    "noReady": "No other recommended account has a ready profile and available quota.",
+    "noReady": "You need another recommended account with quota. Open a Claude account’s details in Accounts · limits and check its CLI profile login.",
     "auto": "Automatically continue on another account",
     "autoDesc": "When a managed Claude session hits a usage limit, start a new session on the next ready Claude account with a redacted conversation summary.",
     "state": {
@@ -1070,6 +1091,7 @@
       "needs_login": "Sign-in needed",
       "ready": "Ready",
       "mismatch": "Wrong account"
-    }
+    },
+    "newSessionHint": "To use another account, open a Claude account’s details in Accounts · limits and set up its CLI profile."
   }
 }

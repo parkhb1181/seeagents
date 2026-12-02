@@ -21,49 +21,51 @@ fn fmt_tokens(n: u64) -> String {
     }
 }
 
-fn fmt_local_time(dt: DateTime<Utc>) -> String {
+fn fmt_local_time(dt: DateTime<Utc>, lang: Lang) -> String {
     let local: DateTime<Local> = dt.with_timezone(&Local);
-    local.format("%b %d, %H:%M %Z").to_string()
+    let format = if lang == Lang::En {
+        "%b %d, %H:%M %Z"
+    } else {
+        "%m-%d %H:%M %Z"
+    };
+    local.format(format).to_string()
 }
 
-fn fmt_countdown(dt: DateTime<Utc>, ko: bool) -> String {
-    let mins = (dt - Utc::now()).num_minutes();
-    if mins <= 0 {
-        return if ko {
-            "초기화 중".into()
-        } else {
-            "resetting".into()
-        };
-    }
+fn fmt_countdown(dt: DateTime<Utc>, lang: Lang) -> String {
+    let mins = (dt - Utc::now()).num_minutes().max(0);
     let days = mins / 1440;
     let hours = (mins % 1440) / 60;
-    let rem_mins = mins % 60;
-    if ko {
-        if days > 0 {
-            format!("{days}일 {hours}시간")
-        } else if hours > 0 {
-            format!("{hours}시간 {rem_mins}분")
-        } else {
-            format!("{rem_mins}분")
-        }
-    } else if days > 0 {
-        format!("{days}d {hours}h")
+    if days > 0 {
+        lang.fill(
+            [
+                "{0}일 {1}시간",
+                "{0}d {1}h",
+                "{0}日{1}時間",
+                "{0} 天 {1} 小时",
+            ],
+            &[&days, &hours],
+        )
     } else if hours > 0 {
-        format!("{hours}h {rem_mins}m")
+        lang.fill(
+            [
+                "{0}시간 {1}분",
+                "{0}h {1}m",
+                "{0}時間{1}分",
+                "{0} 小时 {1} 分钟",
+            ],
+            &[&hours, &(mins % 60)],
+        )
     } else {
-        format!("{rem_mins}m")
+        lang.fill(["{0}분", "{0}m", "{0}分", "{0} 分钟"], &[&mins])
     }
 }
 
 pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang: &str) -> String {
-    // The CLI text exists in Korean and English; ja / zh-CN get English labels around
-    // the (fully translated) advisor sentences.
-    let ko = Lang::parse(lang) == Lang::Ko;
+    let lang = Lang::parse(lang);
     let tz_label = Local::now().format("%Z").to_string();
     let task_clean = task
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty() && s != "all");
-
     let recs: Vec<&BurnRecommendation> = match &task_clean {
         Some(t) => dash
             .recommendations
@@ -73,23 +75,6 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
         None => dash.recommendations.iter().collect(),
     };
 
-    if recs.is_empty() {
-        let url = server::local_server_url();
-        return if task_clean.is_some() && !dash.accounts.is_empty() {
-            if ko {
-                "해당 작업에 맞는 우선순위 계정이 없습니다.".into()
-            } else {
-                "No recommendations match this task.".into()
-            }
-        } else if ko {
-            format!("연결된 계정이 없습니다. {url} 에서 로컬 감지 또는 계정을 추가해 주세요.")
-        } else {
-            format!(
-                "No connected accounts found in seeagents. Run local discovery or add an account at {url}."
-            )
-        };
-    }
-
     let mut out = String::new();
     let stale_count = dash
         .accounts
@@ -97,184 +82,170 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
         .filter(|a| a.enabled && a.last_error.is_some())
         .count();
     if stale_count > 0 {
-        if ko {
-            out.push_str(&format!("주의: {stale_count}개 계정의 최신 조회가 실패했습니다. 표시된 한도는 이전 값일 수 있습니다.\n\n"));
+        out.push_str(&lang.fill([
+            "계정 {0}개의 한도를 갱신하지 못했습니다. 이전 값이 표시될 수 있습니다. 계정에서 새로고침하세요.\n\n",
+            "Accounts with a refresh error: {0}. Quotas may show older values. Try refreshing in Accounts · limits.\n\n",
+            "{0} 件のアカウントで利用枠を更新できませんでした。前回の値が表示される場合があります。アカウント画面で再度更新してください。\n\n",
+            "有 {0} 个账号的额度未能刷新，显示的可能是上次获取的值。请在账号页面重试刷新。\n\n",
+        ], &[&stale_count]));
+    }
+    if recs.is_empty() {
+        let empty = if dash.accounts.is_empty() {
+            lang.fill([
+                "연결된 계정이 없습니다. {0}에서 로컬 로그인을 찾거나 계정을 추가하세요.",
+                "No accounts connected. Find a local login or add an account at {0}.",
+                "接続済みのアカウントがありません。{0} でこの端末のログインを検出するか、アカウントを追加してください。",
+                "还没有已连接的账号。请打开 {0} 检测本机登录或添加账号。",
+            ], &[&server::local_server_url()])
+        } else if task_clean.is_some() {
+            lang.pick([
+                "이 작업에 맞는 추천 계정이 없습니다. 작업 필터를 지우고 다시 확인하세요.",
+                "No recommendations match this task. Clear the task filter to see all recommendations.",
+                "この作業に合う推奨アカウントはありません。作業フィルターを外して確認してください。",
+                "没有适合此任务的推荐账号。请清除任务筛选条件后再查看。",
+            ]).into()
         } else {
-            out.push_str(&format!(
-                "Warning: {stale_count} account refresh(es) failed. Quotas shown may be cached.\n\n"
-            ));
-        }
+            lang.pick([
+                "추천할 계정이 없습니다. 계정 화면에서 추적할 계정을 켜고 한도를 새로고침하세요.",
+                "No recommendations yet. Enable account tracking and refresh quotas in Accounts · limits.",
+                "推奨できるアカウントはありません。アカウント画面で追跡を有効にして利用枠を更新してください。",
+                "暂无推荐账号。请在账号页面开启账号跟踪并刷新额度。",
+            ]).into()
+        };
+        out.push_str(&empty);
+        return out;
     }
 
     let header_task = task_clean
-        .as_deref()
+        .as_ref()
         .map(|t| {
-            if ko {
-                format!(" (작업: {t})")
-            } else {
-                format!(" (task: {t})")
-            }
+            lang.fill(
+                [
+                    " (작업: {0})",
+                    " (task: {0})",
+                    "（作業：{0}）",
+                    "（任务：{0}）",
+                ],
+                &[t],
+            )
         })
         .unwrap_or_default();
-
-    if ko {
-        out.push_str(&format!(
-            "seeagents 소진 우선순위{header_task} · 시간대: {tz_label}\n"
-        ));
-        out.push_str(&format!(
-            "전체 잔여: ~{} tok (≈ ${:.0}) · Banked Reset {}개 (7일 내 만료 {}개) · 월 ${:.0}\n\n",
-            fmt_tokens(dash.summary.total_available_tokens),
-            dash.summary.total_available_value_usd,
-            dash.summary.total_banked_resets,
-            dash.summary.expiring_banked_resets_7d,
-            dash.summary.monthly_cost_usd
-        ));
-    } else {
-        out.push_str(&format!(
-            "seeagents Cook Order{header_task} · Local TZ: {tz_label}\n"
-        ));
-        out.push_str(&format!(
-            "Portfolio: ~{} tok available (≈ ${:.0}) · {} Banked Resets ({} expiring <7d) · ${:.0}/mo\n\n",
-            fmt_tokens(dash.summary.total_available_tokens),
-            dash.summary.total_available_value_usd,
-            dash.summary.total_banked_resets,
-            dash.summary.expiring_banked_resets_7d,
-            dash.summary.monthly_cost_usd
-        ));
-    }
+    out.push_str(&lang.fill(
+        [
+            "SeeAgents 추천 순서{0} · 시간대 {1}\n",
+            "SeeAgents Cook Order{0} · Local TZ: {1}\n",
+            "SeeAgents 推奨順{0} · タイムゾーン {1}\n",
+            "SeeAgents 推荐顺序{0} · 时区 {1}\n",
+        ],
+        &[&header_task, &tz_label],
+    ));
+    let summary = &dash.summary;
+    out.push_str(&lang.fill([
+        "전체 잔여 약 {0}토큰 (약 ${1}) · 리셋권(Banked Reset) {2}개 중 7일 내 만료 {3}개 · 월 ${4}\n\n",
+        "Portfolio: ~{0} tok available (≈ ${1}) · Banked Resets: {2} ({3} expiring within 7 days) · ${4}/mo\n\n",
+        "残り約 {0} トークン（約 ${1}）· Banked Reset {2} 個（7日以内に {3} 個失効）· 月額 ${4}\n\n",
+        "总计约剩 {0} 个词元（约 ${1}）· 共 {2} 个 Banked Reset，其中 {3} 个将在 7 天内到期 · 每月 ${4}\n\n",
+    ], &[&fmt_tokens(summary.total_available_tokens), &format!("{:.0}", summary.total_available_value_usd),
+        &summary.total_banked_resets, &summary.expiring_banked_resets_7d, &format!("{:.0}", summary.monthly_cost_usd)]));
 
     for (idx, rec) in recs.iter().take(3).enumerate() {
-        let rank_tag = if ko {
-            if idx == 0 {
-                "지금 먼저 소진 (#1)".to_owned()
-            } else {
-                format!("다음 순위 (#{})", idx + 1)
-            }
-        } else if idx == 0 {
-            "COOK FIRST (#1)".to_owned()
+        let rank_tag = if idx == 0 {
+            lang.pick(["우선 추천", "COOK FIRST", "最初のおすすめ", "优先使用"])
         } else {
-            format!("NEXT (#{})", idx + 1)
+            lang.pick(["다음 추천", "NEXT", "次のおすすめ", "接下来使用"])
         };
-        let tok_str = rec
+        let tok = rec
             .total_available_tokens
             .map(|n| format!("~{} tok", fmt_tokens(n)))
             .unwrap_or_else(|| "—".into());
-        let val_str = rec
+        let val = rec
             .total_available_value_usd
             .filter(|v| *v > 0.0)
-            .map(|v| format!(" (≈ ${:.0})", v))
+            .map(|v| format!(" (≈ ${v:.0})"))
             .unwrap_or_default();
-        let wk_str = rec
+        let weekly = rec
             .weekly_remaining
             .map(|w| {
-                if ko {
-                    format!(" · 주간 {:.0}%", w)
-                } else {
-                    format!(" · Wk {:.0}%", w)
-                }
+                lang.fill(
+                    [" · 주간 {0}%", " · Wk {0}%", " · 週次 {0}%", " · 每周 {0}%"],
+                    &[&format!("{w:.0}")],
+                )
             })
             .unwrap_or_default();
-        let br_str = if rec.banked_count > 0 {
-            if ko {
-                format!(" · 리셋권 {}개", rec.banked_count)
-            } else {
-                format!(
-                    " · {} {}",
-                    rec.banked_count,
-                    if rec.banked_count == 1 {
-                        "Banked Reset"
-                    } else {
-                        "Banked Resets"
-                    }
-                )
-            }
+        let banked = if rec.banked_count > 0 {
+            lang.fill(
+                [
+                    " · 리셋권 {0}개",
+                    " · Banked Resets: {0}",
+                    " · Banked Reset {0} 個",
+                    " · {0} 个 Banked Reset",
+                ],
+                &[&rec.banked_count],
+            )
         } else {
             String::new()
         };
-
-        if ko {
+        let score = lang.pick(["점수", "Score", "スコア", "评分"]);
+        let app = lang.pick(["실행 앱", "Open in", "使用するアプリ", "使用的应用"]);
+        out.push_str(&format!("{rank_tag} (#{}): {} [{} · {}] — {score} {:.0}\n  {app}: {} · {tok}{val}{weekly}{banked}\n",
+            idx + 1, rec.label, rec.provider_name, rec.tier_label, rec.score, rec.native_app_note));
+        if idx == 0 {
+            let why = lang.pick(["추천 이유", "Why", "推奨理由", "推荐原因"]);
+            let tip = lang.pick(["사용 방법", "Tip", "使い方", "使用建议"]);
             out.push_str(&format!(
-                "{rank_tag}: {} [{} · {}] — 점수 {:.0}\n",
-                rec.label, rec.provider_name, rec.tier_label, rec.score
+                "  {why}: {}\n  {tip}: {}\n",
+                rec.headline, rec.action_tip
             ));
-            out.push_str(&format!(
-                "  실행 앱: {} · {}{}{}{}\n",
-                rec.native_app_note, tok_str, val_str, wk_str, br_str
-            ));
-            if idx == 0 {
-                out.push_str(&format!("  이유: {}\n", rec.headline));
-                out.push_str(&format!("  팁: {}\n", rec.action_tip));
-            }
-        } else {
-            out.push_str(&format!(
-                "{rank_tag}: {} [{} · {}] — Score {:.0}\n",
-                rec.label, rec.provider_name, rec.tier_label, rec.score
-            ));
-            out.push_str(&format!(
-                "  Open in: {} · {}{}{}{}\n",
-                rec.native_app_note, tok_str, val_str, wk_str, br_str
-            ));
-            if idx == 0 {
-                out.push_str(&format!("  Why: {}\n", rec.headline));
-                out.push_str(&format!("  Tip: {}\n", rec.action_tip));
-            }
         }
-
         if let Some(acc) = dash.accounts.iter().find(|a| a.id == rec.account_id)
             && let Some(first_br) = acc.banked_resets.first()
             && let Some(exp) = first_br.expires_at
         {
-            if ko {
-                out.push_str(&format!(
-                    "  최단 만료: {} · {} 남음 ({})\n",
-                    first_br.label,
-                    fmt_countdown(exp, true),
-                    fmt_local_time(exp)
-                ));
-            } else {
-                out.push_str(&format!(
-                    "  Soonest expiry: {} in {} ({})\n",
-                    first_br.label,
-                    fmt_countdown(exp, false),
-                    fmt_local_time(exp)
-                ));
-            }
+            out.push_str(&lang.fill(
+                [
+                    "  가장 빠른 만료: {0} · {1} 남음 ({2})\n",
+                    "  Soonest expiry: {0} in {1} ({2})\n",
+                    "  最初の有効期限：{0} · あと{1}（{2}）\n",
+                    "  最早到期：{0}，还剩 {1}（{2}）\n",
+                ],
+                &[
+                    &first_br.label,
+                    &fmt_countdown(exp, lang),
+                    &fmt_local_time(exp, lang),
+                ],
+            ));
         }
         out.push('\n');
     }
-
     if let Some(fc) = &dash.news.codex_forecast
         && let (Some(p24), Some(p48)) = (fc.prob_24h, fc.prob_48h)
     {
-        if ko {
-            out.push_str(&format!(
-                "Codex 리셋 레이더 (codex-reset.com): 24시간 {p24}% · 48시간 {p48}%\n"
-            ));
-        } else {
-            out.push_str(&format!(
-                "Codex Reset Radar (codex-reset.com): 24h {p24}% · 48h {p48}%\n"
-            ));
-        }
+        out.push_str(&lang.fill(
+            [
+                "Codex 초기화 확률 (codex-reset.com): 24시간 {0}% · 48시간 {1}%\n",
+                "Codex Reset Radar (codex-reset.com): 24h {0}% · 48h {1}%\n",
+                "Codex リセット予測（codex-reset.com）：24時間以内 {0}% · 48時間以内 {1}%\n",
+                "Codex 重置预测（codex-reset.com）：24 小时内 {0}% · 48 小时内 {1}%\n",
+            ],
+            &[&p24, &p48],
+        ));
     }
-
     out.trim_end().to_owned()
 }
 
 pub fn format_full_status_text(dash: &DashboardResponse, task: Option<&str>, lang: &str) -> String {
-    // The CLI text exists in Korean and English; ja / zh-CN get English labels around
-    // the (fully translated) advisor sentences.
-    let ko = Lang::parse(lang) == Lang::Ko;
-    let tz_label = Local::now().format("%Z").to_string();
     let mut out = format_cook_order_text(dash, task, lang);
-    if ko {
-        out.push_str(&format!(
-            "\n\n--- 전체 계정 현황 (시간대: {tz_label}) ---\n"
-        ));
-    } else {
-        out.push_str(&format!(
-            "\n\n--- All Accounts (Local TZ: {tz_label}) ---\n"
-        ));
-    }
+    let lang = Lang::parse(lang);
+    let tz_label = Local::now().format("%Z").to_string();
+    out.push_str(&lang.fill(
+        [
+            "\n\n--- 전체 계정 현황 (시간대 {0}) ---\n",
+            "\n\n--- All Accounts (Local TZ: {0}) ---\n",
+            "\n\n--- アカウント一覧（タイムゾーン {0}）---\n",
+            "\n\n--- 全部账号（时区 {0}）---\n",
+        ],
+        &[&tz_label],
+    ));
 
     for acc in &dash.accounts {
         let tok = acc
@@ -286,34 +257,30 @@ pub fn format_full_status_text(dash: &DashboardResponse, task: Option<&str>, lan
             .token_estimate
             .total_available_value_usd
             .filter(|v| *v > 0.0)
-            .map(|v| format!(" ≈ ${:.0}", v))
+            .map(|v| format!(" ≈ ${v:.0}"))
             .unwrap_or_default();
-        let score_lbl = if ko { "점수" } else { "Score" };
+        let score = lang.pick(["점수", "Score", "スコア", "评分"]);
         out.push_str(&format!(
-            "\n• {} ({} · {}) — {score_lbl} {:.0} · {}{}\n",
-            acc.label, acc.provider_name, acc.token_estimate.tier_label, acc.burn_score, tok, val
+            "\n• {} ({} · {}) — {score} {:.0} · {tok}{val}\n",
+            acc.label, acc.provider_name, acc.token_estimate.tier_label, acc.burn_score
         ));
         for w in &acc.windows {
             let pct = w
                 .remaining_percent
-                .map(|p| format!("{:.0}%", p))
+                .map(|p| format!("{p:.0}%"))
                 .unwrap_or_else(|| "—".into());
             let rst = w
                 .resets_at
                 .map(|dt| {
-                    if ko {
-                        format!(
-                            " ({} 후 초기화 · {})",
-                            fmt_countdown(dt, true),
-                            fmt_local_time(dt)
-                        )
-                    } else {
-                        format!(
-                            " (resets in {} · {})",
-                            fmt_countdown(dt, false),
-                            fmt_local_time(dt)
-                        )
-                    }
+                    lang.fill(
+                        [
+                            " ({0} 후 초기화 · {1})",
+                            " (resets in {0} · {1})",
+                            "（リセットまで{0} · {1}）",
+                            "（{0} 后重置 · {1}）",
+                        ],
+                        &[&fmt_countdown(dt, lang), &fmt_local_time(dt, lang)],
+                    )
                 })
                 .unwrap_or_default();
             out.push_str(&format!("    - {}: {pct}{rst}\n", w.label));
@@ -322,37 +289,39 @@ pub fn format_full_status_text(dash: &DashboardResponse, task: Option<&str>, lan
             let exp = br
                 .expires_at
                 .map(|dt| {
-                    if ko {
-                        format!(
-                            "{} 후 만료 ({})",
-                            fmt_countdown(dt, true),
-                            fmt_local_time(dt)
-                        )
-                    } else {
-                        format!(
-                            "expires in {} ({})",
-                            fmt_countdown(dt, false),
-                            fmt_local_time(dt)
-                        )
-                    }
+                    lang.fill(
+                        [
+                            "{0} 후 만료 ({1})",
+                            "expires in {0} ({1})",
+                            "有効期限まで{0}（{1}）",
+                            "{0} 后到期（{1}）",
+                        ],
+                        &[&fmt_countdown(dt, lang), &fmt_local_time(dt, lang)],
+                    )
                 })
                 .unwrap_or_else(|| {
-                    if ko {
-                        "만료 없음".into()
-                    } else {
-                        "no expiry".into()
-                    }
+                    lang.pick([
+                        "만료 시각 없음",
+                        "no expiry listed",
+                        "有効期限の記載なし",
+                        "未提供到期时间",
+                    ])
+                    .into()
                 });
             out.push_str(&format!("    - {}: {exp}\n", br.label));
         }
     }
 
     if !dash.timeline.is_empty() {
-        if ko {
-            out.push_str(&format!("\n--- 임박한 14일 마감 ({tz_label}) ---\n"));
-        } else {
-            out.push_str(&format!("\n--- Upcoming 14d Deadlines ({tz_label}) ---\n"));
-        }
+        out.push_str(&lang.fill(
+            [
+                "\n--- 향후 14일 일정 ({0}) ---\n",
+                "\n--- Upcoming 14d Deadlines ({0}) ---\n",
+                "\n--- 今後14日間の予定（{0}）---\n",
+                "\n--- 未来 14 天的日程（{0}）---\n",
+            ],
+            &[&tz_label],
+        ));
         for ev in dash.timeline.iter().take(8) {
             let d_str = if ev.days_from_now < 1.0 {
                 "D-0".into()
@@ -362,7 +331,7 @@ pub fn format_full_status_text(dash: &DashboardResponse, task: Option<&str>, lan
             let when = if ev.kind == "renewal" {
                 ev.at.format("%Y-%m-%d").to_string()
             } else {
-                fmt_local_time(ev.at)
+                fmt_local_time(ev.at, lang)
             };
             out.push_str(&format!(
                 "• [{d_str}] {} — {} ({when}) · {}\n",
@@ -370,7 +339,6 @@ pub fn format_full_status_text(dash: &DashboardResponse, task: Option<&str>, lan
             ));
         }
     }
-
     out.trim_end().to_owned()
 }
 
@@ -850,6 +818,44 @@ async fn handle_mcp_request(req: Value, id: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cook_and_status_localize_empty_results_and_stale_readings() {
+        let mut store = PersistedStore::default();
+        for (lang, empty, warning, no_match, heading) in [
+            (
+                "ja",
+                "接続済みのアカウントがありません",
+                "前回の値",
+                "作業フィルター",
+                "アカウント一覧",
+            ),
+            (
+                "zh-CN",
+                "还没有已连接的账号",
+                "上次获取的值",
+                "任务筛选条件",
+                "全部账号",
+            ),
+        ] {
+            let dashboard = advisor::build_dashboard(&store, NewsSnapshot::default(), lang);
+            assert!(format_full_status_text(&dashboard, None, lang).contains(empty));
+            store.accounts.push(
+                serde_json::from_value(json!({
+                    "id": "test", "label": "Test", "provider": "claude", "source": "manual",
+                    "enabled": true, "last_error": "test error"
+                }))
+                .unwrap(),
+            );
+            let dashboard = advisor::build_dashboard(&store, NewsSnapshot::default(), lang);
+            let filtered = format_cook_order_text(&dashboard, Some("unknown task"), lang);
+            assert!(filtered.contains(no_match) && filtered.contains(warning));
+            let full = format_full_status_text(&dashboard, None, lang);
+            assert!(full.contains(heading) && full.contains(warning));
+            assert!(!full.contains("{0}"));
+            store.accounts.clear();
+        }
+    }
 
     #[test]
     fn quota_json_has_distinct_cook_and_status_contracts() {

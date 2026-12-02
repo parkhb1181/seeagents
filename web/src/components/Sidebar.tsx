@@ -311,7 +311,7 @@ export const Sidebar = memo(function Sidebar({
       {trashing && (
         <ConfirmDialog title={t('sidebar.trashTitle')} onClose={() => setTrashing(null)}
           confirmLabel={t('sidebar.trashConfirm')} onConfirm={confirmTrash}>
-          <p>{t('sidebar.trashBody', { title: meta[sessionKey(trashing)]?.title?.trim() || trashing.title || t('sidebar.untitled') })}</p>
+          <p>{t(trashing.provider === 'claude' ? 'sidebar.trashClaudeBody' : 'sidebar.trashBody', { title: meta[sessionKey(trashing)]?.title?.trim() || trashing.title || t('sidebar.untitled') })}</p>
           {trashError && (
             <InlineError>
               {t('common.failed', { msg: trashError })}

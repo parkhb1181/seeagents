@@ -27,7 +27,7 @@ describe('rewind', () => {
     const html = renderToStaticMarkup(createElement(RewindPreview, { preview: { tree: 'tree', total: 4, files: [
       { path: 'changed.ts', change: 'modify' }, { path: 'new.ts', change: 'remove' }, { path: 'old.ts', change: 'restore' },
     ] } }));
-    for (const s of ['4 affected files', 'Modify', 'Remove', 'Restore', 'changed.ts', 'new.ts', 'old.ts', '1 more files']) expect(html).toContain(s);
+    for (const s of ['4 affected files', 'Modify', 'Remove', 'Restore', 'changed.ts', 'new.ts', 'old.ts', '1 more file']) expect(html).toContain(s);
   });
 });
 

@@ -112,6 +112,7 @@ export function NewSessionDialog({
         <div className="form-stack">
           <ProviderField options={['claude', 'codex', 'antigravity'] as const} value={provider} onChange={(p) => { setProvider(p); setAccount(null); setModel(''); setEffort(''); setPerm({}); }} />
           {readyList === undefined && <p className="muted small">{t('common.loading')}</p>}
+          {!phoneMode() && provider === 'claude' && readyList?.length === 0 && <p className="muted small">{t('profile.newSessionHint')}</p>}
           {!phoneMode() && <AccountField ready={readyAccounts} value={account} onChange={setAccount} />}
           {!created && <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />}
           <label className="field">

@@ -127,7 +127,7 @@ impl Notifier {
                             send_desktop_notification(
                                 &format!("5h Quota Recovered · {}", acc.label),
                                 &format!(
-                                    "{} session window recovered to {:.0}%.",
+                                    "{} 5-hour quota is back to {:.0}% remaining.",
                                     acc.provider_name, curr
                                 ),
                             ),
@@ -286,10 +286,10 @@ pub fn clock_alerts(
                     } else {
                         lang.fill(
                             [
-                                "{0}의 {1}가 {2}분 뒤 다시 찹니다.",
-                                "{0}: {1} is back in {2} min.",
-                                "{0} の{1}は{2}分後に戻ります。",
-                                "{0} 的{1}将在 {2} 分钟后恢复。",
+                                "{0} · {1} 초기화까지 {2}분 이내입니다.",
+                                "{0}: {1} resets within {2} min.",
+                                "{0} の{1}は{2}分以内にリセットされます。",
+                                "{0} 的{1}将在 {2} 分钟内重置。",
                             ],
                             &[&acc.label, &window, &m],
                         )
@@ -335,10 +335,10 @@ pub fn clock_alerts(
                         key: format!("evaporate:{base}:{step}"),
                         title: lang.fill(
                             [
-                                "안 쓴 한도 증발 임박",
+                                "남은 한도 초기화 임박",
                                 "Unused quota about to reset",
-                                "未使用の枠がまもなく失効",
-                                "未用额度即将作废",
+                                "利用枠がまもなくリセットされます",
+                                "剩余额度即将重置",
                             ],
                             &[],
                         ),

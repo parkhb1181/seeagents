@@ -87,7 +87,7 @@ export function TerminalDrawer({ pane, onCollapse }: { pane: PaneRef; onCollapse
       await api.closeTerminal(termId.current ?? sessionTermId(pane.provider, pane.id));
       onCollapse();
     } catch (error) {
-      setEndError(t('common.failed', { msg: error instanceof Error ? error.message : String(error) }));
+      setEndError(t('terminal.endFailed', { msg: error instanceof Error ? error.message : String(error) }));
     } finally {
       setEnding(false);
     }

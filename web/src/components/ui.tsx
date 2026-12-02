@@ -3,7 +3,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Copy, X } from 'lucide-react';
 import { copyText } from '../lib/actions';
-import { useT } from '../i18n';
+import { useT, type TKey } from '../i18n';
 import { splitRedacted } from '../lib/blocks';
 import { fmtPercent, quotaLevel } from '../lib/format';
 import type { Expression } from '../lib/status';
@@ -458,11 +458,11 @@ export function StateCard({
   );
 }
 
-export function ListState({ error, loading, title, body }: {
-  error: string | null; loading: boolean; title: string; body: string;
+export function ListState({ error, errorKey = 'common.failed', loading, title, body }: {
+  error: string | null; errorKey?: TKey; loading: boolean; title: string; body: string;
 }) {
   const { t } = useT();
-  if (error) return <InlineError>{t('common.failed', { msg: error })}</InlineError>;
+  if (error) return <InlineError>{t(errorKey, { msg: error })}</InlineError>;
   if (loading) return <Skeleton lines={6} />;
   return <StateCard title={title} body={body} />;
 }

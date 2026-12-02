@@ -674,7 +674,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
             onHover={(zone) => setHoverZone(zone ? { index: 0, zone } : null)}
           />
         )}
-        <StateCard title={t('state.pickTitle')} body={t('state.pickBody')} />
+        <StateCard title={t('state.pickTitle')} body={t(phoneMode() ? 'state.pickPhone' : 'state.pickBody')} />
       </div>
     );
   } else {

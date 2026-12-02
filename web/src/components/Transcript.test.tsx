@@ -28,10 +28,10 @@ it('offers chapter actions on both message roles and forks only assistant replie
   ];
   const html = renderToStaticMarkup(<Transcript state={{ ...state, events }} live={false} changesOnly={false}
     fork={vi.fn()} onChapter={vi.fn()} chapters={{ '1:0': 'First', '3:0': null }} />);
-  expect(html).toContain('Chapters (1)');
-  expect(html).toContain('aria-label="Remove chapter"');
-  expect(html).toContain('aria-label="Pin chapter"');
-  expect(html.match(/aria-label="Fork from here"/g)).toHaveLength(1);
+  expect(html).toContain('Conversation bookmarks (1)');
+  expect(html).toContain('aria-label="Remove bookmark"');
+  expect(html).toContain('aria-label="Bookmark this message"');
+  expect(html.match(/aria-label="Branch after this reply"/g)).toHaveLength(1);
   expect(html).toContain('data-message-key="2:0"');
 });
 

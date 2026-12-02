@@ -1,3 +1,4 @@
+import { EmptyState } from './common';
 import { useEffect, useState } from 'react';
 import { Search } from 'lucide-react';
 import { api } from '../api';
@@ -21,7 +22,7 @@ export function ArtifactsView({ onOpenSession }: { onOpenSession: (ref: PaneRef)
     return !f || a.path.toLowerCase().includes(f) || a.session_title.toLowerCase().includes(f);
   });
   if (error || !list?.length) return (
-    <ListState error={error} loading={!list} title={t('library.noArtifacts')} body={t('library.noArtifactsBody')} />
+    <ListState error={error} errorKey="library.artifactsError" loading={!list} title={t('library.noArtifacts')} body={t('library.noArtifactsBody')} />
   );
   return (
     <>
@@ -30,6 +31,7 @@ export function ArtifactsView({ onOpenSession }: { onOpenSession: (ref: PaneRef)
         <Search size={14} aria-hidden="true" />
         <input type="search" value={filter} placeholder={t('library.filter')} aria-label={t('library.filter')} onChange={(e) => setFilter(e.target.value)} />
       </div>
+      {shown.length === 0 && <EmptyState role="status">{t('library.artifactsNoMatch', { q: filter.trim() })}</EmptyState>}
       <ul className="library-list">
         {shown.map((a) => (
           <li key={a.path} className={`library-item${a.exists ? '' : ' gone'}`}>

@@ -43,6 +43,8 @@ pub struct Notice {
     /// For an approval: the id of the waiting request (to answer it from a push).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
+    #[serde(skip)]
+    is_question: bool,
 }
 
 #[derive(Default)]
@@ -59,7 +61,7 @@ fn log() -> &'static Mutex<Log> {
 
 /// Record a notice; returns it with its sequence number.
 pub fn record(kind: Kind, key: Option<String>, project: Option<String>, title: &str) -> Notice {
-    record_with(kind, key, project, title, None)
+    record_with(kind, key, project, title, None, false)
 }
 
 /// [`record`] with the id of the approval it is about.
@@ -69,6 +71,7 @@ fn record_with(
     project: Option<String>,
     title: &str,
     approval: Option<String>,
+    is_question: bool,
 ) -> Notice {
     let mut l = log().lock().unwrap_or_else(|e| e.into_inner());
     l.seq += 1;
@@ -80,6 +83,7 @@ fn record_with(
         project: project.map(|p| p.chars().take(60).collect()),
         title: crate::board::redact::summary(title, 120),
         approval,
+        is_question,
     };
     l.list.push_back(n.clone());
     while l.list.len() > KEEP {
@@ -285,10 +289,8 @@ pub fn ensure_watcher() {
                 pending.iter().map(|a| a.id.clone()).collect();
             if !first {
                 for a in pending.iter().filter(|a| !last_approvals.contains(&a.id)) {
-                    let what = a
-                        .questions
-                        .as_ref()
-                        .and_then(|q| q.first())
+                    let question = a.questions.as_ref().and_then(|questions| questions.first());
+                    let what = question
                         .map(|q| q.question.clone())
                         .unwrap_or_else(|| format!("{}: {}", a.tool, a.detail));
                     fresh.push(record_with(
@@ -297,6 +299,7 @@ pub fn ensure_watcher() {
                         a.project.clone(),
                         &what,
                         Some(a.id.clone()),
+                        question.is_some(),
                     ));
                 }
             }
@@ -342,18 +345,30 @@ async fn send_external(fresh: &[Notice]) {
     else {
         return;
     };
-    let label = |k: Kind| match k {
-        Kind::Needs => "needs you",
-        Kind::Approval => "asks for permission",
-        Kind::Failed => "failed",
-        Kind::Done => "finished",
-    };
     let req = if ext.kind == "ntfy" {
         let first = wanted[0];
+        let lang = crate::desktop::language();
+        let label = lang.pick(match first.kind {
+            Kind::Needs => ["응답 필요", "Needs input", "入力待ち", "需要回应"],
+            Kind::Approval if first.is_question => [
+                "답변 필요",
+                "Question to answer",
+                "質問への回答待ち",
+                "有问题待回答",
+            ],
+            Kind::Approval => [
+                "권한 요청",
+                "Permission request",
+                "権限リクエスト",
+                "权限请求",
+            ],
+            Kind::Failed => ["실패", "Failed", "失敗", "失败"],
+            Kind::Done => ["완료", "Finished", "完了", "已完成"],
+        });
         let title = format!(
             "SeeAgents - {} {}",
             first.project.as_deref().unwrap_or(""),
-            label(first.kind)
+            label
         );
         // No control characters in a header (a folder name could carry one).
         let title: String = title.chars().filter(|c| !c.is_control()).collect();
@@ -373,7 +388,7 @@ async fn send_external(fresh: &[Notice]) {
             .collect::<Vec<_>>()
             .join("\n");
         if body.trim().is_empty() {
-            body = label(first.kind).to_owned();
+            body = label.to_owned();
         }
         http.post(url)
             .header("Title", title.trim().to_owned())
@@ -490,6 +505,7 @@ mod tests {
             project: project.map(str::to_owned),
             title: String::new(),
             approval: None,
+            is_question: false,
         };
         assert!(!push_allowed(&n(Some("side-project")), &prefs));
         assert!(push_allowed(&n(Some("main-app")), &prefs));
@@ -506,6 +522,7 @@ mod tests {
             project: None,
             title: String::new(),
             approval: None,
+            is_question: false,
         };
         let fresh = [
             notice(Kind::Needs, "same"),

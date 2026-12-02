@@ -19,6 +19,14 @@ fn n1(value: f64) -> String {
     format!("{value:.1}")
 }
 
+fn banked_unit(count: usize) -> &'static str {
+    if count == 1 {
+        "Banked Reset"
+    } else {
+        "Banked Resets"
+    }
+}
+
 impl Text {
     pub fn new(lang: &str) -> Self {
         Self(Lang::parse(lang))
@@ -53,10 +61,14 @@ impl Text {
     ) -> String {
         self.t(
             [
-                "7일 내 리셋권 {0}개 만료 — 가장 빠른 만료까지 {1}시간 (증발 위험 ~{2} tok · ≈ ${3})",
-                "{0} Banked Resets expiring within 7 days — soonest in {1}h (~{2} tok · ≈ ${3} at risk)",
-                "7日以内に Banked Reset {0}個が失効 — 最短であと{1}時間(失効リスク 約 {2} tok · ≈ ${3})",
-                "7 天内有 {0} 个 Banked Reset 到期 — 最早在 {1} 小时后(可能损失约 {2} tok · ≈ ${3})",
+                "리셋권(Banked Reset) {0}개 · 가장 빠른 만료까지 약 {1}시간 (약 {2}토큰 · ≈ ${3})",
+                if count == 1 {
+                    "{0} Banked Reset expires in about {1}h (~{2} tok · ≈ ${3} at risk)"
+                } else {
+                    "{0} Banked Resets · next expiry in about {1}h (~{2} tok · ≈ ${3} at risk)"
+                },
+                "Banked Reset {0}個。次の有効期限まで約{1}時間（約{2}トークン、約${3}相当）",
+                "有 {0} 个 Banked Reset，最近的一个约 {1} 小时后到期（约 {2} 个词元，价值约 ${3}）",
             ],
             &[&count, &n0(hours), &tokens, &n0(value)],
         )
@@ -76,7 +88,7 @@ impl Text {
             ),
             self.t(
                 [
-                    "현재 한도를 끝까지 소진한 뒤 만료(~{0}시간) 전에 Banked Reset을 발동해야 손해가 없습니다.",
+                    "현재 한도를 먼저 사용하고 약 {0}시간 안에 리셋권을 사용하세요.",
                     "Exhaust your current quota first, then trigger your Banked Reset before it evaporates in ~{0}h.",
                     "現在の枠を使い切ってから、失効(約{0}時間後)の前に Banked Reset を発動してください。",
                     "请先用完当前额度,再在到期(约 {0} 小时后)之前触发 Banked Reset,以免浪费。",
@@ -104,28 +116,24 @@ impl Text {
         tier: &str,
         count: usize,
         days: f64,
-        expiring_tokens: &str,
+        total_tokens: &str,
         remaining_tokens: &str,
         value: f64,
     ) -> (String, String) {
-        let word = if count == 1 {
-            "Banked Reset"
-        } else {
-            "Banked Resets"
-        };
+        let word = banked_unit(count);
         (
             self.t(
                 [
-                    "{0} — 7일 내 리셋권 {1}개 만료 · 최단 D-{2} (~{3} tok)",
-                    "{0} — {1} {4} expiring within 7 days · soonest D-{2} (~{3} tok)",
-                    "{0} — 7日以内に Banked Reset {1}個が失効 · 最短 D-{2}(約 {3} tok)",
-                    "{0} — 7 天内有 {1} 个 Banked Reset 到期 · 最早 D-{2}(约 {3} tok)",
+                    "{0} — 리셋권 {1}개 만료 D-{2} (~{3} tok)",
+                    "{0} — {1} {4} expiring D-{2} (~{3} tok)",
+                    "{0} — Banked Reset {1}個が D-{2} で失効(約 {3} tok)",
+                    "{0} — {1} 个 Banked Reset 将于 D-{2} 到期(约 {3} tok)",
                 ],
-                &[&tier, &count, &n0(days), &expiring_tokens, &word],
+                &[&tier, &count, &n0(days), &total_tokens, &word],
             ),
             self.t(
                 [
-                    "현재 남은 ~{0} tok를 먼저 소진한 뒤 Banked Reset을 발동해야 ≈ ${1} 가치 증발을 막을 수 있습니다.",
+                    "남은 약 {0}토큰을 먼저 사용한 뒤, 약 ${1} 상당의 리셋권을 만료 전에 사용하세요.",
                     "Cook your remaining ~{0} tok first so you can trigger Banked Resets before ≈ ${1} in value evaporates.",
                     "残り約 {0} tok を先に消化してから Banked Reset を発動すると、≈ ${1} 分の失効を防げます。",
                     "请先用完剩余约 {0} tok,再触发 Banked Reset,以免约 ${1} 的价值作废。",
@@ -138,24 +146,24 @@ impl Text {
     pub fn banked_with_days(self, count: usize, tokens: &str, days: f64) -> String {
         self.t(
             [
-                "Banked Reset {0}개 (+~{1} tok · 최단 만료 {2}일)",
-                "{0} Banked Resets (+~{1} tok · soonest {2}d)",
+                "리셋권 {0}개 (+~{1} tok · 최단 만료 {2}일)",
+                "{0} {3} (+~{1} tok · soonest {2}d)",
                 "Banked Reset {0}個(+約 {1} tok · 最短で{2}日後に失効)",
                 "{0} 个 Banked Reset(+约 {1} tok · 最早 {2} 天后到期)",
             ],
-            &[&count, &tokens, &n0(days)],
+            &[&count, &tokens, &n0(days), &banked_unit(count)],
         )
     }
 
     pub fn banked(self, count: usize, tokens: &str) -> String {
         self.t(
             [
-                "Banked Reset {0}개 (+~{1} tok)",
-                "{0} Banked Resets (+~{1} tok)",
+                "리셋권 {0}개 (+~{1} tok)",
+                "{0} {2} (+~{1} tok)",
                 "Banked Reset {0}個(+約 {1} tok)",
                 "{0} 个 Banked Reset(+约 {1} tok)",
             ],
-            &[&count, &tokens],
+            &[&count, &tokens, &banked_unit(count)],
         )
     }
 
@@ -190,7 +198,7 @@ impl Text {
             self.t(
                 [
                     "초기화 전 남은 주간 용량을 최우선으로 소진하세요.",
-                    "Burn your remaining weekly quota before it resets to zero.",
+                    "Use your remaining weekly quota before it resets.",
                     "リセット前に、残りの週次枠を最優先で消化してください。",
                     "请在重置前优先用完剩余的每周额度。",
                 ],
@@ -254,10 +262,10 @@ impl Text {
     pub fn session_window(self, hours: f64, percent: f64) -> String {
         self.t(
             [
-                "진행 중인 5h 창 {0}h 남음 (잔여 {1}%)",
-                "Active 5h window ({0}h left · {1}% remaining)",
-                "進行中の5時間枠 残り{0}時間(残量 {1}%)",
-                "进行中的 5 小时窗口还剩 {0} 小时(剩余 {1}%)",
+                "5시간 한도 {1}% 남음 · 초기화까지 {0}시간",
+                "5-hour quota {1}% remaining · resets in {0}h",
+                "5時間枠の残り {1}% · リセットまで{0}時間",
+                "5 小时额度剩余 {1}%，{0} 小时后重置",
             ],
             &[&n1(hours), &n0(percent)],
         )
@@ -267,19 +275,19 @@ impl Text {
         (
             self.t(
                 [
-                    "이미 열린 5시간 창({0}% 남음) 먼저 소진",
-                    "Finish open 5h window ({0}% left)",
-                    "すでに開いている5時間枠(残り {0}%)を先に消化",
-                    "先用完已开启的 5 小时窗口(剩余 {0}%)",
+                    "5시간 한도 {0}% 남음 · 이 계정부터 사용하세요",
+                    "Use this account's remaining 5-hour quota ({0}%) first",
+                    "5時間枠の残り {0}% を先に利用",
+                    "优先使用当前 5 小时额度（剩余 {0}%）",
                 ],
                 &[&n0(percent)],
             ),
             self.t(
                 [
-                    "진행 중인 5시간 세션 잔여량을 마무리한 뒤 다음 계정으로 넘어가세요.",
-                    "Finish burning your active 5-hour session window before switching accounts.",
-                    "進行中の5時間セッションの残りを使い切ってから、次のアカウントに切り替えてください。",
-                    "请先用完当前 5 小时会话的剩余额度,再切换到下一个账号。",
+                    "5시간 한도가 초기화되기 전에 남은 양을 사용한 뒤 계정을 전환하세요.",
+                    "Use the remaining 5-hour quota before it resets, then switch accounts.",
+                    "5時間枠がリセットされる前に残りを使ってから、次のアカウントに切り替えてください。",
+                    "请在 5 小时额度重置前用完剩余额度，再切换账号。",
                 ],
                 &[],
             ),
@@ -289,10 +297,10 @@ impl Text {
     pub fn session_active(self, percent: f64) -> String {
         self.t(
             [
-                "5h 세션 진행 중 (잔여 {0}%)",
-                "5h session active ({0}% left)",
-                "5時間セッション進行中(残り {0}%)",
-                "5 小时会话进行中(剩余 {0}%)",
+                "5시간 한도 {0}% 남음",
+                "5-hour quota · {0}% remaining",
+                "5時間枠の残り {0}%",
+                "5 小时额度剩余 {0}%",
             ],
             &[&n0(percent)],
         )
@@ -427,12 +435,12 @@ impl Text {
     pub fn exhausted_banked_ready(self, count: usize) -> String {
         self.t(
             [
-                "한도 소진 → Banked Reset {0}개 즉시 발동 가능",
-                "Quota empty — {0} Banked Resets ready to trigger",
+                "한도 소진 → 리셋권 {0}개 즉시 발동 가능",
+                "Quota empty — {0} {1} ready to use",
                 "枠を使い切りました → Banked Reset {0}個をすぐに発動できます",
                 "额度已用完 → 可立即触发 {0} 个 Banked Reset",
             ],
-            &[&count],
+            &[&count, &banked_unit(count)],
         )
     }
 
@@ -440,16 +448,16 @@ impl Text {
         (
             self.t(
                 [
-                    "{0} — Banked Reset {1}개 즉시 발동 가능",
-                    "{0} — {1} Banked Resets ready to trigger",
+                    "{0} — 리셋권 {1}개 즉시 발동 가능",
+                    "{0} — {1} {2} ready to use",
                     "{0} — Banked Reset {1}個をすぐに発動できます",
                     "{0} — 可立即触发 {1} 个 Banked Reset",
                 ],
-                &[&tier, &count],
+                &[&tier, &count, &banked_unit(count)],
             ),
             self.t(
                 [
-                    "{0} 설정에서 Banked Reset을 발동해 주간 한도를 즉시 복구하세요.",
+                    "{0} 설정에서 리셋권을 사용하면 주간 한도가 초기화됩니다.",
                     "Trigger a Banked Reset in {0} settings to restore full weekly quota immediately.",
                     "{0} の設定で Banked Reset を発動すると、週次枠がすぐに回復します。",
                     "在 {0} 设置中触发 Banked Reset,即可立即恢复每周额度。",
@@ -563,7 +571,7 @@ impl Text {
     pub fn weekly_quota_reset(self) -> String {
         self.t(
             [
-                "주간 쿼터 초기화",
+                "주간 한도 초기화",
                 "Weekly quota reset",
                 "週次枠のリセット",
                 "每周额度重置",
@@ -658,6 +666,19 @@ mod tests {
                 "non-English text in en: {en}"
             );
         }
+    }
+
+    #[test]
+    fn expiring_banked_resets_identify_the_next_expiry() {
+        let t = Text::new("en");
+        assert!(
+            t.banked_expiring_soon(1, 4.0, "2M", 1.0)
+                .starts_with("1 Banked Reset expires")
+        );
+        assert!(
+            t.banked_expiring_soon(2, 4.0, "2M", 1.0)
+                .starts_with("2 Banked Resets · next expiry")
+        );
     }
 
     #[test]

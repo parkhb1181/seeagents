@@ -253,11 +253,13 @@ const SessionRow = memo(function SessionRow({
   const onPhone = phoneMode();
   const key = sessionKey(s);
   const ref: PaneRef = { provider: s.provider, id: s.id };
+  const { settings: { privacy } } = useSettings();
+  const hideEmails = privacy.mask || privacy.redactSecrets;
   const custom = m.title?.trim();
   const fullName = custom || s.title || t('sidebar.untitled');
   // A name the user gave is shown as typed; a first request is tidied for the list.
-  const name = custom || (s.title ? displayTitle(s.title) : t('sidebar.untitled'));
-  const label = `${folderOf(s)} · ${fullName}`;
+  const name = maskEmails(custom || (s.title ? displayTitle(s.title) : t('sidebar.untitled')), hideEmails);
+  const label = maskEmails(`${folderOf(s)} · ${fullName}`, hideEmails);
   const hidden = Boolean(m.archived);
   const openRef = (r: PaneRef) => actions.open(r);
   if (renaming) {
@@ -547,6 +549,9 @@ export const Sidebar = memo(function Sidebar({
     );
   };
   const boardKeys = useMemo(() => new Set(sessions.map(sessionKey)), [sessions]);
+  const archivedHistoryKeys = useMemo(() => Object.keys(meta).filter(key => meta[key]?.archived && !boardKeys.has(key)), [meta, boardKeys]);
+  const hiddenCount = archived.length + archivedHistoryKeys.length;
+  const historyHide = useMemo(() => showArchived ? boardKeys : new Set([...boardKeys, ...archivedHistoryKeys]), [boardKeys, archivedHistoryKeys, showArchived]);
   const expression = useMemo(() => expressionFor(sessions), [sessions]);
   const trimmed = query.trim();
   // The box filters the list; Enter searches inside the conversations (library search).
@@ -797,17 +802,17 @@ export const Sidebar = memo(function Sidebar({
             );
           })}
         </div>
-        {archived.length > 0 && (
+        {hiddenCount > 0 && (
           <section className="group group-archived">
             <button type="button" className="hidden-toggle" aria-expanded={showArchived} onClick={() => setShowArchived((v) => !v)}>
               {showArchived ? <EyeOff size={13} aria-hidden="true" /> : <Eye size={13} aria-hidden="true" />}
-              <span>{showArchived ? t('sidebar.hideHidden') : t('sidebar.showHidden', { n: archived.length })}</span>
+              <span>{showArchived ? t('sidebar.hideHidden') : t('sidebar.showHidden', { n: hiddenCount })}</span>
             </button>
             {showArchived && <ul>{archived.map((s) => renderRow(s))}</ul>}
           </section>
         )}
         {hiddenDone > 0 && <p className="muted small sidebar-empty">{t('sidebar.hiddenDone', { n: hiddenDone })}</p>}
-        <PastSessions query={query} hide={boardKeys} paneNumbers={paneNumbers} onOpen={onOpen} onOpenNew={onOpenNew} />
+        <PastSessions query={query} hide={historyHide} paneNumbers={paneNumbers} onOpen={onOpen} onOpenNew={onOpenNew} />
       </div>
       {foot}
       {worktreeCwd && <WorktreesDialog cwd={worktreeCwd} sessions={sessions} onOpen={onOpen} onClose={() => setWorktreeCwd(null)} />}

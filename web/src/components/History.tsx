@@ -6,6 +6,8 @@ import { dateFormat, maskEmails } from '../lib/format';
 import { useSessionMeta, useSettings } from '../state/app';
 import type { HistoryItem, PaneRef } from '../types';
 
+const PAGE_SIZE = 60;
+const HISTORY_LIMIT = 200; // Server cap in board/history.rs.
 const DEBOUNCE_MS = 250;
 
 /** "Past sessions": every session on this computer, not only the board's last day. */
@@ -34,12 +36,13 @@ export function PastSessions({
   const searching = query.trim() !== '';
   const show = open || searching;
 
+  const limit = Math.min(PAGE_SIZE + hide.size, HISTORY_LIMIT);
   useEffect(() => {
     if (!show) return;
     let live = true;
     const id = setTimeout(
       () => {
-        api.getHistory(query.trim()).then(
+        api.getHistory(query.trim(), limit).then(
           (page) => {
             if (!live) return;
             setItems(page.items);
@@ -55,9 +58,14 @@ export function PastSessions({
       live = false;
       clearTimeout(id);
     };
-  }, [show, query, searching]);
+  }, [show, query, searching, limit]);
 
-  const rows = (items ?? []).filter((i) => !hide.has(`${i.provider}:${i.id}`));
+  const visible = (items ?? []).filter(i => !hide.has(`${i.provider}:${i.id}`));
+  const rows = visible.slice(0, PAGE_SIZE);
+  const fetched = items?.length ?? 0;
+  const excluded = fetched - visible.length;
+  const countKnown = fetched === total || excluded === hide.size;
+  const count = countKnown ? total - excluded : visible.length;
   const dateFmt = dateFormat(lang, { month: 'short', day: 'numeric' });
 
   return (
@@ -66,14 +74,14 @@ export function PastSessions({
         <button type="button" aria-expanded={show} title={t('sidebar.historyHint')} onClick={() => setOpen((v) => !v)}>
           <HistoryIcon size={12} aria-hidden="true" />
           <span className="group-title">{t('sidebar.history')}</span>
-          {items && <span className="count">{rows.length < total ? total : rows.length}</span>}
+          {items && <span className="count">{count}{!countKnown && '+'}</span>}
           <ChevronRight size={12} className="group-chev" aria-hidden="true" />
         </button>
       </h2>
       {show && (
         <>
           {error && <p className="inline-error small sidebar-empty">{t('sidebar.historyError')}</p>}
-          {!error && items && rows.length === 0 && <p className="muted small sidebar-empty">{t('sidebar.historyEmpty')}</p>}
+          {!error && items && countKnown && rows.length === 0 && <p className="muted small sidebar-empty">{t('sidebar.historyEmpty')}</p>}
           <ul>
             {rows.map((item) => {
               const key = `${item.provider}:${item.id}`;
@@ -103,7 +111,8 @@ export function PastSessions({
               );
             })}
           </ul>
-          {total > (items?.length ?? 0) && <p className="muted small sidebar-empty">{t('sidebar.historyMore', { n: total - (items?.length ?? 0) })}</p>}
+          {items && !error && (countKnown ? count > rows.length && <p className="muted small sidebar-empty">{t('sidebar.historyMore', { n: count - rows.length })}</p>
+            : <p className="muted small sidebar-empty">{t('sidebar.historyLimited')}</p>)}
         </>
       )}
     </section>

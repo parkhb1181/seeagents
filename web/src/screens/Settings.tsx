@@ -162,7 +162,7 @@ export function Settings() {
   const checkUpdates = () => {
     setUpdate(t('common.loading'));
     api.checkUpdates().then(
-      (u) => setUpdate(u.update_available ? t('set.updateAvailable', { v: u.latest_version ?? '' }) : t('set.upToDate')),
+      (u) => setUpdate(u.last_error ? t('common.failed', { msg: u.last_error }) : u.update_available ? t('set.updateAvailable', { v: u.latest_version ?? '' }) : t('set.upToDate')),
       (e: unknown) => setUpdate(t('common.failed', { msg: e instanceof Error ? e.message : String(e) })),
     );
   };

@@ -726,11 +726,32 @@
   },
   "terminal": {
     "title": "Terminal in this folder",
-    "open": "Shell in the session's folder",
+    "open": "Shell connected",
     "connecting": "Opening…",
     "closed": "The terminal closed.",
     "resume": "Resume this session here",
-    "reopen": "Open again"
+    "reopen": "Open again",
+    "resize": "Resize terminal",
+    "collapse": "Collapse terminal",
+    "end": "End terminal"
+  },
+  "tabs": {
+    "label": "Open tabs",
+    "add": "Add tab",
+    "close": "Close {title}",
+    "newSession": "New {agent} session",
+    "terminal": "Terminal",
+    "openSession": "Open existing session",
+    "full": "All {n} panes are open. Close a tab to add another.",
+    "pickFolder": "Choose a folder",
+    "noFolders": "No recent folders",
+    "browse": "Browse…",
+    "pickFailed": "Could not choose a folder.",
+    "back": "Back",
+    "searchSessions": "Search sessions",
+    "noMatch": "No matching sessions",
+    "closeTerminal": "Close terminal in {name}",
+    "phoneNoTerminal": "Terminals are unavailable remotely."
   },
   "git": {
     "stagedOnly": "Staged only",

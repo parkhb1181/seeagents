@@ -136,9 +136,19 @@ export interface PaneRef {
   id: string;
 }
 
+/** A terminal tab of its own: `id` = `term-…`, `cwd` = its folder. */
+export interface TerminalRef {
+  provider: 'terminal';
+  id: string;
+  cwd: string;
+}
+
+/** What a pane (tab) of the workspace shows: a session or a terminal. */
+export type LayoutPane = PaneRef | TerminalRef;
+
 export interface LayoutState {
   view: 'split' | 'single';
-  panes: PaneRef[];
+  panes: LayoutPane[];
   focus: number;
   sidebarOpen: boolean;
   /** Column width weights (one per column, adding up to 10000). Absent: equal widths. */

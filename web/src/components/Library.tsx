@@ -686,11 +686,12 @@ export function NewSessionDialog({
   onOpen,
   initialProvider = 'claude',
 }: {
-  initialProvider?: BoardProvider;
   folders: string[];
   onClose: () => void;
   /** Open the new session in a pane right away (when its id is known at once). */
   onOpen?: (ref: PaneRef) => void;
+  /** Agent picked when the dialog opens (the tab bar's + menu names one). */
+  initialProvider?: BoardProvider;
 }) {
   const { t } = useT();
   const models = useModels();

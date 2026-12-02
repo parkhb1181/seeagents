@@ -2,17 +2,18 @@ import { PALETTE_KEY, type PaneCommand } from './CommandPalette';
 import { RewindDialog } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
 import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
-import { ArrowUp, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Plus, Terminal as TerminalSquare, Square, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
+import { AppWindow, ArrowUp, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Plus, Terminal as TerminalSquare, Square, SquareArrowOutUpRight, X } from 'lucide-react';
 import { api, ApiError } from '../api';
 import { approvalsFor } from '../lib/approvals';
 import { QuestionForm } from './Phone';
 import { VoiceInput } from './VoiceInput';
 import { phoneMode } from '../lib/phone';
+import { drawerOpen, setDrawerOpen } from '../lib/terminals';
 import { imageForUpload, imageLines, PHONE_MAX_BYTES } from '../lib/attach';
 import { PortLinks } from './PortLinks';
 // Opened from the pane header only: loaded on first use (the terminal brings xterm).
 const ReviewPanel = lazy(() => import('./Review').then((m) => ({ default: m.ReviewPanel })));
-const TerminalPanel = lazy(() => import('./TerminalPanel').then((m) => ({ default: m.TerminalPanel })));
+const TerminalDrawer = lazy(() => import('./TerminalDrawer').then((m) => ({ default: m.TerminalDrawer })));
 import { LimitBanner } from './LimitBanner';
 import { useT, type TKey } from '../i18n';
 import { fmtDuration } from '../lib/format';
@@ -74,10 +75,12 @@ const EDGE = 0.25;
  */
 export function DropTarget({
   canSplit,
+  canReplace = true,
   hover,
   onHover,
 }: {
   canSplit: boolean;
+  canReplace?: boolean;
   hover: DropZone | null;
   onHover: (zone: DropZone | null) => void;
 }) {
@@ -94,7 +97,7 @@ export function DropTarget({
       ['bottom', 1 - fy],
     ];
     const [near, dist] = edges.reduce((a, b) => (b[1] < a[1] ? b : a));
-    const zone: DropZone = canSplit && dist < EDGE ? near : 'replace';
+    const zone: DropZone | null = canSplit && (dist < EDGE || !canReplace) ? near : canReplace ? 'replace' : null;
     if (zone !== hover) onHover(zone);
   };
   return (
@@ -968,17 +971,19 @@ function PaneView({
   const [menu, setMenu] = useState(false);
   const [changesOnly, setChangesOnly] = useState(false);
   const [review, setReview] = useState(false);
-  const [terminal, setTerminal] = useState(false);
+  // The folder's terminal folds out under the conversation; open drawers come back after a reload.
+  const [terminal, setTerminalState] = useState(() => drawerOpen(sessionKey(paneRef)));
+  const setTerminal = useCallback((open: boolean) => { setTerminalState(open); setDrawerOpen(sessionKey(paneRef), open); }, [paneRef]);
   useEffect(() => {
     if (!focused || !session || phoneMode()) return;
     const onCommand = (event: Event) => {
       const command = (event as CustomEvent<PaneCommand>).detail;
       if (command === 'review') { setReview((v) => !v); setTerminal(false); }
-      if (command === 'terminal') { setTerminal((v) => !v); setReview(false); }
+      if (command === 'terminal') { setTerminal(!terminal); setReview(false); }
     };
     window.addEventListener(PALETTE_KEY, onCommand);
     return () => window.removeEventListener(PALETTE_KEY, onCommand);
-  }, [focused, session]);
+  }, [focused, session, terminal, setTerminal]);
   const [insert, setInsert] = useState<ComposerInsert | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
   const [more, setMore] = useState(false);
@@ -1151,7 +1156,6 @@ function PaneView({
           disabled={!hasTranscript || !session}
           onClick={() => {
             setReview((v) => !v);
-            setTerminal(false);
           }}
         >
           <GitCompare size={16} aria-hidden="true" />
@@ -1163,18 +1167,16 @@ function PaneView({
             aria-label={t('terminal.title')}
             title={t('terminal.title')}
             aria-pressed={terminal}
+            aria-expanded={terminal}
             disabled={!session}
-            onClick={() => {
-              setTerminal((v) => !v);
-              setReview(false);
-            }}
+            onClick={() => setTerminal(!terminal)}
           >
             <TerminalSquare size={16} aria-hidden="true" />
           </button>
         )}
         {!phoneMode() && (
           <button type="button" className="icon-btn" aria-label={t('pane.goWindow')} title={t('pane.goWindow')} disabled={!session} onClick={focusWindow}>
-            <SquareTerminal size={16} aria-hidden="true" />
+            <AppWindow size={16} aria-hidden="true" />
           </button>
         )}
         {session && (
@@ -1222,10 +1224,6 @@ function PaneView({
         <>
           {!hasTranscript ? (
             <div className="tx-wrap"><StateCard title={t('pane.phoneTranscriptUnavailable')} /></div>
-          ) : terminal ? (
-            <Suspense fallback={<div className="tx-wrap"><Skeleton lines={3} /></div>}>
-              <TerminalPanel pane={paneRef} />
-            </Suspense>
           ) : review ? (
             <Suspense fallback={<div className="tx-wrap"><Skeleton lines={3} /></div>}>
               <ReviewPanel key={here} pane={paneRef} title={title} onInsert={onReviewInsert} session={session} events={state.events} running={liveRunning || session.status === 'running' || session.status === 'needs'} />
@@ -1251,6 +1249,11 @@ function PaneView({
             <SubagentDock provider={session.provider} sessionId={session.id} subs={session.subagents} />
           )}
           <Composer session={session} account={account} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} />
+          {terminal && !phoneMode() && (
+            <Suspense fallback={null}>
+              <TerminalDrawer pane={paneRef} onCollapse={() => setTerminal(false)} />
+            </Suspense>
+          )}
         </>
       ) : archive ? (
         <Transcript state={state} live={false} changesOnly={changesOnly} />

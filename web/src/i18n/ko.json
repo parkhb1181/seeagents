@@ -726,11 +726,32 @@
   },
   "terminal": {
     "title": "이 폴더에서 터미널",
-    "open": "세션 폴더의 셸",
+    "open": "셸 연결됨",
     "connecting": "여는 중…",
     "closed": "터미널이 닫혔습니다.",
     "resume": "이 세션을 여기서 이어 하기",
-    "reopen": "다시 열기"
+    "reopen": "다시 열기",
+    "resize": "터미널 크기 조절",
+    "collapse": "터미널 접기",
+    "end": "터미널 종료"
+  },
+  "tabs": {
+    "label": "열린 탭",
+    "add": "탭 추가",
+    "close": "{title} 닫기",
+    "newSession": "새 {agent} 세션",
+    "terminal": "터미널",
+    "openSession": "기존 세션 열기",
+    "full": "패널 {n}개가 모두 열려 있습니다. 탭을 닫아 공간을 확보하세요.",
+    "pickFolder": "폴더 선택",
+    "noFolders": "최근 폴더 없음",
+    "browse": "찾아보기…",
+    "pickFailed": "폴더를 선택하지 못했습니다.",
+    "back": "뒤로",
+    "searchSessions": "세션 검색",
+    "noMatch": "일치하는 세션 없음",
+    "closeTerminal": "{name} 터미널 닫기",
+    "phoneNoTerminal": "원격에서는 터미널을 사용할 수 없습니다."
   },
   "git": {
     "stagedOnly": "스테이징된 것만",

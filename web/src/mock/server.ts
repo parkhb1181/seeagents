@@ -194,6 +194,8 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
     });
     return { hits: hits.slice(0, Number(q.get('limit') ?? 40)), partial: false, indexing: false };
   }
+  if (seg[0] === 'pick-folder') return { path: '/demo/project' };
+  if (seg[0] === 'terminal' && method === 'DELETE') return { closed: true };
   if (seg[0] === 'history') {
     const words = (q.get('q') ?? '').toLowerCase().split(/\s+/).filter(Boolean);
     const day = 86_400_000;

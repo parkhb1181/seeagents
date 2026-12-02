@@ -1,34 +1,47 @@
-//! A real terminal in a session's folder, inside the app: a PTY running the user's shell,
-//! streamed over a WebSocket to xterm.js.
+//! Real terminals inside the app: a PTY running the user's shell, streamed over a
+//! WebSocket to xterm.js.
 //!
 //! Browsers cannot put the API token on a WebSocket, so the page first asks for a
 //! single-use ticket over the normal (token-checked) API, then opens
-//! `/api/terminal/ws?ticket=…` within 30 seconds. The folder is the one the board has
-//! for the session. Never on the phone allow-list.
+//! `/api/terminal/ws?ticket=…` within 30 seconds. A ticket names a terminal id and a
+//! folder: the folder the board has for a session, or a real directory the page picked.
+//!
+//! Terminals outlive their socket. Each id keeps its shell running in the background
+//! with the last [`SCROLLBACK`] bytes of output, so a page that switches panes or
+//! reloads attaches again and sees where it was. A terminal ends only when its shell
+//! exits, the page closes it ([`close`]) or the server stops ([`close_all`]).
+//! Never on the phone allow-list.
 
 use axum::extract::ws::{Message, WebSocket};
 use portable_pty::{
-    Child, CommandBuilder, MasterPty, NativePtySystem, PtySize, PtySystem, SlavePty,
+    Child, ChildKiller, CommandBuilder, MasterPty, NativePtySystem, PtySize, PtySystem, SlavePty,
 };
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::{
+    sync::{Notify, broadcast, mpsc},
+    task::JoinSet,
+};
 
 const TICKET_TTL: Duration = Duration::from_secs(30);
-const MAX_TERMINALS: usize = 8;
+const MAX_TERMINALS: usize = 12;
 const MAX_TICKETS: usize = 64;
 const INPUT_QUEUE: usize = 32;
 const MAX_INPUT_BYTES: usize = 256 * 1024;
+/// Output kept per terminal and replayed to a page that attaches again.
+pub const SCROLLBACK: usize = 256 * 1024;
 
 struct Ticket {
+    term: String,
     cwd: PathBuf,
     expires: Instant,
+    claimed: bool,
 }
 
 fn tickets() -> &'static Mutex<HashMap<String, Ticket>> {
@@ -36,13 +49,26 @@ fn tickets() -> &'static Mutex<HashMap<String, Ticket>> {
     T.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn open_count() -> &'static Mutex<usize> {
-    static N: OnceLock<Mutex<usize>> = OnceLock::new();
-    N.get_or_init(|| Mutex::new(0))
+/// Terminal ids are plain tokens chosen by the page (`term-…`) or derived from a
+/// session (`s-…`, see [`session_term_id`]).
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// A ticket for a terminal in `cwd` (single use, 30 s).
-pub fn issue(cwd: PathBuf) -> String {
+/// The id of a session's own terminal (the drawer under its conversation).
+pub fn session_term_id(provider: &str, id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{provider}:{id}").as_bytes());
+    format!("s-{digest:x}")
+}
+
+/// A ticket for terminal `term` in `cwd` (single use, 30 s). An open terminal with
+/// that id is attached again; otherwise a new shell starts in `cwd`.
+pub fn issue(term: String, cwd: PathBuf) -> String {
     use rand::RngCore;
     let mut raw = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut raw);
@@ -62,18 +88,46 @@ pub fn issue(cwd: PathBuf) -> String {
     t.insert(
         ticket.clone(),
         Ticket {
+            term,
             cwd,
             expires: now + TICKET_TTL,
+            claimed: false,
         },
     );
     ticket
 }
 
-/// The folder for a ticket, once.
-pub fn redeem(ticket: &str) -> Option<PathBuf> {
+/// Reserve a ticket for one upgrade. Keep it until the socket attaches so
+/// closing the tab between reservation and upgrade also cancels the attach.
+pub fn redeem(ticket: &str) -> Option<String> {
     let mut t = tickets().lock().unwrap_or_else(|e| e.into_inner());
-    let v = t.remove(ticket)?;
-    (v.expires > Instant::now()).then_some(v.cwd)
+    let v = t.get_mut(ticket)?;
+    if v.claimed || v.expires <= Instant::now() {
+        return None;
+    }
+    v.claimed = true;
+    Some(ticket.to_owned())
+}
+
+fn attach(ticket: &str) -> Result<Arc<Term>, String> {
+    let mut t = tickets().lock().unwrap_or_else(|e| e.into_inner());
+    let ticket = t
+        .remove(ticket)
+        .filter(|v| v.claimed && v.expires > Instant::now())
+        .ok_or_else(|| "terminal ticket expired or closed".to_string())?;
+    // Lock order: tickets, then registry. Closing the tab cannot race creation.
+    open(&ticket.term, &ticket.cwd)
+}
+
+/// A folder the page may open a terminal in: an existing directory, given as an
+/// absolute path. Returned canonical (symlinks resolved).
+pub fn checked_dir(cwd: &str) -> Option<PathBuf> {
+    let p = Path::new(cwd);
+    if cwd.len() > 4096 || !p.is_absolute() || cwd.chars().any(char::is_control) {
+        return None;
+    }
+    let real = std::fs::canonicalize(p).ok()?;
+    real.is_dir().then_some(real)
 }
 
 /// Keystrokes and size changes from the page.
@@ -210,81 +264,263 @@ async fn shell_exited(child: &mut (dyn Child + Send + Sync)) {
     }
 }
 
-/// Run a shell in `cwd` and pipe it to `socket` until either side closes.
-pub async fn serve(mut socket: WebSocket, cwd: PathBuf) {
-    let full = {
-        let mut n = open_count().lock().unwrap_or_else(|e| e.into_inner());
-        let full = *n >= MAX_TERMINALS;
-        if !full {
-            *n += 1;
+#[derive(Clone)]
+enum Out {
+    Data(Arc<[u8]>),
+    End,
+}
+
+struct Screen {
+    ring: VecDeque<u8>,
+    ended: bool,
+}
+
+/// A shell that keeps running between page visits.
+struct Term {
+    cwd: PathBuf,
+    input: Mutex<Option<mpsc::Sender<String>>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    screen: Mutex<Screen>,
+    out: broadcast::Sender<Out>,
+    stop: Notify,
+}
+
+impl Term {
+    fn kill(&self) {
+        let _ = self.killer.lock().unwrap_or_else(|e| e.into_inner()).kill();
+        self.stop.notify_one();
+    }
+}
+
+fn registry() -> &'static Mutex<HashMap<String, Arc<Term>>> {
+    static R: OnceLock<Mutex<HashMap<String, Arc<Term>>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn push_ring(ring: &mut VecDeque<u8>, bytes: &[u8]) {
+    if bytes.len() >= SCROLLBACK {
+        ring.clear();
+        ring.extend(&bytes[bytes.len() - SCROLLBACK..]);
+        return;
+    }
+    let over = (ring.len() + bytes.len()).saturating_sub(SCROLLBACK);
+    ring.drain(..over);
+    ring.extend(bytes);
+}
+
+/// End terminal `id` (the page closed its tab or drawer). False when none was open.
+pub fn close(id: &str) -> bool {
+    let mut tickets = tickets().lock().unwrap_or_else(|e| e.into_inner());
+    tickets.retain(|_, t| t.term != id);
+    let term = registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id);
+    drop(tickets);
+    match term {
+        Some(t) => {
+            t.kill();
+            true
         }
-        full
+        None => false,
+    }
+}
+
+/// End every terminal (the server is stopping).
+#[cfg(not(test))]
+pub fn close_all() {
+    let mut tickets = tickets().lock().unwrap_or_else(|e| e.into_inner());
+    tickets.clear();
+    let all: Vec<_> = registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain()
+        .map(|(_, t)| t)
+        .collect();
+    drop(tickets);
+    for t in all {
+        t.kill();
+    }
+}
+
+/// Ids of the terminals running now.
+#[cfg(test)]
+pub fn open_ids() -> Vec<String> {
+    let mut ids: Vec<_> = registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The running terminal `id`, or a new shell in `cwd` under that id.
+fn open(id: &str, cwd: &Path) -> Result<Arc<Term>, String> {
+    open_with_shell(id, cwd, spawn_shell)
+}
+
+fn open_with_shell(
+    id: &str,
+    cwd: &Path,
+    spawn: impl FnOnce(&dyn SlavePty, &Path) -> Result<Box<dyn Child + Send + Sync>, String>,
+) -> Result<Arc<Term>, String> {
+    // Serialize creation and close so parallel attaches cannot oversubscribe
+    // the limit or create a second shell for the same id.
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = reg.get(id) {
+        return if t.cwd == cwd {
+            Ok(t.clone())
+        } else {
+            Err("terminal folder changed".into())
+        };
+    }
+    if reg.len() >= MAX_TERMINALS {
+        return Err("too many terminals open".into());
+    }
+    let pty = NativePtySystem::default()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| format!("terminal failed: {e}"))?;
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (in_tx, in_rx) = mpsc::channel::<String>(INPUT_QUEUE);
+    let pumps =
+        pump_io(&*pty.master, out_tx, in_rx).map_err(|e| format!("terminal failed: {e}"))?;
+    let child = spawn(&*pty.slave, cwd).map_err(|e| format!("shell failed: {e}"))?;
+    drop(pty.slave);
+    let (out, _) = broadcast::channel(1024);
+    let term = Arc::new(Term {
+        cwd: cwd.to_path_buf(),
+        input: Mutex::new(Some(in_tx)),
+        master: Mutex::new(Some(pty.master)),
+        killer: Mutex::new(child.clone_killer()),
+        screen: Mutex::new(Screen {
+            ring: VecDeque::new(),
+            ended: false,
+        }),
+        out,
+        stop: Notify::new(),
+    });
+    reg.insert(id.to_string(), term.clone());
+    drop(reg);
+    tokio::spawn(run(id.to_string(), term.clone(), child, out_rx, pumps));
+    Ok(term)
+}
+
+/// Own the shell: keep its output, hand it to attached pages, clean up when it ends.
+async fn run(
+    id: String,
+    term: Arc<Term>,
+    mut child: Box<dyn Child + Send + Sync>,
+    mut out_rx: mpsc::Receiver<Vec<u8>>,
+    pumps: JoinSet<()>,
+) {
+    let keep = |bytes: &[u8]| {
+        let mut screen = term.screen.lock().unwrap_or_else(|e| e.into_inner());
+        push_ring(&mut screen.ring, bytes);
+        let _ = term.out.send(Out::Data(Arc::from(bytes)));
     };
-    if full {
-        let _ = socket
-            .send(Message::Text("\r\n[too many terminals open]\r\n".into()))
+    {
+        let exited = shell_exited(&mut *child);
+        tokio::pin!(exited);
+        loop {
+            tokio::select! {
+                bytes = out_rx.recv() => match bytes {
+                    Some(b) => keep(&b),
+                    None => break,
+                },
+                _ = &mut exited => break,
+                _ = term.stop.notified() => break,
+            }
+        }
+    }
+    // The shell's last words.
+    while let Ok(b) = out_rx.try_recv() {
+        keep(&b);
+    }
+    {
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        if reg.get(&id).is_some_and(|t| Arc::ptr_eq(t, &term)) {
+            reg.remove(&id);
+        }
+    }
+    {
+        let mut screen = term.screen.lock().unwrap_or_else(|e| e.into_inner());
+        screen.ended = true;
+        let _ = term.out.send(Out::End);
+    }
+    drop(out_rx);
+    term.input.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(pumps);
+    let master = term.master.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // Terminating a shell and closing a Windows pseudoconsole can block.
+    let _ = tokio::task::spawn_blocking(move || {
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        drop(master);
+    })
+    .await;
+}
+
+/// Attach `socket` to terminal `id` (starting it in `cwd` when it is not running):
+/// replay its scrollback, then stream until the page or the shell goes away. The
+/// shell keeps running when only the page goes away.
+pub async fn serve(mut socket: WebSocket, ticket: String) {
+    let term = match attach(&ticket) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = socket
+                .send(Message::Text(format!("\r\n[{e}]\r\n").into()))
+                .await;
+            return;
+        }
+    };
+    // Snapshot and subscription under one lock: nothing is missed or sent twice.
+    let (replay, mut rx, ended) = {
+        let screen = term.screen.lock().unwrap_or_else(|e| e.into_inner());
+        let replay: Vec<u8> = screen.ring.iter().copied().collect();
+        (replay, term.out.subscribe(), screen.ended)
+    };
+    use futures_util::{SinkExt, StreamExt};
+    let (mut sink, mut stream) = socket.split();
+    if !replay.is_empty() && sink.send(Message::Binary(replay.into())).await.is_err() {
+        return;
+    }
+    if ended {
+        let _ = sink
+            .send(Message::Text("\r\n[process exited]\r\n".into()))
             .await;
         return;
     }
-    struct Slot;
-    impl Drop for Slot {
-        fn drop(&mut self) {
-            let mut n = open_count().lock().unwrap_or_else(|e| e.into_inner());
-            *n = n.saturating_sub(1);
-        }
-    }
-    let _slot = Slot;
-
-    let pty = match NativePtySystem::default().openpty(PtySize {
-        rows: 24,
-        cols: 80,
-        pixel_width: 0,
-        pixel_height: 0,
-    }) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = socket
-                .send(Message::Text(
-                    format!("\r\n[terminal failed: {e}]\r\n").into(),
-                ))
-                .await;
-            return;
-        }
-    };
-    let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
-    let (in_tx, in_rx) = mpsc::channel::<String>(INPUT_QUEUE);
-    let pumps = match pump_io(&*pty.master, out_tx, in_rx) {
-        Ok(pumps) => pumps,
-        Err(e) => {
-            let _ = socket
-                .send(Message::Text(
-                    format!("\r\n[terminal failed: {e}]\r\n").into(),
-                ))
-                .await;
-            return;
-        }
-    };
-    let mut child = match spawn_shell(&*pty.slave, &cwd) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = socket
-                .send(Message::Text(format!("\r\n[shell failed: {e}]\r\n").into()))
-                .await;
-            return;
-        }
-    };
-    drop(pty.slave);
-    let mut master = pty.master;
-    use futures_util::{SinkExt, StreamExt};
-    let (mut sink, mut stream) = socket.split();
     let input_full = tokio::select! {
-        _ = async {
-            while let Some(bytes) = out_rx.recv().await {
-                if sink.send(Message::Binary(bytes.into())).await.is_err() { break; }
+        exited = async {
+            loop {
+                match rx.recv().await {
+                    Ok(Out::Data(b)) => {
+                        if sink.send(Message::Binary(b.to_vec().into())).await.is_err() {
+                            return false;
+                        }
+                    }
+                    Ok(Out::End) | Err(broadcast::error::RecvError::Closed) => return true,
+                    // Too slow to keep up: the page attaches again and gets the scrollback.
+                    Err(broadcast::error::RecvError::Lagged(_)) => return false,
+                }
             }
-        } => false,
+        } => {
+            if exited {
+                let _ = sink.send(Message::Text("\r\n[process exited]\r\n".into())).await;
+            }
+            false
+        },
         full = async {
-            let master = &mut master;
             while let Some(Ok(msg)) = stream.next().await {
                 match msg {
                     Message::Text(text) => match serde_json::from_str::<In>(&text) {
@@ -292,19 +528,22 @@ pub async fn serve(mut socket: WebSocket, cwd: PathBuf) {
                             if d.len() > MAX_INPUT_BYTES {
                                 return true;
                             }
-                            match in_tx.try_send(d) {
+                            let input = term.input.lock().unwrap_or_else(|e| e.into_inner());
+                            let Some(input) = input.as_ref() else { return false; };
+                            match input.try_send(d) {
                                 Ok(()) => {}
                                 Err(mpsc::error::TrySendError::Full(_)) => return true,
-                                // The shell is gone: an ordinary end, not a full buffer.
                                 Err(mpsc::error::TrySendError::Closed(_)) => return false,
                             }
                         }
                         Ok(In::Resize { cols, rows }) => {
-                            let _ = master.resize(PtySize {
-                                rows: rows.clamp(2, 500),
-                                cols: cols.clamp(2, 500),
-                                pixel_width: 0, pixel_height: 0,
-                            });
+                            if let Some(m) = term.master.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                                let _ = m.resize(PtySize {
+                                    rows: rows.clamp(2, 500),
+                                    cols: cols.clamp(2, 500),
+                                    pixel_width: 0, pixel_height: 0,
+                                });
+                            }
                         }
                         Err(_) => {}
                     },
@@ -314,20 +553,7 @@ pub async fn serve(mut socket: WebSocket, cwd: PathBuf) {
             }
             false
         } => full,
-        _ = in_tx.closed() => false,
-        _ = shell_exited(&mut *child) => false,
     };
-    drop(out_rx);
-    drop(in_tx);
-    drop(pumps);
-    // Terminating a shell and closing a Windows pseudoconsole can block.
-    let cleanup = tokio::task::spawn_blocking(move || {
-        if !matches!(child.try_wait(), Ok(Some(_))) {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        drop(master);
-    });
     if input_full {
         let _ = tokio::time::timeout(
             Duration::from_secs(1),
@@ -335,28 +561,40 @@ pub async fn serve(mut socket: WebSocket, cwd: PathBuf) {
         )
         .await;
     }
-    let _ = cleanup.await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    static TICKET_TEST: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_fresh_ticket_works_even_when_many_are_unused() {
+        let _guard = TICKET_TEST.lock().unwrap();
         let issued: Vec<_> = (0..MAX_TICKETS + 5)
-            .map(|_| issue(PathBuf::from("/tmp")))
+            .map(|_| issue("term-a".into(), PathBuf::from("/tmp")))
             .collect();
-        assert_eq!(redeem(issued.last().unwrap()), Some(PathBuf::from("/tmp")));
+        assert_eq!(
+            redeem(issued.last().unwrap()),
+            Some(issued.last().unwrap().clone())
+        );
     }
 
     #[test]
     fn tickets_work_once() {
-        let t = issue(PathBuf::from("/tmp"));
+        let _guard = TICKET_TEST.lock().unwrap();
+        let id = format!("term-test-{}", uuid::Uuid::new_v4().simple());
+        let t = issue(id.clone(), PathBuf::from("/tmp"));
         assert_eq!(t.len(), 64);
-        assert_eq!(redeem(&t), Some(PathBuf::from("/tmp")));
+        assert_eq!(redeem(&t), Some(t.clone()));
         assert_eq!(redeem(&t), None, "single use");
         assert_eq!(redeem("nope"), None);
+        close(&id);
+        assert!(
+            attach(&t).is_err(),
+            "closed tab cannot attach a reserved ticket"
+        );
     }
 
     #[cfg(unix)]
@@ -416,5 +654,113 @@ mod tests {
         let _ = in_tx.try_send("x".repeat(MAX_INPUT_BYTES));
         tokio::time::timeout(limit, pumps.shutdown()).await.unwrap();
         assert!(out_rx.is_closed());
+    }
+
+    #[test]
+    fn scrollback_keeps_only_the_newest_bytes() {
+        let mut ring = VecDeque::new();
+        push_ring(&mut ring, &vec![b'a'; SCROLLBACK - 10]);
+        push_ring(&mut ring, b"0123456789abcdef");
+        assert_eq!(ring.len(), SCROLLBACK);
+        assert_eq!(ring.back(), Some(&b'f'));
+        push_ring(&mut ring, &vec![b'z'; SCROLLBACK + 5]);
+        assert_eq!(ring.len(), SCROLLBACK);
+        assert!(ring.iter().all(|&b| b == b'z'));
+    }
+
+    #[test]
+    fn ids_and_folders_are_checked() {
+        assert!(valid_id("term-abc_1"));
+        assert!(!valid_id(""));
+        assert!(!valid_id("../x"));
+        assert!(!valid_id(&"a".repeat(201)));
+        assert_ne!(
+            session_term_id("claude", "a/b c"),
+            session_term_id("claude", "a_b_c")
+        );
+        assert!(valid_id(&session_term_id("codex", &"x".repeat(300))));
+        let tmp = std::env::temp_dir();
+        assert!(checked_dir(tmp.to_str().unwrap()).is_some());
+        assert!(checked_dir("relative/path").is_none());
+        assert!(checked_dir("/definitely/not/here/seeagents").is_none());
+        let file = tmp.join(format!("seeagents-term-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&file, "x").unwrap();
+        assert!(
+            checked_dir(file.to_str().unwrap()).is_none(),
+            "a file is not a folder"
+        );
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_terminal_outlives_its_page_and_ends_on_close() {
+        let id = format!("term-test-{}", uuid::Uuid::new_v4().simple());
+        let _gate = crate::sessions::owned::test_gate::slot().await;
+        let fake_shell = |slave: &dyn SlavePty, cwd: &Path| {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.arg("-i");
+            cmd.env_clear();
+            cmd.cwd(cwd);
+            slave.spawn_command(cmd).map_err(|e| e.to_string())
+        };
+        let term = open_with_shell(&id, &std::env::temp_dir(), fake_shell).unwrap();
+        let again = open(&id, &std::env::temp_dir()).unwrap();
+        assert!(open(&id, Path::new("/")).is_err());
+        assert!(
+            Arc::ptr_eq(&term, &again),
+            "the same id attaches to the same shell"
+        );
+        term.input
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .try_send("echo seeagents-$((40+2))\r".into())
+            .unwrap();
+        let mut seen = false;
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let screen = term.screen.lock().unwrap();
+            let text = String::from_utf8_lossy(&screen.ring.iter().copied().collect::<Vec<u8>>())
+                .into_owned();
+            if text.contains("seeagents-42") {
+                seen = true;
+                break;
+            }
+        }
+        assert!(seen, "output is kept for the next page");
+        assert!(open_ids().contains(&id));
+        let mut rx = term.out.subscribe();
+        assert!(close(&id));
+        assert!(!close(&id));
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(Out::End) | Err(broadcast::error::RecvError::Closed) = rx.recv().await {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(ended.is_ok());
+        assert!(term.screen.lock().unwrap().ended);
+        assert!(!open_ids().contains(&id));
+        let reopened = open_with_shell(&id, &std::env::temp_dir(), fake_shell).unwrap();
+        assert!(!Arc::ptr_eq(&term, &reopened));
+        let mut rx = reopened.out.subscribe();
+        reopened
+            .input
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .try_send("exit\r".into())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(rx.recv().await, Ok(Out::End)) {}
+        })
+        .await
+        .unwrap();
+        assert!(!open_ids().contains(&id));
     }
 }

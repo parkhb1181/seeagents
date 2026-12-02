@@ -2224,6 +2224,8 @@ mod tests {
             ("POST", "/api/sessions/claude/abc/git/commit"),
             ("POST", "/api/sessions/claude/abc/git/push"),
             ("POST", "/api/sessions/claude/abc/terminal"),
+            ("POST", "/api/terminal/ticket"),
+            ("DELETE", "/api/terminal/term-1"),
             ("POST", "/api/attachments?x=1"),
             ("POST", "/api/sessions/claude/abc/permission-mode?x=1"),
             ("POST", "/api/sessions/claude/a b/permission-mode"),

@@ -3,6 +3,7 @@ import { ChevronDown, ChevronLeft, ChevronRight, Clock, Pencil, Plus, Power, Rad
 import { api } from '../api';
 import { AddAccountDialog, EditAccountDialog } from '../components/AccountDialogs';
 import { QuotaDetails } from '../components/QuotaDetails';
+import { ProfileSection } from '../components/AccountProfile';
 import { ProviderMark, Skeleton, StateCard } from '../components/ui';
 import { useT, type TFn, type TKey } from '../i18n';
 import {
@@ -182,6 +183,7 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
           )}
           <QuotaDetails account={account} clock={settings.clock} />
           {bankedText && <p>{bankedText}</p>}
+          <ProfileSection account={account} />
         </div>
       )}
     </li>

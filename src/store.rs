@@ -244,9 +244,21 @@ impl Store {
         staged.accounts.retain(|a| a.id != id);
         let removed = staged.accounts.len() < before;
         if removed {
+            staged.account_profiles.remove(id);
             self.commit(guard, staged).await?;
         }
         Ok(removed)
+    }
+
+    /// Record only profile metadata; the CLI owns its login credentials.
+    pub async fn set_account_profile(&self, id: &str, folder: String) -> Result<(), String> {
+        let guard = self.data.clone().write_owned().await;
+        let mut staged = guard.clone();
+        if !staged.accounts.iter().any(|a| a.id == id) {
+            return Err("Unknown account".into());
+        }
+        staged.account_profiles.insert(id.to_owned(), folder);
+        self.commit(guard, staged).await
     }
 
     pub async fn add_promo_event(&self, event: PromoEvent) -> Result<PromoEvent, String> {
@@ -309,6 +321,41 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("seeagents-store-{tag}-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[tokio::test]
+    async fn account_profile_link_persists_and_is_forgotten_on_account_delete() {
+        let dir = temp_dir("profile-link");
+        let store = Store::load_from(&dir);
+        let account = serde_json::from_value(json!({
+            "id": "test-profile", "provider": "claude", "source": "manual",
+            "label": "Test", "email": "test@example.invalid", "enabled": true
+        }))
+        .unwrap();
+        store.upsert_account(account).await.unwrap();
+        store
+            .set_account_profile("test-profile", "test-profile".into())
+            .await
+            .unwrap();
+        let reopened = Store::load_from(&dir);
+        assert_eq!(
+            reopened
+                .snapshot()
+                .await
+                .account_profiles
+                .get("test-profile")
+                .map(String::as_str),
+            Some("test-profile")
+        );
+        assert!(reopened.delete_account("test-profile").await.unwrap());
+        assert!(
+            Store::load_from(&dir)
+                .snapshot()
+                .await
+                .account_profiles
+                .is_empty()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

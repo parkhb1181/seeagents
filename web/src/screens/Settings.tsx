@@ -375,6 +375,7 @@ export function Settings() {
         { kind: 'select', label: t('set.doneHide'), desc: t('set.doneHideDesc'), value: String(s.sessions.doneHideMinutes), options: minutes([10, 30, 120, 0], 'set.never'), set: (v) => patch({ sessions: { doneHideMinutes: Number(v) } }) },
         { kind: 'select', label: t('set.boardHours'), desc: t('set.boardHoursDesc'), value: String(s.sessions.boardHours), options: [12, 24, 48, 72].map((h) => ({ value: String(h), label: t('set.hours', { n: h }) })), set: (v) => patch({ sessions: { boardHours: Number(v) } }) },
         { kind: 'toggle', label: t('set.probe'), desc: t('set.probeDesc'), value: s.sessions.processProbe, set: (v) => patch({ sessions: { processProbe: v } }) },
+        { kind: 'toggle', label: t('profile.auto'), desc: t('profile.autoDesc'), value: s.sessions.autoContinueOtherAccount === true, set: (v) => patch({ sessions: { autoContinueOtherAccount: v } }) },
         { kind: 'toggle', label: t('set.restore'), desc: t('set.restoreDesc'), value: s.sessions.restoreLayout, set: (v) => patch({ sessions: { restoreLayout: v } }) },
         {
           kind: 'toggle', label: t('ctx.setAuto'), desc: t('ctx.setAutoDesc'), value: s.sessions.autoCompact !== false,

@@ -1,0 +1,178 @@
+import { useCallback, useEffect, useState } from 'react';
+import { KeyRound, RefreshCw } from 'lucide-react';
+import { api } from '../api';
+import { useT } from '../i18n';
+import { accountName, maskEmail, maskEmails } from '../lib/format';
+import { useData, useSettings } from '../state/app';
+import type { AccountProfile, BoardProvider, PublicAccount, DashboardResponse } from '../types';
+import { CopyButton } from './ui';
+
+// One list for every screen that asks (accounts, new session, limit banner).
+let cache: AccountProfile[] | null = null;
+let inflight: Promise<AccountProfile[]> | null = null;
+const listeners = new Set<(p: AccountProfile[]) => void>();
+
+function publish(list: AccountProfile[]) {
+  cache = list;
+  listeners.forEach((l) => l(list));
+}
+
+/** Load the profiles again (after a sign-in, say). */
+export function reloadProfiles(): Promise<AccountProfile[]> {
+  inflight ??= api
+    .getProfiles()
+    .then((list) => {
+      publish(list);
+      return list;
+    })
+    .finally(() => {
+      inflight = null;
+    });
+  return inflight;
+}
+
+export function useProfiles(): AccountProfile[] | null {
+  const [list, setList] = useState(cache);
+  useEffect(() => {
+    listeners.add(setList);
+    reloadProfiles().catch(() => { if (!cache) publish([]); });
+    return () => {
+      listeners.delete(setList);
+    };
+  }, []);
+  return list;
+}
+
+/** Accounts of `provider` whose profile is signed in, best recommendation first. */
+type ReadyAccount = PublicAccount & { profileRank?: number };
+
+export function useReadyAccounts(provider: BoardProvider): ReadyAccount[] | undefined {
+  const profiles = useProfiles();
+  const { dashboard } = useData();
+  if (provider === 'claude' && (profiles === null || dashboard.loading)) return undefined;
+  return readyAccounts(provider, profiles, dashboard.data);
+}
+
+export function readyAccounts(provider: BoardProvider, profiles: AccountProfile[] | null, dash: DashboardResponse | null | undefined): ReadyAccount[] {
+  if (provider !== 'claude' || !profiles || !dash) return [];
+  const ready = new Set(profiles.filter((p) => p.state === 'ready').map((p) => p.account_id));
+  const rank = new Map(dash.recommendations.map((r) => [r.account_id, r.rank]));
+  return dash.accounts
+    .filter((a) => a.provider === provider && a.enabled && ready.has(a.id))
+    .map((a) => ({ ...a, profileRank: rank.get(a.id) }))
+    .sort((a, b) => (a.profileRank ?? Infinity) - (b.profileRank ?? Infinity));
+}
+
+export function selectedAccount(ready: ReadyAccount[], picked: string | null): string {
+  return picked === '' || ready.some((a) => a.id === picked) ? picked ?? '' : ready.find((a) => a.profileRank !== undefined)?.id ?? '';
+}
+
+/**
+ * The account's own CLI home in its details: set it up, sign in to it once with the
+ * provider's own login (a command the user runs), then new sessions can start on it.
+ */
+export function ProfileSection({ account }: { account: PublicAccount }) {
+  const { t } = useT();
+  const { settings } = useSettings();
+  const profiles = useProfiles();
+  const profile = profiles?.find((p) => p.account_id === account.id);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const run = useCallback((job: () => Promise<unknown>) => {
+    setBusy(true);
+    setError(null);
+    job()
+      .then(() => reloadProfiles())
+      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
+      .finally(() => setBusy(false));
+  }, []);
+  if (!profile || profile.state === 'unsupported') {
+    return !profile ? null : <p className="muted small">{t(account.provider === 'claude' ? 'profile.emailRequired' : 'profile.unsupported')}</p>;
+  }
+  const state = profile.state;
+  return (
+    <div className="profile-box">
+      <p className="profile-head">
+        <KeyRound size={13} aria-hidden="true" />
+        <span>{t('profile.title')}</span>
+        <span className={`profile-state profile-${state}`}>{t(`profile.state.${state}`)}</span>
+      </p>
+      {state === 'none' && (
+        <>
+          <p className="muted small">{t('profile.explain')}</p>
+          <button type="button" className="btn btn-small" disabled={busy} onClick={() => run(() => api.createProfile(account.id))}>
+            {t('profile.create')}
+          </button>
+        </>
+      )}
+      {(state === 'needs_login' || state === 'mismatch') && profile.login_command && (
+        <>
+          <p className="muted small">
+            {state === 'mismatch'
+              ? t('profile.mismatch', { email: maskEmail(profile.login_email, settings.privacy.mask) })
+              : t('profile.loginHint')}
+          </p>
+          {state === 'mismatch' && <button type="button" className="btn btn-small" disabled={busy} onClick={() => run(() => api.createProfile(account.id))}>{t('profile.create')}</button>}
+          <div className="profile-cmd">
+            <code>{profile.login_command}</code>
+            <CopyButton text={profile.login_command} label={t('profile.copy')} />
+          </div>
+          <button type="button" className="btn btn-small" disabled={busy} onClick={() => run(() => Promise.resolve())}>
+            <RefreshCw size={13} aria-hidden="true" className={busy ? 'spin' : undefined} /> {t('profile.check')}
+          </button>
+        </>
+      )}
+      {state === 'ready' && (
+        <p className="muted small">{t('profile.readyHint', { name: maskEmails(accountName(account), settings.privacy.mask) })}</p>
+      )}
+      {state !== 'none' && (
+        <details className="profile-more">
+          <summary>{t('profile.manage')}</summary>
+          <button type="button" className="btn btn-small" disabled={busy} onClick={() => run(() => Promise.resolve())}>{t('profile.check')}</button>
+          {profile.logout_command && (
+            <div className="profile-cmd">
+              <code>{profile.logout_command}</code>
+              <CopyButton text={profile.logout_command} label={t('profile.copy')} />
+            </div>
+          )}
+        </details>
+      )}
+      {error && <p className="inline-error small" role="alert">{error}</p>}
+    </div>
+  );
+}
+
+/** The account a new session runs on: the default login, or a ready profile (top pick first). */
+export function AccountField({
+  ready,
+  value,
+  onChange,
+}: {
+  ready: ReadyAccount[];
+  value: string;
+  onChange: (id: string) => void;
+}) {
+  const { t } = useT();
+  const { settings } = useSettings();
+  if (ready.length === 0) return null;
+  return (
+    <label className="field">
+      <span>{t('profile.account')}</span>
+      <select
+        className="input"
+        value={value}
+        onChange={(e) => {
+          onChange(e.target.value);
+        }}
+      >
+        {ready.map((a, i) => (
+          <option key={a.id} value={a.id}>
+            {maskEmails(accountName(a), settings.privacy.mask)}
+            {i === 0 && a.profileRank !== undefined ? ` · ${t('profile.topPick')}` : ''}
+          </option>
+        ))}
+        <option value="">{t('profile.defaultLogin')}</option>
+      </select>
+    </label>
+  );
+}

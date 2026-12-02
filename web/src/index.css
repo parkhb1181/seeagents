@@ -5316,3 +5316,13 @@ body.is-tray {
 .diff-split .diff-code { padding-left: 20px; }
 .git-commit { min-width: 0; max-width: 100%; }
 .git-commit textarea.input { height: auto; min-height: 32px; }
+/* Account CLI profile instructions, kept in the existing account detail row. */
+.profile-box { display: grid; gap: 8px; min-width: 0; padding-top: 8px; border-top: 1px solid var(--border); }
+.profile-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.profile-state { color: var(--text-2); margin-inline-start: auto; }
+.profile-ready { color: var(--accent-fg); }
+.profile-cmd { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
+.profile-cmd code { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.profile-more { min-width: 0; }
+.profile-more summary { cursor: pointer; }
+.profile-box > button { justify-self: start; }

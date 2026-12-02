@@ -134,6 +134,7 @@ impl Roots {
                 .extra_claude_roots
                 .iter()
                 .map(|raw| resolve_extra_root(raw, "projects"))
+                .chain(crate::profiles::project_roots())
                 .collect();
         } else {
             roots.claude_projects = None;

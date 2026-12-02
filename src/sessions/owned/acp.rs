@@ -9,8 +9,8 @@
 //! end within a few seconds). `session/update` `agent_message_chunk`s feed the live view.
 //!
 //! Approvals and questions are answered in SeeAgents: `session/request_permission` is
-//! listed in `approvals` (Allow → the `allow_once` option, Deny → `reject_once`; an
-//! `*_always` option is never picked), and `elicitation/create` forms (agy's
+//! listed in `approvals` (Allow → `allow_once`, Deny → `reject_once`, and an explicit
+//! session approval → the offered `allow_always` option), and `elicitation/create` forms (agy's
 //! `ask_question`) become question cards. Anything still waiting when the turn or the
 //! process ends is answered `cancelled`.
 //!
@@ -499,6 +499,7 @@ enum AskKind {
     /// `session/request_permission`: the option ids for Allow and Deny.
     Permission {
         allow: Option<String>,
+        allow_always: Option<String>,
         reject: Option<String>,
     },
     /// A formless question (`interaction_` permission): option id per label.
@@ -659,6 +660,7 @@ fn permission_ask(params: &Value) -> Option<AgyAsk> {
         questions: None,
         kind: AskKind::Permission {
             allow: pick("allow_once"),
+            allow_always: pick("allow_always"),
             reject: pick("reject_once"),
         },
     })
@@ -883,11 +885,21 @@ fn selected(option: &str) -> Value {
 fn reply_for(kind: &AskKind, reply: &Reply) -> Value {
     let allow = reply.decision == Decision::Allow;
     match kind {
-        AskKind::Permission { allow: a, reject } => match (allow, a, reject) {
-            (true, Some(a), _) => selected(a),
-            (false, _, Some(r)) => selected(r),
-            _ => cancelled_reply(kind),
-        },
+        AskKind::Permission {
+            allow,
+            allow_always,
+            reject,
+        } => {
+            let option = match reply.decision {
+                Decision::Allow => allow,
+                Decision::AllowAlways => allow_always,
+                Decision::Deny | Decision::None => reject,
+            };
+            option
+                .as_deref()
+                .map(selected)
+                .unwrap_or_else(|| cancelled_reply(kind))
+        }
         AskKind::Choice { options } => {
             let picked = reply
                 .answers
@@ -1549,6 +1561,13 @@ fn list_ask(peer: &Arc<Peer>, id: Value, ask: AgyAsk, params: &Value) {
             detail: Some(ask.detail),
             input: &Value::Null,
             questions: ask.questions,
+            allow_always: matches!(
+                &ask.kind,
+                AskKind::Permission {
+                    allow_always: Some(_),
+                    ..
+                }
+            ),
             cwd: cwd.as_deref(),
         },
         Box::new(move |reply| {
@@ -2496,7 +2515,7 @@ mod tests {
         assert_eq!(ask.tool, "run_command");
         assert_eq!(ask.detail, "touch /tmp/x/outside-denied.txt");
         assert!(ask.questions.is_none());
-        // Allow picks allow_once, Deny reject_once; nothing picks *_always.
+        // Ordinary Allow and Deny pick only their once options.
         assert_eq!(
             reply_for(&ask.kind, &allow()),
             json!({ "outcome": { "outcome": "selected", "optionId": "allow" } })
@@ -2516,7 +2535,7 @@ mod tests {
     }
 
     #[test]
-    fn always_options_are_never_chosen() {
+    fn always_options_require_an_explicit_choice() {
         let params = json!({
             "sessionId": "s",
             "toolCall": { "toolCallId": "c1", "kind": "edit", "title": "Edit a.rs",
@@ -2534,6 +2553,16 @@ mod tests {
         let cancelled = json!({ "outcome": { "outcome": "cancelled" } });
         assert_eq!(reply_for(&ask.kind, &allow()), cancelled);
         assert_eq!(reply_for(&ask.kind, &Reply::NONE), cancelled);
+        assert_eq!(
+            reply_for(
+                &ask.kind,
+                &Reply {
+                    decision: Decision::AllowAlways,
+                    answers: None
+                }
+            ),
+            selected("aa")
+        );
     }
 
     #[test]

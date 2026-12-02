@@ -3,7 +3,7 @@ import { api, ApiError } from '../api';
 import { useT } from '../i18n';
 import { APK_URL, enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerHosts, readHosts, switchHost, hostLabel, phoneStorageKey } from '../lib/phone';
 import { useBoard } from '../state/app';
-import { answersComplete, buildAnswers, type Picks, type Typed } from '../lib/approvals';
+import { answersComplete, buildAnswers, canAllowAlways, type Picks, type Typed } from '../lib/approvals';
 import type { Approval, ApprovalQuestion, Notice, PaneRef } from '../types';
 import { ChevronDown } from 'lucide-react';
 import { Mark, StateCard, StatusDot } from './ui';
@@ -274,7 +274,7 @@ export function ApprovalsBar({ skip }: { skip?: (a: Approval) => boolean } = {})
   if (shown.length === 0 && !missingFailure) return null;
   // An answer that does not reach the computer must not look sent: the card stays and
   // says so. One quiet retry covers a dropped request on a flaky mobile network.
-  const answer = (id: string, decision: 'allow' | 'deny', answers?: Record<string, string>) => {
+  const answer = (id: string, decision: 'allow' | 'deny' | 'allow_always', answers?: Record<string, string>) => {
     if (busy.current.has(id) || answered.current.has(id)) return;
     busy.current.add(id);
     setBlocked(new Set(busy.current));
@@ -329,6 +329,11 @@ export function ApprovalsBar({ skip }: { skip?: (a: Approval) => boolean } = {})
               <button type="button" className="btn btn-danger-quiet" disabled={blocked.has(a.id)} onClick={() => answer(a.id, 'deny')}>
                 {t('approvals.deny')}
               </button>
+              {canAllowAlways(a) && (
+                <button type="button" className="btn" disabled={blocked.has(a.id)} onClick={() => answer(a.id, 'allow_always')}>
+                  {t('approvals.allowAlways')}
+                </button>
+              )}
               <button type="button" className="btn btn-primary" disabled={blocked.has(a.id)} onClick={() => answer(a.id, 'allow')}>
                 {t('approvals.allow')}
               </button>

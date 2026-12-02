@@ -344,8 +344,10 @@ prompt and response.
 | `POST /api/approvals/{id}` | `{ decision, answers? }` | `{ ok: true }` on success. `404 not_found` for a missing, answered or incompatible request. |
 
 An `Approval` has `id, source, provider, session_id, tool, detail, project, created_at` and
-optional `questions`. Each question has `question`, `header`, `options` (each with `label`
+optional `questions` and `allow_always`. Each question has `question`, `header`, `options` (each with `label`
 and `description`), `multiSelect` and `other`. Use `allow` or `deny` for an owned request.
+An owned non-question request with `allow_always: true` also accepts the explicit
+`allow_always` decision (without answers), using the provider’s offered session approval.
 A hook request also accepts `none` to let the original agent prompt the user.
 
 For example, if a pending question has text `Which suite?` and option `Unit tests`, POST

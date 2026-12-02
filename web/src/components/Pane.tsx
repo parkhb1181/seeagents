@@ -4,7 +4,7 @@ import type { RewindTarget } from '../lib/checkpoints';
 import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import { AppWindow, CornerDownLeft, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Plus, Terminal as TerminalSquare, Square, SquareArrowOutUpRight, X } from 'lucide-react';
 import { api, ApiError } from '../api';
-import { approvalsFor } from '../lib/approvals';
+import { approvalsFor, canAllowAlways } from '../lib/approvals';
 import { QuestionForm } from './Phone';
 import { VoiceInput } from './VoiceInput';
 import { phoneMode } from '../lib/phone';
@@ -203,7 +203,7 @@ function PaneAsks({ asks, onFailure }: { asks: Approval[]; onFailure: () => void
       return next.size === prev.size ? prev : next;
     });
   }, [asks]);
-  const answer = (id: string, decision: 'allow' | 'deny', answers?: Record<string, string>) => {
+  const answer = (id: string, decision: 'allow' | 'deny' | 'allow_always', answers?: Record<string, string>) => {
     if (busy.current.has(id)) return;
     busy.current.add(id);
     setBlocked(new Set(busy.current));
@@ -240,6 +240,11 @@ function PaneAsks({ asks, onFailure }: { asks: Approval[]; onFailure: () => void
                 <button type="button" className="btn btn-danger-quiet" disabled={blocked.has(a.id)} onClick={() => answer(a.id, 'deny')}>
                   {t('approvals.deny')}
                 </button>
+                {canAllowAlways(a) && (
+                  <button type="button" className="btn" disabled={blocked.has(a.id)} onClick={() => answer(a.id, 'allow_always')}>
+                    {t('approvals.allowAlways')}
+                  </button>
+                )}
                 <button type="button" className="btn btn-primary" disabled={blocked.has(a.id)} onClick={() => answer(a.id, 'allow')}>
                   {t('approvals.allow')}
                 </button>

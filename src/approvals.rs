@@ -50,6 +50,9 @@ pub struct Approval {
         serialize_with = "serialize_questions"
     )]
     pub questions: Option<Vec<Question>>,
+    /// The provider explicitly offers a session-scoped approval for this request.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_always: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -152,6 +155,8 @@ impl Reply {
 #[serde(rename_all = "lowercase")]
 pub enum Decision {
     Allow,
+    #[serde(rename = "allow_always")]
+    AllowAlways,
     Deny,
     /// Nobody answered (or the user is at the computer): let the agent ask itself.
     None,
@@ -198,7 +203,7 @@ fn table() -> &'static Mutex<HashMap<String, Pending>> {
 }
 
 /// One line describing what the tool wants to do.
-fn detail_of(tool: &str, input: &serde_json::Value) -> String {
+pub(crate) fn detail_of(tool: &str, input: &serde_json::Value) -> String {
     if tool == ASK_TOOL {
         return questions_of(input)
             .unwrap_or_default()
@@ -476,6 +481,7 @@ pub async fn request(req: HookRequest, has_phone: bool) -> (Reply, Option<Approv
         project: project_of(req.cwd.as_deref()),
         created_at: chrono::Utc::now(),
         questions,
+        allow_always: false,
     };
     let (tx, rx) = oneshot::channel();
     // Removed from the list however this ends — answered, timed out, or the hook gave up
@@ -539,6 +545,8 @@ pub async fn answer_result(id: &str, mut reply: Reply) -> AnswerResult {
         let owned = p.approval.source == OWNED;
         let fits = match (&p.approval.questions, reply.decision, &mut reply.answers) {
             (_, Decision::None, _) if owned => false,
+            (None, Decision::AllowAlways, None) => owned && p.approval.allow_always,
+            (_, Decision::AllowAlways, _) => false,
             (Some(q), Decision::Allow, Some(a)) => {
                 *a = original_answers(q, a)?;
                 true
@@ -591,6 +599,7 @@ pub struct Ask<'a> {
     pub detail: Option<String>,
     pub input: &'a serde_json::Value,
     pub questions: Option<Vec<Question>>,
+    pub allow_always: bool,
     pub cwd: Option<&'a str>,
 }
 
@@ -631,6 +640,7 @@ pub fn open_owned(ask: Ask<'_>, respond: Responder) -> String {
         detail,
         project: project_of(ask.cwd),
         created_at: chrono::Utc::now(),
+        allow_always: ask.allow_always && questions.is_none() && ask.tool != ASK_TOOL,
         questions,
     };
     let id = approval.id.clone();
@@ -646,7 +656,76 @@ pub fn open_owned(ask: Ask<'_>, respond: Responder) -> String {
         );
     }
     owned_changed(&provider, &session);
+    if auto_allows(&provider, &session) {
+        auto_allow_session(&provider, &session);
+    }
     id
+}
+
+/// The user picked, for this session, the mode in which the agent asks nothing.
+fn auto_allows(provider: &str, session: &str) -> bool {
+    use crate::models::ProviderKind;
+    let kind = match provider {
+        "claude" => ProviderKind::Claude,
+        "codex" => ProviderKind::Codex,
+        "antigravity" => ProviderKind::Antigravity,
+        _ => return false,
+    };
+    crate::sessions::perm::skips(kind, session)
+}
+
+/// Answer every permission ask of an owned session with Allow (for the session
+/// when the agent offers it). Questions and forms still wait for the user. Used
+/// while the session runs in a mode the user picked to skip approvals, until the
+/// CLI itself runs with that mode.
+pub fn auto_allow_session(provider: &str, session: &str) {
+    let asks: Vec<(String, bool, String, String)> = table()
+        .lock()
+        .map(|t| {
+            t.values()
+                .filter(|p| {
+                    p.approval.source == OWNED
+                        && p.approval.provider == provider
+                        && p.approval.session_id == session
+                        && p.approval.questions.is_none()
+                        && p.approval.tool != ASK_TOOL
+                        && p.answer.is_some()
+                })
+                .map(|p| {
+                    (
+                        p.approval.id.clone(),
+                        p.approval.allow_always,
+                        p.approval.tool.clone(),
+                        p.approval.detail.chars().take(120).collect(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if asks.is_empty() {
+        return;
+    }
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    for (id, always, tool, detail) in asks {
+        tracing::info!(provider, session, tool = %tool, detail = %detail, "auto-allowed (permissions skipped for this session)");
+        let decision = if always {
+            Decision::AllowAlways
+        } else {
+            Decision::Allow
+        };
+        rt.spawn(async move {
+            answer_result(
+                &id,
+                Reply {
+                    decision,
+                    answers: None,
+                },
+            )
+            .await;
+        });
+    }
 }
 
 /// Take one owned ask off the list unanswered (the agent withdrew it).
@@ -768,7 +847,7 @@ pub fn hook_output(decision: Decision) -> Option<String> {
     let behavior = match decision {
         Decision::Allow => "allow",
         Decision::Deny => "deny",
-        Decision::None => return None,
+        Decision::None | Decision::AllowAlways => return None,
     };
     let mut d = serde_json::json!({ "behavior": behavior });
     if decision == Decision::Deny {
@@ -832,6 +911,17 @@ mod tests {
         assert_eq!(qs.len(), 2);
         assert!(qs[1].multi_select);
         assert_eq!(a.detail, "Which color?\nWhich parts?");
+        assert!(!a.allow_always);
+        assert!(
+            !answer(
+                &a.id,
+                Reply {
+                    decision: Decision::AllowAlways,
+                    answers: None
+                }
+            )
+            .await
+        );
         let with = |pairs: &[(&str, &str)]| Reply {
             decision: Decision::Allow,
             answers: Some(
@@ -1006,6 +1096,7 @@ mod tests {
             detail: None,
             input: &input,
             questions: None,
+            allow_always: false,
             cwd: Some("/w/app"),
         };
         let id = open_owned(ask("own-1"), responder(&got));
@@ -1014,6 +1105,17 @@ mod tests {
         assert_eq!(a.project.as_deref(), Some("app"));
         assert!(waiting("claude", "own-1"));
         assert!(!answer(&id, Reply::NONE).await, "nobody may answer 'none'");
+        assert!(
+            !answer(
+                &id,
+                Reply {
+                    decision: Decision::AllowAlways,
+                    answers: None
+                }
+            )
+            .await,
+            "the provider did not offer a session approval"
+        );
         assert!(answer(&id, deny()).await);
         assert!(!answer(&id, allow()).await, "only once");
         assert_eq!(*got.lock().unwrap(), vec![deny()]);
@@ -1044,6 +1146,7 @@ mod tests {
                 detail: None,
                 input: &serde_json::Value::Null,
                 questions: None,
+                allow_always: false,
                 cwd: None,
             },
             Box::new(move |_| {
@@ -1077,6 +1180,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skipping_a_session_answers_its_permission_asks_but_not_its_questions() {
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = |got: std::sync::Arc<std::sync::Mutex<Vec<Decision>>>| -> Responder {
+            Box::new(move |r: Reply| {
+                got.lock().unwrap().push(r.decision);
+                Box::pin(async { true })
+            })
+        };
+        let input = serde_json::json!({ "command": "ls" });
+        let tool = Ask {
+            provider: "antigravity",
+            session_id: "skip-s",
+            tool: "run_command",
+            detail: None,
+            input: &input,
+            questions: None,
+            allow_always: true,
+            cwd: None,
+        };
+        open_owned(tool, sink(got.clone()));
+        let q_input = ask_input();
+        open_owned(
+            Ask {
+                provider: "antigravity",
+                session_id: "skip-s",
+                tool: ASK_TOOL,
+                detail: None,
+                input: &q_input,
+                questions: None,
+                allow_always: false,
+                cwd: None,
+            },
+            sink(got.clone()),
+        );
+        auto_allow_session("antigravity", "skip-s");
+        for _ in 0..50 {
+            if !got.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(*got.lock().unwrap(), vec![Decision::AllowAlways]);
+        let left = owned_for("antigravity", "skip-s");
+        assert_eq!(left.len(), 1);
+        assert!(left[0].questions.is_some());
+        clear_owned("antigravity", Some("skip-s"));
+    }
+
+    #[tokio::test]
     async fn owned_questions_take_typed_answers() {
         let input = ask_input();
         let id = open_owned(
@@ -1087,6 +1239,7 @@ mod tests {
                 detail: None,
                 input: &input,
                 questions: None,
+                allow_always: true,
                 cwd: None,
             },
             Box::new(|_| Box::pin(async { true })),
@@ -1094,6 +1247,17 @@ mod tests {
         let a = owned_for("claude", "own-q").pop().unwrap();
         assert!(a.questions.as_ref().unwrap().iter().all(|q| q.other));
         assert_eq!(a.detail, "Which color?\nWhich parts?");
+        assert!(!a.allow_always);
+        assert!(
+            !answer(
+                &id,
+                Reply {
+                    decision: Decision::AllowAlways,
+                    answers: None
+                }
+            )
+            .await
+        );
         let typed = Reply {
             decision: Decision::Allow,
             answers: Some(

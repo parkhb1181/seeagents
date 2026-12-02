@@ -11,6 +11,11 @@ export function approvalsFor(list: Approval[] | undefined, provider: string, id:
   return (list ?? []).filter((a) => a.source === 'owned' && a.provider === provider && a.session_id === id);
 }
 
+/** The provider offers a session approval, and this is not a question. */
+export function canAllowAlways(a: Approval): boolean {
+  return a.source === 'owned' && a.allow_always === true && !a.questions;
+}
+
 /** Whether the global bar leaves this one to the pane that shows its session. */
 export function shownInPane(a: Approval, openKeys: { has: (k: string) => boolean }): boolean {
   return a.source === 'owned' && openKeys.has(`${a.provider}:${a.session_id}`);

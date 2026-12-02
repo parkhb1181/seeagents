@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { answersComplete, approvalsFor, buildAnswers, shownInPane } from './approvals';
+import { answersComplete, approvalsFor, buildAnswers, canAllowAlways, shownInPane } from './approvals';
 import type { Approval, ApprovalQuestion } from '../types';
 
 const a = (over: Partial<Approval>): Approval => ({
@@ -31,6 +31,13 @@ describe('approvals', () => {
     expect(shownInPane(a({}), open)).toBe(true);
     expect(shownInPane(a({ source: 'hook' }), open)).toBe(false);
     expect(shownInPane(a({ session_id: 's9' }), open)).toBe(false);
+  });
+
+  it('offers session approval only for supported owned tool requests', () => {
+    expect(canAllowAlways(a({ allow_always: true }))).toBe(true);
+    expect(canAllowAlways(a({}))).toBe(false);
+    expect(canAllowAlways(a({ allow_always: true, questions: qs }))).toBe(false);
+    expect(canAllowAlways(a({ allow_always: true, source: 'hook' }))).toBe(false);
   });
 
   it('builds answers in choice order, typed text where allowed', () => {

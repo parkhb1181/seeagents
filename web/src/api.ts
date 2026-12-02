@@ -402,7 +402,7 @@ export const api = {
   // ── permission requests answered from SeeAgents (docs/MOBILE.md stage 4) ──
   getApprovals: () => request<Approval[]>('/api/approvals'),
   /** `answers` (question text → chosen label, several joined by ", ") answers a question. */
-  answerApproval: (id: string, decision: 'allow' | 'deny', answers?: Record<string, string>) =>
+  answerApproval: (id: string, decision: 'allow' | 'deny' | 'allow_always', answers?: Record<string, string>) =>
     post<{ ok: boolean }>(`/api/approvals/${enc(id)}`, answers ? { decision, answers } : { decision }),
 
   // ── updates / app ──

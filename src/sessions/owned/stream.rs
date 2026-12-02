@@ -1589,6 +1589,41 @@ struct ToolAsk {
     input: Value,
     /// Echoed in the answer, as the SDK does.
     tool_use_id: Option<String>,
+    session_rules: Vec<Value>,
+}
+
+/// Only echo scoped, provider-supplied session rules, not mode changes, global
+/// rules, directory grants or suggestions for a different tool.
+fn session_rules(req: &Value, tool: &str) -> Vec<Value> {
+    if matches!(tool, crate::approvals::ASK_TOOL | "ExitPlanMode")
+        || req.get("suppressAlwaysAllowRule").and_then(Value::as_bool) == Some(true)
+        || req
+            .get("suppress_always_allow_rule")
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return vec![];
+    }
+    req.get("permission_suggestions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|s| {
+            s["type"] == "addRules"
+                && s["destination"] == "session"
+                && s["behavior"] == "allow"
+                && s["rules"].as_array().is_some_and(|rules| {
+                    !rules.is_empty()
+                        && rules.iter().all(|r| {
+                            r["toolName"] == tool
+                                && r["ruleContent"]
+                                    .as_str()
+                                    .is_some_and(|c| !c.trim().is_empty() && c != "*")
+                        })
+                })
+        })
+        .cloned()
+        .collect()
 }
 
 /// What to do with a Claude `control_request`.
@@ -1645,6 +1680,7 @@ fn control_of(v: &Value) -> Option<Control> {
                         .cloned()
                         .unwrap_or_else(|| json!({})),
                     tool_use_id,
+                    session_rules: session_rules(&req, tool),
                 }),
                 None => Control::Reply(success_line(
                     request_id,
@@ -1721,14 +1757,20 @@ fn permission_reply_line(
 ) -> String {
     use crate::approvals::Decision;
     let result = match reply.decision {
-        Decision::Allow => {
+        Decision::Allow | Decision::AllowAlways
+            if reply.decision == Decision::Allow || !ask.session_rules.is_empty() =>
+        {
             let mut updated = ask.input.clone();
             if let Some(answers) = &reply.answers
                 && updated.is_object()
             {
                 updated["answers"] = json!(answers);
             }
-            json!({ "behavior": "allow", "updatedInput": updated })
+            let mut result = json!({ "behavior": "allow", "updatedInput": updated });
+            if reply.decision == Decision::AllowAlways {
+                result["updatedPermissions"] = json!(ask.session_rules);
+            }
+            result
         }
         _ => json!({
             "behavior": "deny",
@@ -1757,15 +1799,37 @@ fn list_ask(id: &str, pid: u32, ask: &ToolAsk, cwd: Option<&str>, turns: Arc<Tur
         tool: ask.tool.clone(),
         input: ask.input.clone(),
         tool_use_id: ask.tool_use_id.clone(),
+        session_rules: ask.session_rules.clone(),
     };
+    let detail = (!ask.session_rules.is_empty()).then(|| {
+        let rules = ask
+            .session_rules
+            .iter()
+            .flat_map(|s| s["rules"].as_array().into_iter().flatten())
+            .filter_map(|r| {
+                Some(format!(
+                    "{}({})",
+                    r["toolName"].as_str()?,
+                    r["ruleContent"].as_str()?
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "{}\n\nSession rules:\n{}",
+            crate::approvals::detail_of(&ask.tool, &ask.input),
+            rules
+        )
+    });
     crate::approvals::open_owned(
         crate::approvals::Ask {
             provider: "claude",
             session_id: id,
             tool: &ask.tool,
-            detail: None,
+            detail,
             input: &ask.input,
             questions: None,
+            allow_always: !ask.session_rules.is_empty(),
             cwd,
         },
         Box::new(move |reply| {
@@ -2169,6 +2233,50 @@ mod tests {
     }
 
     #[test]
+    fn session_permission_reply_echoes_only_offered_session_rules() {
+        use crate::approvals::{Decision, Reply};
+        let session = json!({"type":"addRules", "destination":"session", "behavior":"allow",
+            "rules":[{"toolName":"Read", "ruleContent":"notes.txt"}]});
+        let mut req = json!({"type":"control_request", "request_id":"r", "request":{
+            "subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"notes.txt"},
+            "permission_suggestions":[session, {"type":"setMode","destination":"session","mode":"default"},
+                {"type":"addRules","destination":"localSettings","behavior":"allow","rules":[{"toolName":"Read","ruleContent":"notes.txt"}]},
+                {"type":"addRules","destination":"session","behavior":"allow","rules":[{"toolName":"Read","ruleContent":"*"}]}]
+        }});
+        let Some(Control::Ask(ask)) = control_of(&req) else {
+            panic!("an ask")
+        };
+        assert_eq!(ask.session_rules, vec![session.clone()]);
+        for (decision, expected) in [
+            (Decision::Allow, Value::Null),
+            (Decision::AllowAlways, json!([session])),
+        ] {
+            let response: Value = serde_json::from_str(&permission_reply_line(
+                "r",
+                &ask,
+                &Reply {
+                    decision,
+                    answers: None,
+                },
+            ))
+            .unwrap();
+            assert_eq!(response["response"]["response"]["behavior"], "allow");
+            assert_eq!(
+                response["response"]["response"]["updatedPermissions"],
+                expected
+            );
+        }
+        req["request"]["suppress_always_allow_rule"] = json!(true);
+        let Some(Control::Ask(ask)) = control_of(&req) else {
+            panic!("an ask")
+        };
+        assert!(ask.session_rules.is_empty());
+        req["request"]["suppress_always_allow_rule"] = json!(false);
+        req["request"]["tool_name"] = json!(crate::approvals::ASK_TOOL);
+        assert!(session_rules(&req["request"], crate::approvals::ASK_TOOL).is_empty());
+    }
+
+    #[test]
     fn every_other_control_request_gets_an_answer() {
         let reply = |v: Value| -> Value {
             let Some(Control::Reply(line)) = control_of(&v) else {
@@ -2218,6 +2326,7 @@ mod tests {
             tool: tool.into(),
             input: input.clone(),
             tool_use_id: Some("toolu_1".into()),
+            session_rules: vec![],
         };
         let parse = |l: String| -> Value {
             assert!(l.ends_with('\n') && l.matches('\n').count() == 1);

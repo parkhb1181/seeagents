@@ -47,7 +47,7 @@ import type {
 import type { Lang } from './lib/format';
 import { phoneMode, phoneRequest } from './lib/phone';
 import { currentToken } from './lib/auth';
-import { sseFrames, type LiveSnapshot } from './lib/live';
+import { forgetNewestPages, observeNewestPage, sseFrames, type LiveSnapshot } from './lib/live';
 import { Lru } from './lib/share';
 
 /** `VITE_MOCK=1` at build/dev time, or `?mock=1` in the URL, serves fixtures instead of the backend. */
@@ -81,11 +81,14 @@ interface Remembered {
   text: string;
   value: unknown;
 }
+let cacheGeneration = 0;
 const remembered = new Lru<string, Remembered>(32);
 
 /** Drop every remembered answer, so the next read neither revalidates nor reuses one. */
 export function forgetRemembered(): void {
+  cacheGeneration++;
   remembered.clear();
+  forgetNewestPages();
 }
 
 /** The parsed body of `text`, or the remembered object when the bytes did not change. */
@@ -102,18 +105,19 @@ function reuse(path: string, text: string, etag: string | null, parse: () => unk
 
 async function request<T>(path: string, init: { method?: string; body?: unknown; remember?: boolean; signal?: AbortSignal; keepalive?: boolean } = {}): Promise<T> {
   const method = init.method ?? 'GET';
+  const generation = cacheGeneration;
   const remember = init.remember === true && method === 'GET';
   if (MOCK) {
     const { mockRequest } = await import('./mock/server');
     const value = await mockRequest(method, path, init.body);
-    return (remember ? reuse(path, JSON.stringify(value), null, () => value) : value) as T;
+    return (remember && generation === cacheGeneration ? reuse(path, JSON.stringify(value), null, () => value) : value) as T;
   }
   if (phoneMode()) {
     // On a paired phone: sealed and sent to the desktop (LAN or relay).
     try {
       const { status, body } = await phoneRequest(method, path, init.body, init.signal);
       if (status >= 400) throw responseError(status, body);
-      return (remember ? reuse(path, JSON.stringify(body), null, () => body) : body) as T;
+      return (remember && generation === cacheGeneration ? reuse(path, JSON.stringify(body), null, () => body) : body) as T;
     } catch (e) {
       if (e instanceof ApiError) throw e;
       const err = e as { status?: number; message?: string };
@@ -154,7 +158,7 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
     }
   };
   if (!res.ok) throw responseError(res.status, parse());
-  return (remember ? reuse(path, text, res.headers.get('ETag'), parse) : parse()) as T;
+  return (remember && generation === cacheGeneration ? reuse(path, text, res.headers.get('ETag'), parse) : parse()) as T;
 }
 
 const enc = encodeURIComponent;
@@ -227,7 +231,7 @@ export const api = {
   getReview: (provider: string, id: string, area: ReviewArea = 'all') =>
     request<ReviewResp>(`/api/sessions/${enc(provider)}/${enc(id)}/diff${area === 'all' ? '' : `?area=${area}`}`),
   getUsage: (days: number) => request<UsageRow[]>(`/api/usage?days=${days}`),
-  getPorts: () => request<Listening[]>('/api/ports'),
+  getPorts: (signal = AbortSignal.timeout(30_000)) => request<Listening[]>('/api/ports', { signal }),
   attachImage: (data: string) => post<{ path: string }>('/api/attachments', { data }),
   getNotices: (since: number) => request<NoticesPage>(`/api/notices?since=${since}`),
   openUrl: (url: string) => post<{ ok: boolean }>('/api/open-url', { url }),
@@ -246,12 +250,16 @@ export const api = {
    * Falls back to the legacy message-only detail route when the paged route does not exist.
    */
   async getSessionEvents(provider: BoardProvider, id: string, before?: number, signal?: AbortSignal): Promise<SessionEvents> {
+    const generation = cacheGeneration;
     const base = `/api/sessions/${enc(provider)}/${enc(id)}`;
     let missing: ApiError | null = null;
     if (!eventsRouteMissing || phoneMode()) {
       try {
         const q = before === undefined ? '' : `&before=${before}`;
-        return await request<SessionEvents>(`${base}/events?limit=${PAGE_SIZE}${q}`, { remember: before === undefined, signal });
+        const page = await request<SessionEvents>(`${base}/events?limit=${PAGE_SIZE}${q}`, { remember: before === undefined, signal });
+        if (generation !== cacheGeneration) throw new DOMException('Settings changed', 'AbortError');
+        if (before === undefined && !signal?.aborted) observeNewestPage(`${provider}:${id}`, page.events);
+        return page;
       } catch (e) {
         // Phones are allowed to read the events route, but not legacy detail.
         if (phoneMode() || !(e instanceof ApiError) || (e.status !== 404 && e.status !== 405) || e.message === 'session_not_found') throw e;
@@ -262,7 +270,7 @@ export const api = {
     const detail = await request<SessionDetail>(base, { signal });
     // The session exists but the paged route answered 404: the route itself is missing.
     if (missing?.status === 405 || missing?.message === 'not_found') eventsRouteMissing = true;
-    return {
+    const page = {
       events: detail.messages.map((m, i) => ({
         offset: i,
         index: 0,
@@ -276,6 +284,9 @@ export const api = {
       active_run: detail.active_run,
       partial: true,
     };
+    if (generation !== cacheGeneration) throw new DOMException('Settings changed', 'AbortError');
+    if (!signal?.aborted) observeNewestPage(`${provider}:${id}`, page.events);
+    return page;
   },
   /** Desktop app: open one session in a window of its own. `ok: false` in a browser. */
   openWindow: (provider: BoardProvider, id: string, x?: number, y?: number) =>
@@ -358,7 +369,7 @@ export const api = {
   getWorktreeSetup: (id: string) => request<WorktreeSetupJob>(`/api/worktrees/setup/${enc(id)}`),
 
   // ── settings / meta ──
-  getSettings: () => request<Settings>('/api/settings'),
+  getSettings: (signal?: AbortSignal) => request<DeepPartial<Settings>>('/api/settings', { signal }),
   patchSettings: (patch: DeepPartial<Settings>, keepalive = false) =>
     request<Settings>('/api/settings', { method: 'PATCH', body: patch, keepalive }),
   getMeta: () => request<Meta>('/api/meta'),

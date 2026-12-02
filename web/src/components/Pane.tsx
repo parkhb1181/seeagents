@@ -13,7 +13,7 @@ import { imageForUpload, imageLines, PHONE_MAX_BYTES } from '../lib/attach';
 import { PortLinks } from './PortLinks';
 // Opened from the pane header only: loaded on first use (the terminal brings xterm).
 const ReviewPanel = lazy(() => import('./Review').then((m) => ({ default: m.ReviewPanel })));
-const TerminalDrawer = lazy(() => import('./TerminalDrawer').then((m) => ({ default: m.TerminalDrawer })));
+import { TerminalDrawer } from './TerminalDrawer';
 import { LimitBanner } from './LimitBanner';
 import { useT, type TKey } from '../i18n';
 import { fmtDuration } from '../lib/format';
@@ -1318,9 +1318,7 @@ function PaneView({
           )}
           <Composer session={session} account={account} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} refreshBoard={refreshBoard} />
           {terminal && !phoneMode() && (
-            <Suspense fallback={null}>
-              <TerminalDrawer pane={paneRef} onCollapse={() => setTerminal(false)} />
-            </Suspense>
+            <TerminalDrawer pane={paneRef} onCollapse={() => setTerminal(false)} />
           )}
         </>
       ) : archive && !(state.error instanceof ApiError && state.error.status === 404) ? (

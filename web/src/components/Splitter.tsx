@@ -1,4 +1,4 @@
-import { useRef, type KeyboardEvent, type PointerEvent } from 'react';
+import { useEffect, useRef, type KeyboardEvent, type PointerEvent } from 'react';
 import { MIN_SIZE, SIZE_TOTAL, equalSizes, scaleSizes } from '../lib/layout';
 
 /** One keyboard step: 2% of the row. */
@@ -25,6 +25,8 @@ export function Splitter({
   onLive: (sizes: number[] | null) => void;
   onCommit: (sizes: number[] | null) => void;
 }) {
+  const frame = useRef(0);
+  useEffect(() => () => cancelAnimationFrame(frame.current), []);
   const drag = useRef<{ x: number; width: number; start: number[]; last: number[] } | null>(null);
 
   /** Move the border by `delta` weight units, keeping both neighbours above the minimum. */
@@ -59,13 +61,18 @@ export function Splitter({
     const at = axis === 'x' ? e.clientX : e.clientY;
     const next = moved(d.start, ((at - d.x) / d.width) * SIZE_TOTAL);
     d.last = next;
-    onLive(next);
+    if (!frame.current) frame.current = requestAnimationFrame(() => {
+      frame.current = 0;
+      if (drag.current) onLive(drag.current.last);
+    });
   };
 
   const finish = (e: PointerEvent<HTMLDivElement>) => {
     const d = drag.current;
     if (!d) return;
     drag.current = null;
+    cancelAnimationFrame(frame.current);
+    frame.current = 0;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
     onLive(null);
     onCommit(d.last);

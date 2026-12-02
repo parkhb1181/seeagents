@@ -47,7 +47,7 @@ import type {
 import type { Lang } from './lib/format';
 import { phoneMode, phoneRequest } from './lib/phone';
 import { currentToken } from './lib/auth';
-import type { LiveSnapshot } from './lib/live';
+import { sseFrames, type LiveSnapshot } from './lib/live';
 import { Lru } from './lib/share';
 
 /** `VITE_MOCK=1` at build/dev time, or `?mock=1` in the URL, serves fixtures instead of the backend. */
@@ -100,7 +100,7 @@ function reuse(path: string, text: string, etag: string | null, parse: () => unk
   return value;
 }
 
-async function request<T>(path: string, init: { method?: string; body?: unknown; remember?: boolean; signal?: AbortSignal } = {}): Promise<T> {
+async function request<T>(path: string, init: { method?: string; body?: unknown; remember?: boolean; signal?: AbortSignal; keepalive?: boolean } = {}): Promise<T> {
   const method = init.method ?? 'GET';
   const remember = init.remember === true && method === 'GET';
   if (MOCK) {
@@ -136,6 +136,7 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
       method,
       headers,
       signal: init.signal,
+      keepalive: init.keepalive,
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
       // Remembered answers are revalidated by hand, never served from the HTTP cache.
       ...(remember ? { cache: 'no-store' as RequestCache } : {}),
@@ -179,16 +180,9 @@ async function followLive(provider: BoardProvider, id: string, onSnap: (s: LiveS
     const { value, done } = await reader.read();
     if (done) return;
     buf += value;
-    let cut: number;
-    while ((cut = buf.indexOf('\n\n')) >= 0) {
-      const frame = buf.slice(0, cut);
-      buf = buf.slice(cut + 2);
-      const data = frame
-        .split('\n')
-        .filter((l) => l.startsWith('data:'))
-        .map((l) => l.slice(5).replace(/^ /, ''))
-        .join('\n');
-      if (!data) continue; // keep-alive comment
+    const frames = sseFrames(buf);
+    buf = frames.rest;
+    for (const data of frames.data) {
       try {
         onSnap(JSON.parse(data) as LiveSnapshot);
       } catch {
@@ -260,14 +254,14 @@ export const api = {
         return await request<SessionEvents>(`${base}/events?limit=${PAGE_SIZE}${q}`, { remember: before === undefined, signal });
       } catch (e) {
         // Phones are allowed to read the events route, but not legacy detail.
-        if (phoneMode() || !(e instanceof ApiError) || (e.status !== 404 && e.status !== 405)) throw e;
+        if (phoneMode() || !(e instanceof ApiError) || (e.status !== 404 && e.status !== 405) || e.message === 'session_not_found') throw e;
         missing = e;
       }
     }
     if (before !== undefined) return { events: [], has_older: false, partial: true };
     const detail = await request<SessionDetail>(base, { signal });
     // The session exists but the paged route answered 404: the route itself is missing.
-    if (missing) eventsRouteMissing = true;
+    if (missing?.status === 405 || missing?.message === 'not_found') eventsRouteMissing = true;
     return {
       events: detail.messages.map((m, i) => ({
         offset: i,
@@ -365,8 +359,8 @@ export const api = {
 
   // ── settings / meta ──
   getSettings: () => request<Settings>('/api/settings'),
-  patchSettings: (patch: DeepPartial<Settings>) =>
-    request<Settings>('/api/settings', { method: 'PATCH', body: patch }),
+  patchSettings: (patch: DeepPartial<Settings>, keepalive = false) =>
+    request<Settings>('/api/settings', { method: 'PATCH', body: patch, keepalive }),
   getMeta: () => request<Meta>('/api/meta'),
 
   // ── accounts ──

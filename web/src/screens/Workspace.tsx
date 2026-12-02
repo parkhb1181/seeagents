@@ -66,7 +66,14 @@ function Onboarding() {
 export function Workspace({ openParam, solo = null }: { openParam: string | null; solo?: string | null }) {
   const { t } = useT();
   const { board, dashboard } = useData();
-  const { settings, loaded, patch } = useSettings();
+  const { settings, loaded, patch, saveError } = useSettings();
+  const [narrow, setNarrow] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 760px)').matches);
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 760px)');
+    const sync = () => setNarrow(media.matches);
+    media.addEventListener('change', sync);
+    return () => media.removeEventListener('change', sync);
+  }, []);
   const [layout, dispatch] = useReducer(layoutReducer, EMPTY_LAYOUT);
   const [terminalStates, setTerminalStates] = useState<Record<string, TerminalState>>({});
   const reportTerminal = useCallback((id: string, state: TerminalState) => setTerminalStates((prev) => prev[id] === state ? prev : { ...prev, [id]: state }), []);
@@ -124,7 +131,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
 
   // Looking at a finished session in the focused pane marks it seen (blue dot → grey ring).
   // Keyed on the finish time only, so "Mark as unread" on the open session sticks.
-  const focusedSession = focusedKey ? sessions.find((s) => sessionKey(s) === focusedKey) : undefined;
+  const focusedSession = focusedKey ? byKey.get(focusedKey) : undefined;
   const seenFor = useRef<string | null>(null);
   const metaRef = useRef(meta);
   metaRef.current = meta;
@@ -250,7 +257,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
             next.delete(key);
             return next;
           }),
-        8000,
+        15000,
       );
     },
     [refreshBoard],
@@ -394,6 +401,10 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   // ── keyboard shortcuts ──
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing) return;
+      // Ctrl+W/K/\ are shell editing or signals inside a terminal. Keep the
+      // explicit command-palette shortcut available, but do not close its tab.
+      if (e.ctrlKey && !e.metaKey && (e.target as HTMLElement | null)?.closest?.('.xterm') && !isPaletteKey(e)) return;
       if (e.key === 'Escape' && dragRef.current) {
         endDrag();
         return;
@@ -472,7 +483,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
 
   const focusPane = useCallback((index: number) => dispatch({ type: 'focus', index }), []);
   const closePane = useCallback((index: number) => dispatch({ type: 'close', index }), []);
-  const switchPane = useCallback((index: number, next: PaneRef) => dispatch({ type: 'replace', index, ref: next }), []);
+  const switchPane = useCallback((index: number, next: PaneRef) => { expectArrival(next); dispatch({ type: 'replace', index, ref: next }); }, [expectArrival]);
   const toggleSidebar = useCallback(() => dispatch({ type: 'sidebar' }), []);
   const showNewSession = useCallback(() => setNewSession({ provider: 'claude', tab: false }), []);
   const tabMove = useCallback((from: number, to: number) => dispatch({ type: 'move', from, to }), []);
@@ -520,6 +531,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         showDock
         showClose
         account={accountFor(session)}
+        refreshBoard={refreshBoard}
         boardReady={Boolean(board.data) && !(arriving.has(paneKey(ref)) && !session)}
         drag={
           drag
@@ -551,12 +563,12 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         <StateCard tone="error" title={t('state.offlineTitle')} body={t('state.offlineBody')} action={{ label: t('common.retry'), onClick: board.refresh }} />
       </div>
     );
-  } else if (count === 0 && sessions.length === 0 && dashboard.data && dashboard.data.accounts.length === 0) {
+  } else if (count === 0 && sessions.length === 0 && !phoneMode() && dashboard.data && dashboard.data.accounts.length === 0) {
     main = <Onboarding />;
   } else if (sessions.length === 0 && count === 0) {
     main = (
       <div className="center-state">
-        <StateCard title={t('state.emptyTitle')} body={t('state.emptyBody')} />
+        <StateCard title={t('state.emptyTitle')} body={t('state.emptyBody')} action={{ label: t('library.newSession'), onClick: showNewSession }} />
       </div>
     );
   } else if (count === 0) {
@@ -630,6 +642,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       {/* On a phone the session list covers the main pane: answers go above everything. */}
       {phone && <ApprovalsBar />}
       {phone && <NoticesBar onOpen={open} />}
+      {saveError && <p className="banner inline-error" role="alert">{t('common.failed', { msg: saveError })}</p>}
       <div className="workspace">
         {!solo && (
         <Sidebar
@@ -654,7 +667,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
           />
         )}
         <main id="main" className="panes-wrap">
-          {!phone && <ApprovalsBar skip={libraryView ? undefined : (a) => shownInPane(a, paneNumbers)} />}
+          {!phone && <ApprovalsBar skip={libraryView ? undefined : (a) => shownInPane(a, narrow ? { has: key => key === focusedKey } : paneNumbers)} />}
           {!solo && <TabStrip panes={layout.panes} focus={focus} max={MAX_PANES}
             byKey={byKey} terminalStates={terminalStates} sessions={sessions} folders={folders} onFocus={tabFocus}
             onClose={closePane} onMove={tabMove} onNewSession={(provider) => setNewSession({ provider, tab: true })}

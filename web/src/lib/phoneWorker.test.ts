@@ -10,7 +10,7 @@ const key = new Uint8Array(32).fill(42);
 const host = { desktop: 'd_b', device: 'p_b', key: b64(key), via: 'https://relay.example' };
 const other = { ...host, desktop: 'd_a', device: 'p_a', key: b64(new Uint8Array(32).fill(1)) };
 
-function setup() {
+function setup(preferred?: string) {
   const showNotification = vi.fn();
   const openWindow = vi.fn();
   const events: Record<string, (e: unknown) => void> = {};
@@ -21,8 +21,9 @@ function setup() {
   });
   const indexedDB = {
     open: () => {
-      const get = { result: [other, host], onsuccess: () => {} };
-      const req = { result: { close: () => {}, transaction: () => ({ objectStore: () => ({ get: () => {
+
+      const req = { result: { close: () => {}, transaction: () => ({ objectStore: () => ({ get: (key: string) => {
+        const get = { result: key === 'phone_language' ? preferred : [other, host], onsuccess: () => {} };
         queueMicrotask(() => get.onsuccess());
         return get;
       } }) }) }, onsuccess: () => {} };
@@ -74,4 +75,13 @@ it('shows no actions for expired tickets or grouped notices and opens the correc
   expect(openWindow).toHaveBeenCalledWith('/?phoneHost=d_b#/?open=claude%3As');
   await emit('push', { data: { json: () => seal(key, { type: 'push', ts: Date.now(), notices: [notice, notice] }) } });
   expect(showNotification.mock.calls[1][1].actions).toBeUndefined();
+});
+
+it('uses the saved app language for push actions and generic notices', async () => {
+  const { emit, showNotification } = setup('ko');
+  const env = seal(key, { type: 'push', ts: Date.now(), notices: [notice] });
+  await emit('push', { data: { json: () => env } });
+  expect(showNotification.mock.calls[0][1].actions.map((a: { title: string }) => a.title)).toEqual(['허용', '거부']);
+  await emit('push', {});
+  expect(showNotification.mock.calls[1][1].body).toBe('에이전트가 기다리거나 일을 마쳤습니다.');
 });

@@ -1,9 +1,9 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Check, ChevronRight, ExternalLink, Globe, Monitor, Trash2 } from 'lucide-react';
-import { api } from '../api';
+import { ApiError, api } from '../api';
 import { useT } from '../i18n';
 import { accountName } from '../lib/format';
-import { useData, useSettings } from '../state/app';
+import { useDashboard, useSettings } from '../state/app';
 import type { OAuthSessionView, ProviderKind, PublicAccount } from '../types';
 import { Dialog, ProviderMark, Switch } from './ui';
 
@@ -19,10 +19,13 @@ const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 export function useDiscover() {
   const { t, lang } = useT();
   const { settings } = useSettings();
-  const { dashboard } = useData();
+  const dashboard = useDashboard();
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  const lock = useRef(false);
   const run = () => {
+    if (lock.current) return;
+    lock.current = true;
     setBusy(true);
     setResult(null);
     api
@@ -37,67 +40,115 @@ export function useDiscover() {
         },
         (e: unknown) => setResult({ tone: 'error', text: t('common.failed', { msg: errorText(e) }) }),
       )
-      .finally(() => setBusy(false));
+      .finally(() => { lock.current = false; setBusy(false); });
   };
   return { busy, result, run };
 }
 
+const OAUTH_ID_KEY = 'seeagents.oauth.pending';
+function rememberOAuth(id: string | null) {
+  try {
+    // Only an opaque session ID; never store the code or auth URL.
+    if (id) sessionStorage.setItem(OAUTH_ID_KEY, id);
+    else sessionStorage.removeItem(OAUTH_ID_KEY);
+  } catch { /* Private browsing can disable storage. */ }
+}
+
 export function AddAccountDialog({ onClose }: { onClose: () => void }) {
   const { t } = useT();
-  const { dashboard } = useData();
+  const dashboard = useDashboard();
   const discover = useDiscover();
   const [oauth, setOauth] = useState<OAuthSessionView | null>(null);
   const [code, setCode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const lock = useRef(false);
   const [manual, setManual] = useState({ provider: 'codex' as ProviderKind, label: '', plan: '' });
   const [manualOpen, setManualOpen] = useState(false);
+  const [pollError, setPollError] = useState<string | null>(null);
+  useEffect(() => {
+    let id: string | null = null;
+    try { id = sessionStorage.getItem(OAUTH_ID_KEY); } catch { /* no storage */ }
+    if (!id) return;
+    let active = true;
+    lock.current = true;
+    setBusy(true);
+    api.pollOAuth(id).then(
+      view => { if (active) setOauth(view); },
+      e => {
+        if (!active) return;
+        if (e instanceof ApiError && e.status === 404) rememberOAuth(null);
+        else setPollError(errorText(e));
+      },
+    ).finally(() => { if (active) { lock.current = false; setBusy(false); } });
+    return () => { active = false; lock.current = false; };
+  }, []);
+  useEffect(() => {
+    if (oauth) rememberOAuth(oauth.status === 'waiting' ? oauth.id : null);
+  }, [oauth?.id, oauth?.status]);
 
   // Poll the sign-in until the provider calls back (or the user pastes a code).
   useEffect(() => {
     if (!oauth || oauth.status !== 'waiting') return;
-    const id = setInterval(() => {
-      api.pollOAuth(oauth.id).then(setOauth, () => {});
-    }, 1500);
-    return () => clearInterval(id);
-  }, [oauth]);
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = () => {
+      api.pollOAuth(oauth.id).then(
+        view => { if (active) { setOauth(view); setPollError(null); } },
+        e => {
+          if (!active) return;
+          if (e instanceof ApiError && e.status === 404) setOauth({ ...oauth, status: 'failed', error: errorText(e) });
+          else setPollError(errorText(e));
+        },
+      ).finally(() => { if (active) timer = setTimeout(poll, 1500); });
+    };
+    timer = setTimeout(poll, 1500);
+    return () => { active = false; clearTimeout(timer); };
+  }, [oauth?.id, oauth?.status, t]);
 
   const refreshDashboard = dashboard.refresh;
   useEffect(() => {
     if (oauth?.status === 'completed') refreshDashboard();
   }, [oauth?.status, refreshDashboard]);
 
+  const openBrowser = (id: string) => api.openOAuthInBrowser(id).catch(e => setError(t('common.failed', { msg: errorText(e) })));
   const start = (provider: ProviderKind) => {
+    if (lock.current) return;
+    lock.current = true;
     setError(null);
+    setPollError(null);
     setBusy(true);
     api
       .startOAuth(provider)
       .then(
         (view) => {
           setOauth(view);
-          api.openOAuthInBrowser(view.id).catch(() => {});
+          return openBrowser(view.id);
         },
         (e: unknown) => setError(t('common.failed', { msg: errorText(e) })),
       )
-      .finally(() => setBusy(false));
+      .finally(() => { lock.current = false; setBusy(false); });
   };
 
   const submitCode = (e: FormEvent) => {
     e.preventDefault();
-    if (!oauth || !code.trim()) return;
+    if (!oauth || !code.trim() || lock.current) return;
+    lock.current = true;
+    setError(null);
     setBusy(true);
     api
       .submitOAuthCode(oauth.id, code.trim())
       .then(
-        () => setOauth({ ...oauth, status: 'completed' }),
+        () => { setCode(''); setOauth({ ...oauth, status: 'completed' }); },
         (err: unknown) => setError(t('common.failed', { msg: errorText(err) })),
       )
-      .finally(() => setBusy(false));
+      .finally(() => { lock.current = false; setBusy(false); });
   };
 
   const submitManual = (e: FormEvent) => {
     e.preventDefault();
-    if (!manual.label.trim()) return;
+    if (!manual.label.trim() || lock.current) return;
+    lock.current = true;
     setBusy(true);
     setError(null);
     api
@@ -122,7 +173,7 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
         },
         (err: unknown) => setError(t('common.failed', { msg: errorText(err) })),
       )
-      .finally(() => setBusy(false));
+      .finally(() => { lock.current = false; setBusy(false); });
   };
 
   return (
@@ -160,11 +211,11 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
           <div className="oauth-wait" role="status">
             <p>{t('add.oauthWaiting')}</p>
             <div className="btn-row">
-              <button type="button" className="btn" onClick={() => api.openOAuthInBrowser(oauth.id).catch(() => {})}>
+              <button type="button" className="btn" disabled={busy} onClick={() => { setError(null); void openBrowser(oauth.id); }}>
                 <ExternalLink size={14} aria-hidden="true" />
                 {t('add.oauthOpen')}
               </button>
-              <button type="button" className="btn" onClick={() => setOauth(null)}>
+              <button type="button" className="btn" disabled={busy} onClick={() => { rememberOAuth(null); setOauth(null); setCode(''); setError(null); setPollError(null); }}>
                 {t('common.cancel')}
               </button>
             </div>
@@ -184,13 +235,13 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
         {oauth?.status === 'completed' && (
           <p role="status" className="add-done">
             <Check size={14} aria-hidden="true" />
-            {t('add.oauthDone')}
+            {t('add.oauthDone')} <button type="button" className="link-btn" onClick={() => { rememberOAuth(null); setOauth(null); setCode(''); setError(null); setPollError(null); }}>{t('acct.add')}</button>
           </p>
         )}
         {oauth?.status === 'failed' && (
           <p className="inline-error" role="alert">
             {t('common.failed', { msg: oauth.error ?? '' })}{' '}
-            <button type="button" className="link-btn" onClick={() => setOauth(null)}>
+            <button type="button" className="link-btn" disabled={busy} onClick={() => { rememberOAuth(null); setOauth(null); setCode(''); setError(null); setPollError(null); }}>
               {t('common.retry')}
             </button>
           </p>
@@ -230,9 +281,9 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
           </form>
         )}
       </section>
-      {error && (
+      {(error || pollError) && (
         <p className="inline-error" role="alert">
-          {error}
+          {error ?? t('common.failed', { msg: pollError ?? '' })}
         </p>
       )}
     </Dialog>
@@ -241,12 +292,13 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
 
 export function EditAccountDialog({ account, onClose }: { account: PublicAccount; onClose: () => void }) {
   const { t } = useT();
-  const { dashboard } = useData();
+  const dashboard = useDashboard();
   const [label, setLabel] = useState(account.label);
   const [plan, setPlan] = useState(account.plan ?? '');
   const [enabled, setEnabled] = useState(account.enabled);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
+  const lock = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
   const done = () => {
@@ -255,14 +307,21 @@ export function EditAccountDialog({ account, onClose }: { account: PublicAccount
   };
   const fail = (e: unknown) => {
     setError(t('common.failed', { msg: errorText(e) }));
+    lock.current = false;
     setBusy(false);
   };
   const save = (e: FormEvent) => {
     e.preventDefault();
+    if (lock.current) return;
+    lock.current = true;
+    setError(null);
     setBusy(true);
     api.patchAccount(account.id, { label: label.trim(), plan: plan.trim(), enabled }).then(done, fail);
   };
   const remove = () => {
+    if (lock.current) return;
+    lock.current = true;
+    setError(null);
     setBusy(true);
     api.deleteAccount(account.id).then(done, fail);
   };

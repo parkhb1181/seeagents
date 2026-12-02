@@ -122,6 +122,8 @@ export interface SubagentDetail {
 export interface SessionEvents {
   events: ChatEvent[];
   has_older: boolean;
+  /** Server cursor even when the scanned page contains no visible events. */
+  next_before?: number | null;
   /** True when the runner of this app currently owns the session. */
   active_run?: boolean;
   /** True when built from the legacy message-only route. */

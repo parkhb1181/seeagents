@@ -4,15 +4,11 @@ import { api } from '../api';
 import { useT } from '../i18n';
 import type { UsageRow } from '../types';
 import { QuotaDetails } from './QuotaDetails';
-import { useData, useSettings } from '../state/app';
-import { maskEmails, accountName } from '../lib/format';
+import { useDashboard, useSettings } from '../state/app';
+import { maskEmails, accountName, fmtCompact as compact } from '../lib/format';
 import { Skeleton, StateCard } from './ui';
 
 const tokensOf = (r: UsageRow) => r.input + r.output + r.cache_write + r.cache_read;
-
-function compact(n: number, lang: string): string {
-  return new Intl.NumberFormat(lang, { notation: 'compact', maximumFractionDigits: 1 }).format(n);
-}
 
 function group(rows: UsageRow[], key: (r: UsageRow) => string) {
   const m = new Map<string, { tokens: number; cost: number; priced: boolean; estimated: boolean; custom: boolean; output: number }>();
@@ -39,7 +35,7 @@ export function csvText(value: string): string {
 /** Tokens and API-equivalent cost from local logs, per day, model and project. */
 export function UsageView() {
   const { t, lang } = useT();
-  const { dashboard } = useData();
+  const dashboard = useDashboard();
   const { settings } = useSettings();
   const paceAccounts = (dashboard.data?.accounts ?? []).filter((a) => a.enabled && a.window_paces?.length);
   const paces = paceAccounts.length > 0 && <section className="quota-usage" aria-label={t("quota.paces")}>
@@ -47,6 +43,7 @@ export function UsageView() {
     {paceAccounts.map((a) => <details key={a.id} open><summary>{maskEmails(accountName(a), settings.privacy.mask)}</summary><QuotaDetails account={a} clock={settings.clock} pacesOnly /></details>)}
   </section>;
   const [days, setDays] = useState(30);
+  const [attempt, retry] = useState(0);
   const [rows, setRows] = useState<UsageRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [hover, setHover] = useState<string | null>(null);
@@ -59,7 +56,7 @@ export function UsageView() {
       (e: unknown) => { if (active) setError(e instanceof Error ? e.message : String(e)); },
     );
     return () => { active = false; };
-  }, [days, settings.prices]);
+  }, [days, settings.prices, attempt]);
   const money = useMemo(() => new Intl.NumberFormat(lang, { style: 'currency', currency: 'USD', maximumFractionDigits: 2 }), [lang]);
   const byDay = useMemo(() => {
     if (!rows) return [];
@@ -75,6 +72,12 @@ export function UsageView() {
     return out;
   }, [rows, days]);
 
+  const { total, cost, unpriced, models, projects } = useMemo(() => {
+    const list = rows ?? [];
+    return { total: list.reduce((a, r) => a + tokensOf(r), 0), cost: list.reduce((a, r) => a + (r.cost ?? 0), 0),
+      unpriced: list.some(r => r.cost == null), models: group(list, r => r.model), projects: group(list, r => r.project) };
+  }, [rows]);
+
   const range = (
     <div className="segmented field" role="group" aria-label={t('usage.range')}>
       {[7, 30, 90].map((n) => (
@@ -89,18 +92,13 @@ export function UsageView() {
       <>
         <div className="library-toolbar">{range}</div>
         {paces}
-        {error ? <p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p>
+        {error ? <p className="inline-error" role="alert">{t('common.failed', { msg: error })} <button type="button" className="link-btn" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></p>
           : rows ? <StateCard title={t('usage.empty')} body={t('usage.emptyBody')} /> : <Skeleton lines={6} />}
       </>
     );
   }
 
-  const total = rows.reduce((a, r) => a + tokensOf(r), 0);
-  const cost = rows.reduce((a, r) => a + (r.cost ?? 0), 0);
-  const unpriced = rows.some((r) => r.cost == null);
   const max = Math.max(1, ...byDay.map((d) => d.tokens));
-  const models = group(rows, (r) => r.model);
-  const projects = group(rows, (r) => r.project);
   const csv = () => {
     const head = 'day,provider,model,project,input,output,cache_write,cache_read,cost_usd,price_source';
     const body = rows.map((r) =>

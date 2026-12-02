@@ -151,6 +151,7 @@
     "failed": "失敗 {n}"
   },
   "composer": {
+    "resendDraft": "入力欄は処理中です。準備ができたら再試行してください。",
     "voiceStart": "音声入力を開始",
     "voiceStop": "音声入力を停止",
     "voiceFailed": "音声認識が利用できないか、許可されていません。",
@@ -666,7 +667,8 @@
     "worktree": "新しい git worktree で始める",
     "worktreeHint": "専用のブランチとフォルダーで、並行するエージェントがぶつからないように",
     "branch": "ブランチ名",
-    "browse": "参照…"
+    "browse": "参照…",
+    "folderManual": "フォルダーのパスを直接入力してください。"
   },
   "notices": {
     "title": "離れている間に",
@@ -725,6 +727,7 @@
     "scheduleName": "続き：{title}"
   },
   "terminal": {
+    "error": "シェルに接続できませんでした。",
     "title": "このフォルダーでターミナル",
     "open": "シェル接続済み",
     "connecting": "開いています…",

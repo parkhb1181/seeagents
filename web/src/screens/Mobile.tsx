@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { RefreshCw, Smartphone } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
@@ -19,24 +19,38 @@ export function Mobile() {
   const [remote, setRemote] = useState<RemoteStatus | null>(null);
   const [offer, setOffer] = useState<PairingOffer | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const lock = useRef(false);
+  const sequence = useRef(0);
+  const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
 
   const newQr = useCallback(() => {
+    if (lock.current) return;
+    lock.current = true;
+    sequence.current++;
+    setBusy(true);
     setError(null);
-    api.pairPhone().then(
-      (o) => {
-        setOffer(o);
-        api.getRemote().then(setRemote, () => {});
-      },
-      (e: unknown) => setError(e instanceof Error ? e.message : String(e)),
-    );
+    api.pairPhone().then(async o => {
+      const status = await api.getRemote();
+      setRemote(status);
+      setOffer(o);
+      if (status.error) setError(status.error);
+    }).catch(e => setError(e instanceof Error ? e.message : String(e)))
+      .finally(() => { lock.current = false; setBusy(false); });
   }, []);
 
   // A fresh QR when the page opens; the phone list is polled while it is open.
   useEffect(() => {
     newQr();
     let live = true;
-    const load = () => api.getRemote().then((r) => live && setRemote(r), () => {});
+    const load = () => {
+      if (lock.current) return;
+      const seq = ++sequence.current;
+      api.getRemote().then(
+        r => { if (live && seq === sequence.current) { setRemote(r); if (r.error) setError(r.error); } },
+        e => { if (live && seq === sequence.current) setError(e instanceof Error ? e.message : String(e)); },
+      );
+    };
     load();
     const timer = setInterval(() => {
       load();
@@ -78,10 +92,11 @@ export function Mobile() {
             )}
             <div className="mobile-qr-foot">
               <span className="muted small">{fresh ? t('phone.expires', { time: clock(offer.expires_at) }) : ''}</span>
-              <button type="button" className="btn" onClick={newQr}>
+              <button type="button" className="btn" disabled={busy} onClick={newQr}>
                 <RefreshCw size={14} aria-hidden="true" /> {t('mobile.newQr')}
               </button>
             </div>
+            {error && fresh && <p className="inline-error" role="alert">{pairingError(t, error)}</p>}
             {offer?.via === 'lan' && <p className="muted small">{t('mobile.lanOnly')}</p>}
           </section>
 

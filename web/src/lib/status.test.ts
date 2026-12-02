@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildBlocks, fillEventGap, mergeEvents, splitRedacted } from './blocks';
+import { buildBlocks, buildBlocksIncremental, earlierCursor, fillEventGap, mergeEvents, sameBlock, splitRedacted } from './blocks';
 import { fmtPercent, maskEmail, pickWindows, quotaLevel } from './format';
 import { deepMerge, nextDelay } from './poll';
 import {
@@ -359,4 +359,48 @@ describe('tallySubagents', () => {
       failed: 1,
     });
   });
+});
+
+describe('cursor and stable transcript regressions', () => {
+  it('follows an empty page using the server cursor', async () => {
+    const event = { offset: 100, index: 0, kind: 'assistant', text: 'hello', file: '', failed: false, timestamp: '' };
+    const newest = { events: [event], has_older: true, next_before: 90 };
+    const visited: number[] = [];
+    const page = await fillEventGap(newest, 10, async before => {
+      visited.push(before);
+      return before === 90 ? { events: [], has_older: true, next_before: 20 } :
+        { events: [{ ...event, offset: 10 }], has_older: false, next_before: null };
+    });
+    expect(visited).toEqual([90, 20]);
+    expect(page.events.map(e => e.offset)).toEqual([10, 100]);
+    expect(earlierCursor(page)).toBeUndefined();
+    expect(earlierCursor({ events: [], has_older: true, next_before: 0 })).toBe(0);
+  });
+  it('keeps the old event array across overlapping unchanged polls', () => {
+    const a = { offset: 1, index: 0, kind: 'assistant', text: 'hello', file: '', failed: false, timestamp: '' };
+    const prior = Array.from({ length: 5000 }, (_, i) => ({ ...a, offset: i }));
+    const newest = prior.slice(-400).map(e => ({ ...e }));
+    expect(mergeEvents(prior, newest)).toBe(prior);
+    const changed = mergeEvents(prior, [{ ...prior[4999], text: 'changed' }]);
+    expect(changed[4998]).toBe(prior[4998]);
+    expect(changed[4999].text).toBe('changed');
+  });
+  it('shows tool activity without inventing a command result', () => {
+    const tool = { offset: 1, index: 0, kind: 'tool', text: 'read_file', file: '', failed: false, timestamp: '' };
+    expect(buildBlocks([tool])).toEqual([{ kind: 'tool', key: '1:0', text: 'read_file' }]);
+    expect(sameBlock({ kind: 'say', key: 'a', text: 'same', at: '1' }, { kind: 'say', key: 'a', text: 'same', at: '2' })).toBe(false);
+  });
+});
+
+it('rebuilds only the latest message segment on an appended event', () => {
+  const events = Array.from({ length: 5000 }, (_, i) => ({
+    offset: i, index: 0, kind: 'assistant', text: 'message ' + i, file: '', failed: false, timestamp: '',
+  }));
+  const blocks = buildBlocks(events);
+  const next = [...events, { ...events[0], offset: 5000, kind: 'command', text: 'synthetic command' }];
+  const updated = buildBlocksIncremental({ events, blocks }, next);
+  expect(updated).toEqual(buildBlocks(next));
+  expect(updated.slice(0, 4999).every((b, i) => b === blocks[i])).toBe(true);
+  const result = [...next, { ...next[5000], offset: 5001, kind: 'result', text: 'done' }];
+  expect(buildBlocksIncremental({ events: next, blocks: updated }, result)).toEqual(buildBlocks(result));
 });

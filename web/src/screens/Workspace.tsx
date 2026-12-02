@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
 import { AddAccountDialog, useDiscover } from '../components/AccountDialogs';
 import { DropTarget, Pane, type DropZone, type PaneAccount } from '../components/Pane';
 import { TabStrip } from '../components/TabStrip';
@@ -7,7 +7,7 @@ import { discardLayoutTerminals, isTerminal, sessionTermId, setDrawerOpen, type 
 import { Sidebar } from '../components/Sidebar';
 import { CommandPalette, isPaletteKey, PALETTE_KEY } from '../components/CommandPalette';
 import { ShortcutsDialog, isHelpKey } from '../components/Shortcuts';
-import { ApprovalsBar, NoticesBar } from '../components/Phone';
+import { ApprovalsBar, initialPhoneNotices, NoticesBar } from '../components/Phone';
 import { shownInPane } from '../lib/approvals';
 import type { LibraryView } from '../components/LibraryNav';
 // Library pages and the new-session dialog open on demand: not in the first bundle.
@@ -23,7 +23,7 @@ import { parseOpenKey, soloHash } from '../lib/route';
 import { api } from '../api';
 import { allSessions, byUrgency, folderOf, isUnseen, nextNeeds, sessionKey } from '../lib/status';
 import { useData, useSessionMeta, useSettings } from '../state/app';
-import type { AgentStatus, BoardProvider, BoardSession, LayoutPane, PaneRef } from '../types';
+import type { AgentStatus, Approval, BoardProvider, BoardSession, LayoutPane, NoticesPage, PaneRef } from '../types';
 
 interface DragState {
   ref: PaneRef;
@@ -78,6 +78,24 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   const [terminalStates, setTerminalStates] = useState<Record<string, TerminalState>>({});
   const reportTerminal = useCallback((id: string, state: TerminalState) => setTerminalStates((prev) => prev[id] === state ? prev : { ...prev, [id]: state }), []);
   const [restored, setRestored] = useState(false);
+  const [initialApprovals, setInitialApprovals] = useState<Approval[] | null | undefined>(null);
+  const [initialNotices, setInitialNotices] = useState<NoticesPage | null | undefined>(() => phoneMode() ? null : undefined);
+  const [startupExpired, setStartupExpired] = useState(false);
+  const startupPainted = useRef(false);
+  useEffect(() => {
+    let active = true;
+    api.getApprovals().then(
+      (list) => { if (active) setInitialApprovals(list); },
+      () => { if (active) setInitialApprovals(undefined); },
+    );
+    if (phoneMode()) initialPhoneNotices().then(
+      (page) => { if (active) setInitialNotices(page); },
+      () => { if (active) setInitialNotices(undefined); },
+    );
+    // Remain usable on a slow/offline server; this is only the first paint.
+    const timer = setTimeout(() => setStartupExpired(true), 1200);
+    return () => { active = false; clearTimeout(timer); };
+  }, []);
   const [drag, setDrag] = useState<DragState | null>(null);
   const [libraryView, setLibraryView] = useState<LibraryView | null>(null);
   const [newSession, setNewSession] = useState<{ provider: BoardProvider; tab: boolean } | null>(null);
@@ -86,6 +104,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   const [announce, setAnnounce] = useState('');
   const [keysHelp, setKeysHelp] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
+  const panesRef = useRef<HTMLDivElement>(null);
   const ghostRef = useRef<HTMLDivElement>(null);
   const pendingDrag = useRef<{ session: BoardSession; x: number; y: number } | null>(null);
   const dragRef = useRef<DragState | null>(null);
@@ -130,6 +149,24 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   const focusedRef: LayoutPane | undefined = layout.panes[focus];
   const focusedKey = focusedRef ? paneKey(focusedRef) : null;
 
+  useLayoutEffect(() => {
+    const strip = panesRef.current;
+    const pane = strip?.querySelector<HTMLElement>('.pane.focused');
+    if (!strip || !pane || !strip.clientWidth) return;
+    const bounds = strip.getBoundingClientRect();
+    const cell = pane.getBoundingClientRect();
+    if (!narrow) {
+      if (cell.left < bounds.left) strip.scrollLeft += cell.left - bounds.left;
+      else if (cell.right > bounds.right) strip.scrollLeft += cell.right - bounds.right;
+    }
+    const column = pane.closest<HTMLElement>('.pane-col');
+    if (column && column.scrollHeight > column.clientHeight) {
+      const col = column.getBoundingClientRect();
+      if (cell.top < col.top) column.scrollTop += cell.top - col.top;
+      else if (cell.bottom > col.bottom) column.scrollTop += cell.bottom - col.bottom;
+    }
+  }, [focus, layout.panes, layout.sidebarOpen, narrow, libraryView, restored, board.loading, dashboard.loading, initialApprovals, initialNotices, startupExpired]);
+
   // Looking at a finished session in the focused pane marks it seen (blue dot → grey ring).
   // Keyed on the finish time only, so "Mark as unread" on the open session sticks.
   const focusedSession = focusedKey ? byKey.get(focusedKey) : undefined;
@@ -147,8 +184,8 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     }
   }, [focusedSession, baseline, updateMeta, libraryView]);
 
-  // Restore the saved layout once settings are known.
-  useEffect(() => {
+  // Restore before paint, so a saved rail does not flash as a full sidebar.
+  useLayoutEffect(() => {
     if (!loaded || restored || restoredOnce.current) return;
     restoredOnce.current = true;
     if (solo) {
@@ -215,8 +252,8 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     window.dispatchEvent(new Event('hashchange'));
   }, [restored, openParam]);
 
-  // Nothing open yet: start with the most urgent session.
-  useEffect(() => {
+  // Nothing open yet: start with the most urgent session before painting a placeholder.
+  useLayoutEffect(() => {
     if (!restored || autoOpened.current || sessions.length === 0) return;
     autoOpened.current = true;
     if (layout.panes.length === 0 && !openParam) {
@@ -643,6 +680,12 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     });
   }
 
+  if (!startupPainted.current) {
+    if (!startupExpired && (!restored || board.loading || dashboard.loading || initialApprovals === null || initialNotices === null)) {
+      return <div className="center-state" aria-busy="true"><Skeleton lines={6} /></div>;
+    }
+    startupPainted.current = true;
+  }
   const phone = phoneMode();
   return (
     <div className={`app${drag ? ' dragging' : ''}`}>
@@ -652,8 +695,8 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         </p>
       )}
       {/* On a phone the session list covers the main pane: answers go above everything. */}
-      {phone && <ApprovalsBar />}
-      {phone && <NoticesBar onOpen={open} />}
+      {phone && <ApprovalsBar initial={initialApprovals ?? undefined} />}
+      {phone && <NoticesBar onOpen={open} initial={initialNotices ?? undefined} />}
       {saveError && <p className="banner inline-error" role="alert">{t('common.failed', { msg: saveError })}</p>}
       <div className="workspace">
         {!solo && (
@@ -679,7 +722,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
           />
         )}
         <main id="main" className="panes-wrap">
-          {!phone && <ApprovalsBar skip={libraryView ? undefined : (a) => shownInPane(a, narrow ? { has: key => key === focusedKey } : paneNumbers)} />}
+          {!phone && <ApprovalsBar initial={initialApprovals ?? undefined} skip={libraryView ? undefined : (a) => shownInPane(a, narrow ? { has: key => key === focusedKey } : paneNumbers)} />}
           {!solo && <TabStrip panes={layout.panes} focus={focus} max={MAX_PANES}
             byKey={byKey} terminalStates={terminalStates} sessions={sessions} folders={folders} onFocus={tabFocus}
             onClose={closePane} onMove={tabMove} onNewSession={(provider) => setNewSession({ provider, tab: true })}
@@ -701,7 +744,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
               />
             </Suspense>
           )}
-          <div className="panes" style={libraryView ? { display: 'none' } : undefined}>{main}</div>
+          <div ref={panesRef} className="panes" style={libraryView ? { display: 'none' } : undefined}>{main}</div>
         </main>
         {newSession && (
           <Suspense fallback={null}>

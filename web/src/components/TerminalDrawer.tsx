@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { ChevronDown, X } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
@@ -49,6 +49,33 @@ export function TerminalDrawer({ pane, onCollapse }: { pane: PaneRef; onCollapse
     }
   }, [height]);
 
+  // Account for the actual chrome (including a wrapping composer/dock). A fixed
+  // percentage alone can leave zero transcript space in a stacked pane.
+  const availableHeight = (paneEl: Element) => {
+    const chrome = Array.from(paneEl.children).filter((child) =>
+      child.matches('.pane-head, .pane-notice, .composer, .dock, .limit-banner, .pane-ask'));
+    const used = chrome.reduce((sum, child) => sum + child.getBoundingClientRect().height, 0);
+    return Math.max(0, Math.min(drawerMax(paneEl.getBoundingClientRect().height), paneEl.getBoundingClientRect().height - used - 48));
+  };
+  useLayoutEffect(() => {
+    const el = box.current;
+    const paneEl = el?.closest('.pane');
+    if (!el || !paneEl) return;
+    const fit = () => el.style.setProperty('--drawer-room', availableHeight(paneEl) + 'px');
+    fit();
+    const observer = new ResizeObserver(fit);
+    const watch = () => {
+      observer.disconnect();
+      observer.observe(paneEl);
+      Array.from(paneEl.children).filter(child => child !== el && !child.matches('.tx-wrap')).forEach(child => observer.observe(child));
+      fit();
+    };
+    const children = new MutationObserver(watch);
+    children.observe(paneEl, { childList: true });
+    watch();
+    return () => { children.disconnect(); observer.disconnect(); };
+  }, []);
+
   const end = () => {
     api.closeTerminal(termId.current ?? sessionTermId(pane.provider, pane.id)).catch(() => undefined);
     onCollapse();
@@ -63,7 +90,7 @@ export function TerminalDrawer({ pane, onCollapse }: { pane: PaneRef; onCollapse
     e.preventDefault();
     const startY = e.clientY;
     const start = el.getBoundingClientRect().height;
-    const max = drawerMax(paneEl.getBoundingClientRect().height);
+    const max = availableHeight(paneEl);
     const target = e.currentTarget;
     target.setPointerCapture(e.pointerId);
     const move = (ev: PointerEvent) => setHeight(Math.min(max, Math.max(Math.min(MIN_HEIGHT, max), start + startY - ev.clientY)));
@@ -81,7 +108,7 @@ export function TerminalDrawer({ pane, onCollapse }: { pane: PaneRef; onCollapse
     const el = box.current;
     const paneEl = el?.closest('.pane');
     if (!el || !paneEl) return;
-    const max = drawerMax(paneEl.getBoundingClientRect().height);
+    const max = availableHeight(paneEl);
     const current = el.getBoundingClientRect().height;
     setHeight(Math.min(max, Math.max(Math.min(MIN_HEIGHT, max), current + (e.key === 'ArrowUp' ? 24 : -24))));
     e.preventDefault();

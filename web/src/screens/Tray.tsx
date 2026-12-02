@@ -18,6 +18,7 @@ export function Tray() {
   const [syncing, setSyncing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const data = dashboard.data;
+  const initialLoading = (!data && dashboard.loading) || (!board.data && board.loading);
   const sessions = allSessions(board.data);
   const counts = countStatuses(sessions);
   const attention = byUrgency(sessions.filter((s) => s.status !== 'done')).slice(0, 5);
@@ -70,7 +71,7 @@ export function Tray() {
 
       <main id="main" className="tray-body">
         {error && <p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p>}
-        {!data && !board.data && (board.loading || dashboard.loading) && <Skeleton lines={6} />}
+        {initialLoading && <Skeleton lines={6} />}
         {!data && !board.data && board.error && !board.loading && (
           <div className="inline-error" role="alert">
             {t('state.offlineTitle')}{' '}
@@ -80,7 +81,7 @@ export function Tray() {
           </div>
         )}
 
-        {top && (
+        {!initialLoading && top && (
           <section className="tray-pick" aria-labelledby="t-pick">
             <h2 id="t-pick">{t('acct.useNext')}</h2>
             <div className="tray-pick-row">
@@ -91,7 +92,7 @@ export function Tray() {
           </section>
         )}
 
-        {board.data && (
+        {!initialLoading && board.data && (
           <section aria-labelledby="t-ag">
             <div className="tray-sec-head">
               <h2 id="t-ag">{t('tray.agents')}</h2>
@@ -117,7 +118,7 @@ export function Tray() {
           </section>
         )}
 
-        {accounts.length > 0 && (
+        {!initialLoading && accounts.length > 0 && (
           <section aria-labelledby="t-lim">
             <h2 id="t-lim">{t('tray.limits')}</h2>
             <ul className="tray-limits">

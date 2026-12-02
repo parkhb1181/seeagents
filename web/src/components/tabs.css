@@ -42,6 +42,7 @@
   color: inherit;
 }
 .tab-main {
+  position: relative; /* Keep its screen-reader labels inside the tab scroller. */
   display: flex;
   align-items: center;
   justify-content: flex-start;
@@ -69,7 +70,7 @@
 .terminal-pane-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 8px; border-bottom: 1px solid var(--border); }
 .terminal-state { font-size: 11px; color: var(--text-2); }
-.terminal-drawer { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; max-height: 45%; border-top: 1px solid var(--border); overflow: hidden; }
+.terminal-drawer { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; max-height: min(45%, var(--drawer-room, 45%)); border-top: 1px solid var(--border); overflow: hidden; }
 .terminal-grip { height: 6px; flex: 0 0 6px; cursor: ns-resize; touch-action: none; }
 .terminal-grip:hover, .terminal-grip:focus-visible { background: var(--border); }
 .terminal-panel { overflow: hidden; }

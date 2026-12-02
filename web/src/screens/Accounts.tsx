@@ -1,6 +1,7 @@
 import { useState, type MouseEvent, type ReactNode } from 'react';
 import { ChevronDown, ChevronLeft, ChevronRight, Clock, Pencil, Plus, Power, Radio, RefreshCw, RotateCcw, Zap } from 'lucide-react';
 import { api } from '../api';
+import { phoneMode } from '../lib/phone';
 import { AddAccountDialog, EditAccountDialog } from '../components/AccountDialogs';
 import { QuotaDetails } from '../components/QuotaDetails';
 import { ProfileSection } from '../components/AccountProfile';
@@ -20,7 +21,7 @@ import {
   secondsUntil,
   type Lang,
 } from '../lib/format';
-import { useData, useSettings } from '../state/app';
+import { useDashboard, useSettings } from '../state/app';
 import type { BurnRecommendation, PublicAccount, QuotaWindow, TimelineEvent } from '../types';
 
 // Weekly resets are already on every account row; the schedule only lists what is not.
@@ -79,7 +80,7 @@ function WindowCell({ label, aria, window: w }: { label: string; aria: string; w
 function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: BurnRecommendation; onEdit: () => void }) {
   const { t, lang } = useT();
   const { settings } = useSettings();
-  const { dashboard } = useData();
+  const dashboard = useDashboard();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
@@ -148,12 +149,12 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
         )}
         <WindowCell label={t('acct.weekShort')} aria={t('acct.week')} window={week} />
         <div className="acct-actions">
-          <button type="button" className="icon-btn" aria-label={t('acct.refresh')} title={`${t('acct.refresh')} · ${synced}`} disabled={busy} onClick={refresh}>
+          {!phoneMode() && <><button type="button" className="icon-btn" aria-label={t('acct.refresh')} title={`${t('acct.refresh')} · ${synced}`} disabled={busy} onClick={refresh}>
             <RefreshCw size={14} aria-hidden="true" className={busy ? 'spin' : undefined} />
           </button>
           <button type="button" className="icon-btn" aria-label={t('acct.edit')} title={t('acct.edit')} onClick={onEdit}>
             <Pencil size={14} aria-hidden="true" />
-          </button>
+          </button></>}
           <button
             type="button"
             className="icon-btn acct-chevron"
@@ -183,7 +184,7 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
           )}
           <QuotaDetails account={account} clock={settings.clock} />
           {bankedText && <p>{bankedText}</p>}
-          <ProfileSection account={account} />
+          {!phoneMode() && <ProfileSection account={account} />}
         </div>
       )}
     </li>
@@ -220,7 +221,7 @@ function Fold({ id, title, extra, children }: { id: string; title: string; extra
 
 export function Accounts() {
   const { t, lang } = useT();
-  const { dashboard } = useData();
+  const dashboard = useDashboard();
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
@@ -238,9 +239,10 @@ export function Accounts() {
   };
   const refreshNews = () => {
     setNewsBusy(true);
+    setError(null);
     api
       .refreshNews()
-      .then(dashboard.refresh, () => {})
+      .then(dashboard.refresh, (e: unknown) => setError(e instanceof Error ? e.message : String(e)))
       .finally(() => setNewsBusy(false));
   };
 
@@ -271,7 +273,7 @@ export function Accounts() {
               {synced}
             </span>
           )}
-          <button
+          {!phoneMode() && <><button
             type="button"
             className="icon-btn"
             aria-label={t('acct.syncNow')}
@@ -283,7 +285,7 @@ export function Accounts() {
           </button>
           <button type="button" className="icon-btn icon-act" aria-label={t('acct.add')} title={t('acct.add')} onClick={() => setAdding(true)}>
             <Plus size={18} aria-hidden="true" />
-          </button>
+          </button></>}
         </header>
 
         {error && (
@@ -291,12 +293,13 @@ export function Accounts() {
             {t('common.failed', { msg: error })}
           </p>
         )}
+        {data && dashboard.error && <p className="banner" role="status">{t('state.reconnecting')}</p>}
         {!data && dashboard.loading && <Skeleton lines={8} />}
         {!data && dashboard.error && (
           <StateCard tone="error" title={t('state.offlineTitle')} body={t('state.offlineBody')} action={{ label: t('common.retry'), onClick: dashboard.refresh }} />
         )}
         {data && data.accounts.length === 0 && (
-          <StateCard title={t('acct.emptyTitle')} body={t('acct.emptyBody')} action={{ label: t('acct.add'), onClick: () => setAdding(true) }} />
+          <StateCard title={t('acct.emptyTitle')} body={t('acct.emptyBody')} action={phoneMode() ? undefined : { label: t('acct.add'), onClick: () => setAdding(true) }} />
         )}
 
         {accounts.length > 0 && (
@@ -350,9 +353,9 @@ export function Accounts() {
                     <span aria-hidden="true">Codex 24h</span> <b>{fmtPercent(forecast)}</b>
                   </span>
                 )}
-                <button type="button" className="icon-btn" aria-label={t('acct.newsRefresh')} title={t('acct.newsRefresh')} disabled={newsBusy} onClick={refreshNews}>
+                {!phoneMode() && <button type="button" className="icon-btn" aria-label={t('acct.newsRefresh')} title={t('acct.newsRefresh')} disabled={newsBusy} onClick={refreshNews}>
                   <RefreshCw size={14} aria-hidden="true" className={newsBusy ? 'spin' : undefined} />
-                </button>
+                </button>}
               </>
             }
           >

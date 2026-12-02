@@ -28,11 +28,13 @@ export function ContextRing({
   used,
   window: size,
   compacting,
+  disabled = false,
   onCompact,
 }: {
   used: number;
   window: number;
   compacting: boolean;
+  disabled?: boolean;
   /** Absent: this session cannot be summarised from here. */
   onCompact?: () => void;
 }) {
@@ -116,7 +118,7 @@ export function ContextRing({
               <button
                 type="button"
                 className="btn btn-small"
-                disabled={compacting}
+                disabled={compacting || disabled}
                 onClick={() => {
                   onCompact();
                   setOpen(false);

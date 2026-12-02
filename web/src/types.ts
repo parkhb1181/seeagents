@@ -325,6 +325,7 @@ export interface PhoneDevice {
 
 export interface RemoteStatus {
   enabled: boolean;
+  error?: string;
   address: string | null;
   /** Relay that lets the phone reach this computer away from home. */
   relay_url: string | null;

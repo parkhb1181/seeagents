@@ -1,10 +1,10 @@
-import { memo, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
+import { memo, useDeferredValue, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
 import { BarChart3, ChevronRight, CornerDownLeft, Eye, EyeOff, Folder, GitBranch, Gauge, MoreHorizontal, PanelLeft, Pin, Rows2, Search, Settings as Gear, Zap } from 'lucide-react';
 import { useT } from '../i18n';
 import { dateFormat, fmtDuration, fmtPercent, fmtTime, maskEmails, quotaLevel, rankedAccounts, headlineWindow, secondsUntil, type Lang } from '../lib/format';
 import { displayTitle, sameTitle } from '../lib/title';
 import { expressionFor, folderOf, groupByProject, isUnseen, orderSubagents, providerOfModel, sessionKey } from '../lib/status';
-import { useData, useSessionMeta, useSettings } from '../state/app';
+import { useBoard, useDashboard, useSessionMeta, useSettings } from '../state/app';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
 import type { BoardSession, PaneRef, PublicAccount, SessionMeta, SubagentSummary } from '../types';
@@ -61,7 +61,7 @@ function footName(a: PublicAccount, all: PublicAccount[]): string {
 /** Bottom of the sidebar: the headline limit per account, then Accounts and Settings (like Claude's profile row). */
 function SidebarFoot({ compact, usageOn, onUsage }: { compact: boolean; usageOn: boolean; onUsage: () => void }) {
   const { t, lang } = useT();
-  const { dashboard } = useData();
+  const dashboard = useDashboard();
   const { settings } = useSettings();
   const data = dashboard.data;
   const ranked = data ? rankedAccounts(data.accounts, data.recommendations) : [];
@@ -93,7 +93,7 @@ function SidebarFoot({ compact, usageOn, onUsage }: { compact: boolean; usageOn:
         <a href="#/accounts" className={`icon-btn rail-gauge lv-${railLevel}`} aria-label={t('nav.accounts')} title={t('nav.accounts')}>
           <Gauge size={16} aria-hidden="true" />
         </a>
-        {usage}
+        {!phoneMode() && usage}
         <a href="#/settings" className="icon-btn" aria-label={t('nav.settings')} title={t('nav.settings')}>
           <Gear size={16} aria-hidden="true" />
         </a>
@@ -147,7 +147,7 @@ function SidebarFoot({ compact, usageOn, onUsage }: { compact: boolean; usageOn:
           <span>{t('nav.accounts')}</span>
           {more > 0 && <span className="foot-more">+{more}</span>}
         </a>
-        {usage}
+        {!phoneMode() && usage}
         <a href="#/settings" className="icon-btn" aria-label={t('nav.settings')} title={t('nav.settings')}>
           <Gear size={16} aria-hidden="true" />
         </a>
@@ -519,8 +519,9 @@ export const Sidebar = memo(function Sidebar({
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const { meta, update, baseline } = useSessionMeta();
   const onPhone = phoneMode();
-  const { board } = useData();
-  const { groups, archived } = useMemo(() => groupByProject(sessions, meta, query), [sessions, meta, query]);
+  const board = useBoard();
+  const deferredQuery = useDeferredValue(query);
+  const { groups, archived } = useMemo(() => groupByProject(sessions, meta, deferredQuery), [sessions, meta, deferredQuery]);
   const [closed, setClosed] = useState<Set<string>>(() => new Set());
   const [showArchived, setShowArchived] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
@@ -546,7 +547,7 @@ export const Sidebar = memo(function Sidebar({
     );
   };
   const boardKeys = useMemo(() => new Set(sessions.map(sessionKey)), [sessions]);
-  const expression = expressionFor(sessions);
+  const expression = useMemo(() => expressionFor(sessions), [sessions]);
   const trimmed = query.trim();
   // The box filters the list; Enter searches inside the conversations (library search).
   const searchConversations = () => {
@@ -723,6 +724,7 @@ export const Sidebar = memo(function Sidebar({
         <span className="grow" />
         {toggle}
       </div>
+      {onPhone && <button type="button" className="btn btn-small" onClick={onNewSession}>{t('library.newSession')}</button>}
       {!onPhone && <SidebarNav active={libraryView} onNew={onNewSession} onView={onLibrary} onPalette={onPalette} />}
       <div className="search">
         <Search size={14} aria-hidden="true" />

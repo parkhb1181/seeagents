@@ -70,9 +70,15 @@ export function TerminalPanel({
     let live = true;
     setState('connecting');
     const send = (msg: object) => ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify(msg));
+    let lastSize = '';
     const resize = () => {
+      if (el.clientWidth <= 0 || el.clientHeight <= 0) return;
       safeFit();
-      send({ t: 'resize', cols: term.cols, rows: term.rows });
+      const size = `${term.cols}:${term.rows}`;
+      if (ws?.readyState === WebSocket.OPEN && size !== lastSize) {
+        lastSize = size;
+        send({ t: 'resize', cols: term.cols, rows: term.rows });
+      }
     };
     let typed: { dispose(): void };
     if (MOCK) {
@@ -94,18 +100,22 @@ export function TerminalPanel({
             resize();
           };
           ws.onmessage = (m) => live && term.write(typeof m.data === 'string' ? m.data : new Uint8Array(m.data as ArrayBuffer));
-          ws.onclose = () => live && setState('closed');
+          ws.onclose = () => live && setState(cur => cur === 'error' ? cur : 'closed');
           ws.onerror = () => live && setState('error');
         },
         () => live && setState('error'),
       );
       typed = term.onData((d) => send({ t: 'in', d }));
     }
-    const ro = new ResizeObserver(() => resize());
+    let resizeFrame = 0;
+    const ro = new ResizeObserver(() => {
+      if (!resizeFrame) resizeFrame = requestAnimationFrame(() => { resizeFrame = 0; resize(); });
+    });
     ro.observe(el);
     return () => {
       live = false;
       ro.disconnect();
+      cancelAnimationFrame(resizeFrame);
       typed.dispose();
       ws?.close();
       sock.current = null;
@@ -129,7 +139,7 @@ export function TerminalPanel({
       <header className="terminal-bar">
         {label}
         <span className="terminal-state" role="status">
-          {state === 'open' ? t('terminal.open') : state === 'connecting' ? t('terminal.connecting') : t('terminal.closed')}
+          {state === 'open' ? t('terminal.open') : state === 'connecting' ? t('terminal.connecting') : state === 'error' ? t('terminal.error') : t('terminal.closed')}
         </span>
         <span className="grow" />
         {resume && (

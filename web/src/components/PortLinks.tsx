@@ -1,4 +1,6 @@
-import { useEffect, useState } from 'react';
+import { memo, useMemo } from 'react';
+import { usePoll } from '../lib/poll';
+import { shareSnapshot } from '../lib/share';
 import { Radio } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
@@ -11,25 +13,23 @@ function inside(dir: string, cwd: string): boolean {
   return a === b || a.startsWith(`${b}/`) || a.startsWith(`${b}\\`);
 }
 
+// All mounted panes share one in-flight read and a short TTL.
+let cached: { value: Listening[]; at: number } | undefined;
+let inflight: Promise<Listening[]> | undefined;
+function getPorts() {
+  if (cached && Date.now() - cached.at < 9_000) return Promise.resolve(cached.value);
+  inflight ??= api.getPorts().then(value => {
+    cached = { value, at: Date.now() };
+    return value;
+  }).finally(() => { inflight = undefined; });
+  return inflight;
+}
+
 /** Dev servers running in this session's folder: `localhost:5173` links in the pane header. */
-export function PortLinks({ cwd }: { cwd: string | null | undefined }) {
+export const PortLinks = memo(function PortLinks({ cwd }: { cwd: string | null | undefined }) {
   const { t } = useT();
-  const [ports, setPorts] = useState<Listening[]>([]);
-  useEffect(() => {
-    if (!cwd) return;
-    let live = true;
-    const load = () =>
-      api.getPorts().then(
-        (all) => live && setPorts(all.filter((p) => inside(p.cwd, cwd)).slice(0, 3)),
-        () => {},
-      );
-    load();
-    const id = setInterval(load, 10_000);
-    return () => {
-      live = false;
-      clearInterval(id);
-    };
-  }, [cwd]);
+  const poll = usePoll(getPorts, 10_000, { enabled: Boolean(cwd), share: shareSnapshot });
+  const ports = useMemo(() => (poll.data ?? []).filter(p => cwd && inside(p.cwd, cwd)).slice(0, 3), [poll.data, cwd]);
   if (ports.length === 0) return null;
   return (
     <span className="port-links">
@@ -49,4 +49,4 @@ export function PortLinks({ cwd }: { cwd: string | null | undefined }) {
       })}
     </span>
   );
-}
+});

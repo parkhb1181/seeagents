@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, ApiError } from '../api';
 import { useT } from '../i18n';
 import { APK_URL, enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerHosts, readHosts, switchHost, hostLabel, phoneStorageKey } from '../lib/phone';
-import { useData } from '../state/app';
+import { useBoard } from '../state/app';
 import { answersComplete, buildAnswers, type Picks, type Typed } from '../lib/approvals';
 import type { Approval, ApprovalQuestion, Notice, PaneRef } from '../types';
 import { ChevronDown } from 'lucide-react';
@@ -142,7 +142,7 @@ export function HostSwitcher() {
 /** Live events → refresh; push and service worker on secure origins. */
 function PhoneBridge() {
   const { t } = useT();
-  const { board } = useData();
+  const board = useBoard();
   const refresh = useRef(board.refresh);
   refresh.current = board.refresh;
   const [push, setPush] = useState<'off' | 'on' | 'unsupported'>(() =>
@@ -250,11 +250,13 @@ function PhoneBridge() {
 export function ApprovalsBar({ skip }: { skip?: (a: Approval) => boolean } = {}) {
   const { t } = useT();
   const [list, setList] = useState<Approval[]>([]);
-  const [busy, setBusy] = useState<string | null>(null);
-  const [failed, setFailed] = useState<string | null>(null);
+  const busy = useRef(new Set<string>());
+  const answered = useRef(new Set<string>());
+  const [blocked, setBlocked] = useState<Set<string>>(() => new Set());
+  const [failed, setFailed] = useState<Set<string>>(() => new Set());
   useEffect(() => {
     let live = true;
-    const load = () => api.getApprovals().then((a) => live && setList(a), () => {});
+    const load = () => api.getApprovals().then((a) => live && setList(a.filter(item => !answered.current.has(item.id))), () => {});
     load();
     const timer = setInterval(load, isPhoneOrigin() ? 15_000 : 3000);
     window.addEventListener(CHANGED, load);
@@ -269,24 +271,26 @@ export function ApprovalsBar({ skip }: { skip?: (a: Approval) => boolean } = {})
   // An answer that does not reach the computer must not look sent: the card stays and
   // says so. One quiet retry covers a dropped request on a flaky mobile network.
   const answer = (id: string, decision: 'allow' | 'deny', answers?: Record<string, string>) => {
-    setBusy(id);
-    setFailed(null);
+    if (busy.current.has(id) || answered.current.has(id)) return;
+    busy.current.add(id);
+    setBlocked(new Set(busy.current));
+    setFailed(prev => { const next = new Set(prev); next.delete(id); return next; });
     // 404: already answered (a retry after a lost reply) or expired — nothing left to send.
     const send = () =>
       api.answerApproval(id, decision, answers).then(
         () => undefined,
-        (e: unknown) => {
-          if (e instanceof ApiError && e.status === 404) return;
+        async (e: unknown) => {
+          if (e instanceof ApiError && e.status === 404 && !(await api.getApprovals()).some(a => a.id === id)) return;
           throw e;
         },
       );
     send()
       .catch(() => new Promise((r) => setTimeout(r, 800)).then(send))
       .then(
-        () => setList((l) => l.filter((a) => a.id !== id)),
-        () => setFailed(id),
+        () => { answered.current.add(id); setList((l) => l.filter((a) => a.id !== id)); },
+        () => setFailed(prev => new Set(prev).add(id)),
       )
-      .finally(() => setBusy(null));
+      .finally(() => { busy.current.delete(id); setBlocked(new Set(busy.current)); });
   };
   return (
     <section className="approvals" aria-label={t('approvals.title')}>
@@ -298,7 +302,7 @@ export function ApprovalsBar({ skip }: { skip?: (a: Approval) => boolean } = {})
               {a.questions ? t('approvals.asks') : t('approvals.wants', { tool: a.tool })}
             </span>
             {!a.questions && <pre className="approval-detail">{a.detail}</pre>}
-            {failed === a.id && (
+            {failed.has(a.id) && (
               <span className="approval-error" role="alert">
                 {t('approvals.failed')}
               </span>
@@ -307,16 +311,16 @@ export function ApprovalsBar({ skip }: { skip?: (a: Approval) => boolean } = {})
           {a.questions ? (
             <QuestionForm
               questions={a.questions}
-              busy={busy === a.id}
+              busy={blocked.has(a.id)}
               onSend={(answers) => answer(a.id, 'allow', answers)}
               onSkip={() => answer(a.id, 'deny')}
             />
           ) : (
             <div className="approval-actions">
-              <button type="button" className="btn btn-danger-quiet" disabled={busy === a.id} onClick={() => answer(a.id, 'deny')}>
+              <button type="button" className="btn btn-danger-quiet" disabled={blocked.has(a.id)} onClick={() => answer(a.id, 'deny')}>
                 {t('approvals.deny')}
               </button>
-              <button type="button" className="btn btn-primary" disabled={busy === a.id} onClick={() => answer(a.id, 'allow')}>
+              <button type="button" className="btn btn-primary" disabled={blocked.has(a.id)} onClick={() => answer(a.id, 'allow')}>
                 {t('approvals.allow')}
               </button>
             </div>

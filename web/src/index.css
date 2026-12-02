@@ -3919,9 +3919,9 @@ body.is-tray {
   }
   .model-card,
   .quota-card {
-    width: min(340px, calc(100vw - 24px));
+    width: min(340px, calc(100vw - 72px));
   }
-  /* A permission request is one compact row: what, then Deny / Allow beside it. */
+  /* Permission details must remain readable at phone widths. */
   .approvals {
     max-height: 40vh;
     overflow-y: auto;
@@ -3942,10 +3942,10 @@ body.is-tray {
     min-width: 0;
   }
   .approval .approval-detail {
-    max-height: 1.5em;
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
+    max-height: 120px;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
   }
   .approval-actions {
     flex-shrink: 0;
@@ -5238,7 +5238,7 @@ body.is-tray {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  width: 300px;
+  width: min(300px, calc(100vw - 72px));
 }
 .ctx-card .qr-head,
 .ctx-card .qr-line {
@@ -5335,4 +5335,22 @@ body.is-tray {
   flex: 1;
   min-width: 0;
   max-width: 100%;
+}
+
+@media (max-width: 760px) {
+  .composer-foot { position: relative; }
+  .composer-foot .model-card-wrap,
+  .composer-foot .quota-ring-wrap { position: static; }
+  .composer-foot .model-card,
+  .composer-foot .quota-card { left: 0; right: 0; width: auto; max-height: min(400px, 55vh); overflow: auto; }
+  .usage-tables { grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); }
+  .pane-head { flex-wrap: wrap; }
+  .pane-title-wrap { flex: 1 1 100px; }
+  .pane-status { overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  .approval { flex-direction: column; align-items: stretch; }
+  .approval-actions { justify-content: flex-end; }
+}
+@media (hover: none) {
+  .row .row-acts { display: inline-flex; }
+  .row .row-end { display: inline-flex; }
 }

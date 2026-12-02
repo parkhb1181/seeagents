@@ -1,9 +1,10 @@
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { phoneMode } from '../lib/phone';
 import { api } from '../api';
 import { useT } from '../i18n';
 import { firstLine } from '../lib/blocks';
 import { fmtCompact, fmtDuration } from '../lib/format';
+import { shareSnapshot } from '../lib/share';
 import { usePoll } from '../lib/poll';
 import { orderSubagents } from '../lib/status';
 import type { BoardProvider, ChatEvent, SubagentSummary } from '../types';
@@ -26,7 +27,7 @@ function SubagentDetails({ provider, sessionId, sub }: { provider: BoardProvider
   const detail = usePoll(
     (signal) => api.getSubagent(provider, sessionId, sub.agent_id, signal),
     sub.status === 'running' ? (phoneMode() ? 6000 : 2000) : 15_000,
-    { key: `${provider}:${sessionId}:${sub.agent_id}` },
+    { key: `${provider}:${sessionId}:${sub.agent_id}`, share: shareSnapshot },
   );
   const events = detail.data?.events ?? [];
   return (
@@ -59,7 +60,7 @@ function SubagentDetails({ provider, sessionId, sub }: { provider: BoardProvider
   );
 }
 
-function SubagentRow({ provider, sessionId, sub }: { provider: BoardProvider; sessionId: string; sub: SubagentSummary }) {
+const SubagentRow = memo(function SubagentRow({ provider, sessionId, sub }: { provider: BoardProvider; sessionId: string; sub: SubagentSummary }) {
   const { t, lang } = useT();
   const [open, setOpen] = useState(false);
   const nested = sub.depth > 1;
@@ -92,7 +93,7 @@ function SubagentRow({ provider, sessionId, sub }: { provider: BoardProvider; se
       {open && <SubagentDetails provider={provider} sessionId={sessionId} sub={sub} />}
     </li>
   );
-}
+});
 
 export function SubagentList({ provider, sessionId, subs }: { provider: BoardProvider; sessionId: string; subs: SubagentSummary[] }) {
   return (

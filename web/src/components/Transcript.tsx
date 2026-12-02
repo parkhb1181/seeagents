@@ -3,17 +3,17 @@ import type { RewindTarget } from '../lib/checkpoints';
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowDown, ChevronDown, ChevronRight, ExternalLink, Globe, Monitor, Pencil, RotateCcw } from 'lucide-react';
 import { phoneMode } from '../lib/phone';
-import { api, forgetRemembered } from '../api';
+import { api, ApiError, forgetRemembered } from '../api';
 import { useT } from '../i18n';
-import { buildBlocks, fillEventGap, firstLine, mergeEvents, sameBlock, type Block, type CommandItem } from '../lib/blocks';
-import { caughtUp, sinceIndex, splitStable, type LiveSnapshot, type Pending } from '../lib/live';
+import { buildBlocksIncremental, earlierCursor, fillEventGap, firstLine, mergeEvents, sameBlock, type Block, type CommandItem } from '../lib/blocks';
+import { caughtUp, sinceIndex, extendStable, type LiveSnapshot, type Pending } from '../lib/live';
 import { useLiveReply, useLiveSelect, useTypewriter, type LiveReply, type LiveStore } from '../lib/useLive';
 import { findLinks } from '../lib/links';
 import { eventsInterval, usePoll } from '../lib/poll';
 import type { ChatEvent, PaneRef } from '../types';
 import { dateFormat, fmtTime } from '../lib/format';
-import { Lru } from '../lib/share';
-import { useSettings } from '../state/app';
+import { Lru, structuralShare } from '../lib/share';
+import { useClock, useSettings } from '../state/app';
 import { CopyButton, RichText, Skeleton } from './ui';
 
 // The Markdown renderer is the heaviest dependency; load it on demand and show plain text meanwhile.
@@ -38,7 +38,7 @@ export interface SessionEventsState {
 /** The last events of recently viewed sessions: switching back paints at once, then refreshes. */
 interface CachedEvents {
   events: ChatEvent[];
-  hasOlder: boolean;
+  cursor?: number;
   activeRun: boolean;
   partial: boolean;
 }
@@ -69,8 +69,8 @@ export function prefetchSessionEvents(ref: PaneRef): void {
     .getSessionEvents(ref.provider, ref.id)
     .then(
       (page) => {
-        if (under !== null && cachedUnder === under && !eventsCache.has(key) && page.events.length > 0) {
-          eventsCache.set(key, { events: page.events, hasOlder: page.has_older, activeRun: Boolean(page.active_run), partial: Boolean(page.partial) });
+        if (under !== null && cachedUnder === under && !eventsCache.has(key) && (page.events.length > 0 || earlierCursor(page) !== undefined)) {
+          eventsCache.set(key, { events: page.events, cursor: earlierCursor(page), activeRun: Boolean(page.active_run), partial: Boolean(page.partial) });
         }
       },
       () => {},
@@ -79,7 +79,7 @@ export function prefetchSessionEvents(ref: PaneRef): void {
 }
 
 /** Newest page polled (fast for the focused pane), older pages fetched on demand and merged in. */
-export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, running = false): SessionEventsState {
+export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, running = false, stopOnMissing = false): SessionEventsState {
   const { provider, id } = ref;
   const key = `${provider}:${id}`;
   // What the server applies, not the optimistic switch: right after turning redaction
@@ -90,67 +90,107 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
   const cached = useMemo(() => eventsCache.get(key), [key, redact]);
   const interval = eventsInterval(fast, running, phoneMode());
   const [events, setEvents] = useState<ChatEvent[]>(() => cached?.events ?? []);
-  const [hasOlder, setHasOlder] = useState(() => cached?.hasOlder ?? false);
+  const [cursor, setCursor] = useState(() => cached?.cursor);
+  const hasOlder = cursor !== undefined;
+  const cursorRef = useRef(cursor);
+  cursorRef.current = cursor;
+  const paging = useRef(false);
+  const readGeneration = useRef(0);
   const [older, setOlder] = useState<OlderState>('idle');
   // Turning redaction on (or off) drops what was read under the old rule, older pages too.
   const [readUnder, setReadUnder] = useState(redact);
   if (readUnder !== redact) {
     setReadUnder(redact);
     setEvents([]);
-    setHasOlder(false);
+    setCursor(undefined);
+    readGeneration.current++;
+    paging.current = false;
+    setOlder('idle');
   }
   const eventsRef = useRef(events);
   eventsRef.current = events;
+  const [missing, setMissing] = useState(false);
   const poll = usePoll(async (signal) => {
     const read = (before?: number) => api.getSessionEvents(provider, id, before, signal);
     const newest = await read();
     return fillEventGap(newest, eventsRef.current.at(-1)?.offset, read);
   }, interval, {
     key: `${key}|${redact}`,
-    enabled,
+    enabled: enabled && !(stopOnMissing && missing),
     // A hidden window only keeps a slow heartbeat.
     hiddenFloor: 60_000,
   });
 
   useEffect(() => {
+    if (!stopOnMissing) setMissing(false);
+    else if (poll.error instanceof ApiError && poll.error.status === 404) setMissing(true);
+  }, [poll.error, stopOnMissing]);
+  const newestApplied = useRef<typeof poll.data>(undefined);
+  useEffect(() => {
     const page = poll.data;
-    if (!page) return;
+    if (!page || newestApplied.current === page) return;
+    newestApplied.current = page;
     const prior = eventsRef.current;
     const last = prior.at(-1);
+    // An empty newest scan can still have older pages. Do not discard a
+    // window obtained through that cursor on subsequent identical polls.
+    if (page.events.length === 0 && page.has_older && (last || cursorRef.current !== undefined)) return;
     if (!last || !page.has_older || page.events[0]?.offset > last.offset) {
       // The start was reached, or a gap still remains. Page from the oldest
       // contiguous event so the user can always reach the intervening history.
-      setEvents(page.events);
-      setHasOlder(page.has_older);
+      setEvents(prev => structuralShare(prev, page.events));
+      setCursor(earlierCursor(page));
     } else {
       setEvents((prev) => mergeEvents(prev, page.events));
     }
   }, [poll.data]);
 
   const loadEarlier = useCallback(() => {
-    const oldest = eventsRef.current[0];
-    if (!oldest) return;
+    const before = cursorRef.current;
+    if (before === undefined || paging.current) return;
+    const generation = readGeneration.current;
+    paging.current = true;
     setOlder('loading');
-    api.getSessionEvents(provider, id, oldest.offset).then(
+    api.getSessionEvents(provider, id, before).then(
       (page) => {
-        // The latest poll may have replaced a disconnected history window.
-        if (eventsRef.current[0]?.offset !== oldest.offset) {
+        if (generation !== readGeneration.current) return;
+        paging.current = false;
+        if (cursorRef.current !== before) {
           setOlder('idle');
           return;
         }
+        const next = earlierCursor(page);
+        if (next !== undefined && next >= before) {
+          setOlder('error');
+          return;
+        }
         setEvents((prev) => mergeEvents(page.events, prev));
-        setHasOlder(page.has_older && page.events.length > 0);
+        setCursor(next);
         setOlder('idle');
       },
-      () => setOlder('error'),
+      () => {
+        if (generation !== readGeneration.current) return;
+        paging.current = false;
+        setOlder('error');
+      },
     );
   }, [provider, id]);
 
   const partial = poll.data ? Boolean(poll.data.partial) : Boolean(cached?.partial);
   const activeRun = poll.data ? Boolean(poll.data.active_run) : Boolean(cached?.activeRun);
   useEffect(() => {
-    if (events.length > 0) eventsCache.set(key, { events, hasOlder, activeRun, partial });
-  }, [key, events, hasOlder, activeRun, partial]);
+    if (events.length > 0 || hasOlder) {
+      // Reopening a very long chat starts with its latest pages, not thousands
+      // of synchronously parsed Markdown blocks. Never split a source record.
+      let start = partial ? 0 : Math.max(0, events.length - 800);
+      while (start > 0 && events[start - 1].offset === events[start].offset) start--;
+      eventsCache.set(key, {
+        events: start ? events.slice(start) : events,
+        cursor: start ? events[start].offset : cursor,
+        activeRun, partial,
+      });
+    } else if (poll.data) eventsCache.delete(key);
+  }, [key, events, hasOlder, cursor, activeRun, partial, poll.data]);
 
   const synced = poll.data !== undefined;
   return useMemo(
@@ -250,14 +290,14 @@ const FULL_DATE: Intl.DateTimeFormatOptions = { year: 'numeric', month: 'numeric
 /** Copy, time and (for the last prompt) edit / send again: shown under a message on hover or focus. */
 function MsgActions({ text, at, children, end }: { text: string; at?: string; children?: ReactNode; end?: boolean }) {
   const { t, lang } = useT();
-  const { settings } = useSettings();
+  const clock = useClock();
   return (
     <div className={`tx-acts${end ? ' tx-acts-end' : ''}`}>
       <CopyButton text={text} label={t('act.copyMessage')} />
       {children}
       {at && (
         <time className="tx-time" dateTime={at} title={dateFormat(lang, FULL_DATE).format(new Date(at))}>
-          {fmtTime(at, lang, settings.clock)}
+          {fmtTime(at, lang, clock)}
         </time>
       )}
     </div>
@@ -380,6 +420,8 @@ const BlockView = memo(function BlockView({ block, actions, rewind }: { block: B
           <RichText text={block.text} />
         </p>
       );
+    case 'tool':
+      return <p className="muted small tx-tool"><span className="sr-only">{t('ev.tool')}: </span><RichText text={block.text} /></p>;
     case 'commands':
       return <CommandGroup block={block} />;
     case 'files':
@@ -445,7 +487,12 @@ function PlainTail({ text }: { text: string }) {
 function LiveReplyView({ reply }: { reply: LiveReply }) {
   const { t } = useT();
   const shown = useTypewriter(reply.text, reply.finished, reply.segment);
-  const { done, tail } = useMemo(() => splitStable(shown), [shown]);
+  const split = useRef({ text: '', done: [] as string[], tail: '' });
+  const { done, tail } = useMemo(() => {
+    const next = extendStable(split.current, shown);
+    split.current = next;
+    return next;
+  }, [shown]);
   const typing = !reply.finished || shown.length < reply.text.length;
   return (
     <div className={typing ? 'md tx-stream tx-typing' : 'md tx-stream'} aria-busy={typing}>
@@ -489,7 +536,7 @@ const wholeSnap = (s: LiveSnapshot | null) => s;
  * reply streaming in. The only part that re-renders on each streamed delta; it tells
  * the transcript only whether a reply is on screen.
  */
-function LiveTail({
+const LiveTail = memo(function LiveTail({
   feed,
   blocks,
   ready,
@@ -546,7 +593,7 @@ function LiveTail({
       {!changesOnly && after.map((p) => <PendingBubble key={p.id} p={p} onRetry={onRetry} onDiscard={onDiscard} />)}
     </>
   );
-}
+});
 
 const noop = () => {};
 const NO_PENDING: Pending[] = [];
@@ -588,7 +635,12 @@ export const Transcript = memo(function Transcript({
   const [following, setFollowing] = useState(true);
   const [showing, setShowing] = useState(false);
 
-  const allBlocks = useMemo(() => buildBlocks(state.events), [state.events]);
+  const previousBlocks = useRef<{ events: ChatEvent[]; blocks: Block[] }>({ events: [], blocks: [] });
+  const allBlocks = useMemo(() => {
+    const blocks = buildBlocksIncremental(previousBlocks.current, state.events);
+    previousBlocks.current = { events: state.events, blocks };
+    return blocks;
+  }, [state.events]);
   const blocks = useMemo(
     () => (changesOnly ? allBlocks.filter((b) => b.kind === 'files') : allBlocks),
     [allBlocks, changesOnly],

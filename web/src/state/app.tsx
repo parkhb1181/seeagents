@@ -9,10 +9,10 @@ import {
   type ReactNode,
 } from 'react';
 import { ApiError, api } from '../api';
-import { phoneMode, phoneStorageKey } from '../lib/phone';
+import { phoneMode, phoneStorageKey, workerLanguage } from '../lib/phone';
 import { I18nContext, resolveLang, translate, type I18n } from '../i18n';
 import { deepMerge, usePoll, type PollState } from '../lib/poll';
-import { shareSnapshot } from '../lib/share';
+import { shareBoard, shareSnapshot } from '../lib/share';
 import type { BoardSnapshot, DashboardResponse, DeepPartial, Meta, SessionMeta, Settings } from '../types';
 import { DEFAULT_SETTINGS } from './defaults';
 
@@ -54,12 +54,25 @@ interface DataCtx {
   dashboard: PollState<DashboardResponse>;
 }
 
-const DataContext = createContext<DataCtx | null>(null);
+const BoardContext = createContext<PollState<BoardSnapshot> | null>(null);
+const DashboardContext = createContext<PollState<DashboardResponse> | null>(null);
+const ClockContext = createContext(DEFAULT_SETTINGS.clock);
 
-export function useData(): DataCtx {
-  const ctx = useContext(DataContext);
-  if (!ctx) throw new Error('useData outside AppProviders');
+export function useBoard() {
+  const ctx = useContext(BoardContext);
+  if (!ctx) throw new Error('useBoard outside AppProviders');
   return ctx;
+}
+
+export function useDashboard() {
+  const ctx = useContext(DashboardContext);
+  if (!ctx) throw new Error('useDashboard outside AppProviders');
+  return ctx;
+}
+
+export const useClock = () => useContext(ClockContext);
+export function useData(): DataCtx {
+  return { board: useBoard(), dashboard: useDashboard() };
 }
 
 function readLocal(key: string): DeepPartial<Settings> | undefined {
@@ -76,8 +89,6 @@ function applyTheme(theme: Settings['theme']) {
     theme === 'dark' || (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
 }
-
-const shareBoard = (prev: BoardSnapshot | undefined, next: BoardSnapshot) => shareSnapshot(prev, next, ['generated_at']);
 
 export function AppProviders({ children }: { children: ReactNode }) {
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
@@ -143,7 +154,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  const flush = useCallback(() => {
+  const flush = useCallback((keepalive = false) => {
     clearTimeout(timer.current);
     const body = pending.current;
     if (!body || saving.current) return;
@@ -171,8 +182,8 @@ export function AppProviders({ children }: { children: ReactNode }) {
     // The backend replaces `sessionMeta` as a whole: send the stored map with only
     // this window's changes merged in.
     const send = body.sessionMeta
-      ? api.getSettings().then((latest) => api.patchSettings({ ...body, sessionMeta: deepMerge(latest.sessionMeta ?? {}, body.sessionMeta) }))
-      : api.patchSettings(body);
+      ? api.getSettings().then((latest) => api.patchSettings({ ...body, sessionMeta: deepMerge(latest.sessionMeta ?? {}, body.sessionMeta) }, keepalive))
+      : api.patchSettings(body, keepalive);
     send.then(
       (saved) => {
         confirmed.current = deepMerge(DEFAULT_SETTINGS, saved);
@@ -208,8 +219,9 @@ export function AppProviders({ children }: { children: ReactNode }) {
   );
 
   useEffect(() => {
-    window.addEventListener('pagehide', flush);
-    return () => window.removeEventListener('pagehide', flush);
+    const onHide = () => flush(true);
+    window.addEventListener('pagehide', onHide);
+    return () => window.removeEventListener('pagehide', onHide);
   }, [flush]);
 
   // Theme: explicit choice, or follow the OS and its changes.
@@ -225,7 +237,8 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const lang = resolveLang(settings.language, meta?.locale);
   useEffect(() => {
     document.documentElement.lang = lang;
-  }, [lang]);
+    if (loaded && phoneMode()) void workerLanguage(lang).catch(() => {});
+  }, [lang, loaded]);
   useEffect(() => {
     document.documentElement.classList.toggle('mask', settings.privacy.mask);
   }, [settings.privacy.mask]);
@@ -244,12 +257,15 @@ export function AppProviders({ children }: { children: ReactNode }) {
     () => ({ settings, meta, loaded, saveError, patch, redactApplied }),
     [settings, meta, loaded, saveError, patch, redactApplied],
   );
-  const dataValue = useMemo(() => ({ board, dashboard }), [board, dashboard]);
 
   return (
     <SettingsContext.Provider value={settingsValue}>
       <I18nContext.Provider value={i18n}>
-        <DataContext.Provider value={dataValue}>{children}</DataContext.Provider>
+        <ClockContext.Provider value={settings.clock}>
+          <BoardContext.Provider value={board}>
+            <DashboardContext.Provider value={dashboard}>{children}</DashboardContext.Provider>
+          </BoardContext.Provider>
+        </ClockContext.Provider>
       </I18nContext.Provider>
     </SettingsContext.Provider>
   );

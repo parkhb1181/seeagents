@@ -16,6 +16,7 @@ export function Tray() {
   const { board, dashboard } = useData();
   const { settings } = useSettings();
   const [syncing, setSyncing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const data = dashboard.data;
   const sessions = allSessions(board.data);
   const counts = countStatuses(sessions);
@@ -26,10 +27,11 @@ export function Tray() {
 
   const sync = () => {
     setSyncing(true);
+    setError(null);
     board.refresh();
     api
       .refreshAll(lang)
-      .then(dashboard.set, () => {})
+      .then(dashboard.set, (e: unknown) => setError(e instanceof Error ? e.message : String(e)))
       .finally(() => setSyncing(false));
   };
   const quit = () => {
@@ -67,6 +69,7 @@ export function Tray() {
       </header>
 
       <main id="main" className="tray-body">
+        {error && <p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p>}
         {!data && !board.data && (board.loading || dashboard.loading) && <Skeleton lines={6} />}
         {!data && !board.data && board.error && !board.loading && (
           <div className="inline-error" role="alert">

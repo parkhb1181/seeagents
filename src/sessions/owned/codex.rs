@@ -235,9 +235,9 @@ struct State {
     asks: HashMap<String, (String, String)>,
     /// File-change items seen starting (item id → what they write), for their approval.
     files: HashMap<String, String>,
-    /// `turn/start` requests that timed out (request id → thread): a late refusal
-    /// still settles a thread left unsure.
-    late: HashMap<u64, String>,
+    /// `turn/start` requests that timed out (request id → thread, and its
+    /// settlements then): a late refusal still settles a thread left unsure.
+    late: HashMap<u64, (String, u64)>,
 }
 
 static CONN: LazyLock<tokio::sync::Mutex<Option<Conn>>> =
@@ -790,11 +790,21 @@ async fn ensure(bin: &Path) -> Result<(), String> {
         Duration::from_secs(30),
     )
     .await;
+    // `close` gave up on the handshake meanwhile (the app quits): this server is
+    // being ended, never kept.
+    let init = match init {
+        Ok(_) if state().generation != generation => {
+            Err(CallError::Gone("SeeAgents is shutting down".into()))
+        }
+        other => other,
+    };
     if let Err(e) = init {
         let e = String::from(e);
         state().generation += 1;
         terminate(pid).await;
-        registry::exited(CODEX_SERVER, pid, Some(e.clone()));
+        // Not `exited`: it may still run; its reader notes the exit once seen.
+        registry::ending(CODEX_SERVER, pid);
+        registry::set_error(CODEX_SERVER, &e);
         return Err(format!("codex app-server did not start: {e}"));
     }
     let _ = tx.send(notification_line("initialized"));
@@ -859,7 +869,7 @@ async fn call(
                     st.late.clear();
                 }
                 if let Some(thread) = w.turn_thread {
-                    st.late.insert(id, thread);
+                    st.late.insert(id, (thread, w.settlements));
                 }
             }
             Err(CallError::Timeout(format!(
@@ -919,12 +929,16 @@ async fn read(
                     // A `turn/start` answered after its timeout: a turn it names
                     // runs (unless it already ended); a refusal means none will,
                     // so the thread left unsure settles now.
-                    let Some(thread) = st.late.remove(&id) else {
+                    let Some((thread, settled)) = st.late.remove(&id) else {
                         continue;
                     };
                     let refused = match (st.threads.get_mut(&thread), &result) {
+                        // A turn that settled since the request went out (an idle
+                        // naming no turn, say) is not brought back.
                         (Some(t), Ok(r)) => {
-                            if let Some(turn) = str_at(r, "/turn/id") {
+                            if t.settlements == settled
+                                && let Some(turn) = str_at(r, "/turn/id")
+                            {
                                 t.running(turn);
                             }
                             None
@@ -954,7 +968,7 @@ async fn read(
             Frame::Request { id, method, params } => {
                 let file = str_at(&params, "/itemId").and_then(|i| state().files.remove(i));
                 if let Some(ask) = codex_ask(&method, &params, file.as_deref()) {
-                    list_ask(&tx, id, ask, &params);
+                    list_ask(generation, &tx, id, ask, &params);
                     continue;
                 }
                 let (reply, note) = answer(&method, &params);
@@ -1033,6 +1047,8 @@ async fn read(
                 Some(TurnEvent::Closed { thread }) => {
                     // The next send resumes it.
                     let mut st = state();
+                    // Late replies of the closed thread say nothing of a resumed one.
+                    st.late.retain(|_, (t, _)| *t != thread);
                     if st.threads.remove(&thread).is_some() {
                         let waiters: Vec<_> = st
                             .pending
@@ -1215,6 +1231,7 @@ pub(super) async fn sweep(limit: Duration) {
         for k in &idle {
             st.threads.remove(k);
         }
+        st.late.retain(|_, (t, _)| !idle.contains(t));
         idle
     };
     for t in idle {
@@ -1247,7 +1264,13 @@ pub(super) async fn sweep(limit: Duration) {
 }
 
 /// List an ask; the user's answer goes back as the reply to request `id`.
-fn list_ask(tx: &mpsc::UnboundedSender<String>, id: Value, ask: CodexAsk, params: &Value) {
+fn list_ask(
+    generation: u64,
+    tx: &mpsc::UnboundedSender<String>,
+    id: Value,
+    ask: CodexAsk,
+    params: &Value,
+) {
     let (out, rpc) = (tx.clone(), id.clone());
     let kind = ask.kind;
     let cwd = str_at(params, "/cwd").map(str::to_owned);
@@ -1266,7 +1289,14 @@ fn list_ask(tx: &mpsc::UnboundedSender<String>, id: Value, ask: CodexAsk, params
                 .is_ok()
         }),
     );
-    state().asks.insert(id.to_string(), (ask.thread, approval));
+    // The server was let go meanwhile (`forget` cleared its asks): not kept.
+    let mut st = state();
+    if st.generation == generation {
+        st.asks.insert(id.to_string(), (ask.thread, approval));
+    } else {
+        drop(st);
+        crate::approvals::close_owned(&approval);
+    }
 }
 
 fn clear_asks(thread: &str) {
@@ -1343,7 +1373,10 @@ fn plan(t: &Thread, choice: &Choice) -> Plan {
         .clone()
         .filter(|id| t.aborted.as_deref() != Some(id.as_str()));
     let busy = running.is_some() || t.starting > 0 || t.unsure;
-    if busy && (!t.queued.is_empty() || choice_differs(choice, &t.applied)) {
+    // A `turn/start` on its way (or left unanswered) and no turn known yet: another
+    // start would race it, and a late refusal of the first could no longer settle
+    // the thread. The message waits for that turn's end.
+    if busy && (running.is_none() || !t.queued.is_empty() || choice_differs(choice, &t.applied)) {
         return Plan::Queue;
     }
     match running {
@@ -1455,10 +1488,12 @@ async fn start_turn(
             } else {
                 None
             };
-            if next.is_none() {
+            // Another turn of the thread may still run: it keeps its busy state.
+            let other = state().threads.get(thread).is_some_and(Thread::active);
+            if next.is_none() && !other {
                 set_busy(CODEX, thread, false);
+                live::ended(CODEX, thread);
             }
-            live::ended(CODEX, thread);
             set_error(CODEX, thread, &e);
             start_queued(thread, next);
             Err(e)
@@ -1632,7 +1667,7 @@ pub(super) async fn close_if_idle() -> bool {
 /// timeout): after a moment the server it started is ended without it, so a slow
 /// `initialize` never holds up the app's shutdown.
 pub(super) async fn close() -> Option<u32> {
-    match tokio::time::timeout(Duration::from_secs(1), CONN.lock()).await {
+    match tokio::time::timeout(Duration::from_millis(500), CONN.lock()).await {
         Ok(mut conn) => {
             let taken = conn.take();
             drop(conn);
@@ -2175,6 +2210,18 @@ mod tests {
         merge_choice(&mut idle.applied, &other);
         assert_eq!(idle.applied.model.as_deref(), Some("gpt-5.5"));
         assert_eq!(idle.applied.effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn a_start_on_its_way_holds_back_the_next_message() {
+        let mut t = Thread::new();
+        t.starting = 1;
+        assert_eq!(plan(&t, &Choice::default()), Plan::Queue);
+        t.starting = 0;
+        t.unsure = true;
+        assert_eq!(plan(&t, &Choice::default()), Plan::Queue);
+        t.unsure = false;
+        assert_eq!(plan(&t, &Choice::default()), Plan::Start);
     }
 
     #[test]

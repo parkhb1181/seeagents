@@ -194,3 +194,38 @@ exit 3
         "{err:?}"
     );
 }
+
+#[tokio::test]
+async fn a_message_stopped_while_its_write_waits_is_not_started_again() {
+    let fake = FakeClaude::new(
+        r#"
+echo run >> runs
+IFS= read -r first
+sleep 30
+"#,
+    );
+    fake.start("first").await;
+    // Far more than a pipe holds: the write waits on the process, which never reads.
+    let big = "x".repeat(1 << 20);
+    let (bin, dir, id) = (fake.dir.join("claude"), fake.dir.clone(), fake.id.clone());
+    let blocked =
+        tokio::spawn(
+            async move { send(Cli::Claude, &bin, Some(&dir), &id, &big, vec![], false).await },
+        );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!blocked.is_finished());
+    assert!(stop(ProviderKind::Claude, &fake.id).await);
+    let sent = tokio::time::timeout(Duration::from_secs(10), blocked)
+        .await
+        .expect("the send never returned")
+        .unwrap();
+    assert!(sent.is_err(), "the stopped message was sent again");
+    fake.wait_exit().await;
+    assert!(!holds(ProviderKind::Claude, &fake.id).await);
+    let runs = fs::read_to_string(fake.dir.join("runs")).unwrap();
+    assert_eq!(
+        runs.lines().count(),
+        1,
+        "a new process ran the stopped message"
+    );
+}

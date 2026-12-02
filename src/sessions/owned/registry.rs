@@ -324,6 +324,9 @@ pub fn exited(key: &str, pid: u32, error: Option<String>) {
             };
             rec.last_error = error;
             rec.pid = None;
+            // `forget_ended` counts from the exit, not from the last turn: what the
+            // process left in its group is still known for a while.
+            rec.last_used = now_ms();
         }
     });
 }
@@ -373,8 +376,15 @@ pub fn touch(key: &str) {
 
 /// Forget every record but those of processes in `running` (app shutdown): what
 /// could not be seen to end stays in the journal for the next run to end.
-pub fn clear_except(running: &[u32]) {
-    change(|m| m.retain(|_, r| r.pid.is_some_and(|p| running.contains(&p))));
+/// `keep_groups`: the groups left behind were not all ended, so the records of
+/// ended processes whose group is known stay too.
+pub fn clear_except(running: &[u32], keep_groups: bool) {
+    change(|m| {
+        m.retain(|_, r| {
+            r.pid.is_some_and(|p| running.contains(&p))
+                || (keep_groups && r.pid.is_none() && r.pgid.is_some())
+        })
+    });
 }
 
 pub fn get(key: &str) -> Option<Record> {
@@ -393,9 +403,15 @@ pub fn owns(key: &str) -> bool {
 }
 
 /// Ended records older than this leave the registry (the sweep).
+/// A process told to end and not seen to end yet (`ending`) still has its pid and
+/// stays, so a crash meanwhile leaves it to the next run.
 pub fn forget_ended(older_than_ms: i64) {
     let cutoff = now_ms() - older_than_ms;
-    change(|m| m.retain(|_, r| r.state.live() || r.last_used >= cutoff));
+    change(|m| {
+        m.retain(|_, r| {
+            r.state.live() || (r.pid.is_some() && r.role != Role::Thread) || r.last_used >= cutoff
+        })
+    });
 }
 
 // ---- cap: what to let go of first ----
@@ -812,6 +828,33 @@ mod tests {
         thread.state = State::Idle;
         let list = vec![server, thread, rec("a", State::Idle, 50)];
         assert_eq!(room(&list, 2), Room::Evict(CODEX_SERVER.into()));
+    }
+
+    #[tokio::test]
+    async fn records_of_processes_still_ending_are_not_forgotten() {
+        // Out of a server test's shutdown, which clears the registry.
+        let _slot = crate::sessions::owned::test_gate::slot().await;
+        let mut ending = rec("ending-old", State::Exited, 0);
+        ending.key = "claude:ending-old".into();
+        let mut gone = rec("gone-old", State::Exited, 0);
+        gone.key = "claude:gone-old".into();
+        gone.pid = None;
+        gone.pgid = Some(4242);
+        change(|m| {
+            m.insert(ending.key.clone(), ending.clone());
+            m.insert(gone.key.clone(), gone.clone());
+        });
+        forget_ended(10 * 60 * 1000);
+        assert!(
+            get(&ending.key).is_some(),
+            "a process told to end was forgotten"
+        );
+        assert!(get(&gone.key).is_none());
+        // Its exit restarts the clock: the group it left is known for a while.
+        exited(&ending.key, ending.pid.unwrap(), None);
+        forget_ended(10 * 60 * 1000);
+        assert!(get(&ending.key).is_some());
+        remove(&ending.key);
     }
 
     #[test]

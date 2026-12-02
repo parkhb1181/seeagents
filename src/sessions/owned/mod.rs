@@ -198,22 +198,28 @@ pub async fn stop_all() {
     // waits until none of those holds a process, and keeps them out meanwhile.
     #[cfg(test)]
     let _gate = test_gate::closing().await;
-    // Open again once this is done (or given up on): a server started later in
-    // the same process may spawn.
+    // The app quits after this: requests still finishing (the server drains them
+    // after this returns) must not start another process. Tests open again once
+    // this is done (or given up on): a server started later in the same process
+    // may spawn.
+    #[cfg(test)]
     struct Closing;
+    #[cfg(test)]
     impl Drop for Closing {
         fn drop(&mut self) {
             CLOSING.store(false, Ordering::SeqCst);
         }
     }
     CLOSING.store(true, Ordering::SeqCst);
+    #[cfg(test)]
     let _closing = Closing;
     let before = registry::list();
-    let mut pids = stream::close_all().await;
-    pids.extend(acp::close_all().await);
-    if let Some(pid) = codex::close().await {
-        pids.push(pid);
-    }
+    // At once: a Codex handshake in progress must not hold up the others.
+    let (streams, acps, server) =
+        tokio::join!(stream::close_all(), acp::close_all(), codex::close());
+    let mut pids = streams;
+    pids.extend(acps);
+    pids.extend(server);
     // A spawn admitted just before the shutdown began that registered after its
     // provider was closed: no provider let go of it, so it is signalled here.
     let late: Vec<u32> = registry::list()
@@ -239,13 +245,24 @@ pub async fn stop_all() {
     // MCP servers) once the agents themselves are gone.
     let mut groups = before;
     groups.extend(registry::list());
-    let _ = tokio::time::timeout(
+    let groups_ended = tokio::time::timeout(
         Duration::from_millis(1500),
         tokio::task::spawn_blocking(move || registry::end_leftover_groups(&groups)),
     )
-    .await;
+    .await
+    .is_ok();
+    // Also a process that registered after the pids were gathered (a spawn already
+    // past `make_room`): still running, it stays in the journal for the next run.
+    pids.extend(
+        registry::list()
+            .iter()
+            .filter(|r| r.role != registry::Role::Thread)
+            .filter_map(|r| r.pid)
+            .filter(|p| !pids.contains(p))
+            .collect::<Vec<_>>(),
+    );
     let running = wait_gone(pids, Duration::ZERO).await;
-    registry::clear_except(&running);
+    registry::clear_except(&running, !groups_ended);
 }
 
 /// The pids still running after `grace`.

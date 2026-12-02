@@ -16,7 +16,7 @@ use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Below this many percent left an account is not picked.
 const MIN_LEFT: f64 = 3.0;
@@ -122,18 +122,13 @@ pub fn pick(
         .map(|r| r.account_id.clone())
 }
 
-/// The login the session ran on: its profile's account, or the default login.
+/// Identify the original login only from metadata bound to the session.
 fn current_login(
     provider: ProviderKind,
     session: &str,
 ) -> Result<(HashSet<String>, Option<String>), String> {
-    Ok(match crate::profiles::account_of(provider, session)? {
-        Some(id) => {
-            let email = crate::profiles::session_email(provider, session)?;
-            (HashSet::from([id]), email)
-        }
-        None => (HashSet::new(), crate::profiles::default_claude_email()),
-    })
+    let (id, email) = crate::profiles::session_login(provider, session)?;
+    Ok((id.into_iter().collect(), email))
 }
 
 pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, String> {
@@ -254,8 +249,11 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
     .await
     .map_err(|e| e.to_string())??;
     let (mut exclude_ids, exclude_email) = (exclude_ids, exclude_email);
-    if exclude_ids.is_empty() && exclude_email.is_none() {
-        return Err("The original login cannot be identified".into());
+    if exclude_ids.is_empty() && exclude_email.is_none() && req.account.is_none() {
+        return Err(
+            "The original login cannot be identified. Choose the destination account manually."
+                .into(),
+        );
     }
     // Do not bounce between exhausted accounts in a continuation chain.
     let mut ancestor = key.clone();
@@ -307,6 +305,10 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
     check_account(store, req.provider, Some(&account_id)).await?;
 
     let prompt = summary_prompt(&events, &cwd);
+    let mut permission = crate::sessions::permission_state(provider, &key)?.picks;
+    permission
+        .entry("mode".to_owned())
+        .or_insert_with(|| "plan".to_owned());
     let started = crate::sessions::start_new_session(crate::sessions::StartNewSessionReq {
         provider: req.provider,
         cwd: Some(cwd.clone()),
@@ -316,7 +318,7 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
         fast: None,
         worktree: None,
         worktree_base: None,
-        permission: None,
+        permission: Some(permission),
         account: Some(account.id.clone()),
     })
     .await?;
@@ -356,10 +358,14 @@ fn provider_name(p: ProviderKind) -> &'static str {
     }
 }
 
+// A successful handoff has no deadline. Failures can retry after a cooldown.
+type Attempts = BTreeMap<String, (String, Option<Instant>)>;
+
 /// Sessions SeeAgents runs that newly stopped at a limit, from a board JSON.
 fn newly_limited(
     board: &serde_json::Value,
-    seen: &mut HashSet<String>,
+    attempts: &mut Attempts,
+    now: Instant,
     was_owned: impl Fn(&str) -> bool,
 ) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -371,20 +377,22 @@ fn newly_limited(
         let limited = s.get("limit").is_some_and(|l| !l.is_null());
         let managed = s.get("managed").and_then(|v| v.as_bool()) == Some(true);
         let provider = s.get("provider").and_then(|v| v.as_str());
-        let (Some(id), Some(cwd)) = (
-            s.get("id").and_then(|v| v.as_str()),
-            s.get("cwd").and_then(|v| v.as_str()),
-        ) else {
+        let Some(id) = s.get("id").and_then(|v| v.as_str()) else {
             continue;
         };
         if !limited || provider != Some("claude") || (!managed && !was_owned(id)) {
             continue;
         }
-        if current.insert(id.to_owned()) && !seen.contains(id) {
-            out.push((id.to_owned(), cwd.to_owned()));
+        let marker = s.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
+        if current.insert(id.to_owned())
+            && !attempts.get(id).is_some_and(|(last, retry)| {
+                last == marker && retry.is_none_or(|until| now < until)
+            })
+        {
+            out.push((id.to_owned(), marker.to_owned()));
         }
     }
-    *seen = current;
+    attempts.retain(|id, _| current.contains(id));
     out
 }
 
@@ -393,7 +401,7 @@ fn newly_limited(
 /// an owned registry record from this run are left to the user.
 pub fn spawn_watcher(store: Arc<Store>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut attempts = Attempts::new();
         loop {
             tokio::time::sleep(Duration::from_secs(20)).await;
             let Some(body) = crate::server::cached_board().await else {
@@ -402,16 +410,16 @@ pub fn spawn_watcher(store: Arc<Store>) -> tokio::task::JoinHandle<()> {
             let Ok(board) = serde_json::from_slice::<serde_json::Value>(&body) else {
                 continue;
             };
-            let fresh = newly_limited(&board, &mut seen, |id| {
-                crate::sessions::owned::registry::get(&format!("claude:{id}")).is_some()
-            });
             if !crate::settings::current()
                 .sessions
                 .auto_continue_other_account
             {
                 continue;
             }
-            for (id, _) in fresh {
+            let fresh = newly_limited(&board, &mut attempts, Instant::now(), |id| {
+                crate::sessions::owned::registry::get(&format!("claude:{id}")).is_some()
+            });
+            for (id, marker) in fresh {
                 let req = HandoffReq {
                     provider: ProviderKind::Claude,
                     session_id: id.clone(),
@@ -419,9 +427,14 @@ pub fn spawn_watcher(store: Arc<Store>) -> tokio::task::JoinHandle<()> {
                 };
                 match handoff(&store, req).await {
                     Ok(r) => {
+                        attempts.insert(id.clone(), (marker, None));
                         tracing::info!(session = %id, next = ?r.session_id, "continued on another account")
                     }
                     Err(e) => {
+                        attempts.insert(
+                            id.clone(),
+                            (marker, Some(Instant::now() + Duration::from_secs(60))),
+                        );
                         tracing::warn!(session = %id, error = %e, "could not continue on another account")
                     }
                 }
@@ -602,14 +615,25 @@ mod tests {
             {"id": "s3", "provider": "codex", "cwd": "/a", "managed": true, "limit": {"reset_at": null}},
             {"id": "s4", "provider": "claude", "cwd": "/a", "managed": true}
         ]}});
-        let mut seen = HashSet::new();
+        let mut seen = Attempts::new();
+        let now = Instant::now();
         assert_eq!(
-            newly_limited(&board, &mut seen, |_| false),
-            vec![("s1".to_string(), "/a".to_string())]
+            newly_limited(&board, &mut seen, now, |_| false),
+            vec![("s1".to_string(), String::new())]
         );
-        assert!(newly_limited(&board, &mut seen, |_| false).is_empty());
+        seen.insert(
+            "s1".into(),
+            (String::new(), Some(now + Duration::from_secs(60))),
+        );
+        assert!(newly_limited(&board, &mut seen, now, |_| false).is_empty());
+        assert_eq!(
+            newly_limited(&board, &mut seen, now + Duration::from_secs(60), |_| false).len(),
+            1
+        );
+        seen.insert("s1".into(), (String::new(), None));
+        assert!(newly_limited(&board, &mut seen, now, |_| false).is_empty());
         let no_failures = serde_json::json!({"groups": {"failed": []}});
-        assert!(newly_limited(&no_failures, &mut seen, |_| false).is_empty());
-        assert_eq!(newly_limited(&board, &mut seen, |_| false).len(), 1);
+        assert!(newly_limited(&no_failures, &mut seen, now, |_| false).is_empty());
+        assert_eq!(newly_limited(&board, &mut seen, now, |_| false).len(), 1);
     }
 }

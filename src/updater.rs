@@ -89,16 +89,8 @@ fn load_prefs() -> UpdaterPrefs {
         .unwrap_or_default()
 }
 
-fn save_prefs(prefs: &UpdaterPrefs) {
-    let Some(p) = prefs_path() else {
-        return;
-    };
-    if let Some(parent) = p.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(raw) = serde_json::to_string_pretty(prefs) {
-        let _ = std::fs::write(p, raw);
-    }
+fn save_prefs(path: &Path, prefs: &UpdaterPrefs) -> std::io::Result<()> {
+    crate::store::write_private(path, &serde_json::to_vec_pretty(prefs)?)
 }
 
 fn detect_repo_dir() -> Option<PathBuf> {
@@ -323,19 +315,32 @@ impl UpdateManager {
         let mut g = Arc::clone(&self.inner).write_owned().await;
         // Retain ordering even if the HTTP caller disconnects during the write.
         match tokio::task::spawn_blocking(move || {
+            let mut next = g.prefs.clone();
             if let Some(v) = req.auto_check {
-                g.prefs.auto_check = v;
+                next.auto_check = v;
             }
             if let Some(v) = req.auto_install_releases {
-                g.prefs.auto_install_releases = v;
+                next.auto_install_releases = v;
             }
-            save_prefs(&g.prefs);
+            let result = prefs_path()
+                .ok_or_else(|| std::io::Error::other("No preferences directory"))
+                .and_then(|path| save_prefs(&path, &next));
+            if let Err(error) = result {
+                let mut status = g.clone();
+                status.last_error = Some(format!("Could not save update preferences: {error}"));
+                return status;
+            }
+            g.prefs = next;
             g.clone()
         })
         .await
         {
             Ok(status) => status,
-            Err(_) => self.status().await,
+            Err(error) => {
+                let mut status = self.status().await;
+                status.last_error = Some(format!("Could not save update preferences: {error}"));
+                status
+            }
         }
     }
 
@@ -822,6 +827,16 @@ pub async fn run_cli_update(check_only: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saving_prefs_reports_filesystem_errors() {
+        let file = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::write(&file, []).unwrap();
+        assert!(
+            super::save_prefs(&file.join("prefs.json"), &super::UpdaterPrefs::default()).is_err()
+        );
+        std::fs::remove_file(file).unwrap();
+    }
+
     use super::tag_from_release_redirect;
 
     #[test]

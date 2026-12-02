@@ -64,6 +64,34 @@ fn read_local_claude_email(config_dir: &Path, default_home: Option<&Path>) -> Op
 }
 
 pub async fn discover_local(include_keychain: bool) -> Option<AccountRecord> {
+    let mut account = local_credentials(include_keychain).await?;
+    let credentials = account.credentials.as_ref()?;
+    let profile = fetch_profile(
+        &super::build_http_client(),
+        credentials.access_token.as_deref()?,
+    )
+    .await
+    .ok()?;
+    identify_local(&mut account, &profile)?;
+    Some(account)
+}
+
+fn identify_local(account: &mut AccountRecord, profile: &Value) -> Option<()> {
+    let uuid = profile.pointer("/account/uuid")?.as_str()?.trim();
+    if uuid.is_empty() {
+        return None;
+    }
+    account.credentials.as_mut()?.external_account_id = Some(uuid.to_owned());
+    account.id = format!("claude-local-account-{uuid}");
+    account.email = profile_email(profile).map(str::to_owned);
+    account.label = account
+        .email
+        .clone()
+        .unwrap_or_else(|| "Claude Code local account".into());
+    Some(())
+}
+
+async fn local_credentials(include_keychain: bool) -> Option<AccountRecord> {
     let custom = std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
@@ -235,7 +263,7 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
             // A just-discovered credential is already current. On a later sync,
             // only consult Keychain if this process has applied the user's vault setting.
             let vault_allowed = crate::settings::applied().is_some_and(|s| s.credential_vault);
-            let fresh = discover_local(vault_allowed)
+            let fresh = local_credentials(vault_allowed)
                 .await
                 .and_then(|acc| acc.credentials)
                 .and_then(|creds| creds.access_token)
@@ -630,6 +658,17 @@ mod local_tests {
         assert!(found.email.as_deref() == Some("custom-identity"));
         assert_ne!(found.id, "claude-local-default");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn discovery_requires_verified_uuid_and_distinguishes_switched_logins() {
+        let mut account = super::super::test_account(ProviderKind::Claude);
+        account.credentials = serde_json::from_value(json!({})).unwrap();
+        assert!(identify_local(&mut account, &json!({"account":{"email":"a@b.c"}})).is_none());
+        identify_local(&mut account, &json!({"account":{"uuid":"user-a"}})).unwrap();
+        let first = account.id.clone();
+        identify_local(&mut account, &json!({"account":{"uuid":"user-b"}})).unwrap();
+        assert_ne!(first, account.id);
     }
 
     #[test]

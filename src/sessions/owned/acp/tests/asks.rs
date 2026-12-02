@@ -40,8 +40,8 @@ result(prompt["id"], {"stopReason": "end_turn"})
             decision,
             answers: None,
         };
-        assert!(approvals::answer(&ask.id, reply.clone()));
-        assert!(!approvals::answer(&ask.id, reply));
+        assert!(approvals::answer(&ask.id, reply.clone()).await);
+        assert!(!approvals::answer(&ask.id, reply).await);
         assert_eq!(
             fake.record(request_id).await,
             json!({"jsonrpc": "2.0", "id": request_id, "result": {
@@ -86,10 +86,13 @@ result(prompt["id"], {"stopReason": "end_turn"})
     assert!(parts.other && parts.multi_select);
     assert_eq!(parts.options.len(), 1);
     assert_eq!(parts.options[0].label, "Case");
-    assert!(approvals::answer(
-        &ask.id,
-        answers(&[("Color?", "Teal"), ("Parts?", "Case, Bracket")]),
-    ));
+    assert!(
+        approvals::answer(
+            &ask.id,
+            answers(&[("Color?", "Teal"), ("Parts?", "Case, Bracket")]),
+        )
+        .await
+    );
     assert_eq!(
         fake.record("form-reply").await,
         json!({"jsonrpc": "2.0", "id": 72, "result": {"action": "accept", "content": {
@@ -98,13 +101,16 @@ result(prompt["id"], {"stopReason": "end_turn"})
         }}})
     );
     let ask = pending_ask(&id).await;
-    assert!(approvals::answer(
-        &ask.id,
-        Reply {
-            decision: Decision::Deny,
-            answers: None
-        }
-    ));
+    assert!(
+        approvals::answer(
+            &ask.id,
+            Reply {
+                decision: Decision::Deny,
+                answers: None
+            }
+        )
+        .await
+    );
     assert_eq!(
         fake.record("declined").await,
         json!({"jsonrpc": "2.0", "id": 73, "result": {"action": "decline"}})

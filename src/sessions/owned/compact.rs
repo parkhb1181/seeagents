@@ -29,7 +29,7 @@ pub(super) fn forget(k: &str) {
     }
 }
 
-fn mark(k: &str) {
+pub(super) fn mark(k: &str) {
     if let Ok(mut d) = DONE.lock() {
         d.insert(k.to_owned());
     }
@@ -43,12 +43,11 @@ fn done(k: &str) -> bool {
 pub async fn now(provider: ProviderKind, id: &str) -> Result<(), String> {
     match provider {
         ProviderKind::Claude => stream::compact(id, false, None).await?,
-        ProviderKind::Codex => codex::compact(id, false).await?,
+        ProviderKind::Codex => codex::compact(id, false, None).await?,
         ProviderKind::Antigravity => {
             return Err("Antigravity cannot summarise a conversation on request".into());
         }
     }
-    mark(&key(provider, id));
     Ok(())
 }
 
@@ -58,6 +57,15 @@ pub(super) async fn sweep() {
         let s = &crate::settings::current().sessions;
         (s.auto_compact, s.compact_idle_minutes, s.compact_min_tokens)
     };
+    // A completed summary need only be remembered while its conversation is held.
+    let live: HashSet<_> = super::registry::list()
+        .into_iter()
+        .filter(|r| r.state.live())
+        .map(|r| r.key)
+        .collect();
+    if let Ok(mut done) = DONE.lock() {
+        done.retain(|k| live.contains(k));
+    }
     if !enabled {
         return;
     }
@@ -80,7 +88,7 @@ pub(super) async fn sweep() {
         tracing::info!(key = %k, "summarising an idle owned session");
         // Idle long enough still: a short turn may have ended since it was listed.
         match stream::compact(id, true, Some(after)).await {
-            Ok(()) => mark(&k),
+            Ok(()) => {}
             Err(e) => tracing::warn!(key = %k, error = %e, "could not summarise"),
         }
     }
@@ -96,8 +104,8 @@ pub(super) async fn sweep() {
             continue;
         }
         tracing::info!(key = %k, "summarising an idle owned codex thread");
-        match codex::compact(&thread, true).await {
-            Ok(()) => mark(&k),
+        match codex::compact(&thread, true, Some(after)).await {
+            Ok(()) => {}
             Err(e) => tracing::warn!(key = %k, error = %e, "could not summarise"),
         }
     }

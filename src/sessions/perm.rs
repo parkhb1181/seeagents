@@ -14,12 +14,12 @@
 //!   ACP session's `mode` config option), and `--dangerously-skip-permissions`, a
 //!   flag of the process.
 //!
-//! A session's picks live here, in memory only: after a restart of the app every
-//! session runs as it did before anything was picked (the safe side).
+//! Picks are stored as per-session metadata in SeeAgents' data directory.
 
 use crate::models::ProviderKind;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 /// Axis id → option id. An axis left out runs as the CLI does without a choice.
@@ -249,18 +249,73 @@ fn picks() -> std::sync::MutexGuard<'static, HashMap<String, Picks>> {
     PICKS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn meta_path(dir: &Path, provider: ProviderKind, id: &str) -> Option<PathBuf> {
+    if !super::is_session_id(id) {
+        return None;
+    }
+    Some(
+        dir.join("session-permissions")
+            .join(format!("{provider:?}-{id}.json")),
+    )
+}
+
+fn load(path: &Path, provider: ProviderKind) -> Picks {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Picks>(&bytes).ok())
+        .and_then(|p| clean(provider, &p).ok())
+        .unwrap_or_default()
+}
+
+fn save(path: &Path, p: &Picks) -> Result<(), String> {
+    std::fs::create_dir_all(path.parent().ok_or("Missing metadata directory")?)
+        .map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec(p).map_err(|e| e.to_string())?;
+    crate::store::write_private(path, &bytes).map_err(|e| e.to_string())
+}
+
 /// What was picked for a session (empty: nothing).
 pub fn get(provider: ProviderKind, id: &str) -> Picks {
-    picks().get(&key(provider, id)).cloned().unwrap_or_default()
+    let mut g = picks();
+    g.entry(key(provider, id))
+        .or_insert_with(|| {
+            super::owned::registry::data_dir()
+                .and_then(|d| meta_path(&d, provider, id))
+                .map(|path| load(&path, provider))
+                .unwrap_or_default()
+        })
+        .clone()
 }
 
 /// Pick `new` (already `clean`ed) for a session; other axes keep their pick.
-/// Returns all of the session's picks.
-pub fn set(provider: ProviderKind, id: &str, new: Picks) -> Picks {
+/// Publish only once saved, so a failed write is not reported as a durable change.
+pub fn set(provider: ProviderKind, id: &str, new: Picks) -> Result<Picks, String> {
     let mut g = picks();
-    let entry = g.entry(key(provider, id)).or_default();
+    let path = super::owned::registry::data_dir().and_then(|d| meta_path(&d, provider, id));
+    let mut entry = g
+        .get(&key(provider, id))
+        .cloned()
+        .unwrap_or_else(|| path.as_ref().map(|p| load(p, provider)).unwrap_or_default());
     entry.extend(new);
-    entry.clone()
+    if let Some(path) = path {
+        save(&path, &entry)?;
+    }
+    g.insert(key(provider, id), entry.clone());
+    Ok(entry)
+}
+
+/// Store choices after a new conversation has already been sent. A metadata
+/// write failure cannot undo the delivered message, so report it in the log.
+pub async fn remember(provider: ProviderKind, id: &str, p: Picks) {
+    if p.is_empty() {
+        return;
+    }
+    let id = id.to_owned();
+    match tokio::task::spawn_blocking(move || set(provider, &id, p)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, "could not save session permission metadata"),
+        Err(e) => tracing::warn!(error = %e, "could not save session permission metadata"),
+    }
 }
 
 // ---- what each CLI is given ----
@@ -448,11 +503,26 @@ mod tests {
     }
 
     #[test]
+    fn permission_metadata_survives_reload_and_rejects_invalid_values() {
+        let dir =
+            std::env::temp_dir().join(format!("seeagents-permission-{}", uuid::Uuid::new_v4()));
+        let path = meta_path(&dir, ProviderKind::Codex, "thread-1").unwrap();
+        let picks = p(&[("approval", "untrusted"), ("sandbox", "read-only")]);
+        save(&path, &picks).unwrap();
+        assert_eq!(load(&path, ProviderKind::Codex), picks);
+        assert!(load(&path, ProviderKind::Claude).is_empty());
+        assert!(meta_path(&dir, ProviderKind::Codex, "../other").is_none());
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(load(&path, ProviderKind::Codex).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn picks_are_kept_per_session_and_merged() {
         let id = format!("t-{}", uuid::Uuid::new_v4());
         assert!(get(ProviderKind::Codex, &id).is_empty());
-        set(ProviderKind::Codex, &id, p(&[("approval", "never")]));
-        let all = set(ProviderKind::Codex, &id, p(&[("sandbox", "read-only")]));
+        set(ProviderKind::Codex, &id, p(&[("approval", "never")])).unwrap();
+        let all = set(ProviderKind::Codex, &id, p(&[("sandbox", "read-only")])).unwrap();
         assert_eq!(all, p(&[("approval", "never"), ("sandbox", "read-only")]));
         // Another provider's session with the same id is another session.
         assert!(get(ProviderKind::Claude, &id).is_empty());

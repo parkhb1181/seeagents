@@ -26,13 +26,16 @@ printf '%s\n' "$reply" > reply.json
     assert_eq!(ask.tool, "Read");
     assert_eq!(ask.session_id, fake.id);
     assert!(approvals::pending().contains(&ask));
-    assert!(approvals::answer(
-        &ask.id,
-        Reply {
-            decision: Decision::Allow,
-            answers: None,
-        }
-    ));
+    assert!(
+        approvals::answer(
+            &ask.id,
+            Reply {
+                decision: Decision::Allow,
+                answers: None,
+            }
+        )
+        .await
+    );
     fake.wait_exit().await;
     assert_eq!(
         fake.read_json("reply.json").await,
@@ -72,11 +75,14 @@ exit 1
     fake.wait_exit().await;
     assert!(pane.borrow().approvals.is_empty());
     assert!(!approvals::pending().contains(&ask));
-    assert!(!approvals::answer(
-        &ask.id,
-        Reply {
-            decision: Decision::Allow,
-            answers: None,
-        }
-    ));
+    assert!(
+        !approvals::answer(
+            &ask.id,
+            Reply {
+                decision: Decision::Allow,
+                answers: None,
+            }
+        )
+        .await
+    );
 }

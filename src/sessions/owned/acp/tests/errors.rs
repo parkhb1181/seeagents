@@ -87,7 +87,7 @@ raise SystemExit(17)
     assert_eq!(running, Some(false));
     assert!(live.borrow().done && !live.borrow().running);
     assert!(live.borrow().approvals.is_empty());
-    assert!(!crate::approvals::answer(&approval, allow()));
+    assert!(!crate::approvals::answer(&approval, allow()).await);
     fake.close().await;
 }
 

@@ -4,6 +4,8 @@ import { Dialog } from './ui';
 const MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 const MOD = MAC ? '⌘' : 'Ctrl';
 
+export const paletteKeys = [MOD, 'Shift', 'P'];
+
 export function hasWorkspaceModifier(e: Pick<KeyboardEvent, 'metaKey' | 'ctrlKey'>) {
   return MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
 }
@@ -14,7 +16,7 @@ const GROUPS: { title: TKey; rows: [TKey, string[]][] }[] = [
     title: 'keys.workspace',
     rows: [
       ['set.scSearch', [MOD, 'K']],
-      ['palette.title', [MOD, 'Shift', 'P']],
+      ['palette.title', paletteKeys],
       ['set.scSplit', [MOD, '\\']],
       ['set.scNeeds', [MOD, 'Shift', 'U']],
       ['set.scFocus', [MOD, '1–4']],

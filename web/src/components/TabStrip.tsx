@@ -180,7 +180,7 @@ export function TabStrip(props: TabStripProps) {
                 <span className="tab-title">{title}</span>
                 {s && <span className="sr-only">{t(`status.${s.status}`)}</span>}
               </button>
-              <button type="button" className="tab-close" tabIndex={-1} aria-label={t('tabs.close', { title })} title={t('tabs.close', { title })} onClick={() => onClose(i)}>
+              <button type="button" className="tab-close" tabIndex={-1} aria-label={t('tabs.close', { title })} title={isTerminal(p) ? t('tabs.closeTerminal', { name: title }) : t('tabs.close', { title })} onClick={() => onClose(i)}>
                 <X size={12} aria-hidden="true" />
               </button>
             </div>

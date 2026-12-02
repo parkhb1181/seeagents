@@ -4,12 +4,12 @@
 **/*.rs.bk
 
 # Frontend
-web/node_modules/
+web/node_modules
 web/dist/
 *.tsbuildinfo
 
 # Desktop shell (Tauri)
-/node_modules/
+/node_modules
 /src-tauri/target/
 /src-tauri/gen/
 

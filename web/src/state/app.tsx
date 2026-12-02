@@ -31,6 +31,11 @@ interface SettingsCtx {
   saveError: string | null;
   /** Optimistic deep-merge; network writes are debounced and coalesced. */
   patch: (partial: DeepPartial<Settings>) => void;
+  /**
+   * `privacy.redactSecrets` as the server applies it (it redacts what it sends);
+   * null without a settings server. Lags `settings` until a change is saved.
+   */
+  redactApplied: boolean | null;
 }
 
 const SettingsContext = createContext<SettingsCtx>({
@@ -39,6 +44,7 @@ const SettingsContext = createContext<SettingsCtx>({
   loaded: false,
   saveError: null,
   patch: () => {},
+  redactApplied: null,
 });
 
 export const useSettings = () => useContext(SettingsContext);
@@ -78,6 +84,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const [meta, setMeta] = useState<Meta | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [redactApplied, setRedactApplied] = useState<boolean | null>(null);
   /** 'remote' once /api/settings answered; 'local' when the route does not exist (older backend). */
   const store = useRef<'remote' | 'local' | 'phone' | 'pending'>('pending');
   const pending = useRef<DeepPartial<Settings> | null>(null);
@@ -96,6 +103,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
         // A phone reads the desktop's settings but keeps its own changes to itself.
         store.current = phoneMode() ? 'phone' : 'remote';
         confirmed.current = deepMerge(DEFAULT_SETTINGS, remote);
+        setRedactApplied(confirmed.current.privacy.redactSecrets);
         if (store.current === 'phone') {
           const overrides = readLocal(PHONE_OVERRIDES_KEY);
           const legacy = !overrides && readLocal(LOCAL_KEY);
@@ -168,6 +176,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
     send.then(
       (saved) => {
         confirmed.current = deepMerge(DEFAULT_SETTINGS, saved);
+        setRedactApplied(confirmed.current.privacy.redactSecrets);
         setSaveError(null);
       },
       (e: unknown) => {
@@ -232,8 +241,8 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const dashboard = usePoll((signal) => api.getDashboard(lang, signal), dashboardMs, { key: lang, share: shareSnapshot });
 
   const settingsValue = useMemo(
-    () => ({ settings, meta, loaded, saveError, patch }),
-    [settings, meta, loaded, saveError, patch],
+    () => ({ settings, meta, loaded, saveError, patch, redactApplied }),
+    [settings, meta, loaded, saveError, patch, redactApplied],
   );
   const dataValue = useMemo(() => ({ board, dashboard }), [board, dashboard]);
 

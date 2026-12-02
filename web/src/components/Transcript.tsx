@@ -61,11 +61,13 @@ export function prefetchSessionEvents(ref: PaneRef): void {
   // A phone's relay counts requests: no speculative reads there.
   if (eventsCache.has(key) || prefetching.has(key) || phoneMode()) return;
   prefetching.add(key);
+  // Read under one redaction setting: an answer that comes back after it changed is dropped.
+  const under = cachedUnder;
   api
     .getSessionEvents(ref.provider, ref.id)
     .then(
       (page) => {
-        if (!eventsCache.has(key) && page.events.length > 0) {
+        if (under !== null && cachedUnder === under && !eventsCache.has(key) && page.events.length > 0) {
           eventsCache.set(key, { events: page.events, hasOlder: page.has_older, activeRun: Boolean(page.active_run), partial: Boolean(page.partial) });
         }
       },
@@ -78,7 +80,10 @@ export function prefetchSessionEvents(ref: PaneRef): void {
 export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, running = false): SessionEventsState {
   const { provider, id } = ref;
   const key = `${provider}:${id}`;
-  const redact = useSettings().settings.privacy.redactSecrets;
+  // What the server applies, not the optimistic switch: right after turning redaction
+  // on, pages read before the server has it are still raw and must not be kept as redacted.
+  const { settings, redactApplied } = useSettings();
+  const redact = redactApplied ?? settings.privacy.redactSecrets;
   syncRedaction(redact);
   const cached = useMemo(() => eventsCache.get(key), [key, redact]);
   const interval = eventsInterval(fast, running, phoneMode());
@@ -631,9 +636,31 @@ export const Transcript = memo(function Transcript({
     return () => ro.disconnect();
   }, [pin]);
 
+  // The panes are hidden (display: none) while a library view is open, which drops
+  // the scroll position: put it back when they are shown again.
+  const lastTop = useRef(0);
+  useEffect(() => {
+    const el = box.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let hidden = false;
+    const ro = new ResizeObserver(() => {
+      if (el.clientHeight === 0) {
+        hidden = true;
+        return;
+      }
+      if (!hidden) return;
+      hidden = false;
+      el.scrollTop = stick.current ? el.scrollHeight : lastTop.current;
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   const onScroll = () => {
     const el = box.current;
-    if (!el) return;
+    // Hidden: not a scroll by the user.
+    if (!el || el.clientHeight === 0) return;
+    lastTop.current = el.scrollTop;
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
     stick.current = near;
     setFollowing(near);

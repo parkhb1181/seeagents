@@ -408,6 +408,8 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
             ],
         ) => true,
         ("GET", ["api", "sessions", "claude" | "codex", id, "events" | "diff"]) => safe(id),
+        // The worktree list of a board folder (checked in `dispatch`); no changes.
+        ("GET", ["api", "worktrees"]) => true,
         // The board lists Antigravity sessions too; their transcript is readable.
         ("GET", ["api", "sessions", "antigravity", id, "events"]) => safe(id),
         (
@@ -1164,6 +1166,23 @@ impl Remote {
                 return (409, json!({ "error": "folder_missing" }));
             }
         }
+        if route == "/api/worktrees" {
+            // Only the repository of a folder one of the board's sessions uses.
+            let query: HashMap<String, String> =
+                url::form_urlencoded::parse(query.unwrap_or("").as_bytes())
+                    .into_owned()
+                    .collect();
+            let cwd = query.get("cwd").cloned().unwrap_or_default();
+            if cwd.is_empty() || !board_cwds().await.contains(&cwd) {
+                return (403, json!({ "error": "folder_not_on_board" }));
+            }
+            let mut q = url::form_urlencoded::Serializer::new(String::new());
+            q.append_pair("cwd", &cwd);
+            if let Some(base) = query.get("base") {
+                q.append_pair("base", base);
+            }
+            path = format!("/api/worktrees?{}", q.finish());
+        }
         if route == "/api/commands" {
             // A phone may only ask about a folder one of the board's sessions uses.
             let query: HashMap<String, String> = url::form_urlencoded::parse(
@@ -1231,6 +1250,12 @@ impl Remote {
                 }
             }
             return (status, Value::Object(prefs));
+        }
+        if route == "/api/worktrees" && status == 200 {
+            let mut value = value;
+            value["setup"] =
+                json!({"sources": [], "copy": [], "run": [], "trusted": false, "error": null});
+            return (status, value);
         }
         (status, value)
     }
@@ -1999,6 +2024,7 @@ mod tests {
             ("GET", "/api/sessions/codex/abc/permission-mode"),
             ("POST", "/api/sessions/claude/abc-1/permission-mode"),
             ("POST", "/api/sessions/antigravity/x/permission-mode"),
+            ("GET", "/api/worktrees?cwd=%2Fw%2Fapp"),
         ] {
             assert!(phone_may_call(m, p), "{m} {p}");
         }
@@ -2040,6 +2066,11 @@ mod tests {
             ("PUT", "/api/sessions/claude/abc/permission-mode"),
             ("POST", "/api/sessions/gemini/abc/permission-mode"),
             ("POST", "/api/permission-modes"),
+            ("POST", "/api/worktrees"),
+            ("POST", "/api/worktrees/remove"),
+            ("POST", "/api/worktrees/prune"),
+            ("POST", "/api/worktrees/setup"),
+            ("GET", "/api/worktrees/setup/abc"),
         ] {
             assert!(!phone_may_call(m, p), "{m} {p}");
         }

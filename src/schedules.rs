@@ -427,6 +427,7 @@ async fn start(s: Schedule) {
         effort: s.effort.clone(),
         fast: None,
         worktree: None,
+        worktree_base: None,
         permission: None,
     };
     match crate::sessions::start_new_session(req).await {

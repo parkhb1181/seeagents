@@ -851,6 +851,7 @@ pub(super) fn board_sessions(
             title: summary(title.trim_start_matches('#').trim_start(), 120),
             project: folder_name(&cwd).map(|f| redact(&f)),
             cwd: Some(redact(&cwd)).filter(|c| !c.is_empty()),
+            actual_cwd: Some(cwd.clone()).filter(|c| !c.is_empty()),
             model: Some(scan.model.clone()).filter(|m| !m.is_empty()),
             effort: None,
             status,

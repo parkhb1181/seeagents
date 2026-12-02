@@ -32,7 +32,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     convert::Infallible,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
@@ -182,6 +182,9 @@ pub struct Remote {
     web_dist: OnceLock<Option<PathBuf>>,
     events: broadcast::Sender<PhoneEvent>,
     seen: Mutex<HashMap<String, Instant>>,
+    // RPC tests use their own snapshot, never the process-wide live log scanner.
+    #[cfg(test)]
+    board_fixture: Arc<crate::server::BoardAccess>,
     /// `dev:<id>` / `ip:<peer>` / `all` → open LAN event streams.
     lan_streams: Arc<Mutex<HashMap<String, usize>>>,
 }
@@ -547,6 +550,8 @@ impl Remote {
             web_dist: OnceLock::new(),
             events,
             seen: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            board_fixture: Arc::default(),
             lan_streams: Arc::default(),
         })
     }
@@ -1132,7 +1137,7 @@ impl Remote {
             let Some(kind) = crate::phone_live::provider_of(provider) else {
                 return (404, json!({ "error": "not_found" }));
             };
-            if board_cwd(provider, id).await.is_none() {
+            if self.board_cwd(provider, id).is_none() {
                 return (404, json!({ "error": "session_not_on_board" }));
             }
             crate::phone_live::watch(self.events.clone(), device, kind, provider, id);
@@ -1184,7 +1189,7 @@ impl Remote {
         if method == "POST"
             && let ["", "api", "sessions", provider, id, "permission-mode"] =
                 route.split('/').collect::<Vec<_>>().as_slice()
-            && board_cwd(provider, id).await.is_none()
+            && self.board_cwd(provider, id).is_none()
         {
             return (404, json!({ "error": "session_not_on_board" }));
         }
@@ -1219,7 +1224,7 @@ impl Remote {
             if resume != id || prompt.starts_with('!') {
                 return (403, json!({ "error": "not_allowed" }));
             }
-            let Some(cwd) = board_cwd(&provider, &id).await else {
+            let Some(cwd) = self.board_cwd(&provider, &id) else {
                 return (404, json!({ "error": "session_not_on_board" }));
             };
             // A moved or deleted folder is refused by the send itself (it never runs
@@ -1250,12 +1255,15 @@ impl Remote {
             {
                 return (403, json!({ "error": "not_allowed" }));
             }
-            if cwd.is_empty() || !board_cwds().await.contains(&cwd) {
+            if cwd.is_empty() || !self.board_has_folder(&cwd) {
                 return (403, json!({ "error": "folder_not_on_board" }));
             }
             // The board may still list a project that was moved or deleted since.
-            if !std::path::Path::new(&cwd).is_dir() {
-                return (409, json!({ "error": "folder_missing" }));
+            let folder = tokio::task::spawn_blocking(move || std::path::Path::new(&cwd).is_dir());
+            match tokio::time::timeout(Duration::from_secs(2), folder).await {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => return (409, json!({ "error": "folder_missing" })),
+                _ => return (503, json!({ "error": "folder_unavailable" })),
             }
         }
         if route == "/api/worktrees" {
@@ -1265,7 +1273,7 @@ impl Remote {
                     .into_owned()
                     .collect();
             let cwd = query.get("cwd").cloned().unwrap_or_default();
-            if cwd.is_empty() || !board_cwds().await.contains(&cwd) {
+            if cwd.is_empty() || !self.board_has_folder(&cwd) {
                 return (403, json!({ "error": "folder_not_on_board" }));
             }
             let mut q = url::form_urlencoded::Serializer::new(String::new());
@@ -1287,13 +1295,12 @@ impl Remote {
             .collect();
             let provider = query.get("provider").cloned().unwrap_or_default();
             let cwd = query.get("cwd").cloned().unwrap_or_default();
-            let known = !cwd.is_empty() && board_cwds().await.contains(&cwd);
+            let known = !cwd.is_empty() && self.board_has_folder(&cwd);
             let session_id = query
                 .get("session_id")
                 .filter(|id| crate::sessions::is_session_id(id));
             let session_known = if let Some(id) = session_id {
-                board_cwd(&provider, id)
-                    .await
+                self.board_cwd(&provider, id)
                     .is_some_and(|folder| folder == cwd)
             } else {
                 false
@@ -1519,51 +1526,31 @@ fn urlencode(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-/// Every working folder on the board.
-async fn board_cwds() -> HashSet<String> {
-    let Some(body) = crate::server::cached_board().await else {
-        return HashSet::new();
-    };
-    let Ok(board) = serde_json::from_slice::<Value>(&body) else {
-        return HashSet::new();
-    };
-    board
-        .get("groups")
-        .and_then(Value::as_object)
-        .map(|groups| {
-            groups
-                .values()
-                .filter_map(Value::as_array)
-                .flatten()
-                .filter_map(|s| s.get("cwd")?.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
+impl Remote {
+    #[cfg(not(test))]
+    fn board_snapshot(&self) -> Option<Arc<crate::server::BoardAccess>> {
+        crate::server::cached_board_access()
+    }
+
+    #[cfg(test)]
+    fn board_snapshot(&self) -> Option<Arc<crate::server::BoardAccess>> {
+        Some(Arc::clone(&self.board_fixture))
+    }
+
+    fn board_has_folder(&self, cwd: &str) -> bool {
+        self.board_snapshot()
+            .is_some_and(|board| board.folders.contains(cwd))
+    }
+
+    fn board_cwd(&self, provider: &str, id: &str) -> Option<String> {
+        self.board_snapshot()?.cwd(provider, id)
+    }
 }
 
-/// The working folder of a session on the board. The board shows paths redacted:
-/// a folder whose name looks like a secret is read from the session's own log.
+/// Working folder of a session on the cached default board. The private index
+/// contains the original path, so even redacted folders need no new log scan.
 pub(crate) async fn board_cwd(provider: &str, id: &str) -> Option<String> {
-    let body = crate::server::cached_board().await?;
-    let board: Value = serde_json::from_slice(&body).ok()?;
-    let groups = board.get("groups")?.as_object()?;
-    let shown = groups
-        .values()
-        .filter_map(Value::as_array)
-        .flatten()
-        .find_map(|s| {
-            (s.get("provider")?.as_str()? == provider && s.get("id")?.as_str()? == id)
-                .then(|| s.get("cwd")?.as_str().map(str::to_owned))
-                .flatten()
-        })?;
-    if !shown.contains(crate::board::redact::MASK) {
-        return Some(shown);
-    }
-    let (provider, id) = (provider.to_owned(), id.to_owned());
-    tokio::task::spawn_blocking(move || crate::board::session_owner(&provider, &id).cwd)
-        .await
-        .ok()
-        .flatten()
+    crate::server::cached_board_access()?.cwd(provider, id)
 }
 
 // ── relay client ──
@@ -2604,14 +2591,24 @@ mod tests {
 
     #[tokio::test]
     async fn keys_work_only_on_their_path_and_sends_are_checked() {
-        let remote = Remote::in_memory();
+        let mut remote = Remote::in_memory();
+        Arc::get_mut(&mut remote).unwrap().board_fixture = Arc::new(crate::server::BoardAccess {
+            sessions: HashMap::from([(
+                "claude".into(),
+                HashMap::from([("abc".into(), "/fixture/project".into())]),
+            )]),
+            folders: ["/fixture/project".into()].into_iter().collect(),
+        });
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = Arc::clone(&hits);
         let router = Router::new().route(
             "/api/sessions/send",
-            post(move || {
+            post(move |Json(body): Json<Value>| {
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                async { Json(json!({ "ok": true })) }
+                async move {
+                    assert_eq!(body["cwd"], "/fixture/project");
+                    Json(json!({ "ok": true }))
+                }
             }),
         );
         remote.lock().dispatch = Some((router, "127.0.0.1:4747".parse().unwrap()));
@@ -2712,6 +2709,22 @@ mod tests {
             0,
             "nothing reached the send route"
         );
+        let reply = remote
+            .handle_rpc(
+                &id,
+                &send(
+                    "valid",
+                    json!({
+                        "provider": "claude", "session_id": "abc", "cwd": "/ignored", "prompt": "hi"
+                    }),
+                ),
+                Via::Relay,
+            )
+            .await
+            .unwrap();
+        let out: Value = pc::open_json(&key, &reply).unwrap();
+        assert_eq!(out["status"], 200);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

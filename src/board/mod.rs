@@ -233,6 +233,9 @@ pub struct BoardSession {
     pub title: String,
     pub project: Option<String>,
     pub cwd: Option<String>,
+    /// The local working directory for in-process callers. Never serialized.
+    #[serde(skip)]
+    pub(crate) actual_cwd: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub status: Status,
@@ -1136,6 +1139,7 @@ pub fn build_board_from(
             title: title_of(roots, candidate.kind, parsed),
             project: folder_name(&parsed.cwd).map(|f| redact(&f)),
             cwd: Some(redact(&parsed.cwd)).filter(|c| !c.is_empty()),
+            actual_cwd: Some(parsed.cwd.clone()).filter(|c| !c.is_empty()),
             model: Some(parsed.model.clone()).filter(|m| !m.is_empty()),
             effort: Some(parsed.effort.clone()).filter(|e| !e.is_empty()),
             status,

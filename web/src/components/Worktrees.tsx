@@ -1,3 +1,4 @@
+import { InlineError, LoadingMessage, Button, IconButton } from './common';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { GitBranch, RefreshCw, Trash2 } from 'lucide-react';
 import { api, ApiError } from '../api';
@@ -104,17 +105,17 @@ export function WorktreeSetup({ cwd, created, onRunning }: {
     <small className="muted wt-path">{created.path}</small>
     {created.copied.length > 0 && <p>{t('worktrees.copied')}: {created.copied.join(', ')}</p>}
     {created.skipped.length > 0 && <ul className="wt-skipped">{created.skipped.map(s => <li key={s.path}>{s.path} — {skipKeys[s.reason] ? t(skipKeys[s.reason]) : s.reason}</li>)}</ul>}
-    {plan.error && <p role="alert" className="inline-error">{plan.error}</p>}
+    {plan.error && <InlineError>{plan.error}</InlineError>}
     {plan.run.length > 0 && <>
       <p>{t('worktrees.setupReview')}</p>
       <pre className="wt-output">{plan.run.join('\n')}</pre>
-      {!job && <button className="btn" disabled={busy} onClick={start}>{t('worktrees.approveRun')}</button>}
+      {!job && <Button disabled={busy} onClick={start}>{t('worktrees.approveRun')}</Button>}
     </>}
     {job && <>
       <p role="status">{t(!job.done ? 'worktrees.setupRunning' : job.ok ? 'worktrees.setupDone' : 'worktrees.setupFailed')}</p>
       <pre className="wt-output" aria-label={t('worktrees.output')}>{job.output || '…'}</pre>
     </>}
-    {error && <p role="alert" className="inline-error">{error}</p>}
+    {error && <InlineError>{error}</InlineError>}
   </section>;
 }
 
@@ -137,7 +138,7 @@ export function WorktreeRows({ listing, sessions, readOnly, days, selected, onSe
           <GitBranch size={15} aria-hidden="true" />
           <strong>{entry.branch ?? entry.head.slice(0, 8) ?? missing}</strong>
           {entry.main && <span className="muted">{t('worktrees.main')}</span>}
-          {!readOnly && !entry.main && !entry.prunable && entry.locked === null && <button type="button" className="icon-btn wt-remove" aria-label={t('worktrees.remove')} title={t('worktrees.remove')} disabled={busy || active} onClick={() => onRemove(entry)}><Trash2 size={15} /></button>}
+          {!readOnly && !entry.main && !entry.prunable && entry.locked === null && <IconButton className="wt-remove" label={t('worktrees.remove')} disabled={busy || active} onClick={() => onRemove(entry)}><Trash2 size={15} /></IconButton>}
         </div>
         <small className="muted wt-path">{entry.path}</small>
         <div className="wt-meta">
@@ -245,7 +246,7 @@ export function WorktreesDialog({ cwd, sessions, onOpen, onClose }: {
   const candidates = listing?.worktrees.filter(e => cleanupCandidate(e, sessionsForWorktree(e, listing.worktrees, sessions), days) && selected.has(e.path)) ?? [];
   return <Dialog title={t('worktrees.title')} onClose={onClose} wide>
     <div className="wt-manager">
-      {!listing && !error && <p role="status">{t('common.loading')}</p>}
+      {!listing && !error && <LoadingMessage />}
       {listing && <>
         <p className="muted wt-path">{listing.root}</p>
         <div className="wt-toolbar">
@@ -259,12 +260,12 @@ export function WorktreesDialog({ cwd, sessions, onOpen, onClose }: {
         {!readOnly && <>
           <div className="wt-toolbar">
             <label className="field grow"><span>{t('library.branch')}</span><input className="input" value={name} placeholder="feature/x" onChange={e => setName(e.target.value)} /></label>
-            <button className="btn btn-primary" disabled={busy || setupRunning || !name.trim()} onClick={create}>{t('worktrees.create')}</button>
+            <Button variant="primary" disabled={busy || setupRunning || !name.trim()} onClick={create}>{t('worktrees.create')}</Button>
           </div>
           <div className="wt-toolbar">
             <label className="field grow"><span>{t('worktrees.cleanupDays')}</span><input className="input" type="number" min={1} max={3650} value={days} onChange={e => { setDays(Math.min(3650, Math.max(1, Number(e.target.value) || 1))); setSelected(new Set()); }} /></label>
-            <button className="btn" disabled={busy || setupRunning || !candidates.length} onClick={() => setConfirm({ paths: candidates.map(e => e.path), force: false, batch: true })}>{t('worktrees.cleanup', { n: candidates.length })}</button>
-            <button className="btn" disabled={busy || setupRunning} onClick={() => setConfirm({ paths: [], force: false, prune: true })}>{t('worktrees.prune')}</button>
+            <Button disabled={busy || setupRunning || !candidates.length} onClick={() => setConfirm({ paths: candidates.map(e => e.path), force: false, batch: true })}>{t('worktrees.cleanup', { n: candidates.length })}</Button>
+            <Button disabled={busy || setupRunning} onClick={() => setConfirm({ paths: [], force: false, prune: true })}>{t('worktrees.prune')}</Button>
           </div>
           <small className="muted">{t('worktrees.cleanupHint')}</small>
         </>}
@@ -275,11 +276,11 @@ export function WorktreesDialog({ cwd, sessions, onOpen, onClose }: {
         <strong>{t(confirm.prune ? 'worktrees.pruneConfirm' : confirm.force ? 'worktrees.forceConfirm' : 'worktrees.removeConfirm', { n: confirm.paths.length })}</strong>
         {confirm.counts && <p>{t('worktrees.changed', { n: confirm.counts.changed })} · {t('worktrees.unpushed', { n: confirm.counts.unpushed })}</p>}
         {confirm.paths.map(path => <small className="wt-path" key={path}>{path}</small>)}
-        <div className="btn-row"><button className="btn btn-danger" disabled={busy} onClick={remove}>{t(confirm.force ? 'worktrees.force' : confirm.prune ? 'worktrees.prune' : 'worktrees.remove')}</button><button className="btn" onClick={() => setConfirm(null)}>{t('common.cancel')}</button></div>
+        <div className="btn-row"><Button variant="danger" disabled={busy} onClick={remove}>{t(confirm.force ? 'worktrees.force' : confirm.prune ? 'worktrees.prune' : 'worktrees.remove')}</Button><Button onClick={() => setConfirm(null)}>{t('common.cancel')}</Button></div>
       </section>}
       {notice && <p role="status">{notice}</p>}
-      {error && <p role="alert" className="inline-error wt-path">{t('common.failed', { msg: error })}</p>}
-      {!listing && error && <button className="btn" onClick={() => void action(() => refresh())}>{t('common.retry')}</button>}
+      {error && <InlineError className="wt-path">{t('common.failed', { msg: error })}</InlineError>}
+      {!listing && error && <Button onClick={() => void action(() => refresh())}>{t('common.retry')}</Button>}
     </div>
   </Dialog>;
 }

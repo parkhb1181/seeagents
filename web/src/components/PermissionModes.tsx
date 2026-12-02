@@ -1,3 +1,4 @@
+import { SegmentedControl } from './common';
 import { useEffect, useRef, useState } from 'react';
 import { Menu } from './Menu';
 import { Check } from 'lucide-react';
@@ -73,25 +74,12 @@ export function PermissionPicker({
         return (
           <div key={axis.id} className="perm-axis">
             {axes.length > 1 && <span className="perm-axis-name">{name}</span>}
-            <div className="perm-seg" role="radiogroup" aria-label={name}>
-              {axis.options.map((o) => {
-                const on = o.id === current;
-                return (
-                  <button
-                    key={o.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={on}
-                    className={`perm-opt perm-${o.level}${on ? ' on' : ''}`}
-                    title={optionTitle(t, provider, o)}
-                    disabled={disabled}
-                    onClick={() => !on && onPick(axis.id, o.id)}
-                  >
-                    {optionLabel(t, provider, o)}
-                  </button>
-                );
-              })}
-            </div>
+            <SegmentedControl group="radiogroup" label={name} value={current} disabled={disabled}
+              onChange={id => onPick(axis.id, id)}
+              options={axis.options.map(o => ({
+                value: o.id, label: optionLabel(t, provider, o),
+                title: optionTitle(t, provider, o), className: `perm-opt perm-${o.level}`,
+              }))} />
             {current === null && (
               <span className="perm-config muted" title={t('perm.fromConfigHint')}>
                 {t('perm.fromConfig')}

@@ -1,3 +1,4 @@
+import { EmptyState } from './common';
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { Command, Search, Settings, PanelLeft, GitCompare, TerminalSquare, Users, ChartColumn, SunMoon, Keyboard } from 'lucide-react';
 import { useT, type TKey, type TParams } from '../i18n';
@@ -144,7 +145,7 @@ export function CommandPalette(props: Props) {
             </li>
           ))}
         </ul>
-        {!visible.length && <p className="muted small" role="status">{t('palette.empty')}</p>}
+        {!visible.length && <EmptyState role="status">{t('palette.empty')}</EmptyState>}
         <p className="muted small palette-hint"><kbd>↑</kbd> <kbd>↓</kbd> · <kbd>Enter</kbd> · <kbd>Esc</kbd></p>
       </div>
     </Dialog>

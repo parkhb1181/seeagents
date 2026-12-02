@@ -1,3 +1,4 @@
+import { InlineError, LoadingMessage, IconButton, Button } from './common';
 import { matchingCheckpoint, type CheckpointListing, type CheckpointPreview, type RewindResult, type RewindTarget } from '../lib/checkpoints';
 import { useEffect, useRef, useState } from 'react';
 import { History } from 'lucide-react';
@@ -8,8 +9,8 @@ import { Dialog } from './ui';
 
 export function RewindAction({ onClick, disabled }: { onClick: () => void; disabled?: boolean }) {
   const { t } = useT();
-  return <button type="button" className="icon-btn icon-sm" disabled={disabled}
-    aria-label={t('rewind.here')} title={t('rewind.here')} onClick={onClick}><History size={14} aria-hidden="true" /></button>;
+  return <IconButton className="icon-sm" disabled={disabled}
+    label={t('rewind.here')} onClick={onClick}><History size={14} aria-hidden="true" /></IconButton>;
 }
 
 export function RewindPreview({ preview }: { preview: CheckpointPreview }) {
@@ -95,15 +96,15 @@ export function RewindDialog({ session, target, messages, onClose, onBranch }: {
   return <Dialog title={t(target?.after ? 'chapter.fork' : target ? 'rewind.here' : 'rewind.undo')} onClose={() => { if (!pending) onClose(); }} wide>
     {result ? <>
       {result.restored && <p role="status">{t('rewind.completed', { written: result.restored.written, removed: result.restored.removed, n: result.restored.undo })}</p>}
-      {result.restored?.failed.map((f, i) => <p className="inline-error" key={i}>{f}</p>)}
-      {result.error && <p role="alert" className="inline-error">{t('rewind.failed')}: {result.error}</p>}
+      {result.restored?.failed.map((f, i) => <InlineError announce={false} key={i}>{f}</InlineError>)}
+      {result.error && <InlineError>{t('rewind.failed')}: {result.error}</InlineError>}
       <div className="dialog-actions">
-        <button className="btn" onClick={onClose}>{t('common.close')}</button>
-        {result.session_id && <button className="btn btn-primary" onClick={() => onBranch(result.session_id!)}>{t('rewind.openBranch')}</button>}
+        <Button onClick={onClose}>{t('common.close')}</Button>
+        {result.session_id && <Button variant="primary" onClick={() => onBranch(result.session_id!)}>{t('rewind.openBranch')}</Button>}
       </div>
     </> : <>
       {target && <p className="rewind-prompt muted">{target.text}</p>}
-      {!listing && !error && <p role="status">{t('common.loading')}</p>}
+      {!listing && !error && <LoadingMessage />}
       {listing && <>
         {!target && undos.length > 0 && <label className="rewind-choice">{t('rewind.savedState')}
           <select value={selected} disabled={pending} onChange={(e) => { setSelected(Number(e.target.value)); setPreview(undefined); }}>
@@ -115,7 +116,7 @@ export function RewindDialog({ session, target, messages, onClose, onBranch }: {
           {cp && <p className="muted small">#{cp.n} · {date(cp.at)}</p>}
           {files && <>
             <p className="muted small">{t('rewind.fileWarning')}</p>
-            {preview ? <RewindPreview preview={preview} /> : !error && <p role="status">{t('common.loading')}</p>}
+            {preview ? <RewindPreview preview={preview} /> : !error && <LoadingMessage />}
           </>}
         </>}
         {target && <>
@@ -128,10 +129,10 @@ export function RewindDialog({ session, target, messages, onClose, onBranch }: {
         </>}
       </>}
       {busy && <p className="muted small">{t('rewind.busy')}</p>}
-      {error && <p className="inline-error" role="alert">{t('rewind.failed')}: {error}</p>}
+      {error && <InlineError>{t('rewind.failed')}: {error}</InlineError>}
       <div className="dialog-actions">
-        <button className="btn" disabled={pending} onClick={onClose}>{t('common.cancel')}</button>
-        <button className="btn btn-primary" disabled={!canConfirm} onClick={confirm}>{pending ? t('common.loading') : t(target?.after ? 'chapter.fork' : 'rewind.confirm')}</button>
+        <Button disabled={pending} onClick={onClose}>{t('common.cancel')}</Button>
+        <Button variant="primary" disabled={!canConfirm} onClick={confirm}>{pending ? t('common.loading') : t(target?.after ? 'chapter.fork' : 'rewind.confirm')}</Button>
       </div>
     </>}
   </Dialog>;

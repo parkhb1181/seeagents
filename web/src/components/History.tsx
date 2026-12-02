@@ -1,3 +1,4 @@
+import { InlineError, EmptyState } from './common';
 import { useEffect, useState } from 'react';
 import { ChevronRight, History as HistoryIcon } from 'lucide-react';
 import { api } from '../api';
@@ -80,8 +81,8 @@ export function PastSessions({
       </h2>
       {show && (
         <>
-          {error && <p className="inline-error small sidebar-empty">{t('sidebar.historyError')}</p>}
-          {!error && items && countKnown && rows.length === 0 && <p className="muted small sidebar-empty">{t('sidebar.historyEmpty')}</p>}
+          {error && <InlineError className="small sidebar-empty" announce={false}>{t('sidebar.historyError')}</InlineError>}
+          {!error && items && countKnown && rows.length === 0 && <EmptyState className="muted small sidebar-empty">{t('sidebar.historyEmpty')}</EmptyState>}
           <ul>
             {rows.map((item) => {
               const key = `${item.provider}:${item.id}`;

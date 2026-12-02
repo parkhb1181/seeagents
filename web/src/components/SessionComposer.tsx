@@ -1,0 +1,809 @@
+import { IconButton, EmptyState } from './common';
+import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { CornerDownLeft, Plus, Square, SquareArrowOutUpRight, X } from 'lucide-react';
+import { api } from '../api';
+import { approvalsFor } from '../lib/approvals';
+import { VoiceInput } from './VoiceInput';
+import { phoneMode } from '../lib/phone';
+import { imageForUpload, imageLines, PHONE_MAX_BYTES } from '../lib/attach';
+import { useT, type TKey } from '../i18n';
+import { sessionKey } from '../lib/status';
+import { useSessionMeta } from '../state/app';
+import { QuotaRing } from './QuotaRing';
+import { ContextRing, fmtTokens } from './ContextRing';
+import { fromSlug, ModelCard } from './ModelCard';
+import { PermissionBar } from './PermissionModes';
+import type { BoardSession, PaneRef, ShellResp, SlashCommand } from '../types';
+import { Menu, type MenuItem } from './Menu';
+import type { LiveSnapshot } from '../lib/live';
+import { jsonEqual, useLiveSelect, type LiveStore } from '../lib/useLive';
+import { autosizeStep } from '../lib/autosize';
+import { RichText, StatusDot } from './ui';
+import { copyText, recallStep, resumeCommand } from '../lib/actions';
+import { canStopTurn, deliveredTo } from '../lib/pane';
+import { PaneAsks } from './Approvals';
+import type { PaneAccount } from './Pane';
+import { useModelCatalog } from './useModelCatalog';
+import { useFocusWindow, type Notice } from './useFocusWindow';
+
+/** Text handed to the composer from elsewhere in the pane; `seq` changes each time. */
+export interface ComposerInsert {
+  text: string;
+  seq: number;
+  /** append (default): add below the draft · replace: put in place of it · send: send it now. */
+  mode?: 'append' | 'replace' | 'send';
+}
+
+/** Messages shown in the transcript from the moment Enter is pressed. */
+export interface Outbox {
+  /** Show `text` as being sent; returns its id. */
+  add: (text: string) => number;
+  /** It went through, to session `key` (a new branch has its own). */
+  sent: (id: number, key: string) => void;
+  discard: (id: number) => void;
+  /** It did not: keep it on screen, marked, with `retry` behind the Retry button. */
+  failed: (id: number, msg: string, retry: () => void) => void;
+}
+
+function writerLabelKey(app: string | null | undefined): TKey | null {
+  if (!app) return 'composer.appOther';
+  if (/term|cli|shell|console/i.test(app)) return 'composer.appTerminal';
+  if (/desktop|app/i.test(app)) return 'composer.appDesktop';
+  return null;
+}
+
+/** One `!command` run, kept above the composer and sent along with the next message. */
+interface ShellRun {
+  id: number;
+  command: string;
+  result: ShellResp | null;
+  error: string | null;
+}
+
+/** The shell runs, written the way Claude Code adds `!` commands to a conversation. */
+function shellContext(runs: ShellRun[]): string {
+  return runs
+    .filter((r) => r.result)
+    .map((r) => {
+      const res = r.result as ShellResp;
+      const parts = [`<bash-input>${r.command}</bash-input>`];
+      if (res.stdout.trim()) parts.push(`<bash-stdout>${res.stdout.trimEnd()}</bash-stdout>`);
+      if (res.stderr.trim()) parts.push(`<bash-stderr>${res.stderr.trimEnd()}</bash-stderr>`);
+      if (res.exit_code !== 0) parts.push(`(exit code ${res.exit_code ?? 'none'})`);
+      return parts.join('\n');
+    })
+    .join('\n\n');
+}
+
+let shellSeq = 0;
+
+interface DraftImage {
+  id: number;
+  path: string;
+  preview: string;
+}
+
+function recentPrompts(history: string[], local: string[]) {
+  const recent = new Set<string>();
+  for (const list of [local, history]) {
+    for (let i = list.length - 1; i >= 0 && recent.size < 50; i--) {
+      const prompt = list[i].trim();
+      if (prompt) recent.add(prompt);
+    }
+  }
+  return Array.from(recent).reverse();
+}
+
+const selApprovals = (s: LiveSnapshot | null) => s?.approvals;
+const selCompacting = (s: LiveSnapshot | null) => Boolean(s?.compacting);
+const selCompacted = (s: LiveSnapshot | null) => s?.compacted ?? null;
+export const selRunning = (s: LiveSnapshot | null) => Boolean(s?.running);
+
+/** Whether the browser sizes text areas to their content itself (no measuring per keystroke). */
+const FIELD_SIZING = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
+/** Tallest the message box grows before it scrolls. */
+const COMPOSER_MAX = 132;
+
+export const SessionComposer = memo(function SessionComposer({
+  session,
+  account,
+  activeRun,
+  title,
+  outbox,
+  onSwitch,
+  insert,
+  getHistory,
+  feed,
+  refreshBoard,
+}: {
+  session: BoardSession;
+  account: PaneAccount | null;
+  activeRun: boolean;
+  title: string;
+  outbox: Outbox;
+  /** Show another session in this pane (a conversation brought over as a new branch). */
+  onSwitch: (ref: PaneRef) => void;
+  /** Text handed in from elsewhere in the pane (review notes, edit, send again). */
+  insert?: ComposerInsert | null;
+  /** The session's prompts so far, oldest first (↑ recalls them); read on key press only. */
+  getHistory: () => string[];
+  /** The owned session's live feed: approvals and questions answered right here, summary state. */
+  feed: LiveStore;
+  refreshBoard: () => void;
+}) {
+  const { t } = useT();
+  const approvals = useLiveSelect(feed, selApprovals, jsonEqual);
+  const asks = useMemo(() => approvalsFor(approvals, session.provider, session.id), [approvals, session.provider, session.id]);
+  const compacting = useLiveSelect(feed, selCompacting);
+  const compacted = useLiveSelect(feed, selCompacted, jsonEqual);
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const sendLock = useRef(false);
+  const stopLock = useRef(false);
+  const compactLock = useRef(false);
+  const [stopping, setStopping] = useState(false);
+  const [requestCompact, setRequestCompact] = useState(false);
+  const [notice, setNotice] = useState<Notice>(null);
+  const [runs, setRuns] = useState<ShellRun[]>([]);
+  const imageSlots = useRef<DraftImage[]>([]);
+  const imageSeq = useRef(0);
+  const [images, showImages] = useState<DraftImage[]>([]);
+  const setImages = (update: (list: DraftImage[]) => DraftImage[]) => {
+    imageSlots.current = update(imageSlots.current);
+    showImages(imageSlots.current);
+  };
+  const [forkNext, setForkNext] = useState(false);
+  const [newNext, setNewNext] = useState(false);
+  const attaching = images.filter(image => !image.path).length;
+  const [plusOpen, setPlusOpen] = useState(false);
+  const [dropping, setDropping] = useState(false);
+  const sentHere = useRef<string[]>([]);
+  const recall = useRef(-1);
+  useEffect(() => {
+    if (!insert) return;
+    recall.current = -1;
+    if (insert.mode === 'send') {
+      if (sendLock.current || busy || locked) {
+        setNotice({ tone: 'ok', text: t('composer.resendDraft') });
+      } else send(insert.text);
+    }
+    else if (insert.mode === 'replace') setText(insert.text);
+    else setText((cur) => (cur.trim() ? `${cur.trimEnd()}\n\n${insert.text}` : insert.text));
+    input.current?.focus();
+    // `input` is a ref; only a new insert should run this.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [insert?.seq]);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [cardOpen, setCardOpen] = useState(0);
+  const [commands, setCommands] = useState<SlashCommand[] | null>(null);
+  const [slashAt, setSlashAt] = useState(0);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const key = sessionKey(session);
+  const goWindow = useFocusWindow(session, setNotice);
+  const models = useModelCatalog('shared');
+  const { meta, update } = useSessionMeta();
+  const m = meta[key] ?? {};
+
+  const managed = Boolean(session.managed) || activeRun;
+  const liveRunning = useLiveSelect(feed, selRunning);
+  const running = canStopTurn(managed, session.status, liveRunning);
+  const needs = session.status === 'needs';
+  // Another program has the session open: messages go to it (Codex queue, or pasted
+  // into the Claude window) unless the user chose to branch off here.
+  const external = session.writer === 'alive' && !managed;
+  // Open in another app: by default the message brings the conversation over to
+  // SeeAgents as a branch (no window comes forward); pasting into that app's window
+  // is the opt-in alternative. Codex threads take a queued message directly.
+  const [toApp, setToApp] = useState(false);
+  const takeOver = external && session.provider === 'claude' && !toApp;
+  const live = external && !takeOver;
+  // Only a permission prompt blocks typing: it can only be answered in its own window.
+  const locked = needs;
+  const appKey = writerLabelKey(session.writer_app);
+  const app = appKey ? t(appKey) : (session.writer_app as string);
+
+  // A phone cannot run shell commands on the computer (not in its allow-list).
+  const onPhone = phoneMode();
+  const bash = !onPhone && text.startsWith('!');
+  const slashQuery = !bash && /^\/\S*$/.test(text) ? text.slice(1).toLowerCase() : null;
+
+  // Models and efforts this agent offers; the chosen one, else what the session last used.
+  const list = (models ? models[session.provider] : null) ?? null;
+  // Antigravity names the model and its level in one slug (`gemini-4-neon-high`).
+  const fromSession = list && session.provider === 'antigravity' ? fromSlug(list, session.model) : null;
+  const model = m.model || fromSession?.model || session.model || list?.default_model || '';
+  const effort = m.effort || fromSession?.effort || session.effort || list?.default_effort || '';
+
+  // Grow with the text. Where CSS `field-sizing` works the browser does it; else
+  // measure only when the line count changes (see `autosizeStep`).
+  const sized = useRef({ lines: 1, len: 0 });
+  useEffect(() => {
+    if (FIELD_SIZING) return;
+    const el = input.current;
+    if (!el) return;
+    const step = autosizeStep(sized.current, text);
+    sized.current = { lines: step.lines, len: step.len };
+    if (step.action === 'full') {
+      el.style.height = 'auto';
+      el.style.height = `${Math.min(el.scrollHeight, COMPOSER_MAX)}px`;
+    } else if (step.action === 'grow') {
+      const h = el.scrollHeight;
+      if (h > el.clientHeight && el.clientHeight < COMPOSER_MAX) el.style.height = `${Math.min(h, COMPOSER_MAX)}px`;
+    }
+  }, [text]);
+
+  // Refresh when opening the picker: an ACP session may advertise commands later.
+  const wantCommands = slashQuery !== null;
+  useEffect(() => {
+    setCommands(null);
+    if (!wantCommands) return;
+    let active = true;
+    api.getCommands(session.provider, session.cwd, session.id).then(
+      (list) => { if (active) setCommands(list); },
+      () => { if (active) setCommands([]); },
+    );
+    return () => { active = false; };
+  }, [wantCommands, session.provider, session.cwd, session.id]);
+  const appNames = ['model', 'effort', 'new', 'stop'];
+  if (session.provider === 'claude') appNames.push('fork');
+  const localCommands: SlashCommand[] = appNames.map(name => ({ name, kind: 'app', scope: 'app', description: '', insert: '' }));
+  const shown =
+    slashQuery === null
+      ? []
+      : [...localCommands, ...(commands ?? []).filter(c => c.kind !== 'app' || !appNames.includes(c.name))]
+          .filter((c) => c.name.toLowerCase().includes(slashQuery))
+          .slice(0, 50);
+  useEffect(() => setSlashAt(0), [slashQuery]);
+
+  const fail = (e: unknown) =>
+    setNotice({ tone: 'error', text: t('composer.sendError', { msg: e instanceof Error ? e.message : String(e) }) });
+
+  const menuDraft = useRef<{ text: string; start: number; end: number } | null>(null);
+  const finishMenu = (replacement?: string) => {
+    const draft = menuDraft.current;
+    menuDraft.current = null;
+    if (!draft) {
+      setText(replacement ?? '');
+      return;
+    }
+    const value = replacement ?? draft.text.slice(draft.start, draft.end);
+    setText(draft.text.slice(0, draft.start) + value + draft.text.slice(draft.end));
+    requestAnimationFrame(() => {
+      const start = replacement === undefined ? draft.start : draft.start + value.length;
+      input.current?.focus();
+      input.current?.setSelectionRange(start, draft.start + value.length);
+    });
+  };
+  const runShell = (command: string) => {
+    const id = ++shellSeq;
+    setRuns((r) => [...r, { id, command, result: null, error: null }]);
+    finishMenu();
+    api.runShell(session.cwd, command).then(
+      (result) => setRuns((r) => r.map((x) => (x.id === id ? { ...x, result } : x))),
+      (e: unknown) => setRuns((r) => r.map((x) => (x.id === id ? { ...x, error: e instanceof Error ? e.message : String(e) } : x))),
+    );
+  };
+
+  /** What goes to the agent: shell output first (if any), the typed text, then images. */
+  const withContext = (prompt: string) => {
+    const ctx = shellContext(runs);
+    const withShell = ctx ? `${ctx}\n\n${prompt}` : prompt;
+    const pics = imageLines(images.map((i) => i.path));
+    return pics ? `${withShell}\n\n${pics}`.trim() : withShell;
+  };
+  const addImages = (files: Iterable<File>) => {
+    if (locked) return;
+    const candidates = Array.from(files).filter(file => file.type.startsWith('image/'));
+    const accepted = candidates.slice(0, 6 - imageSlots.current.length);
+    if (accepted.length < candidates.length) {
+      setNotice({ tone: 'error', text: t('composer.imagesSkipped', { n: candidates.length - accepted.length }) });
+    }
+    for (const file of accepted) {
+      const id = ++imageSeq.current;
+      setImages(list => [...list, { id, path: '', preview: '' }]);
+      imageForUpload(file, onPhone ? PHONE_MAX_BYTES : 8 * 1024 * 1024)
+        // Reading or shrinking it here failed: say so in words, not the browser's.
+        .catch(() => Promise.reject(new Error(t('composer.imageUnreadable'))))
+        .then((data) => api.attachImage(data).then((r) => ({ data, path: r.path })))
+        .then(
+          ({ data, path }) => setImages(list => list.map(image => image.id === id ? { id, path, preview: data } : image)),
+          (e: unknown) => {
+            setImages(list => list.filter(image => image.id !== id));
+            setNotice({ tone: 'error', text: t('composer.attachFailed', { msg: e instanceof Error ? e.message : String(e) }) });
+          },
+        );
+    }
+  };
+  const choice = { model: m.model || undefined, effort: m.effort || undefined, fast: m.fast || undefined };
+  const shellBusy = runs.some((r) => !r.result && r.error === null);
+
+  const send = (override?: string) => {
+    const raw = (override ?? text).trim();
+    if ((!raw && (override !== undefined || images.length === 0)) || busy || sendLock.current || locked || (override === undefined && attaching > 0)) return;
+    if (override === undefined && bash) {
+      const command = raw.slice(1).trim();
+      if (command) runShell(command);
+      return;
+    }
+    if (override === undefined && shellBusy) return;
+    if (newNext && override === undefined) {
+      startNew();
+      return;
+    }
+    const payload = {
+      provider: session.provider,
+      session_id: session.id,
+      cwd: session.cwd,
+      prompt: override === undefined ? withContext(raw) : raw,
+      ...choice,
+      ...((override === undefined && forkNext) || takeOver ? { fork: true } : live ? { route: 'live' as const } : {}),
+    };
+    // On screen at once; the composer is free for the next message.
+    const pendingId = outbox.add(raw || payload.prompt);
+    if (raw) sentHere.current = [...sentHere.current, raw].slice(-50);
+    recall.current = -1;
+    // Antigravity can hand the prompt to the clipboard. Keep the original draft
+    // until the server confirms delivery, including any attached images.
+    const mayNeedPaste = session.provider === 'antigravity';
+    const submittedMenu = menuDraft.current;
+    const clearSubmitted = () => {
+      if (override !== undefined) return;
+      if (submittedMenu && menuDraft.current === submittedMenu) finishMenu();
+      else setText((current) => current === text ? '' : current);
+      setRuns((current) => current.filter((run) => !runs.includes(run)));
+      setImages((current) => current.filter((image) => !images.includes(image)));
+    };
+    const restoreSubmitted = () => {
+      setText((current) => current || text);
+      setRuns((current) => (current.length ? current : runs));
+      setImages((current) => (current.length ? current : images));
+    };
+    if (!mayNeedPaste) clearSubmitted();
+    if (override === undefined) setForkNext(false);
+    setNotice(null);
+    const deliver = (): void => {
+      if (sendLock.current) {
+        outbox.failed(pendingId, t('composer.resendDraft'), deliver);
+        return;
+      }
+      sendLock.current = true;
+      setBusy(true);
+      api
+        .sendPrompt(payload)
+        .then((r) => {
+          if (!r.ok) throw new Error(r.hint || t('composer.focusFail'));
+          const target = deliveredTo(session, r);
+          if (!target) {
+            outbox.discard(pendingId);
+            // Any agent can end up handed to its app (no CLI found): give the cleared draft back.
+            if (override === undefined && !mayNeedPaste) restoreSubmitted();
+            setNotice({ tone: 'ok', text: t('composer.manualPaste') });
+            return;
+          }
+          if (mayNeedPaste) clearSubmitted();
+          if (target.id !== session.id) {
+            // Brought over as a new branch: follow it in this pane.
+            onSwitch(target);
+          }
+          outbox.sent(pendingId, sessionKey(target));
+          const done =
+            r.session_id && r.session_id !== session.id
+              ? t('composer.broughtOver')
+              : r.mode === 'live_queued'
+              ? t('composer.liveQueued')
+              : r.mode === 'live_pasted'
+                ? t('composer.livePasted', { app })
+                : r.mode === 'native_cli_queued'
+                  ? t('composer.queued')
+                  : null;
+          // The message in the transcript says it was sent; only other routes get a note.
+          if (done) setNotice({ tone: 'ok', text: done });
+        })
+        .catch((e: unknown) => {
+          fail(e);
+          // The failed message (with Retry) holds it now, as for the other agents.
+          if (mayNeedPaste) clearSubmitted();
+          outbox.failed(pendingId, e instanceof Error ? e.message : String(e), deliver);
+        })
+        .finally(() => { sendLock.current = false; setBusy(false); });
+    };
+    deliver();
+  };
+
+  const startNew = () => {
+    const prompt = text.trim();
+    if ((!prompt && images.length === 0) || bash) {
+      setForkNext(false);
+      setNewNext(true);
+      setNotice({ tone: 'ok', text: t('composer.newHint') });
+      input.current?.focus();
+      return;
+    }
+    if (busy || sendLock.current || shellBusy || attaching > 0) return;
+    sendLock.current = true;
+    setBusy(true);
+    api
+      .newSession({ provider: session.provider, cwd: session.cwd, prompt: withContext(prompt), ...choice })
+      .then((r) => {
+        setText((current) => current === text ? '' : current);
+        setRuns((current) => current.filter((run) => !runs.includes(run)));
+        setImages((current) => current.filter((image) => !images.includes(image)));
+        setNewNext(false);
+        // Known at once (Claude): show the new conversation here.
+        if (r.session_id) onSwitch({ provider: session.provider, id: r.session_id });
+        else setNotice({ tone: 'ok', text: t('composer.newStarted') });
+        refreshBoard();
+      }, fail)
+      .finally(() => { sendLock.current = false; setBusy(false); });
+  };
+
+  const stop = () => {
+    if (stopLock.current) return;
+    stopLock.current = true;
+    setStopping(true);
+    api.stopRun(session.provider, session.id).then(
+      (r) => setNotice(r.ok ? { tone: 'ok', text: r.stopped ? t('composer.stopped') : t('composer.notRunning') } : { tone: 'error', text: t('composer.stopFailed') }),
+      fail,
+    ).finally(() => { stopLock.current = false; setStopping(false); refreshBoard(); });
+  };
+
+  const pick = (c: SlashCommand) => {
+    if (c.kind === 'app') {
+      finishMenu();
+      if (c.name === 'model' || c.name === 'effort') setCardOpen((n) => n + 1);
+      else if (c.name === 'new') {
+        setNewNext(true);
+        setForkNext(false);
+        setNotice({ tone: 'ok', text: t('composer.newHint') });
+        input.current?.focus();
+      }
+      else if (c.name === 'stop') stop();
+      else if (c.name === 'fork') {
+        setNewNext(false);
+        setForkNext(true);
+        input.current?.focus();
+      }
+      return;
+    }
+    finishMenu(c.insert);
+    input.current?.focus();
+  };
+
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Escape' && (menuDraft.current || slashQuery !== null)) {
+      e.preventDefault();
+      finishMenu();
+      return;
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && slashQuery !== null && !commands && !appNames.includes(slashQuery)) {
+      e.preventDefault();
+      return;
+    }
+    if (shown.length > 0) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const step = e.key === 'ArrowDown' ? 1 : -1;
+        setSlashAt((i) => (i + step + shown.length) % shown.length);
+        return;
+      }
+      if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.nativeEvent.isComposing) {
+        e.preventDefault();
+        pick(shown[Math.min(slashAt, shown.length - 1)]);
+        return;
+      }
+    }
+    // ↑ in an empty composer (or while stepping) brings back earlier prompts; ↓ goes forward.
+    if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
+      if (recall.current < 0 && (text || e.key === 'ArrowDown')) return;
+      const list = recentPrompts(getHistory(), sentHere.current);
+      const stepping = recall.current >= 0 && text === list[recall.current];
+      if ((e.key === 'ArrowUp' && (text === '' || stepping)) || (e.key === 'ArrowDown' && stepping)) {
+        const next = recallStep(list, stepping ? recall.current : -1, e.key === 'ArrowUp' ? 'back' : 'forward');
+        if (next.at >= 0 || stepping) {
+          e.preventDefault();
+          recall.current = next.at;
+          setText(next.text);
+        }
+        return;
+      }
+    }
+    // Esc with nothing typed stops a turn this app runs (as in Orca and the Claude app).
+    if (e.key === 'Escape' && canStop && !text) {
+      e.preventDefault();
+      stop();
+      return;
+    }
+    if (bash && e.key === 'Backspace' && text === '!') {
+      e.preventDefault();
+      finishMenu();
+      return;
+    }
+    // Never send while an IME composition (Korean/Japanese/Chinese) is in progress.
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      send();
+    }
+  };
+
+  const canStop = running || (managed && needs);
+  const prefill = (prefix: string) => {
+    menuDraft.current ??= { text, start: input.current?.selectionStart ?? text.length, end: input.current?.selectionEnd ?? text.length };
+    setText(prefix);
+    requestAnimationFrame(() => {
+      const el = input.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+  };
+  const resume = resumeCommand(session.provider, session.id);
+  const canCompact = !onPhone && managed && session.provider !== 'antigravity';
+  const compactNow = () => {
+    if (compactLock.current || compacting || running || needs) return;
+    compactLock.current = true;
+    setRequestCompact(true);
+    setNotice(null);
+    api.compactSession(session.provider, session.id).then(
+      () => setNotice({ tone: 'ok', text: t('ctx.started') }),
+      (e: unknown) => {
+        const msg = e instanceof Error ? e.message : String(e);
+        setNotice({ tone: 'error', text: msg === 'not_compacted' ? t('ctx.notCompacted') : msg });
+      },
+    ).finally(() => { compactLock.current = false; setRequestCompact(false); });
+  };
+  const plusItems: MenuItem[] = [
+    { key: 'attach', label: t('composer.attach'), shortcut: 'i', disabled: locked || images.length >= 6, onSelect: () => fileInput.current?.click() },
+    { key: 'slash', label: t('composer.plusCommands'), shortcut: '/', disabled: locked, onSelect: () => prefill('/') },
+    ...(onPhone ? [] : [{ key: 'bash', label: t('composer.plusShell'), shortcut: '!', disabled: locked, onSelect: () => prefill('!') }]),
+    ...(list ? [{ key: 'model', label: t('composer.plusModel'), shortcut: 'm', onSelect: () => setCardOpen((n) => n + 1) }] : []),
+    ...(session.provider === 'claude'
+      ? [{ key: 'fork', label: forkNext ? t('composer.forkOff') : t('composer.plusFork'), shortcut: 'b', disabled: locked, onSelect: () => { setNewNext(false); setForkNext((v) => !v); input.current?.focus(); } }]
+      : []),
+    ...(canCompact
+      ? [{ key: 'compact', label: t('ctx.compactNow'), shortcut: 'c', disabled: compacting || requestCompact || running || needs, onSelect: compactNow }]
+      : []),
+    { key: 'new', separator: true, label: t('composer.new'), shortcut: 'n', disabled: busy || shellBusy || attaching > 0, onSelect: startNew },
+    ...(resume && !onPhone
+      ? [{ key: 'resume', label: <span className="menu-text">{t('act.copyResume')}</span>, onSelect: () => void copyText(resume).then(() => setNotice({ tone: 'ok', text: t('act.copiedResume') }), () => setNotice({ tone: 'error', text: t('act.copyFailed') })) }]
+      : []),
+  ];
+
+  const scopeLabel = (c: SlashCommand) =>
+    c.scope === 'session' ? t('composer.scopeSession') : c.scope === 'project' ? t('composer.scopeProject') : c.scope === 'user' ? t('composer.scopeUser') : t('composer.scopeApp');
+  return (
+    <div className="composer">
+      {external && session.provider === 'claude' && !needs && (
+        <p className="takeover-note">
+          {toApp ? t('composer.toAppNote', { app }) : t('composer.takeoverNote', { app })}{' '}
+          <button type="button" className="link-btn" onClick={() => setToApp((v) => !v)}>
+            {toApp ? t('composer.takeoverBack') : t('composer.sendToApp', { app })}
+          </button>
+        </p>
+      )}
+      {asks.length > 0 && <PaneAsks asks={asks} onFailure={() => setNotice({ tone: 'error', text: t('approvals.failed') })} />}
+      {needs && asks.length === 0 && (
+        <div className="needs-card" role="group" aria-label={t('composer.needsTitle')}>
+          <span className="needs-title">
+            <StatusDot status="needs" /> {t('composer.needsTitle')}
+          </span>
+          {session.doing && (
+            <code className="needs-ask">
+              <RichText text={session.doing} />
+            </code>
+          )}
+          <div className="needs-foot">
+            <span>{session.managed ? t('composer.needsOwnedHelp') : t('composer.needsHelp')}</span>
+            {!onPhone && !session.managed && (
+              <IconButton className="icon-act" label={t('composer.goWindow')} onClick={goWindow}>
+                <SquareArrowOutUpRight size={18} aria-hidden="true" />
+              </IconButton>
+            )}
+          </div>
+        </div>
+      )}
+      {runs.length > 0 && (
+        <div className="shell-runs" aria-label={t('composer.shellAttached')}>
+          {runs.map((r) => (
+            <div key={r.id} className="shell-run">
+              <div className="shell-run-head">
+                <code>$ {r.command}</code>
+                <span className="muted small">
+                  {r.error
+                    ? r.error
+                    : !r.result
+                      ? t('composer.shellRunning')
+                      : r.result.timed_out
+                        ? t('composer.shellTimeout')
+                        : r.result.exit_code !== 0
+                          ? t('composer.shellExit', { code: r.result.exit_code ?? '?' })
+                          : ''}
+                </span>
+                <IconButton
+                  label={t('composer.shellDiscard')}
+                  onClick={() => setRuns((x) => x.filter((y) => y.id !== r.id))}
+                >
+                  <X size={14} aria-hidden="true" />
+                </IconButton>
+              </div>
+              {r.result && (r.result.stdout || r.result.stderr) && (
+                <pre className="shell-out">
+                  {r.result.stdout}
+                  {r.result.stderr && <span className="shell-err">{r.result.stderr}</span>}
+                </pre>
+              )}
+            </div>
+          ))}
+          <p className="muted small">{t('composer.shellAttached')}</p>
+        </div>
+      )}
+      {(images.length > 0 || attaching > 0) && (
+        <ul className="attach-strip" aria-label={t('composer.attach')}>
+          {images.map((img) => !img.path ? <li key={img.id} className="attach-pending" aria-busy="true" /> : (
+            <li key={img.id}>
+              <img src={img.preview} alt={t('composer.imageAlt')} />
+              <button
+                type="button"
+                className="attach-remove"
+                aria-label={t('composer.removeImage')}
+                title={t('composer.removeImage')}
+                onClick={() => setImages((l) => l.filter((x) => x.id !== img.id))}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div
+        className={`composer-box${locked ? ' locked' : ''}${bash ? ' bash' : ''}${dropping ? ' dropping' : ''}`}
+        onDragOver={(e) => {
+          if (locked || !Array.from(e.dataTransfer.types).includes('Files')) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'copy';
+          if (!dropping) setDropping(true);
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropping(false);
+        }}
+        onDrop={(e) => {
+          setDropping(false);
+          const files = Array.from(e.dataTransfer.files).filter((f) => f.type.startsWith('image/'));
+          if (files.length === 0) return;
+          e.preventDefault();
+          addImages(files);
+        }}
+      >
+        {shown.length > 0 && (
+          <ul className="slash-list" role="listbox" aria-label="/">
+            {shown.map((c, i) => (
+              <li key={`${c.kind}:${c.name}`} role="option" aria-selected={i === slashAt}>
+                <button
+                  type="button"
+                  className={i === slashAt ? 'active' : undefined}
+                  onMouseEnter={() => setSlashAt(i)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => pick(c)}
+                >
+                  <span className="slash-name">{c.name}</span>
+                  <span className="slash-desc">
+                    {c.kind === 'app' ? t(`composer.slashApp.${c.name}` as TKey) : c.description}
+                  </span>
+                  <span className="slash-scope">{scopeLabel(c)}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {slashQuery !== null && commands && shown.length === 0 && <EmptyState className="slash-empty muted small">{t('composer.slashEmpty')}</EmptyState>}
+        <div className="plus-wrap">
+          <IconButton
+            label={t('composer.plus')}
+            aria-haspopup="menu"
+            aria-expanded={plusOpen}
+            onClick={() => setPlusOpen((v) => !v)}
+          >
+            <Plus size={16} aria-hidden="true" />
+          </IconButton>
+          {plusOpen && <Menu label={t('composer.plus')} up items={plusItems} onClose={() => setPlusOpen(false)} />}
+        </div>
+        <textarea
+          ref={input}
+          rows={1}
+          value={bash ? text.slice(1) : text}
+          disabled={locked}
+          aria-label={t('composer.label', { title })}
+          placeholder={
+            bash ? t('composer.phBash') : locked ? t('composer.phLocked') : session.status === 'running' ? t('composer.phQueue') : t('composer.phIdle')
+          }
+          onChange={(e) => { recall.current = -1; setText(bash ? `!${e.target.value}` : e.target.value); }}
+          onKeyDown={onKeyDown}
+          onPaste={(e) => {
+            const files = Array.from(e.clipboardData.files).filter((f) => f.type.startsWith('image/'));
+            if (files.length > 0) {
+              e.preventDefault();
+              addImages(files);
+            }
+          }}
+        />
+        <input
+          ref={fileInput}
+          type="file"
+          accept="image/*"
+          multiple
+          hidden
+          onChange={(e) => {
+            if (e.target.files) addImages(Array.from(e.target.files));
+            e.target.value = '';
+          }}
+        />
+        {bash && <span className="bash-badge">bash</span>}
+        {newNext && !bash && (
+          <button type="button" className="bash-badge fork-badge" onClick={() => { setNewNext(false); setNotice(null); }}>
+            {t('composer.new')} ×
+          </button>
+        )}
+        {forkNext && !newNext && !bash && (
+          <button type="button" className="bash-badge fork-badge" title={t('composer.forkOff')} onClick={() => setForkNext(false)}>
+            {t('composer.fork')} ×
+          </button>
+        )}
+        {/* Working and nothing typed: the send spot stops the turn (as in the Claude app).
+            Once there is text, it sends again, and the message waits its turn. */}
+        {canStop && (text.trim() || images.length > 0) && <IconButton className="icon-act btn-stop" label={t('composer.stop')} disabled={stopping} onClick={stop}><Square size={14} fill="currentColor" aria-hidden="true" /></IconButton>}
+        {canStop && !text.trim() && images.length === 0 ? (
+          <IconButton className="icon-act btn-send btn-stop" label={t('composer.stop')} disabled={stopping} onClick={stop}>
+            <Square size={14} fill="currentColor" aria-hidden="true" />
+          </IconButton>
+        ) : (
+          <IconButton
+            className="icon-act btn-send"
+            label={session.status === 'running' ? t('composer.queueSend') : t('composer.send')}
+            disabled={locked || busy || attaching > 0 || (shellBusy && !bash) || ((!text.trim() || text.trim() === '!') && images.length === 0)}
+            onClick={() => send()}
+          >
+            <CornerDownLeft size={18} aria-hidden="true" />
+          </IconButton>
+        )}
+        {!bash && <VoiceInput key={key} disabled={locked || busy} onText={(words) => setText((cur) => cur.trim() ? `${cur.trimEnd()} ${words}` : words)} />}
+      </div>
+      <div className="composer-foot">
+        {account && <QuotaRing account={account} />}
+        {list && (
+          <ModelCard
+            list={list}
+            current={{ model, effort, fast: m.fast ?? '' }}
+            chosen={{ model: m.model ?? '', effort: m.effort ?? '', fast: m.fast ?? '' }}
+            onChange={(next) => update(key, next)}
+            onReset={() => update(key, { model: '', effort: '', fast: '' })}
+            openSignal={cardOpen}
+          />
+        )}
+        {!live && <PermissionBar provider={session.provider} sessionId={session.id} />}
+        {session.context && session.context.window > 0 && (
+          <ContextRing
+            used={session.context.used}
+            window={session.context.window}
+            compacting={compacting || requestCompact}
+            disabled={running || needs}
+            onCompact={canCompact ? compactNow : undefined}
+          />
+        )}
+      </div>
+      {(compacting || (compacted && compacted.at > 0)) && (
+        <p className="compact-note muted small" role="status">
+          {compacting
+            ? t('ctx.compacting')
+            : t(compacted?.auto ? 'ctx.doneAuto' : 'ctx.done', {
+                sizes:
+                  compacted?.before && compacted.after
+                    ? ` · ${fmtTokens(compacted.before)} → ${fmtTokens(compacted.after)}`
+                    : '',
+              })}
+        </p>
+      )}
+      <p className={`composer-notice${notice?.tone === 'error' ? ' inline-error' : ''}`} role="status" aria-live="polite">
+        {notice?.text}
+      </p>
+    </div>
+  );
+});

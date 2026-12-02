@@ -5,13 +5,13 @@ import { ArrowDown, Bookmark, GitFork, X, ChevronDown, ChevronRight, ExternalLin
 import { phoneMode } from '../lib/phone';
 import { api, ApiError, forgetRemembered } from '../api';
 import { useT } from '../i18n';
-import { buildBlocksIncremental, earlierCursor, fillEventGap, firstLine, mergeEvents, sameBlock, type Block, type CommandItem } from '../lib/blocks';
-import { caughtUp, sinceIndex, extendStable, type LiveSnapshot, type Pending } from '../lib/live';
+import { buildBlocksIncremental, earlierCursor, fillEventGap, firstLine, mergeEvents, sameBlock, streamBlocks, type StreamBlocks, type Block, type CommandItem } from '../lib/blocks';
+import { caughtUp, sinceIndex, type LiveSnapshot, type Pending } from '../lib/live';
 import { useLiveReply, useLiveSelect, useTypewriter, type LiveReply, type LiveStore } from '../lib/useLive';
 import { findLinks } from '../lib/links';
 import { eventsInterval, usePoll } from '../lib/poll';
 import type { ChatEvent, PaneRef } from '../types';
-import { dateFormat, fmtTime } from '../lib/format';
+import { dateFormat } from '../lib/format';
 import { Lru, structuralShare } from '../lib/share';
 import { useClock, useSettings } from '../state/app';
 import { CopyButton, RichText, Skeleton } from './ui';
@@ -292,13 +292,14 @@ const FULL_DATE: Intl.DateTimeFormatOptions = { year: 'numeric', month: 'numeric
 function MsgActions({ text, at, children, end }: { text: string; at?: string; children?: ReactNode; end?: boolean }) {
   const { t, lang } = useT();
   const clock = useClock();
+  const time = at ? Date.parse(at) : NaN;
   return (
     <div className={`tx-acts${end ? ' tx-acts-end' : ''}`}>
       <CopyButton text={text} label={t('act.copyMessage')} />
       {children}
-      {at && (
-        <time className="tx-time" dateTime={at} title={dateFormat(lang, FULL_DATE).format(new Date(at))}>
-          {fmtTime(at, lang, clock)}
+      {Number.isFinite(time) && (
+        <time className="tx-time" dateTime={at} title={dateFormat(lang, FULL_DATE).format(time)}>
+          {dateFormat(lang, { hour: 'numeric', minute: '2-digit', hour12: clock === '12h' }).format(time)}
         </time>
       )}
     </div>
@@ -482,12 +483,14 @@ function PlainTail({ text }: { text: string }) {
 function LiveReplyView({ reply }: { reply: LiveReply }) {
   const { t } = useT();
   const shown = useTypewriter(reply.text, reply.finished, reply.segment);
-  const split = useRef({ text: '', done: [] as string[], tail: '' });
-  const { done, tail } = useMemo(() => {
-    const next = extendStable(split.current, shown);
+  const split = useRef<StreamBlocks>(undefined);
+  const visible = Math.min(shown.length, reply.text.length);
+  const { done, chunkStart } = useMemo(() => {
+    const next = streamBlocks(reply.text, split.current, visible);
     split.current = next;
     return next;
-  }, [shown]);
+  }, [reply.text, visible]);
+  const tail = reply.text.slice(chunkStart, visible);
   const typing = !reply.finished || shown.length < reply.text.length;
   return (
     <div className={typing ? 'md tx-stream tx-typing' : 'md tx-stream'} aria-busy={typing}>
@@ -786,7 +789,7 @@ export const Transcript = memo(function Transcript({
       <div ref={box} className="tx" onScroll={onScroll} tabIndex={0} role="log" aria-label={t('tx.label')} aria-live="off">
         <div ref={inner} className="tx-inner">
           {onUndoRewind && !changesOnly && <button className="link-btn small rewind-undo" onClick={onUndoRewind}>{t('rewind.undo')}</button>}
-          {state.hasOlder && !changesOnly && (
+          {state.hasOlder && (
             <button type="button" className="btn btn-small tx-earlier" disabled={state.older === 'loading'} onClick={loadEarlier}>
               {state.older === 'loading' ? t('common.loading') : t('tx.loadEarlier')}
             </button>
@@ -806,7 +809,7 @@ export const Transcript = memo(function Transcript({
               </button>
             </div>
           )}
-          {empty && !state.error && <p className="muted">{changesOnly ? t('tx.noChanges') : t('tx.empty')}</p>}
+          {empty && !state.error && <p className="muted">{changesOnly ? t(state.hasOlder ? 'tx.noLoadedChanges' : 'tx.noChanges') : t('tx.empty')}</p>}
           {blocks.map((b, i) => (
             <BlockView key={b.key} block={b} actions={i === lastUser ? prompt : undefined} rewind={rewind} fork={fork} chapterName={chapters?.[b.key]} onChapter={onChapter} />
           ))}

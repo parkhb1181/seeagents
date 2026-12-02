@@ -63,7 +63,7 @@ async fn follow(app: AppHandle) {
     let mut tracker = watch::Tracker::default();
     let mut lang = desktop::language();
     let mut autostart: Option<bool> = None;
-    let mut shown: Option<(face::Face, u64)> = None;
+    let mut shown = None;
     let mut tooltip = String::new();
     let mut ticker = tokio::time::interval(POLL_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -109,18 +109,35 @@ async fn follow(app: AppHandle) {
         let face = tracker.face(&board, now);
         let scale = tray::scale_factor(&app);
         // Redraw when the expression or the DPI changed.
-        let key = (face, (scale * 100.0).round() as u64);
-        if shown != Some(key) {
+        let quota = desktop::tray_quota();
+        let quota_text = tray::quota_text(quota.as_ref());
+        let key = (
+            face,
+            (scale * 100.0).round() as u64,
+            settings.tray_icon.clone(),
+            quota_text.clone(),
+        );
+        if shown.as_ref() != Some(&key) {
             shown = Some(key);
-            tray::set_face(&app, face, scale);
+            tray::set_display(
+                &app,
+                face,
+                scale,
+                &settings.tray_icon,
+                quota.as_ref(),
+                &quota_text,
+            );
         }
 
-        let text = strings::tooltip(
+        let mut text = strings::tooltip(
             lang,
             board.count(desktop::SessionState::Running),
             board.count(desktop::SessionState::Needs),
             board.count(desktop::SessionState::Failed),
         );
+        if let Some(q) = quota {
+            text.push_str(&format!(" · {} {}", q.provider, quota_text));
+        }
         if text != tooltip {
             tray::set_tooltip(&app, &text);
             tooltip = text;

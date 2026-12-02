@@ -77,3 +77,23 @@ async fn mcp_ping_round_trips_over_stdio() {
         serde_json::json!({"jsonrpc": "2.0", "id": 7, "result": {}})
     );
 }
+
+#[tokio::test]
+async fn quota_and_usage_json_are_machine_readable_in_an_empty_home() {
+    for command in ["status", "cook", "usage"] {
+        let output = invoke(&[command, "--json"], b"").await;
+        assert!(
+            output.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        if command == "usage" {
+            assert_eq!(json, serde_json::json!([]));
+        } else {
+            assert_eq!(json["accounts"], serde_json::json!([]));
+            assert_eq!(json["recommendations"], serde_json::json!([]));
+            assert_eq!(json["summary"]["total_accounts"], 0);
+        }
+    }
+}

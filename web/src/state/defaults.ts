@@ -2,6 +2,7 @@ import type { Settings } from '../types';
 
 /** Client-side defaults, used until `/api/settings` answers (and as the base for a partial answer). */
 export const DEFAULT_SETTINGS: Settings = {
+  prices: [],
   language: 'system',
   theme: 'system',
   launchAtLogin: false,
@@ -34,6 +35,7 @@ export const DEFAULT_SETTINGS: Settings = {
     failed: true,
     done: true,
     limitLow: true,
+    limitLowLevels: [20, 10],
     bankedExpiry: true,
     resetCountdown: true,
     quotaEvaporation: true,

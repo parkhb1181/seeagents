@@ -233,9 +233,95 @@ pub fn language() -> Lang {
     }
 }
 
+/// A credential-free summary for the menu bar. Select the most depleted headline
+/// window among enabled, unique accounts; a weekly-only plan stays weekly-only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrayQuota {
+    pub provider: String,
+    pub weekly: bool,
+    pub remaining: u8,
+    pub resets_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+static TRAY_QUOTA: std::sync::Mutex<Option<TrayQuota>> = std::sync::Mutex::new(None);
+
+pub(crate) fn update_tray_quota(accounts: &[crate::models::AccountRecord]) {
+    let quota = select_tray_quota(accounts, chrono::Utc::now(), &settings::current());
+    if let Ok(mut state) = TRAY_QUOTA.lock() {
+        *state = quota;
+    }
+}
+
+fn select_tray_quota(
+    accounts: &[crate::models::AccountRecord],
+    now: chrono::DateTime<chrono::Utc>,
+    settings: &crate::Settings,
+) -> Option<TrayQuota> {
+    use crate::models::is_duplicate_login;
+    accounts
+        .iter()
+        .filter(|a| {
+            a.enabled
+                && a.last_error.is_none()
+                && settings.provider_enabled(a.provider)
+                && !is_duplicate_login(a, accounts)
+        })
+        .filter_map(|a| {
+            let valid = |w: &&crate::models::QuotaWindow| {
+                w.remaining_percent.is_some()
+                    && w.resets_at.is_none_or(|r| r > now)
+                    && !w.id.starts_with("codex-add-")
+                    && !w.id.starts_with("agy-m-")
+                    && !w.id.starts_with("claude-limit-")
+                    && !w.id.starts_with("seven_day_")
+            };
+            let five = a
+                .windows
+                .iter()
+                .filter(valid)
+                .find(|w| w.window_seconds.is_some_and(|s| s <= 21600));
+            let week = a
+                .windows
+                .iter()
+                .filter(valid)
+                .find(|w| w.window_seconds.is_some_and(|s| s >= 518400));
+            let w = five.or(week)?;
+            Some(TrayQuota {
+                provider: a.provider.display_name().to_owned(),
+                weekly: five.is_none(),
+                remaining: w.remaining_percent?.clamp(0.0, 100.0).round() as u8,
+                resets_at: w.resets_at,
+            })
+        })
+        .min_by_key(|q| q.remaining)
+}
+
+pub fn tray_quota() -> Option<TrayQuota> {
+    TRAY_QUOTA
+        .lock()
+        .ok()
+        .and_then(|q| q.clone())
+        .filter(|q| q.resets_at.is_none_or(|r| r > chrono::Utc::now()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_uses_weekly_when_only_model_scoped_five_hour_is_available() {
+        let now = chrono::Utc::now();
+        let account: crate::models::AccountRecord = serde_json::from_value(serde_json::json!({
+            "id":"test","provider":"codex","source":"manual","label":"Codex","enabled":true,
+            "windows":[
+                {"id":"codex-primary","label":"Weekly","remaining_percent":30,"window_seconds":604800,"resets_at":now+chrono::Duration::days(2)},
+                {"id":"codex-add-0-p","label":"Spark Session","remaining_percent":5,"window_seconds":18000,"resets_at":now+chrono::Duration::hours(2)}
+            ]
+        })).unwrap();
+        let quota = select_tray_quota(&[account], now, &crate::Settings::default()).unwrap();
+        assert!(quota.weekly);
+        assert_eq!(quota.remaining, 30);
+    }
 
     #[test]
     fn board_json_is_reduced_to_ids_states_and_folder_names() {

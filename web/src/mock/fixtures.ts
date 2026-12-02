@@ -476,8 +476,9 @@ function account(
     windows: [
       ...(five === null ? [] : [win(`demo-${n}-5h`, '5h', five, 5 * 3600, (1 + n * 0.7) * HOUR)]),
       win(`demo-${n}-week`, 'Weekly', week, 7 * 86400, (2 + n) * DAY),
+      ...(provider === "claude" ? [win("seven_day_opus", "Opus Weekly", 23, 7 * 86400, 2 * DAY)] : provider === "codex" ? [win("codex-add-0-s", "Codex Spark Weekly", 44, 7 * 86400, 3 * DAY)] : []),
     ],
-    extra_credits_balance: null,
+    extra_credits_balance: provider === "claude" ? 12.50 : provider === "codex" ? 40 : null,
     token_estimate: {
       tier_label: plan,
       effective_monthly_usd: cost,
@@ -532,7 +533,15 @@ export function buildAccounts(): PublicAccount[] {
     account(3, 'claude', 'Claude', 'Claude Demo 5x', 'Max 5x', 100, 18, 64, 0),
     account(4, 'antigravity', 'Antigravity', 'Demo AI Pro', 'AI Pro', 20, 90, 88, 0),
     account(5, 'claude', 'Claude', 'Claude Demo Pro', 'Pro', 20, 3, 12, 0, 'Token expired: sign in again'),
-  ];
+  ].map((a) => ({ ...a, window_paces: a.windows.flatMap((w) => {
+    if (w.window_seconds == null || !w.resets_at || w.remaining_percent == null || a.last_error) return [];
+    const reset = Date.parse(w.resets_at), start = reset - w.window_seconds * 1000;
+    const sampleAt = Math.max(start, Date.now() - 120000);
+    const elapsed = Math.max(1, (sampleAt - start) / 3600000);
+    const rate = (100 - w.remaining_percent) / elapsed;
+    const empty = sampleAt + w.remaining_percent / Math.max(rate, .01) * 3600000;
+    return [{ window_id: w.id, label: w.label, kind: w.window_seconds <= 21600 ? "five" as const : "week" as const, remaining_percent: w.remaining_percent, window_seconds: w.window_seconds, started_at: new Date(start).toISOString(), resets_at: w.resets_at, pct_per_hour: rate, even_pct_per_hour: w.remaining_percent / Math.max(1, (reset - sampleAt) / 3600000), empty_at: empty < reset ? new Date(empty).toISOString() : null, status: empty < reset ? "fast" : "on_track", basis: "window" as const, samples: [{ at: new Date(sampleAt).toISOString(), remaining: w.remaining_percent }] }];
+  }) }));
 }
 
 export function buildDashboard(accounts: PublicAccount[], lang: string): DashboardResponse {

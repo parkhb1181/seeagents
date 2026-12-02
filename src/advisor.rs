@@ -53,27 +53,27 @@ fn clamp_day(year: i32, month: u32, day: u32) -> NaiveDate {
     }
 }
 
+fn primary_window(w: &QuotaWindow) -> bool {
+    !["agy-m-", "codex-add-", "claude-limit-", "seven_day_"]
+        .iter()
+        .any(|p| w.id.starts_with(p))
+}
+
 fn find_primary_windows(windows: &[QuotaWindow]) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
-    let session = windows
-        .iter()
-        .filter(|w| !w.id.starts_with("agy-m-"))
-        .find(|w| {
-            let l = w.label.to_lowercase();
-            l == "session"
-                || l.contains("5h")
-                || l.contains("session")
-                || w.window_seconds == Some(18000)
-        });
-    let weekly = windows
-        .iter()
-        .filter(|w| !w.id.starts_with("agy-m-"))
-        .find(|w| {
-            let l = w.label.to_lowercase();
-            l == "weekly"
-                || l.contains("weekly")
-                || l.contains("7d")
-                || w.window_seconds == Some(604800)
-        });
+    let session = windows.iter().filter(|w| primary_window(w)).find(|w| {
+        let l = w.label.to_lowercase();
+        l == "session"
+            || l.contains("5h")
+            || l.contains("session")
+            || w.window_seconds == Some(18000)
+    });
+    let weekly = windows.iter().filter(|w| primary_window(w)).find(|w| {
+        let l = w.label.to_lowercase();
+        l == "weekly"
+            || l.contains("weekly")
+            || l.contains("7d")
+            || w.window_seconds == Some(604800)
+    });
     (session, weekly)
 }
 
@@ -832,6 +832,10 @@ pub fn build_dashboard(
             earliest_banked_expiry_hours: earliest_banked_hours,
             windows: acc.windows.clone(),
             extra_credits_balance: acc.extra_credits_balance,
+            window_paces: {
+                crate::pace::observe(acc);
+                crate::pace::paces(acc, now)
+            },
             token_estimate: token_est,
             last_synced_at: acc.last_synced_at,
             last_error: acc.last_error.clone(),

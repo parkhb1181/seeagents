@@ -12,7 +12,7 @@ export const DEFAULT_SETTINGS: Settings = {
   credentialVault: true,
   autoDelegate: true,
   phoneApprovals: false,
-  phoneNotify: { needs: true, approvals: true, failed: true, done: false, whenActive: false },
+  phoneNotify: { needs: true, approvals: true, failed: true, done: false, whenActive: false, quietHours: true, mutedProjects: [] },
   externalNotify: { kind: 'off', url: '' },
   sessions: {
     extraClaudeRoots: [],

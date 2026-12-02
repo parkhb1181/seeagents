@@ -160,6 +160,16 @@ pub struct PhoneEvent {
     /// Also wake the phone with a push (relay only).
     #[serde(skip)]
     pub push: bool,
+    /// Only for this phone (a live feed it asked for); `None`: every phone.
+    #[serde(skip)]
+    pub device: Option<String>,
+}
+
+impl PhoneEvent {
+    /// Whether `device` gets this event.
+    fn for_device(&self, device: &str) -> bool {
+        self.device.as_deref().is_none_or(|d| d == device)
+    }
 }
 
 type Dispatch = (Router, SocketAddr);
@@ -410,6 +420,19 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
         ("GET", ["api", "sessions", "claude" | "codex", id, "events" | "diff"]) => safe(id),
         // The board lists Antigravity sessions too; their transcript is readable.
         ("GET", ["api", "sessions", "antigravity", id, "events"]) => safe(id),
+        // The reply as it is written, on the phone's event channel (`phone_live`).
+        (
+            "GET",
+            [
+                "api",
+                "sessions",
+                "claude" | "codex" | "antigravity",
+                id,
+                "live",
+            ],
+        ) => safe(id),
+        // Allow / Deny from the lock screen, with the push's one-time ticket (`phone_act`).
+        ("POST", ["api", "phone", "approve"]) => true,
         (
             "GET",
             [
@@ -831,10 +854,12 @@ impl Remote {
             return Ok(false);
         }
         self.update_saved(&mut inner, |s| s.devices.retain(|d| d.id != id))?;
+        crate::phone_live::stop(id);
         self.notify(PhoneEvent {
             kind: "board",
             data: Value::Null,
             push: false,
+            device: None,
         });
         Ok(true)
     }
@@ -890,7 +915,11 @@ impl Remote {
                 })
             })?;
             inner.offer = None;
-            let boxed = pc::seal_json(&wrap, &json!({ "device_key": pc::b64(&key) }));
+            // The computer's name labels it on a phone paired with several.
+            let boxed = pc::seal_json(
+                &wrap,
+                &json!({ "device_key": pc::b64(&key), "desktop_name": desktop_name() }),
+            );
             (id, boxed)
         };
         tracing::info!(device = %&result.0[..10], "phone paired");
@@ -1064,7 +1093,8 @@ impl Remote {
         )?;
         self.touch(device);
         let (status, body) = if allowed {
-            self.dispatch(&req.method, &req.path, req.body).await
+            self.dispatch_phone(device, &req.method, &req.path, req.body)
+                .await
         } else {
             tracing::warn!(method = %req.method, "phone request outside the allow-list refused");
             (403, json!({ "error": "not_allowed" }))
@@ -1073,6 +1103,67 @@ impl Remote {
             &key,
             &json!({ "rid": req.rid, "status": status, "body": body }),
         ))
+    }
+
+    /// Routes answered here rather than by the API router: the live feed watch and
+    /// lock-screen answers. Everything else goes to [`Self::dispatch`].
+    async fn dispatch_phone(
+        &self,
+        device: &str,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> (u16, Value) {
+        let (route, query) = split_query(path);
+        let parts: Vec<&str> = route.split('/').collect();
+        if method == "GET"
+            && let ["", "api", "sessions", provider, id, "live"] = parts.as_slice()
+        {
+            if query == Some("stop=1") {
+                crate::phone_live::stop(device);
+                return (200, json!({ "ok": true }));
+            }
+            if query.is_some() {
+                return (400, json!({ "error": "bad_request" }));
+            }
+            let Some(kind) = crate::phone_live::provider_of(provider) else {
+                return (404, json!({ "error": "not_found" }));
+            };
+            if board_cwd(provider, id).await.is_none() {
+                return (404, json!({ "error": "session_not_on_board" }));
+            }
+            crate::phone_live::watch(self.events.clone(), device, kind, provider, id);
+            return (
+                200,
+                json!({ "ok": true, "ttl": crate::phone_live::TTL.as_secs() }),
+            );
+        }
+        if method == "POST" && route == "/api/phone/approve" {
+            let pick = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("");
+            let (id, decision, ticket) = (pick("id"), pick("decision"), pick("ticket"));
+            if !matches!(decision, "allow" | "deny")
+                || id.is_empty()
+                || id.len() > 128
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                || id == "request"
+            {
+                return (400, json!({ "error": "bad_request" }));
+            }
+            if !crate::phone_act::redeem(device, ticket, id) {
+                return (403, json!({ "error": "ticket_expired" }));
+            }
+            let id: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
+            return self
+                .dispatch(
+                    "POST",
+                    &format!("/api/approvals/{id}"),
+                    json!({ "decision": decision }),
+                )
+                .await;
+        }
+        self.dispatch(method, path, body).await
     }
 
     /// Run an allow-listed request against the local API router, in process.
@@ -1265,28 +1356,39 @@ impl Remote {
                         kind: "board",
                         data: Value::Null,
                         push: false,
+                        device: None,
                     });
                 }
                 let fresh = update.fresh;
                 if !fresh.is_empty() {
                     // Push only what the user asked for, not while they are at the computer
                     // (unless asked), and not the same session twice within seconds.
-                    let prefs = crate::settings::current().phone_notify.clone();
-                    let wanted: Vec<&crate::notices::Notice> = fresh
-                        .iter()
-                        .filter(|n| crate::notices::wanted(n.kind, &prefs))
-                        .collect();
+                    // Quiet hours and muted projects hold pushes too (the phone still
+                    // lists every notice).
+                    let current = crate::settings::current();
+                    let prefs = current.phone_notify.clone();
                     let away = prefs.when_active || crate::notices::user_away().await;
-                    let push = away
-                        && !wanted.is_empty()
-                        && wanted.iter().fold(false, |any, n| {
-                            let key = format!("{:?}:{}", n.kind, n.key.as_deref().unwrap_or(""));
-                            crate::notices::reserve_push(&key) || any
-                        });
+                    let wanted: Vec<&crate::notices::Notice> =
+                        if away && !crate::notices::quiet_now(&current) {
+                            crate::notices::phone_candidates(&fresh, &prefs)
+                                .into_iter()
+                                .filter(|n| {
+                                    crate::notices::reserve_push(&format!(
+                                        "{:?}:{}",
+                                        n.kind,
+                                        n.approval.as_deref().or(n.key.as_deref()).unwrap_or("")
+                                    ))
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                    let push = !wanted.is_empty();
                     me.notify(PhoneEvent {
                         kind: "notice",
                         data: json!({ "notices": fresh, "push": wanted }),
                         push,
+                        device: None,
                     });
                 }
             }
@@ -1502,6 +1604,9 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
                     drop(me);
                     let mut broken = false;
                     for (device, key) in devices {
+                        if !event.for_device(&device) {
+                            continue;
+                        }
                         let env = pc::seal_json(&key, &json!({ "ts": Utc::now().timestamp_millis(), "type": event.kind, "data": event.data }));
                         let frame = json!({ "type": "event", "device": device, "env": env });
                         if tx.send(Message::Text(frame.to_string().into())).await.is_err() { broken = true; break; }
@@ -1513,6 +1618,11 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
                                     "kind": n["kind"], "key": n["key"], "project": n["project"], "title": n["title"],
                                 })).collect())
                                 .unwrap_or_default();
+                            let mut shown = shown;
+                            // Allow / Deny on the lock screen for a safe request (`phone_act`).
+                            if shown.len() == 1 && let Some(first) = shown.first_mut() {
+                                lock_screen_answer(first, &event.data["push"][0], &device);
+                            }
                             let env = pc::seal_json(&key, &json!({ "type": "push", "notices": shown, "ts": Utc::now().timestamp_millis() }));
                             let push = json!({ "type": "push", "device": device, "env": env });
                             if tx.send(Message::Text(push.to_string().into())).await.is_err() { broken = true; break; }
@@ -1541,6 +1651,21 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
         }
         tracing::info!("phone relay connection closed; retrying");
         tokio::time::sleep(Duration::from_secs(backoff)).await;
+    }
+}
+
+/// Add a one-time Allow / Deny ticket to a pushed approval notice, when that request
+/// is still waiting and safe to answer without opening the app.
+fn lock_screen_answer(shown: &mut Value, notice: &Value, device: &str) {
+    let Some(id) = notice.get("approval").and_then(Value::as_str) else {
+        return;
+    };
+    let pending = crate::approvals::pending();
+    let Some(a) = pending.iter().find(|a| a.id == id) else {
+        return;
+    };
+    if crate::phone_act::quick_ok(a) {
+        shown["approval"] = json!({ "id": id, "ticket": crate::phone_act::mint(device, id) });
     }
 }
 
@@ -1585,6 +1710,18 @@ async fn relay_frame(remote: &Arc<Remote>, msg: &Value, relay_url: &str) -> Opti
             )
         }
         _ => None,
+    }
+}
+
+/// This computer's name, as a phone lists it (`MacBook-Pro`, without `.local`).
+fn desktop_name() -> String {
+    let raw = sysinfo::System::host_name().unwrap_or_default();
+    let raw = raw.trim_end_matches(".local").trim_end_matches(".lan");
+    let name = clean_name(raw);
+    if name == "Phone" {
+        "Computer".to_owned()
+    } else {
+        name
     }
 }
 
@@ -1888,6 +2025,7 @@ async fn lan_events(
                     event = rx.recv() => event,
                 };
                 match event {
+                    Ok(event) if !event.for_device(&device) => continue,
                     Ok(event) => {
                         // A phone removed on the computer stops hearing anything at once.
                         let still_paired = weak
@@ -1999,6 +2137,10 @@ mod tests {
             ("GET", "/api/sessions/codex/abc/permission-mode"),
             ("POST", "/api/sessions/claude/abc-1/permission-mode"),
             ("POST", "/api/sessions/antigravity/x/permission-mode"),
+            ("GET", "/api/sessions/claude/abc-1/live"),
+            ("GET", "/api/sessions/codex/abc/live?stop=1"),
+            ("GET", "/api/sessions/antigravity/x/live"),
+            ("POST", "/api/phone/approve"),
         ] {
             assert!(phone_may_call(m, p), "{m} {p}");
         }
@@ -2040,6 +2182,12 @@ mod tests {
             ("PUT", "/api/sessions/claude/abc/permission-mode"),
             ("POST", "/api/sessions/gemini/abc/permission-mode"),
             ("POST", "/api/permission-modes"),
+            ("POST", "/api/sessions/claude/abc/live"),
+            ("GET", "/api/sessions/gemini/abc/live"),
+            ("GET", "/api/sessions/claude/a b/live"),
+            ("GET", "/api/phone/approve"),
+            ("POST", "/api/phone/approve?x=1"),
+            ("POST", "/api/phone/other"),
         ] {
             assert!(!phone_may_call(m, p), "{m} {p}");
         }
@@ -2196,6 +2344,93 @@ mod tests {
             key,
             &json!({ "ts": ts, "rid": rid, "method": method, "path": path, "body": null }),
         )
+    }
+
+    #[tokio::test]
+    async fn lock_screen_answers_need_this_phones_ticket_once() {
+        let remote = Remote::in_memory();
+        let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let log = Arc::clone(&seen);
+        let router = Router::new().route(
+            "/api/approvals/{id}",
+            axum::routing::post(
+                move |axum::extract::Path(id): axum::extract::Path<String>,
+                      Json(body): Json<Value>| {
+                    let log = Arc::clone(&log);
+                    async move {
+                        log.lock().unwrap().push((id, body));
+                        Json(json!({ "ok": true }))
+                    }
+                },
+            ),
+        );
+        remote.lock().dispatch = Some((router, "127.0.0.1:4747".parse().unwrap()));
+        let s = offer_secret(&remote);
+        let (id, key) = pair(&remote, &s);
+        let call = |body: Value, rid: &str| {
+            pc::seal_json(
+                &key,
+                &json!({ "ts": Utc::now().timestamp_millis(), "rid": rid, "method": "POST", "path": "/api/phone/approve", "body": body }),
+            )
+        };
+        let status = |env: Envelope| {
+            let v: Value = pc::open_json(&key, &env).unwrap();
+            v["status"].as_u64().unwrap()
+        };
+        let ticket = crate::phone_act::mint(&id, "req-9");
+        let bad = call(
+            json!({ "id": "req-9", "decision": "maybe", "ticket": ticket }),
+            "a0",
+        );
+        assert_eq!(
+            status(remote.handle_rpc(&id, &bad, Via::Relay).await.unwrap()),
+            400
+        );
+        let ok = call(
+            json!({ "id": "req-9", "decision": "allow", "ticket": ticket }),
+            "a1",
+        );
+        assert_eq!(
+            status(remote.handle_rpc(&id, &ok, Via::Relay).await.unwrap()),
+            200
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[("req-9".to_owned(), json!({ "decision": "allow" }))]
+        );
+        // The same ticket again (a new rid), and one minted for another phone.
+        let again = call(
+            json!({ "id": "req-9", "decision": "allow", "ticket": ticket }),
+            "a2",
+        );
+        assert_eq!(
+            status(remote.handle_rpc(&id, &again, Via::Relay).await.unwrap()),
+            403
+        );
+        let foreign = crate::phone_act::mint("p_someone_else", "req-9");
+        let other = call(
+            json!({ "id": "req-9", "decision": "deny", "ticket": foreign }),
+            "a3",
+        );
+        assert_eq!(
+            status(remote.handle_rpc(&id, &other, Via::Relay).await.unwrap()),
+            403
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn targeted_events_reach_only_their_phone() {
+        let e = PhoneEvent {
+            kind: "live",
+            data: Value::Null,
+            push: false,
+            device: Some("p_a".into()),
+        };
+        assert!(e.for_device("p_a"));
+        assert!(!e.for_device("p_b"));
+        let all = PhoneEvent { device: None, ..e };
+        assert!(all.for_device("p_b"));
     }
 
     #[tokio::test]

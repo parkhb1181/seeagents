@@ -1,0 +1,174 @@
+//! A session's live feed (the reply as it is written) for a paired phone.
+//!
+//! The desktop UI follows `GET /api/sessions/{provider}/{id}/live` (Server-Sent Events).
+//! A phone cannot hold that open through the relay, whose requests are short, so it asks
+//! with an ordinary sealed request instead: `GET /api/sessions/{p}/{id}/live` starts (or
+//! renews) a watch for that phone, and the snapshots travel on the phone's encrypted
+//! event channel as `live` events, sealed for that phone only. A watch ends after
+//! [`TTL`] without a renewal, when the phone asks for another session (one per phone), or
+//! with `?stop=1`. The same redaction applies as on the desktop feed.
+
+use crate::models::ProviderKind;
+use crate::remote::PhoneEvent;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+    time::Duration,
+};
+use tokio::{sync::broadcast, task::JoinHandle};
+
+/// A watch the phone does not renew within this long ends.
+pub const TTL: Duration = Duration::from_secs(45);
+/// At most this many frames a second (the relay carries them all).
+const FRAME_GAP: Duration = Duration::from_millis(250);
+/// The longest reply text sent; the transcript has the rest once it is written.
+const MAX_TEXT: usize = 96 * 1024;
+
+fn watches() -> &'static Mutex<HashMap<String, JoinHandle<()>>> {
+    static W: OnceLock<Mutex<HashMap<String, JoinHandle<()>>>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn provider_of(raw: &str) -> Option<ProviderKind> {
+    match raw {
+        "claude" => Some(ProviderKind::Claude),
+        "codex" => Some(ProviderKind::Codex),
+        "antigravity" => Some(ProviderKind::Antigravity),
+        _ => None,
+    }
+}
+
+/// Stop `device`'s watch, if any.
+pub fn stop(device: &str) {
+    if let Some(task) = watches()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(device)
+    {
+        task.abort();
+    }
+}
+
+/// Start (or renew) `device`'s watch of one session; the current snapshot goes out at
+/// once. Replaces a watch of another session.
+pub fn watch(
+    events: broadcast::Sender<PhoneEvent>,
+    device: &str,
+    provider: ProviderKind,
+    provider_name: &str,
+    id: &str,
+) {
+    let mut rx = crate::sessions::owned::live::subscribe(provider, id);
+    let device_owned = device.to_owned();
+    let provider_name = provider_name.to_owned();
+    let id = id.to_owned();
+    let task = tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + TTL;
+        let mut first = true;
+        loop {
+            if !first {
+                tokio::select! {
+                    changed = rx.changed() => if changed.is_err() { return },
+                    _ = tokio::time::sleep_until(deadline) => return,
+                }
+                tokio::time::sleep(FRAME_GAP).await;
+            }
+            first = false;
+            let mut snap = rx.borrow_and_update().clone();
+            if crate::board::redact::is_enabled() {
+                crate::server::redact_live_text(&mut snap);
+            }
+            let mut data = json!({ "provider": provider_name, "id": id, "snap": snap });
+            cap_text(&mut data);
+            // No receiver (no stream open right now) is not an error: the next renewal
+            // sends the current snapshot again.
+            let _ = events.send(PhoneEvent {
+                kind: "live",
+                data,
+                push: false,
+                device: Some(device_owned.clone()),
+            });
+        }
+    });
+    let mut watches = watches().lock().unwrap_or_else(|e| e.into_inner());
+    watches.retain(|_, task| !task.is_finished());
+    if let Some(old) = watches.insert(device.to_owned(), task) {
+        old.abort();
+    }
+}
+
+/// Keep the start of a very long reply (it only grows at the end) and say it was cut.
+fn cap_text(data: &mut Value) {
+    let Some(text) = data["snap"]["text"].as_str() else {
+        return;
+    };
+    if text.len() <= MAX_TEXT {
+        return;
+    }
+    let mut end = MAX_TEXT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = text[..end].to_owned();
+    data["snap"]["text"] = Value::String(cut);
+    data["cut"] = Value::Bool(true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_replies_are_cut_on_a_char_boundary() {
+        let mut data = json!({ "snap": { "text": "가".repeat(MAX_TEXT) } });
+        cap_text(&mut data);
+        let text = data["snap"]["text"].as_str().unwrap();
+        assert!(text.len() <= MAX_TEXT);
+        assert_eq!(data["cut"], true);
+        let mut short = json!({ "snap": { "text": "hi" } });
+        cap_text(&mut short);
+        assert!(short.get("cut").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_watch_sends_the_current_snapshot_to_its_phone_only() {
+        let (tx, mut rx) = broadcast::channel(8);
+        watch(
+            tx,
+            "p_live_test",
+            ProviderKind::Claude,
+            "claude",
+            "live-test-1",
+        );
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("a frame")
+            .expect("open");
+        assert_eq!(ev.kind, "live");
+        assert_eq!(ev.device.as_deref(), Some("p_live_test"));
+        assert_eq!(ev.data["id"], "live-test-1");
+        crate::sessions::owned::live::apply(
+            ProviderKind::Claude,
+            "live-test-1",
+            crate::sessions::owned::live::Ev::Append {
+                seg: None,
+                text: "streamed reply ".into(),
+            },
+        );
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev.data["snap"]["text"], "streamed reply ");
+        assert_eq!(ev.data["snap"]["running"], true);
+        crate::sessions::owned::live::ended(ProviderKind::Claude, "live-test-1");
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev.data["snap"]["done"], true);
+        stop("p_live_test");
+        assert!(!watches().lock().unwrap().contains_key("p_live_test"));
+    }
+}

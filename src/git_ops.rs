@@ -1,0 +1,853 @@
+//! Finishing a session's work in the app: staging and unstaging files or single
+//! hunks, discarding changes (a copy goes to the Trash first), and a pull request's
+//! review comments.
+//!
+//! Every path a request names must be one `git status` lists for the session's
+//! folder right now, and a hunk must match the current diff exactly: the request
+//! picks among the changes, it never supplies a patch of its own.
+
+use crate::review::{gh_at, git, git_plain};
+use serde::Serialize;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const MAX_PATHS: usize = 500;
+const MAX_COMMENTS: usize = 100;
+const MAX_COMMENT_CHARS: usize = 4000;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct FileState {
+    /// Relative to the repository root, as in the diff.
+    pub path: String,
+    /// `git status` letter for the index (`' '` when nothing is staged).
+    pub staged: char,
+    /// `git status` letter for the work tree (`' '` when nothing is left to stage).
+    pub unstaged: char,
+    pub untracked: bool,
+}
+
+/// Changed paths in (and under) `dir`.
+pub async fn file_states(dir: &Path) -> Result<Vec<FileState>, String> {
+    let raw = git(
+        dir,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--no-renames",
+            "--",
+            ".",
+        ],
+    )
+    .await?;
+    Ok(parse_status(&raw))
+}
+
+fn parse_status(raw: &[u8]) -> Vec<FileState> {
+    let mut out: Vec<FileState> = Vec::new();
+    let mut deletions: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut fields = raw.split(|b| *b == 0).filter(|f| !f.is_empty());
+    while let Some(f) = fields.next() {
+        if f.len() < 4 {
+            continue;
+        }
+        let (x, y) = (f[0] as char, f[1] as char);
+        let Ok(path) = String::from_utf8(f[3..].to_vec()) else {
+            continue;
+        };
+        // A rename or copy is followed by its source path.
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            fields.next();
+        }
+        let untracked = x == '?';
+        if untracked && let Some(&index) = deletions.get(&path) {
+            out[index].untracked = true;
+            out[index].unstaged = '?';
+            continue;
+        }
+        if x == 'D' {
+            deletions.insert(path.clone(), out.len());
+        }
+        out.push(FileState {
+            path,
+            staged: if untracked { ' ' } else { x },
+            unstaged: if untracked { '?' } else { y },
+            untracked,
+        });
+    }
+    out
+}
+
+/// `:(top,literal)path`: relative to the root, no wildcards.
+fn spec(path: &str) -> String {
+    format!(":(top,literal){path}")
+}
+
+pub(crate) async fn toplevel(dir: &Path) -> Result<PathBuf, String> {
+    let top = git(dir, &["rev-parse", "--show-toplevel"]).await?;
+    Ok(PathBuf::from(String::from_utf8_lossy(&top).trim_end()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Stage,
+    Unstage,
+    Discard,
+}
+
+impl Action {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "stage" => Ok(Self::Stage),
+            "unstage" => Ok(Self::Unstage),
+            "discard" => Ok(Self::Discard),
+            _ => Err("bad_action".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct Outcome {
+    /// Copies of discarded work, in the Trash.
+    pub backups: Vec<String>,
+}
+
+/// The listed paths that `paths` names, or an error naming the first one that is not
+/// a current change of this folder.
+async fn pick(dir: &Path, paths: &[String]) -> Result<Vec<FileState>, String> {
+    if paths.is_empty() || paths.len() > MAX_PATHS {
+        return Err("bad_paths".into());
+    }
+    let states = file_states(dir).await?;
+    paths
+        .iter()
+        .map(|p| {
+            states
+                .iter()
+                .find(|s| &s.path == p)
+                .cloned()
+                .ok_or_else(|| "not_changed".to_owned())
+        })
+        .collect()
+}
+
+/// Stage, unstage or discard whole files.
+pub async fn files_dir(
+    dir: &Path,
+    action: Action,
+    paths: &[String],
+    trash: Option<&Path>,
+) -> Result<Outcome, String> {
+    let picked = pick(dir, paths).await?;
+    let specs: Vec<String> = picked.iter().map(|s| spec(&s.path)).collect();
+    let mut outcome = Outcome::default();
+    match action {
+        Action::Stage => {
+            let mut args = vec!["add", "-A", "--"];
+            args.extend(specs.iter().map(String::as_str));
+            git_plain(dir, &args).await?;
+        }
+        Action::Unstage => {
+            let has_head = git(dir, &["rev-parse", "--verify", "-q", "HEAD"])
+                .await
+                .is_ok();
+            let mut args = if has_head {
+                vec!["restore", "--staged", "--"]
+            } else {
+                vec!["rm", "--cached", "-q", "-r", "--"]
+            };
+            let staged: Vec<&str> = picked
+                .iter()
+                .zip(&specs)
+                .filter(|(s, _)| s.staged != ' ')
+                .map(|(_, p)| p.as_str())
+                .collect();
+            if staged.is_empty() {
+                return Ok(outcome);
+            }
+            args.extend(staged);
+            git_plain(dir, &args).await?;
+        }
+        Action::Discard => {
+            let top = toplevel(dir).await?;
+            let trash = trash.ok_or("no_trash")?;
+            let mut restore = vec!["restore", "--worktree", "--"];
+            // Refuse directories/submodules and symlinks rather than copying their targets.
+            for s in &picked {
+                regular_or_missing(&top.join(&s.path))?;
+            }
+            for (s, p) in picked.iter().zip(&specs) {
+                let file = top.join(&s.path);
+                if s.untracked {
+                    // Moved, not deleted: the Trash gives it back.
+                    outcome.backups.push(move_to(trash, &file)?);
+                } else if s.unstaged != ' ' {
+                    if regular_or_missing(&file)? {
+                        outcome.backups.push(copy_to(trash, &file)?);
+                    }
+                    restore.push(p.as_str());
+                }
+            }
+            if restore.len() > 3 {
+                git_plain(dir, &restore).await?;
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+fn regular_or_missing(path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err("unsupported_discard_path".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("file: {e}")),
+    }
+}
+
+/// A free name for `src` in the Trash (`name.discarded`, `name.discarded.2`, …).
+fn trash_name(trash: &Path, src: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(trash).map_err(|e| format!("trash: {e}"))?;
+    let name = src
+        .file_name()
+        .ok_or("bad_path")?
+        .to_string_lossy()
+        .into_owned();
+    let mut dest = trash.join(format!("{name}.discarded"));
+    let mut n = 2;
+    while std::fs::symlink_metadata(&dest).is_ok() {
+        dest = trash.join(format!("{name}.discarded.{n}"));
+        n += 1;
+    }
+    Ok(dest)
+}
+
+fn copy_to(trash: &Path, src: &Path) -> Result<String, String> {
+    let dest = trash_name(trash, src)?;
+    std::fs::copy(src, &dest).map_err(|e| format!("trash: {e}"))?;
+    Ok(dest.display().to_string())
+}
+
+fn move_to(trash: &Path, src: &Path) -> Result<String, String> {
+    let meta = std::fs::symlink_metadata(src).map_err(|e| format!("trash: {e}"))?;
+    if meta.is_dir() {
+        return Err("bad_path".into());
+    }
+    let dest = trash_name(trash, src)?;
+    if std::fs::rename(src, &dest).is_err() {
+        // Another volume: copy, then remove.
+        std::fs::copy(src, &dest).map_err(|e| format!("trash: {e}"))?;
+        std::fs::remove_file(src).map_err(|e| format!("trash: {e}"))?;
+    }
+    Ok(dest.display().to_string())
+}
+
+/// The file header and hunks of a one-file diff.
+fn split_hunks(diff: &str) -> (String, Vec<String>) {
+    let mut header = String::new();
+    let mut hunks: Vec<String> = Vec::new();
+    for line in diff.split_inclusive('\n') {
+        if line.starts_with("@@ ") {
+            hunks.push(line.to_owned());
+        } else if let Some(h) = hunks.last_mut() {
+            h.push_str(line);
+        } else {
+            header.push_str(line);
+        }
+    }
+    (header, hunks)
+}
+
+/// Stage, unstage or discard one hunk of one file. `hunk` is the hunk as the page
+/// shows it (header and lines); it must still be in the current diff.
+pub async fn hunk_dir(
+    dir: &Path,
+    action: Action,
+    path: &str,
+    hunk: &str,
+    trash: Option<&Path>,
+) -> Result<Outcome, String> {
+    let picked = pick(dir, &[path.to_owned()]).await?;
+    let state = &picked[0];
+    if state.untracked && action != Action::Unstage {
+        return Err("untracked".into());
+    }
+    let p = spec(path);
+    let mut args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--no-relative",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "-U3",
+    ];
+    if action == Action::Unstage {
+        args.push("--cached");
+    }
+    args.extend(["--", p.as_str()]);
+    let diff = git(dir, &args).await?;
+    let diff = String::from_utf8_lossy(&diff);
+    let (header, hunks) = split_hunks(&diff);
+    if header.contains("\nBinary files ") || header.starts_with("Binary files ") {
+        return Err("binary".into());
+    }
+    if header
+        .lines()
+        .any(|l| l.starts_with("old mode ") || l.starts_with("new mode "))
+    {
+        return Err("mode_changed".into());
+    }
+    let found = hunks
+        .iter()
+        .find(|h| h.as_str() == hunk)
+        .ok_or("hunk_changed")?;
+    let patch = format!("{header}{found}");
+    let top = toplevel(dir).await?;
+    let mut outcome = Outcome::default();
+    let apply: &[&str] = match action {
+        Action::Stage => &["apply", "--cached", "--whitespace=nowarn", "-"],
+        Action::Unstage => &["apply", "--cached", "--reverse", "--whitespace=nowarn", "-"],
+        Action::Discard => {
+            let trash = trash.ok_or("no_trash")?;
+            let file = top.join(path);
+            if regular_or_missing(&file)? {
+                outcome.backups.push(copy_to(trash, &file)?);
+            }
+            &["apply", "--reverse", "--whitespace=nowarn", "-"]
+        }
+    };
+    // From the root: the patch names paths relative to it.
+    git_stdin(&top, apply, patch.as_bytes()).await?;
+    Ok(outcome)
+}
+
+/// Git with a patch on stdin (hooks and filters as the user has them, like commit).
+async fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("git: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("git stdin")?;
+    let input = input.to_vec();
+    let write = tokio::spawn(async move {
+        let _ = stdin.write_all(&input).await;
+    });
+    let out = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .map_err(|_| "git_timeout")?
+        .map_err(|e| format!("git: {e}"))?;
+    let _ = write.await;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr)
+            .trim()
+            .chars()
+            .take(300)
+            .collect());
+    }
+    Ok(())
+}
+
+// ── pull request review comments (gh) ────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct PrComment {
+    /// `review` (a review's summary), `inline` (on a line of the diff) or `comment`.
+    pub kind: String,
+    pub author: String,
+    pub body: String,
+    pub path: Option<String>,
+    pub line: Option<u64>,
+    pub url: String,
+    pub at: String,
+    /// Review verdict (`APPROVED`, `CHANGES_REQUESTED`, …) for `review`.
+    pub state: Option<String>,
+}
+
+fn text(body: &str, redact: bool) -> String {
+    let cut: String = body.trim().chars().take(MAX_COMMENT_CHARS).collect();
+    if redact {
+        crate::board::redact::redact(&cut)
+    } else {
+        cut
+    }
+}
+
+fn s<'a>(v: &'a serde_json::Value, path: &[&str]) -> &'a str {
+    path.iter()
+        .try_fold(v, |v, k| v.get(*k))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+}
+
+/// The current branch's pull request: its reviews, conversation and line comments,
+/// oldest first.
+pub async fn pr_comments_dir(
+    gh: &Path,
+    dir: &Path,
+    redact: bool,
+) -> Result<Vec<PrComment>, String> {
+    let raw = gh_at(
+        gh,
+        dir,
+        &["pr", "view", "--json", "number,reviews,comments"],
+    )
+    .await?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    let number = v.get("number").and_then(|n| n.as_u64()).ok_or("no_pr")?;
+    let mut out = Vec::new();
+    for r in v
+        .get("reviews")
+        .and_then(|r| r.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let body = s(r, &["body"]);
+        if body.trim().is_empty() {
+            continue;
+        }
+        out.push(PrComment {
+            kind: "review".into(),
+            author: s(r, &["author", "login"]).to_owned(),
+            body: text(body, redact),
+            path: None,
+            line: None,
+            url: String::new(),
+            at: s(r, &["submittedAt"]).to_owned(),
+            state: Some(s(r, &["state"]).to_owned()).filter(|x| !x.is_empty()),
+        });
+    }
+    for c in v
+        .get("comments")
+        .and_then(|r| r.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let body = s(c, &["body"]);
+        if body.trim().is_empty() {
+            continue;
+        }
+        out.push(PrComment {
+            kind: "comment".into(),
+            author: s(c, &["author", "login"]).to_owned(),
+            body: text(body, redact),
+            path: None,
+            line: None,
+            url: s(c, &["url"]).to_owned(),
+            at: s(c, &["createdAt"]).to_owned(),
+            state: None,
+        });
+    }
+    let endpoint = format!(
+        "repos/{{owner}}/{{repo}}/pulls/{number}/comments?sort=created&direction=desc&per_page=100"
+    );
+    let inline = gh_at(gh, dir, &["api", &endpoint]).await?;
+    let inline: Vec<serde_json::Value> =
+        serde_json::from_slice(&inline).map_err(|e| e.to_string())?;
+    for c in &inline {
+        let body = s(c, &["body"]);
+        if body.trim().is_empty() {
+            continue;
+        }
+        let line = c
+            .get("line")
+            .and_then(|l| l.as_u64())
+            .or_else(|| c.get("original_line").and_then(|l| l.as_u64()));
+        out.push(PrComment {
+            kind: "inline".into(),
+            author: s(c, &["user", "login"]).to_owned(),
+            body: text(body, redact),
+            path: Some(s(c, &["path"]).to_owned()).filter(|p| !p.is_empty()),
+            line,
+            url: s(c, &["html_url"]).to_owned(),
+            at: s(c, &["created_at"]).to_owned(),
+            state: None,
+        });
+    }
+    out.sort_by(|a, b| a.at.cmp(&b.at));
+    if out.len() > MAX_COMMENTS {
+        out.drain(..out.len() - MAX_COMMENTS);
+    }
+    Ok(out)
+}
+
+// ── session entry points ─────────────────────────────────────────────────────
+
+async fn session_dir(provider: &str, id: &str) -> Result<PathBuf, String> {
+    crate::remote::board_cwd(provider, id)
+        .await
+        .map(PathBuf::from)
+        .ok_or_else(|| "not_found".to_owned())
+}
+
+/// Keep recoverable copies even on platforms without the board's OS Trash support.
+fn discard_dir() -> Option<PathBuf> {
+    crate::board::trash_dir()
+        .or_else(|| dirs::data_local_dir().map(|d| d.join("seeagents").join("discarded")))
+}
+
+/// `POST /api/sessions/{provider}/{id}/git/files`
+pub async fn files(
+    provider: &str,
+    id: &str,
+    action: &str,
+    paths: &[String],
+) -> Result<Outcome, String> {
+    let action = Action::parse(action)?;
+    let dir = session_dir(provider, id).await?;
+    let trash = discard_dir();
+    files_dir(&dir, action, paths, trash.as_deref()).await
+}
+
+/// `POST /api/sessions/{provider}/{id}/git/hunk`
+pub async fn hunk(
+    provider: &str,
+    id: &str,
+    action: &str,
+    path: &str,
+    hunk: &str,
+) -> Result<Outcome, String> {
+    let action = Action::parse(action)?;
+    if hunk.len() > 512 * 1024 {
+        return Err("bad_hunk".into());
+    }
+    let dir = session_dir(provider, id).await?;
+    let trash = discard_dir();
+    hunk_dir(&dir, action, path, hunk, trash.as_deref()).await
+}
+
+/// `GET /api/sessions/{provider}/{id}/git/pr-comments`
+pub async fn pr_comments(provider: &str, id: &str) -> Result<Vec<PrComment>, String> {
+    let dir = session_dir(provider, id).await?;
+    let gh = crate::platform::find_cli_binary("gh").ok_or("no_gh")?;
+    pr_comments_dir(&gh, &dir, crate::settings::current().privacy.redact_secrets).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    fn repo() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("seeagents-gitops-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        run(&dir, &["init", "-q", "-b", "main"]);
+        run(&dir, &["config", "user.name", "test"]);
+        run(&dir, &["config", "user.email", "test@invalid"]);
+        run(&dir, &["config", "commit.gpgSign", "false"]);
+        run(&dir, &["config", "core.hooksPath", ".git/no-hooks"]);
+        dir
+    }
+
+    async fn staged_names(dir: &Path) -> String {
+        String::from_utf8(
+            git(dir, &["diff", "--cached", "--name-only"])
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn status_records_are_parsed() {
+        let raw = b"M  a.rs\0 M b.rs\0?? new file.txt\0R  to\0from\0AM c\0";
+        let s = parse_status(raw);
+        assert_eq!(s.len(), 5);
+        assert_eq!((s[0].staged, s[0].unstaged), ('M', ' '));
+        assert_eq!((s[1].staged, s[1].unstaged), (' ', 'M'));
+        assert!(s[2].untracked && s[2].path == "new file.txt");
+        assert_eq!(s[3].path, "to");
+        assert_eq!(
+            (s[4].path.as_str(), s[4].staged, s[4].unstaged),
+            ("c", 'A', 'M')
+        );
+    }
+
+    #[tokio::test]
+    async fn files_are_staged_unstaged_and_discarded_to_the_trash() {
+        let dir = repo();
+        let trash = dir
+            .join("../")
+            .join(format!("trash-{}", uuid::Uuid::new_v4()));
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        std::fs::write(dir.join("sub/b.txt"), "two\n").unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-qm", "base"]);
+        std::fs::write(dir.join("a.txt"), "ONE\n").unwrap();
+        std::fs::write(dir.join("sub/b.txt"), "TWO\n").unwrap();
+        std::fs::write(dir.join("sub/new.txt"), "new\n").unwrap();
+        std::fs::write(dir.join("*"), "star\n").unwrap();
+
+        // A path that is not a change is refused; a wildcard name is taken literally.
+        assert_eq!(
+            files_dir(&dir, Action::Stage, &["nope".into()], None)
+                .await
+                .unwrap_err(),
+            "not_changed"
+        );
+        files_dir(&dir, Action::Stage, &["*".into()], None)
+            .await
+            .unwrap();
+        assert_eq!(staged_names(&dir).await, "*\n");
+        files_dir(&dir, Action::Unstage, &["*".into()], None)
+            .await
+            .unwrap();
+        assert_eq!(staged_names(&dir).await, "");
+
+        files_dir(&dir, Action::Stage, &["a.txt".into()], None)
+            .await
+            .unwrap();
+        assert_eq!(staged_names(&dir).await, "a.txt\n");
+        // From a subfolder only its own changes can be named.
+        assert_eq!(
+            files_dir(&dir.join("sub"), Action::Stage, &["a.txt".into()], None)
+                .await
+                .unwrap_err(),
+            "not_changed"
+        );
+        files_dir(&dir.join("sub"), Action::Stage, &["sub/b.txt".into()], None)
+            .await
+            .unwrap();
+        assert_eq!(staged_names(&dir).await, "a.txt\nsub/b.txt\n");
+        files_dir(&dir, Action::Unstage, &["a.txt".into()], None)
+            .await
+            .unwrap();
+        assert_eq!(staged_names(&dir).await, "sub/b.txt\n");
+
+        // Discard needs somewhere to keep a copy.
+        assert_eq!(
+            files_dir(&dir, Action::Discard, &["a.txt".into()], None)
+                .await
+                .unwrap_err(),
+            "no_trash"
+        );
+        let out = files_dir(
+            &dir,
+            Action::Discard,
+            &["a.txt".into(), "sub/new.txt".into()],
+            Some(&trash),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+        assert!(!dir.join("sub/new.txt").exists());
+        assert_eq!(out.backups.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(trash.join("a.txt.discarded")).unwrap(),
+            "ONE\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(trash.join("new.txt.discarded")).unwrap(),
+            "new\n"
+        );
+        // Staged work is untouched by a discard.
+        assert_eq!(staged_names(&dir).await, "sub/b.txt\n");
+
+        // Commit only what is staged.
+        std::fs::write(dir.join("a.txt"), "again\n").unwrap();
+        crate::review::commit_staged_dir(&dir, "staged only")
+            .await
+            .unwrap();
+        let committed = git(&dir, &["show", "--name-only", "--format=", "HEAD"])
+            .await
+            .unwrap();
+        assert_eq!(committed, b"sub/b.txt\n");
+        assert_eq!(
+            crate::review::commit_staged_dir(&dir, "again")
+                .await
+                .unwrap_err(),
+            "nothing_staged"
+        );
+        // Something staged outside a subfolder session is not committed from there.
+        run(&dir, &["add", "a.txt"]);
+        std::fs::write(dir.join("sub/b.txt"), "three\n").unwrap();
+        run(&dir, &["add", "sub/b.txt"]);
+        assert_eq!(
+            crate::review::commit_staged_dir(&dir.join("sub"), "x")
+                .await
+                .unwrap_err(),
+            "staged_outside"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&trash).ok();
+    }
+
+    #[tokio::test]
+    async fn a_single_hunk_is_staged_unstaged_and_discarded() {
+        let dir = repo();
+        let trash = dir
+            .join("../")
+            .join(format!("trash-{}", uuid::Uuid::new_v4()));
+        let base: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(dir.join("f.txt"), &base).unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-qm", "base"]);
+        let edited = base
+            .replace("line 2\n", "line two\n")
+            .replace("line 28\n", "line twenty-eight\n");
+        std::fs::write(dir.join("f.txt"), &edited).unwrap();
+
+        let review =
+            crate::review::review_dir_area(dir.to_str().unwrap(), crate::review::Area::Unstaged)
+                .await
+                .unwrap();
+        let (_, hunks) = split_hunks(&review.diff);
+        assert_eq!(hunks.len(), 2, "{}", review.diff);
+        assert_eq!(review.files.len(), 1);
+
+        // A hunk that is not in the diff (stale or made up) is refused.
+        assert_eq!(
+            hunk_dir(&dir, Action::Stage, "f.txt", "@@ -1 +1 @@\n-x\n+y\n", None)
+                .await
+                .unwrap_err(),
+            "hunk_changed"
+        );
+        hunk_dir(&dir, Action::Stage, "f.txt", &hunks[0], None)
+            .await
+            .unwrap();
+        let staged =
+            crate::review::review_dir_area(dir.to_str().unwrap(), crate::review::Area::Staged)
+                .await
+                .unwrap();
+        assert!(staged.diff.contains("+line two") && !staged.diff.contains("twenty-eight"));
+        assert_eq!(review_state(&dir).await, ('M', 'M'));
+
+        let (_, staged_hunks) = split_hunks(&staged.diff);
+        hunk_dir(&dir, Action::Unstage, "f.txt", &staged_hunks[0], None)
+            .await
+            .unwrap();
+        assert_eq!(review_state(&dir).await, (' ', 'M'));
+
+        // Discard the second hunk only: the first stays in the work tree.
+        hunk_dir(&dir, Action::Discard, "f.txt", &hunks[1], Some(&trash))
+            .await
+            .unwrap();
+        let now = std::fs::read_to_string(dir.join("f.txt")).unwrap();
+        assert!(now.contains("line two\n") && now.contains("line 28\n"));
+        assert_eq!(
+            std::fs::read_to_string(trash.join("f.txt.discarded")).unwrap(),
+            edited
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&trash).ok();
+    }
+
+    #[tokio::test]
+    async fn subfolder_review_uses_root_relative_paths() {
+        let dir = repo();
+        std::fs::write(dir.join("sub/old.txt"), "one\n").unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-qm", "base"]);
+        std::fs::write(dir.join("sub/old.txt"), "two\n").unwrap();
+        std::fs::write(dir.join("sub/new.txt"), "new\n").unwrap();
+        std::fs::write(dir.join("outside.txt"), "outside\n").unwrap();
+        let sub = dir.join("sub");
+        let r =
+            crate::review::review_dir_area(sub.to_str().unwrap(), crate::review::Area::Unstaged)
+                .await
+                .unwrap();
+        assert_eq!(r.files.len(), 2);
+        assert!(r.diff.contains("b/sub/new.txt") && r.diff.contains("b/sub/old.txt"));
+        assert!(!r.diff.contains("outside.txt"));
+        files_dir(&sub, Action::Stage, &["sub/new.txt".into()], None)
+            .await
+            .unwrap();
+        crate::review::commit_staged_dir(&sub, "new file")
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("sub/old.txt")).unwrap(),
+            "two\n"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn staged_deletion_and_recreated_file_share_one_path() {
+        let states = parse_status(b"D  file\0?? file\0");
+        assert_eq!(states.len(), 1);
+        assert_eq!(
+            (states[0].staged, states[0].unstaged, states[0].untracked),
+            ('D', '?', true)
+        );
+    }
+
+    /// A stand-in `gh` that logs its arguments and answers from canned files.
+    #[cfg(unix)]
+    fn fake_gh(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            dir.join("view.json"),
+            r#"{"number":7,"reviews":[{"author":{"login":"rev"},"body":"Please rename","state":"CHANGES_REQUESTED","submittedAt":"2026-01-02T00:00:00Z"},{"author":{"login":"bot"},"body":"","state":"APPROVED","submittedAt":"2026-01-01T00:00:00Z"}],"comments":[{"author":{"login":"pm"},"body":"Looks good","createdAt":"2026-01-03T00:00:00Z","url":"https://github.com/o/r/pull/7#c1"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("inline.json"),
+            r#"[{"user":{"login":"rev"},"body":"off by one","path":"src/a.rs","line":null,"original_line":12,"html_url":"https://github.com/o/r/pull/7#d1","created_at":"2026-01-01T12:00:00Z"}]"#,
+        )
+        .unwrap();
+        let bin = dir.join("gh");
+        let d = dir.display();
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{d}/gh.log'\ncase \"$1 $2\" in\n  'pr view') cat '{d}/view.json' ;;\n  'api repos/{{owner}}/{{repo}}/pulls/7/comments?sort=created&direction=desc&per_page=100') cat '{d}/inline.json' ;;\n  'pr checks') printf '[{{\"name\":\"test\",\"bucket\":\"fail\"}}]'; exit 1 ;;\n  'pr create') echo 'https://github.com/o/r/pull/8' ;;\n  *) echo unexpected >&2; exit 1 ;;\nesac\n"
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_comments_and_pull_requests_go_through_gh() {
+        let _slot = crate::sessions::owned::test_gate::slot().await;
+        let dir = repo();
+        let gh = fake_gh(&dir);
+        let c = pr_comments_dir(&gh, &dir, false).await.unwrap();
+        let kinds: Vec<&str> = c.iter().map(|c| c.kind.as_str()).collect();
+        assert_eq!(kinds, ["inline", "review", "comment"]);
+        assert_eq!(c[0].path.as_deref(), Some("src/a.rs"));
+        assert_eq!(c[0].line, Some(12));
+        assert_eq!(c[1].state.as_deref(), Some("CHANGES_REQUESTED"));
+        let checks = gh_at(&gh, &dir, &["pr", "checks", "--json", "name,bucket"])
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&checks).contains("fail"));
+        let url = crate::review::create_pr_at(&gh, &dir, "Title", "Body\nmore")
+            .await
+            .unwrap();
+        assert_eq!(url, "https://github.com/o/r/pull/8");
+        let log = std::fs::read_to_string(dir.join("gh.log")).unwrap();
+        assert!(
+            log.contains("pr\ncreate\n--title\nTitle\n--body\nBody\nmore\n"),
+            "{log}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    async fn review_state(dir: &Path) -> (char, char) {
+        let s = file_states(dir).await.unwrap();
+        (s[0].staged, s[0].unstaged)
+    }
+}

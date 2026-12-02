@@ -425,7 +425,7 @@ fn update_event(update: &Value, seg: &mut Segments) -> Option<live::Ev> {
                 .get("messageId")
                 .and_then(Value::as_str)
                 .map(str::to_owned)
-                .unwrap_or_else(|| format!("acp-{}", seg.count));
+                .unwrap_or_else(|| format!("local-acp:{}", seg.count));
             Some(live::Ev::Append {
                 seg: Some(id),
                 text: text.to_owned(),
@@ -1909,13 +1909,22 @@ fn finish_turn(peer: &Peer, id: &str, turns: &AtomicUsize, failure: Option<Strin
         .lock()
         .map(|g| g.cancelled.contains_key(&key(AGY, id)))
         .unwrap_or(false);
+    let interrupted = cancelled || failure.is_some();
     if let Some(msg) = failure
         && !cancelled
     {
         set_error(AGY, id, &msg);
     }
     if left == 0 && !peer.woke() && !crate::approvals::waiting("antigravity", id) {
-        live::apply(AGY, id, live::Ev::End);
+        live::apply(
+            AGY,
+            id,
+            if interrupted {
+                live::Ev::Interrupted
+            } else {
+                live::Ev::End
+            },
+        );
         set_busy(AGY, id, false);
         // The process is ending: its reader reads the stop's mark at the exit.
         if !peer.is_closed()

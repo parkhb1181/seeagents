@@ -1,11 +1,13 @@
 import { InlineError, LoadingMessage, Button, IconButton } from './common';
 import type { RewindTarget } from '../lib/checkpoints';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ArrowDown, Bookmark, X, ChevronDown, Pencil } from 'lucide-react';
 import { useT } from '../i18n';
 import { buildBlocksIncremental, type Block } from '../lib/blocks';
 import type { Pending } from '../lib/live';
-import type { LiveStore } from '../lib/useLive';
+import { NO_STORE, type LiveStore } from '../lib/useLive';
+import { ApiError } from '../api';
+import { phoneMode } from '../lib/phone';
 import type { ChatEvent } from '../types';
 import { Skeleton } from './ui';
 import { BlockView, type PromptActions } from './TranscriptBlocks';
@@ -15,12 +17,41 @@ import { LiveTail } from './LiveTail';
 const noop = () => {};
 const NO_PENDING: Pending[] = [];
 
+function ConnectionStatus({ feed, state, reconnect, waiting }: {
+  feed: LiveStore | null; state: SessionEventsState; reconnect: () => void; waiting: boolean;
+}) {
+  const { t } = useT();
+  const store = feed ?? NO_STORE;
+  const connection = useSyncExternalStore(store.subscribe, store.connection, store.connection);
+  const auth = connection === 'auth' || state.error instanceof ApiError && state.error.status === 401;
+  const fileMissing = state.error instanceof ApiError && state.error.status === 404;
+  const lost = connection === 'disconnected' || Boolean(state.error && !fileMissing);
+  const outage = connection === 'disconnected' ? store.connectionSince() : undefined;
+  const [elapsed, setElapsed] = useState(false);
+  const long = elapsed || outage !== undefined && Date.now() - outage >= 10_000;
+  useEffect(() => {
+    setElapsed(false);
+    if (!lost && !waiting) return;
+    const remaining = outage === undefined ? 10_000 : Math.max(0, outage + 10_000 - Date.now());
+    const timer = setTimeout(() => setElapsed(true), remaining);
+    return () => clearTimeout(timer);
+  }, [lost, waiting, outage]);
+  const message = auth ? (phoneMode() ? 'phoneApp.revoked' : 'tx.reauth') : lost ? 'tx.disconnected' : waiting ? 'tx.awaitingRecord' :
+    connection === 'connecting' ? 'tx.connecting' : null;
+  return <div className="tx-connection">
+    <span role="status" title={message ? t(message) : undefined}>{message ? t(message) : ''}</span>
+    {(auth || long && lost) && <button type="button" className="link-btn" onClick={reconnect}>{t('tx.reconnect')}</button>}
+    {(auth || long && (lost || waiting)) && <button type="button" className="link-btn" onClick={state.refresh}>{t('tx.reloadHistory')}</button>}
+  </div>;
+}
+
 export const Transcript = memo(function Transcript({
   state,
   live,
   changesOnly,
   pending = NO_PENDING,
   feed = null,
+  reconnect,
   onRetry = noop,
   onDiscard = noop,
   prompt,
@@ -38,6 +69,7 @@ export const Transcript = memo(function Transcript({
   pending?: Pending[];
   /** The session's live feed (owned sessions): the reply streaming in. */
   feed?: LiveStore | null;
+  reconnect?: () => void;
   onRetry?: (id: number) => void;
   onDiscard?: (id: number) => void;
   /** Edit / send again for the last prompt (absent where sending is not possible). */
@@ -57,6 +89,7 @@ export const Transcript = memo(function Transcript({
   const seenCount = useRef(0);
   const [following, setFollowing] = useState(true);
   const [showing, setShowing] = useState(false);
+  const [waiting, setWaiting] = useState(false);
 
   const previousBlocks = useRef<{ events: ChatEvent[]; blocks: Block[] }>({ events: [], blocks: [] });
   const allBlocks = useMemo(() => {
@@ -189,6 +222,7 @@ export const Transcript = memo(function Transcript({
   const empty = !state.loading && blocks.length === 0 && pending.length === 0 && !showing;
   return (
     <div className="tx-wrap tx-with-chapters">
+      <ConnectionStatus feed={feed} state={state} waiting={waiting} reconnect={reconnect ?? state.refresh} />
       {!changesOnly && chapterEntries.length > 0 && <div className="chapter-bar">
         <button type="button" className="foot-pick chapter-toggle" ref={chapterToggle} aria-expanded={chapterOpen} onClick={() => setChapterOpen(v => !v)}>
           <Bookmark size={14} aria-hidden="true" /> {t('chapter.title')} ({chapterEntries.length}) <ChevronDown size={12} aria-hidden="true" />
@@ -233,7 +267,7 @@ export const Transcript = memo(function Transcript({
           )}
           {empty && !state.error && <p className="muted">{changesOnly ? t(state.hasOlder ? 'tx.noLoadedChanges' : 'tx.noChanges') : t(onChapter ? 'tx.emptyBookmark' : 'tx.empty')}</p>}
           {blocks.map((b, i) => (
-            <BlockView key={b.key} block={b} actions={i === lastUser ? prompt : undefined} rewind={rewind} fork={fork} chapterName={chapters?.[b.key]} onChapter={onChapter} />
+            <BlockView key={b.key} block={b} readMore={state.readMore} actions={i === lastUser ? prompt : undefined} rewind={rewind} fork={fork} chapterName={chapters?.[b.key]} onChapter={onChapter} />
           ))}
           <LiveTail
             feed={feed}
@@ -241,7 +275,7 @@ export const Transcript = memo(function Transcript({
             ready={state.synced}
             pending={pending}
             changesOnly={changesOnly}
-            refresh={state.refresh}
+            onWaiting={setWaiting}
             onRetry={onRetry}
             onDiscard={onDiscard}
             onShowing={setShowing}

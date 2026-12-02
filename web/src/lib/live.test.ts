@@ -96,8 +96,8 @@ describe('live reply', () => {
     // Once its own (masked) message lands after that point, it is caught up.
     const later = [...turn, { kind: 'say', key: 's2', text: 'See ⁣masked⁣ for the fix' }];
     expect(caughtUp('See /src/main.rs for the fix', later, false, { since })).toBe(true);
-    // Without a known start (the reply had ended when first seen): any reply after the prompt.
-    expect(caughtUp('See /src/main.rs for the fix', turn, false)).toBe(true);
+    // An unknown start still requires the body to match.
+    expect(caughtUp('See /src/main.rs for the fix', turn, false)).toBe(false);
     // Nothing before it yet can be it.
     expect(caughtUp('See /src/x', turn, false, { since: Number.POSITIVE_INFINITY })).toBe(false);
   });
@@ -109,7 +109,7 @@ describe('live reply', () => {
     ];
     // The second reply began when the transcript still ended at the prompt.
     const since = sinceIndex(turn, 'u');
-    expect(caughtUp('See /src/main.rs', turn, false, { since })).toBe(true);
+    expect(caughtUp('See /src/main.rs', turn, false, { since })).toBe(false);
     expect(caughtUp('See /src/main.rs', turn, false, { since, previous: 'Let me look at the code first.' })).toBe(false);
   });
 
@@ -180,4 +180,22 @@ it('accepts LF and CRLF SSE frames split across chunks', () => {
   const b = sseFrames(a.rest + '\ndata: {"text":"y"}\n\n');
   expect(b.data).toEqual(['{"text":"x"}', '{"text":"y"}']);
   expect(b.rest).toBe('');
+});
+
+it('compares all visible text and rejects a shorter, truncated, or unrelated record', () => {
+  const shared = 'same prefix '.repeat(16);
+  const reply = shared + 'last paragraph';
+  const say = (text: string) => ({ kind: 'say', text });
+  expect(caughtUp(reply, [say(shared)], false)).toBe(false);
+  expect(caughtUp(reply, [say(shared + 'other paragraph')], false)).toBe(false);
+  expect(caughtUp(reply, [{ ...say(reply + '…'), truncated: true }], false)).toBe(false);
+  expect(caughtUp(reply, [say(shared), say(reply)], false)).toBe(true);
+  expect(caughtUp('OK', [say('different')], false)).toBe(false);
+  expect(caughtUp('See /project/file then run tests', [say('See ⁣masked⁣')], false)).toBe(false);
+});
+
+it('uses body evidence when an ACP message and a transcript step have different ID schemes', () => {
+  const blocks = [{ kind: 'say', text: 'Full answer on disk', step_index: 14 }];
+  expect(caughtUp('Full answer', blocks, false, { message_id: 'provider-message' })).toBe(true);
+  expect(caughtUp('Full answer', blocks, false, { message_id: 'step:13' })).toBe(false);
 });

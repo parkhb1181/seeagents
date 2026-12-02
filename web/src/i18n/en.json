@@ -109,6 +109,15 @@
     "more": "More actions"
   },
   "tx": {
+    "disconnected": "Disconnected · Reconnecting…",
+    "reconnect": "Reconnect",
+    "reloadHistory": "Reload history",
+    "connecting": "Connecting…",
+    "awaitingRecord": "Waiting for the transcript…",
+    "reauth": "To sign in again, open the desktop app or run seeagents open.",
+    "interrupted": "Reply interrupted.",
+    "cut": "The rest of this reply will be available in the transcript.",
+    "readMore": "Read more",
     "hidden": "hidden",
     "label": "Conversation",
     "ranCommands": "Ran {n} commands",

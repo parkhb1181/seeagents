@@ -7,6 +7,7 @@
  * local network (`/m/api/rpc`) or through the relay (`/v1/rpc/<desktop>`).
  */
 import nacl from 'tweetnacl';
+import { isLiveSnapshot, type LiveSnapshot } from './live';
 import { sha256 } from '@noble/hashes/sha256';
 
 const STORE = 'seeagents.phone';
@@ -300,14 +301,10 @@ export class PhoneError extends Error {
 }
 
 /** One sealed request to the desktop; resolves with `{ status, body }`. */
-export async function phoneRequest(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<{ status: number; body: unknown }> {
+export async function phoneRequest(method: string, path: string, body?: unknown, signal?: AbortSignal, rid = b64(nacl.randomBytes(12))): Promise<{ status: number; body: unknown }> {
   const creds = loadCreds();
   if (!creds) throw new PhoneError(401, 'unpaired');
   const key = keyOf(creds);
-  const rid = b64(nacl.randomBytes(12));
-  if (method === 'GET' && /^\/api\/sessions\/[^/]+\/[^/]+\/live$/.test(path)) {
-    liveWatch = { subscription: rid, seq: 0, signal };
-  }
   const env = seal(key, { ts: Date.now(), rid, method, path, body: body ?? null });
   let res: Response;
   try {
@@ -333,15 +330,62 @@ export interface PhoneEvent {
   data: unknown;
 }
 
-type LiveWatch = { subscription: string; seq: number; signal?: AbortSignal };
-let liveWatch: LiveWatch | undefined;
+interface LiveWatch {
+  subscription: string;
+  seq: number;
+}
+interface PhoneFrame extends LiveWatch {
+  provider: string;
+  id: string;
+  snap: LiveSnapshot;
+  cut?: boolean;
+}
 
-export function acceptLiveFrame(watch: LiveWatch | undefined, data: unknown): boolean {
-  if (!watch || watch.signal?.aborted || !data || typeof data !== 'object') return false;
+type WatchOffer = LiveWatch & { epoch: number; path: string };
+let currentWatch: WatchOffer | undefined;
+let offeredWatch: WatchOffer | undefined;
+let eventsEpoch = 0;
+let eventsOpen = false;
+export const phoneWatchReady = () => eventsOpen && currentWatch?.epoch === eventsEpoch;
+export function resetPhoneWatch() {
+  currentWatch = offeredWatch = undefined;
+}
+
+export function acceptLiveFrame(watch: LiveWatch | undefined, data: unknown): data is PhoneFrame {
+  if (!watch || !data || typeof data !== 'object') return false;
   if (!('subscription' in data) || data.subscription !== watch.subscription || !('seq' in data)) return false;
   if (typeof data.seq !== 'number' || !Number.isSafeInteger(data.seq) || data.seq <= watch.seq) return false;
+  if (!('snap' in data) || !isLiveSnapshot(data.snap)) return false;
+  if (!('provider' in data) || typeof data.provider !== 'string' || !('id' in data) || typeof data.id !== 'string') return false;
+  if ('path' in watch && watch.path !== `/api/sessions/${data.provider}/${encodeURIComponent(data.id)}/live`) return false;
   watch.seq = data.seq;
   return true;
+}
+
+function takeFrame(data: unknown): data is PhoneFrame {
+  if (acceptLiveFrame(offeredWatch, data)) {
+    currentWatch = offeredWatch;
+    offeredWatch = undefined;
+    return true;
+  }
+  return acceptLiveFrame(currentWatch, data);
+}
+
+/** The deadline covers only the RPC. Its watch remains valid during the next renewal. */
+export async function renewPhoneWatch(path: string, signal: AbortSignal): Promise<void> {
+  const offer = { subscription: b64(nacl.randomBytes(12)), seq: 0, epoch: eventsEpoch, path };
+  offeredWatch = offer;
+  try {
+    const { status, body } = await phoneRequest('GET', path, undefined, signal, offer.subscription);
+    if (status !== 200) throw new PhoneError(status, 'live_watch_failed');
+    const frame = (body as { frame?: unknown } | null)?.frame;
+    if (takeFrame(frame)) window.dispatchEvent(new CustomEvent('seeagents:phone-live', { detail: frame }));
+    // Older desktops deliver the initial snapshot on the event channel only.
+    if (frame && currentWatch !== offer) throw new PhoneError(0, 'bad_live_snapshot');
+  } catch (error) {
+    if (offeredWatch === offer) offeredWatch = undefined;
+    throw error;
+  }
 }
 
 /**
@@ -354,7 +398,7 @@ export function lanEventsUrl(device: string, key: Uint8Array, now = Date.now()):
 }
 
 /** Live events from the desktop (decrypted). Returns a stop function. */
-export function subscribe(onEvent: (e: PhoneEvent) => void, onOpen?: () => void): () => void {
+export function subscribe(onEvent: (e: PhoneEvent) => void, onOpen?: () => void, onLost?: () => void): () => void {
   const creds = loadCreds();
   if (!creds || typeof EventSource === 'undefined') return () => {};
   const key = keyOf(creds);
@@ -367,27 +411,42 @@ export function subscribe(onEvent: (e: PhoneEvent) => void, onOpen?: () => void)
       ? lanEventsUrl(creds.device, key)
       : `${creds.via}/v1/events/${creds.desktop}?device=${encodeURIComponent(creds.device)}&token=${relayToken(key)}`;
     source = new EventSource(url);
-    source.onopen = () => onOpen?.();
+    source.onopen = () => { eventsEpoch++; eventsOpen = true; onOpen?.(); };
     source.onmessage = (m) => {
       try {
         const env = JSON.parse(m.data) as Envelope;
         const ev = open<PhoneEvent>(key, env);
-        if (!stopped && ev && (ev.type !== 'live' || acceptLiveFrame(liveWatch, ev.data))) onEvent(ev);
+        if (!stopped && ev && (ev.type !== 'live' || takeFrame(ev.data))) onEvent(ev);
       } catch {
         /* ignore malformed frames */
       }
     };
-    if (lan) {
-      // A LAN proof works once: reconnect with a new one instead of the browser's retry.
-      source.onerror = () => {
+    source.onerror = () => {
+      eventsOpen = false;
+      onLost?.();
+      if (lan) {
         source.close();
         if (!stopped) retry = setTimeout(connect, 3000);
-      };
-    }
+      }
+    };
   };
+  const reopen = () => {
+    clearTimeout(retry);
+    source.onopen = source.onerror = source.onmessage = null;
+    source.close();
+    eventsOpen = false;
+    onLost?.();
+    connect();
+  };
+  const foreground = () => { if (!document.hidden) reopen(); };
   connect();
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', foreground);
+  window.addEventListener('seeagents:phone-reconnect', reopen);
   return () => {
     stopped = true;
+    eventsOpen = false;
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', foreground);
+    window.removeEventListener('seeagents:phone-reconnect', reopen);
     clearTimeout(retry);
     source.close();
   };

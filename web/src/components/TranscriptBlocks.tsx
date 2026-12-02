@@ -197,7 +197,7 @@ function LinkButtons({ text }: { text: string }) {
   );
 }
 
-export const BlockView = memo(function BlockView({ block, actions, rewind, fork, chapterName, onChapter }: { block: Block; actions?: PromptActions; rewind?: (target: RewindTarget) => void; fork?: (target: RewindTarget) => void; chapterName?: string | null; onChapter?: (key: string, name: string | null) => void }) {
+export const BlockView = memo(function BlockView({ block, readMore, actions, rewind, fork, chapterName, onChapter }: { block: Block; readMore?: (key: string) => void; actions?: PromptActions; rewind?: (target: RewindTarget) => void; fork?: (target: RewindTarget) => void; chapterName?: string | null; onChapter?: (key: string, name: string | null) => void }) {
   const { t } = useT();
   const chapterLabel = t(chapterName ? 'chapter.remove' : 'chapter.pin');
   const chapter = onChapter && (block.kind === 'user' || block.kind === 'say') && (
@@ -213,6 +213,7 @@ export const BlockView = memo(function BlockView({ block, actions, rewind, fork,
       return (
         <div className="tx-msg" tabIndex={-1} data-message-key={block.key}>
           <MaskedContent><Markdown text={block.text} /></MaskedContent>
+          {block.truncated && block.body_hash && readMore && <button type="button" className="link-btn small" onClick={() => readMore(block.key)}>{t('tx.readMore')}</button>}
           <LinkButtons text={block.text} />
           <MsgActions text={block.text} at={block.at}>
             {fork && <IconButton className="icon-sm" label={t('chapter.fork')}

@@ -145,13 +145,13 @@ it('retries just the failed PC without replacing the push subscription again', a
 
 it('only accepts increasing snapshots for the current live request', async () => {
   const { acceptLiveFrame } = await import('./phone');
-  const ctl = new AbortController();
-  const watch = { subscription: 'new', seq: 0, signal: ctl.signal };
-  expect(acceptLiveFrame(watch, { subscription: 'old', seq: 10 })).toBe(false);
-  expect(acceptLiveFrame(watch, { subscription: 'new', seq: 3 })).toBe(true);
-  for (const seq of [3, 2, 3.5]) expect(acceptLiveFrame(watch, { subscription: 'new', seq })).toBe(false);
-  ctl.abort();
-  expect(acceptLiveFrame(watch, { subscription: 'new', seq: 4 })).toBe(false);
+  const watch = { subscription: 'new', seq: 0 };
+  const snap = { version: 1, segment: 1, running: true, done: false, text: 'hello' };
+  const target = { provider: 'claude', id: 'test' };
+  expect(acceptLiveFrame(watch, { ...target, subscription: 'old', seq: 10, snap })).toBe(false);
+  expect(acceptLiveFrame(watch, { ...target, subscription: 'new', seq: 3, snap })).toBe(true);
+  for (const seq of [3, 2, 3.5]) expect(acceptLiveFrame(watch, { ...target, subscription: 'new', seq, snap })).toBe(false);
+  expect(acceptLiveFrame(watch, { ...target, subscription: 'new', seq: 4, snap: {} })).toBe(false);
 });
 
 it('keeps the local pairing until the worker key deletion commits', async () => {
@@ -179,6 +179,75 @@ it('keeps the local pairing until the worker key deletion commits', async () => 
     expect(setItem).toHaveBeenCalledWith('seeagents.phone.hosts', JSON.stringify({ active: null, hosts: [] }));
     expect(loadCreds()).toBeNull();
   } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('delivers done at 11s, keeps the old watch through a failed renewal, and promotes only a validated snapshot', async () => {
+  const { vi } = await import('vitest');
+  vi.useFakeTimers();
+  const key = new Uint8Array(32).fill(7);
+  const host = { desktop: 'fixture', device: 'phone', key: b64(key), via: 'lan' };
+  vi.stubGlobal('localStorage', { getItem: () => JSON.stringify({ active: host.desktop, hosts: [host] }) });
+  vi.stubGlobal('window', new EventTarget());
+  let source!: { onmessage: (m: { data: string }) => void };
+  vi.stubGlobal('EventSource', class {
+    constructor() { source = this as unknown as typeof source; }
+    close() {}
+  });
+  const snap = { version: 1, segment: 1, text: 'first', running: true, user: null, done: false };
+  const frame = (subscription: string, seq: number, done = false) => ({
+    provider: 'claude', id: 'test', subscription, seq, snap: { ...snap, running: !done, done },
+  });
+  let rid = '';
+  let status = 200;
+  let finish: (() => void) | undefined;
+  let defer = false;
+  vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+    rid = open<{ rid: string }>(key, JSON.parse(init.body).env)!.rid;
+    const env = seal(key, { rid, status, body: status === 200 ? { frame: frame(rid, 1) } : {} });
+    if (defer) await new Promise<void>(r => { finish = r; });
+    return { ok: true, status: 200, json: async () => ({ env }) };
+  }));
+  let stop: (() => void) | undefined;
+  try {
+    vi.resetModules();
+    const { renewPhoneWatch, subscribe } = await import('./phone');
+    const seen: unknown[] = [];
+    window.addEventListener('seeagents:phone-live', e => seen.push((e as CustomEvent).detail));
+    stop = subscribe(e => seen.push(e.data));
+    const path = '/api/sessions/claude/test/live';
+    const rpc = new AbortController();
+    setTimeout(() => rpc.abort(), 10_000);
+    await renewPhoneWatch(path, rpc.signal);
+    const first = rid;
+    expect(seen).toEqual([frame(first, 1)]);
+    const deliver = (data: unknown) => source.onmessage({ data: JSON.stringify(seal(key, { type: 'live', data })) });
+    await vi.advanceTimersByTimeAsync(11_000);
+    expect(rpc.signal.aborted).toBe(true);
+    deliver(frame(first, 2, true));
+    expect(seen.at(-1)).toEqual(frame(first, 2, true));
+    await vi.advanceTimersByTimeAsync(4000);
+    status = 503;
+    await expect(renewPhoneWatch(path, new AbortController().signal)).rejects.toMatchObject({ status: 503 });
+    deliver(frame(first, 3, true));
+    expect(seen.at(-1)).toEqual(frame(first, 3, true));
+    status = 200;
+    defer = true;
+    const next = renewPhoneWatch(path, new AbortController().signal);
+    const second = rid;
+    deliver({ ...frame(second, 1), snap: null });
+    deliver(frame(first, 4, true));
+    expect(seen.at(-1)).toEqual(frame(first, 4, true));
+    deliver(frame(second, 2, true)); // first valid new event beats the RPC reply
+    finish!();
+    await next;
+    deliver(frame(first, 5));
+    expect(seen.at(-1)).toEqual(frame(second, 2, true));
+    expect(seen).toHaveLength(5);
+  } finally {
+    stop?.();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   }
 });

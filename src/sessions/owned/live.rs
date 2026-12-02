@@ -23,6 +23,14 @@ pub struct UserMsg {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Snapshot {
+    /// Unique to this watch channel, including after eviction or a server restart.
+    pub generation: uuid::Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<&'static str>,
+    #[serde(skip)]
+    claude_message: Option<String>,
     /// Bumped on every change.
     pub version: u64,
     /// A turn is running.
@@ -33,6 +41,9 @@ pub struct Snapshot {
     pub text: String,
     /// The turn that produced `text` has ended.
     pub done: bool,
+    /// The provider finished a message or reported idle; the file may now have
+    /// its final record even while the turn controller awaits an acknowledgement.
+    pub awaiting_record: bool,
     /// Counts the reply messages: a new one replaces `text`.
     pub segment: u64,
     /// Approvals and questions this session waits on, answered in SeeAgents.
@@ -42,7 +53,7 @@ pub struct Snapshot {
     /// The last summary SeeAgents saw finish.
     pub compacted: Option<Compacted>,
     /// Which provider message `text` belongs to (Codex item, Antigravity step).
-    #[serde(skip)]
+    #[serde(rename = "message_id", skip_serializing_if = "local_segment")]
     seg_id: Option<String>,
     #[serde(skip)]
     sent_generation: u64,
@@ -50,6 +61,11 @@ pub struct Snapshot {
     compact_generation: Option<u64>,
     #[serde(skip)]
     quiet_since: Option<std::time::Instant>,
+}
+
+// ACP can omit messageId; those local segment boundaries have no file identifier.
+fn local_segment(id: &Option<String>) -> bool {
+    id.as_ref().is_none_or(|s| s.starts_with("local-acp:"))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -67,11 +83,26 @@ pub struct Compacted {
 #[derive(Debug, PartialEq)]
 pub enum Ev {
     /// A new reply message begins (Claude text block): `text` starts over.
-    Segment,
+    Segment(Option<u64>),
+    ClaudeMessage(String),
+    Turn(String),
+    Interrupted,
+    CheckRecord,
     /// More text of the message `seg` (`None`: the current one).
-    Append { seg: Option<String>, text: String },
+    Append {
+        seg: Option<String>,
+        text: String,
+    },
     /// The whole text so far of message `seg`.
-    Replace { seg: Option<String>, text: String },
+    Replace {
+        seg: Option<String>,
+        text: String,
+    },
+    /// An authoritative provider message (the complete item can repair missed deltas).
+    FinalText {
+        seg: Option<String>,
+        text: String,
+    },
     /// The turn ended.
     End,
     /// A turn runs, maybe one the agent started on its own (a background task woke it).
@@ -86,7 +117,22 @@ pub enum Ev {
 impl Snapshot {
     pub(super) fn apply(&mut self, ev: Ev) {
         match ev {
-            Ev::Segment => self.new_segment(None),
+            Ev::Segment(index) => {
+                let id = self
+                    .claude_message
+                    .as_ref()
+                    .zip(index)
+                    .map(|(m, i)| format!("{m}:{i}"));
+                self.new_segment(id);
+            }
+            Ev::ClaudeMessage(id) => self.claude_message = Some(id),
+            Ev::Turn(id) => {
+                if self.done {
+                    self.new_segment(None);
+                }
+                self.turn_id = Some(id);
+                self.running = true;
+            }
             Ev::Append { seg, text } => {
                 self.enter(seg);
                 self.text.push_str(&text);
@@ -95,7 +141,24 @@ impl Snapshot {
                 self.enter(seg);
                 self.text = text;
             }
-            Ev::End => {
+            Ev::CheckRecord => self.awaiting_record = true,
+            Ev::FinalText { seg, text } => {
+                if !self.done {
+                    self.enter(seg);
+                    self.text = text;
+                } else if seg.is_none() || seg == self.seg_id {
+                    self.text = text;
+                }
+                self.awaiting_record = true;
+            }
+            Ev::End | Ev::Interrupted => {
+                self.end_reason = Some(
+                    if ev == Ev::Interrupted || self.end_reason == Some("interrupted") {
+                        "interrupted"
+                    } else {
+                        "completed"
+                    },
+                );
                 self.running = false;
                 self.done = true;
                 self.compacting = false;
@@ -122,17 +185,17 @@ impl Snapshot {
 
     /// Text arrives: the turn runs, and a different message starts its own segment.
     fn enter(&mut self, seg: Option<String>) {
-        if self.done {
-            // A turn queued behind the last one has begun.
-            self.new_segment(seg.clone());
-        } else if seg.is_some() && seg != self.seg_id {
-            self.new_segment(seg.clone());
+        self.awaiting_record = false;
+        if self.done || (seg.is_some() && seg != self.seg_id) {
+            self.new_segment(seg);
         }
         self.running = true;
         self.done = false;
     }
 
     fn new_segment(&mut self, seg: Option<String>) {
+        self.awaiting_record = false;
+        self.end_reason = None;
         self.text.clear();
         self.segment += 1;
         self.seg_id = seg;
@@ -160,11 +223,18 @@ const MAX_QUIET: usize = 256;
 static LIVE: LazyLock<Mutex<HashMap<String, watch::Sender<Snapshot>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+fn new_channel() -> watch::Sender<Snapshot> {
+    watch::channel(Snapshot {
+        generation: uuid::Uuid::new_v4(),
+        quiet_since: Some(std::time::Instant::now()),
+        ..Snapshot::default()
+    })
+    .0
+}
+
 fn with(provider: ProviderKind, id: &str, f: impl FnOnce(&mut Snapshot)) {
     let Ok(mut map) = LIVE.lock() else { return };
-    let tx = map
-        .entry(key(provider, id))
-        .or_insert_with(|| watch::channel(Snapshot::default()).0);
+    let tx = map.entry(key(provider, id)).or_insert_with(new_channel);
     tx.send_modify(|s| {
         f(s);
         s.quiet_since = (!s.running && s.approvals.is_empty()).then(std::time::Instant::now);
@@ -183,9 +253,7 @@ pub fn set_approvals(k: &str, list: Vec<crate::approvals::Approval>) {
     if list.is_empty() && !map.contains_key(k) {
         return;
     }
-    let tx = map
-        .entry(k.to_owned())
-        .or_insert_with(|| watch::channel(Snapshot::default()).0);
+    let tx = map.entry(k.to_owned()).or_insert_with(new_channel);
     tx.send_modify(|s| {
         s.approvals = list;
         s.quiet_since = (!s.running && s.approvals.is_empty()).then(std::time::Instant::now);
@@ -240,7 +308,7 @@ pub fn apply(provider: ProviderKind, id: &str, ev: Ev) {
 pub fn ended(provider: ProviderKind, id: &str) {
     with(provider, id, |s| {
         if s.running {
-            s.apply(Ev::End);
+            s.apply(Ev::Interrupted);
         }
     });
 }
@@ -250,15 +318,7 @@ pub fn ended(provider: ProviderKind, id: &str) {
 pub fn subscribe(provider: ProviderKind, id: &str) -> watch::Receiver<Snapshot> {
     let mut map = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     let k = key(provider, id);
-    map.entry(k)
-        .or_insert_with(|| {
-            watch::channel(Snapshot {
-                quiet_since: Some(std::time::Instant::now()),
-                ..Snapshot::default()
-            })
-            .0
-        })
-        .subscribe()
+    map.entry(k).or_insert_with(new_channel).subscribe()
 }
 
 pub(super) fn sweep() {
@@ -304,10 +364,14 @@ pub fn claude_event(v: &Value) -> Option<Ev> {
         "stream_event" => {
             let e = v.get("event")?;
             match e.get("type").and_then(Value::as_str)? {
+                "message_start" => e
+                    .pointer("/message/id")
+                    .and_then(Value::as_str)
+                    .map(|id| Ev::ClaudeMessage(id.to_owned())),
                 "content_block_start"
                     if e.pointer("/content_block/type").and_then(Value::as_str) == Some("text") =>
                 {
-                    Some(Ev::Segment)
+                    Some(Ev::Segment(e["index"].as_u64()))
                 }
                 "content_block_delta"
                     if e.pointer("/delta/type").and_then(Value::as_str) == Some("text_delta") =>
@@ -320,6 +384,25 @@ pub fn claude_event(v: &Value) -> Option<Ev> {
                 }
                 _ => None,
             }
+        }
+        "assistant" => {
+            let message = v.get("message")?;
+            if let Some(text) = message["content"].as_str() {
+                return Some(Ev::FinalText {
+                    seg: message["id"].as_str().map(|m| format!("{m}:0")),
+                    text: text.to_owned(),
+                });
+            }
+            let (i, block) = message["content"]
+                .as_array()?
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, b)| b["type"] == "text")?;
+            Some(Ev::FinalText {
+                seg: message["id"].as_str().map(|m| format!("{m}:{i}")),
+                text: block["text"].as_str()?.to_owned(),
+            })
         }
         "system" => match v.get("subtype").and_then(Value::as_str)? {
             "compact_boundary" => {
@@ -357,7 +440,7 @@ pub fn agy_event(v: &Value) -> Option<Ev> {
             if s.get("step_type").and_then(Value::as_str) != Some("agent_response") {
                 return None;
             }
-            let seg = s.get("step_index").map(|i| i.to_string());
+            let seg = s["step_index"].as_u64().map(|i| format!("step:{i}"));
             if let Some(d) = s.get("text_delta").and_then(Value::as_str) {
                 return Some(Ev::Append {
                     seg,
@@ -382,6 +465,15 @@ pub fn codex_event(method: &str, params: &Value) -> Option<Ev> {
         return Some(Ev::Compacted {
             before: None,
             after: None,
+        });
+    }
+    if method == "item/completed" && params.pointer("/item/type")?.as_str()? == "agentMessage" {
+        return Some(Ev::FinalText {
+            seg: params
+                .pointer("/item/id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            text: params.pointer("/item/text")?.as_str()?.to_owned(),
         });
     }
     if method != "item/agentMessage/delta" {
@@ -576,6 +668,36 @@ mod tests {
         });
         assert_eq!(s.text, "new");
         assert!(s.running && !s.done);
+    }
+
+    #[test]
+    fn completed_item_repairs_missing_deltas_and_keeps_its_identity_on_exit() {
+        let p = ProviderKind::Codex;
+        let id = "fixture-final-item";
+        let rx = subscribe(p, id);
+        apply(p, id, Ev::Turn("turn1".into()));
+        for (method, params) in [
+            (
+                "item/agentMessage/delta",
+                json!({"itemId":"item1","delta":"first"}),
+            ),
+            (
+                "item/completed",
+                json!({"item":{"id":"item1","type":"agentMessage","text":"first and last"}}),
+            ),
+        ] {
+            apply(p, id, codex_event(method, &params).unwrap());
+        }
+        ended(p, id);
+        let snap = rx.borrow();
+        assert_eq!(snap.text, "first and last");
+        assert_eq!(snap.turn_id.as_deref(), Some("turn1"));
+        assert_eq!(snap.seg_id.as_deref(), Some("item1"));
+        assert_eq!(snap.end_reason, Some("interrupted"));
+        assert_ne!(
+            snap.generation,
+            subscribe(p, "a-different-channel").borrow().generation
+        );
     }
 
     #[test]

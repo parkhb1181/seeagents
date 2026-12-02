@@ -1,9 +1,9 @@
 import { MaskedContent } from './MaskedContent';
-import { memo, useLayoutEffect, useMemo, useRef } from 'react';
+import { memo, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useT } from '../i18n';
 import { streamBlocks, type StreamBlocks, type Block } from '../lib/blocks';
-import { caughtUp, sinceIndex, type LiveSnapshot, type Pending } from '../lib/live';
-import { useLiveReply, useLiveSelect, useTypewriter, type LiveReply, type LiveStore } from '../lib/useLive';
+import { replyRecord, sameMessage, segmentKey, sinceIndex, type Pending } from '../lib/live';
+import { NO_STORE, useTypewriter, type LiveReply, type LiveStore } from '../lib/useLive';
 import { RichText } from './ui';
 import { Markdown } from './Markdown';
 
@@ -29,16 +29,18 @@ function PlainTail({ text }: { text: string }) {
  */
 function LiveReplyView({ reply }: { reply: LiveReply }) {
   const { t } = useT();
-  const shown = useTypewriter(reply.text, reply.finished, reply.segment);
+  const { text, done: turnEnded, awaiting_record, cut, end_reason } = reply.snap;
+  const finished = turnEnded || Boolean(awaiting_record);
+  const shown = useTypewriter(text, finished, segmentKey(reply.snap));
   const split = useRef<StreamBlocks>(undefined);
-  const visible = Math.min(shown.length, reply.text.length);
+  const visible = Math.min(shown.length, text.length);
   const { done, chunkStart } = useMemo(() => {
-    const next = streamBlocks(reply.text, split.current, visible);
+    const next = streamBlocks(text, split.current, visible);
     split.current = next;
     return next;
-  }, [reply.text, visible]);
-  const tail = reply.text.slice(chunkStart, visible);
-  const typing = !reply.finished || shown.length < reply.text.length;
+  }, [text, visible]);
+  const tail = text.slice(chunkStart, visible);
+  const typing = !finished || shown.length < text.length;
   return (
     <MaskedContent><div className={typing ? 'md tx-stream tx-typing' : 'md tx-stream'} aria-busy={typing}>
       <span className="sr-only">{t('tx.replying')}</span>
@@ -46,6 +48,8 @@ function LiveReplyView({ reply }: { reply: LiveReply }) {
         <StreamChunk key={i} text={c} />
       ))}
       {tail.trim() && (typing ? <PlainTail key={`tail:${done.length}`} text={tail} /> : <StreamChunk key={done.length} text={tail} />)}
+      {cut && <small className="muted">{t('tx.cut')}</small>}
+      {end_reason === 'interrupted' && <small className="muted">{t('tx.interrupted')}</small>}
     </div></MaskedContent>
   );
 }
@@ -74,7 +78,32 @@ function PendingBubble({ p, onRetry, onDiscard }: { p: Pending; onRetry: (id: nu
   );
 }
 
-const wholeSnap = (s: LiveSnapshot | null) => s;
+/** Keep the file cursor for this particular turn even after a newer prompt arrives. */
+export function findReplyRecord(reply: LiveReply, blocks: Block[], pending: boolean) {
+  const { snap, boundary } = reply;
+  if (reply.recorded) {
+    const saved = blocks.find(b => b.key === reply.recorded);
+    // The page containing an already verified record may have been paged out.
+    if (!saved || replyRecord(snap.text, [saved], false, snap)) return reply.recorded;
+  }
+  const sentAfter = sinceIndex(blocks, boundary.sentAfter);
+  let prompt = blocks.findIndex(b => b.key === boundary.prompt);
+  if (prompt < 0 && snap.user) {
+    for (let i = blocks.length - 1; i >= Math.max(0, sentAfter); i--) {
+      const block = blocks[i];
+      if (block.kind === 'user' && sameMessage(block.text, snap.user.text)) { prompt = i; break; }
+    }
+  }
+  let until = blocks.length;
+  if (prompt >= 0) {
+    const nextPrompt = blocks.findIndex((b, i) => i > prompt && b.kind === 'user');
+    if (nextPrompt >= 0) until = nextPrompt;
+  }
+  // A snapshot already carrying text can arrive just after its record.
+  const tail = blocks.findIndex(b => b.key === boundary.tail);
+  const since = Math.max(sentAfter, tail >= 0 && boundary.exclusive ? tail + 1 : tail);
+  return replyRecord(snap.text, blocks, pending, { ...snap, since, until, previous: reply.previous })?.key;
+}
 
 /**
  * The end of the transcript that follows the live feed: messages being sent and the
@@ -87,10 +116,10 @@ export const LiveTail = memo(function LiveTail({
   ready,
   pending,
   changesOnly,
-  refresh,
   onRetry,
   onDiscard,
   onShowing,
+  onWaiting,
 }: {
   feed: LiveStore | null;
   /** Every transcript block (not only the ones shown). */
@@ -99,42 +128,33 @@ export const LiveTail = memo(function LiveTail({
   ready: boolean;
   pending: Pending[];
   changesOnly: boolean;
-  refresh: () => void;
   onRetry: (id: number) => void;
   onDiscard: (id: number) => void;
+  onWaiting: (waiting: boolean) => void;
   onShowing: (showing: boolean) => void;
 }) {
-  const snap = useLiveSelect(feed, wholeSnap);
-  const reply = useLiveReply(snap, refresh);
-  // Where each reply message began in the transcript, and the message before it.
-  const mark = useRef<{ segment: number; after: string | null | undefined; previous: string } | null>(null);
-  const seen = useRef<{ segment: number; text: string } | null>(null);
-  if (reply && ready && mark.current?.segment !== reply.segment) {
-    const previous = seen.current && seen.current.segment !== reply.segment ? seen.current.text : '';
-    // Already over when first seen: the transcript may hold it, so it cannot be placed.
-    const after = reply.finished ? undefined : blocks.length > 0 ? blocks[blocks.length - 1].key : null;
-    mark.current = { segment: reply.segment, after, previous };
-  }
-  if (reply) seen.current = { segment: reply.segment, text: reply.text };
-  const m = mark.current && reply && mark.current.segment === reply.segment ? mark.current : null;
-  // Before the first read, cached blocks may be stale: none of them can be this reply.
-  const since = !ready ? Number.POSITIVE_INFINITY : sinceIndex(blocks, m ? m.after : undefined);
-
-  // Messages sent before the reply began go above it, later ones (queued) below.
-  const before = reply ? pending.filter((p) => p.at <= reply.startedAt) : pending;
-  const after = reply ? pending.filter((p) => p.at > reply.startedAt) : [];
-  // Swapped for the transcript's block in the same render it appears, so the two
-  // are never both on screen and the height does not dip in between.
-  const showReply =
-    reply && !changesOnly && !caughtUp(reply.text, blocks, before.some((p) => p.state !== 'failed'), { since, previous: m?.previous })
-      ? reply
-      : null;
-  const showing = showReply !== null;
+  const store = feed ?? NO_STORE;
+  const replies = useSyncExternalStore(store.subscribe, store.replies, store.replies);
+  const matches = useMemo(() => replies.map(reply => (ready
+    ? findReplyRecord(reply, blocks, pending.some(p => p.state !== 'failed' && p.at <= reply.startedAt))
+    : reply.recorded)), [replies, ready, blocks, pending]);
+  useLayoutEffect(() => {
+    for (const [i, record] of matches.entries()) {
+      if (record !== replies[i].recorded) store.confirm(replies[i], record);
+    }
+  }, [store, matches, replies]);
+  const visible = replies.filter((_, i) => !matches[i]);
+  const started = visible.at(-1)?.startedAt ?? Infinity;
+  const before = pending.filter(p => p.at <= started);
+  const after = pending.filter(p => p.at > started);
+  const showing = !changesOnly && visible.length > 0;
+  const waiting = visible.some(reply => (reply.snap.done || reply.snap.awaiting_record) && reply.snap.end_reason !== 'interrupted');
+  useLayoutEffect(() => onWaiting(waiting), [waiting, onWaiting]);
   useLayoutEffect(() => onShowing(showing), [showing, onShowing]);
   return (
     <>
       {!changesOnly && before.map((p) => <PendingBubble key={p.id} p={p} onRetry={onRetry} onDiscard={onDiscard} />)}
-      {showReply && <LiveReplyView key={`live:${showReply.segment}`} reply={showReply} />}
+      {!changesOnly && visible.map(reply => <LiveReplyView key={segmentKey(reply.snap)} reply={reply} />)}
       {!changesOnly && after.map((p) => <PendingBubble key={p.id} p={p} onRetry={onRetry} onDiscard={onDiscard} />)}
     </>
   );

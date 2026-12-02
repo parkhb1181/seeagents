@@ -5270,7 +5270,28 @@ body.is-tray {
 .composer-foot .ctx-ring { height: 27px; }
 .composer-foot .ctx-ring svg { width: 17px; height: 17px; }
 .composer-foot .ctx-pct { display: none; }
-.tx-with-chapters { flex-direction: column; }
+.tx-connection {
+  flex: 0 0 26px;
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+  padding-inline: .8rem;
+  overflow-x: auto;
+  white-space: nowrap;
+  color: var(--text-2);
+  font-size: 12px;
+}
+.tx-connection .link-btn { color: inherit; text-decoration: underline; }
+.tx-with-chapters { flex-direction: column; container-type: inline-size; }
+@container (max-width: 420px) {
+  .tx-connection {
+    flex-basis: 48px;
+    display: grid;
+    grid-template: 22px 24px / auto auto 1fr;
+    gap: 0 .75rem;
+  }
+  .tx-connection [role="status"] { grid-column: 1 / -1; overflow-x: auto; }
+}
 .chapter-bar {
   position: relative;
   flex: 0 0 auto;

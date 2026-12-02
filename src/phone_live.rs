@@ -59,37 +59,41 @@ pub fn watch(
     provider_name: &str,
     id: &str,
     subscription: String,
-) {
+) -> Value {
     let mut rx = crate::sessions::owned::live::subscribe(provider, id);
     let device_owned = device.to_owned();
     let provider_name = provider_name.to_owned();
     let id = id.to_owned();
+    let frame = move |seq: u64, mut snap: crate::sessions::owned::live::Snapshot| {
+        if crate::board::redact::is_enabled() {
+            crate::server::redact_live_text(&mut snap);
+        }
+        let mut data = json!({ "provider": provider_name, "id": id, "subscription": subscription, "seq": seq, "snap": snap });
+        cap_text(&mut data);
+        data
+    };
+    let send = move |data| {
+        let _ = events.send(PhoneEvent {
+            kind: "live",
+            data,
+            push: false,
+            device: Some(device_owned.clone()),
+        });
+    };
+    // The RPC and event channel carry the same initial frame. Either can win.
+    let first = frame(1, rx.borrow_and_update().clone());
+    send(first.clone());
     let task = tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + TTL;
-        let mut seq = 0u64;
+        let mut seq = 1;
         loop {
-            if seq > 0 {
-                tokio::select! {
-                    changed = rx.changed() => if changed.is_err() { return },
-                    _ = tokio::time::sleep_until(deadline) => return,
-                }
-                tokio::time::sleep(FRAME_GAP).await;
+            tokio::select! {
+                changed = rx.changed() => if changed.is_err() { return },
+                _ = tokio::time::sleep_until(deadline) => return,
             }
+            tokio::time::sleep(FRAME_GAP).await;
             seq += 1;
-            let mut snap = rx.borrow_and_update().clone();
-            if crate::board::redact::is_enabled() {
-                crate::server::redact_live_text(&mut snap);
-            }
-            let mut data = json!({ "provider": provider_name, "id": id, "subscription": subscription, "seq": seq, "snap": snap });
-            cap_text(&mut data);
-            // No receiver (no stream open right now) is not an error: the next renewal
-            // sends the current snapshot again.
-            let _ = events.send(PhoneEvent {
-                kind: "live",
-                data,
-                push: false,
-                device: Some(device_owned.clone()),
-            });
+            send(frame(seq, rx.borrow_and_update().clone()));
         }
     });
     let mut watches = watches().lock().unwrap_or_else(|e| e.into_inner());
@@ -97,6 +101,7 @@ pub fn watch(
     if let Some(old) = watches.insert(device.to_owned(), task) {
         old.abort();
     }
+    first
 }
 
 /// Keep the start of a very long reply (it only grows at the end) and say it was cut.
@@ -135,7 +140,7 @@ mod tests {
     #[tokio::test]
     async fn a_watch_sends_the_current_snapshot_to_its_phone_only() {
         let (tx, mut rx) = broadcast::channel(8);
-        watch(
+        let first = watch(
             tx,
             "p_live_test",
             ProviderKind::Claude,
@@ -147,6 +152,7 @@ mod tests {
             .await
             .expect("a frame")
             .expect("open");
+        assert_eq!(first, ev.data);
         assert_eq!(ev.data["subscription"], "watch-1");
         assert_eq!(ev.data["seq"], 1);
         assert_eq!(ev.kind, "live");

@@ -66,3 +66,13 @@ export async function bootstrapAuth(): Promise<void> {
     // The server is not up; requests will report it.
   }
 }
+
+
+/** A newly opened desktop window or browser ticket signs this origin in again. */
+export function onNewCredentials(wake: () => void): () => void {
+  const changed = (event: StorageEvent) => {
+    if (event.key === KEY && event.newValue) wake();
+  };
+  window.addEventListener('storage', changed);
+  return () => window.removeEventListener('storage', changed);
+}

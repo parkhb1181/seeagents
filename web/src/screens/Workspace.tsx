@@ -22,7 +22,8 @@ import { useT } from '../i18n';
 import { modelName, rankedAccounts, headlineWindow } from '../lib/format';
 import { EMPTY_LAYOUT, MAX_PANES, columnsOf, layoutReducer, paneKey, phoneLayout, type SplitSide } from '../lib/layout';
 import { parseOpenKey, soloHash } from '../lib/route';
-import { api } from '../api';
+import { api, ApiError } from '../api';
+import { onNewCredentials } from '../lib/auth';
 import { allSessions, byUrgency, folderOf, isUnseen, nextNeeds, sessionKey } from '../lib/status';
 import { useData, useSessionMeta, useSettings } from '../state/app';
 import type { AgentStatus, Approval, BoardProvider, BoardSession, LayoutPane, NoticesPage, PaneRef } from '../types';
@@ -154,6 +155,9 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       }),
     [board.data, meta],
   );
+  const phone = phoneMode();
+  const needsLogin = !phone && board.error instanceof ApiError && board.error.status === 401;
+  useEffect(() => phone ? undefined : onNewCredentials(board.refresh), [phone, board.refresh]);
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
   const getSessions = useCallback(() => sessionsRef.current, []);
@@ -653,7 +657,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   } else if (count === 0 && !board.data && board.error) {
     main = (
       <div className="center-state">
-        <StateCard tone="error" title={t('state.offlineTitle')} body={t('state.offlineBody')} action={{ label: t('common.retry'), onClick: board.refresh }} />
+        <StateCard tone="error" title={t('state.offlineTitle')} body={t(needsLogin ? 'tx.reauth' : 'state.offlineBody')} action={{ label: t('common.retry'), onClick: board.refresh }} />
       </div>
     );
   } else if (count === 0 && sessions.length === 0 && !phoneMode() && dashboard.data && dashboard.data.accounts.length === 0) {
@@ -740,12 +744,11 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     }
     startupPainted.current = true;
   }
-  const phone = phoneMode();
   return (
     <div className={`app${drag ? ' dragging' : ''}`}>
-      {board.error && board.data && (
+      {board.error && (board.data || needsLogin && count > 0) && (
         <p className="banner" role="status">
-          {t('state.reconnecting')}
+          {t(needsLogin ? 'tx.reauth' : 'state.reconnecting')}
         </p>
       )}
       {/* On a phone the session list covers the main pane: answers go above everything. */}

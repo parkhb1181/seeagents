@@ -243,10 +243,31 @@ fn key(provider: ProviderKind, id: &str) -> String {
     format!("{provider:?}:{id}")
 }
 
-static PICKS: LazyLock<Mutex<HashMap<String, Picks>>> = LazyLock::new(Default::default);
+#[derive(Default)]
+struct SessionPolicy {
+    picks: Picks,
+    revision: u64,
+}
 
-fn picks() -> std::sync::MutexGuard<'static, HashMap<String, Picks>> {
+static PICKS: LazyLock<Mutex<HashMap<String, SessionPolicy>>> = LazyLock::new(Default::default);
+
+fn policies() -> std::sync::MutexGuard<'static, HashMap<String, SessionPolicy>> {
     PICKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn policy<'a>(
+    map: &'a mut HashMap<String, SessionPolicy>,
+    provider: ProviderKind,
+    id: &str,
+) -> &'a mut SessionPolicy {
+    map.entry(key(provider, id))
+        .or_insert_with(|| SessionPolicy {
+            picks: super::owned::registry::data_dir()
+                .and_then(|d| meta_path(&d, provider, id))
+                .map(|path| load(&path, provider))
+                .unwrap_or_default(),
+            revision: 0,
+        })
 }
 
 fn meta_path(dir: &Path, provider: ProviderKind, id: &str) -> Option<PathBuf> {
@@ -274,50 +295,55 @@ fn save(path: &Path, p: &Picks) -> Result<(), String> {
     crate::store::write_private(path, &bytes).map_err(|e| e.to_string())
 }
 
-/// Whether the user picked, for this session, the mode in which the agent asks
-/// nothing (Claude `bypassPermissions`, Codex approval `never`, Antigravity skip).
-/// SeeAgents then answers that session's permission asks itself until the CLI runs
-/// with the mode (a restart waits for an idle moment).
-pub fn skips(provider: ProviderKind, id: &str) -> bool {
-    let p = get(provider, id);
-    match provider {
-        ProviderKind::Claude => p.get("mode").is_some_and(|m| m == CLAUDE_BYPASS),
-        ProviderKind::Codex => p.get("approval").is_some_and(|m| m == "never"),
-        ProviderKind::Antigravity => p.get("mode").is_some_and(|m| m == AGY_BYPASS),
-    }
+/// Run a synchronous claim under the same lock as mode changes. Codex's
+/// `never` declines escalation and is applied by Codex on the next turn.
+pub(crate) fn with_auto_allow<T>(
+    provider: ProviderKind,
+    id: &str,
+    f: impl FnOnce(u64) -> T,
+) -> Option<T> {
+    let mut map = policies();
+    let entry = policy(&mut map, provider, id);
+    let bypass = match provider {
+        ProviderKind::Claude => CLAUDE_BYPASS,
+        ProviderKind::Antigravity => AGY_BYPASS,
+        ProviderKind::Codex => return None,
+    };
+    (entry.picks.get("mode").is_some_and(|mode| mode == bypass)).then(|| f(entry.revision))
 }
 
 /// What was picked for a session (empty: nothing).
 pub fn get(provider: ProviderKind, id: &str) -> Picks {
-    let mut g = picks();
-    g.entry(key(provider, id))
-        .or_insert_with(|| {
-            super::owned::registry::data_dir()
-                .and_then(|d| meta_path(&d, provider, id))
-                .map(|path| load(&path, provider))
-                .unwrap_or_default()
-        })
-        .clone()
+    policy(&mut policies(), provider, id).picks.clone()
 }
 
 /// Pick `new` (already `clean`ed) for a session; other axes keep their pick.
 /// Publish only once saved, so a failed write is not reported as a durable change.
 pub fn set(provider: ProviderKind, id: &str, new: Picks) -> Result<Picks, String> {
-    let mut g = picks();
-    let path = super::owned::registry::data_dir().and_then(|d| meta_path(&d, provider, id));
-    let mut entry = g
-        .get(&key(provider, id))
-        .cloned()
-        .unwrap_or_else(|| path.as_ref().map(|p| load(p, provider)).unwrap_or_default());
+    set_with_legacy(provider, id, id, new)
+}
+
+pub(crate) fn set_with_legacy(
+    provider: ProviderKind,
+    id: &str,
+    legacy: &str,
+    new: Picks,
+) -> Result<Picks, String> {
+    let mut map = policies();
+    let mut entry = policy(&mut map, provider, id).picks.clone();
+    if entry.is_empty() && id != legacy {
+        entry = policy(&mut map, provider, legacy).picks.clone();
+    }
+    let current = policy(&mut map, provider, id);
     entry.extend(new);
-    if let Some(path) = path {
+    if let Some(path) = super::owned::registry::data_dir().and_then(|d| meta_path(&d, provider, id))
+    {
         save(&path, &entry)?;
     }
-    g.insert(key(provider, id), entry.clone());
-    drop(g);
-    if skips(provider, id) {
-        crate::approvals::auto_allow_session(provider_slug(provider), id);
-    }
+    current.picks = entry.clone();
+    current.revision += 1;
+    drop(map);
+    crate::approvals::auto_allow_session(provider_slug(provider), id);
     Ok(entry)
 }
 
@@ -407,21 +433,31 @@ pub fn cli_args(provider: ProviderKind, p: &Picks) -> Vec<String> {
             }
             out
         }
-        ProviderKind::Codex => {
-            let c = codex_policy(p);
-            let mut out = Vec::new();
-            if let Some(s) = c.sandbox {
-                out.extend(["-s".to_owned(), s]);
-            }
-            if let Some(a) = c.approval {
-                out.extend(["-c".to_owned(), format!("approval_policy=\"{a}\"")]);
-            }
-            if let Some(r) = c.reviewer {
-                out.extend(["-c".to_owned(), format!("approvals_reviewer=\"{r}\"")]);
-            }
-            out
+        ProviderKind::Codex => codex_args(p, false),
+    }
+}
+
+pub(crate) fn resume_sandbox(mode: &str) -> String {
+    format!(r#"sandbox_mode="{mode}""#)
+}
+
+pub(crate) fn codex_args(p: &Picks, resume: bool) -> Vec<String> {
+    let c = codex_policy(p);
+    let mut out = Vec::new();
+    if let Some(s) = c.sandbox {
+        if resume {
+            out.extend(["-c".to_owned(), resume_sandbox(&s)]);
+        } else {
+            out.extend(["-s".to_owned(), s]);
         }
     }
+    if let Some(a) = c.approval {
+        out.extend(["-c".to_owned(), format!("approval_policy=\"{a}\"")]);
+    }
+    if let Some(r) = c.reviewer {
+        out.extend(["-c".to_owned(), format!("approvals_reviewer=\"{r}\"")]);
+    }
+    out
 }
 
 pub const CLAUDE_MODE_ARG: &str = "--permission-mode=";
@@ -490,6 +526,11 @@ mod tests {
         assert_eq!(c.sandbox.as_deref(), Some("workspace-write"));
         let c = codex_policy(&p(&[("approval", "never")]));
         assert_eq!(c.reviewer.as_deref(), Some("user"));
+        assert_eq!(c.approval.as_deref(), Some("never"));
+        assert_eq!(
+            codex_args(&p(&[("sandbox", "read-only")]), true),
+            ["-c", r#"sandbox_mode="read-only""#]
+        );
         assert_eq!(
             cli_args(
                 ProviderKind::Codex,
@@ -549,6 +590,7 @@ mod tests {
         set(ProviderKind::Codex, &id, p(&[("approval", "never")])).unwrap();
         let all = set(ProviderKind::Codex, &id, p(&[("sandbox", "read-only")])).unwrap();
         assert_eq!(all, p(&[("approval", "never"), ("sandbox", "read-only")]));
+        assert!(with_auto_allow(ProviderKind::Codex, &id, |_| ()).is_none());
         // Another provider's session with the same id is another session.
         assert!(get(ProviderKind::Claude, &id).is_empty());
     }

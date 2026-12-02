@@ -76,9 +76,20 @@ export function TerminalDrawer({ pane, onCollapse }: { pane: PaneRef; onCollapse
     return () => { children.disconnect(); observer.disconnect(); };
   }, []);
 
-  const end = () => {
-    api.closeTerminal(termId.current ?? sessionTermId(pane.provider, pane.id)).catch(() => undefined);
-    onCollapse();
+  const [ending, setEnding] = useState(false);
+  const [endError, setEndError] = useState<string | null>(null);
+  const end = async () => {
+    if (ending) return;
+    setEnding(true);
+    setEndError(null);
+    try {
+      await api.closeTerminal(termId.current ?? sessionTermId(pane.provider, pane.id));
+      onCollapse();
+    } catch (error) {
+      setEndError(t('common.failed', { msg: error instanceof Error ? error.message : String(error) }));
+    } finally {
+      setEnding(false);
+    }
   };
 
   // Drag the top edge to change the height (the pane keeps at least ~160px for the conversation).
@@ -125,6 +136,9 @@ export function TerminalDrawer({ pane, onCollapse }: { pane: PaneRef; onCollapse
         onPointerDown={onGrip}
         onKeyDown={onGripKey}
       />
+      {endError && <div className="inline-error" role="alert">
+        {endError} <button type="button" className="btn btn-small" onClick={end}>{t('common.retry')}</button>
+      </div>}
       <Suspense fallback={<Skeleton lines={2} />}>
         <TerminalPanel
           connect={connect}
@@ -135,7 +149,7 @@ export function TerminalDrawer({ pane, onCollapse }: { pane: PaneRef; onCollapse
               <button type="button" className="icon-btn" aria-label={t('terminal.collapse')} title={t('terminal.collapse')} onClick={onCollapse}>
                 <ChevronDown size={16} aria-hidden="true" />
               </button>
-              <button type="button" className="icon-btn" aria-label={t('terminal.end')} title={t('terminal.end')} onClick={end}>
+              <button type="button" className="icon-btn" aria-label={t('terminal.end')} title={t('terminal.end')} disabled={ending} onClick={end}>
                 <X size={16} aria-hidden="true" />
               </button>
             </>

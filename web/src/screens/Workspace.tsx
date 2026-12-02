@@ -1,12 +1,14 @@
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type ReactNode, type MouseEvent as ReactMouseEvent } from 'react';
+import { createPortal } from 'react-dom';
+import { DISMISS_MENUS } from '../components/Menu';
 import { AddAccountDialog, useDiscover } from '../components/AccountDialogs';
 import { DropTarget, Pane, type DropZone, type PaneAccount } from '../components/Pane';
 import { TabStrip } from '../components/TabStrip';
 import { TerminalPane } from '../components/TerminalPane';
-import { discardLayoutTerminals, isTerminal, sessionTermId, setDrawerOpen, type TerminalState } from '../lib/terminals';
+import { discardLayoutTerminals, isTerminal, setDrawerOpen, type TerminalState } from '../lib/terminals';
 import { Sidebar } from '../components/Sidebar';
 import { CommandPalette, isPaletteKey, PALETTE_KEY } from '../components/CommandPalette';
-import { ShortcutsDialog, isHelpKey } from '../components/Shortcuts';
+import { ShortcutsDialog, hasWorkspaceModifier, isHelpKey } from '../components/Shortcuts';
 import { ApprovalsBar, initialPhoneNotices, NoticesBar } from '../components/Phone';
 import { shownInPane } from '../lib/approvals';
 import type { LibraryView } from '../components/LibraryNav';
@@ -28,6 +30,25 @@ import type { AgentStatus, Approval, BoardProvider, BoardSession, LayoutPane, No
 interface DragState {
   ref: PaneRef;
   title: string;
+}
+
+// Keep each pane's React tree and portal host together as it moves between columns.
+function MountedPane({ slotId, children }: { slotId: string; children: ReactNode }) {
+  const [host] = useState(() => {
+    const element = document.createElement('div');
+    element.style.display = 'contents';
+    return element;
+  });
+  const [ready, setReady] = useState(false);
+  useLayoutEffect(() => {
+    const slot = document.getElementById(slotId);
+    if (slot && host.parentNode !== slot) {
+      slot.appendChild(host);
+      setReady(true);
+    }
+  });
+  useLayoutEffect(() => () => host.remove(), [host]);
+  return ready && createPortal(children, host);
 }
 
 function Onboarding() {
@@ -195,9 +216,11 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       return;
     }
     const saved = settings.layout;
-    // A discarded desktop layout owns these shells even when no pane mounted.
-    // Phone layouts are only views of the desktop and must never close its shells.
-    if (!settings.sessions.restoreLayout) discardLayoutTerminals(saved.panes, phoneMode(), api.closeTerminal);
+    // Dedicated terminal tabs belong to the desktop layout. Session drawers can be shared.
+    if (!settings.sessions.restoreLayout && !phoneMode()) {
+      for (const pane of saved.panes) if (!isTerminal(pane)) setDrawerOpen(paneKey(pane), false);
+      discardLayoutTerminals(saved.panes.filter(isTerminal), false, api.closeTerminal);
+    }
     const restoredLayout = phoneMode() ? phoneLayout(saved) : saved;
     dispatch({
       type: 'restore',
@@ -218,7 +241,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     patch({ layout: { ...layout, sizes: layout.sizes ?? [], rows: layout.rows ?? [], heights: layout.heights ?? [] } });
   }, [layout, restored, patch, solo]);
 
-  // A removed tab ends its shell; switching focus, hiding the workspace or
+  // Removing a dedicated terminal tab ends its shell; switching focus, hiding the workspace or
   // reloading does not. Use the committed layout so moving/swapping tabs is safe.
   const previousPanes = useRef<LayoutPane[]>([]);
   useEffect(() => {
@@ -226,31 +249,19 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     const kept = new Set(layout.panes.map(paneKey));
     for (const pane of previousPanes.current) {
       if (kept.has(paneKey(pane)) || phoneMode()) continue;
-      if (isTerminal(pane)) setTerminalStates((prev) => {
-        const next = { ...prev };
-        delete next[pane.id];
-        return next;
-      });
-      if (!isTerminal(pane)) setDrawerOpen(paneKey(pane), false);
-      const id = isTerminal(pane) ? pane.id : sessionTermId(pane.provider, pane.id);
-      api.closeTerminal(id).catch(() => undefined);
+      if (isTerminal(pane)) {
+        setTerminalStates((prev) => {
+          const next = { ...prev };
+          delete next[pane.id];
+          return next;
+        });
+        api.closeTerminal(pane.id).catch(() => undefined);
+      } else {
+        setDrawerOpen(paneKey(pane), false);
+      }
     }
     previousPanes.current = layout.panes;
   }, [restored, layout.panes]);
-
-  // Deep link from the tray: #/?open=provider:id
-  useEffect(() => {
-    if (!restored || !openParam) return;
-    const ref = parseOpenKey(openParam);
-    if (ref) {
-      setLibraryView(null);
-      dispatch({ type: 'open', ref });
-    }
-    // Consume the link and tell the router it is gone, so the same link works again
-    // (a second notification for the same session must refocus it).
-    history.replaceState(null, '', '#/');
-    window.dispatchEvent(new Event('hashchange'));
-  }, [restored, openParam]);
 
   // Nothing open yet: start with the most urgent session before painting a placeholder.
   useLayoutEffect(() => {
@@ -351,13 +362,36 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
 
   /** A window of its own for one session: the desktop app opens it; a browser opens a tab. */
   const openInWindow = useCallback((ref: PaneRef, x?: number, y?: number) => {
-    api.openWindow(ref.provider, ref.id, x, y).then(
-      (r) => {
-        if (!r.ok) window.open(soloHash(ref.provider, ref.id), '_blank');
-      },
-      () => window.open(soloHash(ref.provider, ref.id), '_blank'),
-    );
+    const browser = () => Boolean(window.open(soloHash(ref.provider, ref.id), '_blank'));
+    return api.openWindow(ref.provider, ref.id, x, y).then(r => r.ok || browser(), browser);
   }, []);
+
+  const [blockedLink, setBlockedLink] = useState<PaneRef | null>(null);
+  const fullOfTerminals = layout.panes.length >= MAX_PANES && layout.panes.every(isTerminal);
+  useEffect(() => {
+    if (!restored || !openParam) return;
+    let active = true;
+    const consume = () => {
+      if (!active) return;
+      history.replaceState(null, '', '#/');
+      window.dispatchEvent(new Event('hashchange'));
+    };
+    const ref = parseOpenKey(openParam);
+    if (ref && fullOfTerminals) {
+      openInWindow(ref).then(opened => {
+        if (!active) return;
+        if (!opened) setBlockedLink(ref);
+        consume();
+      });
+    } else {
+      if (ref) {
+        setLibraryView(null);
+        dispatch({ type: 'open', ref });
+      }
+      consume();
+    }
+    return () => { active = false; };
+  }, [restored, openParam, fullOfTerminals, openInWindow]);
 
   const openBranch = useCallback((next: PaneRef) => {
     if (layout.panes.length < MAX_PANES || layout.panes.some(p => paneKey(p) === paneKey(next))) addTab(next);
@@ -446,6 +480,11 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     };
   }, [endDrag, openInWindow]);
 
+  const showPalette = useCallback(() => {
+    window.dispatchEvent(new Event(DISMISS_MENUS));
+    setPalette(true);
+  }, []);
+
   // ── keyboard shortcuts ──
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -457,10 +496,11 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         endDrag();
         return;
       }
-      if (!phoneMode() && isPaletteKey(e)) {
+      if (!phoneMode() && hasWorkspaceModifier(e) && isPaletteKey(e)) {
         if (!document.querySelector('[aria-modal="true"]') || palette) {
           e.preventDefault();
-          setPalette((v) => !v);
+          if (palette) setPalette(false);
+          else showPalette();
         }
         return;
       }
@@ -470,7 +510,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         setKeysHelp(true);
         return;
       }
-      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      if (!hasWorkspaceModifier(e) || e.altKey) return;
       const key = e.key.toLowerCase();
       if (key === 'k' && !e.shiftKey) {
         e.preventDefault();
@@ -495,7 +535,10 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
           requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-pane="${index}"]`)?.focus());
         }
       } else if (key === 'w' && !e.shiftKey) {
-        if (layout.panes.length > 0) {
+        if (libraryView) {
+          e.preventDefault();
+          setLibraryView(null);
+        } else if (layout.panes.length > 0) {
           e.preventDefault();
           dispatch({ type: 'close', index: focus });
         }
@@ -508,7 +551,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [byKey, sessions, paneNumbers, layout.panes.length, focus, focusedKey, open, openNew, endDrag, openInWindow, t, palette]);
+  }, [byKey, sessions, paneNumbers, layout.panes.length, focus, focusedKey, open, openNew, endDrag, openInWindow, t, palette, showPalette, libraryView]);
 
   // One quota summary per agent, built once per dashboard answer (stable for memoized panes).
   const accounts = useMemo(() => {
@@ -536,7 +579,6 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   const showNewSession = useCallback(() => setNewSession({ provider: 'claude', tab: false }), []);
   const tabMove = useCallback((from: number, to: number) => dispatch({ type: 'move', from, to }), []);
   const tabFocus = (index: number) => { setLibraryView(null); focusPane(index); };
-  const showPalette = useCallback(() => setPalette(true), []);
   const showLibrary = useCallback((v: LibraryView) => {
     setLibraryView(v);
     if (window.matchMedia('(max-width: 760px)').matches) dispatch({ type: 'sidebar', open: false });
@@ -599,6 +641,8 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     );
   };
 
+  const single = layout.view === 'single';
+  const slotPrefix = useId();
   let main;
   if (count === 0 && !board.data && board.loading) {
     main = (
@@ -634,13 +678,18 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       </div>
     );
   } else {
-    main = columns.flatMap((col, c) => {
-      const stacked = col.panes.length > 1;
+    const mounted: ReactNode[] = [];
+    const grid = columns.flatMap((col, c) => {
       const heights = heightsOf(c);
       const cells = col.panes.flatMap((ref, r) => {
         const index = col.start + r;
-        const pane = renderPane(ref, index, stacked ? { flex: `${heights[r]} 1 0` } : undefined);
-        return r === 0
+        const slotId = `${slotPrefix}-${index}`;
+        mounted.push(<MountedPane key={paneKey(ref)} slotId={slotId}>
+          {renderPane(ref, index, !single && col.panes.length > 1 ? { flex: `${heights[r]} 1 0` } : undefined)}
+        </MountedPane>);
+        const pane = <div key={paneKey(ref)} id={slotId}
+          style={{ display: single && index !== focus ? 'none' : 'contents' }} />;
+        return single || r === 0
           ? [pane]
           : [
               <Splitter
@@ -659,12 +708,15 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         <div
           key={`col-${paneKey(col.panes[0])}`}
           className="pane-col"
-          style={columns.length > 1 ? { flex: `${sizes[c]} 1 0` } : undefined}
+          style={{
+            display: single && (focus < col.start || focus >= col.start + col.panes.length) ? 'none' : undefined,
+            flex: !single && columns.length > 1 ? `${sizes[c]} 1 0` : undefined,
+          }}
         >
           {cells}
         </div>
       );
-      return c === 0
+      return single || c === 0
         ? [column]
         : [
             <Splitter
@@ -678,6 +730,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
             column,
           ];
     });
+    main = <>{grid}{mounted}</>;
   }
 
   if (!startupPainted.current) {
@@ -722,7 +775,9 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
           />
         )}
         <main id="main" className="panes-wrap">
-          {!phone && <ApprovalsBar initial={initialApprovals ?? undefined} skip={libraryView ? undefined : (a) => shownInPane(a, narrow ? { has: key => key === focusedKey } : paneNumbers)} />}
+          {blockedLink && <a className="banner" href={soloHash(blockedLink.provider, blockedLink.id)} target="_blank" rel="noopener"
+            onClick={() => setBlockedLink(null)}>{t('sidebar.openWindow')} · {byKey.get(paneKey(blockedLink))?.title ?? blockedLink.id}</a>}
+          {!phone && <ApprovalsBar initial={initialApprovals ?? undefined} skip={libraryView ? undefined : (a) => shownInPane(a, (narrow || single) ? { has: key => key === focusedKey } : paneNumbers)} />}
           {!solo && <TabStrip panes={layout.panes} focus={focus} max={MAX_PANES}
             byKey={byKey} terminalStates={terminalStates} sessions={sessions} folders={folders} onFocus={tabFocus}
             onClose={closePane} onMove={tabMove} onNewSession={(provider) => setNewSession({ provider, tab: true })}

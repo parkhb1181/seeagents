@@ -3894,12 +3894,12 @@ body.is-tray {
   .panes .pane-col {
     flex: 1 1 auto !important;
   }
-  .pane-col > .pane:only-child {
+  .pane-col:not(:has(> .splitter-y)) .pane {
     flex: 1 1 auto !important;
   }
   /* In a split only the session being typed to keeps its message box. */
-  .pane-col > .pane:not(:only-child):not(.focused) .composer,
-  .pane-col > .pane:not(:only-child):not(.focused) .dock {
+  .pane-col:has(> .splitter-y) .pane:not(.focused) .composer,
+  .pane-col:has(> .splitter-y) .pane:not(.focused) .dock {
     display: none;
   }
   .splitter-y {
@@ -5450,8 +5450,8 @@ body.is-tray {
 .tx-wrap:not(:has(.chapter-list)) { overflow: hidden; }
 .tx { min-height: 0; }
 .pane-col:has(> .splitter-y) { overflow-y: auto; overflow-x: hidden; }
-.pane-col > .pane:not(:only-child) { min-height: 260px; }
-.pane-col > .pane:has(.terminal-drawer):not(:only-child) { min-height: 400px; }
+.pane-col:has(> .splitter-y) .pane { min-height: 260px; }
+.pane-col:has(> .splitter-y) .pane:has(.terminal-drawer) { min-height: 400px; }
 
 /* Recent blocks are about to be read or followed live. Lay them out at their
    actual size; older history retains content-visibility optimization. */

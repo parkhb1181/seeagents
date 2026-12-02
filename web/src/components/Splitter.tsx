@@ -75,7 +75,7 @@ export function Splitter({
     frame.current = 0;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
     onLive(null);
-    onCommit(d.last);
+    if (e.type === 'pointerup') onCommit(d.last);
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {

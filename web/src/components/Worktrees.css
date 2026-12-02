@@ -1,18 +1,42 @@
-.wt-manager, .wt-setup, .wt-confirm, .wt-row { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-.wt-manager { gap: 12px; }
+.wt-manager, .wt-setup, .wt-confirm, .wt-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+.wt-manager { gap: var(--space-5); }
 .wt-path { overflow-wrap: anywhere; white-space: pre-wrap; }
-.wt-toolbar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.wt-toolbar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-4); }
 .wt-toolbar .field { min-width: 125px; max-width: 100%; }
 .wt-toolbar .input { width: 100%; min-width: 0; }
 .wt-list { list-style: none; margin: 0; padding: 0; }
-.wt-row, .wt-setup, .wt-confirm { border-top: 1px solid var(--border); padding: 12px 0; }
-.wt-row-head, .wt-meta, .wt-linked { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.wt-row, .wt-setup, .wt-confirm { border-top: 1px solid var(--border); padding: var(--space-5) 0; }
+.wt-row-head, .wt-meta, .wt-linked { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); }
 .wt-row-head strong { overflow-wrap: anywhere; min-width: 0; }
 .wt-row-head .wt-remove { margin-left: auto; }
-.wt-meta { font-size: 12px; color: var(--text-2); }
+.wt-meta { font-size: var(--font-size-control); color: var(--text-2); }
 .wt-linked { align-items: flex-start; }
-.wt-session { background: none; border: 0; padding: 0; font: inherit; color: inherit; text-decoration: underline; text-align: left; overflow-wrap: anywhere; min-width: 0; }
-.wt-output { margin: 0; padding: 8px; max-height: 200px; overflow: auto; border: 1px solid var(--border); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.wt-skipped { padding-inline-start: 20px; overflow-wrap: anywhere; font-size: 12px; }
-.project-group h2.wt-folder-head { display: flex; align-items: center; gap: 6px; }
+.wt-session {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-decoration: underline;
+  text-align: left;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.wt-output {
+  margin: 0;
+  padding: var(--space-4);
+  max-height: 200px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  font-size: var(--font-size-control);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.wt-skipped { padding-inline-start: var(--space-7); overflow-wrap: anywhere; font-size: var(--font-size-control); }
+.project-group h2.wt-folder-head { display: flex; align-items: center; gap: var(--space-3); }
 .project-group h2.wt-folder-head .wt-folder-button { width: auto; flex: 0 0 23px; justify-content: center; }

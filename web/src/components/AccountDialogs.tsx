@@ -300,6 +300,9 @@ export function EditAccountDialog({ account, onClose }: { account: PublicAccount
   const [plan, setPlan] = useState(account.plan ?? '');
   const [enabled, setEnabled] = useState(account.enabled);
   const [confirming, setConfirming] = useState(false);
+  const removeTrigger = useRef<HTMLButtonElement>(null);
+  const removeCancel = useRef<HTMLButtonElement>(null);
+  useEffect(() => { if (confirming) removeCancel.current?.focus(); }, [confirming]);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
   const [error, setError] = useState<string | null>(null);
@@ -359,13 +362,13 @@ export function EditAccountDialog({ account, onClose }: { account: PublicAccount
               <button type="button" className="btn btn-danger" disabled={busy} onClick={remove}>
                 {t('edit.removeYes')}
               </button>
-              <button type="button" className="btn" onClick={() => setConfirming(false)}>
+              <button type="button" className="btn" ref={removeCancel} onClick={() => { setConfirming(false); requestAnimationFrame(() => removeTrigger.current?.focus()); }}>
                 {t('common.cancel')}
               </button>
             </>
           ) : (
             <>
-              <button type="button" className="btn btn-danger-quiet" onClick={() => setConfirming(true)}>
+              <button type="button" className="btn btn-danger-quiet" ref={removeTrigger} onClick={() => setConfirming(true)}>
                 <Trash2 size={14} aria-hidden="true" />
                 {t('edit.remove')}
               </button>

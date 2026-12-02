@@ -1,0 +1,83 @@
+/* Keep keyboard focus visible independently of the selected state. */
+.question-option:focus-visible, .seg:focus-visible, .tx-msg:focus-visible,
+.perm-opt:has(input:focus-visible), .terminal-bar:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: -2px;
+}
+.perm-opt { position: relative; display: inline-flex; align-items: center; }
+.perm-opt:has(input:disabled) { opacity: .5; cursor: default; }
+
+.daily-values { margin-block-start: 8px; }
+.daily-values summary, .mask-reveal { color: var(--text-2); font-size: 12px; }
+.mask-reveal { align-self: flex-start; }
+.tx-msg-user .mask-reveal { align-self: flex-end; }
+html.mask .mask-reveal[data-revealed='true'] + *,
+html.mask .mask-reveal[data-revealed='true'] + .tx-stream .md { filter: none; }
+
+@media (hover: none), (any-pointer: coarse) {
+  /* Expand the actual controls so nearby actions never share a hit area. */
+  :is(button, select, .input, .search input, .grid-form input:not([type='checkbox'], [type='radio']), summary,
+      [role='option'], .perm-opt, label:has(> input[type='checkbox']),
+      a.icon-btn, a.btn, a.link-btn, .qr-head a, .foot-link, .nav-item, .rail-mark, .brand, .back-link) {
+    min-height: 44px !important;
+    min-width: 44px !important;
+  }
+  .tx-acts, .tx-cmd-line .icon-btn, .acct-row .acct-actions,
+  .row .row-acts { opacity: 1; pointer-events: auto; }
+  .row .row-acts { position: static; flex: 0 0 auto; }
+  .row .row-end { flex-basis: 0; overflow: hidden; opacity: 0; margin: 0; }
+  .row-acts .icon-btn, .tx-acts .icon-btn, .tab .tab-close { flex-basis: 44px; }
+  .tab-list .tab { height: 46px; min-width: 94px; }
+  .tx-time { margin-inline-start: 2px; }
+  .diff-code:has(.diff-note-btn) { padding-inline-start: 3px; }
+  .diff-code .diff-note-btn {
+    position: static;
+    float: left;
+    margin-inline-end: 4px;
+    background: transparent;
+    color: var(--text-2);
+    opacity: 1;
+  }
+  .approval-actions, .review-head, .dialog .btn-row { flex-wrap: wrap; }
+  .daily-values summary { align-content: center; }
+  .switch {
+    border-block: 9px solid transparent;
+    background-clip: padding-box;
+  }
+  :root[data-theme='dark'] .switch { background-clip: padding-box; box-shadow: none; }
+  .wt-select, .qr-head a, a.link-btn { display: inline-flex; align-items: center; justify-content: center; }
+  .search { min-height: 44px; }
+  .mc-slider { min-height: 44px; }
+  .workspace .splitter, .terminal-drawer .terminal-grip {
+    position: relative;
+    flex-basis: 44px;
+    background: transparent;
+  }
+  .terminal-drawer .terminal-grip::before, .workspace .splitter::before {
+    content: '';
+    position: absolute;
+    inset: 50% auto auto 50%;
+    width: 24px;
+    height: 2px;
+    transform: translate(-50%, -50%);
+    background: var(--border-strong);
+  }
+  html[data-theme] .workspace .splitter:is(:hover, :active, :focus-visible) {
+    background: transparent;
+    box-shadow: none;
+  }
+  .workspace .splitter-x::before { width: 2px; height: 24px; }
+  .workspace .splitter:focus-visible { outline: 2px solid var(--text); outline-offset: -2px; }
+}
+
+@media (hover: none) {
+  /* A touch-generated hover can persist after the user hides the text again. */
+  html.mask .mask-reveal[data-revealed='false'] + :is(.tx-user, .md, .tx-cmd-list, .sub-log, .needs-ask) {
+    filter: blur(5px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* Visibility changes must take effect before an opening menu receives focus. */
+  *, *::before, *::after { transition: none !important; }
+}

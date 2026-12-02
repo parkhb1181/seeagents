@@ -1,3 +1,5 @@
+import { useReducedMotion } from '../lib/useLive';
+import { usePopoverFocus } from './usePopoverFocus';
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { TFn } from '../i18n';
 import { ChevronLeft, ChevronRight, RotateCcw, Zap } from 'lucide-react';
@@ -79,21 +81,7 @@ export function ModelCard({
   const effortName = (e: string) => (e ? effortLabel(t, e) : t('composer.modelDefault'));
   const modelName = model?.label ?? (current.model || t('composer.modelDefault'));
 
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (!ref.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onDown, true);
-    document.addEventListener('keydown', onKey, true);
-    return () => {
-      document.removeEventListener('mousedown', onDown, true);
-      document.removeEventListener('keydown', onKey, true);
-    };
-  }, [open]);
+  usePopoverFocus(ref, open, () => setOpen(false));
 
   const cycleFast = () => {
     const i = tiers.findIndex((x) => x.id === current.fast);
@@ -104,6 +92,7 @@ export function ModelCard({
   // nearest level as it passes, and the handle glides onto it when released.
   const last = Math.max(1, efforts.length - 1);
   const [pos, setPos] = useState<number | null>(null);
+  const reduce = useReducedMotion();
   const glide = useRef<number | null>(null);
   const shown = pos ?? at;
   const fill = efforts.length > 1 ? (shown / last) * 100 : 100;
@@ -111,6 +100,7 @@ export function ModelCard({
     const to = Math.round(from);
     const start = performance.now();
     if (glide.current) cancelAnimationFrame(glide.current);
+    if (reduce) { setPos(null); return; }
     const step = (now: number) => {
       const k = Math.min(1, (now - start) / 140);
       const eased = 1 - (1 - k) * (1 - k);
@@ -120,9 +110,17 @@ export function ModelCard({
     };
     glide.current = requestAnimationFrame(step);
   };
-  useEffect(() => () => {
-    if (glide.current) cancelAnimationFrame(glide.current);
-  }, []);
+  useEffect(() => {
+    if (reduce) setPos(null);
+    return () => { if (glide.current) cancelAnimationFrame(glide.current); };
+  }, [reduce]);
+  const previousView = useRef(view);
+  useEffect(() => {
+    if (open && previousView.current !== view) {
+      ref.current?.querySelector<HTMLButtonElement>(view === 'models' ? '.mc-back' : '.mc-model')?.focus();
+    }
+    previousView.current = view;
+  }, [open, view]);
   const changed = Boolean(chosen.model || chosen.effort || chosen.fast);
 
   return (
@@ -143,7 +141,7 @@ export function ModelCard({
         <span className="model-label">{modelName}</span> <span className="model-effort-label">{effortName(current.effort)}</span>
       </button>
       {open && (
-        <div className="model-card" role="dialog" aria-label={`${t('composer.model')} · ${t('composer.effort')}`}>
+        <div className="model-card" role="dialog" tabIndex={-1} aria-label={`${t('composer.model')} · ${t('composer.effort')}`}>
           {view === 'main' ? (
             <>
               <div className="mc-top">
@@ -181,7 +179,7 @@ export function ModelCard({
                     type="range"
                     className="mc-slider"
                     min={0}
-                    max={last}
+                    max={efforts.length - 1}
                     step={0.01}
                     value={shown}
                     aria-label={t('composer.effort')}

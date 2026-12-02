@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { usePopoverFocus } from './usePopoverFocus';
+import { useRef, useState } from 'react';
 import { useT } from '../i18n';
 import { useSettings } from '../state/app';
 
@@ -46,21 +47,7 @@ export function ContextRing({
   const pct = Math.round(share * 100);
   const level = contextLevel(share);
 
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (!ref.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onDown, true);
-    document.addEventListener('keydown', onKey, true);
-    return () => {
-      document.removeEventListener('mousedown', onDown, true);
-      document.removeEventListener('keydown', onKey, true);
-    };
-  }, [open]);
+  usePopoverFocus(ref, open, () => setOpen(false));
 
   const r = 5.2;
   const c = 2 * Math.PI * r;
@@ -96,7 +83,7 @@ export function ContextRing({
         <span className="ctx-pct">{pct}%</span>
       </button>
       {open && (
-        <div className="quota-card ctx-card" role="dialog" aria-label={t('ctx.title')}>
+        <div className="quota-card ctx-card" role="dialog" tabIndex={-1} aria-label={t('ctx.title')}>
           <div className="qr-head">
             <span className="muted">{t('ctx.title')}</span>
           </div>
@@ -120,6 +107,7 @@ export function ContextRing({
                 className="btn btn-small"
                 disabled={compacting || disabled}
                 onClick={() => {
+                  ref.current?.querySelector<HTMLButtonElement>('[aria-haspopup="dialog"]')?.focus();
                   onCompact();
                   setOpen(false);
                 }}

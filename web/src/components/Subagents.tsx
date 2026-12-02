@@ -1,3 +1,4 @@
+import { MaskedContent } from './MaskedContent';
 import { memo, useMemo, useState } from 'react';
 import { phoneMode } from '../lib/phone';
 import { api } from '../api';
@@ -48,7 +49,7 @@ function SubagentDetails({ provider, sessionId, sub }: { provider: BoardProvider
         <button type="button" className="link-btn small" onClick={() => setShowEarlier(true)}>{t('tx.loadEarlier')}</button>
       )}
       {events.length > 0 && (
-        <ol className="sub-log">
+        <MaskedContent><ol className="sub-log">
           {(showEarlier ? events : events.slice(-60)).map((e) => (
             <li key={`${e.offset}:${e.index}`} className={`ev ev-${e.kind}${e.failed ? ' ev-failed' : ''}`}>
               <span className="ev-label">{e.failed ? t('ev.error') : isKind(e.kind) ? t(`ev.${e.kind}`) : e.kind}</span>
@@ -57,7 +58,7 @@ function SubagentDetails({ provider, sessionId, sub }: { provider: BoardProvider
               </span>
             </li>
           ))}
-        </ol>
+        </ol></MaskedContent>
       )}
       <p className="muted small">{t('dock.readOnly')}</p>
     </div>

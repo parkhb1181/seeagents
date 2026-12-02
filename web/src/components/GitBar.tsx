@@ -229,7 +229,7 @@ export function GitBar({
             if (confirm === 'push') act(api.gitPush(pane.provider, pane.id), () => t('git.pushed'));
             else act(api.gitPush(pane.provider, pane.id).then(() => api.gitPr(pane.provider, pane.id, prTitle.trim(), prBody)), (v) => { setPrForm(false); return t('git.prOpened', { url: v.url }); });
           }}>{t(confirm === 'push' ? 'git.push' : 'git.openPr')}</button>
-          <button className="btn" onClick={() => setConfirm(null)}>{t('common.cancel')}</button>
+          <button className="btn" data-dialog-initial onClick={() => setConfirm(null)}>{t('common.cancel')}</button>
         </div>
       </Dialog>}
     </div>

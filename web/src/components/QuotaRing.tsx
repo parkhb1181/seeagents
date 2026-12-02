@@ -1,4 +1,5 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { usePopoverFocus } from './usePopoverFocus';
+import { memo, useMemo, useRef, useState } from 'react';
 import { ArrowRight, Clock } from 'lucide-react';
 import { useT } from '../i18n';
 import { dateFormat, fmtPercent, fmtTime, headlineWindow, pickWindows, quotaLevel } from '../lib/format';
@@ -18,21 +19,7 @@ export const QuotaRing = memo(function QuotaRing({ account }: { account: PaneAcc
   // Plans without a 5-hour limit (Codex above $100) ring their weekly figure.
   const ringWindow = headlineWindow(account.windows ?? []).weekly ? t('acct.week') : t('acct.five');
 
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (!ref.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onDown, true);
-    document.addEventListener('keydown', onKey, true);
-    return () => {
-      document.removeEventListener('mousedown', onDown, true);
-      document.removeEventListener('keydown', onKey, true);
-    };
-  }, [open]);
+  usePopoverFocus(ref, open, () => setOpen(false));
 
   const r = 5.2;
   const c = 2 * Math.PI * r;
@@ -101,7 +88,7 @@ export const QuotaRing = memo(function QuotaRing({ account }: { account: PaneAcc
         </svg>
       </button>
       {open && (
-        <div className="quota-card" role="dialog" aria-label={account.name}>
+        <div className="quota-card" role="dialog" tabIndex={-1} aria-label={account.name}>
           <div className="qr-head">
             <span className="qr-name">
               {account.name}

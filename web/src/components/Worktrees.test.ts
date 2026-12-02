@@ -52,9 +52,9 @@ describe('worktree management rows', () => {
     expect(phone).toContain('Not in base/remotes: 3');
     expect(phone).toContain('Test session');
     expect(phone).not.toContain('type="checkbox"');
-    expect(phone).not.toContain('aria-label="Remove"');
+    expect(phone).not.toContain('class="icon-btn wt-remove"');
     const desktop = renderToStaticMarkup(createElement(WorktreeRows, { ...props, readOnly: false }));
     expect(desktop).toContain('type="checkbox"');
-    expect(desktop).toContain('aria-label="Remove"');
+    expect(desktop).toContain('aria-label="Remove · feature"');
   });
 });

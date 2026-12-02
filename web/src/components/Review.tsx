@@ -64,7 +64,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
     finally { setMutating(false); load(); }
   };
   const actions = (path: string, staged: boolean, unstaged: boolean, hunk?: string) => (
-    <div className="review-actions" aria-label={hunk ? hunk.split('\n')[0] : path}>
+    <div className="review-actions" role="group" aria-label={hunk ? hunk.split('\n')[0] : path}>
       {unstaged && <button className="btn" disabled={busy || mutating || running} onClick={() => void operate('stage', path, hunk)}>{t('review.stage')}</button>}
       {staged && <button className="btn" disabled={busy || mutating || running} onClick={() => void operate('unstage', path, hunk)}>{t('review.unstage')}</button>}
       {unstaged && <button className="btn" disabled={busy || mutating || running} onClick={() => setDiscard({ path, hunk })}>{t('review.discard')}</button>}
@@ -72,7 +72,13 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
   );
   const code = (path: string, line: DiffLine) => syntax ? syntax.highlightLine(line.text, syntax.langOf(path)).map((token, i) => <span key={i} className={token.kind ? 'diff-syntax-' + token.kind : undefined}>{token.text}</span>) : line.text;
 
+  const noteTrigger = useRef<HTMLElement | null>(null);
+  const closeNote = () => {
+    setEditing(null);
+    noteTrigger.current?.focus({ preventScroll: true });
+  };
   const startNote = (file: DiffFile, l: DiffLine) => {
+    noteTrigger.current = document.activeElement as HTMLElement;
     const key = noteKey(file.path, l);
     setEditing(key);
   };
@@ -91,7 +97,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
       } else next.delete(key);
       return next;
     });
-    setEditing(null);
+    closeNote();
   };
 
   if (error) return <div className="review-pad"><p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p><button className="btn" onClick={load}>{t('review.refresh')}</button></div>;
@@ -184,13 +190,13 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
                           noteFor={(l) => notes.get(noteKey(f.path, l))?.note}
                           editing={(l) => editing === noteKey(f.path, l)}
                           onStart={(l) => startNote(f, l)} onSave={(l, draft) => saveNote(f, l, draft)}
-                          onCancel={() => setEditing(null)} />
+                          onCancel={closeNote} />
                       )) : h.lines.map((l, li) => {
                         const key = noteKey(f.path, l);
                         const note = notes.get(key);
                         return (
                           <LineRow key={li} line={l} code={code(f.path, l)} note={note?.note} editing={editing === key}
-                            onStart={() => startNote(f, l)} onSave={(draft) => saveNote(f, l, draft)} onCancel={() => setEditing(null)} />
+                            onStart={() => startNote(f, l)} onSave={(draft) => saveNote(f, l, draft)} onCancel={closeNote} />
                         );
                       })}
                     </tbody>
@@ -206,7 +212,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
         {discard.hunk && <p className="muted small">{discard.hunk.split('\n')[0]}</p>}
         <div className="btn-row">
           <button className="btn btn-danger" disabled={busy || mutating || running} onClick={() => { const { path, hunk } = discard; setDiscard(null); void operate('discard', path, hunk); }}>{t('review.discard')}</button>
-          <button className="btn" onClick={() => setDiscard(null)}>{t('common.cancel')}</button>
+          <button className="btn" data-dialog-initial onClick={() => setDiscard(null)}>{t('common.cancel')}</button>
         </div>
       </Dialog>}
     </section>
@@ -238,7 +244,7 @@ function LineRow({
         <td className="diff-no">{line.kind === 'add' ? '' : line.old}</td>
         <td className="diff-no">{line.kind === 'del' ? '' : line.new}</td>
         <td className="diff-code">
-          <button type="button" className="diff-note-btn" title={t('review.addNote')} aria-label={t('review.addNote')} onClick={onStart}>
+          <button type="button" className="diff-note-btn" title={t('review.addNote')} aria-label={t(line.kind === 'del' ? 'a11y.noteOld' : 'a11y.noteNew', { n: line.new ?? line.old! })} onClick={onStart}>
             <MessageSquarePlus size={12} aria-hidden="true" />
           </button>
           <span className="diff-sign" aria-hidden="true">{sign}</span>
@@ -272,6 +278,7 @@ function NoteEditor({ initial, onSave, onCancel }: { initial: string; onSave: (d
         rows={2}
         autoFocus
         value={draft}
+        aria-label={t('review.addNote')}
         placeholder={t('review.notePlaceholder')}
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {
@@ -299,11 +306,11 @@ export function SplitLine({ left, right, render, noteFor, editing, onStart, onSa
   const { t } = useT();
   const lines = left === right ? [right] : [left, right];
   return <>
-    <tr>{([left, right] as const).map((l, side) => (
+    <tr className="diff-line">{([left, right] as const).map((l, side) => (
       <React.Fragment key={side}>
         <td className="diff-no">{side === 0 ? l?.old : l?.new}</td>
         <td className={`diff-code diff-side-${l?.kind ?? 'empty'}`}>
-          {l && onStart && (side === 1 || left !== right) && <button type="button" className="diff-note-btn" title={t('review.addNote')} aria-label={t('review.addNote')} onClick={() => onStart(l)}><MessageSquarePlus size={12} /></button>}
+          {l && onStart && (side === 1 || left !== right) && <button type="button" className="diff-note-btn" title={t('review.addNote')} aria-label={t(side === 0 ? 'a11y.noteOld' : 'a11y.noteNew', { n: (side === 0 ? l.old : l.new)! })} onClick={() => onStart(l)}><MessageSquarePlus size={12} /></button>}
           {l && render(l)}
         </td>
       </React.Fragment>

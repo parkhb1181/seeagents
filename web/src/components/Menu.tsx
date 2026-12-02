@@ -65,13 +65,18 @@ export function Menu({
       window.removeEventListener('scroll', schedule, true);
     };
   }, [align, up, items.length]);
+  const opener = useRef<HTMLElement | null>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   const itemsRef = useRef(items);
   itemsRef.current = items;
 
   useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null;
+    const parent = marker.current?.parentElement;
+    if (!opener.current) {
+      opener.current = parent?.contains(document.activeElement) ? document.activeElement as HTMLElement
+        : parent?.querySelector<HTMLElement>('button[aria-expanded="true"]') ?? null;
+    }
     const buttons = () => Array.from(ref.current?.querySelectorAll<HTMLButtonElement>('button:not([disabled])') ?? []);
     const start = buttons();
     (start.find((b) => b.getAttribute('aria-current') === 'true') ?? start[0])?.focus({ preventScroll: true });
@@ -83,10 +88,11 @@ export function Menu({
       if (e.key === 'Escape') {
         e.stopPropagation();
         closeRef.current();
-        previous?.focus?.({ preventScroll: true });
+        opener.current?.focus({ preventScroll: true });
         return;
       }
       if (e.key === 'Tab') {
+        opener.current?.focus({ preventScroll: true });
         closeRef.current();
         return;
       }
@@ -94,6 +100,7 @@ export function Menu({
         const hit = itemsRef.current.find((i) => !i.disabled && i.shortcut?.toLowerCase() === e.key.toLowerCase());
         if (hit) {
           e.preventDefault();
+          opener.current?.focus({ preventScroll: true });
           closeRef.current();
           hit.onSelect();
           return;
@@ -135,6 +142,7 @@ export function Menu({
           disabled={item.disabled}
           aria-current={item.current ? 'true' : undefined}
           onClick={() => {
+            opener.current?.focus({ preventScroll: true });
             onClose();
             item.onSelect();
           }}

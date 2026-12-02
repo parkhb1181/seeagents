@@ -163,6 +163,13 @@ export function UsageView() {
           <span>{byDay[0]?.day.slice(5)}</span>
           <span>{byDay[byDay.length - 1]?.day.slice(5)}</span>
         </div>
+        <details className="daily-values">
+          <summary>{t('a11y.dailyValues')}</summary>
+          <table className="usage-table">
+            <thead><tr><th scope="col">{t('a11y.date')}</th><th scope="col">{t('usage.tokens')}</th></tr></thead>
+            <tbody>{byDay.map(d => <tr key={d.day}><th scope="row">{d.day}</th><td>{d.tokens.toLocaleString(lang)}</td></tr>)}</tbody>
+          </table>
+        </details>
       </figure>
       <div className="usage-tables">
         {[

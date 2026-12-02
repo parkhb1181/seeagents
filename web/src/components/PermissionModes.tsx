@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { Menu } from './Menu';
 import { Check } from 'lucide-react';
 import { api } from '../api';
@@ -48,8 +48,8 @@ export function usePermissionModes(): PermCatalog | null {
 }
 
 /**
- * Segmented buttons, one row per axis: every mode the CLI offers, the one in effect
- * pressed, a dangerous one in red with its warning in the tooltip. One click picks.
+ * One native radio group per axis. The selected mode and any dangerous choice
+ * keep their segmented appearance.
  */
 export function PermissionPicker({
   provider,
@@ -65,6 +65,7 @@ export function PermissionPicker({
   disabled?: boolean;
 }) {
   const { t } = useT();
+  const groupId = useId();
   return (
     <>
       {axes.map((axis) => {
@@ -77,18 +78,11 @@ export function PermissionPicker({
               {axis.options.map((o) => {
                 const on = o.id === current;
                 return (
-                  <button
-                    key={o.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={on}
-                    className={`perm-opt perm-${o.level}${on ? ' on' : ''}`}
-                    title={optionTitle(t, provider, o)}
-                    disabled={disabled}
-                    onClick={() => !on && onPick(axis.id, o.id)}
-                  >
+                  <label key={o.id} className={`perm-opt perm-${o.level}${on ? ' on' : ''}`} title={optionTitle(t, provider, o)}>
+                    <input type="radio" className="sr-only" name={`${groupId}-${axis.id}`} checked={on}
+                      disabled={disabled} onChange={() => onPick(axis.id, o.id)} />
                     {optionLabel(t, provider, o)}
-                  </button>
+                  </label>
                 );
               })}
             </div>

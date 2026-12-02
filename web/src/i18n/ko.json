@@ -1,4 +1,19 @@
 {
+  "a11y": {
+    "terminalFocus": "F6으로 터미널 입력과 도구 모음 사이를 이동합니다.",
+    "showContent": "이 내용 표시",
+    "hideContent": "이 내용 가리기",
+    "dailyValues": "날짜별 토큰 수",
+    "date": "날짜",
+    "noteOld": "변경 전 {n}행에 메모 추가",
+    "noteNew": "변경 후 {n}행에 메모 추가",
+    "left": "왼쪽에 열기",
+    "right": "오른쪽에 열기",
+    "top": "위에 열기",
+    "bottom": "아래에 열기",
+    "movePinUp": "고정 목록에서 위로 이동",
+    "movePinDown": "고정 목록에서 아래로 이동"
+  },
   "palette": {
     "title": "명령 팔레트",
     "placeholder": "명령 또는 세션 찾기",

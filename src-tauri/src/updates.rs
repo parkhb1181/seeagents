@@ -83,7 +83,18 @@ async fn check_and_download(app: &AppHandle) -> Result<(), tauri_plugin_updater:
     let updater = app
         .updater_builder()
         // Windows: the installer is started and the process exits right after this hook.
-        .on_before_exit(move || shell::stop_server_blocking(&for_exit))
+        .on_before_exit(move || {
+            #[cfg(windows)]
+            {
+                use tauri_plugin_window_state::{AppHandleExt, StateFlags};
+                if let Err(error) =
+                    for_exit.save_window_state(StateFlags::all() - StateFlags::VISIBLE)
+                {
+                    tracing::warn!(%error, "could not save window state before updating");
+                }
+            }
+            shell::stop_server_blocking(&for_exit);
+        })
         .build()?;
     let Some(update) = updater.check().await? else {
         return Ok(());
@@ -166,6 +177,9 @@ pub fn install_pending(app: &AppHandle) {
                 if let Ok(mut slot) = app.state::<Pending>().0.lock() {
                     *slot = Some((update, bytes));
                 }
+                let lang = seeagents::desktop::language();
+                tray::refresh_menu(&app, lang);
+                notify::plain(&app, "SeeAgents", strings::update_retry(lang));
             }
         }
     });

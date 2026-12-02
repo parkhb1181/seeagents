@@ -3974,6 +3974,7 @@ name = "seeagents-desktop"
 version = "1.0.0"
 dependencies = [
  "chrono",
+ "mac-notification-sys",
  "open",
  "resvg",
  "seeagents",

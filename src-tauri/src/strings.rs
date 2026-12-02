@@ -92,6 +92,7 @@ pub fn provider_name(provider: &str) -> &'static str {
     match provider {
         "claude" => "Claude Code",
         "codex" => "Codex",
+        "antigravity" => "Antigravity",
         _ => "Agent",
     }
 }
@@ -139,6 +140,19 @@ pub fn could_not_start(lang: Lang, reason: &str) -> String {
         ],
         &[&reason],
     )
+}
+
+pub fn autostart_failed(lang: Lang) -> &'static str {
+    lang.pick([
+        "로그인 시 시작 설정을 적용하지 못했습니다. 1분 후 다시 시도합니다.",
+        "Could not apply the launch-at-login setting. Retrying in one minute.",
+        "ログイン時の起動設定を適用できませんでした。1分後に再試行します。",
+        "无法应用登录时启动设置。将在一分钟后重试。",
+    ])
+}
+
+pub fn update_retry(lang: Lang) -> &'static str {
+    lang.pick(["업데이트 설치에 실패했습니다. 현재 버전은 계속 실행 중이며 트레이 메뉴에서 다시 시도할 수 있습니다.", "Update installation failed. This version is still running. Retry from the tray menu.", "更新に失敗しました。現在のバージョンは動作中です。トレイメニューから再試行できます。", "更新安装失败。当前版本仍在运行，可从托盘菜单重试。"])
 }
 
 pub fn update_failed(lang: Lang) -> &'static str {
@@ -194,6 +208,8 @@ mod tests {
                 notice_done(lang),
                 close_hint(lang),
                 update_failed(lang),
+                update_retry(lang),
+                autostart_failed(lang),
             ] {
                 assert!(!text.trim().is_empty());
             }

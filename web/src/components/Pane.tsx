@@ -1,3 +1,4 @@
+import { PALETTE_KEY, type PaneCommand } from './CommandPalette';
 import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import { ArrowUp, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Plus, Terminal as TerminalSquare, Square, SquareArrowOutUpRight, SquareTerminal, X } from 'lucide-react';
 import { api, ApiError } from '../api';
@@ -958,6 +959,16 @@ function PaneView({
   const [changesOnly, setChangesOnly] = useState(false);
   const [review, setReview] = useState(false);
   const [terminal, setTerminal] = useState(false);
+  useEffect(() => {
+    if (!focused || !session || phoneMode()) return;
+    const onCommand = (event: Event) => {
+      const command = (event as CustomEvent<PaneCommand>).detail;
+      if (command === 'review') { setReview((v) => !v); setTerminal(false); }
+      if (command === 'terminal') { setTerminal((v) => !v); setReview(false); }
+    };
+    window.addEventListener(PALETTE_KEY, onCommand);
+    return () => window.removeEventListener(PALETTE_KEY, onCommand);
+  }, [focused, session]);
   const [insert, setInsert] = useState<ComposerInsert | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
   const [more, setMore] = useState(false);

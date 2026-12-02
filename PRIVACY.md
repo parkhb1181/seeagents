@@ -5,7 +5,7 @@ SeeAgents is local-first. This page lists exactly what it reads, what it sends, 
 ## What it reads (read-only)
 
 - Agent session logs on this computer: `~/.claude/projects/**` (including `subagents/`), `~/.claude/sessions/*.json`,
-  `~/.codex/sessions/**`, `~/.gemini/antigravity/**`, plus any extra folders you add in Settings.
+  `~/.codex/sessions/**`, `~/.gemini/antigravity/**`, `~/.gemini/antigravity-cli/**`, plus any extra folders you add in Settings.
 - The Claude desktop session index (Windows: `%LOCALAPPDATA%\Claude-Data\…\claude-code-sessions`, macOS:
   `~/Library/Application Support/Claude/claude-code-sessions`).
 - Process metadata of running `claude` / `codex` processes (to tell whether a session is still running), only when
@@ -31,7 +31,9 @@ Conversation content, prompts, file contents, tokens, emails and file paths are 
 
 In the app data folder (Windows `%APPDATA%\seeagents`, macOS `~/Library/Application Support/seeagents`):
 settings, connected-account records (OAuth tokens you added through SeeAgents, file permission 0600 on
-macOS/Linux), and error logs. Logs contain error types and code locations only — never conversation text,
+macOS/Linux), the local conversation-text search index (`search.db`, permission 0600 on macOS/Linux),
+and error logs. The index contains user/assistant message text for enabled transcript folders, updates locally
+in the background, and applies the current secret-redaction setting when displaying search results. Logs contain error types and code locations only — never conversation text,
 tokens or emails. Delete the folder to remove everything.
 
 ## Local API

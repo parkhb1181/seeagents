@@ -2,6 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useReducer, useRef, us
 import { AddAccountDialog, useDiscover } from '../components/AccountDialogs';
 import { DropTarget, Pane, type DropZone, type PaneAccount } from '../components/Pane';
 import { Sidebar } from '../components/Sidebar';
+import { CommandPalette, isPaletteKey, PALETTE_KEY } from '../components/CommandPalette';
 import { ShortcutsDialog, isHelpKey } from '../components/Shortcuts';
 import { ApprovalsBar, NoticesBar } from '../components/Phone';
 import { shownInPane } from '../lib/approvals';
@@ -19,7 +20,7 @@ import { parseOpenKey, soloHash } from '../lib/route';
 import { api } from '../api';
 import { allSessions, byUrgency, folderOf, isUnseen, nextNeeds, sessionKey } from '../lib/status';
 import { useData, useSessionMeta, useSettings } from '../state/app';
-import type { AgentStatus, BoardSession, PaneRef } from '../types';
+import type { AgentStatus, BoardProvider, BoardSession, PaneRef } from '../types';
 
 interface DragState {
   ref: PaneRef;
@@ -67,7 +68,8 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   const [restored, setRestored] = useState(false);
   const [drag, setDrag] = useState<DragState | null>(null);
   const [libraryView, setLibraryView] = useState<LibraryView | null>(null);
-  const [newSession, setNewSession] = useState(false);
+  const [newSession, setNewSession] = useState<BoardProvider | null>(null);
+  const [palette, setPalette] = useState(false);
   const [hover, setHover] = useState<{ index: number; zone: DropZone } | null>(null);
   const [announce, setAnnounce] = useState('');
   const [keysHelp, setKeysHelp] = useState(false);
@@ -358,6 +360,14 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         endDrag();
         return;
       }
+      if (!phoneMode() && isPaletteKey(e)) {
+        if (!document.querySelector('[aria-modal="true"]') || palette) {
+          e.preventDefault();
+          setPalette((v) => !v);
+        }
+        return;
+      }
+      if (document.querySelector('[aria-modal="true"]')) return;
       if (isHelpKey(e)) {
         e.preventDefault();
         setKeysHelp(true);
@@ -401,7 +411,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [byKey, sessions, paneNumbers, layout.panes.length, focus, focusedKey, open, openNew, endDrag, openInWindow, t]);
+  }, [byKey, sessions, paneNumbers, layout.panes.length, focus, focusedKey, open, openNew, endDrag, openInWindow, t, palette]);
 
   // One quota summary per agent, built once per dashboard answer (stable for memoized panes).
   const accounts = useMemo(() => {
@@ -426,8 +436,16 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   const closePane = useCallback((index: number) => dispatch({ type: 'close', index }), []);
   const switchPane = useCallback((index: number, next: PaneRef) => dispatch({ type: 'replace', index, ref: next }), []);
   const toggleSidebar = useCallback(() => dispatch({ type: 'sidebar' }), []);
-  const showNewSession = useCallback(() => setNewSession(true), []);
-  const toggleLibrary = useCallback((v: LibraryView) => setLibraryView((cur) => (cur === v ? null : v)), []);
+  const showNewSession = useCallback(() => setNewSession('claude'), []);
+  const showPalette = useCallback(() => setPalette(true), []);
+  const showLibrary = useCallback((v: LibraryView) => {
+    setLibraryView(v);
+    if (window.matchMedia('(max-width: 760px)').matches) dispatch({ type: 'sidebar', open: false });
+  }, []);
+  const toggleLibrary = useCallback((v: LibraryView) => {
+    setLibraryView((cur) => (cur === v ? null : v));
+    if (window.matchMedia('(max-width: 760px)').matches) dispatch({ type: 'sidebar', open: false });
+  }, []);
 
   const count = layout.panes.length;
   // Widths while a splitter is being dragged; committed to the layout on release.
@@ -585,6 +603,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
             onDragStart={onDragStart}
             libraryView={libraryView}
             onNewSession={showNewSession}
+            onPalette={showPalette}
             onLibrary={toggleLibrary}
           />
         )}
@@ -610,8 +629,29 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         </main>
         {newSession && (
           <Suspense fallback={null}>
-            <NewSessionDialog folders={folders} onOpen={open} onClose={() => setNewSession(false)} />
+            <NewSessionDialog folders={folders} initialProvider={newSession} onOpen={open} onClose={() => setNewSession(null)} />
           </Suspense>
+        )}
+        {palette && !phone && (
+          <CommandPalette
+            sessions={sessions}
+            providers={settings.providers}
+            mask={settings.privacy.mask || settings.privacy.redactSecrets}
+            canTogglePane={Boolean(focusedSession)}
+            canToggleSidebar={!solo}
+            onClose={() => setPalette(false)}
+            onNew={setNewSession}
+            onSession={open}
+            onSidebar={toggleSidebar}
+            onPane={(command) => {
+              setLibraryView(null);
+              if (window.matchMedia('(max-width: 760px)').matches) dispatch({ type: 'sidebar', open: false });
+              window.dispatchEvent(new CustomEvent(PALETTE_KEY, { detail: command }));
+            }}
+            onLibrary={showLibrary}
+            onTheme={(theme) => patch({ theme })}
+            onHelp={() => setKeysHelp(true)}
+          />
         )}
         {keysHelp && <ShortcutsDialog onClose={() => setKeysHelp(false)} />}
       </div>

@@ -1,4 +1,14 @@
 {
+  "palette": {
+    "title": "コマンドパレット",
+    "placeholder": "コマンドやセッションを検索",
+    "newSession": "新規セッション: {provider}",
+    "diff": "差分の表示切替",
+    "terminal": "ターミナルの表示切替",
+    "empty": "該当するコマンドやセッションはありません",
+    "filters": "フィルター: provider:codex · project:billing · date:today (または YYYY-MM-DD)",
+    "indexing": "検索インデックスを作成中です。完了までログのスキャン結果を表示します。"
+  },
   "common": {
     "close": "閉じる",
     "loading": "読み込み中…",

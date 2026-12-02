@@ -406,6 +406,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     );
     crate::schedules::init(&data_dir);
     crate::attachments::init(&data_dir);
+    crate::search_index::init(&data_dir);
     // Before anything can spawn an owned process: what the last run left behind.
     let previous_owned = owned::registry::init(&data_dir);
     if opts.log_to_file || opts.log_to_stdout {
@@ -545,6 +546,9 @@ fn spawn_background(state: &Arc<AppState>) -> Vec<JoinHandle<()>> {
             owned::sweep().await;
         }
     }));
+
+    // Search index of past conversations: built and kept current at low priority.
+    tasks.push(crate::search_index::spawn());
 
     // Scheduled sessions: start whatever is due, every 30 seconds.
     tasks.push(tokio::spawn(async {
@@ -2008,6 +2012,7 @@ async fn get_search(Query(q): Query<SearchQuery>) -> impl IntoResponse {
         .unwrap_or(crate::library::SearchPage {
             hits: Vec::new(),
             partial: true,
+            indexing: false,
         });
     Json(page)
 }

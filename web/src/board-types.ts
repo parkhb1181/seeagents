@@ -392,6 +392,7 @@ export interface SearchHit {
 export interface SearchPage {
   hits: SearchHit[];
   partial: boolean;
+  indexing?: boolean;
 }
 
 /** `GET /api/artifacts`: a file an agent wrote recently. */

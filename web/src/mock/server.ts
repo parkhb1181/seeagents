@@ -138,6 +138,24 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
     const cmd = String((data as { command?: string }).command ?? '');
     return { exit_code: 0, stdout: `demo output of: ${cmd}\n`, stderr: '', truncated: false, timed_out: false, cwd: '/demo' };
   }
+  if (seg[0] === 'search') {
+    const terms = (q.get('q') ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+    const provider = terms.find((w) => w.startsWith('provider:'))?.slice(9);
+    const project = terms.find((w) => w.startsWith('project:'))?.slice(8);
+    const words = terms.filter((w) => !/^(provider|project|date):/.test(w));
+    const hits = EMPTY ? [] : Object.values(buildBoard().groups).flat().flatMap((s) => {
+      if (provider && s.provider !== (provider === 'agy' ? 'antigravity' : provider)) return [];
+      if (project && !(s.cwd ?? '').toLowerCase().includes(project)) return [];
+      const session = findSession(s.provider, s.id);
+      const matches = session ? sessionEvents(session).filter((e) =>
+        ['user', 'assistant'].includes(e.kind) && words.every((w) => e.text.toLowerCase().includes(w))) : [];
+      if (words.length && !matches.length) return [];
+      return [{ provider: s.provider, id: s.id, title: s.title, cwd: s.cwd ?? '', updated_at: s.updated_at,
+        role: matches[0]?.kind === 'assistant' ? 'assistant' : 'user', snippet: words.length ? matches[0]?.text.slice(0, 160) ?? '' : '',
+        matches: words.length ? matches.length : 0 }];
+    });
+    return { hits: hits.slice(0, Number(q.get('limit') ?? 40)), partial: false, indexing: false };
+  }
   if (seg[0] === 'history') {
     const words = (q.get('q') ?? '').toLowerCase().split(/\s+/).filter(Boolean);
     const day = 86_400_000;

@@ -749,6 +749,64 @@ pub(super) fn conversation_cwd(roots: &Roots, id: &str) -> Option<String> {
     )
 }
 
+/// One top-level conversation for the search index (`crate::search_index`).
+pub(crate) struct IndexEntry {
+    pub id: String,
+    pub transcript: PathBuf,
+    /// Last write to the transcript.
+    pub written: SystemTime,
+    /// Last activity (database row or transcript).
+    pub updated: SystemTime,
+    /// The app's title; empty when the database has none.
+    pub title: String,
+    /// The workspace folder from the database; empty when unknown.
+    pub cwd: String,
+    pub has_summary: bool,
+}
+
+/// Top-level conversations with a transcript under one Antigravity root (child agents
+/// are part of their parent's run and are not listed).
+pub(crate) fn index_entries(root: &Path) -> Vec<IndexEntry> {
+    let (top, _) = conversations(root);
+    top.into_iter()
+        .map(|c| {
+            let updated = activity(&c);
+            let (title, cwd) = c
+                .summary
+                .as_ref()
+                .map(|s| {
+                    (
+                        s.title.clone(),
+                        workspace_dir(&s.workspace_uris).unwrap_or_default(),
+                    )
+                })
+                .unwrap_or_default();
+            IndexEntry {
+                id: c.id,
+                transcript: c.path,
+                written: c.written,
+                updated,
+                title,
+                cwd,
+                has_summary: c.summary.is_some(),
+            }
+        })
+        .collect()
+}
+
+/// For new or changed transcripts only, match the board's rule for orphaned
+/// folders and infer the workspace from tool paths when no database row names it.
+pub(crate) fn index_cwd(entry: &IndexEntry) -> Option<String> {
+    if entry.has_summary && !entry.cwd.is_empty() {
+        return Some(entry.cwd.clone());
+    }
+    let parsed = scan(&entry.transcript);
+    if !entry.has_summary && !parsed.as_ref().is_some_and(|s| s.has_user) {
+        return None;
+    }
+    Some(parsed.and_then(|s| infer_cwd(&s.paths)).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -488,6 +488,7 @@ export const Sidebar = memo(function Sidebar({
   onDragStart,
   libraryView,
   onNewSession,
+  onPalette,
   onLibrary,
 }: {
   open: boolean;
@@ -508,6 +509,7 @@ export const Sidebar = memo(function Sidebar({
   /** The library page open in the main area, if any. */
   libraryView: LibraryView | null;
   onNewSession: () => void;
+  onPalette: () => void;
   onLibrary: (view: LibraryView) => void;
 }) {
   const { t } = useT();
@@ -719,7 +721,7 @@ export const Sidebar = memo(function Sidebar({
         <span className="grow" />
         {toggle}
       </div>
-      {!onPhone && <SidebarNav active={libraryView} onNew={onNewSession} onView={onLibrary} />}
+      {!onPhone && <SidebarNav active={libraryView} onNew={onNewSession} onView={onLibrary} onPalette={onPalette} />}
       <div className="search">
         <Search size={14} aria-hidden="true" />
         <input

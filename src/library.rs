@@ -23,7 +23,7 @@ use std::{
 };
 
 /// Lines above this size (pasted files, images) are not searched.
-const LINE_CAP: usize = 512 * 1024;
+pub(crate) const LINE_CAP: usize = 512 * 1024;
 
 /// Read JSONL without ever storing more than one capped record. Poll the deadline
 /// between buffer fills, including while discarding the rest of a large attachment.
@@ -61,7 +61,7 @@ pub(crate) fn transcript_lines<R: BufRead>(
     })
 }
 
-fn provider_name(kind: LogKind) -> &'static str {
+pub(crate) fn provider_name(kind: LogKind) -> &'static str {
     match kind {
         LogKind::Claude => "claude",
         LogKind::Codex => "codex",
@@ -73,7 +73,7 @@ fn rfc3339(t: SystemTime) -> String {
 }
 
 /// Text a person or the agent wrote in one transcript record (no tool payloads).
-fn message_texts(v: &Value) -> Vec<(&'static str, String)> {
+pub(crate) fn message_texts(v: &Value) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     let push_content =
         |out: &mut Vec<(&'static str, String)>, role: &'static str, c: &Value| match c {
@@ -141,10 +141,15 @@ pub struct SearchPage {
     pub hits: Vec<SearchHit>,
     /// `true` when the time or file budget ran out before every session was read.
     pub partial: bool,
+    /// The search index is still being built: these results come from the slower
+    /// scan of the transcripts (Antigravity is not searched until the index is ready).
+    pub indexing: bool,
 }
 
 /// Around the first word's match: up to `width` characters, one line.
-fn snippet_of(text: &str, first_word: &str, width: usize) -> String {
+pub(crate) fn snippet_of(text: &str, first_word: &str, width: usize) -> String {
+    // Redact the complete message before clipping; a cropped secret may not retain its key.
+    let text = redact(text);
     let lower = text.to_lowercase();
     let at_byte = lower.find(first_word).unwrap_or(0);
     let mut bytes = 0;
@@ -166,21 +171,21 @@ fn snippet_of(text: &str, first_word: &str, width: usize) -> String {
     if end < chars.len() {
         s.push('…');
     }
-    redact(&s)
+    s
 }
 
 /// Sessions whose messages contain every word of `query` (case-insensitive), newest
 /// first, one hit per session. Reads at most `max_files` transcripts for ~`budget`.
+/// `provider:`, `project:` and `date:` terms narrow the sessions read.
 pub fn search_from(roots: &Roots, query: &str, limit: usize, budget: Duration) -> SearchPage {
-    let words: Vec<String> = query
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .filter(|w| !w.is_empty())
-        .collect();
-    if words.is_empty() || query.chars().count() < 2 {
+    let parsed = crate::search_index::parse_query(query, chrono::Local::now());
+    let words = parsed.words;
+    let filters = parsed.filters;
+    if (words.is_empty() && filters.is_empty()) || query.trim().chars().count() < 2 {
         return SearchPage {
             hits: Vec::new(),
             partial: false,
+            indexing: false,
         };
     }
     let started = Instant::now();
@@ -196,10 +201,29 @@ pub fn search_from(roots: &Roots, query: &str, limit: usize, budget: Duration) -
             partial = true;
             break;
         }
+        if !filters.provider_ok(provider_name(kind)) || !filters.time_ok(modified) {
+            continue;
+        }
         let Some(info) = light(roots, kind, &path) else {
             continue;
         };
+        if !filters.project_ok(&info.cwd) {
+            continue;
+        }
         if info.subagent || !seen.insert((provider_name(kind), info.id.clone())) {
+            continue;
+        }
+        if words.is_empty() {
+            hits.push(SearchHit {
+                provider: provider_name(kind),
+                id: info.id,
+                title: summary(&info.title, 120),
+                cwd: info.cwd,
+                updated_at: rfc3339(modified),
+                role: "user",
+                snippet: String::new(),
+                matches: 0,
+            });
             continue;
         }
         let Ok(file) = File::open(&path) else {
@@ -214,14 +238,18 @@ pub fn search_from(roots: &Roots, query: &str, limit: usize, budget: Duration) -
             let Ok(line) = std::str::from_utf8(&line) else {
                 continue;
             };
-            let lower = line.to_lowercase();
-            if !words.iter().all(|w| lower.contains(w.as_str())) {
-                continue;
-            }
             let Ok(v) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
             for (role, text) in message_texts(&v) {
+                let text = if role == "user" {
+                    let Some(visible) = crate::sessions::visible_user_text(&text) else {
+                        continue;
+                    };
+                    visible
+                } else {
+                    text
+                };
                 let t = text.to_lowercase();
                 if words.iter().all(|w| t.contains(w.as_str())) {
                     count += 1;
@@ -244,13 +272,23 @@ pub fn search_from(roots: &Roots, query: &str, limit: usize, budget: Duration) -
             });
         }
     }
-    SearchPage { hits, partial }
+    SearchPage {
+        hits,
+        partial,
+        indexing: false,
+    }
 }
 
-/// `GET /api/search`
+/// `GET /api/search`: from the search index once it is built (`crate::search_index`),
+/// before that from a time-boxed scan of the transcripts.
 pub fn search(query: &str, limit: usize) -> SearchPage {
     let roots = Roots::from_settings(&crate::settings::current());
-    search_from(&roots, query, limit, Duration::from_secs(4))
+    if let Some(page) = crate::search_index::search(&roots, query, limit) {
+        return page;
+    }
+    let mut page = search_from(&roots, query, limit, Duration::from_secs(4));
+    page.indexing = crate::search_index::building();
+    page
 }
 
 // ── artifacts: files agents wrote ─────────────────────────────────────────────

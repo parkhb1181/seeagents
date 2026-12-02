@@ -256,3 +256,39 @@ export function splitRedacted(text: string): string[] {
   out.push(text.slice(last));
   return out;
 }
+
+/** Completed Markdown chunks and scan positions in the visible streaming response. */
+export interface StreamBlocks {
+  text: string;
+  visible: number;
+  done: string[];
+  fence: string | null;
+  lineStart: number;
+  chunkStart: number;
+}
+
+export function streamBlocks(text: string, previous?: StreamBlocks, visible = text.length): StreamBlocks {
+  const base = previous && visible >= previous.visible &&
+    (text === previous.text || text.startsWith(previous.text.slice(0, previous.visible))) ? previous : undefined;
+  let lineStart = base?.lineStart ?? 0;
+  let chunkStart = base?.chunkStart ?? 0;
+  let fence = base?.fence ?? null;
+  const added: string[] = [];
+  const start = base?.visible ?? 0;
+  const delta = text.slice(start, visible);
+  for (let i = delta.indexOf('\n'); i >= 0; i = delta.indexOf('\n', i + 1)) {
+    const end = start + i;
+    const line = text.slice(lineStart, end);
+    const mark = /^\s{0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (mark) {
+      if (!fence) fence = mark;
+      else if (mark[0] === fence[0] && mark.length >= fence.length) fence = null;
+    } else if (!fence && !line.trim()) {
+      if (lineStart > chunkStart) added.push(text.slice(chunkStart, lineStart - 1));
+      chunkStart = end + 1;
+    }
+    lineStart = end + 1;
+  }
+  const done = base?.done ?? [];
+  return { text, visible, done: added.length ? [...done, ...added] : done, fence, lineStart, chunkStart };
+}

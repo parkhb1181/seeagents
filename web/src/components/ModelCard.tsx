@@ -194,7 +194,15 @@ export function ModelCard({
                       if (snapped && snapped !== current.effort) onChange({ effort: snapped });
                     }}
                     onPointerUp={(e) => settle(Number((e.target as HTMLInputElement).value))}
-                    onKeyUp={(e) => settle(Number((e.target as HTMLInputElement).value))}
+                    onKeyDown={(e) => {
+                      const step = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }[e.key];
+                      if (!step) return;
+                      e.preventDefault();
+                      if (glide.current) cancelAnimationFrame(glide.current);
+                      setPos(null);
+                      const next = efforts[Math.max(0, Math.min(efforts.length - 1, at + step))];
+                      if (next !== current.effort) onChange({ effort: next });
+                    }}
                     onBlur={() => pos !== null && settle(pos)}
                   />
                   <div className="mc-ticks" aria-hidden="true">

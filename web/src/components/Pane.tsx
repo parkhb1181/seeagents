@@ -1,7 +1,7 @@
 import { PALETTE_KEY, type PaneCommand } from './CommandPalette';
 import { RewindDialog } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
-import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
+import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import { AppWindow, CornerDownLeft, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Plus, Terminal as TerminalSquare, Square, SquareArrowOutUpRight, X } from 'lucide-react';
 import { api, ApiError } from '../api';
 import { approvalsFor, canAllowAlways } from '../lib/approvals';
@@ -42,7 +42,7 @@ import { jsonEqual, useDocumentVisible, useFollowLive, useLiveSelect, useLinger,
 import { shallowEqualProps } from '../lib/share';
 import { autosizeStep } from '../lib/autosize';
 import { RichText, Skeleton, StateCard, StatusDot } from './ui';
-import { copyText, recallStep, resumeCommand, sentHistory } from '../lib/actions';
+import { copyText, recallStep, resumeCommand } from '../lib/actions';
 import { canStopTurn, deliveredTo, phoneHasTranscript } from '../lib/pane';
 
 /** Text handed to the composer from elsewhere in the pane; `seq` changes each time. */
@@ -185,6 +185,23 @@ function shellContext(runs: ShellRun[]): string {
 
 let shellSeq = 0;
 
+interface DraftImage {
+  id: number;
+  path: string;
+  preview: string;
+}
+
+function recentPrompts(history: string[], local: string[]) {
+  const recent = new Set<string>();
+  for (const list of [local, history]) {
+    for (let i = list.length - 1; i >= 0 && recent.size < 50; i--) {
+      const prompt = list[i].trim();
+      if (prompt) recent.add(prompt);
+    }
+  }
+  return Array.from(recent).reverse();
+}
+
 /**
  * What an owned session waits on, answered here: Allow / Deny for a tool, or the
  * question's choices (and typed text) for a question. Keys do nothing on purpose.
@@ -313,10 +330,16 @@ const Composer = memo(function Composer({
   const [requestCompact, setRequestCompact] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
   const [runs, setRuns] = useState<ShellRun[]>([]);
-  const [images, setImages] = useState<{ path: string; preview: string }[]>([]);
+  const imageSlots = useRef<DraftImage[]>([]);
+  const imageSeq = useRef(0);
+  const [images, showImages] = useState<DraftImage[]>([]);
+  const setImages = (update: (list: DraftImage[]) => DraftImage[]) => {
+    imageSlots.current = update(imageSlots.current);
+    showImages(imageSlots.current);
+  };
   const [forkNext, setForkNext] = useState(false);
   const [newNext, setNewNext] = useState(false);
-  const [attaching, setAttaching] = useState(0);
+  const attaching = images.filter(image => !image.path).length;
   const [plusOpen, setPlusOpen] = useState(false);
   const [dropping, setDropping] = useState(false);
   const sentHere = useRef<string[]>([]);
@@ -325,8 +348,7 @@ const Composer = memo(function Composer({
     if (!insert) return;
     recall.current = -1;
     if (insert.mode === 'send') {
-      if (sendLock.current || busy || locked || attaching > 0 || shellBusy) {
-        setText(cur => cur || insert.text);
+      if (sendLock.current || busy || locked) {
         setNotice({ tone: 'ok', text: t('composer.resendDraft') });
       } else send(insert.text);
     }
@@ -407,10 +429,13 @@ const Composer = memo(function Composer({
     );
     return () => { active = false; };
   }, [wantCommands, session.provider, session.cwd, session.id]);
+  const appNames = ['model', 'effort', 'new', 'stop'];
+  if (session.provider === 'claude') appNames.push('fork');
+  const localCommands: SlashCommand[] = appNames.map(name => ({ name, kind: 'app', scope: 'app', description: '', insert: '' }));
   const shown =
-    slashQuery === null || !commands
+    slashQuery === null
       ? []
-      : commands
+      : [...localCommands, ...(commands ?? []).filter(c => c.kind !== 'app' || !appNames.includes(c.name))]
           .filter((c) => c.name.toLowerCase().includes(slashQuery))
           .slice(0, 50);
   useEffect(() => setSlashAt(0), [slashQuery]);
@@ -418,10 +443,26 @@ const Composer = memo(function Composer({
   const fail = (e: unknown) =>
     setNotice({ tone: 'error', text: t('composer.sendError', { msg: e instanceof Error ? e.message : String(e) }) });
 
+  const menuDraft = useRef<{ text: string; start: number; end: number } | null>(null);
+  const finishMenu = (replacement?: string) => {
+    const draft = menuDraft.current;
+    menuDraft.current = null;
+    if (!draft) {
+      setText(replacement ?? '');
+      return;
+    }
+    const value = replacement ?? draft.text.slice(draft.start, draft.end);
+    setText(draft.text.slice(0, draft.start) + value + draft.text.slice(draft.end));
+    requestAnimationFrame(() => {
+      const start = replacement === undefined ? draft.start : draft.start + value.length;
+      input.current?.focus();
+      input.current?.setSelectionRange(start, draft.start + value.length);
+    });
+  };
   const runShell = (command: string) => {
     const id = ++shellSeq;
     setRuns((r) => [...r, { id, command, result: null, error: null }]);
-    setText('');
+    finishMenu();
     api.runShell(session.cwd, command).then(
       (result) => setRuns((r) => r.map((x) => (x.id === id ? { ...x, result } : x))),
       (e: unknown) => setRuns((r) => r.map((x) => (x.id === id ? { ...x, error: e instanceof Error ? e.message : String(e) } : x))),
@@ -436,18 +477,26 @@ const Composer = memo(function Composer({
     return pics ? `${withShell}\n\n${pics}`.trim() : withShell;
   };
   const addImages = (files: Iterable<File>) => {
-    for (const file of files) {
-      if (!file.type.startsWith('image/')) continue;
-      setAttaching((n) => n + 1);
+    if (locked) return;
+    const candidates = Array.from(files).filter(file => file.type.startsWith('image/'));
+    const accepted = candidates.slice(0, 6 - imageSlots.current.length);
+    if (accepted.length < candidates.length) {
+      setNotice({ tone: 'error', text: t('composer.imagesSkipped', { n: candidates.length - accepted.length }) });
+    }
+    for (const file of accepted) {
+      const id = ++imageSeq.current;
+      setImages(list => [...list, { id, path: '', preview: '' }]);
       imageForUpload(file, onPhone ? PHONE_MAX_BYTES : 8 * 1024 * 1024)
         // Reading or shrinking it here failed: say so in words, not the browser's.
         .catch(() => Promise.reject(new Error(t('composer.imageUnreadable'))))
         .then((data) => api.attachImage(data).then((r) => ({ data, path: r.path })))
         .then(
-          ({ data, path }) => setImages((l) => [...l, { path, preview: data }].slice(-6)),
-          (e: unknown) => setNotice({ tone: 'error', text: t('composer.attachFailed', { msg: e instanceof Error ? e.message : String(e) }) }),
-        )
-        .finally(() => setAttaching((n) => n - 1));
+          ({ data, path }) => setImages(list => list.map(image => image.id === id ? { id, path, preview: data } : image)),
+          (e: unknown) => {
+            setImages(list => list.filter(image => image.id !== id));
+            setNotice({ tone: 'error', text: t('composer.attachFailed', { msg: e instanceof Error ? e.message : String(e) }) });
+          },
+        );
     }
   };
   const choice = { model: m.model || undefined, effort: m.effort || undefined, fast: m.fast || undefined };
@@ -455,13 +504,13 @@ const Composer = memo(function Composer({
 
   const send = (override?: string) => {
     const raw = (override ?? text).trim();
-    if ((!raw && images.length === 0) || busy || sendLock.current || locked || attaching > 0) return;
+    if ((!raw && (override !== undefined || images.length === 0)) || busy || sendLock.current || locked || (override === undefined && attaching > 0)) return;
     if (override === undefined && bash) {
       const command = raw.slice(1).trim();
       if (command) runShell(command);
       return;
     }
-    if (shellBusy) return;
+    if (override === undefined && shellBusy) return;
     if (newNext && override === undefined) {
       startNew();
       return;
@@ -470,9 +519,9 @@ const Composer = memo(function Composer({
       provider: session.provider,
       session_id: session.id,
       cwd: session.cwd,
-      prompt: withContext(raw),
+      prompt: override === undefined ? withContext(raw) : raw,
       ...choice,
-      ...(forkNext || takeOver ? { fork: true } : live ? { route: 'live' as const } : {}),
+      ...((override === undefined && forkNext) || takeOver ? { fork: true } : live ? { route: 'live' as const } : {}),
     };
     // On screen at once; the composer is free for the next message.
     const pendingId = outbox.add(raw || payload.prompt);
@@ -481,8 +530,11 @@ const Composer = memo(function Composer({
     // Antigravity can hand the prompt to the clipboard. Keep the original draft
     // until the server confirms delivery, including any attached images.
     const mayNeedPaste = session.provider === 'antigravity';
+    const submittedMenu = menuDraft.current;
     const clearSubmitted = () => {
-      if (override === undefined) setText((current) => current === text ? '' : current);
+      if (override !== undefined) return;
+      if (submittedMenu && menuDraft.current === submittedMenu) finishMenu();
+      else setText((current) => current === text ? '' : current);
       setRuns((current) => current.filter((run) => !runs.includes(run)));
       setImages((current) => current.filter((image) => !images.includes(image)));
     };
@@ -492,7 +544,7 @@ const Composer = memo(function Composer({
       setImages((current) => (current.length ? current : images));
     };
     if (!mayNeedPaste) clearSubmitted();
-    setForkNext(false);
+    if (override === undefined) setForkNext(false);
     setNotice(null);
     const deliver = (): void => {
       if (sendLock.current) {
@@ -508,9 +560,8 @@ const Composer = memo(function Composer({
           const target = deliveredTo(session, r);
           if (!target) {
             outbox.discard(pendingId);
-            if (override !== undefined) setText((current) => current || raw);
             // Any agent can end up handed to its app (no CLI found): give the cleared draft back.
-            else if (!mayNeedPaste) restoreSubmitted();
+            if (override === undefined && !mayNeedPaste) restoreSubmitted();
             setNotice({ tone: 'ok', text: t('composer.manualPaste') });
             return;
           }
@@ -583,7 +634,7 @@ const Composer = memo(function Composer({
 
   const pick = (c: SlashCommand) => {
     if (c.kind === 'app') {
-      setText('');
+      finishMenu();
       if (c.name === 'model' || c.name === 'effort') setCardOpen((n) => n + 1);
       else if (c.name === 'new') {
         setNewNext(true);
@@ -599,11 +650,20 @@ const Composer = memo(function Composer({
       }
       return;
     }
-    setText(c.insert);
+    finishMenu(c.insert);
     input.current?.focus();
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Escape' && (menuDraft.current || slashQuery !== null)) {
+      e.preventDefault();
+      finishMenu();
+      return;
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && slashQuery !== null && !commands && !appNames.includes(slashQuery)) {
+      e.preventDefault();
+      return;
+    }
     if (shown.length > 0) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
@@ -616,15 +676,11 @@ const Composer = memo(function Composer({
         pick(shown[Math.min(slashAt, shown.length - 1)]);
         return;
       }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setText('');
-        return;
-      }
     }
     // ↑ in an empty composer (or while stepping) brings back earlier prompts; ↓ goes forward.
     if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
-      const list = sentHistory([...getHistory(), ...sentHere.current]);
+      if (recall.current < 0 && (text || e.key === 'ArrowDown')) return;
+      const list = recentPrompts(getHistory(), sentHere.current);
       const stepping = recall.current >= 0 && text === list[recall.current];
       if ((e.key === 'ArrowUp' && (text === '' || stepping)) || (e.key === 'ArrowDown' && stepping)) {
         const next = recallStep(list, stepping ? recall.current : -1, e.key === 'ArrowUp' ? 'back' : 'forward');
@@ -644,7 +700,7 @@ const Composer = memo(function Composer({
     }
     if (bash && e.key === 'Backspace' && text === '!') {
       e.preventDefault();
-      setText('');
+      finishMenu();
       return;
     }
     // Never send while an IME composition (Korean/Japanese/Chinese) is in progress.
@@ -656,6 +712,7 @@ const Composer = memo(function Composer({
 
   const canStop = running || (managed && needs);
   const prefill = (prefix: string) => {
+    menuDraft.current ??= { text, start: input.current?.selectionStart ?? text.length, end: input.current?.selectionEnd ?? text.length };
     setText(prefix);
     requestAnimationFrame(() => {
       const el = input.current;
@@ -769,21 +826,20 @@ const Composer = memo(function Composer({
       )}
       {(images.length > 0 || attaching > 0) && (
         <ul className="attach-strip" aria-label={t('composer.attach')}>
-          {images.map((img) => (
-            <li key={img.path}>
+          {images.map((img) => !img.path ? <li key={img.id} className="attach-pending" aria-busy="true" /> : (
+            <li key={img.id}>
               <img src={img.preview} alt={t('composer.imageAlt')} />
               <button
                 type="button"
                 className="attach-remove"
                 aria-label={t('composer.removeImage')}
                 title={t('composer.removeImage')}
-                onClick={() => setImages((l) => l.filter((x) => x.path !== img.path))}
+                onClick={() => setImages((l) => l.filter((x) => x.id !== img.id))}
               >
                 <X size={12} aria-hidden="true" />
               </button>
             </li>
           ))}
-          {attaching > 0 && <li className="attach-pending" aria-busy="true" />}
         </ul>
       )}
       <div
@@ -850,7 +906,7 @@ const Composer = memo(function Composer({
           placeholder={
             bash ? t('composer.phBash') : locked ? t('composer.phLocked') : session.status === 'running' ? t('composer.phQueue') : t('composer.phIdle')
           }
-          onChange={(e) => setText(bash ? `!${e.target.value}` : e.target.value)}
+          onChange={(e) => { recall.current = -1; setText(bash ? `!${e.target.value}` : e.target.value); }}
           onKeyDown={onKeyDown}
           onPaste={(e) => {
             const files = Array.from(e.clipboardData.files).filter((f) => f.type.startsWith('image/'));
@@ -1015,6 +1071,9 @@ export const Pane = memo(PaneView, (a, b) => shallowEqualProps(a as unknown as R
 /** A session followed live this long after it stops (its last frames, the transcript catching up). */
 const FEED_LINGER_MS = 20_000;
 
+// A layout change can remount a session in a different split while a request is in flight.
+const paneLocations = new WeakMap<PaneProps['onSwitch'], Map<string, { index: number; openBranch: PaneProps['onOpenBranch'] }>>();
+
 function PaneView({
   paneRef,
   session,
@@ -1072,7 +1131,18 @@ function PaneView({
   const [pending, setPending] = useState<Pending[]>([]);
   const retries = useRef(new Map<number, () => void>());
   const pendingHere = useMemo(() => pending.filter((p) => p.key === here), [pending, here]);
-  const onSwitch = useCallback((ref: PaneRef) => switchAt(index, ref), [switchAt, index]);
+  useLayoutEffect(() => {
+    const locations = paneLocations.get(switchAt) ?? new Map();
+    paneLocations.set(switchAt, locations);
+    locations.set(here, { index, openBranch: onOpenBranch });
+    return () => { locations.delete(here); };
+  }, [here, index, switchAt, onOpenBranch]);
+  const onSwitch = useCallback((ref: PaneRef) => {
+    const locations = paneLocations.get(switchAt);
+    const source = locations?.get(here);
+    if (source) switchAt(source.index, ref);
+    else (locations?.values().next().value?.openBranch ?? onOpenBranch)(ref);
+  }, [here, switchAt, onOpenBranch]);
   // Owned sessions stream their reply; a message just sent from here may start one.
   // The feed is a store: each frame re-renders only what reads it (the reply), not the pane.
   // No connection for a session that is neither owned nor streaming, nor while the window is hidden.

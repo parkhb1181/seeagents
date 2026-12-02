@@ -29,6 +29,7 @@ function SubagentDetails({ provider, sessionId, sub }: { provider: BoardProvider
     sub.status === 'running' ? (phoneMode() ? 6000 : 2000) : 15_000,
     { key: `${provider}:${sessionId}:${sub.agent_id}`, share: shareSnapshot },
   );
+  const [showEarlier, setShowEarlier] = useState(false);
   const events = detail.data?.events ?? [];
   return (
     <div className="sub-details">
@@ -43,9 +44,12 @@ function SubagentDetails({ provider, sessionId, sub }: { provider: BoardProvider
       )}
       {detail.data?.has_older && <p className="muted small">{t('dock.olderOmitted')}</p>}
       {detail.data && events.length === 0 && <p className="muted small">{t('tx.empty')}</p>}
+      {events.length > 60 && !showEarlier && (
+        <button type="button" className="link-btn small" onClick={() => setShowEarlier(true)}>{t('tx.loadEarlier')}</button>
+      )}
       {events.length > 0 && (
         <ol className="sub-log">
-          {events.slice(-60).map((e) => (
+          {(showEarlier ? events : events.slice(-60)).map((e) => (
             <li key={`${e.offset}:${e.index}`} className={`ev ev-${e.kind}${e.failed ? ' ev-failed' : ''}`}>
               <span className="ev-label">{e.failed ? t('ev.error') : isKind(e.kind) ? t(`ev.${e.kind}`) : e.kind}</span>
               <span className="ev-text">
@@ -110,8 +114,9 @@ export function SubagentDock({ provider, sessionId, subs }: { provider: BoardPro
   const { t } = useT();
   const [open, setOpen] = useState(false);
   const ordered = useMemo(() => orderSubagents(subs), [subs]);
-  const running = ordered.filter((s) => s.status === 'running');
-  const first = running[0];
+  const stopped = ordered.filter(s => s.status === 'stopped').length;
+  const first = ordered.find(s => s.status === 'needs') ?? ordered.find(s => s.status === 'running')
+    ?? ordered.find(s => s.status === 'failed') ?? ordered.find(s => s.status === 'stopped');
   return (
     <div className="dock">
       {open && (
@@ -121,11 +126,12 @@ export function SubagentDock({ provider, sessionId, subs }: { provider: BoardPro
       )}
       <button type="button" className="dock-bar" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         <span className="dock-count">
-          <SubagentTally subs={ordered} />
+          <SubagentTally subs={stopped ? ordered.filter(s => s.status !== 'stopped') : ordered} />
+          {stopped > 0 && <span className="tally-part"><StatusDot status="stopped" size={6} />{t('status.stopped')} · {stopped}</span>}
         </span>
         <span className="dock-now">
           {first ? (
-            <RichText text={[first.agent_type, first.description, first.now_doing].filter(Boolean).join(' · ')} />
+            <RichText text={[t(`status.${first.status}`), first.agent_type, first.description, first.now_doing].filter(Boolean).join(' · ')} />
           ) : (
             t('dock.allDone')
           )}

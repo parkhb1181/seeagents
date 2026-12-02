@@ -83,7 +83,11 @@ fn serialize_questions<S: serde::Serializer>(
 }
 
 fn display_questions(originals: &[Question]) -> Vec<Question> {
-    use crate::board::redact::redact;
+    display_questions_with(originals, crate::board::redact::redact)
+}
+
+/// The questions as shown, with `redact` applied to their text.
+fn display_questions_with(originals: &[Question], redact: fn(&str) -> String) -> Vec<Question> {
     let mut shown = originals.to_vec();
     for (raw, q) in originals.iter().zip(&mut shown) {
         q.question = redact(&raw.question);
@@ -297,8 +301,25 @@ fn original_answers(
     if answers.len() != raw.len() {
         return None;
     }
+    // As shown now; then as shown before `privacy.redactSecrets` was switched while
+    // the card was open (on, then off).
+    let masks: [fn(&str) -> String; 3] = [
+        crate::board::redact::redact,
+        crate::board::redact::redact_always,
+        str::to_owned,
+    ];
+    masks
+        .into_iter()
+        .find_map(|mask| answers_as_shown(raw, &display_questions_with(raw, mask), answers))
+}
+
+fn answers_as_shown(
+    raw: &[Question],
+    display: &[Question],
+    answers: &BTreeMap<String, String>,
+) -> Option<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();
-    for (original, shown) in raw.iter().zip(display_questions(raw)) {
+    for (original, shown) in raw.iter().zip(display) {
         let answer = answers.get(&shown.question)?;
         let parts: Vec<_> = if shown.multi_select {
             answer.split(", ").collect()
@@ -1040,6 +1061,18 @@ mod tests {
         let answers = original_answers(&raw, &selected).unwrap();
         for q in &raw {
             assert_eq!(answers[&q.question], q.options[1].label);
+        }
+        // A card shown before `privacy.redactSecrets` was switched still answers.
+        for mask in [crate::board::redact::redact_always, str::to_owned] {
+            let earlier = display_questions_with(&raw, mask);
+            let selected = earlier
+                .iter()
+                .map(|q| (q.question.clone(), q.options[1].label.clone()))
+                .collect();
+            let answers = original_answers(&raw, &selected).unwrap();
+            for q in &raw {
+                assert_eq!(answers[&q.question], q.options[1].label);
+            }
         }
     }
 

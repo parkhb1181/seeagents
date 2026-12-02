@@ -386,7 +386,22 @@ pub fn scan_file(kind: LogKind, path: &Path) -> std::io::Result<FileStats> {
     Ok(stats)
 }
 
-type CacheEntry = (u64, Option<SystemTime>, FileStats);
+type CacheEntry = (u64, Option<SystemTime>, Option<(u64, u64)>, FileStats);
+
+/// Which file this is (device and inode): a log replaced at the same path by a
+/// longer one is not the old file grown. `None` where it cannot be told.
+pub(super) fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
 
 fn cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, CacheEntry>>> = OnceLock::new();
@@ -412,11 +427,15 @@ pub(super) fn scan_file_cached_at(
     meta: &std::fs::Metadata,
 ) -> FileStats {
     let signature = (meta.len(), meta.modified().ok());
+    let identity = file_identity(meta);
     let previous = cache().lock().ok().and_then(|g| g.get(path).cloned());
     let mut stats = match previous {
-        Some((len, modified, stats)) if (len, modified) == signature => return stats,
-        Some((len, _, stats)) if len < signature.0 => stats,
-        _ => FileStats::default(), // Shrunk or rewritten, including a previously unfinished suffix.
+        Some((len, modified, id, stats)) if id == identity && (len, modified) == signature => {
+            return stats;
+        }
+        Some((len, _, id, stats)) if id == identity && len < signature.0 => stats,
+        // Shrunk, replaced or rewritten, including a previously unfinished suffix.
+        _ => FileStats::default(),
     };
     if scan_into(&mut stats, kind, file, signature.0).is_err() {
         return stats;
@@ -427,7 +446,7 @@ pub(super) fn scan_file_cached_at(
         }
         guard.insert(
             path.to_path_buf(),
-            (signature.0, signature.1, stats.clone()),
+            (signature.0, signature.1, identity, stats.clone()),
         );
     }
     stats
@@ -788,6 +807,24 @@ mod tests {
             (fresh.tool_calls, fresh.usage(LogKind::Codex).total),
             (0, 9)
         );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A log replaced (renamed over) by a longer one is scanned from its start.
+    #[cfg(unix)]
+    #[test]
+    fn a_longer_replacement_is_not_read_as_growth() {
+        let path = std::env::temp_dir().join(format!("seeagents-replace-{}", uuid::Uuid::new_v4()));
+        let call = r#"{"type":"response_item","payload":{"type":"function_call"}}"#;
+        std::fs::write(&path, format!("{call}\n")).unwrap();
+        assert_eq!(scan_file_cached(LogKind::Codex, &path).tool_calls, 1);
+        let next = path.with_extension("next");
+        std::fs::write(&next, format!("{}\n{call}\n", " ".repeat(call.len()))).unwrap();
+        std::fs::rename(&next, &path).unwrap();
+        let fresh = scan_file_cached(LogKind::Codex, &path);
+        // Continuing at the old end would count the call a second time.
+        assert_eq!(fresh.tool_calls, 1);
+        assert_eq!(fresh.consumed, std::fs::metadata(&path).unwrap().len());
         std::fs::remove_file(path).unwrap();
     }
 

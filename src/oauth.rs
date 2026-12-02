@@ -800,6 +800,16 @@ impl OAuthManager {
                     .ok_or_else(|| "The URL has no code parameter".to_owned())?;
                 let state = pairs.get("state").ok_or("The URL has no state parameter")?;
                 let pending = self.claim(session_id, Some(state)).await?;
+                // The callback port is no longer needed for this attempt: free it now
+                // instead of when its listener times out.
+                {
+                    let mut slot = self.codex_listener.lock().await;
+                    if slot.as_ref().is_some_and(|(id, _)| id == session_id)
+                        && let Some((_, task)) = slot.take()
+                    {
+                        task.abort();
+                    }
+                }
                 self.exchange(pending, Ok(code), store, http).await
             }
             ProviderKind::Claude => {

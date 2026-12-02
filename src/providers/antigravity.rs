@@ -374,6 +374,18 @@ async fn fetch_via_google_api(
         return Err(format!("Google userinfo HTTP {}", u_resp.status()));
     }
     let u_val: Value = u_resp.json().await.map_err(|e| e.to_string())?;
+    // Accounts connected before the Google id was recorded learn it here, so a later
+    // reconnect finds them by id (not by an access token that may have expired).
+    if account.source == AccountSource::OAuth
+        && let Some(id) = u_val
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        && let Some(creds) = account.credentials.as_mut()
+        && creds.external_account_id.is_none()
+    {
+        creds.external_account_id = Some(id.to_owned());
+    }
     if let Some(email) = u_val.get("email").and_then(Value::as_str) {
         account.email = Some(email.to_owned());
         if super::is_placeholder_label(&account.label) || account.label.is_empty() {

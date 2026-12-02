@@ -28,21 +28,12 @@ const TRUNCATED_NOTE: &str = "\n…";
 pub const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
 /// Widest window one page of events reads backwards. A page that finds no event
-/// in it still moves the cursor this far back (see [`page_cursor`]).
+/// in it still moves its cursor back (see [`read_events_page`]).
 pub const MAX_PAGE_WINDOW: u64 = 16 * 1024 * 1024;
 
-/// The `before` cursor for the next older page. A page can be empty when the
-/// last `MAX_PAGE_WINDOW` bytes hold no event (one giant record): the cursor
-/// then steps back by that window so older events stay reachable.
-pub fn page_cursor(events: &[ChatEvent], has_older: bool, end: u64) -> Option<u64> {
-    if !has_older {
-        return None;
-    }
-    events
-        .first()
-        .map(|e| e.offset)
-        .or(Some(end.saturating_sub(MAX_PAGE_WINDOW)))
-}
+/// One page of events, whether older ones exist, and the `before` cursor of the
+/// page above it.
+pub type EventPage = (Vec<ChatEvent>, bool, Option<u64>);
 
 /// What [`read_line_capped`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -883,6 +874,20 @@ pub fn read_events_before(
     limit: usize,
     before: Option<u64>,
 ) -> std::io::Result<(Vec<ChatEvent>, bool)> {
+    read_events_page(path, jsonl, limit, before).map(|(events, older, _)| (events, older))
+}
+
+/// [`read_events_before`] plus the cursor for the page above, from the same read.
+/// It is the first event's record; on a page without events (its window held only
+/// records that show nothing), the first line boundary the window reached, so a
+/// record cut by the window is read whole by the next page. Only a window with no
+/// line boundary at all (inside one giant record) steps back by the window.
+pub fn read_events_page(
+    path: &Path,
+    jsonl: bool,
+    limit: usize,
+    before: Option<u64>,
+) -> std::io::Result<EventPage> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
     let size = before.map_or(size, |end| end.min(size));
@@ -903,7 +908,13 @@ pub fn read_events_before(
                 skip -= 1;
             }
             let has_older = size > window || skip > 0;
-            return Ok((events.split_off(skip), has_older));
+            let events = events.split_off(skip);
+            let cursor = has_older.then(|| match events.first() {
+                Some(first) => first.offset,
+                None if offset < size => offset,
+                None => size.saturating_sub(window),
+            });
+            return Ok((events, has_older, cursor));
         }
         window *= 2;
     }
@@ -1003,15 +1014,39 @@ pub(crate) mod tests {
         std::fs::write(&path, &data).unwrap();
         let size = data.len() as u64;
 
-        let (events, older) = read_last_events(&path, true, 5).unwrap();
+        let (events, older, cursor) = read_events_page(&path, true, 5, None).unwrap();
         assert!(events.is_empty() && older);
-        let cursor = page_cursor(&events, older, size).unwrap();
+        let cursor = cursor.unwrap();
         assert_eq!(cursor, size - MAX_PAGE_WINDOW);
-        let (events, older) = read_events_before(&path, true, 5, Some(cursor)).unwrap();
+        let (events, older, next) = read_events_page(&path, true, 5, Some(cursor)).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!((events[0].offset, events[0].text.as_str()), (0, "old"));
         assert!(!older);
-        assert_eq!(page_cursor(&events, older, cursor), None);
+        assert_eq!(next, None);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// A message cut by the window, behind records that show nothing: the empty
+    /// page's cursor is the line after it, so the next page reads it whole.
+    #[test]
+    fn an_empty_page_never_cuts_the_record_before_it() {
+        let path = temp_transcript();
+        let big = "m".repeat(1024 * 1024);
+        let mut data = jsonl(&[json!({"type":"assistant","message":{"content":big}})]);
+        let message_end = data.len() as u64;
+        let filler = format!("{{\"padding\":\"{}\"}}\n", "x".repeat(64 * 1024));
+        while (data.len() as u64) < MAX_PAGE_WINDOW + 512 * 1024 {
+            data.extend_from_slice(filler.as_bytes());
+        }
+        std::fs::write(&path, &data).unwrap();
+
+        let (events, older, cursor) = read_events_page(&path, true, 5, None).unwrap();
+        assert!(events.is_empty() && older);
+        assert_eq!(cursor, Some(message_end));
+        let (events, older, next) = read_events_page(&path, true, 5, cursor).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].offset, 0);
+        assert!(!older && next.is_none());
         std::fs::remove_file(path).unwrap();
     }
 

@@ -58,6 +58,7 @@ pub fn watch(
     provider: ProviderKind,
     provider_name: &str,
     id: &str,
+    subscription: String,
 ) {
     let mut rx = crate::sessions::owned::live::subscribe(provider, id);
     let device_owned = device.to_owned();
@@ -65,21 +66,21 @@ pub fn watch(
     let id = id.to_owned();
     let task = tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + TTL;
-        let mut first = true;
+        let mut seq = 0u64;
         loop {
-            if !first {
+            if seq > 0 {
                 tokio::select! {
                     changed = rx.changed() => if changed.is_err() { return },
                     _ = tokio::time::sleep_until(deadline) => return,
                 }
                 tokio::time::sleep(FRAME_GAP).await;
             }
-            first = false;
+            seq += 1;
             let mut snap = rx.borrow_and_update().clone();
             if crate::board::redact::is_enabled() {
                 crate::server::redact_live_text(&mut snap);
             }
-            let mut data = json!({ "provider": provider_name, "id": id, "snap": snap });
+            let mut data = json!({ "provider": provider_name, "id": id, "subscription": subscription, "seq": seq, "snap": snap });
             cap_text(&mut data);
             // No receiver (no stream open right now) is not an error: the next renewal
             // sends the current snapshot again.
@@ -140,11 +141,14 @@ mod tests {
             ProviderKind::Claude,
             "claude",
             "live-test-1",
+            "watch-1".into(),
         );
         let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .expect("a frame")
             .expect("open");
+        assert_eq!(ev.data["subscription"], "watch-1");
+        assert_eq!(ev.data["seq"], 1);
         assert_eq!(ev.kind, "live");
         assert_eq!(ev.device.as_deref(), Some("p_live_test"));
         assert_eq!(ev.data["id"], "live-test-1");
@@ -161,6 +165,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(ev.data["snap"]["text"], "streamed reply ");
+        assert_eq!(ev.data["seq"], 2);
         assert_eq!(ev.data["snap"]["running"], true);
         crate::sessions::owned::live::ended(ProviderKind::Claude, "live-test-1");
         let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())

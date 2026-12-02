@@ -32,7 +32,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
@@ -53,6 +53,46 @@ pub const MAX_DEVICES: usize = 5;
 const CLOCK_SKEW_MS: i64 = 120_000;
 /// Request ids are remembered this long (replay protection).
 const REPLAY_WINDOW: Duration = Duration::from_secs(600);
+const MAX_ACTIVE_IDS: usize = 4096;
+const MAX_REQUESTS_PER_SECOND: usize = 40;
+
+#[derive(Default)]
+struct DeviceReplay {
+    ids: HashSet<String>,
+    by_age: VecDeque<(Instant, String)>,
+    burst: VecDeque<Instant>,
+}
+
+impl DeviceReplay {
+    fn reserve(&mut self, rid: &str, now: Instant) -> Result<(), StatusCode> {
+        while self
+            .by_age
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= REPLAY_WINDOW)
+        {
+            let (_, expired) = self.by_age.pop_front().unwrap();
+            self.ids.remove(&expired);
+        }
+        while self
+            .burst
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(1))
+        {
+            self.burst.pop_front();
+        }
+        if self.ids.contains(rid) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if self.ids.len() >= MAX_ACTIVE_IDS || self.burst.len() >= MAX_REQUESTS_PER_SECOND {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        self.ids.insert(rid.to_owned());
+        self.by_age.push_back((now, rid.to_owned()));
+        self.burst.push_back(now);
+        Ok(())
+    }
+}
+
 /// Largest phone request accepted (envelope included).
 const MAX_BODY: usize = 256 * 1024;
 /// Open LAN event streams: per phone, per peer address, and in total.
@@ -181,7 +221,6 @@ pub struct Remote {
     storage_failed: bool,
     web_dist: OnceLock<Option<PathBuf>>,
     events: broadcast::Sender<PhoneEvent>,
-    seen: Mutex<HashMap<String, Instant>>,
     // RPC tests use their own snapshot, never the process-wide live log scanner.
     #[cfg(test)]
     board_fixture: Arc<crate::server::BoardAccess>,
@@ -210,6 +249,7 @@ impl Drop for StreamSlot {
 }
 
 struct Inner {
+    seen: HashMap<String, DeviceReplay>,
     saved: Saved,
     dispatch: Option<Dispatch>,
     closed: bool,
@@ -515,6 +555,8 @@ impl Remote {
             if saved.lan_http.is_none() {
                 saved.lan_http = Some(saved.devices.iter().any(|d| d.via == Via::Lan.as_str()));
             }
+            let now = Utc::now().timestamp_millis();
+            saved.writes.retain(|_, expires| *expires >= now);
             Ok(saved)
         };
         match load() {
@@ -535,6 +577,7 @@ impl Remote {
         let (events, _) = broadcast::channel(64);
         Arc::new(Self {
             inner: Mutex::new(Inner {
+                seen: HashMap::new(),
                 saved,
                 dispatch: None,
                 closed: false,
@@ -549,7 +592,6 @@ impl Remote {
             storage_failed,
             web_dist: OnceLock::new(),
             events,
-            seen: Mutex::new(HashMap::new()),
             #[cfg(test)]
             board_fixture: Arc::default(),
             lan_streams: Arc::default(),
@@ -849,6 +891,7 @@ impl Remote {
             return Ok(false);
         }
         self.update_saved(&mut inner, |s| s.devices.retain(|d| d.id != id))?;
+        inner.seen.remove(id);
         crate::phone_live::stop(id);
         self.notify(PhoneEvent {
             kind: "board",
@@ -983,31 +1026,55 @@ impl Remote {
     /// Reserve a fresh id before dispatch. Save accepted writes until their signed
     /// timestamp expires so restarting the server does not reset the replay window.
     fn claim_rid(&self, device: &str, rid: &str, write_ts: Option<i64>) -> Result<(), StatusCode> {
-        let key = format!("{device}:{rid}");
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        seen.retain(|_, at| at.elapsed() < REPLAY_WINDOW);
-        if seen.contains_key(&key) {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        if let Some(ts) = write_ts {
-            let now = Utc::now().timestamp_millis();
+        {
+            // Keep the device check and bucket creation ordered with revocation.
             let mut inner = self.lock();
-            if inner
-                .saved
-                .writes
-                .get(&key)
-                .is_some_and(|expires| *expires >= now)
+            if inner.closed || !inner.saved.devices.iter().any(|d| d.id == device) {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+            if write_ts.is_some()
+                && inner
+                    .saved
+                    .writes
+                    .get(&format!("{device}:{rid}"))
+                    .is_some_and(|expires| *expires >= Utc::now().timestamp_millis())
             {
                 return Err(StatusCode::UNAUTHORIZED);
             }
-            self.update_saved(&mut inner, |s| {
-                s.writes.retain(|_, expires| *expires >= now);
-                s.writes
-                    .insert(key.clone(), ts.saturating_add(CLOCK_SKEW_MS));
-            })
-            .map_err(|e| e.status())?;
+            inner
+                .seen
+                .entry(device.to_owned())
+                .or_default()
+                .reserve(rid, Instant::now())?;
         }
-        seen.insert(key, Instant::now());
+        if let (Some(ts), Some(file)) = (write_ts, &self.file) {
+            // A committed row is the dispatch barrier. No RPC/state mutex is held
+            // during disk I/O. The expiry index bounds cleanup to expired rows.
+            let store = || -> rusqlite::Result<bool> {
+                let mut db =
+                    rusqlite::Connection::open(file.with_file_name("remote-replay.sqlite3"))?;
+                db.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS writes (
+                    device TEXT NOT NULL, rid TEXT NOT NULL, expires INTEGER NOT NULL,
+                    PRIMARY KEY (device, rid));
+                    CREATE INDEX IF NOT EXISTS writes_expiry ON writes(expires);",
+                )?;
+                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "DELETE FROM writes WHERE expires < ?1",
+                    [Utc::now().timestamp_millis()],
+                )?;
+                let added = tx.execute(
+                    "INSERT OR IGNORE INTO writes VALUES (?1, ?2, ?3)",
+                    rusqlite::params![device, rid, ts.saturating_add(CLOCK_SKEW_MS)],
+                )?;
+                tx.commit()?;
+                Ok(added == 1)
+            };
+            if !store().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+        }
         Ok(())
     }
 
@@ -1101,7 +1168,7 @@ impl Remote {
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
         let (status, body) = if allowed {
-            self.dispatch_phone(device, &req.method, &req.path, req.body)
+            self.dispatch_phone(device, &req.method, &req.path, req.body, &req.rid)
                 .await
         } else {
             tracing::warn!(method = %req.method, "phone request outside the allow-list refused");
@@ -1121,6 +1188,7 @@ impl Remote {
         method: &str,
         path: &str,
         body: Value,
+        rid: &str,
     ) -> (u16, Value) {
         let (route, query) = split_query(path);
         let parts: Vec<&str> = route.split('/').collect();
@@ -1140,7 +1208,14 @@ impl Remote {
             if self.board_cwd(provider, id).is_none() {
                 return (404, json!({ "error": "session_not_on_board" }));
             }
-            crate::phone_live::watch(self.events.clone(), device, kind, provider, id);
+            crate::phone_live::watch(
+                self.events.clone(),
+                device,
+                kind,
+                provider,
+                id,
+                rid.to_owned(),
+            );
             return (
                 200,
                 json!({ "ok": true, "ttl": crate::phone_live::TTL.as_secs() }),
@@ -2858,6 +2933,29 @@ mod tests {
         assert_eq!(remote.revoke(&id), Ok(true));
         assert!(Remote::new(&dir).device_key(&id).is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn replay_limits_preserve_previous_ids_until_expiry() {
+        let start = Instant::now();
+        let mut bucket = DeviceReplay::default();
+        for i in 0..MAX_ACTIVE_IDS {
+            let at = start + Duration::from_secs((i / MAX_REQUESTS_PER_SECOND) as u64);
+            bucket.reserve(&i.to_string(), at).unwrap();
+            if i == MAX_REQUESTS_PER_SECOND - 1 {
+                assert_eq!(
+                    bucket.reserve("burst", at),
+                    Err(StatusCode::TOO_MANY_REQUESTS)
+                );
+            }
+        }
+        let later = start + REPLAY_WINDOW - Duration::from_millis(1);
+        assert_eq!(
+            bucket.reserve("new", later),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
+        assert_eq!(bucket.reserve("0", later), Err(StatusCode::UNAUTHORIZED));
+        bucket.reserve("0", start + REPLAY_WINDOW).unwrap();
     }
 
     #[tokio::test]

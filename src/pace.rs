@@ -60,8 +60,8 @@ fn key(account_id: &str, window_id: &str) -> String {
 
 fn kind_of(w: &QuotaWindow) -> &'static str {
     match w.window_seconds {
-        Some(s) if s <= 6 * 3600 => "five",
-        Some(s) if s >= 6 * 86400 => "week",
+        Some(18_000) => "five",
+        Some(604_800) => "week",
         _ => "other",
     }
 }
@@ -157,11 +157,17 @@ pub fn compute(w: &QuotaWindow, samples: &[PaceSample], now: DateTime<Utc>) -> O
         .collect();
     in_window.sort_by_key(|s| s.at);
 
-    // Recent slope: readings in the last hour (5h) or day (weekly and others).
+    // Preserve the standard windows and scale the sample horizon for other durations.
     let (look_back, min_span) = if kind == "five" {
         (Duration::hours(1), Duration::minutes(15))
-    } else {
+    } else if kind == "week" {
         (Duration::hours(24), Duration::hours(2))
+    } else {
+        let horizon = (secs / 5).clamp(1, 86_400) as i64;
+        (
+            Duration::seconds(horizon),
+            Duration::seconds((horizon / 4).max(1)),
+        )
     };
     let recent: Vec<&PaceSample> = in_window
         .iter()
@@ -235,6 +241,13 @@ mod tests {
             window_seconds: Some(secs),
             resets_at: Some(now + Duration::seconds((reset_in_h * 3600.0) as i64)),
             extra_note: None,
+        }
+    }
+
+    #[test]
+    fn other_durations_keep_their_own_kind() {
+        for secs in [3600, 30 * 86400] {
+            assert_eq!(kind_of(&win(secs, 50.0, 0.5, Utc::now())), "other");
         }
     }
 

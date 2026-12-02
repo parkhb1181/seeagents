@@ -25,7 +25,9 @@ use crate::board::{
 };
 use crate::library::{LINE_CAP, SearchHit, SearchPage, message_texts, provider_name, snippet_of};
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone};
-use rusqlite::{Connection, OpenFlags, params, params_from_iter, types::Value as SqlValue};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, params, params_from_iter, types::Value as SqlValue,
+};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -41,7 +43,7 @@ use std::{
 
 pub const FILE_NAME: &str = "search.db";
 /// Bumped when the layout or what is indexed changes: the index is then rebuilt.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 /// Pause after each transcript read, so a first pass over gigabytes of history never
 /// competes with the app for the disk or a core.
 const FILE_PAUSE: Duration = Duration::from_millis(2);
@@ -176,6 +178,7 @@ CREATE TABLE IF NOT EXISTS files(
     size INTEGER NOT NULL,
     mtime INTEGER NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS files_session ON files(skey) WHERE skey != '';
 CREATE TABLE IF NOT EXISTS sessions(
     skey TEXT PRIMARY KEY,
     provider TEXT NOT NULL,
@@ -452,7 +455,7 @@ fn record_messages(source: Source, record: &Value) -> Vec<(u8, String)> {
         }
         _ => message_texts(record)
             .into_iter()
-            .filter_map(|(role, text)| keep(role, &text))
+            .map(|(role, text)| (u8::from(role != "user"), text))
             .collect(),
     }
 }
@@ -557,6 +560,7 @@ fn index_into(
         }
     }
     let mut seen: HashSet<String> = HashSet::new();
+    let mut session_keys = HashSet::new();
     let mut finished = true;
     let mut agy_updates = Vec::new();
     for c in candidates(roots) {
@@ -565,8 +569,8 @@ fn index_into(
             break;
         }
         let key = c.path.to_string_lossy().into_owned();
-        seen.insert(key.clone());
         let Ok(meta) = std::fs::metadata(&c.path) else {
+            seen.insert(key);
             continue;
         };
         let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
@@ -580,6 +584,10 @@ fn index_into(
                 .as_ref()
                 .is_some_and(|entry| entry.has_summary && old.skey.is_empty())
         {
+            if !old.skey.is_empty() && !session_keys.insert(old.skey.clone()) {
+                continue;
+            }
+            seen.insert(key);
             // The database row may still move (title, activity) without the file.
             if let Some(entry) = &c.agy
                 && !old.skey.is_empty()
@@ -601,8 +609,25 @@ fn index_into(
         }
         let header = header_of(roots, &c);
         let skey = header.as_ref().map(|h| h.skey.clone()).unwrap_or_default();
+        if !skey.is_empty() && session_keys.contains(&skey) {
+            continue;
+        }
+        seen.insert(key.clone());
         // A file may have been rewritten, not just appended to. Replace its rows.
         let tx = conn.transaction()?;
+        // Transfer ownership in the same transaction as the new messages, so readers
+        // cannot observe both copies even if the indexing pass stops halfway.
+        let displaced = tx
+            .query_row(
+                "SELECT fid, path FROM files WHERE skey != '' AND skey = ?1 AND path != ?2",
+                params![skey, key],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        if let Some((fid, _)) = &displaced {
+            drop_file_rows(&tx, *fid)?;
+            tx.execute("DELETE FROM files WHERE fid = ?1", [fid])?;
+        }
         let fid = match old {
             Some(o) => {
                 drop_file_rows(&tx, o.fid)?;
@@ -660,11 +685,18 @@ fn index_into(
                     title = CASE WHEN excluded.title = '' OR (excluded.provider = 'antigravity' AND ?7 AND title != '') THEN title ELSE excluded.title END,
                     cwd = CASE WHEN excluded.cwd = '' THEN cwd ELSE excluded.cwd END,
                     cwd_folded = CASE WHEN excluded.cwd = '' THEN cwd_folded ELSE excluded.cwd_folded END,
-                    updated = MAX(updated, excluded.updated)",
+                    updated = excluded.updated",
                 params![h.skey, h.provider, h.id, title, h.cwd, millis(h.updated), h.title.is_empty(), h.cwd.to_lowercase()],
             )?;
         }
         tx.commit()?;
+        if !skey.is_empty() {
+            session_keys.insert(skey);
+        }
+        if let Some((_, path)) = displaced {
+            known.remove(&path);
+            stats.removed += 1;
+        }
         stats.read += 1;
         if pause {
             std::thread::sleep(FILE_PAUSE);
@@ -710,7 +742,7 @@ fn index_into(
             [chrono::Utc::now().to_rfc3339()],
         )?;
         tx.commit()?;
-        stats.removed = gone.len();
+        stats.removed += gone.len();
     }
     Ok(stats)
 }
@@ -1288,6 +1320,44 @@ mod tests {
         let hit = &find(&f, "deploy with")[0];
         assert!(!hit.snippet.contains("abcdefghijklmnop"), "{}", hit.snippet);
         fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[test]
+    fn newest_copy_wins_and_text_blocks_match_as_one_message() {
+        let mut f = fixture("copies");
+        let old = f.dir.join("claude/-work-billing/aaaa-1111.jsonl");
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        pass(&mut f);
+        let extra = f.dir.join("extra");
+        let copy = extra.join("new/aaaa-1111.jsonl");
+        let mut user = claude_user("alpha");
+        user["cwd"] = "/work/latest".into();
+        user["message"]["content"] =
+            json!([{"type":"text","text":"alpha gamma"}, {"type":"text","text":"beta alpha"}]);
+        write_jsonl(&copy, &[user]);
+        f.roots.extra_claude_projects.push(extra);
+        for _ in 0..2 {
+            pass(&mut f);
+            for query in ["alpha", "gamma beta", "alpha project:latest"] {
+                let indexed = find(&f, query);
+                let scanned =
+                    crate::library::search_from(&f.roots, query, 20, Duration::from_secs(5));
+                for hits in [indexed, scanned.hits] {
+                    assert_eq!(hits.len(), 1);
+                    assert_eq!((hits[0].matches, hits[0].cwd.as_str()), (1, "/work/latest"));
+                }
+            }
+            assert!(find(&f, "provider:claude project:billing").is_empty());
+        }
+        fs::remove_file(copy).unwrap();
+        pass(&mut f);
+        assert_eq!(find(&f, "provider:claude project:billing").len(), 1);
+        fs::remove_dir_all(&f.dir).unwrap();
     }
 
     #[test]

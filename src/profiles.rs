@@ -47,6 +47,8 @@ pub struct Continuation {
     pub next: String,
     pub account: String,
     pub source_email: Option<String>,
+    #[serde(default)]
+    pub source_marker: Option<String>,
     pub cwd: String,
 }
 pub fn continuations() -> Result<BTreeMap<String, Continuation>, String> {
@@ -124,11 +126,11 @@ fn claude_login_email(dir: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 pub fn default_claude_email() -> Option<String> {
-    if let Some(dir) = std::env::var_os(CLAUDE_ENV) {
+    if let Some(dir) = std::env::var_os(CLAUDE_ENV).filter(|s| !s.is_empty()) {
         return claude_login_email(Path::new(&dir));
     }
     let home = dirs::home_dir()?;
-    claude_login_email(&home.join(".claude")).or_else(|| claude_login_email(&home))
+    claude_login_email(&home).or_else(|| claude_login_email(&home.join(".claude")))
 }
 fn has_claude_login(dir: &Path) -> bool {
     if dir.join(".credentials.json").is_file() {

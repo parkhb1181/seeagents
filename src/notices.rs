@@ -126,14 +126,23 @@ pub fn phone_candidates<'a>(
     prefs: &crate::settings::PhoneNotify,
 ) -> Vec<&'a Notice> {
     let wanted: Vec<_> = fresh.iter().filter(|n| push_allowed(n, prefs)).collect();
+    let pending: std::collections::HashSet<String> = if prefs.approvals {
+        crate::approvals::pending()
+            .iter()
+            .map(|a| format!("{}:{}", a.provider, a.session_id))
+            .collect()
+    } else {
+        Default::default()
+    };
     wanted
         .iter()
         .copied()
         .filter(|n| {
             n.kind != Kind::Needs
-                || !wanted
-                    .iter()
-                    .any(|a| a.kind == Kind::Approval && a.key.is_some() && a.key == n.key)
+                || (!n.key.as_ref().is_some_and(|key| pending.contains(key))
+                    && !wanted
+                        .iter()
+                        .any(|a| a.kind == Kind::Approval && a.key.is_some() && a.key == n.key))
         })
         .collect()
 }
@@ -259,8 +268,8 @@ pub fn ensure_watcher() {
                         }
                     }
                     last_states = Some(now);
-                    last_filters = Some(filters);
                 }
+                last_filters = Some(filters);
                 let at = Instant::now();
                 // The maximum board history is 30 days. Keep observations through
                 // that window, including temporarily disabled providers.

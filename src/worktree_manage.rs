@@ -169,6 +169,7 @@ async fn fill(root: &Path, base: Option<&str>, safety_base: Option<&str>, e: &mu
                 "--left-right",
                 "--count",
                 &format!("{base}...{}", e.head),
+                "--",
             ],
         )
         .await
@@ -198,6 +199,7 @@ async fn fill(root: &Path, base: Option<&str>, safety_base: Option<&str>, e: &mu
         {
             args.push(base);
         }
+        args.push("--");
         if let Ok(t) = git(root, &args).await {
             e.unpushed = t.trim().parse().ok();
         }
@@ -220,7 +222,12 @@ async fn fill(root: &Path, base: Option<&str>, safety_base: Option<&str>, e: &mu
         && let Some((ct, subject)) = t.split_once('\0')
     {
         last = ct.parse::<i64>().ok().map(|s| s * 1000);
-        e.subject = Some(subject.chars().take(200).collect());
+        let subject: String = subject.chars().take(200).collect();
+        e.subject = Some(if crate::settings::current().privacy.redact_secrets {
+            crate::board::redact::redact(&subject)
+        } else {
+            subject
+        });
     }
     if let Some(g) = gitdir(&dir) {
         for f in ["index", "HEAD", "logs/HEAD"] {
@@ -458,7 +465,7 @@ fn bad(e: String) -> Response {
 }
 
 fn folder(cwd: &str) -> Result<PathBuf, String> {
-    let p = PathBuf::from(cwd);
+    let p = PathBuf::from(crate::sessions::expand_dir(cwd));
     if cwd.is_empty() || !p.is_absolute() || !p.is_dir() {
         return Err("bad_folder".into());
     }
@@ -502,11 +509,14 @@ pub async fn post_create(Json(r): Json<CreateReq>) -> Response {
     match crate::worktree::create_with(&dir, r.name.trim(), r.base.as_deref()).await {
         Ok(c) => {
             let root = c.root.clone();
-            let setup = tokio::task::spawn_blocking(move || worktree_setup::plan(&root))
+            let mut setup = tokio::task::spawn_blocking(move || worktree_setup::plan(&root))
                 .await
                 .unwrap_or_default();
+            setup.trusted &= worktree_setup::same_checkout(&c.root, &c.path).await;
             let setup_job = if setup.trusted {
-                worktree_setup::start(&c.root, &c.path, false, &[]).ok()
+                worktree_setup::start(&c.root, &c.path, false, &[])
+                    .await
+                    .ok()
             } else {
                 None
             };
@@ -593,7 +603,7 @@ pub async fn post_setup(Json(r): Json<SetupReq>) -> Response {
     if !Path::new(&e.path).is_dir() {
         return bad("not_a_worktree".into());
     }
-    match worktree_setup::start(&root, Path::new(&e.path), r.approve, &r.commands) {
+    match worktree_setup::start(&root, Path::new(&e.path), r.approve, &r.commands).await {
         Ok(job) => Json(job).into_response(),
         Err(e) => bad(e),
     }
@@ -855,11 +865,14 @@ mod tests {
         let root = PathBuf::from(&list(&repo, None).await.unwrap().root);
         assert!(!worktree_setup::plan_at(&root, data).trusted);
         assert_eq!(
-            worktree_setup::start_at(&root, &c.path, false, &[], data).unwrap_err(),
+            worktree_setup::start_at(&root, &c.path, false, &[], data)
+                .await
+                .unwrap_err(),
             "setup_not_approved"
         );
         assert_eq!(
             worktree_setup::start_at(&root, &c.path, true, &["not reviewed".into()], data)
+                .await
                 .unwrap_err(),
             "setup_plan_changed"
         );
@@ -870,6 +883,7 @@ mod tests {
             &worktree_setup::plan_at(&root, data).run,
             data,
         )
+        .await
         .unwrap();
         assert!(worktree_setup::plan_at(&root, data).trusted);
         let mut view = job.clone();
@@ -891,7 +905,9 @@ mod tests {
         .unwrap();
         assert!(!worktree_setup::plan_at(&root, data).trusted);
         assert_eq!(
-            worktree_setup::start_at(&root, &c.path, false, &[], data).unwrap_err(),
+            worktree_setup::start_at(&root, &c.path, false, &[], data)
+                .await
+                .unwrap_err(),
             "setup_not_approved"
         );
         std::fs::remove_dir_all(&parent).ok();

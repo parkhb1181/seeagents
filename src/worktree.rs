@@ -83,8 +83,12 @@ pub struct Created {
 pub async fn create(cwd: &Path, name: &str, base: Option<&str>) -> Result<PathBuf, String> {
     let c = create_with(cwd, name, base).await?;
     // Legacy session creation also honors already approved setup commands.
-    if crate::worktree_setup::plan(&c.root).trusted {
-        let job = crate::worktree_setup::start(&c.root, &c.path, false, &[])?;
+    let root = c.root.clone();
+    let setup = tokio::task::spawn_blocking(move || crate::worktree_setup::plan(&root))
+        .await
+        .unwrap_or_default();
+    if setup.trusted && crate::worktree_setup::same_checkout(&c.root, &c.path).await {
+        let job = crate::worktree_setup::start(&c.root, &c.path, false, &[]).await?;
         loop {
             if let Some(view) = crate::worktree_setup::job(&job.id) {
                 if view.done {

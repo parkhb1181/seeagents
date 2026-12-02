@@ -161,10 +161,7 @@ pub(crate) fn plan_at(root: &Path, data: Option<&Path>) -> Plan {
 fn safe_relative(entry: &str) -> bool {
     let p = Path::new(entry);
     !entry.is_empty()
-        && p.components().all(|c| matches!(c, Component::Normal(_)))
-        && p.components()
-            .next()
-            .is_some_and(|c| c.as_os_str() != ".git")
+        && p.components().all(|c| matches!(c, Component::Normal(n) if !n.to_string_lossy().eq_ignore_ascii_case(".git")))
 }
 
 fn ignored(root: &Path, entry: &str) -> bool {
@@ -179,7 +176,7 @@ fn ignored(root: &Path, entry: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Budget {
     bytes: u64,
     files: usize,
@@ -187,34 +184,35 @@ struct Budget {
 
 impl Budget {
     /// Count `path` (recursively, without following links); false when over budget.
-    fn admit(&mut self, path: &Path) -> bool {
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
-            return true;
-        };
-        if meta.file_type().is_symlink()
-            || (!meta.is_file() && !meta.is_dir())
-            || path
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".git"))
+    fn admit(&mut self, path: &Path) -> Result<(), &'static str> {
+        let meta = std::fs::symlink_metadata(path).map_err(|_| "failed")?;
+        if meta.file_type().is_symlink() {
+            return Err("symlink");
+        }
+        if path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".git"))
         {
-            return false;
+            return Err("unsafe_path");
+        }
+        if !meta.is_file() && !meta.is_dir() {
+            return Err("failed");
         }
         self.files += 1;
         if self.files > COPY_MAX_FILES {
-            return false;
+            return Err("budget");
         }
         if meta.is_dir() {
-            if let Ok(rd) = std::fs::read_dir(path) {
-                for e in rd.flatten() {
-                    if !self.admit(&e.path()) {
-                        return false;
-                    }
-                }
+            for e in std::fs::read_dir(path).map_err(|_| "failed")? {
+                self.admit(&e.map_err(|_| "failed")?.path())?;
             }
         } else {
-            self.bytes += meta.len();
+            self.bytes = self.bytes.saturating_add(meta.len());
         }
-        self.bytes <= COPY_MAX_BYTES && self.files <= COPY_MAX_FILES
+        if self.bytes > COPY_MAX_BYTES {
+            return Err("budget");
+        }
+        Ok(())
     }
 }
 
@@ -281,6 +279,11 @@ pub fn copy_includes(root: &Path, dest: &Path) -> (Vec<String>, Vec<Skipped>) {
             skipped.push(skip("exists"));
             continue;
         }
+        let mut next_budget = budget;
+        if let Err(reason) = next_budget.admit(&src) {
+            skipped.push(skip(reason));
+            continue;
+        }
         let mut parent_ok = true;
         let mut parent = dest_c.clone();
         if let Some(rel) = Path::new(&entry).parent() {
@@ -305,10 +308,7 @@ pub fn copy_includes(root: &Path, dest: &Path) -> (Vec<String>, Vec<Skipped>) {
             skipped.push(skip("outside"));
             continue;
         }
-        if !budget.admit(&src) {
-            skipped.push(skip("budget"));
-            break;
-        }
+        budget = next_budget;
         match copy_tree(&src, &to) {
             Ok(()) => copied.push(entry.clone()),
             Err(e) => {
@@ -394,7 +394,15 @@ fn jobs() -> &'static Mutex<Vec<Arc<Mutex<JobView>>>> {
     &J
 }
 
+fn canonical_path(path: &Path) -> String {
+    path.canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string()
+}
+
 pub fn running(path: &str) -> bool {
+    let path = canonical_path(Path::new(path));
     jobs().lock().is_ok_and(|list| {
         list.iter()
             .any(|j| j.lock().is_ok_and(|j| j.path == path && !j.done))
@@ -404,7 +412,14 @@ pub fn running(path: &str) -> bool {
 pub fn job(id: &str) -> Option<JobView> {
     let list = jobs().lock().ok()?;
     let j = list.iter().find(|j| j.lock().is_ok_and(|j| j.id == id))?;
-    j.lock().ok().map(|j| j.clone())
+    j.lock().ok().map(|j| public_job(j.clone()))
+}
+
+fn public_job(mut j: JobView) -> JobView {
+    if crate::settings::current().privacy.redact_secrets {
+        j.output = crate::board::redact::redact(&j.output);
+    }
+    j
 }
 
 fn push_output(job: &Mutex<JobView>, text: &str) {
@@ -466,6 +481,7 @@ async fn run_one(job: &Arc<Mutex<JobView>>, cmd: &str, dir: &Path, root: &Path) 
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    crate::sessions::prepare_process_tree(&mut c);
     let mut child = match c.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -487,8 +503,9 @@ async fn run_one(job: &Arc<Mutex<JobView>>, cmd: &str, dir: &Path, root: &Path) 
     };
     let out = child.stdout.take().map(|s| pump(Box::new(s)));
     let err = child.stderr.take().map(|s| pump(Box::new(s)));
-    let wait = async {
-        let (_, _, status) = tokio::join!(
+    let pid = child.id();
+    let mut drain = tokio::spawn(async move {
+        tokio::join!(
             async {
                 if let Some(o) = out {
                     o.await
@@ -498,12 +515,27 @@ async fn run_one(job: &Arc<Mutex<JobView>>, cmd: &str, dir: &Path, root: &Path) 
                 if let Some(e) = err {
                     e.await
                 }
-            },
-            child.wait()
+            }
         );
-        status
-    };
-    match tokio::time::timeout(COMMAND_TIMEOUT, wait).await {
+    });
+    let status = tokio::time::timeout(COMMAND_TIMEOUT, child.wait()).await;
+    // A shell may exit while descendants still hold its output pipes.
+    if let Some(pid) = pid
+        && (cfg!(unix) || !matches!(&status, Ok(Ok(_))))
+    {
+        crate::sessions::kill_process_tree(pid).await;
+    }
+    if !matches!(&status, Ok(Ok(_))) {
+        let _ = child.kill().await;
+    }
+    if tokio::time::timeout(Duration::from_secs(1), &mut drain)
+        .await
+        .is_err()
+    {
+        drain.abort();
+        let _ = drain.await;
+    }
+    match status {
         Ok(Ok(s)) if s.success() => true,
         Ok(Ok(s)) => {
             push_output(job, &format!("\n[exit {}]\n", s.code().unwrap_or(-1)));
@@ -520,10 +552,22 @@ async fn run_one(job: &Arc<Mutex<JobView>>, cmd: &str, dir: &Path, root: &Path) 
     }
 }
 
+/// Approval for the main checkout must not authorize another commit.
+pub(crate) async fn same_checkout(root: &Path, dir: &Path) -> bool {
+    let args = ["rev-parse", "--verify", "HEAD"];
+    match (
+        crate::worktree::git(root, &args).await,
+        crate::worktree::git(dir, &args).await,
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Run the setup commands of the repository `root` in its worktree `dir`. Without
 /// a prior approval of exactly these commands, `approve` must be true (it records
 /// one). The same worktree's running job is returned instead of a second one.
-pub fn start(
+pub async fn start(
     root: &Path,
     dir: &Path,
     approve: bool,
@@ -536,35 +580,57 @@ pub fn start(
         commands,
         data_dir().get().map(PathBuf::as_path),
     )
+    .await
 }
 
-pub(crate) fn start_at(
+pub(crate) async fn start_at(
     root: &Path,
     dir: &Path,
     approve: bool,
     commands: &[String],
     data: Option<&Path>,
 ) -> Result<JobView, String> {
-    let plan = read_plan(root);
+    let plan = tokio::task::spawn_blocking({
+        let root = root.to_path_buf();
+        move || read_plan(&root)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     if plan.run.is_empty() {
         return Err("no_setup_commands".into());
     }
     if approve && commands != plan.run {
         return Err("setup_plan_changed".into());
     }
-    if !is_trusted(root, &plan.run, data) {
-        if !approve {
-            return Err("setup_not_approved".into());
+    let same_head = same_checkout(root, dir).await;
+    tokio::task::spawn_blocking({
+        let root = root.to_path_buf();
+        let commands = plan.run.clone();
+        let data = data.map(Path::to_path_buf);
+        move || {
+            if !same_head || !is_trusted(&root, &commands, data.as_deref()) {
+                if !approve {
+                    return Err("setup_not_approved".to_owned());
+                }
+                if same_head {
+                    trust(&root, &commands, data.as_deref())?;
+                }
+            }
+            Ok(())
         }
-        trust(root, &plan.run, data)?;
-    }
-    let path = dir.display().to_string();
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let path = canonical_path(dir);
     let mut list = jobs().lock().map_err(|_| "poisoned")?;
     if let Some(j) = list
         .iter()
         .find(|j| j.lock().is_ok_and(|j| j.path == path && !j.done))
     {
-        return j.lock().map(|j| j.clone()).map_err(|_| "poisoned".into());
+        return j
+            .lock()
+            .map(|j| public_job(j.clone()))
+            .map_err(|_| "poisoned".into());
     }
     let view = JobView {
         id: uuid::Uuid::new_v4().simple().to_string(),

@@ -234,9 +234,11 @@ pub fn subscribe(provider: ProviderKind, id: &str) -> watch::Receiver<Snapshot> 
             || tx.receiver_count() > 0
             || s.running
             || !s.approvals.is_empty()
+            // One still pending (`at` 0) runs, so `running` keeps it; one whose
+            // turn ended without a summary is not kept for ever.
             || s.compacted
                 .as_ref()
-                .is_some_and(|c| c.at == 0 || now - c.at < COMPACTED_KEPT_MS)
+                .is_some_and(|c| c.at != 0 && now - c.at < COMPACTED_KEPT_MS)
     });
     map.entry(k)
         .or_insert_with(|| watch::channel(Snapshot::default()).0)

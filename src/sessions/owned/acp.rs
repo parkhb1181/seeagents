@@ -870,6 +870,9 @@ struct Peer {
     /// Why the driver gave up on the conversation (a lost session, unsent messages):
     /// kept over the exit status, which says less.
     fatal: Mutex<Option<String>>,
+    /// Set once the turn driver is done: the reader waits for it before it records
+    /// the exit, so `fatal` and the stop are known by then.
+    driven: tokio::sync::watch::Sender<bool>,
 }
 
 /// agy goes on after `end_turn` (commands past their wait, subagents, schedules) and
@@ -1127,6 +1130,7 @@ async fn spawn(bin: &Path, cwd: &Path) -> Result<(Arc<Peer>, u32, String), Strin
         options: Mutex::new(Vec::new()),
         gate: Mutex::new(()),
         fatal: Mutex::new(None),
+        driven: tokio::sync::watch::Sender::new(false),
     });
     // One writer, so requests and replies from any task never interleave.
     let to = Arc::downgrade(&peer);
@@ -1255,6 +1259,13 @@ async fn read(
     for a in asks {
         crate::approvals::close_owned(&a);
     }
+    // A message of ours was out: its driver says why the conversation ended (and
+    // sees a Stop's mark) before the exit is recorded. It wakes at once: every call
+    // fails now.
+    if peer.turns.load(Ordering::SeqCst) > 0 {
+        let mut driven = peer.driven.subscribe();
+        let _ = tokio::time::timeout(Duration::from_secs(2), driven.wait_for(|d| *d)).await;
+    }
     let status = child.wait().await;
     registry::remove(&pending_key(&token));
     let Some(id) = lock(&peer.session).clone() else {
@@ -1267,6 +1278,12 @@ async fn read(
         return;
     }
     owned.remove(&k);
+    // Never registered (it lost a concurrent load), or the session went to another
+    // process since (the stream-json fallback): its state is not this one's.
+    if lock(run_tracker()).pids.get(&k) != Some(&pid) {
+        registry::exited(&k, pid, None);
+        return;
+    }
     live::ended(AGY, &id);
     crate::approvals::clear_owned("antigravity", Some(&id));
     let tail = lock(&peer.tail).clone();
@@ -1278,7 +1295,8 @@ async fn read(
     // The turn driver may already have said why the conversation ended (a lost
     // session, messages to resend): that stays over the exit status.
     let error = lock(&peer.fatal).clone().or(failed.then_some(tail));
-    registry::exited(&k, pid, error.clone());
+    // Ended by the user's stop: not a failure of the conversation.
+    registry::exited(&k, pid, error.clone().filter(|_| !cancelled));
     if !cancelled && let Some(error) = error {
         tracker.last_error.insert(k, error);
     }
@@ -1379,6 +1397,12 @@ async fn open(
     };
     *lock(&peer.session) = Some(id.clone());
     let note = apply_choice(&peer, &id, choice).await;
+    // A choice agy refused is not remembered as applied (as in `send`).
+    let applied = if note.is_none() {
+        choice.clone()
+    } else {
+        Choice::default()
+    };
 
     let turns = peer.turns.clone();
     let epoch = Arc::new(AtomicU64::new(0));
@@ -1401,7 +1425,7 @@ async fn open(
             pid,
             token,
             cwd: cwd.to_path_buf(),
-            choice: choice.clone(),
+            choice: applied,
             last_used: Instant::now(),
             turns,
             epoch,
@@ -1455,6 +1479,13 @@ async fn drive(
     turns: Arc<AtomicUsize>,
     (epoch, current): (Arc<AtomicU64>, Arc<AtomicU64>),
 ) {
+    struct Driven(Arc<Peer>);
+    impl Drop for Driven {
+        fn drop(&mut self) {
+            self.0.driven.send_replace(true);
+        }
+    }
+    let _driven = Driven(peer.clone());
     while let Some(q) = prompts.recv().await {
         let sent = {
             // Under the gate, Stop either drops this message here or cancels it
@@ -1502,12 +1533,20 @@ async fn drive(
             };
             prompts.close();
             let mut dropped = false;
-            while prompts.try_recv().is_ok() {
+            while let Ok(q) = prompts.try_recv() {
+                // Dropped by a Stop already: not a message left unsent.
+                if q.epoch < epoch.load(Ordering::SeqCst) {
+                    finish_turn(&peer, &id, &turns, None);
+                    continue;
+                }
                 dropped = true;
                 finish_turn(&peer, &id, &turns, Some(unsent.clone()));
             }
             *lock(&peer.fatal) = if dropped { Some(unsent) } else { ended };
-            if lost {
+            // A lost conversation, or a connection broken while agy may still run
+            // (its input failed): the process goes. Its reader waits for this
+            // driver before it reaps the process, so the pid is still its own.
+            if lost || disconnected {
                 terminate(pid).await;
             }
             break;
@@ -1538,7 +1577,10 @@ fn finish_turn(peer: &Peer, id: &str, turns: &AtomicUsize, failure: Option<Strin
     if left == 0 {
         live::apply(AGY, id, live::Ev::End);
         set_busy(AGY, id, false);
-        if let Ok(mut g) = run_tracker().lock() {
+        // The process is ending: its reader reads the stop's mark at the exit.
+        if !peer.is_closed()
+            && let Ok(mut g) = run_tracker().lock()
+        {
             g.cancelled.remove(&key(AGY, id));
         }
     }
@@ -1597,7 +1639,7 @@ fn dir_of(cwd: Option<&Path>) -> PathBuf {
 
 /// The process of an ended conversation is gone from the map.
 fn alive(run: &Session) -> bool {
-    !run.prompts.is_closed()
+    !run.prompts.is_closed() && !run.peer.is_closed()
 }
 
 /// Send `prompt` to conversation `id`, loading it in a new `agy acp` when none holds it.
@@ -1639,6 +1681,11 @@ pub async fn send(
                     run.choice = choice.clone();
                 }
                 run.note = note;
+                // Stopped while its model was being set: dropped like the messages
+                // queued before the Stop, without showing it as sent.
+                if epoch < run.epoch.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
                 return queue(run, id, prompt, epoch);
             }
         }
@@ -1694,14 +1741,16 @@ pub async fn stop(id: &str) -> bool {
     let Some(run) = owned.get(&key(AGY, id)) else {
         return false;
     };
+    // Messages sent before Stop are dropped, also one still setting its model.
+    // Taken first (the driver's order: gate, then wake), so a prompt starting now
+    // cannot clear the mark below.
+    let _gate = lock(&run.peer.gate);
     // Work agy resumed on its own stops too; updates trailing Stop are not new work.
     let woke = {
         let mut w = lock(&run.peer.wake);
         w.stopped = Some(Instant::now());
         std::mem::replace(&mut w.active, false)
     };
-    // Messages sent before Stop are dropped, also one still setting its model.
-    let _gate = lock(&run.peer.gate);
     let stopped = run.epoch.fetch_add(1, Ordering::SeqCst) + 1;
     if run.turns.load(Ordering::SeqCst) == 0 {
         // No message of ours runs, but agy may still be at work: cancel it anyway.

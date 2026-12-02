@@ -365,6 +365,12 @@ pub(super) struct Turns {
     sent: AtomicU64,
     /// The process no longer holds its session (see `Owned::drop`).
     retired: std::sync::atomic::AtomicBool,
+    /// A newer process took over the session (another model, a restart): what this
+    /// one says at its exit is not the session's any more.
+    replaced: std::sync::atomic::AtomicBool,
+    /// Counts the stops asked of this process, so a send whose write failed can tell
+    /// that the user stopped it meanwhile (and not start the message again).
+    stops: AtomicU64,
 }
 
 /// What we know of a process's turns. The pure part of `Turns`.
@@ -427,6 +433,13 @@ impl TurnState {
 
     /// The write of message `uuid` failed: it never reached the process.
     fn unsend(&mut self, uuid: &str) {
+        if uuid.is_empty() {
+            // Antigravity's messages carry no uuid: take back only the latest one.
+            if let Some(at) = self.pending.iter().rposition(String::is_empty) {
+                self.pending.remove(at);
+            }
+            return;
+        }
         self.pending.retain(|u| u != uuid);
         self.unconfirmed.retain(|(u, _)| u != uuid);
     }
@@ -467,8 +480,10 @@ impl TurnState {
     fn result(&mut self, answered: &[String]) {
         let own = std::mem::take(&mut self.own);
         if answered.is_empty() {
-            if !own {
-                self.pending.pop_front();
+            // The message it answered is confirmed too, or the turn would count as
+            // on its way for `UNCONFIRMED_FOR` after it ended.
+            if !own && let Some(u) = self.pending.pop_front() {
+                self.unconfirmed.retain(|(x, _)| *x != u);
             }
         } else {
             self.pending.retain(|u| !answered.contains(u));
@@ -552,7 +567,18 @@ impl Turns {
             state: std::sync::Mutex::new(TurnState::new(first)),
             sent: AtomicU64::new(1),
             retired: std::sync::atomic::AtomicBool::new(false),
+            replaced: std::sync::atomic::AtomicBool::new(false),
+            stops: AtomicU64::new(0),
         }
+    }
+    fn replace(&self) {
+        self.replaced.store(true, Ordering::SeqCst);
+    }
+    fn replaced(&self) -> bool {
+        self.replaced.load(Ordering::SeqCst)
+    }
+    fn stops(&self) -> u64 {
+        self.stops.load(Ordering::SeqCst)
     }
     fn retire(&self) {
         self.retired.store(true, Ordering::SeqCst);
@@ -637,6 +663,9 @@ async fn let_go(k: &str, pid: u32) {
     };
     if old.is_some() {
         terminate(pid).await;
+        // No longer counted against the cap (a restart right after needs the room);
+        // its identity stays until its reader sees it end.
+        registry::ending(k, pid);
     }
 }
 
@@ -667,16 +696,27 @@ pub async fn send(
         // Folders found later (`--add-dir`) never restart a running process.
         if !same_choice(&run.args, &args) && !busy {
             if let Some(old) = owned.remove(&k) {
+                old.in_turn.replace();
                 terminate(old.pid).await;
+                // Its room goes to the new process (its reader, which records the
+                // exit, waits for this lock).
+                registry::ending(&k, old.pid);
             }
             break owned;
         }
         let (stdin, in_turn, pid) = (run.stdin.clone(), run.in_turn.clone(), run.pid);
-        drop(owned);
-        let uuid = new_uuid();
-        // Counted (and shown) before it is written: its `result` and `idle` can come
-        // back at once and must not be undone by this side afterwards.
+        // Antigravity's results name no message (`spawn` writes its first one so too).
+        let uuid = match cli {
+            Cli::Claude => new_uuid(),
+            Cli::Agy => String::new(),
+        };
+        // Counted before the map is let go: the sweep, the cap or another model's
+        // send never takes the process away between here and the write. Also before
+        // it is written: its `result` and `idle` can come back at once and must not
+        // be undone by this side afterwards.
         in_turn.start(uuid.clone());
+        let stops = in_turn.stops();
+        drop(owned);
         live::sent(provider, id, prompt);
         clear_error(provider, id);
         set_busy(provider, id, true);
@@ -693,6 +733,13 @@ pub async fn send(
             // Follows Orca (stablyai/orca, MIT): src/main/claude/claude-stream-json-connection.ts
             Err(e) => {
                 in_turn.with(|t| t.unsend(&uuid));
+                // Stopped while the write waited: the message is not started again
+                // in a new process.
+                if in_turn.stops() != stops {
+                    return Err(format!(
+                        "the session was stopped before it took the message: {e}"
+                    ));
+                }
                 tracing::warn!(key = %k, "owned session stdin failed ({e}); restarting it");
                 let_go(&k, pid).await;
                 if failed_write {
@@ -793,7 +840,9 @@ fn register(owned: &mut HashMap<String, Owned>, cli: Cli, id: &str, run: Owned) 
     );
     clear_error(provider, id);
     set_busy(provider, id, run.in_turn.busy());
-    owned.insert(key(provider, id), run);
+    if let Some(old) = owned.insert(key(provider, id), run) {
+        old.in_turn.replace();
+    }
 }
 
 /// Registry key of a new Antigravity conversation until `agy` names it.
@@ -889,9 +938,27 @@ async fn spawn(
         Cli::Claude => new_uuid(),
         Cli::Agy => String::new(),
     };
-    write_line(&mut stdin, &cli.user_line(prompt, &first))
-        .await
-        .map_err(|e| format!("could not reach {name}: {e}"))?;
+    // Bounded: the callers hold the `OWNED` lock, which every other session waits for.
+    let wrote = tokio::time::timeout(
+        WRITE_TIMEOUT,
+        write_line(&mut stdin, &cli.user_line(prompt, &first)),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "it did not read its input",
+        ))
+    });
+    if let Err(e) = wrote {
+        drop(stdin);
+        terminate(pid).await;
+        // Reaped in the background, so it does not stay a zombie.
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+        return Err(format!("could not reach {name}: {e}"));
+    }
 
     let in_turn = Arc::new(Turns::started(first));
     let run = Owned {
@@ -975,7 +1042,16 @@ async fn spawn(
                     ), if drain_until.is_some() => break,
                 };
                 match next {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        // A last line without its newline (read in part before the
+                        // exit was seen) still counts.
+                        if !buf.is_empty() {
+                            let line = String::from_utf8_lossy(&buf);
+                            let line = line.trim_end_matches(['\n', '\r']);
+                            reader.line(line).await;
+                        }
+                        break;
+                    }
                     Ok(_) => {
                         let line = String::from_utf8_lossy(&buf);
                         let line = line.trim_end_matches(['\n', '\r']);
@@ -1019,11 +1095,12 @@ async fn spawn(
         // A process replaced by a newer one (another model, a restart) says nothing
         // about the session any more: leave its live state and errors alone, and take
         // back only the approvals it asked itself.
-        let superseded = OWNED
-            .lock()
-            .await
-            .get(&key(provider, &id))
-            .is_some_and(|r| r.pid != pid);
+        let superseded = reader.in_turn.replaced()
+            || OWNED
+                .lock()
+                .await
+                .get(&key(provider, &id))
+                .is_some_and(|r| r.pid != pid);
         if superseded {
             for a in reader.asks.values() {
                 crate::approvals::close_owned(a);
@@ -1043,10 +1120,20 @@ async fn spawn(
             }
             _ => err,
         };
+        // Ended by the user's stop: not a failure of the session.
+        let cancelled = run_tracker()
+            .lock()
+            .map(|g| {
+                g.cancelled
+                    .get(&key(provider, &id))
+                    .copied()
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
         registry::exited(
             &key(provider, &id),
             pid,
-            (failed && !err.is_empty()).then(|| err.chars().take(400).collect()),
+            (failed && !cancelled && !err.is_empty()).then(|| err.chars().take(400).collect()),
         );
         if let Ok(mut g) = run_tracker().lock() {
             g.running.insert(key(provider, &id), false);
@@ -1217,8 +1304,9 @@ impl Reader {
         {
             self.auth_stopped = true;
             tracing::warn!(session = %id, status, "Claude rejected its login; stopping the turn");
-            stop(provider, id).await;
-            set_error(provider, id, SIGN_IN_FAILED);
+            if stop_of(provider, id, Some(self.pid)).await {
+                set_error(provider, id, SIGN_IN_FAILED);
+            }
         }
         false
     }
@@ -1595,6 +1683,12 @@ fn interrupt_line(cancel_queued: bool) -> (String, String) {
 /// no turn runs. Antigravity has no interrupt, so its process ends (the next message
 /// starts it again). `false` when it is not ours.
 pub async fn stop(provider: ProviderKind, id: &str) -> bool {
+    stop_of(provider, id, None).await
+}
+
+/// `stop`, of process `only` when given (a process stopping its own turn must not
+/// stop one that replaced it).
+async fn stop_of(provider: ProviderKind, id: &str, only: Option<u32>) -> bool {
     let Some(cli) = Cli::of(provider) else {
         return false;
     };
@@ -1603,10 +1697,13 @@ pub async fn stop(provider: ProviderKind, id: &str) -> bool {
         .lock()
         .await
         .get(&k)
+        .filter(|r| only.is_none_or(|p| p == r.pid))
         .map(|r| (r.stdin.clone(), r.in_turn.clone(), r.pid))
     else {
         return false;
     };
+    // Seen by a send whose write this stop cuts off (see `send`).
+    in_turn.stops.fetch_add(1, Ordering::SeqCst);
     let cancelled = || {
         if let Ok(mut g) = run_tracker().lock() {
             g.cancelled.insert(k.clone(), true);
@@ -1648,10 +1745,8 @@ pub async fn stop(provider: ProviderKind, id: &str) -> bool {
         in_turn.with(|t| t.interrupts.remove(&req));
     }
     cancelled();
-    let old = OWNED.lock().await.remove(&k);
-    if let Some(run) = old {
-        terminate(run.pid).await;
-    }
+    // Only the process stopped: one that took over the session meanwhile stays.
+    let_go(&k, pid).await;
     true
 }
 
@@ -2063,6 +2158,27 @@ mod tests {
         t.sent("C".into());
         t.unsend("C");
         assert!(!t.unconfirmed() && t.pending.is_empty());
+    }
+
+    #[test]
+    fn a_result_naming_no_message_confirms_the_one_it_answered() {
+        // An older Claude: its results name no message.
+        let mut t = TurnState::new("A".into());
+        t.result(&[]);
+        t.sent("B".into());
+        assert!(t.active());
+        t.result(&[]);
+        assert!(
+            !t.active(),
+            "an answered message still counted as on its way"
+        );
+        // Antigravity: its messages carry no uuid, and a failed write takes back one.
+        let mut t = TurnState::new(String::new());
+        t.sent(String::new());
+        t.unsend("");
+        assert_eq!(t.pending.len(), 1);
+        t.result(&[]);
+        assert!(!t.active());
     }
 
     #[test]

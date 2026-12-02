@@ -10,6 +10,7 @@ import { api } from '../api';
 import { phoneMode } from '../lib/phone';
 import type { BoardSession, PaneRef, SessionMeta, SubagentSummary } from '../types';
 import { SubagentTally } from './SubagentTally';
+import type { SplitSide } from '../lib/layout';
 import { Menu } from './Menu';
 import { AgentMark, ProviderMark, StatusDot } from './ui';
 
@@ -22,7 +23,8 @@ function listedSubagents(subs: SubagentSummary[] = [], ...titles: string[]): Sub
 /** What a sidebar row can do; one stable object for all rows, so rows skip rendering. */
 export interface RowActions {
   open: (ref: PaneRef) => void;
-  openNew: (ref: PaneRef) => void;
+  openNew: (ref: PaneRef, side?: SplitSide) => void;
+  movePin: (key: string, step: -1 | 1) => void;
   openWindow: (ref: PaneRef) => void;
   dragStart: (session: BoardSession, e: ReactMouseEvent) => void;
   rename: (key: string | null) => void;
@@ -82,6 +84,9 @@ export const SessionRow = memo(function SessionRow({
   canSplit,
   splitBelow,
   pinZone,
+  canMoveUp,
+  canMoveDown,
+  directionalSplit,
   dropBefore,
   dragging,
   subsOpen,
@@ -102,6 +107,9 @@ export const SessionRow = memo(function SessionRow({
   splitBelow: boolean;
   /** Drawn in the pinned section: a drop here puts the dragged session before this one. */
   pinZone: boolean;
+  canMoveUp: boolean;
+  canMoveDown: boolean;
+  directionalSplit: boolean;
   /** A dragged session would land just above this row. */
   dropBefore: boolean;
   /** This row is being dragged. */
@@ -258,13 +266,16 @@ export const SessionRow = memo(function SessionRow({
                 key: 'new',
                 label: (
                   <>
-                    <span className="menu-text">{t('sidebar.openNew')}</span>
+                    <span className="menu-text">{t(directionalSplit ? 'a11y.right' : 'sidebar.openNew')}</span>
                     <kbd>Ctrl \</kbd>
                   </>
                 ),
                 disabled: !canSplit,
                 onSelect: () => actions.openNew(ref),
               },
+              ...(directionalSplit ? (['left', 'top', 'bottom'] as const).map(side => ({
+                key: side, label: t(`a11y.${side}`), disabled: !canSplit, onSelect: () => actions.openNew(ref, side),
+              })) : []),
               // A phone has no windows to open or bring forward.
               ...(onPhone
                 ? []
@@ -283,6 +294,10 @@ export const SessionRow = memo(function SessionRow({
                 shortcut: 'p',
                 onSelect: () => actions.update(key, m.pinned ? { pinned: false } : { pinned: true, archived: false, pinOrder: Date.now() }),
               },
+              ...(pinZone ? [
+                { key: 'move-up', label: t('a11y.movePinUp'), disabled: !canMoveUp, onSelect: () => actions.movePin(key, -1) },
+                { key: 'move-down', label: t('a11y.movePinDown'), disabled: !canMoveDown, onSelect: () => actions.movePin(key, 1) },
+              ] : []),
               {
                 key: 'unread',
                 label: unseen ? t('sidebar.markRead') : t('sidebar.markUnread'),

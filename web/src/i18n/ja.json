@@ -1,4 +1,19 @@
 {
+  "a11y": {
+    "terminalFocus": "F6 で端末入力と操作バーを切り替えます。",
+    "showContent": "この内容を表示",
+    "hideContent": "この内容を隠す",
+    "dailyValues": "日別のトークン数",
+    "date": "日付",
+    "noteOld": "変更前の {n} 行目にメモを追加",
+    "noteNew": "変更後の {n} 行目にメモを追加",
+    "left": "左に開く",
+    "right": "右に開く",
+    "top": "上に開く",
+    "bottom": "下に開く",
+    "movePinUp": "固定リスト内で上に移動",
+    "movePinDown": "固定リスト内で下に移動"
+  },
   "palette": {
     "title": "コマンドパレット",
     "placeholder": "コマンドやセッションを検索",

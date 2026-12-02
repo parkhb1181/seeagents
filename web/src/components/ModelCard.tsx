@@ -84,29 +84,19 @@ export function ModelCard({
     const next = i + 1 < tiers.length ? tiers[i + 1].id : '';
     onChange({ fast: next });
   };
-  // The handle follows the pointer smoothly (fine steps); the effort snaps to the
-  // nearest level as it passes, and the handle glides onto it when released.
+  // Follow the pointer while dragging and snap to the chosen effort on release.
   const last = Math.max(1, efforts.length - 1);
   const [pos, setPos] = useState<number | null>(null);
-  const glide = useRef<number | null>(null);
   const shown = pos ?? at;
   const fill = efforts.length > 1 ? (shown / last) * 100 : 100;
-  const settle = (from: number) => {
-    const to = Math.round(from);
-    const start = performance.now();
-    if (glide.current) cancelAnimationFrame(glide.current);
-    const step = (now: number) => {
-      const k = Math.min(1, (now - start) / 140);
-      const eased = 1 - (1 - k) * (1 - k);
-      setPos(from + (to - from) * eased);
-      if (k < 1) glide.current = requestAnimationFrame(step);
-      else setPos(null);
-    };
-    glide.current = requestAnimationFrame(step);
-  };
-  useEffect(() => () => {
-    if (glide.current) cancelAnimationFrame(glide.current);
-  }, []);
+  const card = useRef<HTMLDivElement>(null);
+  const previousView = useRef(view);
+  useEffect(() => {
+    if (open && previousView.current !== view) {
+      card.current?.querySelector<HTMLButtonElement>(view === 'models' ? '.mc-back' : '.mc-model')?.focus();
+    }
+    previousView.current = view;
+  }, [open, view]);
   const changed = Boolean(chosen.model || chosen.effort || chosen.fast);
 
   return (
@@ -127,7 +117,7 @@ export function ModelCard({
         <span className="model-label">{modelName}</span> <span className="model-effort-label">{effortName(current.effort)}</span>
       </button>
       {open && (
-        <div className="model-card" role="dialog" aria-label={`${t('composer.model')} · ${t('composer.effort')}`}>
+        <div ref={card} className="model-card" role="dialog" tabIndex={-1} aria-label={`${t('composer.model')} · ${t('composer.effort')}`}>
           {view === 'main' ? (
             <>
               <div className="mc-top">
@@ -164,7 +154,7 @@ export function ModelCard({
                     type="range"
                     className="mc-slider"
                     min={0}
-                    max={last}
+                    max={efforts.length - 1}
                     step={0.01}
                     value={shown}
                     aria-label={t('composer.effort')}
@@ -176,17 +166,17 @@ export function ModelCard({
                       const snapped = efforts[Math.round(v)];
                       if (snapped && snapped !== current.effort) onChange({ effort: snapped });
                     }}
-                    onPointerUp={(e) => settle(Number((e.target as HTMLInputElement).value))}
+                    onPointerUp={() => setPos(null)}
+                    onPointerCancel={() => setPos(null)}
                     onKeyDown={(e) => {
                       const step = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }[e.key];
                       if (!step) return;
                       e.preventDefault();
-                      if (glide.current) cancelAnimationFrame(glide.current);
                       setPos(null);
                       const next = efforts[Math.max(0, Math.min(efforts.length - 1, at + step))];
                       if (next !== current.effort) onChange({ effort: next });
                     }}
-                    onBlur={() => pos !== null && settle(pos)}
+                    onBlur={() => setPos(null)}
                   />
                   <div className="mc-ticks" aria-hidden="true">
                     {efforts.map((e, i) => (

@@ -1,4 +1,5 @@
-import { usePopoverDismiss, IconButton, InlineError, EmptyState, Button } from './common';
+import { usePopoverFocus } from './usePopoverFocus';
+import { IconButton, InlineError, EmptyState, Button } from './common';
 import { useEffect, useMemo, useRef, useState, type RefObject, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { ArrowLeft, FolderOpen, History, Plus, Terminal as TerminalIcon, X } from 'lucide-react';
 import { api } from '../api';
@@ -10,7 +11,7 @@ import { folderName, isTerminal, newTerminalRef, type TerminalState } from '../l
 import { paneKey } from '../lib/layout';
 import type { BoardProvider, BoardSession, HistoryItem, LayoutPane, PaneRef, TerminalRef } from '../types';
 import { ProviderMark, StatusDot } from './ui';
-import { MenuItemButton } from './Menu';
+import { MenuItemButton, navigateMenu } from './Menu';
 import './tabs.css';
 
 const AGENTS: { provider: BoardProvider; name: string }[] = [
@@ -20,6 +21,7 @@ const AGENTS: { provider: BoardProvider; name: string }[] = [
 ];
 
 export interface TabStripProps {
+  panelPrefix?: string;
   panes: LayoutPane[];
   focus: number;
   max: number;
@@ -160,6 +162,8 @@ export function TabStrip(props: TabStripProps) {
               <button
                 type="button"
                 role="tab"
+                id={props.panelPrefix && `${props.panelPrefix}-${i}-tab`}
+                aria-controls={props.panelPrefix && `${props.panelPrefix}-${i}`}
                 className="tab-main"
                 aria-selected={i === focus}
                 tabIndex={i === focus ? 0 : -1}
@@ -196,7 +200,7 @@ export function TabStrip(props: TabStripProps) {
           className="tab-add icon-btn"
           aria-label={t('tabs.add')}
           title={t('tabs.add')}
-          aria-haspopup="menu"
+          aria-haspopup="dialog"
           aria-expanded={adding}
           onClick={() => setAdding((v) => !v)}
         >
@@ -237,10 +241,11 @@ export function AddMenu({
   }, []);
   const [folderPath, setFolderPath] = useState('');
 
-  usePopoverDismiss(box, true, onDone, { menu: true, trigger, onEscape: () => trigger?.current?.focus() });
+  usePopoverFocus(box, true, onDone, { trigger });
   useEffect(() => {
     // The first control of each view takes the focus.
-    box.current?.querySelector<HTMLElement>('input, button:not([disabled])')?.focus();
+    const selector = view === 'sessions' ? 'input[type="search"]' : 'input, button:not(:disabled)';
+    box.current?.querySelector<HTMLElement>(selector)?.focus();
   }, [view]);
 
   useEffect(() => {
@@ -299,7 +304,17 @@ export function AddMenu({
   const full = panes.length >= max;
 
   return (
-    <div ref={box} className="menu tab-menu" role="menu" aria-label={t('tabs.add')}>
+    <div ref={box} className="menu tab-menu" role="dialog" aria-label={t('tabs.add')}
+      onKeyDown={event => {
+        if (event.key === 'Tab') {
+          const controls = box.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled)');
+          if (controls?.length && event.target === controls[event.shiftKey ? 0 : controls.length - 1]) {
+            if (event.shiftKey) event.preventDefault();
+            trigger?.current?.focus();
+            onDone();
+          }
+        } else navigateMenu(event);
+      }}>
       {full && <p className="tab-menu-note muted small">{t('tabs.full', { n: max })}</p>}
       {view === 'root' && (
         <>
@@ -308,6 +323,7 @@ export function AddMenu({
               key={a.provider}
               disabled={full}
               onClick={() => {
+                trigger?.current?.focus();
                 onDone();
                 onNewSession(a.provider);
               }}

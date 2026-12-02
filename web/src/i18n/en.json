@@ -1,4 +1,19 @@
 {
+  "a11y": {
+    "terminalFocus": "F6 switches between terminal input and controls.",
+    "showContent": "Show this content",
+    "hideContent": "Hide this content",
+    "dailyValues": "Daily token counts",
+    "date": "Date",
+    "noteOld": "Add a note to old line {n}",
+    "noteNew": "Add a note to new line {n}",
+    "left": "Open to the left",
+    "right": "Open to the right",
+    "top": "Open above",
+    "bottom": "Open below",
+    "movePinUp": "Move up in pinned sessions",
+    "movePinDown": "Move down in pinned sessions"
+  },
   "palette": {
     "title": "Command palette",
     "placeholder": "Find a command or session",

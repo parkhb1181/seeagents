@@ -70,7 +70,7 @@ export const QuotaRing = memo(function QuotaRing({ account }: { account: PaneAcc
         <ProgressRing size={16} share={share} />
       </button>
       {open && (
-        <div className="quota-card" role="dialog" aria-label={account.name}>
+        <div className="quota-card" role="dialog" tabIndex={-1} aria-label={account.name}>
           <div className="qr-head">
             <span className="qr-name">
               {account.name}

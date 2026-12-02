@@ -1,5 +1,5 @@
 import { IconButton, InlineError, EmptyState, Button } from './common';
-import { memo, useDeferredValue, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
+import { memo, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
 import { CornerDownLeft, Eye, EyeOff, Folder, GitBranch, PanelLeft, Pin, Search } from 'lucide-react';
 import { useT } from '../i18n';
 import { expressionFor, groupByProject, isUnseen, sessionKey } from '../lib/status';
@@ -13,6 +13,7 @@ import { SidebarNav, seedSearch, type LibraryView } from './LibraryNav';
 import { WorktreesDialog } from './Worktrees';
 import { Mark, Skeleton, StatusDot, Wordmark, ConfirmDialog } from './ui';
 import { SidebarFoot } from './SidebarFoot';
+import type { SplitSide } from '../lib/layout';
 import { SessionRow, type RowActions } from './SessionRow';
 import { usePinnedDrag } from './usePinnedDrag';
 
@@ -30,7 +31,7 @@ function readSubsOpen(): Set<string> {
 const NO_META: SessionMeta = {};
 
 export const Sidebar = memo(function Sidebar({
-  open,
+  open, narrow,
   onToggle,
   sessions,
   loading,
@@ -50,6 +51,7 @@ export const Sidebar = memo(function Sidebar({
   onLibrary,
 }: {
   open: boolean;
+  narrow: boolean;
   onToggle: () => void;
   sessions: BoardSession[];
   loading: boolean;
@@ -61,7 +63,7 @@ export const Sidebar = memo(function Sidebar({
   hiddenDone: number;
   searchRef: RefObject<HTMLInputElement | null>;
   onOpen: (ref: PaneRef) => void;
-  onOpenNew: (ref: PaneRef) => void;
+  onOpenNew: (ref: PaneRef, side?: SplitSide) => void;
   onOpenWindow: (ref: PaneRef) => void;
   onDragStart: (session: BoardSession, e: ReactMouseEvent) => void;
   /** The library page open in the main area, if any. */
@@ -116,10 +118,19 @@ export const Sidebar = memo(function Sidebar({
     if (libraryView !== 'search') onLibrary('search');
   };
 
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const lastOpen = useRef(open);
+  useLayoutEffect(() => {
+    const covered = narrow && open && (document.activeElement === document.body || document.activeElement?.closest('main[inert]'));
+    if (covered || open !== lastOpen.current) toggleRef.current?.focus({ preventScroll: true });
+    lastOpen.current = open;
+  }, [open, narrow]);
+
   const toggle = (
     <IconButton
       label={t('nav.toggleSidebar')}
-      aria-pressed={open}
+      ref={toggleRef}
+      aria-expanded={open}
       onClick={onToggle}
     >
       <PanelLeft size={16} aria-hidden="true" />
@@ -127,7 +138,7 @@ export const Sidebar = memo(function Sidebar({
   );
 
   const pinned = groups[0]?.key === 'pinned' ? groups[0].sessions : [];
-  const { dragKey, drop, start } = usePinnedDrag(pinned, meta, update);
+  const { dragKey, drop, start, movePin } = usePinnedDrag(pinned, sessions, meta, update);
 
   // Pointer resting on a row: its events are read ahead, so opening it paints at once.
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -139,6 +150,7 @@ export const Sidebar = memo(function Sidebar({
         onOpen(ref);
       },
       openNew: onOpenNew,
+      movePin,
       openWindow: onOpenWindow,
       dragStart: (session, e) => {
         onDragStart(session, e);
@@ -165,7 +177,7 @@ export const Sidebar = memo(function Sidebar({
           return next;
         }),
     }),
-    [update, onOpen, onOpenNew, onOpenWindow, onDragStart, start],
+    [update, onOpen, onOpenNew, onOpenWindow, onDragStart, start, movePin],
   );
 
   const renderRow = (s: BoardSession, pinZone = false) => {
@@ -187,6 +199,9 @@ export const Sidebar = memo(function Sidebar({
         canSplit={menuOpen ? canSplit || paneNo !== undefined : false}
         splitBelow={onPhone && Boolean(focusedKey) && key !== focusedKey}
         pinZone={pinZone}
+        directionalSplit={menuOpen && !onPhone && Boolean(focusedKey) && key !== focusedKey}
+        canMoveUp={pinZone && menuOpen && pinned[0] !== s}
+        canMoveDown={pinZone && menuOpen && pinned.at(-1) !== s}
         dropBefore={pinZone && drop?.kind === 'pin' && drop.before === key && dragKey !== key}
         dragging={dragKey === key}
         subsOpen={subsOpen.has(key)}
@@ -234,6 +249,7 @@ export const Sidebar = memo(function Sidebar({
           aria-keyshortcuts="Control+K"
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
             if (e.key === 'Escape' && query) {
               e.stopPropagation();
               setQuery('');

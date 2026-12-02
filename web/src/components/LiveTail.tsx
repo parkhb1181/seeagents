@@ -1,3 +1,4 @@
+import { MaskedContent } from './MaskedContent';
 import { memo, useLayoutEffect, useMemo, useRef } from 'react';
 import { useT } from '../i18n';
 import { streamBlocks, type StreamBlocks, type Block } from '../lib/blocks';
@@ -39,13 +40,13 @@ function LiveReplyView({ reply }: { reply: LiveReply }) {
   const tail = reply.text.slice(chunkStart, visible);
   const typing = !reply.finished || shown.length < reply.text.length;
   return (
-    <div className={typing ? 'md tx-stream tx-typing' : 'md tx-stream'} aria-busy={typing}>
+    <MaskedContent><div className={typing ? 'md tx-stream tx-typing' : 'md tx-stream'} aria-busy={typing}>
       <span className="sr-only">{t('tx.replying')}</span>
       {done.map((c, i) => (
         <StreamChunk key={i} text={c} />
       ))}
       {tail.trim() && (typing ? <PlainTail key={`tail:${done.length}`} text={tail} /> : <StreamChunk key={done.length} text={tail} />)}
-    </div>
+    </div></MaskedContent>
   );
 }
 
@@ -53,7 +54,7 @@ function LiveReplyView({ reply }: { reply: LiveReply }) {
 function PendingBubble({ p, onRetry, onDiscard }: { p: Pending; onRetry: (id: number) => void; onDiscard: (id: number) => void }) {
   const { t } = useT();
   return (
-    <div className={`tx-user tx-pending tx-pending-${p.state}`}>
+    <MaskedContent><div className={`tx-user tx-pending tx-pending-${p.state}`}>
       <span className="sr-only">{t('ev.user')}: </span>
       <RichText text={p.text} />
       {p.state === 'failed' ? (
@@ -69,7 +70,7 @@ function PendingBubble({ p, onRetry, onDiscard }: { p: Pending; onRetry: (id: nu
       ) : (
         p.state === 'sending' && <span className="sr-only">{t('tx.sending')}</span>
       )}
-    </div>
+    </div></MaskedContent>
   );
 }
 

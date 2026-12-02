@@ -420,7 +420,7 @@ pub fn low_alerts(
                     "low:{}:{}:{}:{level}",
                     acc.id,
                     w.id,
-                    reset.timestamp() / 600
+                    (reset.timestamp() + 300).div_euclid(600)
                 ),
                 title: lang.fill(
                     ["한도 부족", "Limit running low", "残り枠わずか", "额度不足"],
@@ -672,6 +672,27 @@ mod tests {
             "{}",
             a[0].body
         );
+    }
+
+    #[test]
+    fn low_limit_key_is_stable_across_the_hour() {
+        let reset = DateTime::parse_from_rfc3339("2026-12-02T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let now = reset - Duration::hours(1);
+        let key = |r| {
+            low_alerts(
+                &[acc(vec![win("five_hour", 18000, 15.0, r)])],
+                now,
+                &[20],
+                Lang::En,
+            )[0]
+            .key
+            .clone()
+        };
+        assert_eq!(key(reset - Duration::seconds(1)), key(reset));
+        assert_eq!(key(reset), key(reset + Duration::seconds(1)));
+        assert_ne!(key(reset), key(reset + Duration::hours(1)));
     }
 
     #[test]

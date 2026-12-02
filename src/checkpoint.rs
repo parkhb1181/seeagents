@@ -87,12 +87,7 @@ async fn git_status(
     input: Option<Vec<u8>>,
     timeout: Duration,
 ) -> Result<(bool, Vec<u8>, String), String> {
-    let off = {
-        let dir = dir.to_path_buf();
-        tokio::task::spawn_blocking(move || crate::review::filters_off(&dir))
-            .await
-            .unwrap_or_default()
-    };
+    let off = crate::review::filters_off_async(dir).await?;
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(dir)
         .args(&off)
@@ -221,7 +216,7 @@ async fn repo_of(dir: &Path) -> Option<Repo> {
 }
 
 /// One lock per repository: snapshots and rewinds of the same tree never overlap.
-fn lock_for(top: &Path) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn lock_for(top: &Path) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
         LazyLock::new(Default::default);
     let mut m = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -934,6 +929,10 @@ async fn restore_at(
         if user_change(e) == Some(Change::Restore)
             && let Ok(m) = std::fs::symlink_metadata(repo.top.join(&e.path))
             && !m.is_dir()
+            && !entries.iter().any(|other| {
+                user_change(other) == Some(Change::Remove)
+                    && same_existing_path(&repo.top.join(&e.path), &repo.top.join(&other.path))
+            })
         {
             return Err("restore_conflict".into());
         }
@@ -950,11 +949,55 @@ async fn restore_at(
     })
 }
 
+// Only waive a conflict if both names resolve to the same directory entry.
+fn same_existing_path(a: &Path, b: &Path) -> bool {
+    if !a
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+    {
+        return false;
+    }
+    // A distinct case-sensitive entry (including a hardlink or symlink) is
+    // still a conflict. realpath resolves the actual spelling on macOS.
+    if !std::fs::symlink_metadata(a).is_ok_and(|m| m.is_file())
+        || !std::fs::symlink_metadata(b).is_ok_and(|m| m.is_file())
+    {
+        return false;
+    }
+    if let (Some(ap), Some(bp), Some(an), Some(bn)) =
+        (a.parent(), b.parent(), a.file_name(), b.file_name())
+        && an != bn
+        && ap.canonicalize().ok() == bp.canonicalize().ok()
+        && let Ok(entries) = std::fs::read_dir(ap)
+    {
+        let names: Vec<_> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        if names.iter().any(|n| n == bn) && !names.iter().any(|n| n == an) {
+            return true;
+        }
+    }
+    let (Ok(a), Ok(b)) = (a.canonicalize(), b.canonicalize()) else {
+        return false;
+    };
+    a == b
+}
+
 async fn restore_entries(
     repo: &Repo,
     target: &str,
     entries: &[Entry],
 ) -> Result<(usize, usize, Vec<String>), String> {
+    let index = TempIndex::new();
+    git(
+        &repo.top,
+        &["read-tree", target],
+        Some(&index.0),
+        None,
+        QUICK,
+    )
+    .await?;
     let mut failed = Vec::new();
     let mut removed = 0;
     // Files created since go first: a file may stand where a folder comes back.
@@ -980,28 +1023,26 @@ async fn restore_entries(
     if write.is_empty() {
         return Ok((0, removed, failed));
     }
-    let index = TempIndex::new();
-    git(
-        &repo.top,
-        &["read-tree", target],
-        Some(&index.0),
-        None,
-        QUICK,
-    )
-    .await?;
     let mut input = Vec::new();
     for p in &write {
         input.extend_from_slice(p.as_bytes());
         input.push(0);
     }
-    let (ok, _, err) = git_status(
+    let (ok, _, err) = match git_status(
         &repo.top,
         &["checkout-index", "-f", "-z", "--stdin"],
         Some(&index.0),
         Some(input),
         SNAPSHOT_TIMEOUT,
     )
-    .await?;
+    .await
+    {
+        Ok(result) => result,
+        Err(e) => {
+            failed.push(e);
+            return Ok((0, removed, failed));
+        }
+    };
     if !ok {
         failed.extend(
             err.lines()
@@ -1199,6 +1240,16 @@ pub async fn rewind(
         }
         None => None,
     };
+    let account = if point.as_deref() == Some("") {
+        tokio::task::spawn_blocking({
+            let session_id = session_id.to_owned();
+            move || crate::profiles::account_of(provider, &session_id)
+        })
+        .await
+        .map_err(|e| e.to_string())??
+    } else {
+        None
+    };
     let restored = match req.checkpoint {
         Some(n) => Some(
             restore(
@@ -1240,7 +1291,7 @@ pub async fn rewind(
             fast: c.fast,
             worktree: None,
             worktree_base: None,
-            account: None,
+            account,
             permission: Some(crate::sessions::session_picks(
                 provider, session_id, session_id,
             )),
@@ -1353,11 +1404,13 @@ fn claude_point(mut file: std::fs::File, offset: u64) -> Result<String, String> 
 fn codex_user_text(v: &Value) -> Option<String> {
     let p = &v["payload"];
     if v["type"] == "event_msg" && p["type"] == "user_message" {
-        return p["message"].as_str().map(str::to_owned);
+        return p["message"]
+            .as_str()
+            .and_then(crate::sessions::visible_user_text);
     }
     if v["type"] == "response_item" && p["type"] == "message" && p["role"] == "user" {
-        return Some(
-            p["content"]
+        return crate::sessions::visible_user_text(
+            &p["content"]
                 .as_array()?
                 .iter()
                 .filter_map(|item| item["text"].as_str())

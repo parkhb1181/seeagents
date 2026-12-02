@@ -50,17 +50,6 @@ impl Area {
 /// `-c` overrides that switch off every content filter the repository configures
 /// (`filter.<name>.clean` / `smudge` / `process`): git would otherwise run them on
 /// diff, add and checkout. Reading the config itself runs nothing.
-pub fn filters_off(dir: &Path) -> Vec<String> {
-    let out = std::process::Command::new("git")
-        .current_dir(dir)
-        .args(["config", "--name-only", "--get-regexp", r"^filter\."])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .output();
-    let Ok(out) = out else { return Vec::new() };
-    filter_overrides(&out.stdout)
-}
-
 pub(crate) async fn filters_off_async(dir: &Path) -> Result<Vec<String>, String> {
     let out = tokio::time::timeout(
         Duration::from_secs(10),
@@ -75,7 +64,10 @@ pub(crate) async fn filters_off_async(dir: &Path) -> Result<Vec<String>, String>
     .await
     .map_err(|_| "git config timed out".to_owned())?
     .map_err(|e| format!("git config: {e}"))?;
-    if !out.status.success() && out.status.code() != Some(1) {
+    if !out.status.success() && (out.status.code() != Some(1) || !out.stderr.is_empty()) {
+        return Err("Could not read repository filters".into());
+    }
+    if std::str::from_utf8(&out.stdout).is_err() {
         return Err("Could not read repository filters".into());
     }
     Ok(filter_overrides(&out.stdout))
@@ -117,6 +109,8 @@ pub(crate) async fn git_capped(
         .args([
             "-c",
             "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
             "-c",
             "core.quotepath=false",
             "-c",

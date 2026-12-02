@@ -122,8 +122,10 @@ async fn pick(dir: &Path, paths: &[String]) -> Result<Vec<FileState>, String> {
         return Err("bad_paths".into());
     }
     let states = file_states(dir).await?;
+    let mut seen = std::collections::HashSet::new();
     paths
         .iter()
+        .filter(|p| seen.insert(*p))
         .map(|p| {
             states
                 .iter()
@@ -177,26 +179,65 @@ pub async fn files_dir(
             let mut restore = vec!["restore", "--worktree", "--"];
             // Refuse directories/submodules and symlinks rather than copying their targets.
             for s in &picked {
-                regular_or_missing(&top.join(&s.path))?;
+                regular_inside(&top, &s.path)?;
             }
             for (s, p) in picked.iter().zip(&specs) {
                 let file = top.join(&s.path);
                 if s.untracked {
                     // Moved, not deleted: the Trash gives it back.
-                    outcome.backups.push(move_to(trash, &file)?);
+                    let backup = move_to(trash, &file).map_err(|e| backup_error(e, &outcome))?;
+                    outcome.backups.push(backup);
                 } else if s.unstaged != ' ' {
-                    if regular_or_missing(&file)? {
-                        outcome.backups.push(copy_to(trash, &file)?);
+                    if regular_inside(&top, &s.path).map_err(|e| backup_error(e, &outcome))? {
+                        let backup =
+                            copy_to(trash, &file).map_err(|e| backup_error(e, &outcome))?;
+                        outcome.backups.push(backup);
                     }
                     restore.push(p.as_str());
                 }
             }
             if restore.len() > 3 {
-                git_plain(dir, &restore).await?;
+                git(dir, &restore)
+                    .await
+                    .map_err(|e| backup_error(e, &outcome))?;
             }
         }
     }
     Ok(outcome)
+}
+
+fn backup_error(error: String, outcome: &Outcome) -> String {
+    if outcome.backups.is_empty() {
+        error
+    } else {
+        let paths = outcome.backups.join(", ");
+        let paths = if crate::settings::current().privacy.redact_secrets {
+            crate::board::redact::redact(&paths)
+        } else {
+            paths
+        };
+        format!("{error}; backups: {paths}")
+    }
+}
+
+fn regular_inside(top: &Path, rel: &str) -> Result<bool, String> {
+    let mut path = top.to_path_buf();
+    let mut parts = Path::new(rel).components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
+            return Err("unsupported_discard_path".into());
+        };
+        path.push(name);
+        if parts.peek().is_none() {
+            return regular_or_missing(&path);
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            _ => return Err("unsupported_discard_path".into()),
+        }
+    }
+    Err("unsupported_discard_path".into())
 }
 
 fn regular_or_missing(path: &Path) -> Result<bool, String> {
@@ -218,16 +259,61 @@ fn trash_name(trash: &Path, src: &Path) -> Result<PathBuf, String> {
         .into_owned();
     let mut dest = trash.join(format!("{name}.discarded"));
     let mut n = 2;
-    while std::fs::symlink_metadata(&dest).is_ok() {
+    while std::fs::symlink_metadata(&dest).is_ok()
+        || (cfg!(target_os = "linux")
+            && trash.parent().is_some_and(|p| {
+                p.join("info")
+                    .join(format!(
+                        "{}.trashinfo",
+                        dest.file_name().unwrap_or_default().to_string_lossy()
+                    ))
+                    .exists()
+            }))
+    {
         dest = trash.join(format!("{name}.discarded.{n}"));
         n += 1;
     }
     Ok(dest)
 }
 
+fn register_trash(trash: &Path, src: &Path, dest: &Path) -> Result<Option<PathBuf>, String> {
+    if !cfg!(target_os = "linux") || crate::board::trash_dir().as_deref() != Some(trash) {
+        return Ok(None);
+    }
+    let info = trash.parent().ok_or("bad_trash")?.join("info");
+    std::fs::create_dir_all(&info).map_err(|e| format!("trash: {e}"))?;
+    let name = dest.file_name().ok_or("bad_path")?.to_string_lossy();
+    let path = info.join(format!("{name}.trashinfo"));
+    let absolute = std::path::absolute(src).map_err(|e| e.to_string())?;
+    let uri = url::Url::from_file_path(absolute).map_err(|_| "bad_path")?;
+    let data = format!(
+        "[Trash Info]\nPath={}\nDeletionDate={}\n",
+        uri.path(),
+        chrono::Local::now().format("%Y-%m-%dT%H:%M:%S")
+    );
+    // Never overwrite metadata for an existing item.
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("trash: {e}"))?;
+    if let Err(e) = file.write_all(data.as_bytes()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("trash: {e}"));
+    }
+    Ok(Some(path))
+}
+
 fn copy_to(trash: &Path, src: &Path) -> Result<String, String> {
     let dest = trash_name(trash, src)?;
-    std::fs::copy(src, &dest).map_err(|e| format!("trash: {e}"))?;
+    let info = register_trash(trash, src, &dest)?;
+    if let Err(e) = std::fs::copy(src, &dest) {
+        if let Some(info) = info {
+            let _ = std::fs::remove_file(info);
+        }
+        return Err(format!("trash: {e}"));
+    }
     Ok(dest.display().to_string())
 }
 
@@ -237,10 +323,16 @@ fn move_to(trash: &Path, src: &Path) -> Result<String, String> {
         return Err("bad_path".into());
     }
     let dest = trash_name(trash, src)?;
+    let info = register_trash(trash, src, &dest)?;
     if std::fs::rename(src, &dest).is_err() {
         // Another volume: copy, then remove.
-        std::fs::copy(src, &dest).map_err(|e| format!("trash: {e}"))?;
-        std::fs::remove_file(src).map_err(|e| format!("trash: {e}"))?;
+        if let Err(e) = std::fs::copy(src, &dest) {
+            if let Some(info) = info {
+                let _ = std::fs::remove_file(info);
+            }
+            return Err(format!("trash: {e}"));
+        }
+        std::fs::remove_file(src).map_err(|e| format!("trash: {e}; backup: {}", dest.display()))?;
     }
     Ok(dest.display().to_string())
 }
@@ -292,8 +384,8 @@ pub async fn hunk_dir(
     }
     args.extend(["--", p.as_str()]);
     let diff = git(dir, &args).await?;
-    let diff = String::from_utf8_lossy(&diff);
-    let (header, hunks) = split_hunks(&diff);
+    let diff = std::str::from_utf8(&diff).map_err(|_| "non_utf8")?;
+    let (header, hunks) = split_hunks(diff);
     if header.contains("\nBinary files ") || header.starts_with("Binary files ") {
         return Err("binary".into());
     }
@@ -316,22 +408,32 @@ pub async fn hunk_dir(
         Action::Discard => {
             let trash = trash.ok_or("no_trash")?;
             let file = top.join(path);
-            if regular_or_missing(&file)? {
+            if regular_inside(&top, path)? {
                 outcome.backups.push(copy_to(trash, &file)?);
             }
             &["apply", "--reverse", "--whitespace=nowarn", "-"]
         }
     };
     // From the root: the patch names paths relative to it.
-    git_stdin(&top, apply, patch.as_bytes()).await?;
+    git_stdin(&top, apply, patch.as_bytes())
+        .await
+        .map_err(|e| backup_error(e, &outcome))?;
     Ok(outcome)
 }
 
-/// Git with a patch on stdin (hooks and filters as the user has them, like commit).
+/// Git with a patch on stdin, using the same filter policy as the diff.
 async fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
+    let off = crate::review::filters_off_async(dir).await?;
     let mut child = tokio::process::Command::new("git")
         .current_dir(dir)
+        .args(&off)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::piped())
@@ -498,6 +600,46 @@ fn discard_dir() -> Option<PathBuf> {
         .or_else(|| dirs::data_local_dir().map(|d| d.join("seeagents").join("discarded")))
 }
 
+async fn discard_guard(
+    provider: &str,
+    id: &str,
+    dir: &Path,
+) -> Result<
+    (
+        tokio::sync::OwnedMutexGuard<()>,
+        tokio::sync::OwnedMutexGuard<()>,
+    ),
+    String,
+> {
+    use crate::models::ProviderKind;
+    let kind = match provider {
+        "claude" => ProviderKind::Claude,
+        "codex" => ProviderKind::Codex,
+        "antigravity" => ProviderKind::Antigravity,
+        _ => return Err("not_found".into()),
+    };
+    let session = crate::checkpoint::session_lock(kind, id).lock_owned().await;
+    let owned = crate::sessions::owned::owns(kind, id);
+    if owned {
+        if !crate::sessions::owned::owned_idle(kind, id) {
+            return Err("session_busy".into());
+        }
+    } else {
+        let (provider, id) = (provider.to_owned(), id.to_owned());
+        if tokio::task::spawn_blocking(move || {
+            crate::board::session_owner(&provider, &id).pid.is_some()
+        })
+        .await
+        .unwrap_or(true)
+        {
+            return Err("session_busy".into());
+        }
+    }
+    let top = toplevel(dir).await?;
+    let repo = crate::checkpoint::lock_for(&top).lock_owned().await;
+    Ok((session, repo))
+}
+
 /// `POST /api/sessions/{provider}/{id}/git/files`
 pub async fn files(
     provider: &str,
@@ -507,6 +649,11 @@ pub async fn files(
 ) -> Result<Outcome, String> {
     let action = Action::parse(action)?;
     let dir = session_dir(provider, id).await?;
+    let _guard = if action == Action::Discard {
+        Some(discard_guard(provider, id, &dir).await?)
+    } else {
+        None
+    };
     let trash = discard_dir();
     files_dir(&dir, action, paths, trash.as_deref()).await
 }
@@ -524,6 +671,11 @@ pub async fn hunk(
         return Err("bad_hunk".into());
     }
     let dir = session_dir(provider, id).await?;
+    let _guard = if action == Action::Discard {
+        Some(discard_guard(provider, id, &dir).await?)
+    } else {
+        None
+    };
     let trash = discard_dir();
     hunk_dir(&dir, action, path, hunk, trash.as_deref()).await
 }

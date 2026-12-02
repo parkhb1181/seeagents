@@ -50,6 +50,7 @@ use tower_http::services::{ServeDir, ServeFile};
 pub const DEFAULT_PORT: u16 = 4747;
 /// File in the data directory that records the port of the running server.
 pub const PORT_FILE: &str = "server.json";
+const HTTP_DRAIN: Duration = Duration::from_millis(1500);
 
 static BOUND_PORT: AtomicU16 = AtomicU16::new(DEFAULT_PORT);
 
@@ -137,11 +138,19 @@ impl std::error::Error for ServerError {
 
 pub type Result<T> = std::result::Result<T, ServerError>;
 
+/// All writers share this lease. Field drop order releases the file lock before
+/// closing the channel that wakes shutdown.
+pub(crate) struct DataDirLease {
+    _lock: std::fs::File,
+    released: watch::Sender<()>,
+}
+
 /// A running server. Dropping the handle stops the background jobs and asks the
 /// server to shut down; call [`ServerHandle::shutdown`] to wait for it.
 pub struct ServerHandle {
     addr: SocketAddr,
     data_dir: PathBuf,
+    lease: Arc<DataDirLease>,
     api_token: String,
     port_file: PathBuf,
     remote: Arc<remote::Remote>,
@@ -209,9 +218,7 @@ impl ServerHandle {
         });
         let http = async {
             if let Some(mut task) = self.serve_task.take()
-                && tokio::time::timeout(Duration::from_millis(1500), &mut task)
-                    .await
-                    .is_err()
+                && tokio::time::timeout(HTTP_DRAIN, &mut task).await.is_err()
             {
                 tracing::warn!("HTTP drain timed out");
                 task.abort();
@@ -246,8 +253,8 @@ impl ServerHandle {
             tracing::info!(ms = start.elapsed().as_millis(), "terminal drain finished");
         };
         // Keep cleanup and the directory lease alive if the desktop stops waiting.
-        let lease = Arc::clone(&self.oauth);
-        let owned_task = tokio::spawn(async move {
+        let lease = Arc::clone(&self.lease);
+        let owned = tokio::spawn(async move {
             let _lease = lease;
             owned::stop_all().await;
             tracing::info!(
@@ -255,17 +262,17 @@ impl ServerHandle {
                 "owned session drain complete"
             );
         });
-        let owned = async {
-            match tokio::time::timeout(Duration::from_millis(7500), owned_task).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(%error, "owned session shutdown failed"),
-                Err(_) => tracing::warn!("owned session cleanup continuing after drain deadline"),
-            }
-        };
-        let (_, phone, _, _) = tokio::join!(owned, phone, http, terminals);
+        let (owned, phone, _, _) = tokio::join!(owned, phone, http, terminals);
+        if let Err(error) = owned {
+            tracing::warn!(%error, "owned session shutdown failed");
+        }
         if let Err(error) = phone {
             tracing::warn!(%error, "phone shutdown failed");
         }
+        let mut released = self.lease.released.subscribe();
+        drop(self);
+        // HTTP handlers, OAuth callbacks and crash recovery can outlive the listener.
+        let _ = released.changed().await;
         tracing::info!(ms = start.elapsed().as_millis(), "server stopped");
     }
 
@@ -371,10 +378,13 @@ pub(crate) fn lock_data_dir(dir: &std::path::Path) -> std::io::Result<std::fs::F
 /// [`lock_data_dir`], waiting a few seconds for a short-lived holder (an offline
 /// `seeagents cook --refresh` saving its results) before giving up.
 pub(crate) async fn lock_data_dir_waiting(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         match lock_data_dir(dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    && tokio::time::Instant::now() < deadline =>
+            {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             other => return other,
@@ -457,11 +467,12 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     })?;
     let data_dir = std::path::absolute(opts.data_dir.clone().unwrap_or_else(default_data_dir))
         .map_err(ServerError::DataDir)?;
-    let lease = Arc::new(
-        lock_data_dir_waiting(&data_dir)
+    let lease = Arc::new(DataDirLease {
+        _lock: lock_data_dir_waiting(&data_dir)
             .await
             .map_err(ServerError::DataDir)?,
-    );
+        released: watch::channel(()).0,
+    });
     crate::schedules::init(&data_dir);
     crate::attachments::init(&data_dir);
     crate::search_index::init(&data_dir);
@@ -475,10 +486,11 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         );
     }
 
-    let store = Arc::new(match &opts.data_dir {
+    let store = match &opts.data_dir {
         Some(_) => Store::load_from(&data_dir),
         None => Store::load(),
-    });
+    };
+    let store = Arc::new(store.with_server_lease(Arc::clone(&lease)));
     settings::set_current(store.settings().await);
 
     let port = addr.port();
@@ -496,7 +508,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         store,
         http: providers::build_http_client(),
         news: RwLock::new(NewsSnapshot::default()),
-        oauth: Arc::new(OAuthManager::for_server(addr, Arc::clone(&lease))),
+        oauth: Arc::new(OAuthManager::for_server(addr)),
         notifier: Arc::new(Notifier::new()),
         updater: Arc::new(updater::UpdateManager::new()),
         guard: security::Guard::for_addr(addr, api_token.as_str()),
@@ -506,6 +518,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     });
 
     if let Some(previous) = previous_owned.filter(|j| !j.records.is_empty()) {
+        let lease = Arc::clone(&lease);
         tokio::task::spawn_blocking(move || {
             let _lease = lease;
             let killed = owned::registry::reconcile(previous)
@@ -521,7 +534,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     }
     crate::profiles::init(&state.data_dir);
     let background = if opts.background_tasks {
-        spawn_background(&state)
+        spawn_background(&state, Arc::clone(&lease))
     } else {
         Vec::new()
     };
@@ -544,12 +557,19 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     let app = build_router(Arc::clone(&state), static_dir.clone())
         .layer(axum::middleware::from_fn(
             move |req, next: axum::middleware::Next| {
-                let closing = *admission.borrow();
+                let mut admission = admission.clone();
                 async move {
-                    if closing {
-                        StatusCode::SERVICE_UNAVAILABLE.into_response()
-                    } else {
-                        next.run(req).await
+                    if *admission.borrow() {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    // Axum's connection tasks can outlive the accept loop. Give an
+                    // admitted handler the drain interval even if its client stalls.
+                    tokio::select! {
+                        response = next.run(req) => response,
+                        _ = async {
+                            let _ = admission.wait_for(|closed| *closed).await;
+                            tokio::time::sleep(HTTP_DRAIN).await;
+                        } => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                     }
                 }
             },
@@ -559,11 +579,25 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     state.remote.attach(app.clone(), addr, static_dir);
 
     let serve_task = tokio::spawn(async move {
-        let served = axum::serve(listener, app)
+        // A slow response body can keep an axum connection alive after the drain
+        // deadline. Only executing requests need to retain the router and its store.
+        let app = Arc::new(app);
+        let routes = Arc::downgrade(&app);
+        let service = tower::service_fn(move |request| {
+            let router = routes.upgrade();
+            async move {
+                match router {
+                    Some(router) => tower::ServiceExt::oneshot((*router).clone(), request).await,
+                    None => Ok(StatusCode::SERVICE_UNAVAILABLE.into_response()),
+                }
+            }
+        });
+        let served = axum::serve(listener, axum::ServiceExt::into_make_service(service))
             .with_graceful_shutdown(async move {
                 let _ = shutdown_rx.wait_for(|closed| *closed).await;
             })
             .await;
+        drop(app);
         if let Err(error) = served {
             tracing::error!(kind = ?error.kind(), "server task ended with an error");
         }
@@ -590,6 +624,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     Ok(ServerHandle {
         addr,
         data_dir,
+        lease,
         api_token: state.guard.browser_token().to_owned(),
         port_file,
         remote: Arc::clone(&state.remote),
@@ -606,7 +641,7 @@ fn local_minute_of_day() -> u32 {
     now.hour() * 60 + now.minute()
 }
 
-fn spawn_background(state: &Arc<AppState>) -> Vec<JoinHandle<()>> {
+fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<JoinHandle<()>> {
     let mut tasks = Vec::new();
 
     // Notices (needs you / failed / done / prompts) for phones and ntfy / webhooks.
@@ -624,7 +659,7 @@ fn spawn_background(state: &Arc<AppState>) -> Vec<JoinHandle<()>> {
     }));
 
     // Search index of past conversations: built and kept current at low priority.
-    tasks.push(crate::search_index::spawn());
+    tasks.push(crate::search_index::spawn(lease));
 
     // Scheduled sessions: start whatever is due, every 30 seconds.
     tasks.push(tokio::spawn(async {
@@ -3840,9 +3875,13 @@ mod tests {
         assert_eq!(next["text"], "hello\n");
         assert_eq!(next["running"], true);
         // An open feed does not hold up shutdown.
-        let started = std::time::Instant::now();
-        server.shutdown().await;
-        assert!(started.elapsed() < Duration::from_secs(2));
+        let drain_feed = async { while resp.chunk().await.unwrap().is_some() {} };
+        // Measure the feed independently of unrelated fake processes in this test binary.
+        let (drained, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), drain_feed),
+            server.shutdown(),
+        );
+        drained.expect("live feed did not close on shutdown");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -4073,21 +4112,35 @@ mod tests {
 
     #[tokio::test]
     async fn data_directory_has_one_writer_until_shutdown() {
+        async fn assert_contended(dir: &std::path::Path) {
+            // Advance the startup retry deadline without spending five real seconds.
+            tokio::time::pause();
+            let result = run(quiet(dir)).await;
+            tokio::time::resume();
+            assert!(
+                matches!(result, Err(ServerError::DataDir(e)) if e.kind() == std::io::ErrorKind::WouldBlock)
+            );
+        }
+
         let (first, dir) = start("single-writer").await;
-        assert!(matches!(
-            run(quiet(&dir)).await,
-            Err(ServerError::DataDir(_))
-        ));
+        assert_contended(&dir).await;
         assert!(lock_data_dir(&dir).is_err());
         let recorded: Value =
             serde_json::from_slice(&std::fs::read(dir.join(PORT_FILE)).unwrap()).unwrap();
         assert_eq!(recorded["port"], first.port());
-        first.shutdown().await;
+        // A callback can still own the directory after its listener has closed.
+        let callback = Arc::clone(&first.lease);
+        let mut stopping = tokio::spawn(first.shutdown());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), &mut stopping)
+                .await
+                .is_err()
+        );
+        assert!(lock_data_dir(&dir).is_err());
+        drop(callback);
+        stopping.await.unwrap();
         let offline_writer = lock_data_dir(&dir).unwrap();
-        assert!(matches!(
-            run(quiet(&dir)).await,
-            Err(ServerError::DataDir(_))
-        ));
+        assert_contended(&dir).await;
         drop(offline_writer);
         run(quiet(&dir)).await.unwrap().shutdown().await;
         std::fs::remove_dir_all(dir).unwrap();

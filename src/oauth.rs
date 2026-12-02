@@ -106,7 +106,6 @@ impl PendingOAuth {
 pub struct OAuthManager {
     sessions: RwLock<HashMap<String, PendingOAuth>>,
     server_addr: SocketAddr,
-    _server_lease: Option<Arc<std::fs::File>>,
     closing: tokio::sync::watch::Sender<bool>,
     save_lock: tokio::sync::Mutex<()>,
     /// The Codex attempt that holds the fixed callback port 1455, if any.
@@ -118,17 +117,15 @@ impl OAuthManager {
         Self {
             sessions: RwLock::new(HashMap::new()),
             server_addr: SocketAddr::from(([127, 0, 0, 1], crate::server::bound_port())),
-            _server_lease: None,
             closing: tokio::sync::watch::channel(false).0,
             save_lock: tokio::sync::Mutex::new(()),
             codex_listener: tokio::sync::Mutex::new(None),
         }
     }
 
-    pub fn for_server(addr: SocketAddr, lease: Arc<std::fs::File>) -> Self {
+    pub fn for_server(addr: SocketAddr) -> Self {
         Self {
             server_addr: addr,
-            _server_lease: Some(lease),
             ..Self::new()
         }
     }
@@ -329,7 +326,12 @@ impl OAuthManager {
     ) -> tokio::task::JoinHandle<()> {
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
-            if let Err(error) = mgr.listen_callback(listener, &id, &store, &http).await
+            let mut closing = mgr.closing.subscribe();
+            let result = tokio::select! {
+                _ = closing.wait_for(|closed| *closed) => return,
+                result = mgr.listen_callback(listener, &id, &store, &http) => result,
+            };
+            if let Err(error) = result
                 && let Some(s) = mgr.sessions().await.get_mut(&id)
                 && matches!(s.status, OAuthStatus::Waiting)
                 && !s.verifier.is_empty()
@@ -356,20 +358,13 @@ impl OAuthManager {
             };
             (path, s.state.clone(), s.expires)
         };
-        let mut closing = self.closing.subscribe();
         loop {
-            let accepted = tokio::select! {
-                _ = closing.wait_for(|closed| *closed) => return Err("Server is closing".into()),
-                result = timeout_at(deadline, listener.accept()) => result,
-            };
+            let accepted = timeout_at(deadline, listener.accept()).await;
             let (mut stream, _) = accepted
                 .map_err(|_| "Timed out waiting for the login (5 minutes)")?
                 .map_err(|e| e.to_string())?;
             let read_deadline = deadline.min(Instant::now() + READ_TIMEOUT);
-            let input = tokio::select! {
-                _ = closing.wait_for(|closed| *closed) => return Err("Server is closing".into()),
-                result = timeout_at(read_deadline, read_callback(&mut stream, path, &state)) => result,
-            };
+            let input = timeout_at(read_deadline, read_callback(&mut stream, path, &state)).await;
             let Ok(Some(code)) = input else {
                 let _ = stream.try_write(not_found().as_bytes());
                 continue;

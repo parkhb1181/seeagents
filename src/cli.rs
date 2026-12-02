@@ -148,7 +148,7 @@ impl<'a> Command<'a> {
             Self::Version => println!("{}", version_line()),
             Self::Help => println!(
                 "seeagents [serve] [--port N] [--no-port-fallback] [--static-dir DIR] [--data-dir DIR] [--no-background]   (standalone build; the desktop app opens its window instead)\n\
-                 seeagents cook | status | refresh [--lang ko|en|ja|zh-CN] [--refresh] [--json]   (--task T: cook and refresh only)\n\
+                 seeagents cook | status | refresh [--lang ko|en|ja|zh-CN] [--refresh] [--json]   (--task T: filter Cook Order)\n\
                  seeagents usage [--days N] [--json]\n\
                  seeagents delegate [--to auto|codex|claude|agy] [--write] [--fresh] [--cd DIR] [--max-chars N] [--timeout SECS] [--json] TASK...\n\
                  seeagents board [--all] | open | update [--check] | skill | --mcp | version"
@@ -211,41 +211,32 @@ pub fn api_token() -> Option<String> {
     server::local_api_token()
 }
 
-/// `reqwest` builder with this user's API token, when there is one.
-pub(crate) fn with_token(builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    match api_token() {
-        Some(token) => builder.bearer_auth(token),
-        None => builder,
-    }
-}
-
-/// `seeagents open`: open the dashboard in the default browser, signed in with a
-/// single-use ticket (the browser URL never carries the long-lived token).
+/// `seeagents open`: open the verified dashboard with a single-use ticket.
 pub async fn open_dashboard() -> Result<(), String> {
-    let url = server_url();
-    let ticket = match reqwest::Client::builder()
+    let token = api_token().ok_or("No SeeAgents API token; start the server first")?;
+    let http = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(3))
         .build()
-    {
-        Ok(http) => match with_token(http.post(format!("{url}/api/auth/ticket")))
-            .header(crate::security::CLIENT_HEADER, "1")
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => resp
-                .json::<serde_json::Value>()
-                .await
-                .ok()
-                .and_then(|v| v["ticket"].as_str().map(str::to_owned)),
-            _ => None,
-        },
-        Err(_) => None,
-    };
-    match ticket {
-        Some(ticket) => platform::open_url(&format!("{url}/?ticket={ticket}")),
-        None => platform::open_url(&url),
-    }
+        .map_err(|e| e.to_string())?;
+    let url = server::verified_local_server(&http, &token)
+        .await
+        .map_err(|_| "Could not verify the local SeeAgents server")?;
+    let ticket = http
+        .post(format!("{url}/api/auth/ticket"))
+        .bearer_auth(&token)
+        .header(crate::security::CLIENT_HEADER, "1")
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?
+        .error_for_status()
+        .map_err(|e| e.without_url().to_string())?
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    let ticket = ticket["ticket"].as_str().ok_or("Missing browser ticket")?;
+    platform::open_url(&format!("{url}/?ticket={ticket}"))
 }
 
 /// URL of this user's SeeAgents server for the default data directory, when one is
@@ -406,12 +397,21 @@ pub async fn approve_hook() -> ExitCode {
     }
     let Ok(http) = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(crate::approvals::MAX_WAIT + std::time::Duration::from_secs(15))
         .build()
     else {
         return ExitCode::SUCCESS;
     };
-    let answer = with_token(http.post(format!("{}/api/approvals/request", server_url())))
+    let Some(token) = api_token() else {
+        return ExitCode::SUCCESS;
+    };
+    let Ok(url) = server::verified_local_server(&http, &token).await else {
+        return ExitCode::SUCCESS;
+    };
+    let answer = http
+        .post(format!("{url}/api/approvals/request"))
+        .bearer_auth(&token)
         .header(crate::security::CLIENT_HEADER, "1")
         .json(&req)
         .send()

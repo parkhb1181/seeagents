@@ -78,12 +78,26 @@ async fn serve(args: &[String]) -> ExitCode {
         }
     };
     println!("seeagents running at {}", server.url());
-    match tokio::signal::ctrl_c().await {
+    match shutdown_signal().await {
         Ok(()) => server.shutdown().await,
         // No Ctrl+C handler available (some service environments): just keep serving.
         Err(_) => server.wait().await,
     }
     ExitCode::SUCCESS
+}
+
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
 
 #[tokio::main]

@@ -238,6 +238,19 @@ pub struct ExternalNotify {
     pub url: String,
 }
 
+impl ExternalNotify {
+    /// Empty is permitted while configuring a destination in the UI.
+    pub(crate) fn destination(&self) -> Option<url::Url> {
+        let url = url::Url::parse(self.url.trim()).ok()?;
+        let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
+        (url.host_str().is_some()
+            && (url.scheme() == "https" || (url.scheme() == "http" && local))
+            && url.username().is_empty()
+            && url.password().is_none())
+        .then_some(url)
+    }
+}
+
 impl Default for ExternalNotify {
     fn default() -> Self {
         Self {
@@ -701,6 +714,21 @@ impl Settings {
             ));
         }
 
+        one_of(
+            "externalNotify.kind",
+            &self.external_notify.kind,
+            &["off", "ntfy", "webhook"],
+        )?;
+        if !self.external_notify.url.trim().is_empty()
+            && self.external_notify.destination().is_none()
+        {
+            return Err(FieldError::new(
+                "externalNotify.url",
+                "invalid_url",
+                "must be an HTTPS URL (HTTP only on localhost) without credentials",
+            ));
+        }
+
         let q = &self.notifications.quiet_hours;
         for (field, value) in [
             ("notifications.quietHours.start", &q.start),
@@ -810,6 +838,26 @@ fn join(path: &str, key: &str) -> String {
     }
 }
 
+/// Per-session metadata is owned by independent panes/windows. Merge its keys
+/// and fields instead of replacing the entire forward-compatible extension.
+fn merge_session_meta(base: &mut Value, patch: &Value) {
+    if let Some(patch) = patch.as_object() {
+        if !base.is_object() {
+            *base = Value::Object(Map::new());
+        }
+        let map = base.as_object_mut().expect("object ensured above");
+        for (key, value) in patch {
+            if value.is_null() {
+                map.remove(key);
+            } else {
+                merge_session_meta(map.entry(key.clone()).or_insert(Value::Null), value);
+            }
+        }
+    } else {
+        *base = patch.clone();
+    }
+}
+
 /// Merge `patch` into `base` (RFC 7396 style): objects merge key by key, everything
 /// else replaces, and `null` resets a key to its default. Type mismatches against the
 /// default shape are reported with the offending path before anything is applied.
@@ -834,6 +882,9 @@ fn merge(base: &mut Value, patch: &Value, defaults: &Value, path: &str) -> Resul
             }
             (Value::Null, None) => {
                 base_map.remove(key);
+            }
+            (Value::Object(_), None) if field == "sessionMeta" => {
+                merge_session_meta(base_map.entry(key.clone()).or_insert(Value::Null), value);
             }
             // Unknown key: kept as is at the top level (forward compatibility); serde
             // ignores it inside known groups.
@@ -896,6 +947,15 @@ pub fn apply_patch(current: &Settings, patch: &Value) -> Result<Settings, FieldE
     let defaults = Settings::default().to_value();
     let mut merged = current.to_value();
     merge(&mut merged, patch, &defaults, "")?;
+    if patch.pointer("/sessions/ownedIdleMinutes").is_some()
+        && merged
+            .pointer("/sessions/ownedIdleMinutes")
+            .and_then(Value::as_u64)
+            == Some(5)
+        && patch.pointer("/sessions/autoCompact").is_none()
+    {
+        merged["sessions"]["autoCompact"] = Value::Bool(false);
+    }
     parse_validated(merged)
 }
 
@@ -923,6 +983,18 @@ pub fn from_stored(stored: &Value) -> Settings {
             migrated["sessions"]["compactIdleMinutes"] = Value::from(idle - 1);
         }
         &migrated
+    } else {
+        stored
+    };
+    let mut normalized;
+    let stored = if stored
+        .pointer("/sessions/ownedIdleMinutes")
+        .and_then(Value::as_u64)
+        == Some(5)
+    {
+        normalized = stored.clone();
+        normalized["sessions"]["autoCompact"] = Value::Bool(false);
+        &normalized
     } else {
         stored
     };
@@ -992,6 +1064,58 @@ mod tests {
             .field,
             "prices[0].input"
         );
+    }
+
+    #[test]
+    fn notification_destination_is_validated_without_requiring_a_draft_url() {
+        let defaults = Settings::default();
+        for (kind, url) in [
+            ("ntfy", ""),
+            ("webhook", "https://example.com/hook"),
+            ("ntfy", "http://127.0.0.1/topic"),
+            ("off", ""),
+        ] {
+            assert!(
+                apply_patch(
+                    &defaults,
+                    &json!({"externalNotify":{"kind":kind,"url":url}})
+                )
+                .is_ok()
+            );
+        }
+        for (kind, url, field) in [
+            ("unknown", "", "externalNotify.kind"),
+            ("ntfy", "http://example.com/topic", "externalNotify.url"),
+            ("webhook", "not a url", "externalNotify.url"),
+        ] {
+            assert_eq!(
+                apply_patch(
+                    &defaults,
+                    &json!({"externalNotify":{"kind":kind,"url":url}})
+                )
+                .unwrap_err()
+                .field,
+                field
+            );
+        }
+    }
+
+    #[test]
+    fn five_minute_idle_disables_compaction_without_losing_other_preferences() {
+        let s = apply_patch(
+            &Settings::default(),
+            &json!({"sessions":{"ownedIdleMinutes":5}}),
+        )
+        .unwrap();
+        assert_eq!(s.sessions.owned_idle_minutes, 5);
+        assert!(!s.sessions.auto_compact);
+        assert!(apply_patch(&s, &json!({"sessions":{"autoCompact":true}})).is_err());
+        let restored = from_stored(
+            &json!({"sessions":{"ownedIdleMinutes":5,"autoCompact":true,"compactIdleMinutes":10,"processProbe":false}}),
+        );
+        assert_eq!(restored.sessions.owned_idle_minutes, 5);
+        assert!(!restored.sessions.auto_compact);
+        assert!(!restored.sessions.process_probe);
     }
 
     #[test]
@@ -1260,6 +1384,29 @@ mod tests {
             .collect();
         let err = apply_patch(&base, &json!({ "layout": { "panes": five } })).unwrap_err();
         assert_eq!(err.field, "layout.panes");
+    }
+
+    #[test]
+    fn independent_session_meta_patches_keep_other_sessions_and_fields() {
+        let first = apply_patch(&Settings::default(), &json!({"sessionMeta":{"claude:a":{"title":"A","pinned":true},"codex:b":{"title":"B"}}})).unwrap();
+        let next = apply_patch(
+            &first,
+            &json!({"sessionMeta":{"claude:a":{"unread":true},"codex:c":{"title":"C"}}}),
+        )
+        .unwrap();
+        assert_eq!(
+            next.to_value()["sessionMeta"],
+            json!({"claude:a":{"title":"A","pinned":true,"unread":true},"codex:b":{"title":"B"},"codex:c":{"title":"C"}})
+        );
+        let next = apply_patch(
+            &next,
+            &json!({"sessionMeta":{"claude:a":{"title":null},"codex:b":null}}),
+        )
+        .unwrap();
+        assert_eq!(
+            next.to_value()["sessionMeta"],
+            json!({"claude:a":{"pinned":true,"unread":true},"codex:c":{"title":"C"}})
+        );
     }
 
     #[test]

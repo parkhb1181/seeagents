@@ -11,6 +11,36 @@ pub struct Store {
     load_error: Option<String>,
 }
 
+/// Only the fields supplied in a notifications PATCH are changed.
+#[derive(serde::Deserialize)]
+pub struct NotificationPatch {
+    enabled: Option<bool>,
+    banked_expiry_24h: Option<bool>,
+    renewal_d3: Option<bool>,
+    codex_reset_signal: Option<bool>,
+    session_recovery: Option<bool>,
+}
+
+impl NotificationPatch {
+    fn apply(self, settings: &mut NotificationSettings) {
+        if let Some(value) = self.enabled {
+            settings.enabled = value;
+        }
+        if let Some(value) = self.banked_expiry_24h {
+            settings.banked_expiry_24h = value;
+        }
+        if let Some(value) = self.renewal_d3 {
+            settings.renewal_d3 = value;
+        }
+        if let Some(value) = self.codex_reset_signal {
+            settings.codex_reset_signal = value;
+        }
+        if let Some(value) = self.session_recovery {
+            settings.session_recovery = value;
+        }
+    }
+}
+
 /// Why a settings update was not applied.
 #[derive(Debug)]
 pub enum SettingsUpdateError {
@@ -113,6 +143,8 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         options.mode(0o600);
     }
     let written = options.open(&tmp).and_then(|mut f| {
+        #[cfg(windows)]
+        crate::security::restrict_windows_acl(&tmp, false)?;
         f.write_all(bytes)?;
         f.sync_all()
     });
@@ -126,6 +158,8 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// `create_dir_all`, then owner-only (0700) on Unix. A failure to restrict is an error.
 pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
+    #[cfg(windows)]
+    crate::security::restrict_windows_acl(dir, true)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -163,7 +197,14 @@ impl Store {
     }
 
     fn open(path: PathBuf) -> Self {
-        let (data, load_error) = match read_store(&path) {
+        let read = || {
+            #[cfg(windows)]
+            if path.exists() {
+                crate::security::restrict_windows_acl(&path, false)?;
+            }
+            read_store(&path)
+        };
+        let (data, load_error) = match read() {
             Ok(data) => (data, None),
             Err(error) => {
                 tracing::error!(%error, "cannot safely load account store; writes are disabled");
@@ -283,11 +324,12 @@ impl Store {
 
     pub async fn update_notifications(
         &self,
-        settings: NotificationSettings,
+        patch: NotificationPatch,
     ) -> Result<NotificationSettings, String> {
         let guard = self.data.clone().write_owned().await;
         let mut staged = guard.clone();
-        staged.notifications = settings.clone();
+        patch.apply(&mut staged.notifications);
+        let settings = staged.notifications.clone();
         self.commit(guard, staged).await?;
         Ok(settings)
     }

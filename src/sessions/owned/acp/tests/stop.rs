@@ -238,3 +238,32 @@ record("reply", recv())
     assert_eq!(fake.record("reply").await["id"], "autonomous-ask");
     fake.close().await;
 }
+
+#[tokio::test]
+async fn message_queued_after_stop_reports_its_own_failure() {
+    let fake = FakeAgy::new(
+        r#"
+first = recv()
+record("started", first["method"])
+assert recv()["method"] == "session/cancel"
+wait_signal("finish")
+result(first["id"], {"stopReason": "cancelled"})
+next_prompt = recv()
+send({"id": next_prompt["id"], "error": {"code": -32603, "message": "next turn failed"}})
+"#,
+    );
+    let id = fake.start("first").await.unwrap();
+    assert_eq!(fake.record("started").await, "session/prompt");
+    assert!(super::super::stop(&id).await);
+    fake.send("after stop").await.unwrap();
+    fake.signal("finish");
+    let k = key(AGY, &id);
+    wait_until(|| {
+        lock(run_tracker())
+            .last_error
+            .get(&k)
+            .is_some_and(|e| e.contains("next turn failed"))
+    })
+    .await;
+    fake.close().await;
+}

@@ -174,6 +174,7 @@ struct Scan {
     offset: u64,
     /// `offset` stopped inside an unfinished record longer than `MAX_RECORD_BYTES`.
     in_long_line: bool,
+    long_line_start: u64,
     request: String,
     request_lines: Vec<String>,
     /// A human typed something (`USER_INPUT` from `USER_EXPLICIT`); child agents never do.
@@ -192,9 +193,33 @@ struct Scan {
     question: Option<String>,
     /// Absolute paths seen in tool arguments: (count, came from a file tool).
     paths: HashMap<String, (usize, bool)>,
-    tail: VecDeque<(u64, Value)>,
+    tail: VecDeque<(u64, Vec<EventLine>)>,
+    logged_limit: Option<LimitInfo>,
     /// Card feed built from `tail` (redacted once per change, not on every poll).
     lines: Vec<EventLine>,
+}
+
+// Huge planner records may have megabytes of tool arguments or text but
+// their usage and tool names can still be counted without storing the body.
+#[derive(serde::Deserialize, serde::Serialize, Default)]
+#[serde(default)]
+struct LargeStep {
+    #[serde(rename = "type")]
+    kind: String,
+    step_index: Option<u64>,
+    source: String,
+    model: String,
+    created_at: String,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    tool_calls: Vec<LargeCall>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Default)]
+#[serde(default)]
+struct LargeCall {
+    name: String,
 }
 
 fn u64_field(record: &Value, key: &str) -> u64 {
@@ -207,7 +232,12 @@ impl Scan {
             .trim()
             .trim_matches(['"', '\'', '`', '(', ')', ';', ','])
             .trim_end_matches('/');
-        if !path.starts_with('/') || path.len() < 2 || path.contains("/.gemini/") {
+        if !Path::new(path).is_absolute()
+            || path.len() < 2
+            || Path::new(path)
+                .components()
+                .any(|c| c.as_os_str() == ".gemini")
+        {
             return;
         }
         if !self.paths.contains_key(path) && self.paths.len() >= MAX_PATHS {
@@ -292,6 +322,15 @@ impl Scan {
                     self.question = None;
                 }
             }
+            "ERROR_MESSAGE" => {
+                self.question = None;
+                self.logged_limit = record["error"].as_str().and_then(|text| {
+                    quota_limit(
+                        text,
+                        parse_timestamp(record["created_at"].as_str().unwrap_or("")),
+                    )
+                });
+            }
             _ => {}
         }
         if matches!(
@@ -302,23 +341,49 @@ impl Scan {
             if self.tail.len() >= TAIL_RECORDS {
                 self.tail.pop_front();
             }
-            self.tail.push_back((offset, record));
+            if kind != "ERROR_MESSAGE" {
+                self.logged_limit = None;
+            }
+            self.tail
+                .push_back((offset, feed(&json_events(&[(offset, record)]), 6)));
         }
+    }
+
+    fn apply_large(
+        &mut self,
+        reader: &mut BufReader<File>,
+        start: u64,
+        end: u64,
+    ) -> std::io::Result<()> {
+        reader.seek(SeekFrom::Start(start))?;
+        if let Ok(record) =
+            serde_json::from_reader::<_, LargeStep>(reader.by_ref().take(end - start))
+            && let Ok(value) = serde_json::to_value(record)
+        {
+            self.apply(start, value);
+        }
+        reader.seek(SeekFrom::Start(end))?;
+        Ok(())
     }
 
     /// Read complete lines up to the length observed at the start of this poll.
     fn advance(&mut self, path: &Path, length: u64) -> std::io::Result<()> {
         let mut file = File::open(path)?;
         file.seek(SeekFrom::Start(self.offset))?;
-        let mut reader = BufReader::with_capacity(256 * 1024, file.take(length - self.offset));
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
         let mut line = Vec::new();
-        while let Some(found) = read_line_capped(&mut reader, &mut line, MAX_RECORD_BYTES)? {
+        while let Some(found) = read_line_capped(
+            &mut reader.by_ref().take(length - self.offset),
+            &mut line,
+            MAX_RECORD_BYTES,
+        )? {
             match found {
                 CappedLine::Complete(n) => {
                     let start = self.offset;
                     self.offset += n as u64;
                     if std::mem::take(&mut self.in_long_line) {
-                        continue; // The end of an oversized record.
+                        self.apply_large(&mut reader, self.long_line_start, self.offset)?;
+                        continue;
                     }
                     if let Ok(record) = serde_json::from_slice::<Value>(&line)
                         && record.is_object()
@@ -327,13 +392,22 @@ impl Scan {
                     }
                 }
                 CappedLine::Oversized(n) => {
+                    let start = if self.in_long_line {
+                        self.long_line_start
+                    } else {
+                        self.offset
+                    };
                     self.offset += n as u64;
                     self.in_long_line = false;
+                    self.apply_large(&mut reader, start, self.offset)?;
                 }
                 CappedLine::Partial { read, over } => {
                     // An unfinished last line is left for the next poll, unless it is
                     // already too long to keep.
                     if over || self.in_long_line {
+                        if !self.in_long_line {
+                            self.long_line_start = self.offset;
+                        }
                         self.offset += read as u64;
                         self.in_long_line = true;
                     }
@@ -360,7 +434,7 @@ impl Scan {
     }
 }
 
-type ScanCache = HashMap<PathBuf, (u64, Option<SystemTime>, Arc<Scan>)>;
+type ScanCache = HashMap<PathBuf, (u64, Option<SystemTime>, Option<(u64, u64)>, Arc<Scan>)>;
 
 fn scan_cache() -> &'static Mutex<ScanCache> {
     static CACHE: OnceLock<Mutex<ScanCache>> = OnceLock::new();
@@ -381,15 +455,25 @@ pub fn clear_cache() {
 fn scan(path: &Path) -> Option<Arc<Scan>> {
     let meta = std::fs::metadata(path).ok()?;
     let signature = (meta.len(), meta.modified().ok());
+    let identity = super::tokens::file_identity(&meta);
     let cached = scan_cache().lock().ok().and_then(|g| g.get(path).cloned());
     let mut state = match cached {
-        Some((len, modified, state)) if (len, modified) == signature => return Some(state),
-        Some((len, _, state)) if len < signature.0 => Scan::clone(&state),
+        Some((len, modified, id, state)) if id == identity && (len, modified) == signature => {
+            return Some(state);
+        }
+        Some((len, _, id, state)) if id == identity && len < signature.0 => Scan::clone(&state),
         _ => Scan::default(),
     };
     state.advance(path, signature.0).ok()?;
-    let records: Vec<(u64, Value)> = state.tail.iter().cloned().collect();
-    state.lines = feed(&json_events(&records), 6);
+    state.lines = state
+        .tail
+        .iter()
+        .rev()
+        .flat_map(|(_, lines)| lines.iter().rev())
+        .take(6)
+        .cloned()
+        .collect();
+    state.lines.reverse();
     let state = Arc::new(state);
     if let Ok(mut guard) = scan_cache().lock() {
         if guard.len() > 1024 {
@@ -397,7 +481,7 @@ fn scan(path: &Path) -> Option<Arc<Scan>> {
         }
         guard.insert(
             path.to_path_buf(),
-            (signature.0, signature.1, Arc::clone(&state)),
+            (signature.0, signature.1, identity, Arc::clone(&state)),
         );
     }
     Some(state)
@@ -670,8 +754,7 @@ pub(super) fn board_sessions(
                 continue;
             }
             let busy = is_busy(child, now, thresholds.stale_seconds);
-            child_running |= busy;
-            if let Some(child_scan) = self::scan(&child.path) {
+            if let Some(child_scan) = self::scan(&child.path).filter(|s| !s.last_kind.is_empty()) {
                 let status = classify(child, &child_scan, busy);
                 child_running |= status.is_live();
                 subagent_counts.add(status);
@@ -682,30 +765,22 @@ pub(super) fn board_sessions(
 
         // A turn SeeAgents itself is running is working however long the command
         // stays silent; without this the card turns "done" and loses its stop button.
-        let owned_turn = crate::sessions::owned::owns(
-            crate::models::ProviderKind::Antigravity,
-            &conversation.id,
-        ) && !crate::sessions::owned::owned_idle(
+        let owned = crate::sessions::owned::owns(
             crate::models::ProviderKind::Antigravity,
             &conversation.id,
         );
+        let owned_turn = owned
+            && !crate::sessions::owned::owned_idle(
+                crate::models::ProviderKind::Antigravity,
+                &conversation.id,
+            );
         let busy = turn_busy(
             is_busy(&conversation, now, thresholds.stale_seconds),
             child_running,
             owned_turn,
         );
         let limit = if !owned_turn && !child_running {
-            let logged = scan.tail.back().and_then(|(_, record)| {
-                (record["type"].as_str() == Some("ERROR_MESSAGE"))
-                    .then(|| record["error"].as_str())
-                    .flatten()
-                    .and_then(|text| {
-                        quota_limit(
-                            text,
-                            parse_timestamp(record["created_at"].as_str().unwrap_or("")),
-                        )
-                    })
-            });
+            let logged = scan.logged_limit.clone();
             logged.or_else(|| {
                 crate::sessions::owned::acp::quota_error(&conversation.id)
                     .and_then(|(text, at)| quota_limit(&text, at))
@@ -715,6 +790,17 @@ pub(super) fn board_sessions(
         };
         let status = if limit.is_some() {
             Status::Failed
+        } else if owned {
+            // Actual owned pending questions are overlaid by apply_owned_asks.
+            if owned_turn || child_running {
+                Status::Running
+            } else if conversation.summary.as_ref().is_some_and(|s| s.killed)
+                || scan.last_kind == "ERROR_MESSAGE"
+            {
+                Status::Failed
+            } else {
+                Status::Done
+            }
         } else {
             classify(&conversation, &scan, busy)
         };
@@ -783,7 +869,9 @@ pub(super) fn board_sessions(
             updated_at: iso(last),
             age_seconds: age as u64,
             elapsed_seconds: seconds_between(end, started.unwrap_or(last)) as u64,
-            tool_calls: scan.tool_calls,
+            tool_calls: subagents.iter().fold(scan.tool_calls, |sum, child| {
+                sum.saturating_add(child.tool_calls)
+            }),
             tokens,
             own_tokens,
             context: crate::sessions::owned::acp::context(&conversation.id),
@@ -1441,11 +1529,8 @@ mod tests {
         assert_eq!(state.requests, ROWS + 1);
         assert_eq!(state.tokens().total, 9 + 2 * ROWS as u64);
         assert_eq!(state.tail.len(), TAIL_RECORDS);
-        assert_eq!(
-            state.tail.front().unwrap().1["step_index"],
-            ROWS - TAIL_RECORDS
-        );
-        assert_eq!(state.tail.back().unwrap().1["step_index"], ROWS - 1);
+        assert!(state.tail.iter().all(|(_, lines)| lines.len() <= 6));
+        assert!(state.tail.front().unwrap().0 < state.tail.back().unwrap().0);
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -1522,13 +1607,57 @@ mod tests {
 
     #[test]
     fn workspace_uris_and_db_times_parse() {
-        assert_eq!(
-            workspace_dir("file:///Users/x/my%20repo").as_deref(),
-            Some("/Users/x/my repo")
-        );
-        assert_eq!(workspace_dir("[\"file:///a/b\"]").as_deref(), Some("/a/b"));
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                workspace_dir("file:///Users/x/my%20repo").as_deref(),
+                Some("/Users/x/my repo")
+            );
+            assert_eq!(workspace_dir("[\"file:///a/b\"]").as_deref(), Some("/a/b"));
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                workspace_dir("file:///C:/Users/x/my%20repo").as_deref(),
+                Some(r"C:\Users\x\my repo")
+            );
+            let mut scan = Scan::default();
+            scan.note_path(r"C:\work\repo\main.rs", true);
+            scan.note_path(r"\\server\share\main.rs", true);
+            assert_eq!(scan.paths.len(), 2);
+        }
         assert_eq!(workspace_dir(""), None);
         assert!(db_time("2026-11-30 23:50:14.166579+00:00").is_some());
         assert!(db_time("0001-01-01 00:00:00+00:00").is_none());
+    }
+    #[test]
+    fn oversized_planner_counts_tokens_and_does_not_keep_body() {
+        let (base, roots) = temp_root("oversized-usage");
+        let row = json!({"type":"PLANNER_RESPONSE","step_index":1,"input_tokens":42,"output_tokens":7,"text":"x".repeat(MAX_RECORD_BYTES+1)});
+        let path = write_transcript(&roots.antigravity[0], "conv-a", &[row], 0);
+        let current = scan(&path).unwrap();
+        assert_eq!(current.tokens().total, 49);
+        assert_eq!(current.requests, 1);
+        assert!(current.lines.iter().all(|line| line.text.len() < 1024));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+    #[test]
+    fn error_clears_unanswered_question() {
+        let mut scan = Scan {
+            question: Some("pending".into()),
+            ..Scan::default()
+        };
+        scan.apply(
+            1,
+            json!({"type":"ERROR_MESSAGE","step_index":1,"error":"synthetic failure"}),
+        );
+        let conv = Conversation {
+            id: "test".into(),
+            path: PathBuf::new(),
+            written: SystemTime::now(),
+            summary: None,
+        };
+        assert!(scan.question.is_none());
+        assert_eq!(classify(&conv, &scan, false), Status::Failed);
     }
 }

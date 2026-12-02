@@ -446,6 +446,7 @@ mod tests {
             failed: false,
             timestamp: String::new(),
             tool: String::new(),
+            tool_use_id: String::new(),
             truncated: false,
         }
     }

@@ -89,6 +89,26 @@ static CODEX_FAILED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(?:exit(?:ed)?(?: with)? (?:code )?|"exit_code"\s*:\s*)[1-9]|^Error\b"#)
         .unwrap()
 });
+fn codex_failed(value: &Value, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match value {
+        Value::String(s) => serde_json::from_str::<Value>(s)
+            .ok()
+            .is_some_and(|v| codex_failed(&v, depth + 1)),
+        Value::Array(values) => values.iter().any(|v| codex_failed(v, depth + 1)),
+        Value::Object(map) => {
+            map.get("exit_code")
+                .is_some_and(|v| v.as_i64().is_some_and(|n| n != 0))
+                || ["metadata", "content", "output", "text"]
+                    .iter()
+                    .any(|k| map.get(*k).is_some_and(|v| codex_failed(v, depth + 1)))
+        }
+        _ => false,
+    }
+}
+
 static PLAIN_FAILED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?im)^(?:error|fatal|failed)\b|exited (?:with (?:code|status) )?[1-9]").unwrap()
 });
@@ -113,6 +133,9 @@ pub struct ChatEvent {
     /// Name of the tool that produced a `command` / `diff` / `tool` event
     /// (`Bash`, `Read`, `Task`, `exec_command`, ...). Empty for messages and results.
     pub tool: String,
+    /// Original tool call identifier (shared by call and result).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tool_use_id: String,
     /// The text was cut at 65,536 characters (it then ends with `…`).
     pub truncated: bool,
 }
@@ -194,6 +217,7 @@ struct Emitter {
     timestamp: String,
     /// Tool whose call is being emitted (empty outside `tool`).
     tool: String,
+    tool_use_id: String,
     out: Vec<ChatEvent>,
 }
 
@@ -239,6 +263,7 @@ impl Emitter {
             } else {
                 String::new()
             },
+            tool_use_id: self.tool_use_id.clone(),
             truncated,
         });
     }
@@ -345,6 +370,7 @@ impl Emitter {
 /// Turn parsed records into redacted conversation events.
 pub fn json_events(items: &[(u64, Value)]) -> Vec<ChatEvent> {
     let mut events: Vec<ChatEvent> = Vec::new();
+    let mut previous_mirror: Option<(&str, String)> = None;
     for (offset, record) in items {
         let mut emit = Emitter {
             offset: *offset,
@@ -355,6 +381,7 @@ pub fn json_events(items: &[(u64, Value)]) -> Vec<ChatEvent> {
                 .unwrap_or("")
                 .to_owned(),
             tool: String::new(),
+            tool_use_id: String::new(),
             out: Vec::new(),
         };
         let record_type = record.get("type").and_then(Value::as_str).unwrap_or("");
@@ -365,6 +392,11 @@ pub fn json_events(items: &[(u64, Value)]) -> Vec<ChatEvent> {
         match (record_type, payload) {
             _ if antigravity => antigravity_record(&mut emit, record_type, record),
             ("response_item", Some(payload)) => {
+                emit.tool_use_id = payload
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
                 match payload.get("type").and_then(Value::as_str).unwrap_or("") {
                     "message" => {
                         let role = match payload.get("role").and_then(Value::as_str) {
@@ -398,7 +430,12 @@ pub fn json_events(items: &[(u64, Value)]) -> Vec<ChatEvent> {
                             Value::String(s) => (s.clone(), result_text(s)),
                             other => (other.to_string(), result_text_value(other)),
                         };
-                        emit.add("result", &text, "", CODEX_FAILED.is_match(&output));
+                        emit.add(
+                            "result",
+                            &text,
+                            "",
+                            codex_failed(&raw, 0) || CODEX_FAILED.is_match(&output),
+                        );
                     }
                     _ => {}
                 }
@@ -427,6 +464,7 @@ pub fn json_events(items: &[(u64, Value)]) -> Vec<ChatEvent> {
                     Some(Value::String(text)) => emit.add(role, text, "", false),
                     Some(Value::Array(blocks)) => {
                         for block in blocks {
+                            emit.tool_use_id.clear();
                             match block.get("type").and_then(Value::as_str) {
                                 Some("text") => {
                                     let text =
@@ -434,12 +472,22 @@ pub fn json_events(items: &[(u64, Value)]) -> Vec<ChatEvent> {
                                     emit.add(role, text, "", false);
                                 }
                                 Some("tool_use") => {
+                                    emit.tool_use_id = block
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned();
                                     let name =
                                         block.get("name").and_then(Value::as_str).unwrap_or("tool");
                                     let empty = Value::Object(Default::default());
                                     emit.tool(name, block.get("input").unwrap_or(&empty));
                                 }
                                 Some("tool_result") => {
+                                    emit.tool_use_id = block
+                                        .get("tool_use_id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_owned();
                                     let text =
                                         block.get("content").map(text_content).unwrap_or_default();
                                     let failed = truthy(block.get("is_error")).is_some();
@@ -454,17 +502,40 @@ pub fn json_events(items: &[(u64, Value)]) -> Vec<ChatEvent> {
             }
             _ => {}
         }
+        let mirror = match (record_type, payload) {
+            ("response_item", Some(p))
+                if matches!(p["role"].as_str(), Some("user" | "assistant")) =>
+            {
+                Some((
+                    record_type,
+                    p.get("content").map(text_content).unwrap_or_default(),
+                ))
+            }
+            ("event_msg", Some(p))
+                if matches!(p["type"].as_str(), Some("user_message" | "agent_message")) =>
+            {
+                Some((
+                    record_type,
+                    p.get("message").map(display).unwrap_or_default(),
+                ))
+            }
+            _ => None,
+        };
+        let duplicate = match (&previous_mirror, &mirror) {
+            (Some((before, raw)), Some((after, next))) => before != after && raw == next,
+            _ => false,
+        };
         for event in emit.out {
-            // Codex can mirror a message in event_msg and response_item.
-            if let Some(previous) = events.last()
-                && matches!(event.kind, "user" | "assistant")
-                && event.kind == previous.kind
-                && event.text == previous.text
+            if duplicate
+                && events.last().is_some_and(|previous| {
+                    previous.kind == event.kind && previous.text == event.text
+                })
             {
                 continue;
             }
             events.push(event);
         }
+        previous_mirror = if duplicate { None } else { mirror };
     }
     events
 }
@@ -629,6 +700,7 @@ pub fn plain_events(data: &[u8], start: u64) -> Vec<ChatEvent> {
             failed,
             timestamp: String::new(),
             tool: String::new(),
+            tool_use_id: String::new(),
             truncated: false,
         });
     }
@@ -1509,5 +1581,31 @@ pub(crate) mod tests {
         assert!(has_older);
         assert!(newest[1].text.contains("최신 답"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_tool_ids_and_repeated_human_messages_survive_conversion() {
+        let rows = vec![
+            json!({"type":"user","message":{"content":"repeat"}}),
+            json!({"type":"user","message":{"content":"repeat"}}),
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"a","name":"Bash","input":{"command":"echo a"}},
+                {"type":"tool_use","id":"b","name":"Bash","input":{"command":"echo b"}}]}}),
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"a","content":"a"},
+                {"type":"tool_result","tool_use_id":"b","content":"b"}]}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":[{"type":"text","text":"{\"exit_code\":7,\"output\":\"failed\"}"}]}}),
+        ];
+        let events = json_events(&records(&jsonl(&rows), 0));
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| e.tool_use_id.as_str())
+                .collect::<Vec<_>>(),
+            ["", "", "a", "b", "a", "b", "c"]
+        );
+        assert!(events.last().unwrap().failed);
+        let serialized = serde_json::to_value(&events[2]).unwrap();
+        assert_eq!(serialized["tool_use_id"], "a");
     }
 }

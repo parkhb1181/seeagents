@@ -208,6 +208,8 @@ pub struct FileStats {
     pub claude_usage: ClaudeUsage,
     pub codex_usage: Option<TokenUsage>,
     pub codex_requests: usize,
+    codex_previous: Option<TokenUsage>,
+    claude_model_window: Option<(String, u64)>,
     pub tool_calls: usize,
     pub first_timestamp: Option<String>,
     tool_ids: HashSet<String>,
@@ -216,6 +218,7 @@ pub struct FileStats {
     /// `consumed` stopped inside an unfinished record longer than
     /// [`MAX_RECORD_BYTES`]: skip to its newline instead of reading it again.
     in_long_line: bool,
+    long_line_start: u64,
 }
 
 impl FileStats {
@@ -284,10 +287,14 @@ impl FileStats {
                         .saturating_add(f("cache_read_input_tokens"));
                     if used > 0 {
                         let model = message.get("model").and_then(Value::as_str).unwrap_or("");
-                        self.context = Some(ContextUse {
-                            used,
-                            window: claude_window(model, used),
-                        });
+                        let mut window = claude_window(model, used);
+                        if let Some((previous_model, previous_window)) = &self.claude_model_window
+                            && previous_model == model
+                        {
+                            window = window.max(*previous_window);
+                        }
+                        self.claude_model_window = Some((model.to_owned(), window));
+                        self.context = Some(ContextUse { used, window });
                     }
                 }
                 let blocks = record
@@ -309,7 +316,24 @@ impl FileStats {
                     if let Some(c) = codex_context_from_record(&record) {
                         self.context = Some(c);
                     }
-                    self.codex_usage = Some(usage);
+                    if self.codex_previous == Some(usage) {
+                        return;
+                    }
+                    let delta = match self.codex_previous {
+                        Some(previous) if usage.total >= previous.total => TokenUsage {
+                            input: usage.input.saturating_sub(previous.input),
+                            output: usage.output.saturating_sub(previous.output),
+                            cache_creation: usage
+                                .cache_creation
+                                .saturating_sub(previous.cache_creation),
+                            cache_read: usage.cache_read.saturating_sub(previous.cache_read),
+                            total: usage.total.saturating_sub(previous.total),
+                            ..usage
+                        },
+                        _ => usage,
+                    };
+                    self.codex_previous = Some(usage);
+                    self.codex_usage = Some(self.codex_usage.unwrap_or_default().plus(delta));
                     self.codex_requests += 1;
                     return;
                 }
@@ -337,6 +361,67 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.len() >= needle.len() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+// The display parser deliberately caps huge lines. Usage only needs small
+// metadata fields; Serde skips unknown fields without materializing their contents.
+#[derive(serde::Deserialize, serde::Serialize, Default)]
+#[serde(default)]
+struct UsageRecord {
+    #[serde(rename = "type")]
+    kind: String,
+    subtype: String,
+    timestamp: Option<String>,
+    #[serde(rename = "requestId")]
+    request_id: String,
+    #[serde(rename = "isSidechain")]
+    sidechain: bool,
+    message: Option<UsageMessage>,
+    payload: Option<UsagePayload>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Default)]
+#[serde(default)]
+struct UsageMessage {
+    id: String,
+    model: String,
+    usage: Option<Value>,
+    content: Vec<UsageBlock>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Default)]
+#[serde(default)]
+struct UsageBlock {
+    #[serde(rename = "type")]
+    kind: String,
+    id: String,
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Default)]
+#[serde(default)]
+struct UsagePayload {
+    #[serde(rename = "type")]
+    kind: String,
+    timestamp: Option<String>,
+    info: Option<Value>,
+}
+
+fn scan_oversized(
+    stats: &mut FileStats,
+    kind: LogKind,
+    reader: &mut BufReader<File>,
+    start: u64,
+    end: u64,
+) -> std::io::Result<()> {
+    reader.seek(SeekFrom::Start(start))?;
+    let record = serde_json::from_reader::<_, UsageRecord>(reader.by_ref().take(end - start));
+    if let Ok(record) = record
+        && let Ok(line) = serde_json::to_vec(&record)
+    {
+        stats.add_line(kind, &line);
+    }
+    reader.seek(SeekFrom::Start(end))?;
+    Ok(())
+}
+
 /// Scan from `stats.consumed` through the last complete line in the snapshot.
 fn scan_into(
     stats: &mut FileStats,
@@ -349,24 +434,41 @@ fn scan_into(
     }
     file.seek(SeekFrom::Start(stats.consumed))?;
     // A writer can append faster than the scanner. Leave those bytes for the next poll.
-    let mut reader = BufReader::with_capacity(256 * 1024, file.take(size - stats.consumed));
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut line = Vec::new();
-    while let Some(found) = read_line_capped(&mut reader, &mut line, MAX_RECORD_BYTES)? {
+    while let Some(found) = read_line_capped(
+        &mut reader.by_ref().take(size - stats.consumed),
+        &mut line,
+        MAX_RECORD_BYTES,
+    )? {
         match found {
             CappedLine::Complete(read) => {
                 stats.consumed += read as u64;
-                if !std::mem::take(&mut stats.in_long_line) {
+                if std::mem::take(&mut stats.in_long_line) {
+                    let (start, end) = (stats.long_line_start, stats.consumed);
+                    scan_oversized(stats, kind, &mut reader, start, end)?;
+                } else {
                     stats.add_line(kind, &line);
                 }
             }
             CappedLine::Oversized(read) => {
+                let start = if stats.in_long_line {
+                    stats.long_line_start
+                } else {
+                    stats.consumed
+                };
                 stats.consumed += read as u64;
                 stats.in_long_line = false;
+                let end = stats.consumed;
+                scan_oversized(stats, kind, &mut reader, start, end)?;
             }
             CappedLine::Partial { read, over } => {
                 // An unfinished record is read again next poll, unless it is
                 // already too long to keep: then its bytes are passed for good.
                 if over || stats.in_long_line {
+                    if !stats.in_long_line {
+                        stats.long_line_start = stats.consumed;
+                    }
                     stats.consumed += read as u64;
                     stats.in_long_line = true;
                 }
@@ -776,13 +878,13 @@ mod tests {
         assert_eq!((first.tool_calls, first.consumed), (1, size));
         assert!(first.in_long_line);
 
-        // It keeps growing: only the new bytes are read, the record is never counted.
+        // It keeps growing: only the new bytes are scanned until completion; then metadata is counted once.
         writer.write_all(&[b'x'; 1024]).unwrap();
         writer.write_all(b"\"}}\n").unwrap();
         writeln!(writer, "{call}").unwrap();
         for _ in 0..2 {
             let next = scan_file_cached(kind, &path);
-            assert_eq!(next.tool_calls, 2);
+            assert_eq!(next.tool_calls, 3);
             assert_eq!(next.consumed, writer.metadata().unwrap().len());
             assert!(!next.in_long_line);
         }
@@ -968,5 +1070,53 @@ mod tests {
                 window: 258400
             })
         );
+    }
+
+    #[test]
+    fn cumulative_reset_and_duplicate_are_counted_once() {
+        let mut state = FileStats::default();
+        for total in [100, 100, 20] {
+            let row = json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":total,"total_tokens":total}}}});
+            state.add_line(LogKind::Codex, row.to_string().as_bytes());
+        }
+        let usage = state.usage(LogKind::Codex);
+        assert_eq!((usage.requests, usage.input, usage.total), (2, 120, 120));
+    }
+
+    #[test]
+    fn claude_inferred_window_survives_compaction_for_same_model() {
+        let mut state = FileStats::default();
+        for (id, used) in [("a", 250_000), ("b", 130_000)] {
+            let mut row = assistant(
+                id,
+                "r",
+                usage(used, 0, 0, 0),
+                json!({"type":"text","text":"x"}),
+            );
+            row["message"]["model"] = json!("claude-test");
+            state.add_line(LogKind::Claude, row.to_string().as_bytes());
+            assert_eq!(state.context.unwrap().window, 1_000_000);
+            state.add_line(
+                LogKind::Claude,
+                br#"{"type":"system","subtype":"compact_boundary"}"#,
+            );
+            assert_eq!(state.context, None);
+        }
+    }
+
+    #[test]
+    fn oversized_claude_record_preserves_usage_after_large_content() {
+        let path =
+            std::env::temp_dir().join(format!("seeagents-use-large-{}", uuid::Uuid::new_v4()));
+        let row = assistant(
+            "a",
+            "r",
+            usage(75, 25, 0, 0),
+            json!({"type":"text","text":"x".repeat(MAX_RECORD_BYTES + 1)}),
+        );
+        std::fs::write(&path, format!("{row}\n")).unwrap();
+        let stats = scan_file(LogKind::Claude, &path).unwrap();
+        assert_eq!(stats.usage(LogKind::Claude).total, 100);
+        std::fs::remove_file(path).unwrap();
     }
 }

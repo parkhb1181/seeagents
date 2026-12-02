@@ -105,6 +105,7 @@ pub struct TailState {
     pub pending_tool_call: bool,
     /// The last meaningful record is an error reported by the agent runtime.
     pub ended_with_error: bool,
+    pub aborted: bool,
     /// One of the outstanding calls is a kind that can show a permission prompt.
     pub pending_gated: bool,
     /// One of the outstanding calls is a question to the user.
@@ -256,12 +257,12 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
     let mut final_response = false;
     let mut ended_with_error = false;
     let mut limit: Option<Option<chrono::DateTime<chrono::Utc>>> = None;
-    let now = chrono::Utc::now();
+    let mut aborted = false;
     let mut outstanding: Vec<Outstanding> = Vec::new();
     // Codex `approval_policy: never` means a pending call can not be waiting for approval.
     let mut approvals_off = false;
     // Codex approval request (`exec_approval_request`, ...) not answered yet: (tool, hint).
-    let mut approval: Option<(String, String)> = None;
+    let mut approvals: Vec<(String, String, String)> = Vec::new();
 
     fn settle(outstanding: &mut Vec<Outstanding>, id: &str) {
         outstanding.retain(|call| call.id != id);
@@ -281,7 +282,7 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
                     final_response = true;
                     ended_with_error = false;
                     outstanding.clear();
-                    approval = None;
+                    approvals.clear();
                 }
                 "agent_message" => {
                     final_response = str_of(payload, "phase") != "commentary"
@@ -292,17 +293,30 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
                             .is_empty();
                     ended_with_error = false;
                 }
-                "task_started" | "user_message" => {
+                "task_started" | "turn_started" => {
+                    aborted = false;
                     final_response = false;
                     ended_with_error = false;
                     outstanding.clear();
-                    approval = None;
+                    approvals.clear();
+                }
+                "user_message" => {
+                    aborted = false;
+                    final_response = false;
+                    ended_with_error = false;
+                    // A steer can arrive while previously issued calls still await approval.
+                    if !approvals.iter().any(|(id, _, _)| !id.is_empty()) {
+                        outstanding.clear();
+                        approvals.clear();
+                    }
                 }
                 "agent_reasoning" => final_response = false,
                 "turn_aborted" => {
+                    aborted = true;
+                    ended_with_error = false;
                     final_response = false;
                     outstanding.clear();
-                    approval = None;
+                    approvals.clear();
                 }
                 "error" | "stream_error" => {
                     final_response = false;
@@ -311,7 +325,12 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
                         .get("message")
                         .map(text_or_display)
                         .unwrap_or_default();
-                    limit = super::limits::limit_reset(&text, now);
+                    let at = str_of(record, "timestamp")
+                        .parse()
+                        .unwrap_or_else(|_| chrono::Utc::now());
+                    limit = super::limits::limit_reset(&text, at);
+                    approvals.clear();
+                    outstanding.clear();
                 }
                 // Event names from the Codex protocol. They were NOT present in the local
                 // rollouts inspected while writing this (Codex persists few event_msg kinds),
@@ -327,11 +346,15 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
                         "apply_patch_approval_request" => "apply_patch",
                         other => other,
                     };
-                    approval = Some((tool.to_owned(), call_hint(Some(payload))));
+                    let id = str_of(payload, "call_id");
+                    approvals.retain(|(key, _, _)| key != id);
+                    approvals.push((id.to_owned(), tool.to_owned(), call_hint(Some(payload))));
                 }
                 // The request was granted and the tool started.
                 "exec_command_begin" | "patch_apply_begin" | "exec_command_end"
-                | "patch_apply_end" => approval = None,
+                | "patch_apply_end" => {
+                    approvals.retain(|(id, _, _)| id != str_of(payload, "call_id"))
+                }
                 _ => {}
             },
             ("response_item", Some(payload)) => {
@@ -351,8 +374,11 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
                     }
                     final_response = false;
                     ended_with_error = false;
-                    outstanding.clear();
-                    approval = None;
+                    aborted = false;
+                    if !approvals.iter().any(|(id, _, _)| !id.is_empty()) {
+                        outstanding.clear();
+                        approvals.clear();
+                    }
                 } else if matches!(
                     kind,
                     "function_call"
@@ -363,10 +389,10 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
                 ) {
                     final_response = false;
                     ended_with_error = false;
-                    if kind.ends_with("_output") {
-                        approval = None;
-                    }
                     let call_id = str_of(payload, "call_id");
+                    if kind.ends_with("_output") {
+                        approvals.retain(|(id, _, _)| id != call_id);
+                    }
                     if !call_id.is_empty() {
                         if kind.ends_with("_output") {
                             settle(&mut outstanding, call_id);
@@ -447,7 +473,12 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
                             .get("content")
                             .map(text_or_display)
                             .unwrap_or_default();
-                        limit = super::limits::limit_reset(&text, now);
+                        let at = str_of(record, "timestamp")
+                            .parse()
+                            .unwrap_or_else(|_| chrono::Utc::now());
+                        limit = super::limits::limit_reset(&text, at);
+                        approvals.clear();
+                        outstanding.clear();
                         continue;
                     }
                     ended_with_error = false;
@@ -465,12 +496,16 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
         }
     }
 
+    if !approvals.is_empty() {
+        final_response = false;
+    }
     // A limit only matters while the turn is still stopped by that error.
     let limit = limit.filter(|_| ended_with_error);
     if final_response {
         return TailState {
             final_response,
             ended_with_error,
+            aborted,
             limit,
             ..TailState::default()
         };
@@ -480,8 +515,8 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
     let focus = [CallGate::Question, CallGate::Permission, CallGate::Open]
         .iter()
         .find_map(|gate| outstanding.iter().find(|call| call.gate == *gate));
-    let (pending_tool, pending_hint) = match (&approval, focus) {
-        (Some((tool, hint)), _) => (tool.clone(), hint.clone()),
+    let (pending_tool, pending_hint) = match (approvals.first(), focus) {
+        (Some((_, tool, hint)), _) => (tool.clone(), hint.clone()),
         (None, Some(call)) => (call.tool.clone(), call.hint.clone()),
         (None, None) => (String::new(), String::new()),
     };
@@ -495,7 +530,8 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
         pending_question: outstanding
             .iter()
             .any(|call| call.gate == CallGate::Question),
-        approval_requested: approval.is_some(),
+        approval_requested: !approvals.is_empty(),
+        aborted,
         researching: outstanding.iter().any(|call| is_research_tool(&call.tool)),
         pending_tool,
         pending_hint,
@@ -596,7 +632,11 @@ impl<'a> Probe<'a> {
 ///    shell command looks the same from the log alone.
 pub fn needs_input(probe: &Probe) -> Option<NeedsSource> {
     let tail = probe.tail;
-    if tail.final_response || probe.writer == Writer::Absent {
+    if tail.final_response
+        || tail.aborted
+        || tail.ended_with_error
+        || probe.writer == Writer::Absent
+    {
         return None;
     }
     let quiet = probe.age_seconds;
@@ -641,6 +681,9 @@ pub fn needs_input(probe: &Probe) -> Option<NeedsSource> {
 /// even when the process is still alive.
 pub fn classify(probe: &Probe) -> Status {
     let (age_seconds, writer, tail) = (probe.age_seconds, probe.writer, probe.tail);
+    if tail.aborted {
+        return Status::Stopped;
+    }
     if needs_input(probe).is_some() {
         return Status::Needs;
     }
@@ -1375,5 +1418,46 @@ mod tests {
             json!({"type":"user","message":{"role":"user","content":"next question"}}),
         ));
         assert!(!tail_state(&more).final_response);
+    }
+
+    #[test]
+    fn approval_survives_parallel_output_and_steer_until_matching_call() {
+        let request = |id| json!({"type":"event_msg","payload":{"type":"exec_approval_request","call_id":id}});
+        let output = |id| json!({"type":"response_item","payload":{"type":"function_call_output","call_id":id,"output":"ok"}});
+        let steer =
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"keep going"}});
+        let mut rows = items(vec![request("a"), request("b"), output("b"), steer]);
+        let tail = tail_state(&rows);
+        assert!(tail.approval_requested);
+        assert_eq!(classify_native(30.0, Writer::Unknown, &tail), Status::Needs);
+        rows.push((4, output("a")));
+        assert!(!tail_state(&rows).approval_requested);
+    }
+
+    #[test]
+    fn aborted_turn_is_stopped_until_new_turn_and_relative_limit_uses_record_time() {
+        let abort = json!({"type":"event_msg","payload":{"type":"turn_aborted"}});
+        let mut rows = items(vec![abort]);
+        assert_eq!(
+            classify_native(0.0, Writer::Alive, &tail_state(&rows)),
+            Status::Stopped
+        );
+        rows.push((
+            1,
+            json!({"type":"event_msg","payload":{"type":"task_started"}}),
+        ));
+        assert_eq!(
+            classify_native(0.0, Writer::Alive, &tail_state(&rows)),
+            Status::Running
+        );
+        let error = json!({"type":"event_msg","timestamp":"2026-01-02T10:00:00Z","payload":{"type":"error","message":"You've hit your usage limit. Try again in 2 hours."}});
+        assert_eq!(
+            tail_state(&items(vec![error]))
+                .limit
+                .unwrap()
+                .unwrap()
+                .to_rfc3339(),
+            "2026-01-02T12:00:00+00:00"
+        );
     }
 }

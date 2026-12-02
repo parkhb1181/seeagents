@@ -213,7 +213,13 @@ pub fn attribute_writers(sessions: &[SessionProbe], snapshot: &ProcessSnapshot) 
 
     // 3. Absence only counts when the snapshot can prove it.
     for (i, session) in sessions.iter().enumerate() {
-        if !attributed[i] && !snapshot.reliable(session.kind) {
+        if !attributed[i]
+            && (!snapshot.reliable(session.kind)
+                || snapshot
+                    .processes
+                    .iter()
+                    .any(|p| p.kind == session.kind && p.multi_session_host))
+        {
             writers[i] = Writer::Unknown;
         }
     }
@@ -287,7 +293,18 @@ fn read_claude_registry(dir: &Path, live: &HashMap<u32, u64>) -> HashMap<String,
         let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        if let Some(parsed) = parse_claude_session_pid(&doc, live) {
+        if let Some(mut parsed) = parse_claude_session_pid(&doc, live) {
+            // A registry left by a previous PID owner predates the current process.
+            if let (Some(start), Ok(modified)) = (
+                live.get(&parsed.pid),
+                entry.metadata().and_then(|m| m.modified()),
+            ) && modified
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .is_some_and(|time| time.as_secs().saturating_add(1) < *start)
+            {
+                parsed.alive = false;
+            }
             // Prefer a live entry if a session id appears twice.
             let replace = map
                 .get(&parsed.session_id)
@@ -319,7 +336,6 @@ fn probe() -> ProcessSnapshot {
     let (mut claude_ok, mut codex_ok) = (table_readable, table_readable);
 
     for (pid, process) in system.processes() {
-        live.insert(pid.as_u32(), process.start_time());
         let name = process.name().to_string_lossy();
         let cmd: Vec<String> = process
             .cmd()
@@ -329,6 +345,9 @@ fn probe() -> ProcessSnapshot {
         let Some(kind) = agent_kind_of(&name, &cmd) else {
             continue;
         };
+        if kind == LogKind::Claude {
+            live.insert(pid.as_u32(), process.start_time());
+        }
         let exe = process
             .exe()
             .map(|p| p.to_string_lossy().into_owned())
@@ -640,7 +659,7 @@ mod tests {
             cwd: "/work/proj",
             modified: 2,
         }];
-        assert_eq!(attribute_writers(&sessions, &snapshot), [Writer::Absent]);
+        assert_eq!(attribute_writers(&sessions, &snapshot), [Writer::Unknown]);
     }
 
     #[test]

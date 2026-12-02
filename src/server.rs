@@ -459,6 +459,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     } else {
         owned::registry::mark_reconciled();
     }
+    crate::profiles::init(&state.data_dir);
     let background = if opts.background_tasks {
         spawn_background(&state)
     } else {
@@ -537,6 +538,9 @@ fn spawn_background(state: &Arc<AppState>) -> Vec<JoinHandle<()>> {
 
     // Notices (needs you / failed / done / prompts) for phones and ntfy / webhooks.
     crate::notices::ensure_watcher();
+
+    // Account profiles live in this data dir; limited sessions may go on elsewhere.
+    tasks.push(crate::handoff::spawn_watcher(Arc::clone(&state.store)));
 
     // Owned sessions idle past `sessions.ownedIdleMinutes` are let go, once a minute.
     tasks.push(tokio::spawn(async {
@@ -768,6 +772,9 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/sessions/trash", post(post_trash_session))
         .route("/sessions/shell", post(post_session_shell))
         .route("/sessions/new", post(post_start_new_session))
+        .route("/sessions/handoff", post(post_session_handoff))
+        .route("/profiles", get(get_profiles))
+        .route("/profiles/{id}", post(post_profile))
         .route("/pick-folder", post(post_pick_folder))
         .route("/setup/status", get(get_setup_status))
         .route("/setup/open-settings", post(post_open_settings))
@@ -2378,8 +2385,18 @@ async fn post_pick_folder() -> axum::response::Response {
 }
 
 async fn post_start_new_session(
+    State(state): State<Arc<AppState>>,
     Json(req): Json<sessions::StartNewSessionReq>,
 ) -> impl IntoResponse {
+    if let Err(e) =
+        crate::handoff::check_account(&state.store, req.provider, req.account.as_deref()).await
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response();
+    }
     match sessions::start_new_session(req).await {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => (
@@ -2387,6 +2404,40 @@ async fn post_start_new_session(
             Json(serde_json::json!({ "error": e })),
         )
             .into_response(),
+    }
+}
+
+fn bad_request(e: String) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": e })),
+    )
+        .into_response()
+}
+
+/// `POST /api/sessions/handoff`: continue a session stopped at a limit on another
+/// account (`handoff`).
+async fn post_session_handoff(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<crate::handoff::HandoffReq>,
+) -> axum::response::Response {
+    match crate::handoff::handoff(&state.store, req).await {
+        Ok(r) => Json(r).into_response(),
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn get_profiles(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(crate::handoff::profile_views(&state.store).await)
+}
+
+async fn post_profile(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    match crate::handoff::create_profile(&state.store, &id).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad_request(e),
     }
 }
 

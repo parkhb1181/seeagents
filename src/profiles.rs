@@ -1,0 +1,382 @@
+//! Separate CLI homes: users sign in directly with the provider's own CLI.
+//! Account/profile metadata and session bindings are kept in the private data dir;
+//! no credentials, settings or history are copied from the user's default home.
+use crate::models::{AccountRecord, ProviderKind};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+pub const CLAUDE_ENV: &str = "CLAUDE_CONFIG_DIR";
+static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+static LOCK: Mutex<()> = Mutex::new(());
+
+pub fn init(data_dir: &Path) {
+    let _ = DATA_DIR.set(data_dir.to_path_buf());
+}
+#[cfg(test)]
+fn root() -> PathBuf {
+    std::env::temp_dir().join(format!("seeagents-test-profiles-{}", std::process::id()))
+}
+#[cfg(not(test))]
+fn root() -> PathBuf {
+    DATA_DIR
+        .get()
+        .cloned()
+        .unwrap_or_else(crate::store::default_data_dir)
+        .join("profiles")
+}
+pub fn supported(provider: ProviderKind) -> bool {
+    provider == ProviderKind::Claude
+}
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Index {
+    profiles: BTreeMap<String, String>, // account id -> expected login email
+    sessions: BTreeMap<String, Bound>,  // session id -> original login
+    handoffs: BTreeMap<String, Continuation>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Bound {
+    account: String,
+    email: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Continuation {
+    pub next: String,
+    pub account: String,
+    pub source_email: Option<String>,
+    pub cwd: String,
+}
+pub fn continuations() -> Result<BTreeMap<String, Continuation>, String> {
+    index(|i| Ok((i.handoffs.clone(), false)))
+}
+pub fn record_continuation(source: &str, continuation: Continuation) -> Result<(), String> {
+    index(|i| {
+        i.handoffs.insert(source.to_owned(), continuation);
+        Ok(((), true))
+    })
+}
+fn load(dir: &Path) -> Result<Index, String> {
+    match crate::store::read_optional(&dir.join("index.json")).map_err(|e| e.to_string())? {
+        Some(raw) => serde_json::from_slice(&raw).map_err(|e| e.to_string()),
+        None => Ok(Index::default()),
+    }
+}
+fn index<R>(f: impl FnOnce(&mut Index) -> Result<(R, bool), String>) -> Result<R, String> {
+    let _guard = LOCK.lock().map_err(|e| e.to_string())?;
+    let dir = root();
+    let mut i = load(&dir)?;
+    let (out, changed) = f(&mut i)?;
+    if changed {
+        let bytes = serde_json::to_vec(&i).map_err(|e| e.to_string())?;
+        crate::store::write_private(&dir.join("index.json"), &bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+pub fn folder_name(id: &str) -> String {
+    // Provider account ids normally are already safe path components.
+    if !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && !cfg!(windows)
+    {
+        return id.to_owned();
+    }
+    let safe: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(40)
+        .collect();
+    let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
+    format!("{safe}-{}", &hash[..16])
+}
+fn profile_dir(id: &str) -> PathBuf {
+    root().join(folder_name(id))
+}
+/// Scan isolated transcripts as well as the default CLI's transcripts.
+pub fn homes() -> Vec<PathBuf> {
+    index(|i| Ok((i.profiles.keys().map(|id| profile_dir(id)).collect(), false)))
+        .unwrap_or_default()
+}
+pub fn project_roots() -> Vec<PathBuf> {
+    homes()
+        .into_iter()
+        .map(|dir| dir.join("projects"))
+        .collect()
+}
+fn claude_login_email(dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(dir.join(".claude.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    v.pointer("/oauthAccount/emailAddress")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+pub fn default_claude_email() -> Option<String> {
+    if let Some(dir) = std::env::var_os(CLAUDE_ENV) {
+        return claude_login_email(Path::new(&dir));
+    }
+    let home = dirs::home_dir()?;
+    claude_login_email(&home.join(".claude")).or_else(|| claude_login_email(&home))
+}
+fn has_claude_login(dir: &Path) -> bool {
+    if dir.join(".credentials.json").is_file() {
+        return true;
+    }
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        let hash = format!("{:x}", Sha256::digest(dir.as_os_str().as_encoded_bytes()));
+        std::process::Command::new("/usr/bin/security")
+            .args([
+                "find-generic-password",
+                "-s",
+                &format!("Claude Code-credentials-{}", &hash[..8]),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(any(not(target_os = "macos"), test))]
+    false
+}
+fn command(dir: &Path, args: &str) -> String {
+    let d = dir.display().to_string();
+    if cfg!(windows) {
+        format!(
+            "$env:{CLAUDE_ENV}='{}'; claude {args}",
+            d.replace('\'', "''")
+        )
+    } else {
+        format!("{CLAUDE_ENV}='{}' claude {args}", d.replace('\'', r"'\''"))
+    }
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct ProfileView {
+    pub account_id: String,
+    pub provider: ProviderKind,
+    pub state: &'static str,
+    pub dir: Option<String>,
+    pub login_command: Option<String>,
+    pub logout_command: Option<String>,
+    pub login_email: Option<String>,
+}
+fn state(dir: &Path, expected: Option<&str>) -> &'static str {
+    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_dir()) {
+        return "needs_login";
+    }
+    match (claude_login_email(dir), expected) {
+        (Some(email), Some(expected)) if has_claude_login(dir) => {
+            if email.eq_ignore_ascii_case(expected.trim()) {
+                "ready"
+            } else {
+                "mismatch"
+            }
+        }
+        _ => "needs_login",
+    }
+}
+fn view(account: &AccountRecord, exists: bool) -> ProfileView {
+    let mut v = ProfileView {
+        account_id: account.id.clone(),
+        provider: account.provider,
+        state: if supported(account.provider)
+            && account
+                .email
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty())
+        {
+            "none"
+        } else {
+            "unsupported"
+        },
+        dir: None,
+        login_command: None,
+        logout_command: None,
+        login_email: None,
+    };
+    if v.state == "unsupported" || !exists {
+        return v;
+    }
+    let dir = profile_dir(&account.id);
+    v.state = state(&dir, account.email.as_deref());
+    v.login_email = claude_login_email(&dir);
+    v.dir = Some(dir.display().to_string());
+    v.login_command = Some(command(&dir, "auth login"));
+    v.logout_command = Some(command(&dir, "auth logout"));
+    v
+}
+pub fn views(
+    accounts: &[AccountRecord],
+    registered: &BTreeMap<String, String>,
+) -> Vec<ProfileView> {
+    let ids = index(|i| Ok((i.profiles.clone(), false))).unwrap_or_default();
+    accounts
+        .iter()
+        .map(|a| {
+            let linked = registered
+                .get(&a.id)
+                .is_some_and(|folder| *folder == folder_name(&a.id));
+            let mut v = view(a, linked && ids.contains_key(&a.id));
+            if v.state == "ready"
+                && !ids.get(&a.id).is_some_and(|expected| {
+                    v.login_email
+                        .as_deref()
+                        .is_some_and(|email| email.eq_ignore_ascii_case(expected.trim()))
+                })
+            {
+                v.state = "mismatch";
+            }
+            v
+        })
+        .collect()
+}
+pub fn ready_ids(accounts: &[AccountRecord], registered: &BTreeMap<String, String>) -> Vec<String> {
+    views(accounts, registered)
+        .into_iter()
+        .filter(|v| v.state == "ready")
+        .map(|v| v.account_id)
+        .collect()
+}
+pub fn create(account: &AccountRecord) -> Result<ProfileView, String> {
+    if !supported(account.provider) {
+        return Err("Unsupported provider".into());
+    }
+    let email = account
+        .email
+        .as_deref()
+        .filter(|e| !e.trim().is_empty())
+        .ok_or("An account email is required to verify the profile login")?;
+    let dir = profile_dir(&account.id);
+    index(|i| {
+        if std::fs::symlink_metadata(&dir).is_ok_and(|m| !m.file_type().is_dir()) {
+            return Err("Account profile path is not a directory".into());
+        }
+        crate::store::create_private_dir(&dir).map_err(|e| e.to_string())?;
+        i.profiles.insert(account.id.clone(), email.to_owned());
+        Ok(((), true))
+    })?;
+    Ok(view(account, true))
+}
+pub fn ready_dir(
+    account: &AccountRecord,
+    registered: &BTreeMap<String, String>,
+) -> Result<PathBuf, String> {
+    if !account.enabled || !supported(account.provider) {
+        return Err("Account is not available".into());
+    }
+    let v = views(std::slice::from_ref(account), registered)
+        .pop()
+        .ok_or("Unknown profile")?;
+    if v.state != "ready" {
+        return Err("Sign in to this account's profile in Accounts first".into());
+    }
+    Ok(profile_dir(&account.id))
+}
+pub fn bind(provider: ProviderKind, session: &str, account: &str) -> Result<(), String> {
+    if !supported(provider) {
+        return Err("Unsupported provider".into());
+    }
+    index(|i| {
+        let email = i.profiles.get(account).cloned().ok_or("Unknown profile")?;
+        i.sessions.insert(
+            session.to_owned(),
+            Bound {
+                account: account.to_owned(),
+                email,
+            },
+        );
+        Ok(((), true))
+    })
+}
+pub fn unbind(provider: ProviderKind, session: &str) {
+    if supported(provider) {
+        let _ = index(|i| Ok(((), i.sessions.remove(session).is_some())));
+    }
+}
+pub fn inherit(provider: ProviderKind, parent: &str, child: &str) -> Result<(), String> {
+    if !supported(provider) {
+        return Ok(());
+    }
+    index(|i| {
+        let Some(binding) = i.sessions.get(parent).cloned() else {
+            return Ok(((), false));
+        };
+        i.sessions.insert(child.to_owned(), binding);
+        Ok(((), true))
+    })
+}
+fn binding(provider: ProviderKind, session: &str) -> Result<Option<Bound>, String> {
+    if !supported(provider) {
+        return Ok(None);
+    }
+    index(|i| Ok((i.sessions.get(session).cloned(), false)))
+}
+pub fn account_of(provider: ProviderKind, session: &str) -> Result<Option<String>, String> {
+    Ok(binding(provider, session)?.map(|b| b.account))
+}
+pub fn session_email(provider: ProviderKind, session: &str) -> Result<Option<String>, String> {
+    Ok(binding(provider, session)?.map(|b| b.email))
+}
+pub fn launch_env(
+    provider: ProviderKind,
+    session: Option<&str>,
+) -> Result<Option<(&'static str, PathBuf)>, String> {
+    let Some(session) = session else {
+        return Ok(None);
+    };
+    let Some(bound) = binding(provider, session)? else {
+        return Ok(None);
+    };
+    let dir = profile_dir(&bound.account);
+    if state(&dir, Some(&bound.email)) != "ready" {
+        return Err("Sign in to the original account profile before resuming".into());
+    }
+    Ok(Some((CLAUDE_ENV, dir)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn folder_names_are_safe_and_distinct() {
+        assert!(!folder_name("../a/b").contains('/'));
+        assert_ne!(folder_name("a b"), folder_name("a-b"));
+    }
+    #[test]
+    fn login_requires_matching_email_and_credentials() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(state(&dir, Some("a@b.c")), "needs_login");
+        std::fs::write(
+            dir.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"a@b.c"}}"#,
+        )
+        .unwrap();
+        assert_eq!(state(&dir, Some("a@b.c")), "needs_login");
+        std::fs::write(dir.join(".credentials.json"), "{}").unwrap();
+        assert_eq!(state(&dir, Some("A@B.C")), "ready");
+        assert_eq!(state(&dir, Some("x@y.z")), "mismatch");
+        assert_eq!(state(&dir, None), "needs_login");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn command_quotes_folder() {
+        let c = command(Path::new("/a b/it's"), "auth login");
+        if !cfg!(windows) {
+            assert_eq!(c, r"CLAUDE_CONFIG_DIR='/a b/it'\''s' claude auth login");
+        }
+    }
+}

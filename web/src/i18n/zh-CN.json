@@ -860,5 +860,31 @@
         "bypass": "批准所有工具请求 (--dangerously-skip-permissions)"
       }
     }
+  },
+  "profile": {
+    "title": "CLI 账号配置",
+    "explain": "为此账号创建独立的 CLI 主目录。请自行登录，默认登录保持不变。",
+    "create": "设置配置",
+    "loginHint": "在终端运行此命令，并登录此账号。",
+    "mismatch": "已登录 {email}。请使用正确的账号重新登录。",
+    "copy": "复制命令",
+    "check": "检查登录",
+    "readyHint": "新会话可以使用 {name}。",
+    "manage": "登录管理",
+    "account": "账号",
+    "topPick": "推荐",
+    "defaultLogin": "默认 CLI 登录",
+    "unsupported": "此提供商暂不支持独立配置。",
+    "emailRequired": "验证 CLI 登录需要账号邮箱。",
+    "continue": "使用其他账号继续",
+    "noReady": "没有其他已准备好配置且剩余额度充足的推荐账号。",
+    "auto": "自动使用其他账号继续",
+    "autoDesc": "受管理的 Claude 会话达到额度上限时，使用下一个已准备好的 Claude 账号开启新会话，并附上隐去敏感信息的对话摘要。",
+    "state": {
+      "none": "未设置",
+      "needs_login": "需要登录",
+      "ready": "已就绪",
+      "mismatch": "账号不匹配"
+    }
   }
 }

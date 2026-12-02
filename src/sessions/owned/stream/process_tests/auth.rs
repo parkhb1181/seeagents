@@ -77,3 +77,56 @@ printf '%s\n' "$next" > next
         assert!(!run_tracker().lock().unwrap().last_error.contains_key(&k));
     }
 }
+
+#[tokio::test]
+async fn profile_home_is_used_on_start_and_resume() {
+    let fake = FakeClaude::new(
+        r#"
+IFS= read -r user
+printf '%s\n' "$CLAUDE_CONFIG_DIR" > profile-home
+printf '%s\n' "$@" > cli-args
+printf '%s\n' '{"type":"result","is_error":false}'
+"#,
+    );
+    let p = ProviderKind::Claude;
+    let account: crate::models::AccountRecord = serde_json::from_value(json!({
+        "id": format!("fake-{}", fake.id), "label": "Fake", "provider": "claude",
+        "source": "manual", "email": "test@example.invalid", "enabled": true
+    }))
+    .unwrap();
+    let view = crate::profiles::create(&account).unwrap();
+    let path = PathBuf::from(view.dir.unwrap());
+    fs::write(
+        path.join(".claude.json"),
+        r#"{"oauthAccount":{"emailAddress":"test@example.invalid"}}"#,
+    )
+    .unwrap();
+    fs::write(path.join(".credentials.json"), "{}").unwrap();
+    crate::profiles::bind(p, &fake.id, &account.id).unwrap();
+
+    fake.start("first").await;
+    fake.wait_exit().await;
+    assert_eq!(
+        fs::read_to_string(fake.dir.join("profile-home"))
+            .unwrap()
+            .trim(),
+        path.to_string_lossy()
+    );
+    fs::remove_file(fake.dir.join("profile-home")).unwrap();
+
+    fake.send("second").await;
+    fake.wait_exit().await;
+    assert_eq!(
+        fs::read_to_string(fake.dir.join("profile-home"))
+            .unwrap()
+            .trim(),
+        path.to_string_lossy()
+    );
+    assert!(
+        fs::read_to_string(fake.dir.join("cli-args"))
+            .unwrap()
+            .contains(&format!("--resume={}", fake.id))
+    );
+    crate::profiles::unbind(p, &fake.id);
+    fs::remove_dir_all(path).unwrap();
+}

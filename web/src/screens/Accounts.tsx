@@ -2,6 +2,7 @@ import { useState, type MouseEvent, type ReactNode } from 'react';
 import { ChevronDown, ChevronLeft, ChevronRight, Clock, Pencil, Plus, Power, Radio, RefreshCw, RotateCcw, Zap } from 'lucide-react';
 import { api } from '../api';
 import { AddAccountDialog, EditAccountDialog } from '../components/AccountDialogs';
+import { ProfileSection } from '../components/AccountProfile';
 import { ProviderMark, Skeleton, StateCard } from '../components/ui';
 import { useT, type TFn, type TKey } from '../i18n';
 import {
@@ -191,6 +192,7 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
             </p>
           )}
           {bankedText && <p>{bankedText}</p>}
+          <ProfileSection account={account} />
         </div>
       )}
     </li>

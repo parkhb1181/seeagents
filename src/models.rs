@@ -369,6 +369,8 @@ pub struct DashboardResponse {
 #[serde(default)]
 pub struct PersistedStore {
     pub accounts: Vec<AccountRecord>,
+    /// Account id to private CLI profile folder name (not credentials).
+    pub account_profiles: std::collections::BTreeMap<String, String>,
     pub promo_events: Vec<PromoEvent>,
     pub notifications: NotificationSettings,
     /// The `Settings` object (see `settings.rs`), kept as raw JSON so a newer or

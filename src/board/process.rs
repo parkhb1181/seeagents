@@ -356,6 +356,19 @@ fn probe() -> ProcessSnapshot {
         snapshot.claude_registry_present = registry.is_dir();
         snapshot.claude_sessions = read_claude_registry(&registry, &live);
     }
+    for home in crate::profiles::homes() {
+        let registry = home.join("sessions");
+        snapshot.claude_registry_present |= registry.is_dir();
+        for (id, entry) in read_claude_registry(&registry, &live) {
+            if snapshot
+                .claude_sessions
+                .get(&id)
+                .is_none_or(|old| !old.alive)
+            {
+                snapshot.claude_sessions.insert(id, entry);
+            }
+        }
+    }
     // A Claude process missing from Claude's own registry and without a readable cwd
     // was already counted above; a registered one is fully explained.
     let registered: Vec<u32> = snapshot.claude_sessions.values().map(|e| e.pid).collect();

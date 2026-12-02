@@ -294,7 +294,9 @@ export const SESSIONS: MockSession[] = [
     subEvents: {},
   },
   {
-    session: session(6, 'claude', 'data-pipeline', 'Script to drop duplicate rows', 'stopped', {
+    session: session(6, 'claude', 'data-pipeline', 'Script to drop duplicate rows', 'failed', {
+      limit: { reset_at: iso(2 * HOUR) },
+      managed: true,
       doing: '$ python dedupe.py --dry-run',
       elapsed_seconds: 7200,
       tool_calls: 1,
@@ -537,7 +539,7 @@ export function buildAccounts(): PublicAccount[] {
 
 export function buildDashboard(accounts: PublicAccount[], lang: string): DashboardResponse {
   const text = REC_TEXT[lang] ?? REC_TEXT.en;
-  const order = [accounts[0], accounts[3], accounts[1]].filter((a) => a?.enabled);
+  const order = [accounts[0], accounts[3], accounts[1], accounts[2], accounts[4]].filter((a) => a?.enabled);
   const recommendations: BurnRecommendation[] = order.map((a, i) => ({
     rank: i + 1,
     account_id: a.id,
@@ -550,7 +552,7 @@ export function buildDashboard(accounts: PublicAccount[], lang: string): Dashboa
     task_tags: [],
     score: 90 - i * 20,
     urgency: i === 0 ? 'high' : 'medium',
-    headline: text[i],
+    headline: text[i] ?? '',
     action_tip: '',
     reasons: [],
     session_remaining: a.windows.length > 1 ? a.windows[0].remaining_percent : null,

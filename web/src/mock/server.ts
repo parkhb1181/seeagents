@@ -2,10 +2,11 @@
 import { ApiError } from '../api';
 import { deepMerge } from '../lib/poll';
 import type { LiveSnapshot } from '../lib/live';
-import type { ChatEvent, DeepPartial, OAuthSessionView, PairingOffer, ProviderKind, PublicAccount, RemoteStatus, Settings } from '../types';
+import type { AccountProfile, ChatEvent, DeepPartial, OAuthSessionView, PairingOffer, ProviderKind, PublicAccount, RemoteStatus, Settings } from '../types';
 import {
   DEFAULT_SETTINGS,
   META,
+  SESSIONS,
   buildAccounts,
   buildBoard,
   buildDashboard,
@@ -21,6 +22,17 @@ const DOWN = params.get('down') === '1';
 
 let settings: Settings = DEFAULT_SETTINGS;
 let accounts: PublicAccount[] = EMPTY ? [] : buildAccounts();
+const profileStates = new Map<string, AccountProfile['state']>();
+const firstClaude = accounts.find((a) => a.provider === 'claude');
+if (firstClaude) profileStates.set(firstClaude.id, 'ready');
+function mockProfile(a: PublicAccount): AccountProfile {
+  const state = a.provider === 'claude' && a.email ? profileStates.get(a.id) ?? 'none' : 'unsupported';
+  const dir = state === 'none' || state === 'unsupported' ? null : `/demo/profiles/${a.id}`;
+  return { account_id: a.id, provider: a.provider, state, dir,
+    login_command: dir ? `CLAUDE_CONFIG_DIR='${dir}' claude auth login` : null,
+    logout_command: dir ? `CLAUDE_CONFIG_DIR='${dir}' claude auth logout` : null,
+    login_email: state === 'ready' ? a.email : null };
+}
 const oauth = new Map<string, { view: OAuthSessionView; polls: number }>();
 
 // Phone access: an in-memory stand-in with one fake phone after the first QR.
@@ -107,6 +119,13 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
   const dashboard = () => buildDashboard(accounts, lang);
   const data = (body ?? {}) as Record<string, unknown>;
 
+  if (seg[0] === 'profiles') {
+    if (method === 'GET') return accounts.map(mockProfile);
+    const a = accounts.find((a) => a.id === seg[1]);
+    if (!a || a.provider !== 'claude' || !a.email) throw notFound();
+    profileStates.set(a.id, 'needs_login');
+    return mockProfile(a);
+  }
   if (seg[0] === 'models') {
     return {
       claude: { models: [{ id: 'fable', label: 'Fable', efforts: [], fast: [] }, { id: 'opus', label: 'Opus', efforts: [], fast: [] }, { id: 'sonnet', label: 'Sonnet', efforts: [], fast: [] }], efforts: ['low', 'medium', 'high', 'xhigh', 'max'], fast: [{ id: 'fast', name: 'Fast', description: 'Faster output' }], default_model: null, default_effort: null },
@@ -287,6 +306,20 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
       return { ok: true, mode: running ? 'native_cli_queued' : 'native_cli', target: 'mock', auto_sent: true, hint: null };
     }
     if (seg[1] === 'stop') return { ok: true, stopped: true };
+    if (seg[1] === 'handoff') {
+      const source = findSession(String(data.provider), String(data.session_id));
+      const account = accounts.find((a) => a.enabled && a.provider === data.provider && profileStates.get(a.id) === 'ready');
+      if (!source?.session.limit || !account) throw new ApiError(400, 'no_ready_account');
+      const id = `mock-handoff-${Date.now()}`;
+      SESSIONS.push({
+        ...source,
+        session: { ...source.session, id, title: 'Continue: ' + source.session.title, status: 'running', writer: 'alive', limit: undefined, managed: true, subagents: [] },
+        ageSeconds: 0,
+        base: [{ offset: 0, index: 0, kind: 'user', text: 'Continue the previous work (demo).', file: '', failed: false, timestamp: new Date().toISOString() }],
+        subEvents: {},
+      });
+      return { ok: true, session_id: id, account_id: account.id, account_label: account.label, cwd: source.session.cwd };
+    }
     if (seg[1] === 'new') return { ok: true, provider: data.provider, cwd: data.cwd ?? '/demo/projects', hint: null };
     const m = findSession(seg[1], seg[2]);
     if (!m) throw notFound();

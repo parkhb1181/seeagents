@@ -183,6 +183,8 @@ export interface Settings {
     autoCompact?: boolean;
     compactIdleMinutes?: number;
     compactMinTokens?: number;
+    /** Continue a limited session on the next ready account by itself. */
+    autoContinueOtherAccount?: boolean;
     restoreLayout: boolean;
   };
   layout: LayoutState;

@@ -414,7 +414,7 @@ async fn start(s: Schedule) {
             Ok(()) => tracing::info!(schedule = %s.id, "scheduled continue sent"),
             Err(e) => {
                 tracing::warn!(schedule = %s.id, error = %e, "scheduled continue failed");
-                record_error(&s.id, e);
+                let _ = tokio::task::spawn_blocking(move || record_error(&s.id, e)).await;
             }
         }
         return;
@@ -435,16 +435,21 @@ async fn start(s: Schedule) {
         Ok(_) => tracing::info!(schedule = %s.id, "scheduled session started"),
         Err(e) => {
             tracing::warn!(schedule = %s.id, error = %e, "scheduled session failed");
-            record_error(&s.id, e);
+            let _ = tokio::task::spawn_blocking(move || record_error(&s.id, e)).await;
         }
     }
 }
 
 /// Start `id` now, whatever its timing.
 pub async fn run_now(id: &str) -> Result<ScheduleView, String> {
-    let s = claim(id, Utc::now(), false)?;
+    let id = id.to_owned();
+    let s = tokio::task::spawn_blocking(move || claim(&id, Utc::now(), false))
+        .await
+        .map_err(|e| e.to_string())??;
     start(s.clone()).await;
-    Ok(list()
+    Ok(tokio::task::spawn_blocking(list)
+        .await
+        .unwrap_or_default()
         .into_iter()
         .find(|v| v.schedule.id == s.id)
         .unwrap_or_else(|| view(&s)))
@@ -465,15 +470,25 @@ fn due(list: &[Schedule], now: DateTime<Utc>) -> Vec<String> {
 /// Start every due schedule (called by the ticker).
 pub async fn tick() {
     let now = Utc::now();
-    let ids = store()
-        .get()
-        .and_then(|s| s.list.lock().ok().map(|l| due(&l, now)))
-        .unwrap_or_default();
-    for id in ids {
-        if let Ok(s) = claim(&id, Utc::now(), true) {
-            start(s).await;
-        }
-    }
+    let ids = tokio::task::spawn_blocking(move || {
+        store()
+            .get()
+            .and_then(|s| s.list.lock().ok().map(|l| due(&l, now)))
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default();
+    use futures_util::{StreamExt, stream};
+    // Claim immediately before each launch, with a bounded number of independent
+    // starts. A slow agent startup no longer holds every other due schedule up.
+    stream::iter(ids)
+        .for_each_concurrent(4, |id| async move {
+            let claimed = tokio::task::spawn_blocking(move || claim(&id, Utc::now(), true)).await;
+            if let Ok(Ok(s)) = claimed {
+                start(s).await;
+            }
+        })
+        .await;
 }
 
 #[cfg(test)]

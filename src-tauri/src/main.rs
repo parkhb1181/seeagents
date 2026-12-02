@@ -370,18 +370,25 @@ fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
 #[cfg(windows)]
 fn attach_parent_console() {
     use std::ffi::c_void;
-    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STREAMS: [u32; 3] = [-10i32 as u32, -11i32 as u32, -12i32 as u32];
     const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetStdHandle(which: u32) -> *mut c_void;
+        fn SetStdHandle(which: u32, handle: *mut c_void) -> i32;
         fn AttachConsole(process: u32) -> i32;
     }
-    // SAFETY: plain Win32 calls with constant arguments; no pointers are dereferenced.
+    // SAFETY: plain Win32 calls; existing redirected handles are preserved.
     unsafe {
-        let out = GetStdHandle(STD_OUTPUT_HANDLE);
-        if out.is_null() || out as isize == -1 {
-            AttachConsole(ATTACH_PARENT_PROCESS);
+        let valid = |handle: *mut c_void| !handle.is_null() && handle as isize != -1;
+        let before = STREAMS.map(|stream| GetStdHandle(stream));
+        if before.iter().any(|&handle| !valid(handle)) && AttachConsole(ATTACH_PARENT_PROCESS) != 0
+        {
+            for (stream, handle) in STREAMS.into_iter().zip(before) {
+                if valid(handle) {
+                    SetStdHandle(stream, handle);
+                }
+            }
         }
     }
 }

@@ -489,6 +489,10 @@ impl Remote {
     pub fn new(data_dir: &std::path::Path) -> Arc<Self> {
         let file = data_dir.join(FILE_NAME);
         let load = || -> std::io::Result<Saved> {
+            #[cfg(windows)]
+            if file.exists() {
+                crate::security::restrict_windows_acl(&file, false)?;
+            }
             let mut saved = match std::fs::read(&file) {
                 Ok(bytes) => serde_json::from_slice::<Saved>(&bytes)?,
                 Err(e)
@@ -575,30 +579,7 @@ impl Remote {
     /// Write the private replacement before atomically publishing it.
     fn write_file(file: &std::path::Path, saved: &Saved) -> std::io::Result<()> {
         let bytes = serde_json::to_vec_pretty(saved)?;
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = file.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            // Created 0600 from the first byte: it holds device keys.
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut f = options.open(&tmp)?;
-        let result = (|| {
-            use std::io::Write;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            drop(f);
-            std::fs::rename(&tmp, file)
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        result
+        crate::store::write_private(file, &bytes)
     }
 
     /// Called once the local API router exists. Resume configured phone access.
@@ -1081,26 +1062,39 @@ impl Remote {
 
     /// Decrypt, check and run one phone request; returns the sealed response.
     pub async fn handle_rpc(
-        &self,
+        self: &Arc<Self>,
         device: &str,
         env: &Envelope,
         via: Via,
     ) -> Result<Envelope, StatusCode> {
-        let key = self
-            .device_key_on(device, via)
-            .ok_or(StatusCode::UNAUTHORIZED)?;
-        let req: RpcRequest = pc::open_json(&key, env).ok_or(StatusCode::UNAUTHORIZED)?;
-        let now = Utc::now().timestamp_millis();
-        if now.abs_diff(req.ts) > CLOCK_SKEW_MS as u64 || req.rid.is_empty() || req.rid.len() > 64 {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-        let allowed = phone_may_call(&req.method, &req.path);
-        self.claim_rid(
-            device,
-            &req.rid,
-            (allowed && req.method != "GET").then_some(req.ts),
-        )?;
-        self.touch(device);
+        let remote = Arc::clone(self);
+        let device_id = device.to_owned();
+        let env = env.clone();
+        // Replay checks are committed before dispatch, but filesystem sync must
+        // not occupy a Tokio worker. Reuse the same atomic replay reservation.
+        let (key, req, allowed) = tokio::task::spawn_blocking(move || {
+            let key = remote
+                .device_key_on(&device_id, via)
+                .ok_or(StatusCode::UNAUTHORIZED)?;
+            let req: RpcRequest = pc::open_json(&key, &env).ok_or(StatusCode::UNAUTHORIZED)?;
+            let now = Utc::now().timestamp_millis();
+            if now.abs_diff(req.ts) > CLOCK_SKEW_MS as u64
+                || req.rid.is_empty()
+                || req.rid.len() > 64
+            {
+                return Err(StatusCode::UNAUTHORIZED);
+            }
+            let allowed = phone_may_call(&req.method, &req.path);
+            remote.claim_rid(
+                &device_id,
+                &req.rid,
+                (allowed && req.method != "GET").then_some(req.ts),
+            )?;
+            remote.touch(&device_id);
+            Ok((key, req, allowed))
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
         let (status, body) = if allowed {
             self.dispatch_phone(device, &req.method, &req.path, req.body)
                 .await
@@ -1594,7 +1588,12 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
             r
         });
         let connected = match request {
-            Ok(r) => tokio_tungstenite::connect_async(r).await.ok(),
+            Ok(r) => {
+                tokio::time::timeout(Duration::from_secs(15), tokio_tungstenite::connect_async(r))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            }
             Err(_) => None,
         };
         let Some((ws, _)) = connected else {
@@ -1613,35 +1612,29 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
         // and event streams for those), now and whenever the list changes.
         let mut announced: Option<Vec<Value>> = None;
         let mut check_devices = tokio::time::interval(Duration::from_secs(3));
+        let mut rpc = futures_util::stream::FuturesUnordered::new();
+        // Do not allow an unresponsive peer or a slow local API request to
+        // starve event delivery and heartbeats indefinitely.
         loop {
-            tokio::select! {
+            let reply = tokio::select! {
                 frame = rx.next() => {
                     let Some(Ok(frame)) = frame else { break };
                     let Message::Text(text) = frame else { continue };
                     let Ok(msg) = serde_json::from_str::<Value>(&text) else { continue };
                     let Some(me) = remote.upgrade() else { return };
-                    let reply = relay_frame(&me, &msg, &url).await;
-                    drop(me);
-                    // A frame may answer with several (a pairing sends `devices` first).
-                    let frames = match reply {
-                        Some(Value::Array(list)) => list,
-                        Some(one) => vec![one],
-                        None => Vec::new(),
-                    };
-                    let mut broken = false;
-                    for frame in frames {
-                        if frame.get("type").and_then(Value::as_str) == Some("devices") {
-                            announced = frame.get("devices").and_then(|d| serde_json::from_value(d.clone()).ok());
+                    if msg["type"] == "rpc" {
+                        if rpc.len() >= 16 {
+                            Some(json!({"type": "rpc_reply", "rid": msg["rid"], "status": 429}))
+                        } else {
+                            let url = url.clone();
+                            rpc.push(async move { relay_frame(&me, &msg, &url).await });
+                            continue;
                         }
-                        if tx.send(Message::Text(frame.to_string().into())).await.is_err() {
-                            broken = true;
-                            break;
-                        }
-                    }
-                    if broken {
-                        break;
+                    } else {
+                        relay_frame(&me, &msg, &url).await
                     }
                 }
+                Some(reply) = rpc.next(), if !rpc.is_empty() => reply,
                 event = events.recv() => {
                     let Ok(event) = event else { continue };
                     let Some(me) = remote.upgrade() else { return };
@@ -1654,7 +1647,7 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
                         }
                         let env = pc::seal_json(&key, &json!({ "ts": Utc::now().timestamp_millis(), "type": event.kind, "data": event.data }));
                         let frame = json!({ "type": "event", "device": device, "env": env });
-                        if tx.send(Message::Text(frame.to_string().into())).await.is_err() { broken = true; break; }
+                        if !matches!(tokio::time::timeout(Duration::from_secs(10), tx.send(Message::Text(frame.to_string().into()))).await, Ok(Ok(()))) { broken = true; break; }
                         if event.push {
                             // What the notification says, sealed for this phone only.
                             let shown: Vec<Value> = event.data["push"]
@@ -1670,13 +1663,15 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
                             }
                             let env = pc::seal_json(&key, &json!({ "type": "push", "notices": shown, "ts": Utc::now().timestamp_millis() }));
                             let push = json!({ "type": "push", "device": device, "env": env });
-                            if tx.send(Message::Text(push.to_string().into())).await.is_err() { broken = true; break; }
+                            if !matches!(tokio::time::timeout(Duration::from_secs(10), tx.send(Message::Text(push.to_string().into()))).await, Ok(Ok(()))) { broken = true; break; }
                         }
                     }
                     if broken { break; }
+                    continue;
                 }
                 _ = ping.tick() => {
-                    if tx.send(Message::Text(json!({ "type": "ping" }).to_string().into())).await.is_err() { break; }
+                    if !matches!(tokio::time::timeout(Duration::from_secs(10), tx.send(Message::Text(json!({ "type": "ping" }).to_string().into()))).await, Ok(Ok(()))) { break; }
+                    continue;
                 }
                 // Fires at once after connecting, then every 3 s.
                 _ = check_devices.tick() => {
@@ -1685,10 +1680,38 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
                     drop(me);
                     if announced.as_ref() != Some(&ids) {
                         let frame = json!({ "type": "devices", "devices": ids });
-                        if tx.send(Message::Text(frame.to_string().into())).await.is_err() { break; }
+                        if !matches!(tokio::time::timeout(Duration::from_secs(10), tx.send(Message::Text(frame.to_string().into()))).await, Ok(Ok(()))) { break; }
                         announced = Some(ids);
                     }
+                    continue;
                 }
+            };
+            let frames = match reply {
+                Some(Value::Array(list)) => list,
+                Some(one) => vec![one],
+                None => Vec::new(),
+            };
+            let mut broken = false;
+            for frame in frames {
+                if frame.get("type").and_then(Value::as_str) == Some("devices") {
+                    announced = frame
+                        .get("devices")
+                        .and_then(|d| serde_json::from_value(d.clone()).ok());
+                }
+                if !matches!(
+                    tokio::time::timeout(
+                        Duration::from_secs(10),
+                        tx.send(Message::Text(frame.to_string().into()))
+                    )
+                    .await,
+                    Ok(Ok(()))
+                ) {
+                    broken = true;
+                    break;
+                }
+            }
+            if broken {
+                break;
             }
         }
         if let Some(me) = remote.upgrade() {

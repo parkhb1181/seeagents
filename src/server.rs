@@ -189,6 +189,8 @@ impl ServerHandle {
         }
         if let Some(tx) = self.shutdown.take() {
             self.remote.shutdown();
+            #[cfg(not(test))]
+            crate::notices::stop_watcher();
             self.oauth.shutdown();
             #[cfg(not(test))] // tests share one process: never end another test's terminal
             crate::terminal::close_all();
@@ -197,17 +199,11 @@ impl ServerHandle {
         }
     }
 
-    /// Stop accepting connections, let in-flight requests finish (up to 5 seconds),
+    /// Stop accepting connections, let in-flight requests finish (up to 1.5 seconds),
     /// stop the background jobs, end the agent processes SeeAgents runs itself (up to
     /// 3 seconds) and remove the port file.
     pub async fn shutdown(mut self) {
         self.stop_background();
-        if tokio::time::timeout(Duration::from_secs(3), owned::stop_all())
-            .await
-            .is_err()
-        {
-            tracing::warn!("owned sessions did not all stop in time");
-        }
         // In-flight requests get a moment; the page's open connections (live
         // streams, keep-alive) are not worth keeping the app from quitting.
         if let Some(mut task) = self.serve_task.take()
@@ -216,6 +212,13 @@ impl ServerHandle {
                 .is_err()
         {
             task.abort();
+            let _ = task.await;
+        }
+        if tokio::time::timeout(Duration::from_secs(3), owned::stop_all())
+            .await
+            .is_err()
+        {
+            tracing::warn!("owned sessions did not all stop in time");
         }
         tracing::info!("server stopped");
     }
@@ -1127,7 +1130,8 @@ fn resolve_web_dist(exe: &std::path::Path) -> Option<PathBuf> {
 }
 
 /// Sync every enabled account of every enabled provider (`providers.*` settings).
-async fn refresh_all_accounts(state: &AppState) {
+async fn refresh_all_accounts(state: &AppState) -> bool {
+    let mut saved = true;
     let snapshot = state.store.snapshot().await;
     let current = settings::current();
     for acc in snapshot.accounts {
@@ -1136,8 +1140,10 @@ async fn refresh_all_accounts(state: &AppState) {
         }
         if let Err(error) = sync_existing_account(state, acc).await {
             tracing::warn!(%error, "could not save quota refresh");
+            saved = false;
         }
     }
+    saved
 }
 
 /// Apply a provider response only to the account version that requested it.
@@ -1408,7 +1414,7 @@ async fn get_cook_order(
         return Json(mcp::quota_json(&dashboard, q.task.as_deref(), is_full)).into_response();
     }
     if is_full {
-        mcp::format_full_status_text(&dashboard, lang).into_response()
+        mcp::format_full_status_text(&dashboard, q.task.as_deref(), lang).into_response()
     } else {
         mcp::format_cook_order_text(&dashboard, q.task.as_deref(), lang).into_response()
     }
@@ -1420,12 +1426,18 @@ async fn post_refresh_all(
 ) -> impl IntoResponse {
     let lang = resolve_lang(q.lang.as_deref());
     let lang = lang.as_str();
-    refresh_all_accounts(&state).await;
+    if !refresh_all_accounts(&state).await {
+        return error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "refresh_failed",
+            "Could not save all refreshed accounts.",
+        );
+    }
     let latest_news = news::fetch_news(&state.http).await;
     *state.news.write().await = latest_news;
     let persisted = state.store.snapshot().await;
     let news_snap = state.news.read().await.clone();
-    Json(advisor::build_dashboard(&persisted, news_snap, lang))
+    Json(advisor::build_dashboard(&persisted, news_snap, lang)).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -1663,13 +1675,15 @@ async fn patch_account(
             if let Some(br) = req.manual_banked_resets {
                 acc.manual_banked_resets = br;
             }
-            if let Some(rem) = req.session_remaining {
-                let r = rem.clamp(0.0, 100.0);
+            if req.session_remaining.is_some() || req.session_resets_at.is_some() {
+                let remaining = req.session_remaining.map(|r| r.clamp(0.0, 100.0));
                 if let Some(w) = acc.windows.iter_mut().find(|w| {
                     w.label.to_lowercase().contains("session") || w.window_seconds == Some(18000)
                 }) {
-                    w.remaining_percent = Some(r);
-                    w.used_percent = Some(100.0 - r);
+                    if let Some(r) = remaining {
+                        w.remaining_percent = Some(r);
+                        w.used_percent = Some(100.0 - r);
+                    }
                     if req.session_resets_at.is_some() {
                         w.resets_at = req.session_resets_at;
                     }
@@ -1677,8 +1691,8 @@ async fn patch_account(
                     acc.windows.push(QuotaWindow {
                         id: "manual-session".into(),
                         label: "Session (5h)".into(),
-                        remaining_percent: Some(r),
-                        used_percent: Some(100.0 - r),
+                        remaining_percent: remaining,
+                        used_percent: remaining.map(|r| 100.0 - r),
                         window_seconds: Some(18000),
                         resets_at: req.session_resets_at,
                         extra_note: None,
@@ -1686,13 +1700,15 @@ async fn patch_account(
                 }
                 acc.last_synced_at = Some(Utc::now());
             }
-            if let Some(rem) = req.weekly_remaining {
-                let r = rem.clamp(0.0, 100.0);
+            if req.weekly_remaining.is_some() || req.weekly_resets_at.is_some() {
+                let remaining = req.weekly_remaining.map(|r| r.clamp(0.0, 100.0));
                 if let Some(w) = acc.windows.iter_mut().find(|w| {
                     w.label.to_lowercase().contains("weekly") || w.window_seconds == Some(604800)
                 }) {
-                    w.remaining_percent = Some(r);
-                    w.used_percent = Some(100.0 - r);
+                    if let Some(r) = remaining {
+                        w.remaining_percent = Some(r);
+                        w.used_percent = Some(100.0 - r);
+                    }
                     if req.weekly_resets_at.is_some() {
                         w.resets_at = req.weekly_resets_at;
                     }
@@ -1700,8 +1716,8 @@ async fn patch_account(
                     acc.windows.push(QuotaWindow {
                         id: "manual-weekly".into(),
                         label: "Weekly (7d)".into(),
-                        remaining_percent: Some(r),
-                        used_percent: Some(100.0 - r),
+                        remaining_percent: remaining,
+                        used_percent: remaining.map(|r| 100.0 - r),
                         window_seconds: Some(604800),
                         resets_at: req.weekly_resets_at,
                         extra_note: None,
@@ -1831,7 +1847,7 @@ async fn delete_promo(
 
 async fn patch_notifications(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<NotificationSettings>,
+    Json(req): Json<crate::store::NotificationPatch>,
 ) -> impl IntoResponse {
     match state.store.update_notifications(req).await {
         Ok(saved) => (StatusCode::OK, Json(saved)).into_response(),
@@ -2123,7 +2139,10 @@ struct OpenFileReq {
 
 /// Open (or show in Finder) a file the artifacts / plugins lists returned.
 async fn post_open_file(Json(req): Json<OpenFileReq>) -> axum::response::Response {
-    match crate::library::open_listed(&req.path, req.reveal) {
+    match tokio::task::spawn_blocking(move || crate::library::open_listed(&req.path, req.reveal))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -2217,7 +2236,10 @@ async fn post_open_url(Json(req): Json<OpenUrlReq>) -> axum::response::Response 
         )
             .into_response();
     };
-    match platform::open_url(u.as_str()) {
+    match tokio::task::spawn_blocking(move || platform::open_url(u.as_str()))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -2246,24 +2268,42 @@ fn schedule_result<T: serde::Serialize>(
 }
 
 async fn get_schedules() -> impl IntoResponse {
-    Json(crate::schedules::list())
+    Json(
+        tokio::task::spawn_blocking(crate::schedules::list)
+            .await
+            .unwrap_or_default(),
+    )
 }
 
 async fn post_schedule(
     Json(input): Json<crate::schedules::ScheduleInput>,
 ) -> axum::response::Response {
-    schedule_result(crate::schedules::create(input))
+    schedule_result(
+        tokio::task::spawn_blocking(move || crate::schedules::create(input))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string())),
+    )
 }
 
 async fn put_schedule(
     Path(id): Path<String>,
     Json(input): Json<crate::schedules::ScheduleInput>,
 ) -> axum::response::Response {
-    schedule_result(crate::schedules::update(&id, input))
+    schedule_result(
+        tokio::task::spawn_blocking(move || crate::schedules::update(&id, input))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string())),
+    )
 }
 
 async fn delete_schedule(Path(id): Path<String>) -> axum::response::Response {
-    schedule_result(crate::schedules::delete(&id).map(|()| serde_json::json!({ "ok": true })))
+    schedule_result(
+        tokio::task::spawn_blocking(move || {
+            crate::schedules::delete(&id).map(|()| serde_json::json!({ "ok": true }))
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string())),
+    )
 }
 
 #[derive(Deserialize)]
@@ -2275,7 +2315,11 @@ async fn post_schedule_enabled(
     Path(id): Path<String>,
     Json(req): Json<EnabledReq>,
 ) -> axum::response::Response {
-    schedule_result(crate::schedules::set_enabled(&id, req.enabled))
+    schedule_result(
+        tokio::task::spawn_blocking(move || crate::schedules::set_enabled(&id, req.enabled))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string())),
+    )
 }
 
 async fn post_schedule_run(Path(id): Path<String>) -> axum::response::Response {
@@ -2518,10 +2562,21 @@ async fn post_pick_folder() -> axum::response::Response {
     }
 }
 
+#[derive(Deserialize)]
+struct NewSessionRequest {
+    #[serde(flatten)]
+    session: sessions::StartNewSessionReq,
+    auto_send: Option<bool>,
+}
+
 async fn post_start_new_session(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<sessions::StartNewSessionReq>,
+    Json(req): Json<NewSessionRequest>,
 ) -> impl IntoResponse {
+    if req.auto_send == Some(false) {
+        return bad_request("Automatic submission is disabled for this request.".into());
+    }
+    let req = req.session;
     if let Err(e) =
         crate::handoff::check_account(&state.store, req.provider, req.account.as_deref()).await
     {
@@ -3141,7 +3196,7 @@ async fn delete_terminal(Path(id): Path<String>) -> axum::response::Response {
     if !crate::terminal::valid_id(&id) {
         return error_json(StatusCode::BAD_REQUEST, "bad_id", "invalid terminal id");
     }
-    Json(serde_json::json!({ "closed": crate::terminal::close(&id) })).into_response()
+    Json(serde_json::json!({ "closed": tokio::task::spawn_blocking(move || crate::terminal::close(&id)).await.unwrap_or(false) })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -3363,6 +3418,78 @@ mod tests {
             .default_headers(headers)
             .build()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn partial_notifications_and_reset_only_account_patches() {
+        let (server, dir) = start("partial-patches").await;
+        let url = server.url();
+        let http = authed(&server);
+        let resp = http
+            .patch(format!("{url}/api/notifications"))
+            .header("x-seeagents", "1")
+            .json(&json!({"enabled":false,"renewal_d3":false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let resp = http
+            .patch(format!("{url}/api/notifications"))
+            .header("x-seeagents", "1")
+            .json(&json!({"banked_expiry_24h":false}))
+            .send()
+            .await
+            .unwrap();
+        let body = json_of(resp).await;
+        for key in ["enabled", "renewal_d3", "banked_expiry_24h"] {
+            assert_eq!(body[key], false);
+        }
+        assert_eq!(body["session_recovery"], true);
+
+        let created = http
+            .post(format!("{url}/api/accounts"))
+            .header("x-seeagents", "1")
+            .json(&json!({"provider":"codex","label":"fixture","session_remaining":75}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), 201);
+        let id = json_of(created).await["id"].as_str().unwrap().to_owned();
+        let reset = "2030-01-02T03:04:05Z";
+        let resp = http
+            .patch(format!("{url}/api/accounts/{id}"))
+            .header("x-seeagents", "1")
+            .json(&json!({"session_resets_at":reset,"weekly_resets_at":reset}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let saved = Store::load_from(&dir).snapshot().await;
+        let account = saved.accounts.iter().find(|a| a.id == id).unwrap();
+        let at = DateTime::parse_from_rfc3339(reset)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(account.windows[0].remaining_percent, Some(75.0));
+        assert_eq!(account.windows[0].resets_at, Some(at));
+        assert_eq!(account.windows[1].remaining_percent, None);
+        assert_eq!(account.windows[1].resets_at, Some(at));
+        // No process is looked up or launched when auto_send is disabled.
+        let resp = http
+            .post(format!("{url}/api/sessions/new"))
+            .header("x-seeagents", "1")
+            .json(&json!({"provider":"codex","prompt":"fixture","auto_send":false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        assert!(
+            json_of(resp).await["error"]
+                .as_str()
+                .unwrap()
+                .contains("disabled")
+        );
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

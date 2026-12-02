@@ -9,7 +9,12 @@
 //! `estimate` (a model newer than the table, priced like its closest listed relative)
 //! or `custom` (the user's `prices` setting, which always wins).
 
-use crate::board::{Roots, history::all_files, tokens::LogKind};
+use crate::board::{
+    Roots,
+    history::{all_files, light},
+    subagents::subagent_files,
+    tokens::LogKind,
+};
 use chrono::{DateTime, Local, Utc};
 use serde::Serialize;
 use serde_json::Value;
@@ -18,6 +23,7 @@ use std::{
     fs::File,
     io::BufReader,
     path::Path,
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -251,10 +257,10 @@ fn add(acc: &mut HashMap<Key, [u64; 4]>, key: Key, t: [u64; 4]) {
     }
 }
 
-fn scan(src: Src, path: &Path, modified: SystemTime, acc: &mut HashMap<Key, [u64; 4]>) {
+fn scan(src: Src, path: &Path, modified: SystemTime, usage: &mut FileUsage) {
     let kind = match src {
         Src::Log(kind) => kind,
-        Src::Antigravity => return scan_agy(path, modified, acc),
+        Src::Antigravity => return scan_agy(path, modified, &mut usage.rows),
     };
     let Ok(file) = File::open(path) else { return };
     let mut cwd = String::new();
@@ -343,7 +349,7 @@ fn scan(src: Src, path: &Path, modified: SystemTime, acc: &mut HashMap<Key, [u64
                 last = now;
                 if delta.iter().any(|d| *d > 0) {
                     add(
-                        acc,
+                        &mut usage.rows,
                         (
                             local_day(ts, modified),
                             "codex",
@@ -357,9 +363,10 @@ fn scan(src: Src, path: &Path, modified: SystemTime, acc: &mut HashMap<Key, [u64
         }
     }
     let project = cwd;
-    for (day, model, t) in responses.into_values() {
-        add(acc, (day, "claude", model, project.clone()), t);
-    }
+    usage.responses = responses
+        .into_iter()
+        .map(|(id, (day, model, tokens))| (id, ((day, "claude", model, project.clone()), tokens)))
+        .collect();
 }
 
 /// Antigravity: every `PLANNER_RESPONSE` is one request with its own token counts.
@@ -417,11 +424,16 @@ fn agy_files(
     crate::board::antigravity::transcripts_since(roots, cutoff)
 }
 
-type FileUsage = Vec<(Key, [u64; 4])>;
-type UsageCache = std::sync::Mutex<HashMap<std::path::PathBuf, (u64, SystemTime, FileUsage)>>;
+type ResponseId = (String, String);
+#[derive(Default)]
+struct FileUsage {
+    responses: HashMap<ResponseId, (Key, [u64; 4])>,
+    rows: HashMap<Key, [u64; 4]>,
+}
+type UsageCache = std::sync::Mutex<HashMap<std::path::PathBuf, (u64, SystemTime, Arc<FileUsage>)>>;
 
 /// One file's usage, cached by (size, mtime): only changed transcripts are read again.
-fn scan_cached(kind: Src, path: &Path, modified: SystemTime) -> FileUsage {
+fn scan_cached(kind: Src, path: &Path, modified: SystemTime) -> Arc<FileUsage> {
     use std::sync::OnceLock;
     static CACHE: OnceLock<UsageCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
@@ -433,9 +445,9 @@ fn scan_cached(kind: Src, path: &Path, modified: SystemTime) -> FileUsage {
     {
         return rows.clone();
     }
-    let mut acc = HashMap::new();
-    scan(kind, path, modified, &mut acc);
-    let rows: FileUsage = acc.into_iter().collect();
+    let mut usage = FileUsage::default();
+    scan(kind, path, modified, &mut usage);
+    let rows = Arc::new(usage);
     if let Ok(mut c) = cache.lock() {
         if c.len() > 20_000 {
             c.clear();
@@ -461,24 +473,60 @@ fn report_priced(
     let first_day_label = first_day.to_string();
     let last_day_label = today.to_string();
     let mut acc: HashMap<Key, [u64; 4]> = HashMap::new();
-    let logs = all_files(roots)
+    let mut logs = all_files(roots);
+    let mut children = Vec::new();
+    for (_, path, _) in logs.iter().filter(|(kind, _, _)| *kind == LogKind::Claude) {
+        children.extend(
+            subagent_files(path)
+                .into_iter()
+                .map(|(_, path, modified)| (LogKind::Claude, path, modified)),
+        );
+    }
+    logs.extend(children);
+    logs.sort_by_key(|(_, _, modified)| std::cmp::Reverse(*modified));
+    let mut codex_sessions = HashSet::new();
+    let mut responses = HashMap::new();
+    let in_range = |key: &Key| key.0 >= first_day_label && key.0 <= last_day_label;
+    for (kind, path, modified) in logs
         .into_iter()
         .take_while(|(_, _, modified)| DateTime::<Local>::from(*modified).date_naive() >= first_day)
-        .map(|(kind, path, modified)| (Src::Log(kind), path, modified));
-    for (kind, path, modified) in logs {
-        for (key, t) in scan_cached(kind, &path, modified) {
-            if key.0 >= first_day_label && key.0 <= last_day_label {
-                add(&mut acc, key, t);
+    {
+        if kind == LogKind::Codex
+            && let Some(header) = light(roots, kind, &path)
+            && !codex_sessions.insert(header.id)
+        {
+            continue;
+        }
+        let usage = scan_cached(Src::Log(kind), &path, modified);
+        for (id, (key, tokens)) in &usage.responses {
+            // Older records may lack the request ID; keep unrelated projects distinct.
+            let project = id.1.is_empty().then(|| key.3.clone());
+            let (_, maxima) = responses
+                .entry((id.clone(), project))
+                .or_insert_with(|| (key.clone(), [0u64; 4]));
+            for (max, count) in maxima.iter_mut().zip(tokens) {
+                *max = (*max).max(*count);
+            }
+        }
+        for (key, tokens) in &usage.rows {
+            if in_range(key) {
+                add(&mut acc, key.clone(), *tokens);
             }
         }
     }
+    for (key, tokens) in responses.into_values() {
+        if in_range(&key) {
+            add(&mut acc, key, tokens);
+        }
+    }
     for (path, modified, cwd) in agy_files(roots, first_day) {
-        for (mut key, t) in scan_cached(Src::Antigravity, &path, modified) {
-            if key.0 >= first_day_label && key.0 <= last_day_label {
+        for (key, tokens) in &scan_cached(Src::Antigravity, &path, modified).rows {
+            if in_range(key) {
+                let mut key = key.clone();
                 if !cwd.is_empty() {
                     key.3 = cwd.clone();
                 }
-                add(&mut acc, key, t);
+                add(&mut acc, key, *tokens);
             }
         }
     }
@@ -733,8 +781,29 @@ mod tests {
             format!("{meta}\n{ctx}\n{}\n{}\n", tc(1000, 100), tc(1500, 300)),
         )
         .unwrap();
+        let copied = dir.join("extra/-w/s1.jsonl");
+        fs::create_dir_all(copied.parent().unwrap()).unwrap();
+        fs::write(&copied, resp(100, 75).to_string()).unwrap();
+        let parent = claude.with_file_name("quiet.jsonl");
+        fs::write(&parent, "{}").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&parent)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let child = crate::board::subagents::subagents_dir(&parent).join("agent-child.jsonl");
+        fs::create_dir_all(child.parent().unwrap()).unwrap();
+        let mut distinct = resp(7, 2);
+        distinct["message"]["id"] = "child".into();
+        fs::write(&child, format!("{}\n{distinct}", resp(100, 50))).unwrap();
+        let codex_copy = dir.join("codex-copy/session.jsonl");
+        fs::create_dir_all(codex_copy.parent().unwrap()).unwrap();
+        fs::copy(&codex, codex_copy).unwrap();
         let roots = Roots {
             claude_projects: Some(dir.join("claude")),
+            extra_claude_projects: vec![dir.join("extra")],
+            extra_codex_sessions: vec![dir.join("codex-copy")],
             codex_sessions: Some(dir.join("codex")),
             ..Roots::default()
         };
@@ -742,7 +811,7 @@ mod tests {
         let c = rows.iter().find(|r| r.provider == "claude").unwrap();
         assert_eq!(
             (c.input, c.output, c.cache_read, c.project.as_str()),
-            (100, 50, 10, "app")
+            (107, 77, 20, "app")
         );
         assert!(c.cost.is_some());
         let x = rows.iter().find(|r| r.provider == "codex").unwrap();

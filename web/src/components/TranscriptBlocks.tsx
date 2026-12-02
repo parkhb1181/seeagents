@@ -1,0 +1,263 @@
+import { IconButton, InlineError } from './common';
+import { RewindAction } from './RewindDialog';
+import type { RewindTarget } from '../lib/checkpoints';
+import { memo, useMemo, useState, type ReactNode } from 'react';
+import { Bookmark, GitFork, ChevronDown, ChevronRight, ExternalLink, Globe, Monitor, Pencil, RotateCcw } from 'lucide-react';
+import { phoneMode } from '../lib/phone';
+import { api } from '../api';
+import { useT } from '../i18n';
+import { firstLine, sameBlock, type Block, type CommandItem } from '../lib/blocks';
+import { findLinks } from '../lib/links';
+import { dateFormat } from '../lib/format';
+import { useClock } from '../state/app';
+import { CopyButton, RichText } from './ui';
+import { Markdown } from './Markdown';
+
+/** One command in an expanded group: status shape, first line, and the full command and output on demand. */
+function CommandRow({ item }: { item: CommandItem }) {
+  const { t } = useT();
+  const [open, setOpen] = useState(false);
+  const shape = item.result === null ? '…' : item.failed ? '▲' : '✓';
+  const state = item.result === null ? t('tx.cmdRunning') : item.failed ? t('status.failed') : t('tx.cmdOk');
+  return (
+    <li className={item.failed ? 'ev-failed' : undefined}>
+      <div className="tx-cmd-line">
+        <button type="button" className="tx-cmd-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+          {open ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+          <span className="tx-cmd-shape" aria-hidden="true">
+            {shape}
+          </span>
+          <span className="sr-only">{state}: </span>
+          <span className="cmd">
+            $ <RichText text={firstLine(item.cmd, 400)} />
+          </span>
+          {item.result !== null && !open && (
+            <span className="res">
+              {' '}
+              → <RichText text={firstLine(item.result, 200) || t('tx.noOutput')} />
+            </span>
+          )}
+        </button>
+        <CopyButton text={item.cmd} label={t('act.copyCommand')} />
+      </div>
+      {open && (
+        <div className="tx-cmd-detail">
+          {item.cmd.includes('\n') && (
+            <pre className="tx-cmd-out">
+              <RichText text={item.cmd} />
+            </pre>
+          )}
+          {item.result !== null ? (
+            <>
+              <pre className="tx-cmd-out">
+                <RichText text={item.result || t('tx.noOutput')} />
+              </pre>
+              {item.result && (
+                <span className="tx-cmd-acts">
+                  <CopyButton text={item.result} label={t('act.copyOutput')} />
+                </span>
+              )}
+            </>
+          ) : (
+            <p className="muted small">{t('tx.cmdRunning')}</p>
+          )}
+        </div>
+      )}
+    </li>
+  );
+}
+
+const CommandGroup = memo(function CommandGroup({ block }: { block: Extract<Block, { kind: 'commands' }> }) {
+  const { t } = useT();
+  const [open, setOpen] = useState(false);
+  const failed = block.items.some((i) => i.failed);
+  return (
+    <div className="tx-cmds">
+      <button type="button" className="tx-cmds-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        {t('tx.ranCommands', { n: block.items.length })}
+        {failed && <span className="st-failed"> ▲ {t('status.failed')}</span>} <span aria-hidden="true">{open ? '⌄' : '›'}</span>
+      </button>
+      {open && (
+        <ul className="tx-cmd-list">
+          {block.items.map((item) => (
+            <CommandRow key={item.key} item={item} />
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+});
+
+const FULL_DATE: Intl.DateTimeFormatOptions = { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' };
+
+/** Copy, time and (for the last prompt) edit / send again: shown under a message on hover or focus. */
+function MsgActions({ text, at, children, end }: { text: string; at?: string; children?: ReactNode; end?: boolean }) {
+  const { t, lang } = useT();
+  const clock = useClock();
+  const time = at ? Date.parse(at) : NaN;
+  return (
+    <div className={`tx-acts${end ? ' tx-acts-end' : ''}`}>
+      <CopyButton text={text} label={t('act.copyMessage')} />
+      {children}
+      {Number.isFinite(time) && (
+        <time className="tx-time" dateTime={at} title={dateFormat(lang, FULL_DATE).format(time)}>
+          {dateFormat(lang, { hour: 'numeric', minute: '2-digit', hour12: clock === '12h' }).format(time)}
+        </time>
+      )}
+    </div>
+  );
+}
+
+/** Long prompts (pasted specs, scheduled-task instructions) are clipped to this many lines until expanded. */
+const USER_CLIP_LINES = 12;
+const USER_CLIP_CHARS = 1200;
+
+/** What a user message can do from its action row (only the last prompt gets these). */
+export interface PromptActions {
+  onEdit: (text: string) => void;
+  onResend: (text: string) => void;
+}
+
+function UserBubble({ text, at, actions, editOnly, rewind, chapter, messageKey }: { text: string; at?: string; actions?: PromptActions; editOnly?: boolean; rewind?: () => void; chapter?: ReactNode; messageKey?: string }) {
+  const { t } = useT();
+  const long = text.length > USER_CLIP_CHARS || text.split('\n').length > USER_CLIP_LINES;
+  const [open, setOpen] = useState(false);
+  const clipped = long && !open;
+  return (
+    <div className="tx-msg tx-msg-user" data-message-key={messageKey}>
+      <div className={clipped ? 'tx-user tx-user-clipped' : 'tx-user'}>
+        <span className="sr-only">{t('ev.user')}: </span>
+        <RichText text={text} />
+        {long && (
+          <button type="button" className="link-btn tx-user-more" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+            {open ? t('tx.showLess') : t('tx.showMore')}
+          </button>
+        )}
+      </div>
+      <MsgActions text={text} at={at} end>
+        {rewind && <RewindAction onClick={rewind} />}
+        {chapter}
+        {actions && (
+          <>
+            <IconButton className="icon-sm" label={t('act.edit')} onClick={() => actions.onEdit(text)}>
+              <Pencil size={14} aria-hidden="true" />
+            </IconButton>
+            {!editOnly && (
+              <IconButton className="icon-sm" label={t('act.resend')} onClick={() => actions.onResend(text)}>
+                <RotateCcw size={14} aria-hidden="true" />
+              </IconButton>
+            )}
+          </>
+        )}
+      </MsgActions>
+    </div>
+  );
+}
+
+/** Keep the meaningful tail of a long path: `…/repo/src/file.rs`. */
+export function shortPath(path: string, keep = 3): string {
+  const parts = path.split(/[\\/]+/).filter(Boolean);
+  return parts.length <= keep ? path : `…/${parts.slice(-keep).join('/')}`;
+}
+
+/** "Open" buttons for web addresses in an agent's message (dev servers first-class). */
+function LinkButtons({ text }: { text: string }) {
+  const { t } = useT();
+  const onPhone = phoneMode();
+  // A phone cannot reach this computer's localhost.
+  const links = useMemo(() => findLinks(text).filter((l) => !(onPhone && l.local)), [text, onPhone]);
+  const [failed, setFailed] = useState<string | null>(null);
+  if (links.length === 0) return null;
+  const open = (url: string) => {
+    setFailed(null);
+    if (onPhone) {
+      window.open(url, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    api.openUrl(url).catch(() => {
+      // Plain browsers can still open it themselves.
+      if (!window.open(url, '_blank', 'noopener,noreferrer')) setFailed(url);
+    });
+  };
+  return (
+    <div className="link-buttons">
+      {links.map((l) => (
+        <button key={l.url} type="button" className="link-card" title={l.url} onClick={() => open(l.url)}>
+          {l.local ? <Monitor size={14} aria-hidden="true" /> : <Globe size={14} aria-hidden="true" />}
+          <span className="link-card-label">{l.label}</span>
+          <span className="link-card-open">
+            {t('tx.openLink')}
+            <ExternalLink size={12} aria-hidden="true" />
+          </span>
+        </button>
+      ))}
+      {failed && <InlineError as="span" className="small" announce={false}>{t('tx.openLinkFailed')}</InlineError>}
+    </div>
+  );
+}
+
+export const BlockView = memo(function BlockView({ block, actions, rewind, fork, chapterName, onChapter }: { block: Block; actions?: PromptActions; rewind?: (target: RewindTarget) => void; fork?: (target: RewindTarget) => void; chapterName?: string | null; onChapter?: (key: string, name: string | null) => void }) {
+  const { t } = useT();
+  const chapterLabel = t(chapterName ? 'chapter.remove' : 'chapter.pin');
+  const chapter = onChapter && (block.kind === 'user' || block.kind === 'say') && (
+    <IconButton className={`icon-sm${chapterName ? ' chapter-pinned' : ''}`} label={chapterLabel}
+      aria-pressed={Boolean(chapterName)} onClick={() => onChapter(block.key, chapterName ? null : firstLine(block.text))}>
+      <Bookmark size={14} fill={chapterName ? 'currentColor' : 'none'} aria-hidden="true" />
+    </IconButton>
+  );
+  switch (block.kind) {
+    case 'user':
+      return <UserBubble chapter={chapter} messageKey={block.key} text={block.text} at={block.at} actions={actions} editOnly={block.editOnly} rewind={rewind && (() => rewind({ offset: Number(block.key.split(':')[0]), text: block.text, at: block.at, editOnly: block.editOnly }))} />;
+    case 'say':
+      return (
+        <div className="tx-msg" data-message-key={block.key}>
+          <Markdown text={block.text} />
+          <LinkButtons text={block.text} />
+          <MsgActions text={block.text} at={block.at}>
+            {fork && <IconButton className="icon-sm" label={t('chapter.fork')}
+              onClick={() => fork({ offset: Number(block.key.split(':')[0]), text: block.text, at: block.at, after: true })}><GitFork size={14} aria-hidden="true" /></IconButton>}
+            {chapter}
+          </MsgActions>
+        </div>
+      );
+    case 'error':
+      return (
+        <p className="tx-error">
+          <span aria-hidden="true">▲ </span>
+          <span className="sr-only">{t('ev.error')}: </span>
+          <RichText text={block.text} />
+        </p>
+      );
+    case 'tool':
+      return <p className="muted small tx-tool"><span className="sr-only">{t('ev.tool')}: </span><RichText text={block.text} /></p>;
+    case 'commands':
+      return <CommandGroup block={block} />;
+    case 'files':
+      return (
+        <div className="tx-files">
+          <span className="tx-files-head">{t('tx.filesChanged', { n: block.items.length })}</span>
+          <ul>
+            {block.items.map((f) => (
+              <li key={f.name}>
+                <span className="file-name" title={f.name}>
+                  {shortPath(f.name)}
+                </span>
+                <span className="file-diff">
+                  {f.added > 0 && <span className="add">+{f.added}</span>}
+                  {f.removed > 0 && <span className="del">−{f.removed}</span>}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      );
+    case 'delegated':
+      return (
+        <p className="tx-note">
+          <span aria-hidden="true">⑂ </span>
+          {t('tx.delegated', { n: block.count })}
+        </p>
+      );
+  }
+  // A transcript re-read builds new block objects: unchanged ones skip rendering.
+}, (a, b) => sameBlock(a.block, b.block) && a.actions === b.actions && a.rewind === b.rewind && a.fork === b.fork && a.chapterName === b.chapterName && a.onChapter === b.onChapter);

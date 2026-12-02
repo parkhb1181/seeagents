@@ -1,3 +1,4 @@
+import { InlineError, EmptyState } from './common';
 import { memo, useMemo, useState } from 'react';
 import { phoneMode } from '../lib/phone';
 import { api } from '../api';
@@ -38,12 +39,12 @@ function SubagentDetails({ provider, sessionId, sub }: { provider: BoardProvider
       </p>
       {detail.loading && <Skeleton lines={3} />}
       {detail.error && !detail.data && (
-        <p className="inline-error" role="alert">
+        <InlineError>
           {t('dock.loadError')}
-        </p>
+        </InlineError>
       )}
       {detail.data?.has_older && <p className="muted small">{t('dock.olderOmitted')}</p>}
-      {detail.data && events.length === 0 && <p className="muted small">{t('tx.empty')}</p>}
+      {detail.data && events.length === 0 && <EmptyState>{t('tx.empty')}</EmptyState>}
       {events.length > 60 && !showEarlier && (
         <button type="button" className="link-btn small" onClick={() => setShowEarlier(true)}>{t('tx.loadEarlier')}</button>
       )}

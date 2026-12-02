@@ -1,4 +1,5 @@
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { AnchoredPopover, ProgressRing, EmptyState } from './common';
+import { memo, useMemo, useState } from 'react';
 import { ArrowRight, Clock } from 'lucide-react';
 import { useT } from '../i18n';
 import { dateFormat, fmtPercent, fmtTime, headlineWindow, pickWindows, quotaLevel } from '../lib/format';
@@ -11,31 +12,12 @@ export const QuotaRing = memo(function QuotaRing({ account }: { account: PaneAcc
   const { t, lang } = useT();
   const { settings } = useSettings();
   const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
   const left = account.five;
   const level = quotaLevel(left);
   const { five, week } = useMemo(() => pickWindows(account.windows ?? []), [account.windows]);
   // Plans without a 5-hour limit (Codex above $100) ring their weekly figure.
   const ringWindow = headlineWindow(account.windows ?? []).weekly ? t('acct.week') : t('acct.five');
 
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (!ref.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onDown, true);
-    document.addEventListener('keydown', onKey, true);
-    return () => {
-      document.removeEventListener('mousedown', onDown, true);
-      document.removeEventListener('keydown', onKey, true);
-    };
-  }, [open]);
-
-  const r = 5.2;
-  const c = 2 * Math.PI * r;
   const share = Math.max(0, Math.min(100, left ?? 0)) / 100;
 
   const reset = (w: QuotaWindow) => {
@@ -75,7 +57,7 @@ export const QuotaRing = memo(function QuotaRing({ account }: { account: PaneAcc
   };
 
   return (
-    <div className="quota-ring-wrap" ref={ref}>
+    <AnchoredPopover className="quota-ring-wrap" open={open} onClose={() => setOpen(false)}>
       <button
         type="button"
         className={`quota-ring lv-${level}`}
@@ -85,20 +67,7 @@ export const QuotaRing = memo(function QuotaRing({ account }: { account: PaneAcc
         data-tip={`${account.name} · ${fmtPercent(left)}`}
         onClick={() => setOpen((v) => !v)}
       >
-        <svg width="16" height="16" viewBox="0 0 14 14" aria-hidden="true">
-          <circle cx="7" cy="7" r={r} fill="none" stroke="currentColor" strokeOpacity="0.2" strokeWidth="2" />
-          <circle
-            cx="7"
-            cy="7"
-            r={r}
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeDasharray={`${c * share} ${c}`}
-            transform="rotate(-90 7 7)"
-          />
-        </svg>
+        <ProgressRing size={16} share={share} />
       </button>
       {open && (
         <div className="quota-card" role="dialog" aria-label={account.name}>
@@ -113,9 +82,9 @@ export const QuotaRing = memo(function QuotaRing({ account }: { account: PaneAcc
           </div>
           {(five || !week) && row(t('acct.fiveShort'), t('acct.five'), five)}
           {row(t('acct.weekShort'), t('acct.week'), week)}
-          {!five && !week && <p className="muted small">{t('acct.noData')}</p>}
+          {!five && !week && <EmptyState>{t('acct.noData')}</EmptyState>}
         </div>
       )}
-    </div>
+    </AnchoredPopover>
   );
 });

@@ -1,0 +1,263 @@
+import { SegmentButton, SegmentedControl, IconButton, InlineError, Button } from './common';
+import { useEffect, useRef, useState } from 'react';
+import { Pencil, Play, Plus, Trash2 } from 'lucide-react';
+import { api } from '../api';
+import { scheduleError, scheduleInput } from '../lib/schedule';
+import { useT } from '../i18n';
+import type { BoardProvider, Schedule, ScheduleWhen } from '../types';
+import { Dialog, ProviderMark, Skeleton, StateCard, Switch, ConfirmDialog } from './ui';
+import { errText, useDateFmt } from './libraryFormat';
+import { folderName } from '../lib/terminals';
+import { FolderField, ModelFields, ProviderField } from './SessionFields';
+import { useModelCatalog } from './useModelCatalog';
+
+const DAY_KEYS = [
+  'library.day.mon',
+  'library.day.tue',
+  'library.day.wed',
+  'library.day.thu',
+  'library.day.fri',
+  'library.day.sat',
+  'library.day.sun',
+] as const;
+
+function whenText(w: ScheduleWhen, t: ReturnType<typeof useT>['t'], fmt: Intl.DateTimeFormat): string {
+  const dayNames = DAY_KEYS.map((k) => t(k));
+  switch (w.kind) {
+    case 'once':
+      return t('library.when.onceAt', { at: fmt.format(new Date(w.at)) });
+    case 'daily':
+      return t('library.when.dailyAt', { time: w.time });
+    case 'weekly':
+      return t('library.when.weeklyAt', { days: w.days.map((d) => dayNames[d]).join(', '), time: w.time });
+    case 'interval':
+      return t('library.when.everyHours', { n: w.hours });
+  }
+}
+
+export function ScheduledView({ folders }: { folders: string[] }) {
+  const { t } = useT();
+  const fmt = useDateFmt();
+  const [list, setList] = useState<Schedule[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [editing, setEditing] = useState<Schedule | 'new' | null>(null);
+  const [deleting, setDeleting] = useState<Schedule | null>(null);
+  const [listError, setListError] = useState('');
+  const pending = useRef(new Set<string>());
+  const [running, setRunning] = useState(new Set<string>());
+  const load = () => api.getSchedules().then(
+    rows => { setList(rows); setListError(''); },
+    e => setListError(errText(e)),
+  );
+  useEffect(() => {
+    load();
+    const id = setInterval(load, 30_000);
+    return () => clearInterval(id);
+  }, []);
+  const replace = (s: Schedule) => setList((l) => (l ?? []).map((x) => (x.id === s.id ? s : x)));
+  const act = (p: Promise<Schedule>) => p.then(s => { replace(s); setError(null); }, e => setError(errText(e)));
+  const run = async (id: string) => {
+    if (pending.current.has(id)) return;
+    pending.current.add(id);
+    setRunning(new Set(pending.current));
+    try { await act(api.runSchedule(id)); }
+    finally {
+      pending.current.delete(id);
+      setRunning(new Set(pending.current));
+    }
+  };
+  return (
+    <>
+      <div className="library-toolbar">
+        <p className="muted small">{t('library.scheduledHint')}</p>
+        <span className="grow" />
+        <Button type="button" variant="primary" onClick={() => setEditing('new')}>
+          <Plus size={14} aria-hidden="true" /> {t('library.newSchedule')}
+        </Button>
+      </div>
+      {error && <InlineError>{t('common.failed', { msg: error })}</InlineError>}
+      {listError && <InlineError>{t('common.failed', { msg: listError })}</InlineError>}
+      {!list && !listError && <Skeleton lines={4} />}
+      {list && list.length === 0 && <StateCard title={t('library.noSchedules')} body={t('library.noSchedulesBody')} />}
+      {list && list.length > 0 && (
+        <ul className="library-list">
+          {list.map((s) => (
+            <li key={s.id} className={`library-item${s.enabled ? '' : ' gone'}`}>
+              <span className="library-row-top">
+                <ProviderMark provider={s.provider} />
+                <span className="library-title">{s.name}</span>
+                <span className="muted small">{whenText(s.when, t, fmt)}</span>
+                <span className="grow" />
+                <Switch checked={s.enabled} label={t('library.enabled')} onChange={(on) => act(api.setScheduleEnabled(s.id, on))} />
+                <IconButton label={t('library.runNow')} disabled={running.has(s.id)} onClick={() => void run(s.id)}>
+                  <Play size={14} aria-hidden="true" />
+                </IconButton>
+                {running.has(s.id) && <small role="status">{t('library.starting')}</small>}
+                <IconButton label={t('library.edit')} onClick={() => setEditing(s)}>
+                  <Pencil size={14} aria-hidden="true" />
+                </IconButton>
+                <IconButton label={t('library.delete')} onClick={() => setDeleting(s)}>
+                  <Trash2 size={14} aria-hidden="true" />
+                </IconButton>
+              </span>
+              <span className="muted small">
+                {folderName(s.cwd)} · {s.next_run ? t('library.nextRun', { at: fmt.format(new Date(s.next_run)) }) : t('library.noNextRun')}
+                {s.last_run && ` · ${t('library.lastRun', { at: fmt.format(new Date(s.last_run)) })}`}
+              </span>
+              <span className="library-snippet">{s.prompt}</span>
+              {s.last_error && <InlineError as="span" className="small" announce={false}>{t('common.failed', { msg: s.last_error })}</InlineError>}
+            </li>
+          ))}
+        </ul>
+      )}
+      {editing && (
+        <ScheduleForm
+          initial={editing === 'new' ? null : editing}
+          folders={folders}
+          onClose={() => setEditing(null)}
+          onSaved={() => {
+            setEditing(null);
+            load();
+          }}
+        />
+      )}
+      {deleting && (
+        <ConfirmDialog title={t('library.deleteTitle')} onClose={() => setDeleting(null)}
+          confirmLabel={t('library.delete')}
+          onConfirm={() => api.deleteSchedule(deleting.id).then(
+            () => { setDeleting(null); setError(null); load(); },
+            e => setError(errText(e)),
+          )}>
+          <p>{t('library.deleteBody', { name: deleting.name })}</p>
+        </ConfirmDialog>
+      )}
+    </>
+  );
+}
+
+/** `datetime-local` value (local time) ↔ ISO string. */
+function toLocalInput(iso: string): string {
+  const d = new Date(iso);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function ScheduleForm({
+  initial,
+  folders,
+  onClose,
+  onSaved,
+}: {
+  initial: Schedule | null;
+  folders: string[];
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const { t } = useT();
+  const models = useModelCatalog('mount');
+  const [name, setName] = useState(initial?.name ?? '');
+  const [provider, setProvider] = useState<BoardProvider>(initial?.provider ?? 'claude');
+  const [cwd, setCwd] = useState(initial?.cwd ?? folders[0] ?? '');
+  const [prompt, setPrompt] = useState(initial?.prompt ?? '');
+  const [model, setModel] = useState(initial?.model ?? '');
+  const [effort, setEffort] = useState(initial?.effort ?? '');
+  const w = initial?.when;
+  const [kind, setKind] = useState<ScheduleWhen['kind']>(w?.kind ?? 'daily');
+  const [time, setTime] = useState(w && 'time' in w ? w.time : '09:00');
+  const [days, setDays] = useState<number[]>(w?.kind === 'weekly' ? w.days : [0, 1, 2, 3, 4]);
+  const [hours, setHours] = useState(w?.kind === 'interval' ? w.hours : 6);
+  const [at, setAt] = useState(w?.kind === 'once' ? toLocalInput(w.at) : toLocalInput(new Date(Date.now() + 3600_000).toISOString()));
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const when = (): ScheduleWhen => {
+    switch (kind) {
+      case 'once':
+        return { kind, at };
+      case 'daily':
+        return { kind, time };
+      case 'weekly':
+        return { kind, days: [...days].sort(), time };
+      case 'interval':
+        return { kind, hours };
+    }
+  };
+  const input = scheduleInput({
+    name: name.trim() || prompt.trim().slice(0, 40),
+    provider,
+    cwd,
+    prompt,
+    model: model || null,
+    effort: effort || null,
+    when: when(),
+    enabled: true,
+  }, initial);
+  const save = () => {
+    if (!input) return;
+    setBusy(true);
+    (initial ? api.updateSchedule(initial.id, input) : api.createSchedule(input)).then(onSaved, (e) => {
+      setError(scheduleError(t, e));
+      setBusy(false);
+    });
+  };
+  return (
+    <Dialog title={initial ? t('library.editSchedule') : t('library.newSchedule')} onClose={onClose} wide>
+      <div className="form-stack">
+        <label className="field">
+          <span>{t('library.name')}</span>
+          <input className="input" value={name} placeholder={t('library.namePlaceholder')} onChange={(e) => setName(e.target.value)} />
+        </label>
+        <ProviderField options={initial?.resume ? [initial.provider] : ['claude', 'codex', 'antigravity'] as const} value={provider} onChange={(p) => { setProvider(p); setModel(''); setEffort(''); }} />
+        <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />
+        <label className="field">
+          <span>{t('library.prompt')}</span>
+          <textarea className="input" rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+        </label>
+        <ModelFields models={models} provider={provider} model={model} effort={effort} onChange={(n) => { if (n.model !== undefined) setModel(n.model); if (n.effort !== undefined) setEffort(n.effort); }} />
+        <SegmentedControl label={t('library.repeat')} value={kind} onChange={setKind}
+          options={(['once', 'daily', 'weekly', 'interval'] as const).map(k => ({ value: k, label: t(`library.kindOf.${k}`) }))} />
+        {kind === 'once' && (
+          <label className="field">
+            <span>{t('library.at')}</span>
+            <input className="input" type="datetime-local" required aria-invalid={!input} value={at} onChange={(e) => setAt(e.target.value)} />
+            {!input && <InlineError as="span">{t('library.err.time')}</InlineError>}
+          </label>
+        )}
+        {kind === 'weekly' && (
+          <fieldset className="field segmented">
+            <legend>{t('library.days')}</legend>
+            {[0, 1, 2, 3, 4, 5, 6].map((d) => (
+              <SegmentButton
+                key={d}
+                selected={days.includes(d)}
+                onClick={() => setDays((x) => (x.includes(d) ? x.filter((y) => y !== d) : [...x, d]))}
+              >
+                {t(DAY_KEYS[d])}
+              </SegmentButton>
+            ))}
+          </fieldset>
+        )}
+        {(kind === 'daily' || kind === 'weekly') && (
+          <label className="field">
+            <span>{t('library.time')}</span>
+            <input className="input" type="time" value={time} onChange={(e) => setTime(e.target.value)} />
+          </label>
+        )}
+        {kind === 'interval' && (
+          <label className="field">
+            <span>{t('library.hours')}</span>
+            <input className="input" type="number" min={1} max={168} value={hours} onChange={(e) => setHours(Number(e.target.value) || 1)} />
+          </label>
+        )}
+        {error && <InlineError>{error}</InlineError>}
+        <div className="btn-row">
+          <Button type="button" variant="primary" disabled={busy || !input || !prompt.trim() || !cwd.trim()} onClick={save}>
+            {t('common.save')}
+          </Button>
+          <Button type="button" onClick={onClose}>
+            {t('common.cancel')}
+          </Button>
+        </div>
+      </div>
+    </Dialog>
+  );
+}

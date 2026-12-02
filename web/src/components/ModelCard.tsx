@@ -1,3 +1,4 @@
+import { AnchoredPopover, IconButton } from './common';
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { TFn } from '../i18n';
 import { ChevronLeft, ChevronRight, RotateCcw, Zap } from 'lucide-react';
@@ -63,7 +64,6 @@ export function ModelCard({
   const { t } = useT();
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<'main' | 'models'>('main');
-  const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (openSignal > 0) {
       setOpen(true);
@@ -78,22 +78,6 @@ export function ModelCard({
   const tier = tiers.find((x) => x.id === current.fast);
   const effortName = (e: string) => (e ? effortLabel(t, e) : t('composer.modelDefault'));
   const modelName = model?.label ?? (current.model || t('composer.modelDefault'));
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (!ref.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('mousedown', onDown, true);
-    document.addEventListener('keydown', onKey, true);
-    return () => {
-      document.removeEventListener('mousedown', onDown, true);
-      document.removeEventListener('keydown', onKey, true);
-    };
-  }, [open]);
 
   const cycleFast = () => {
     const i = tiers.findIndex((x) => x.id === current.fast);
@@ -126,7 +110,7 @@ export function ModelCard({
   const changed = Boolean(chosen.model || chosen.effort || chosen.fast);
 
   return (
-    <div className="model-card-wrap" ref={ref}>
+    <AnchoredPopover className="model-card-wrap" open={open} onClose={() => setOpen(false)}>
       <button
         type="button"
         className="foot-pick"
@@ -147,13 +131,12 @@ export function ModelCard({
           {view === 'main' ? (
             <>
               <div className="mc-top">
-                <button
-                  type="button"
-                  className={`icon-btn mc-fast${tier ? ' on' : ''}`}
+                <IconButton
+                  className={`mc-fast${tier ? ' on' : ''}`}
                   aria-pressed={Boolean(tier)}
                   disabled={tiers.length === 0}
-                  data-tip={fastName(t, tier)}
-                  aria-label={fastName(t, tier)}
+                  tooltip="tip"
+                  label={fastName(t, tier)}
                   onClick={cycleFast}
                 >
                   <Zap size={16} aria-hidden="true" />
@@ -164,16 +147,16 @@ export function ModelCard({
                       ))}
                     </span>
                   )}
-                </button>
+                </IconButton>
                 <div className="mc-center">
                   <div className="mc-effort">{effortName(efforts[Math.round(shown)] ?? current.effort)}</div>
                   <button type="button" className="mc-model" onClick={() => setView('models')}>
                     {modelName} <ChevronRight size={13} aria-hidden="true" />
                   </button>
                 </div>
-                <button type="button" className="icon-btn" title={t('composer.reset')} aria-label={t('composer.reset')} disabled={!changed} onClick={onReset}>
+                <IconButton label={t('composer.reset')} disabled={!changed} onClick={onReset}>
                   <RotateCcw size={15} aria-hidden="true" />
-                </button>
+                </IconButton>
               </div>
               {efforts.length > 0 && (
                 <>
@@ -241,6 +224,6 @@ export function ModelCard({
           )}
         </div>
       )}
-    </div>
+    </AnchoredPopover>
   );
 }

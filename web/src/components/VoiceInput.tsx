@@ -1,3 +1,4 @@
+import { IconButton } from './common';
 import { useEffect, useRef, useState } from 'react';
 import { Mic, MicOff } from 'lucide-react';
 import { useT } from '../i18n';
@@ -79,8 +80,8 @@ export function VoiceInput({ disabled, onText }: { disabled: boolean; onText: (t
     }
   };
   const label = listening ? t('composer.voiceStop') : t('composer.voiceStart');
-  return <button type="button" className="icon-btn icon-act" disabled={disabled || !ctor} aria-label={label} aria-pressed={listening}
+  return <IconButton className="icon-act" disabled={disabled || !ctor} label={label} aria-pressed={listening}
     title={failed || !ctor ? t('composer.voiceFailed') : label} onClick={toggle}>
     {listening ? <MicOff size={17} aria-hidden="true" /> : <Mic size={17} aria-hidden="true" />}
-  </button>;
+  </IconButton>;
 }

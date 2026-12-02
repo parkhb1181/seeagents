@@ -137,3 +137,43 @@ it('renews a cached subscription and registers the new one with every paired PC 
     vi.unstubAllGlobals();
   }
 });
+
+it('only accepts increasing snapshots for the current live request', async () => {
+  const { acceptLiveFrame } = await import('./phone');
+  const ctl = new AbortController();
+  const watch = { subscription: 'new', seq: 0, signal: ctl.signal };
+  expect(acceptLiveFrame(watch, { subscription: 'old', seq: 10 })).toBe(false);
+  expect(acceptLiveFrame(watch, { subscription: 'new', seq: 3 })).toBe(true);
+  for (const seq of [3, 2, 3.5]) expect(acceptLiveFrame(watch, { subscription: 'new', seq })).toBe(false);
+  ctl.abort();
+  expect(acceptLiveFrame(watch, { subscription: 'new', seq: 4 })).toBe(false);
+});
+
+it('keeps the local pairing until the worker key deletion commits', async () => {
+  const { vi } = await import('vitest');
+  const host = { desktop: 'd_a', device: 'p_a', key: 'key', via: 'lan', name: 'Phone' };
+  const setItem = vi.fn();
+  vi.stubGlobal('localStorage', { getItem: () => JSON.stringify({ active: host.desktop, hosts: [host] }), setItem });
+  const tx = { objectStore: () => ({ put: vi.fn(), delete: vi.fn() }), onabort: () => {}, oncomplete: () => {} };
+  const req = { result: { transaction: () => tx, close: vi.fn() }, onsuccess: () => {} };
+  vi.stubGlobal('indexedDB', { open: () => req });
+  try {
+    vi.resetModules();
+    const { forgetCreds, loadCreds } = await import('./phone');
+    const aborted = forgetCreds();
+    req.onsuccess();
+    tx.onabort();
+    await expect(aborted).rejects.toThrow();
+    expect(setItem).not.toHaveBeenCalled();
+    expect(loadCreds()).toEqual(host);
+    const retry = forgetCreds();
+    req.onsuccess();
+    expect(setItem).not.toHaveBeenCalled();
+    tx.oncomplete();
+    await retry;
+    expect(setItem).toHaveBeenCalledWith('seeagents.phone.hosts', JSON.stringify({ active: null, hosts: [] }));
+    expect(loadCreds()).toBeNull();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

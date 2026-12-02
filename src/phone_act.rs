@@ -74,7 +74,8 @@ pub fn redeem(device: &str, ticket: &str, approval: &str) -> bool {
 pub fn quick_ok(a: &Approval) -> bool {
     a.provider == "claude"
         && a.questions.is_none()
-        && matches!(a.tool.as_str(), "Read" | "Glob" | "Grep")
+        // Search summaries omit either the pattern or the search directory.
+        && a.tool == "Read"
         && !a.detail.is_empty()
         && a.detail.chars().count() <= 70
         && !a.detail.contains(['\n', '\r', '…', '⚠'])
@@ -103,8 +104,9 @@ mod tests {
     #[test]
     fn only_explicit_read_tools_get_buttons() {
         assert!(quick_ok(&ask("Read", "src/main.rs")));
-        assert!(quick_ok(&ask("Glob", "src/*.rs")));
         for tool in [
+            "Glob",
+            "Grep",
             "Bash",
             "Shell",
             "Edit",

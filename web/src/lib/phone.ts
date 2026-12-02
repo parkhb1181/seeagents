@@ -168,25 +168,36 @@ export async function switchHost(desktop: string) {
 export async function forgetCreds() {
   const state = readHosts();
   const hosts = state.hosts.filter((h) => h.desktop !== loadCreds()?.desktop);
-  await saveHosts({ active: hosts.some((h) => h.desktop === state.active) ? state.active : hosts[0]?.desktop ?? null, hosts });
+  await writeWorkerHosts(hosts);
+  const active = hosts.some((h) => h.desktop === state.active) ? state.active : hosts[0]?.desktop ?? null;
+  localStorage.setItem(HOSTS, JSON.stringify({ active, hosts }));
+  pageCreds = null;
+  keyCache = null;
 }
 
 /** Give the service worker the host list, never just the currently selected key. */
 export function workerHosts(hosts: PhoneCreds[]): Promise<void> {
-  return new Promise((resolve) => {
-    if (typeof indexedDB === 'undefined') return resolve();
+  // Push is optional during pairing and ordinary page loads.
+  return writeWorkerHosts(hosts).catch(() => {});
+}
+
+function writeWorkerHosts(hosts: PhoneCreds[]): Promise<void> {
+  return new Promise((resolve, reject) => {
     const req = indexedDB.open('seeagents', 1);
     req.onupgradeneeded = () => req.result.createObjectStore('kv');
-    req.onerror = () => resolve();
+    req.onerror = () => reject(req.error);
     req.onsuccess = () => {
       const db = req.result;
-      const tx = db.transaction('kv', 'readwrite');
-      tx.objectStore('kv').put(hosts, 'phone_hosts');
-      tx.objectStore('kv').delete('device_key');
-      tx.oncomplete = tx.onerror = tx.onabort = () => {
+      try {
+        const tx = db.transaction('kv', 'readwrite');
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onabort = () => { db.close(); reject(tx.error ?? new Error('phone_storage_aborted')); };
+        tx.objectStore('kv').put(hosts, 'phone_hosts');
+        tx.objectStore('kv').delete('device_key');
+      } catch (error) {
         db.close();
-        resolve();
-      };
+        reject(error);
+      }
     };
   });
 }
@@ -294,6 +305,9 @@ export async function phoneRequest(method: string, path: string, body?: unknown,
   if (!creds) throw new PhoneError(401, 'unpaired');
   const key = keyOf(creds);
   const rid = b64(nacl.randomBytes(12));
+  if (method === 'GET' && /^\/api\/sessions\/[^/]+\/[^/]+\/live$/.test(path)) {
+    liveWatch = { subscription: rid, seq: 0, signal };
+  }
   const env = seal(key, { ts: Date.now(), rid, method, path, body: body ?? null });
   let res: Response;
   try {
@@ -317,6 +331,17 @@ export async function phoneRequest(method: string, path: string, body?: unknown,
 export interface PhoneEvent {
   type: 'board' | 'notice' | 'live';
   data: unknown;
+}
+
+type LiveWatch = { subscription: string; seq: number; signal?: AbortSignal };
+let liveWatch: LiveWatch | undefined;
+
+export function acceptLiveFrame(watch: LiveWatch | undefined, data: unknown): boolean {
+  if (!watch || watch.signal?.aborted || !data || typeof data !== 'object') return false;
+  if (!('subscription' in data) || data.subscription !== watch.subscription || !('seq' in data)) return false;
+  if (typeof data.seq !== 'number' || !Number.isSafeInteger(data.seq) || data.seq <= watch.seq) return false;
+  watch.seq = data.seq;
+  return true;
 }
 
 /**
@@ -347,7 +372,7 @@ export function subscribe(onEvent: (e: PhoneEvent) => void, onOpen?: () => void)
       try {
         const env = JSON.parse(m.data) as Envelope;
         const ev = open<PhoneEvent>(key, env);
-        if (ev) onEvent(ev);
+        if (!stopped && ev && (ev.type !== 'live' || acceptLiveFrame(liveWatch, ev.data))) onEvent(ev);
       } catch {
         /* ignore malformed frames */
       }

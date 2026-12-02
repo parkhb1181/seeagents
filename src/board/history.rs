@@ -64,16 +64,18 @@ pub fn clear_cache() {
 
 /// Id, folder and first request from the head of a transcript.
 fn read_light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> {
-    let file = File::open(path).ok()?;
+    use std::io::{Seek, SeekFrom};
+    let mut file = File::open(path).ok()?;
     // The budget bounds the bytes read, not only the records kept: one giant line
     // must not be read through to its end.
-    let mut reader = BufReader::with_capacity(128 * 1024, std::io::Read::take(file, HEAD_BUDGET));
     let mut parsed = Parsed::default();
     if kind == LogKind::Codex
-        && let Some(first) = super::read_first_record(path, 8 * 1024 * 1024)
+        && let Some((first, bytes)) = super::read_first_record_with_len(path, 8 * 1024 * 1024)
     {
         apply_record(&mut parsed, kind, &first);
+        file.seek(SeekFrom::Start(bytes)).ok()?;
     }
+    let mut reader = BufReader::with_capacity(128 * 1024, std::io::Read::take(file, HEAD_BUDGET));
     let mut consumed: u64 = 0;
     let mut line = Vec::new();
     while consumed < HEAD_BUDGET {
@@ -228,12 +230,12 @@ pub fn history_from(
             id: light.id,
             updated_at: chrono::DateTime::<chrono::Utc>::from(modified).to_rfc3339(),
         };
+        item.cwd = redact(&item.cwd);
+        item.folder = item.folder.map(|f| redact(&f));
         if !matches(&item, &words) {
             continue;
         }
         total += 1;
-        item.cwd = redact(&item.cwd);
-        item.folder = item.folder.map(|f| redact(&f));
         let insert =
             items.partition_point(|existing: &HistoryItem| existing.updated_at >= item.updated_at);
         if insert < limit {
@@ -261,6 +263,27 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
         fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn large_codex_metadata_does_not_hide_the_first_prompt() {
+        let dir =
+            std::env::temp_dir().join(format!("seeagents-large-history-{}", uuid::Uuid::new_v4()));
+        write(
+            &dir.join("rollout.jsonl"),
+            &[
+                serde_json::json!({"type":"session_meta","payload":{"id":"large-meta","cwd":"/work/example","instructions":"x".repeat(HEAD_BUDGET as usize + 1024)}}),
+                serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":"First real prompt"}}),
+            ],
+        );
+        let roots = Roots {
+            codex_sessions: Some(dir.clone()),
+            ..Roots::default()
+        };
+        let result = history_from(&roots, "real prompt", None, 20);
+        assert_eq!(result.total, 1);
+        assert_eq!(result.items[0].id, "large-meta");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

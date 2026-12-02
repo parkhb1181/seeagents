@@ -23,6 +23,7 @@ struct RunTracker {
     pids: HashMap<String, u32>,
     cancelled: HashMap<String, bool>,
     last_error: HashMap<String, String>,
+    error_at: HashMap<String, SystemTime>,
     legacy: HashMap<String, StopSender>,
 }
 

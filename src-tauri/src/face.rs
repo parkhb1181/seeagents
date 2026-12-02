@@ -149,7 +149,7 @@ pub fn render_percent(
         let mark = svg(face, true);
         let body = mark.split_once('>')?.1.strip_suffix("</svg>")?;
         shapes.push_str(&format!(
-            r#"<g transform="translate(12,-7) scale(.625)">{body}</g>"#
+            r#"<g transform="translate(16,0) scale(.5)">{body}</g>"#
         ));
     }
     // Seven segment numerals, with a high contrast solid background.

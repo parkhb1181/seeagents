@@ -877,6 +877,18 @@ async fn call(
                     }
                     st.late_open.insert(id);
                 }
+                if method == "thread/compact/start"
+                    && let Some(thread) = w.turn_thread.as_ref()
+                    && st
+                        .threads
+                        .get(thread)
+                        .is_some_and(|t| t.compacting && t.settlements == w.settlements)
+                {
+                    if st.late.len() >= LATE_KEPT {
+                        st.late.clear();
+                    }
+                    st.late.insert(id, (thread.clone(), w.settlements));
+                }
                 if let Some(t) = answered(&mut st, &w) {
                     // The turn may be running: its notifications (or the thread going
                     // idle) settle it, unless a turn ended while the request was out.
@@ -994,7 +1006,12 @@ async fn read(
                             }
                             None
                         }
-                        (Some(t), Err(e)) if t.unsure && t.turn.is_none() && t.starting == 0 => {
+                        (Some(t), Err(e))
+                            if t.settlements == settled
+                                && (t.unsure || t.compacting)
+                                && t.turn.is_none()
+                                && t.starting == 0 =>
+                        {
                             Some(e.clone())
                         }
                         _ => None,
@@ -1050,6 +1067,9 @@ async fn read(
                                 .get_mut(&thread)
                                 .map_or((false, None, false), |t| {
                                     let compacted = std::mem::replace(&mut t.compacting, false);
+                                    if compacted {
+                                        t.settlements += 1;
+                                    }
                                     t.last_used = Instant::now();
                                     let next = if compacted
                                         && t.turn.is_none()
@@ -1220,7 +1240,7 @@ async fn read(
 fn stopped_ends(t: &Thread, system_error: bool) -> bool {
     match &t.turn {
         Some(id) => system_error || t.opened.as_deref() != Some(id.as_str()),
-        None => t.unsure,
+        None => t.unsure || t.compacting,
     }
 }
 
@@ -1312,7 +1332,7 @@ pub(super) async fn compact(
     if let Err(e) = request(
         "thread/compact/start",
         json!({ "threadId": thread }),
-        None,
+        Some(thread),
         OPEN_TIMEOUT,
     )
     .await
@@ -1351,18 +1371,20 @@ pub(super) async fn sweep(limit: Duration) {
         st.late.retain(|_, (t, _)| !idle.contains(t));
         idle
     };
-    futures_util::future::join_all(idle.into_iter().map(|t| async move {
-        tracing::info!(thread = %t, "letting go of an idle codex thread");
-        registry::remove(&key(CODEX, &t));
-        let _ = request(
-            "thread/unsubscribe",
-            json!({ "threadId": t }),
-            None,
-            Duration::from_secs(5),
-        )
+    use futures_util::StreamExt;
+    futures_util::stream::iter(idle)
+        .for_each_concurrent(8, |t| async move {
+            tracing::info!(thread = %t, "letting go of an idle codex thread");
+            registry::remove(&key(CODEX, &t));
+            let _ = request(
+                "thread/unsubscribe",
+                json!({ "threadId": t }),
+                None,
+                Duration::from_secs(5),
+            )
+            .await;
+        })
         .await;
-    }))
-    .await;
     // Decided now, after the unsubscribes, from what holds at this moment.
     let stop_server = {
         let mut st = state();
@@ -2284,6 +2306,10 @@ mod tests {
     fn idle_ends_only_turns_without_their_own_end() {
         let mut t = Thread::new();
         assert!(!stopped_ends(&t, false), "nothing runs");
+        t.compacting = true;
+        assert!(stopped_ends(&t, true));
+        assert!(stopped_ends(&t, false));
+        t.compacting = false;
         t.unsure = true;
         assert!(stopped_ends(&t, false), "a turn/start went unanswered");
         t.unsure = false;

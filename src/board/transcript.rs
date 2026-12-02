@@ -27,6 +27,24 @@ const TRUNCATED_NOTE: &str = "\n…";
 /// giant tool result) is stepped over without being buffered.
 pub const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
+/// Metadata-only decoders don't need a full Value tree. For moderately oversized
+/// lines, slice parsing avoids serde_json's byte-at-a-time reader overhead. Keep
+/// a hard allocation ceiling; arbitrarily large records still stream.
+pub(super) fn read_large_metadata<T: serde::de::DeserializeOwned>(
+    reader: &mut impl Read,
+    length: u64,
+) -> std::io::Result<Option<T>> {
+    const FAST_CAP: u64 = 2 * MAX_RECORD_BYTES as u64;
+    let mut bounded = reader.take(length);
+    if length <= FAST_CAP {
+        let mut bytes = Vec::with_capacity(length as usize);
+        bounded.read_to_end(&mut bytes)?;
+        Ok(serde_json::from_slice(&bytes).ok())
+    } else {
+        Ok(serde_json::from_reader(bounded).ok())
+    }
+}
+
 /// Widest window one page of events reads backwards. A page that finds no event
 /// in it still moves its cursor back (see [`read_events_page`]).
 pub const MAX_PAGE_WINDOW: u64 = 16 * 1024 * 1024;
@@ -525,6 +543,7 @@ pub fn json_events(items: &[(u64, Value)]) -> Vec<ChatEvent> {
             (Some((before, raw)), Some((after, next))) => before != after && raw == next,
             _ => false,
         };
+        let has_output = !emit.out.is_empty();
         for event in emit.out {
             if duplicate
                 && events.last().is_some_and(|previous| {
@@ -535,7 +554,9 @@ pub fn json_events(items: &[(u64, Value)]) -> Vec<ChatEvent> {
             }
             events.push(event);
         }
-        previous_mirror = if duplicate { None } else { mirror };
+        if has_output || mirror.is_some() {
+            previous_mirror = if duplicate { None } else { mirror };
+        }
     }
     events
 }
@@ -1456,6 +1477,7 @@ pub(crate) mod tests {
     fn mirrored_codex_messages_are_deduplicated_and_failures_flagged() {
         let rows = vec![
             json!({"type":"event_msg","payload":{"type":"agent_message","message":"같은 답"}}),
+            json!({"type":"event_msg","payload":{"type":"token_count"}}),
             json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"같은 답"}]}}),
             json!({"type":"response_item","payload":{"type":"function_call_output","output":"Process exited with code 2"}}),
             json!({"type":"response_item","payload":{"type":"function_call_output","output":{"exit_code":0,"output":"fine"}}}),

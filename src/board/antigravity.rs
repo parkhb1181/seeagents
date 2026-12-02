@@ -193,7 +193,7 @@ struct Scan {
     question: Option<String>,
     /// Absolute paths seen in tool arguments: (count, came from a file tool).
     paths: HashMap<String, (usize, bool)>,
-    tail: VecDeque<(u64, Vec<EventLine>)>,
+    tail: VecDeque<(u64, Option<Vec<EventLine>>)>,
     logged_limit: Option<LimitInfo>,
     /// Card feed built from `tail` (redacted once per change, not on every poll).
     lines: Vec<EventLine>,
@@ -248,7 +248,7 @@ impl Scan {
         slot.1 |= file_tool;
     }
 
-    fn apply(&mut self, offset: u64, record: Value) {
+    fn apply(&mut self, offset: u64, record: &Value) {
         let kind = record.get("type").and_then(Value::as_str).unwrap_or("");
         if self.first_ts.is_empty()
             && let Some(ts) = record.get("created_at").and_then(Value::as_str)
@@ -278,15 +278,13 @@ impl Scan {
                 {
                     model.clone_into(&mut self.model);
                 }
-                self.input = self
-                    .input
-                    .saturating_add(u64_field(&record, "input_tokens"));
+                self.input = self.input.saturating_add(u64_field(record, "input_tokens"));
                 self.output = self
                     .output
-                    .saturating_add(u64_field(&record, "output_tokens"));
+                    .saturating_add(u64_field(record, "output_tokens"));
                 self.cache_read = self
                     .cache_read
-                    .saturating_add(u64_field(&record, "cache_read_tokens"));
+                    .saturating_add(u64_field(record, "cache_read_tokens"));
                 self.requests += 1;
                 self.question = None;
                 for call in record
@@ -344,8 +342,7 @@ impl Scan {
             if kind != "ERROR_MESSAGE" {
                 self.logged_limit = None;
             }
-            self.tail
-                .push_back((offset, feed(&json_events(&[(offset, record)]), 6)));
+            self.tail.push_back((offset, None));
         }
     }
 
@@ -356,11 +353,18 @@ impl Scan {
         end: u64,
     ) -> std::io::Result<()> {
         reader.seek(SeekFrom::Start(start))?;
-        if let Ok(record) =
-            serde_json::from_reader::<_, LargeStep>(reader.by_ref().take(end - start))
+        if let Some(record) =
+            super::transcript::read_large_metadata::<LargeStep>(reader, end - start)?
             && let Ok(value) = serde_json::to_value(record)
         {
-            self.apply(start, value);
+            self.apply(start, &value);
+            // The metadata representation is already small. Do not read the
+            // large record a second time merely to populate its compact feed.
+            if let Some((offset, lines)) = self.tail.back_mut()
+                && *offset == start
+            {
+                *lines = Some(feed(&json_events(&[(start, value)]), 6));
+            }
         }
         reader.seek(SeekFrom::Start(end))?;
         Ok(())
@@ -388,7 +392,7 @@ impl Scan {
                     if let Ok(record) = serde_json::from_slice::<Value>(&line)
                         && record.is_object()
                     {
-                        self.apply(start, record);
+                        self.apply(start, &record);
                     }
                 }
                 CappedLine::Oversized(n) => {
@@ -414,6 +418,33 @@ impl Scan {
                     break;
                 }
             }
+        }
+        // Only retained tail records need the expensive redaction and feed conversion.
+        for (offset, lines) in &mut self.tail {
+            if lines.is_some() {
+                continue;
+            }
+            reader.seek(SeekFrom::Start(*offset))?;
+            let mut record = Vec::new();
+            let found = read_line_capped(
+                &mut reader.by_ref().take(length - *offset),
+                &mut record,
+                MAX_RECORD_BYTES,
+            )?;
+            let value = match found {
+                Some(CappedLine::Complete(_)) => serde_json::from_slice::<Value>(&record).ok(),
+                Some(CappedLine::Oversized(n)) => {
+                    reader.seek(SeekFrom::Start(*offset))?;
+                    super::transcript::read_large_metadata::<LargeStep>(&mut reader, n as u64)?
+                        .and_then(|v| serde_json::to_value(v).ok())
+                }
+                _ => None,
+            };
+            *lines = Some(
+                value
+                    .map(|v| feed(&json_events(&[(*offset, v)]), 6))
+                    .unwrap_or_default(),
+            );
         }
         Ok(())
     }
@@ -469,7 +500,7 @@ fn scan(path: &Path) -> Option<Arc<Scan>> {
         .tail
         .iter()
         .rev()
-        .flat_map(|(_, lines)| lines.iter().rev())
+        .flat_map(|(_, lines)| lines.iter().flatten().rev())
         .take(6)
         .cloned()
         .collect();
@@ -783,6 +814,7 @@ pub(super) fn board_sessions(
             let logged = scan.logged_limit.clone();
             logged.or_else(|| {
                 crate::sessions::owned::acp::quota_error(&conversation.id)
+                    .filter(|(_, at)| at.is_none_or(|at| at >= conversation.written))
                     .and_then(|(text, at)| quota_limit(&text, at))
             })
         } else {
@@ -892,7 +924,7 @@ pub(super) fn board_sessions(
 
 /// The launch folder of a conversation managed by SeeAgents, even before agy
 /// has written workspace_uris or used a file tool.
-fn owned_cwd(id: &str) -> Option<String> {
+pub(crate) fn owned_cwd(id: &str) -> Option<String> {
     crate::sessions::owned::registry::get(&format!("{PROVIDER}:{id}"))
         .and_then(|record| record.cwd)
         .filter(|cwd| !cwd.is_empty())
@@ -973,7 +1005,11 @@ pub(crate) fn index_cwd(entry: &IndexEntry) -> Option<String> {
     if !entry.has_summary && !parsed.as_ref().is_some_and(|s| s.has_user) {
         return None;
     }
-    Some(parsed.and_then(|s| infer_cwd(&s.paths)).unwrap_or_default())
+    Some(
+        owned_cwd(&entry.id)
+            .or_else(|| parsed.and_then(|s| infer_cwd(&s.paths)))
+            .unwrap_or_default(),
+    )
 }
 
 /// Every transcript written at or after `since` (app and CLI, each id once) with its
@@ -1530,7 +1566,12 @@ mod tests {
         assert_eq!(state.requests, ROWS + 1);
         assert_eq!(state.tokens().total, 9 + 2 * ROWS as u64);
         assert_eq!(state.tail.len(), TAIL_RECORDS);
-        assert!(state.tail.iter().all(|(_, lines)| lines.len() <= 6));
+        assert!(
+            state
+                .tail
+                .iter()
+                .all(|(_, lines)| lines.as_ref().is_some_and(|l| l.len() <= 6))
+        );
         assert!(state.tail.front().unwrap().0 < state.tail.back().unwrap().0);
         std::fs::remove_dir_all(base).unwrap();
     }
@@ -1572,7 +1613,7 @@ mod tests {
     fn prompt_lines_are_cut_from_the_redacted_prompt() {
         let mut scan = Scan::default();
         let prompt = "Deploy\nprivate_key: \"line-one-of-the-key\nsecond-line-of-the-key\"";
-        scan.apply(0, user(0, prompt));
+        scan.apply(0, &user(0, prompt));
         assert_eq!(scan.request, "Deploy");
         assert!(
             scan.request_lines
@@ -1650,7 +1691,7 @@ mod tests {
         };
         scan.apply(
             1,
-            json!({"type":"ERROR_MESSAGE","step_index":1,"error":"synthetic failure"}),
+            &json!({"type":"ERROR_MESSAGE","step_index":1,"error":"synthetic failure"}),
         );
         let conv = Conversation {
             id: "test".into(),

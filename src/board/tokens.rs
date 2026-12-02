@@ -14,7 +14,7 @@
 //! `input_tokens` in the JSONL can be a streaming placeholder, so every total
 //! here is an estimate and is labelled as such.
 
-use super::transcript::{CappedLine, MAX_RECORD_BYTES, read_line_capped};
+use super::transcript::{CappedLine, MAX_RECORD_BYTES, read_large_metadata, read_line_capped};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -384,7 +384,35 @@ struct UsageMessage {
     id: String,
     model: String,
     usage: Option<Value>,
+    #[serde(deserialize_with = "usage_content")]
     content: Vec<UsageBlock>,
+}
+
+fn usage_content<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<UsageBlock>, D::Error> {
+    struct Content;
+    impl<'de> serde::de::Visitor<'de> for Content {
+        type Value = Vec<UsageBlock>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a message string or content array")
+        }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut blocks = Vec::new();
+            while let Some(block) = seq.next_element()? {
+                blocks.push(block);
+            }
+            Ok(blocks)
+        }
+    }
+    d.deserialize_any(Content)
 }
 
 #[derive(serde::Deserialize, serde::Serialize, Default)]
@@ -412,8 +440,8 @@ fn scan_oversized(
     end: u64,
 ) -> std::io::Result<()> {
     reader.seek(SeekFrom::Start(start))?;
-    let record = serde_json::from_reader::<_, UsageRecord>(reader.by_ref().take(end - start));
-    if let Ok(record) = record
+    let record = read_large_metadata::<UsageRecord>(reader, end - start)?;
+    if let Some(record) = record
         && let Ok(line) = serde_json::to_vec(&record)
     {
         stats.add_line(kind, &line);

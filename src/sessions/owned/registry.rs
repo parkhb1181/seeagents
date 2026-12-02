@@ -70,6 +70,8 @@ pub struct Record {
     #[serde(default)]
     pub cwd: Option<String>,
     pub state: State,
+    #[serde(default)]
+    evicting: bool,
     /// Unix milliseconds.
     pub last_used: i64,
     #[serde(default)]
@@ -93,6 +95,7 @@ impl Record {
             spawn_token: None,
             cwd: None,
             state: State::Starting,
+            evicting: false,
             last_used: now_ms(),
             last_error: None,
         }
@@ -114,7 +117,7 @@ impl Record {
 
     /// Holds a process of its own (counts against the cap).
     fn is_process(&self) -> bool {
-        self.role != Role::Thread && self.pid.is_some() && self.state.live()
+        self.role != Role::Thread && self.pid.is_some() && (self.state.live() || self.evicting)
     }
 }
 
@@ -341,6 +344,7 @@ pub fn exited(key: &str, pid: u32, error: Option<String>) {
                 State::Exited
             };
             rec.last_error = error;
+            rec.evicting = false;
             rec.pid = None;
             // `forget_ended` counts from the exit, not from the last turn: what the
             // process left in its group is still known for a while.
@@ -349,12 +353,28 @@ pub fn exited(key: &str, pid: u32, error: Option<String>) {
     });
 }
 
+/// A released process still occupies its slot until it actually exits.
+pub(super) fn evicting(key: &str, pid: u32) {
+    change(|m| {
+        if let Some(rec) = m.get_mut(key).filter(|r| r.pid == Some(pid)) {
+            rec.evicting = true;
+            rec.state = State::Exited;
+        }
+    });
+}
+
+/// Do not resume the same transcript until an evicted writer has actually gone.
+pub(super) fn eviction_pending(key: &str) -> bool {
+    records().get(key).is_some_and(|r| r.evicting)
+}
+
 /// The process `pid` behind `key` was told to end but may still run: it no longer
 /// counts as held (nor against the cap), and its identity stays in the journal until
 /// `exited`, so a crash meanwhile still leaves it to the next run to end.
 pub fn ending(key: &str, pid: u32) {
     change(|m| {
         if let Some(rec) = m.get_mut(key).filter(|r| r.pid == Some(pid)) {
+            rec.evicting = false;
             rec.state = State::Exited;
         }
     });
@@ -452,16 +472,19 @@ pub fn room_with(records: &[Record], max: usize, pending: usize) -> Room {
     if procs.len() + pending < max {
         return Room::Free;
     }
-    let busy = |r: &Record| match r.role {
-        // A server still starting (its handshake) is never evicted from under the
-        // send that started it.
-        Role::Server => {
-            r.state == State::Starting
-                || records
-                    .iter()
-                    .any(|t| t.host.as_deref() == Some(r.key.as_str()) && t.state == State::Running)
-        }
-        _ => r.state == State::Running || r.state == State::Starting,
+    let busy = |r: &Record| {
+        r.evicting
+            || match r.role {
+                // A server still starting (its handshake) is never evicted from under the
+                // send that started it.
+                Role::Server => {
+                    r.state == State::Starting
+                        || records.iter().any(|t| {
+                            t.host.as_deref() == Some(r.key.as_str()) && t.state == State::Running
+                        })
+                }
+                _ => r.state == State::Running || r.state == State::Starting,
+            }
     };
     procs
         .into_iter()
@@ -821,6 +844,12 @@ mod tests {
         ];
         assert_eq!(room(&list, 4), Room::Free);
         assert_eq!(room(&list, 3), Room::Evict("claude:c".into()));
+        let mut ending = rec("ending", State::Exited, 0);
+        ending.evicting = true;
+        assert_eq!(
+            room(&[ending, rec("other", State::Idle, 1)], 2),
+            Room::Evict("claude:other".into())
+        );
         let busy = vec![rec("a", State::Running, 1), rec("b", State::Starting, 2)];
         assert_eq!(room(&busy, 2), Room::Full);
         // Ended records and threads do not count.

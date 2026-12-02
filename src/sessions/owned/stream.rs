@@ -692,10 +692,26 @@ pub async fn send(
     let provider = cli.provider();
     let fork = fork && cli == Cli::Claude;
     let k = key(provider, id);
+    let target = if fork { new_uuid() } else { id.to_owned() };
+    let mut profile = None;
     let mut failed_write = false;
     let mut owned = loop {
         let mut owned = OWNED.lock().await;
+        if registry::eviction_pending(&k) {
+            return Err(
+                "The previous session process is still exiting; try again in a moment".into(),
+            );
+        }
         let Some(run) = owned.get_mut(&k).filter(|_| !fork) else {
+            if cli == Cli::Claude && profile.is_none() {
+                drop(owned);
+                profile = Some(
+                    resolve_profile(provider, Some(id), fork.then_some(target.as_str())).await?,
+                );
+                // Another sender may have opened the session while we resolved the
+                // login. Recheck under the map lock before creating any process.
+                continue;
+            }
             break owned;
         };
         // A different model or effort needs a new process; a turn in flight keeps
@@ -708,6 +724,11 @@ pub async fn send(
             || switch == Switch::Restart)
             && !busy
         {
+            if cli == Cli::Claude && profile.is_none() {
+                drop(owned);
+                profile = Some(resolve_profile(provider, Some(id), None).await?);
+                continue;
+            }
             if let Some(old) = owned.remove(&k) {
                 old.in_turn.replace();
                 terminate(old.pid).await;
@@ -787,7 +808,6 @@ pub async fn send(
     };
     let reservation = super::make_room(Some(&mut owned)).await?;
 
-    let target = if fork { new_uuid() } else { id.to_owned() };
     live::sent(provider, &target, prompt);
     spawn(
         Some(owned),
@@ -799,6 +819,7 @@ pub async fn send(
         fork.then_some(&target),
         prompt,
         args,
+        profile.flatten(),
     )
     .await
     .inspect_err(|_| live::ended(provider, &target))?;
@@ -942,6 +963,7 @@ pub async fn start(
         None,
         prompt,
         args,
+        None,
     )
     .await?;
     Ok(())
@@ -957,6 +979,7 @@ pub async fn start_claude(
     args: Vec<String>,
 ) -> Result<(), String> {
     let provider = ProviderKind::Claude;
+    let profile = resolve_profile(provider, None, Some(id)).await?;
     let mut owned = OWNED.lock().await;
     let reservation = super::make_room(Some(&mut owned)).await?;
     let target = id.to_owned();
@@ -971,6 +994,7 @@ pub async fn start_claude(
         Some(&target),
         prompt,
         args,
+        profile,
     )
     .await
     .inspect_err(|_| live::ended(provider, &target))?;
@@ -1000,6 +1024,27 @@ fn pending_key(token: &str) -> String {
     format!("antigravity:pending-{token}")
 }
 
+type ProfileEnv = Option<(&'static str, std::path::PathBuf)>;
+
+/// Resolve the original account before acquiring the global process map. Only
+/// process creation needs it; a healthy existing process sends without I/O.
+async fn resolve_profile(
+    provider: ProviderKind,
+    parent: Option<&str>,
+    child: Option<&str>,
+) -> Result<ProfileEnv, String> {
+    let parent = parent.map(str::to_owned);
+    let child = child.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        if let (Some(parent), Some(child)) = (&parent, &child) {
+            crate::profiles::inherit(provider, parent, child)?;
+        }
+        crate::profiles::launch_env(provider, child.as_deref().or(parent.as_deref()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Spawn the CLI, write the first message, and watch its output. `resume`: the
 /// session to continue (none: a new Antigravity conversation, registered by the
 /// reader when it is named, so `None` comes back). `fork_to`: the id of a Claude branch.
@@ -1014,6 +1059,7 @@ async fn spawn(
     fork_to: Option<&String>,
     prompt: &str,
     args: Vec<String>,
+    profile: ProfileEnv,
 ) -> Result<(), String> {
     let checkpoint = if cli == Cli::Agy && resume.is_none() {
         Some(crate::checkpoint::begin(cwd, prompt).await)
@@ -1037,26 +1083,21 @@ async fn spawn(
         .kill_on_drop(false);
     let token = super::own(&mut cmd);
     // A session started on an account profile keeps running on it (`profiles`).
-    if cli == Cli::Claude {
-        if let (Some(parent), Some(child)) = (resume, fork_to) {
-            crate::profiles::inherit(provider, parent, child)?;
+    if cli == Cli::Claude
+        && let Some((var, dir)) = profile
+    {
+        // The selected profile uses the provider's own login, not an inherited
+        // gateway or cloud-provider override.
+        for key in [
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        ] {
+            cmd.env_remove(key);
         }
-        if let Some((var, dir)) =
-            crate::profiles::launch_env(provider, fork_to.map(String::as_str).or(resume))?
-        {
-            // The selected profile uses the provider's own login, not an inherited
-            // gateway or cloud-provider override.
-            for key in [
-                "ANTHROPIC_BASE_URL",
-                "ANTHROPIC_CUSTOM_HEADERS",
-                "CLAUDE_CODE_USE_BEDROCK",
-                "CLAUDE_CODE_USE_VERTEX",
-                "CLAUDE_CODE_USE_FOUNDRY",
-            ] {
-                cmd.env_remove(key);
-            }
-            cmd.env(var, dir);
-        }
+        cmd.env(var, dir);
     }
     match cli {
         Cli::Claude => {
@@ -1122,7 +1163,7 @@ async fn spawn(
     let stdin = Arc::new(tokio::sync::Mutex::new(stdin));
     // Reserve the first write before publishing the process. Other senders can
     // find it immediately, but cannot overtake the first prompt.
-    let mut first_write = stdin.lock().await;
+    let mut first_write = stdin.clone().lock_owned().await;
     let in_turn = Arc::new(Turns::started(first));
     let mode = (cli == Cli::Claude)
         .then(|| perm::claude_mode_in(&args).map(str::to_owned))
@@ -1327,24 +1368,28 @@ async fn spawn(
         }
     });
 
-    let wrote =
-        tokio::time::timeout(WRITE_TIMEOUT, write_line(&mut first_write, &first_line)).await;
-    drop(first_write);
-    match wrote {
-        Ok(Ok(())) => Ok(()),
-        result => {
-            if let Some(id) = known {
-                let_go(&key(provider, &id), pid).await;
-            } else {
-                terminate(pid).await;
+    tokio::spawn(async move {
+        let wrote =
+            tokio::time::timeout(WRITE_TIMEOUT, write_line(&mut first_write, &first_line)).await;
+        drop(first_write);
+        match wrote {
+            Ok(Ok(())) => Ok(()),
+            result => {
+                if let Some(id) = known {
+                    let_go(&key(provider, &id), pid).await;
+                } else {
+                    terminate(pid).await;
+                }
+                let reason = match result {
+                    Ok(Err(e)) => e.to_string(),
+                    _ => "it did not read its input".to_owned(),
+                };
+                Err(format!("could not reach {name}: {reason}"))
             }
-            let reason = match result {
-                Ok(Err(e)) => e.to_string(),
-                _ => "it did not read its input".to_owned(),
-            };
-            Err(format!("could not reach {name}: {reason}"))
         }
-    }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Reads one process's output.
@@ -1839,6 +1884,7 @@ pub(super) fn release(owned: &mut HashMap<String, Owned>, k: &str) -> Option<u32
     if owned.get(k).is_some_and(|run| idle(k, run))
         && let Some(run) = owned.remove(k)
     {
+        registry::evicting(k, run.pid);
         return Some(run.pid);
     }
     None

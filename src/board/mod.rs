@@ -426,6 +426,10 @@ fn set_if_present(slot: &mut String, value: &str) {
 /// The first record can be far larger than the head window (Codex embeds its
 /// base instructions in `session_meta`), so read that one line on its own.
 fn read_first_record(path: &Path, cap: u64) -> Option<Value> {
+    read_first_record_with_len(path, cap).map(|(value, _)| value)
+}
+
+fn read_first_record_with_len(path: &Path, cap: u64) -> Option<(Value, u64)> {
     use std::io::Read;
     let file = File::open(path).ok()?;
     let mut line = Vec::new();
@@ -438,6 +442,7 @@ fn read_first_record(path: &Path, cap: u64) -> Option<Value> {
     serde_json::from_slice::<Value>(&line)
         .ok()
         .filter(Value::is_object)
+        .map(|value| (value, line.len() as u64))
 }
 
 type CodexIdCache = HashMap<PathBuf, (u64, Option<SystemTime>, Option<(u64, u64)>, String)>;
@@ -736,8 +741,12 @@ fn parse_session_uncached(kind: LogKind, path: &Path) -> Option<Parsed> {
     {
         apply_record(&mut parsed, kind, &first);
     }
-    for (_, record) in &items {
+    let mut head_has_request = !parsed.request.is_empty();
+    for (offset, record) in &items {
         apply_record(&mut parsed, kind, record);
+        if *offset < transcript::HEAD_BYTES && !parsed.request.is_empty() {
+            head_has_request = true;
+        }
     }
     let stem = path
         .file_stem()
@@ -756,11 +765,7 @@ fn parse_session_uncached(kind: LogKind, path: &Path) -> Option<Parsed> {
         return None;
     }
     // The tail may contain a later prompt, not the title's first prompt.
-    if items
-        .iter()
-        .any(|(offset, _)| *offset >= transcript::HEAD_BYTES)
-        || parsed.request.is_empty()
-    {
+    if !head_has_request {
         let first = first_request(path, kind);
         if !first.0.is_empty() {
             (parsed.request, parsed.request_lines) = first;
@@ -853,8 +858,11 @@ fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
             if !seen.insert(path.clone()) {
                 continue;
             }
+            if !(fresh(modified) || roots.kept(LogKind::Codex, &path)) {
+                continue;
+            }
             let id = codex_file_id(&path);
-            if !ids.insert(id) || !(fresh(modified) || roots.kept(LogKind::Codex, &path)) {
+            if !ids.insert(id) {
                 continue;
             }
             if let Some(parsed) = parse_session(LogKind::Codex, &path) {
@@ -1604,7 +1612,12 @@ fn session_file(roots: &Roots, provider: &str, session_id: &str) -> Option<(LogK
             for root in roots.codex_dirs() {
                 jsonl_files(root, 5, &mut files);
             }
-            // Rollout file names end with the thread id; confirm against session_meta.
+            // Prefer rollout names ending in the thread id, but allow renamed files.
+            files.sort_by_key(|(path, _)| {
+                !path
+                    .file_stem()
+                    .is_some_and(|s| s.to_string_lossy().ends_with(session_id))
+            });
             files.into_iter().find_map(|(path, _)| {
                 let id = codex_file_id(&path);
                 (id == session_id).then_some((LogKind::Codex, path))
@@ -1612,6 +1625,19 @@ fn session_file(roots: &Roots, provider: &str, session_id: &str) -> Option<(LogK
         }
         _ => None,
     }
+}
+
+/// Local desktop lookup independent of board visibility.
+#[cfg(not(test))]
+pub(crate) fn recorded_cwd(provider: &str, id: &str) -> Option<String> {
+    let roots = Roots::from_settings(&crate::settings::current());
+    if provider == antigravity::PROVIDER {
+        return antigravity::conversation_cwd(&roots, id).filter(|s| !s.is_empty());
+    }
+    let (kind, file) = session_file(&roots, provider, id)?;
+    parse_session(kind, &file)
+        .map(|p| p.cwd)
+        .filter(|s| !s.is_empty())
 }
 
 /// Move a session's transcript (and its subagent folder, for Claude) to the OS

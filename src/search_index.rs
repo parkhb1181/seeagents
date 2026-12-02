@@ -19,7 +19,7 @@ use crate::board::{
     Roots,
     antigravity::{self, IndexEntry},
     history::{all_files, light},
-    redact::summary,
+    redact::{redact, summary},
     tokens::LogKind,
     transcript::{CappedLine, read_line_capped},
 };
@@ -41,7 +41,7 @@ use std::{
 
 pub const FILE_NAME: &str = "search.db";
 /// Bumped when the layout or what is indexed changes: the index is then rebuilt.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 /// Pause after each transcript read, so a first pass over gigabytes of history never
 /// competes with the app for the disk or a core.
 const FILE_PAUSE: Duration = Duration::from_millis(2);
@@ -53,11 +53,13 @@ static PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// One full pass has finished (in this run or an earlier one): searches use the index.
 static READY: AtomicBool = AtomicBool::new(false);
 /// A pass is running right now.
+static FAILED: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// The server is shutting down: a pass in progress stops between files.
 static STOP: AtomicBool = AtomicBool::new(false);
 /// One pass at a time.
 static WRITER: Mutex<()> = Mutex::new(());
+static READERS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Where the index lives. Called when the server starts; nothing is read until the
@@ -68,6 +70,7 @@ pub fn init(data_dir: &Path) {
     }
     READY.store(false, Ordering::Relaxed);
     STOP.store(false, Ordering::Relaxed);
+    FAILED.store(false, Ordering::Relaxed);
     // An index finished by an earlier run is usable at once (and brought up to date
     // by the first pass).
     if let Some(conn) = open_read(&data_dir.join(FILE_NAME))
@@ -84,6 +87,9 @@ pub fn init(data_dir: &Path) {
 /// The index can be built or refreshed. Called only after an indexed search failed.
 pub fn building() -> bool {
     current_path().is_some()
+        && !STOP.load(Ordering::Relaxed)
+        && !FAILED.load(Ordering::Relaxed)
+        && (RUNNING.load(Ordering::Relaxed) || !READY.load(Ordering::Relaxed))
 }
 
 fn current_path() -> Option<PathBuf> {
@@ -140,6 +146,8 @@ fn create_private(path: &Path) -> std::io::Result<()> {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         }
+        #[cfg(windows)]
+        crate::security::restrict_windows_acl(path, false)?;
         return Ok(());
     }
     let mut options = std::fs::OpenOptions::new();
@@ -150,10 +158,13 @@ fn create_private(path: &Path) -> std::io::Result<()> {
         options.mode(0o600);
     }
     match options.open(path) {
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
     }
+    #[cfg(windows)]
+    crate::security::restrict_windows_acl(path, false)?;
+    Ok(())
 }
 
 const SCHEMA: &str = "
@@ -171,6 +182,7 @@ CREATE TABLE IF NOT EXISTS sessions(
     id TEXT NOT NULL,
     title TEXT NOT NULL,
     cwd TEXT NOT NULL,
+    cwd_folded TEXT NOT NULL,
     updated INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated);
@@ -178,7 +190,8 @@ CREATE TABLE IF NOT EXISTS rows(
     rid INTEGER PRIMARY KEY,
     fid INTEGER NOT NULL,
     skey TEXT NOT NULL,
-    role INTEGER NOT NULL
+    role INTEGER NOT NULL,
+    folded TEXT
 );
 CREATE INDEX IF NOT EXISTS rows_fid ON rows(fid);
 CREATE VIRTUAL TABLE IF NOT EXISTS msgs USING fts5(text, tokenize = 'trigram');
@@ -294,6 +307,12 @@ fn candidates(roots: &Roots) -> Vec<Candidate> {
     }
     // Most recent first: what people look for most becomes searchable first.
     out.sort_by_key(|c| std::cmp::Reverse(c.modified));
+    let mut ids = HashSet::new();
+    out.retain(|c| {
+        c.agy
+            .as_ref()
+            .is_none_or(|entry| ids.insert(entry.id.clone()))
+    });
     out
 }
 
@@ -312,16 +331,47 @@ pub fn run_pass(roots: &Roots) -> rusqlite::Result<PassStats> {
     };
     let _one = WRITER.lock().unwrap_or_else(|p| p.into_inner());
     RUNNING.store(true, Ordering::Relaxed);
-    let result = (|| {
+    let build = || {
         let mut conn = open_write(&path)?;
         let stats = index_into(&mut conn, roots, &|| STOP.load(Ordering::Relaxed), true)?;
         if !STOP.load(Ordering::Relaxed) {
             READY.store(true, Ordering::Relaxed);
         }
         Ok(stats)
-    })();
+    };
+    let mut result = build();
+    if result.as_ref().is_err_and(corrupt_index) {
+        READY.store(false, Ordering::Relaxed);
+        // No reader may retain an old WAL connection while the derived index is reset.
+        let reset = {
+            let _exclusive = READERS.write().unwrap_or_else(|e| e.into_inner());
+            reset_index(&path)
+        };
+        result = reset.and_then(|_| build());
+    }
+    FAILED.store(result.is_err(), Ordering::Relaxed);
+    if result.is_err() {
+        READY.store(false, Ordering::Relaxed);
+    }
     RUNNING.store(false, Ordering::Relaxed);
     result
+}
+
+fn corrupt_index(error: &rusqlite::Error) -> bool {
+    matches!(error, rusqlite::Error::SqliteFailure(e, _) if matches!(e.code, rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase))
+}
+
+fn reset_index(path: &Path) -> rusqlite::Result<()> {
+    for suffix in ["-wal", "-shm", ""] {
+        let mut file = path.as_os_str().to_os_string();
+        file.push(suffix);
+        if let Err(e) = std::fs::remove_file(file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(e)));
+        }
+    }
+    Ok(())
 }
 
 struct Known {
@@ -508,6 +558,7 @@ fn index_into(
     }
     let mut seen: HashSet<String> = HashSet::new();
     let mut finished = true;
+    let mut agy_updates = Vec::new();
     for c in candidates(roots) {
         if stop() {
             finished = false;
@@ -533,12 +584,18 @@ fn index_into(
             if let Some(entry) = &c.agy
                 && !old.skey.is_empty()
             {
-                conn.execute(
-                    "UPDATE sessions SET title = CASE WHEN ?2 = '' THEN title ELSE ?2 END,
-                         cwd = CASE WHEN ?3 = '' THEN cwd ELSE ?3 END,
-                         updated = MAX(updated, ?4) WHERE skey = ?1",
-                    params![old.skey, entry.title, entry.cwd, millis(entry.updated)],
-                )?;
+                agy_updates.push((
+                    old.skey.clone(),
+                    entry.title.clone(),
+                    // The inferred folder was stored when the file was indexed.
+                    // Don't rescan unchanged logs merely to refresh the metadata.
+                    if entry.cwd.is_empty() {
+                        antigravity::owned_cwd(&entry.id).unwrap_or_default()
+                    } else {
+                        entry.cwd.clone()
+                    },
+                    millis(entry.updated),
+                ));
             }
             continue;
         }
@@ -568,14 +625,18 @@ fn index_into(
             // fallback title instead of accumulating all messages of a large session.
             let mut fallback = String::new();
             let complete = {
-                let mut row =
-                    tx.prepare_cached("INSERT INTO rows(fid, skey, role) VALUES (?1, ?2, ?3)")?;
+                let mut row = tx.prepare_cached(
+                    "INSERT INTO rows(fid, skey, role, folded) VALUES (?1, ?2, ?3, ?4)",
+                )?;
                 let mut msg = tx.prepare_cached("INSERT INTO msgs(rowid, text) VALUES (?1, ?2)")?;
                 read_messages(c.source, &c.path, meta.len(), stop, |role, text| {
                     if role == 0 && fallback.is_empty() && h.title.is_empty() {
                         fallback = crate::board::plain_request(&crate::board::redact::redact(text));
                     }
-                    row.execute(params![fid, h.skey, role])?;
+                    let folded = (!text.is_ascii())
+                        .then(|| text.to_lowercase())
+                        .filter(|s| *s != text.to_ascii_lowercase());
+                    row.execute(params![fid, h.skey, role, folded])?;
                     msg.execute(params![tx.last_insert_rowid(), text])?;
                     Ok(())
                 })?
@@ -593,13 +654,14 @@ fn index_into(
                 h.title.clone()
             };
             tx.execute(
-                "INSERT INTO sessions(skey, provider, id, title, cwd, updated)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO sessions(skey, provider, id, title, cwd, updated, cwd_folded)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?8)
                  ON CONFLICT(skey) DO UPDATE SET
                     title = CASE WHEN excluded.title = '' OR (excluded.provider = 'antigravity' AND ?7 AND title != '') THEN title ELSE excluded.title END,
                     cwd = CASE WHEN excluded.cwd = '' THEN cwd ELSE excluded.cwd END,
+                    cwd_folded = CASE WHEN excluded.cwd = '' THEN cwd_folded ELSE excluded.cwd_folded END,
                     updated = MAX(updated, excluded.updated)",
-                params![h.skey, h.provider, h.id, title, h.cwd, millis(h.updated), h.title.is_empty()],
+                params![h.skey, h.provider, h.id, title, h.cwd, millis(h.updated), h.title.is_empty(), h.cwd.to_lowercase()],
             )?;
         }
         tx.commit()?;
@@ -615,6 +677,16 @@ fn index_into(
             .map(|(path, k)| (path.clone(), k.fid))
             .collect();
         let tx = conn.transaction()?;
+        for (skey, title, cwd, updated) in agy_updates {
+            tx.execute(
+                "UPDATE sessions SET title = CASE WHEN ?2 = '' THEN title ELSE ?2 END,
+                 cwd = CASE WHEN ?3 = '' THEN cwd ELSE ?3 END,
+                 cwd_folded = CASE WHEN ?3 = '' THEN cwd_folded ELSE ?5 END,
+                 updated = MAX(updated, ?4) WHERE skey = ?1
+                 AND (updated < ?4 OR (?2 != '' AND title != ?2) OR (?3 != '' AND cwd != ?3))",
+                params![skey, title, cwd, updated, cwd.to_lowercase()],
+            )?;
+        }
         for (_, fid) in &gone {
             drop_file_rows(&tx, *fid)?;
             tx.execute("DELETE FROM files WHERE fid = ?1", [fid])?;
@@ -757,7 +829,8 @@ fn date_range(raw: &str, now: DateTime<Local>) -> Option<(Option<i64>, Option<i6
 /// as a word, so nothing typed is silently dropped.
 pub fn parse_query(query: &str, now: DateTime<Local>) -> ParsedQuery {
     let mut out = ParsedQuery::default();
-    for term in query.split_whitespace() {
+    let clean = query.replace('\0', "");
+    for term in clean.split_whitespace() {
         let lower = term.to_lowercase();
         let filter = lower.split_once(':').and_then(|(k, v)| {
             if v.is_empty() {
@@ -837,6 +910,7 @@ fn rfc3339(ms: i64) -> String {
 
 /// Search the index. `None` while it is not built yet (the caller scans instead).
 pub fn search(roots: &Roots, query: &str, limit: usize) -> Option<SearchPage> {
+    let _reader = READERS.read().ok()?;
     if !READY.load(Ordering::Relaxed) {
         return None;
     }
@@ -844,6 +918,7 @@ pub fn search(roots: &Roots, query: &str, limit: usize) -> Option<SearchPage> {
     // All rows and snippets come from the same WAL snapshot during a writer pass.
     let tx = conn.transaction().ok()?;
     if meta(&tx, "roots").as_deref() != Some(roots_key(roots).as_str()) {
+        READY.store(false, Ordering::Relaxed);
         WAKE.notify_one();
         return None;
     }
@@ -889,7 +964,7 @@ fn search_in(
         args.push(SqlValue::Text(p.to_owned()));
     }
     if let Some(project) = &filters.project {
-        session_where.push("s.cwd LIKE ? ESCAPE '\\'".into());
+        session_where.push("s.cwd_folded LIKE ? ESCAPE '\\'".into());
         args.push(SqlValue::Text(like_pattern(project)));
     }
     if let Some(from) = filters.from {
@@ -914,7 +989,7 @@ fn search_in(
                 provider: static_provider(&r.get::<_, String>(0)?),
                 id: r.get(1)?,
                 title: summary(&r.get::<_, String>(2)?, 120),
-                cwd: r.get(3)?,
+                cwd: redact(&r.get::<_, String>(3)?),
                 updated_at: rfc3339(r.get(4)?),
                 role: "user",
                 snippet: String::new(),
@@ -938,7 +1013,7 @@ fn search_in(
         text_args.push(SqlValue::Text(long.join(" AND ")));
     }
     for w in words.iter().filter(|w| w.chars().count() < 3) {
-        text_where.push("msgs.text LIKE ? ESCAPE '\\'".into());
+        text_where.push("COALESCE(r.folded, msgs.text) LIKE ? ESCAPE '\\'".into());
         text_args.push(SqlValue::Text(like_pattern(w)));
     }
     let sql = format!(
@@ -998,7 +1073,7 @@ fn search_in(
             provider: static_provider(&provider),
             id,
             title: summary(&title, 120),
-            cwd,
+            cwd: redact(&cwd),
             updated_at: rfc3339(updated),
             role: if role == 0 { "user" } else { "assistant" },
             snippet: snippet_of(&text, anchor, 160),
@@ -1233,6 +1308,30 @@ mod tests {
                 "{q}"
             );
         }
+        fs::remove_dir_all(&f.dir).ok();
+    }
+
+    #[test]
+    fn short_unicode_search_and_duplicate_agy_copies() {
+        let mut f = fixture("unicode");
+        write_jsonl(
+            &f.dir.join("claude/-work-ubung/unicode.jsonl"),
+            &[
+                json!({"type":"user","cwd":"/work/Übung","message":{"role":"user","content":"Über"}}),
+            ],
+        );
+        let other = f.dir.join("agy-other");
+        let original = antigravity::transcript_path(&f.roots.antigravity[0], "cccc3333");
+        let copy = antigravity::transcript_path(&other, "cccc3333");
+        fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        fs::copy(original, copy).unwrap();
+        f.roots.antigravity.push(other);
+        pass(&mut f);
+        assert_eq!(find(&f, "üb project:übung").len(), 1);
+        let hit = find(&f, "quarterly");
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].matches, 1);
+        assert_eq!(find(&f, "quar\0terly").len(), 1);
         fs::remove_dir_all(&f.dir).ok();
     }
 

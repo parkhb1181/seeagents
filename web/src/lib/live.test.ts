@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { addPending, caughtUp, cutAt, PENDING_TTL_MS, reconcilePending, revealStep, sameMessage, sinceIndex, splitStable, extendStable, sseFrames, type Pending } from './live';
+import { addPending, observeNewestPage, caughtUp, cutAt, PENDING_TTL_MS, reconcilePending, revealStep, sameMessage, sinceIndex, splitStable, extendStable, sseFrames, type Pending } from './live';
 
 const K = 'claude:s1';
 const base = { key: K, at: 1000, state: 'sent' as const };
@@ -37,29 +37,29 @@ describe('pending messages', () => {
     expect(sameMessage('token: [REDACTED]\n\n[Image: /tmp/a.png]', 'token: abc123')).toBe(true);
   });
 
-  it('stay until the transcript shows one more copy than when sent', () => {
-    let list: Pending[] = [];
-    list = addPending(list, { ...base, id: 1, text: 'continue' }, ['continue']);
-    expect(list[0].baseline).toBe(1);
-    // The old "continue" is not this one.
-    expect(reconcilePending(list, K, ['continue'], 2000)).toBe(list);
-    expect(reconcilePending(list, K, ['continue', 'continue'], 2000)).toEqual([]);
-  });
+  const event = (offset: number, text: string, index = 0) =>
+    ({ kind: 'user', offset, index, text, file: '', failed: false, timestamp: '' });
 
-  it('count same-text messages still waiting', () => {
-    let list: Pending[] = [];
-    list = addPending(list, { ...base, id: 1, text: 'go' }, []);
-    list = addPending(list, { ...base, id: 2, text: 'go' }, []);
-    expect(list.map((p) => p.baseline)).toEqual([0, 1]);
-    expect(reconcilePending(list, K, ['go'], 2000).map((p) => p.id)).toEqual([2]);
+  it('ignores prepended copies and acknowledges one send per new event', () => {
+    observeNewestPage(K, [event(10, 'go')]);
+    let list = addPending([], { ...base, id: 1, text: 'go' }, ['go']);
+    list = addPending(list, { ...base, id: 2, text: 'go' }, ['go']);
+    expect(reconcilePending(list, K, ['go', 'go'], 2000)).toBe(list);
+    observeNewestPage(K, [event(10, 'go'), event(10, 'go', 1)]);
+    list = reconcilePending(list, K, ['go', 'go', 'go'], 2000);
+    expect(list.map(p => p.id)).toEqual([2]);
+    expect(reconcilePending(list, K, [], 2000)).toBe(list);
+    observeNewestPage(K, [event(11, 'go')]);
+    expect(reconcilePending(list, K, [], 2000)).toEqual([]);
   });
 
   it('leave other sessions and failed sends alone, and expire stale ones', () => {
+    observeNewestPage(K, [event(2, 'a'), event(3, 'b'), event(4, 'c')]);
     const list: Pending[] = [
-      { ...base, id: 1, text: 'a', baseline: 0 },
-      { ...base, id: 2, key: 'codex:t', text: 'a', baseline: 0 },
-      { ...base, id: 3, text: 'b', baseline: 0, state: 'failed' },
-      { ...base, id: 4, text: 'c', baseline: 0, state: 'sending' },
+      { ...base, id: 1, text: 'a', cursor: { offset: 1, index: 0 } },
+      { ...base, id: 2, key: 'codex:t', text: 'a', cursor: { offset: 1, index: 0 } },
+      { ...base, id: 3, text: 'b', cursor: { offset: 1, index: 0 }, state: 'failed' },
+      { ...base, id: 4, text: 'c', cursor: { offset: 1, index: 0 }, state: 'sending' },
     ];
     expect(reconcilePending(list, K, ['a', 'b'], 2000).map((p) => p.id)).toEqual([2, 3, 4]);
     expect(reconcilePending(list, K, [], 1000 + PENDING_TTL_MS + 1).map((p) => p.id)).toEqual([2, 3, 4]);

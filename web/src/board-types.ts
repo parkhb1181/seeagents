@@ -59,6 +59,13 @@ export interface SubagentSummary {
   researching?: boolean;
 }
 
+export interface NeedsInfo {
+  source: 'registry' | 'approval_event' | 'heuristic' | 'question_event' | 'owned';
+  kind: 'permission' | 'question' | 'unknown';
+  tool: string | null;
+  command: string | null;
+}
+
 export interface BoardSession {
   id: string;
   provider: BoardProvider;
@@ -68,6 +75,7 @@ export interface BoardSession {
   model: string | null;
   effort: string | null;
   status: AgentStatus;
+  needs?: NeedsInfo | null;
   writer: WriterState;
   reported_status: string | null;
   doing: string;

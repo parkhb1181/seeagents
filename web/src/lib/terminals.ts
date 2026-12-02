@@ -47,13 +47,10 @@ export function setDrawerOpen(key: string, open: boolean): void {
   }
 }
 
-
-/** A discarded desktop layout owns its terminal tabs and session drawers.
- * A remote layout must never close the desktop's shells. */
-export function discardLayoutTerminals(panes: LayoutPane[], remote: boolean, close: (id: string) => Promise<unknown>): void {
+/** A saved layout can describe shells still in use by another window. */
+export function discardLayoutTerminals(panes: LayoutPane[], remote: boolean, _close: (id: string) => Promise<unknown>): void {
   if (remote) return;
   for (const pane of panes) {
     if (!isTerminal(pane)) setDrawerOpen(`${pane.provider}:${pane.id}`, false);
-    close(isTerminal(pane) ? pane.id : sessionTermId(pane.provider, pane.id)).catch(() => undefined);
   }
 }

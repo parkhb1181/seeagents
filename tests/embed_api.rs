@@ -71,9 +71,75 @@ async fn shell_can_start_query_and_stop_the_server() {
     let stored = std::fs::read_to_string(dir.join("store.json")).unwrap();
     assert!(stored.contains("\"trayIcon\": \"face\""));
 
-    server.shutdown().await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), server.shutdown())
+        .await
+        .expect("idle embedded server should stop within two seconds");
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.join("server.lock"))
+        .unwrap();
+    lock.try_lock().expect("shutdown released the writer lock");
+    drop(lock);
     assert!(http.get(format!("{url}/api/health")).send().await.is_err());
     assert!(!dir.join("server.json").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn stalled_http_clients_release_the_directory_after_the_drain_deadline() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = temp_dir("stalled-http");
+    let web = dir.join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::File::create(web.join("index.html"))
+        .unwrap()
+        .set_len(64 * 1024 * 1024)
+        .unwrap();
+    let server = seeagents::run(ServerOptions {
+        static_dir: Some(web),
+        ..options(&dir)
+    })
+    .await
+    .unwrap();
+    // Leave both connections open: one client stops sending its request body,
+    // the other stops reading a response much larger than the socket buffer.
+    let mut clients = Vec::new();
+    for (request, expected) in [
+        (
+            "POST /api/auth/exchange HTTP/1.1\r\nContent-Type: application/json\r\nX-SeeAgents: 1\r\nContent-Length: 64\r\nExpect: 100-continue",
+            b"HTTP/1.1 100",
+        ),
+        ("GET /index.html HTTP/1.1", b"HTTP/1.1 200"),
+    ] {
+        let mut socket = tokio::net::TcpStream::connect(server.addr()).await.unwrap();
+        socket
+            .write_all(format!("{request}\r\nHost: {}\r\n\r\n", server.addr()).as_bytes())
+            .await
+            .unwrap();
+        let mut status = [0; 12];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            socket.read_exact(&mut status),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&status, expected);
+        clients.push(socket);
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(3), server.shutdown())
+        .await
+        .expect("stalled clients kept the server alive");
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.join("server.lock"))
+        .unwrap();
+    lock.try_lock()
+        .expect("stalled clients kept the writer lock");
+    drop((lock, clients));
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -97,9 +97,9 @@ fn db_time(raw: &str) -> Option<SystemTime> {
 /// Every summary row, or `None` when the database cannot be read. The app writes the
 /// database concurrently in WAL mode: a plain read-only open sees the newest rows;
 /// `immutable` (never touches the WAL) is the fallback when that open fails.
-fn read_summaries(db: &Path) -> Option<Vec<Summary>> {
+fn read_summaries(db: &Path, stop: &dyn Fn() -> bool) -> Option<Vec<Summary>> {
     use rusqlite::{Connection, OpenFlags};
-    if !db.is_file() {
+    if stop() || !db.is_file() {
         return None;
     }
     let mut uri = url::Url::from_file_path(db).ok()?;
@@ -139,19 +139,25 @@ fn read_summaries(db: &Path) -> Option<Vec<Summary>> {
             })
         });
         if let Ok(rows) = rows {
-            return Some(rows.flatten().filter(|s| is_safe_id(&s.id)).collect());
+            return Some(
+                rows.flatten()
+                    .take_while(|_| !stop())
+                    .filter(|s| is_safe_id(&s.id))
+                    .collect(),
+            );
         }
     }
     None
 }
 
 /// Conversation folders that have a transcript: (id, transcript, mtime).
-fn brain_transcripts(root: &Path) -> Vec<(String, PathBuf, SystemTime)> {
+fn brain_transcripts(root: &Path, stop: &dyn Fn() -> bool) -> Vec<(String, PathBuf, SystemTime)> {
     let Ok(entries) = std::fs::read_dir(root.join("brain")) else {
         return Vec::new();
     };
     entries
         .flatten()
+        .take_while(|_| !stop())
         .filter_map(|entry| {
             let id = entry.file_name().to_str()?.to_owned();
             if !is_safe_id(&id) {
@@ -617,15 +623,19 @@ struct Conversation {
 }
 
 /// Top-level conversations with a transcript, plus child agents by parent id.
-fn conversations(root: &Path) -> (Vec<Conversation>, HashMap<String, Vec<Conversation>>) {
-    let files = brain_transcripts(root);
+fn conversations(
+    root: &Path,
+    stop: &dyn Fn() -> bool,
+) -> (Vec<Conversation>, HashMap<String, Vec<Conversation>>) {
+    let files = brain_transcripts(root, stop);
     let mut by_id: HashMap<String, (PathBuf, SystemTime)> = files
         .into_iter()
         .map(|(id, path, modified)| (id, (path, modified)))
         .collect();
     let mut top = Vec::new();
     let mut children: HashMap<String, Vec<Conversation>> = HashMap::new();
-    let summaries = read_summaries(&root.join("conversation_summaries.db")).unwrap_or_default();
+    let summaries =
+        read_summaries(&root.join("conversation_summaries.db"), stop).unwrap_or_default();
     let mut listed: HashSet<String> = HashSet::new();
     for summary in summaries {
         let Some((path, written)) = by_id.get(&summary.id).cloned() else {
@@ -748,7 +758,7 @@ pub(super) fn board_sessions(
     let mut children: HashMap<String, Vec<Conversation>> = HashMap::new();
     let mut seen = std::collections::HashSet::new();
     for root in &roots.antigravity {
-        let (t, c) = conversations(root);
+        let (t, c) = conversations(root, &|| false);
         top.extend(t.into_iter().filter(|conv| seen.insert(conv.id.clone())));
         for (parent, kids) in c {
             let children = children.entry(parent).or_default();
@@ -941,7 +951,7 @@ pub(super) fn conversation_cwd(roots: &Roots, id: &str) -> Option<String> {
         .antigravity
         .iter()
         .find(|root| transcript_path(root, id) == path)?;
-    let from_db = read_summaries(&root.join("conversation_summaries.db"))
+    let from_db = read_summaries(&root.join("conversation_summaries.db"), &|| false)
         .unwrap_or_default()
         .into_iter()
         .find(|s| s.id == id)
@@ -971,9 +981,10 @@ pub(crate) struct IndexEntry {
 
 /// Top-level conversations with a transcript under one Antigravity root (child agents
 /// are part of their parent's run and are not listed).
-pub(crate) fn index_entries(root: &Path) -> Vec<IndexEntry> {
-    let (top, _) = conversations(root);
+pub(crate) fn index_entries(root: &Path, stop: &dyn Fn() -> bool) -> Vec<IndexEntry> {
+    let (top, _) = conversations(root, stop);
     top.into_iter()
+        .take_while(|_| !stop())
         .map(|c| {
             let updated = activity(&c);
             let (title, cwd) = c
@@ -1024,7 +1035,7 @@ pub(crate) fn transcripts_since(
 ) -> Vec<(PathBuf, SystemTime, String)> {
     let mut out: HashMap<String, (PathBuf, SystemTime, String)> = HashMap::new();
     for root in &roots.antigravity {
-        let files: Vec<_> = brain_transcripts(root)
+        let files: Vec<_> = brain_transcripts(root, &|| false)
             .into_iter()
             .filter(|(_, _, modified)| *modified >= since)
             .collect();
@@ -1032,7 +1043,7 @@ pub(crate) fn transcripts_since(
             continue;
         }
         let folders: HashMap<String, String> =
-            read_summaries(&root.join("conversation_summaries.db"))
+            read_summaries(&root.join("conversation_summaries.db"), &|| false)
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(|s| Some((s.id.clone(), workspace_dir(&s.workspace_uris)?)))
@@ -1107,7 +1118,7 @@ pub(super) fn subagent_detail(
     now: SystemTime,
 ) -> Option<SubagentDetail> {
     let child = roots.antigravity.iter().find_map(|root| {
-        let (_, mut children) = conversations(root);
+        let (_, mut children) = conversations(root, &|| false);
         children
             .remove(session_id)?
             .into_iter()

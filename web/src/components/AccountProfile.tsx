@@ -40,8 +40,17 @@ export function useProfiles(): AccountProfile[] | null {
   useEffect(() => {
     if (phoneMode()) return;
     listeners.add(setList);
-    reloadProfiles().catch(() => { if (!cache && !inflight) publish([]); });
+    let active = true;
+    let retry: ReturnType<typeof setTimeout>;
+    const load = () => {
+      reloadProfiles().catch(() => {
+        if (active && cache === null) retry = setTimeout(load, 5000);
+      });
+    };
+    load();
     return () => {
+      active = false;
+      clearTimeout(retry);
       listeners.delete(setList);
     };
   }, []);

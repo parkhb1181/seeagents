@@ -1,4 +1,4 @@
-import type { LayoutState, PaneRef } from '../types';
+import type { LayoutPane, LayoutState } from '../types';
 
 export const MAX_PANES = 4;
 /** Pane widths (and heights) are integer weights; a full row (column) adds up to this. */
@@ -13,12 +13,14 @@ export type SplitSide = 'left' | 'right' | 'top' | 'bottom';
 
 export type LayoutAction =
   /** Sidebar click: focus it if already open, otherwise show it in the focused pane. */
-  | { type: 'open'; ref: PaneRef }
+  | { type: 'open'; ref: LayoutPane }
   /** Drop on the "Open here" zone of pane `index`. */
-  | { type: 'replace'; index: number; ref: PaneRef }
+  | { type: 'replace'; index: number; ref: LayoutPane }
   /** Drop on an edge of pane `index` (or Ctrl+\ with index = focus). Default side: right. */
-  | { type: 'split'; index: number; ref: PaneRef; side?: SplitSide }
+  | { type: 'split'; index: number; ref: LayoutPane; side?: SplitSide }
   | { type: 'close'; index: number }
+  /** Tab dragged from `from` to `to`: the pane moves, the grid of slots stays. */
+  | { type: 'move'; from: number; to: number }
   | { type: 'focus'; index: number }
   | { type: 'view'; view: LayoutState['view'] }
   | { type: 'sidebar'; open?: boolean }
@@ -28,12 +30,13 @@ export type LayoutAction =
   | { type: 'resizeRows'; col: number; sizes: number[] | null }
   | { type: 'restore'; layout: Partial<LayoutState> | null | undefined };
 
-export const paneKey = (ref: PaneRef) => `${ref.provider}:${ref.id}`;
-const same = (a: PaneRef, b: PaneRef) => a.provider === b.provider && a.id === b.id;
-const indexOf = (panes: PaneRef[], ref: PaneRef) => panes.findIndex((p) => same(p, ref));
+export const paneKey = (ref: LayoutPane) => `${ref.provider}:${ref.id}`;
+const same = (a: LayoutPane, b: LayoutPane) => a.provider === b.provider && a.id === b.id;
+const indexOf = (panes: LayoutPane[], ref: LayoutPane) => panes.findIndex((p) => same(p, ref));
 const clamp = (n: number, max: number) =>
   Math.max(0, Math.min(Number.isFinite(n) ? Math.trunc(n) : 0, max));
-const pick = (ref: PaneRef): PaneRef => ({ provider: ref.provider, id: ref.id });
+const pick = (ref: LayoutPane): LayoutPane =>
+  ref.provider === 'terminal' ? { provider: 'terminal', id: ref.id, cwd: ref.cwd } : { provider: ref.provider, id: ref.id };
 
 /** Valid custom widths for `count` panes, or null (equal widths). */
 export function validSizes(sizes: unknown, count: number): number[] | null {
@@ -66,7 +69,7 @@ export const equalSizes = (count: number) => Array.from({ length: count }, () =>
 
 /** A column of panes stacked top to bottom. */
 export interface Column {
-  panes: PaneRef[];
+  panes: LayoutPane[];
   /** Flat indexes of its panes in `state.panes`. */
   start: number;
   /** Height weights (custom), or null for equal heights. */
@@ -113,7 +116,7 @@ export function cellOf(state: Pick<LayoutState, 'panes' | 'rows'>, i: number): {
 }
 
 interface Grid {
-  cols: { panes: PaneRef[]; heights: number[] | null }[];
+  cols: { panes: LayoutPane[]; heights: number[] | null }[];
   widths: number[] | null;
 }
 
@@ -123,7 +126,7 @@ function toGrid(state: LayoutState): Grid {
 }
 
 /** Back to flat state; custom sizes are only kept while they differ from equal shares. */
-function fromGrid(state: LayoutState, grid: Grid, focusRef: PaneRef | null): LayoutState {
+function fromGrid(state: LayoutState, grid: Grid, focusRef: LayoutPane | null): LayoutState {
   const cols = grid.cols.filter((c) => c.panes.length > 0);
   const panes = cols.flatMap((c) => c.panes);
   const rows = cols.map((c) => c.panes.length);
@@ -149,7 +152,7 @@ function fromGrid(state: LayoutState, grid: Grid, focusRef: PaneRef | null): Lay
 const isEqual = (sizes: number[]) => sizes.every((n) => Math.abs(n - SIZE_TOTAL / sizes.length) <= 1);
 
 /** Take a pane out of the grid; its column's neighbour (or the neighbour column) gets the space. */
-function removeFromGrid(grid: Grid, ref: PaneRef): void {
+function removeFromGrid(grid: Grid, ref: LayoutPane): void {
   for (let c = 0; c < grid.cols.length; c++) {
     const col = grid.cols[c];
     const r = indexOf(col.panes, ref);
@@ -171,7 +174,7 @@ function removeFromGrid(grid: Grid, ref: PaneRef): void {
   }
 }
 
-function findInGrid(grid: Grid, ref: PaneRef): { col: number; row: number } | null {
+function findInGrid(grid: Grid, ref: LayoutPane): { col: number; row: number } | null {
   for (let c = 0; c < grid.cols.length; c++) {
     const r = indexOf(grid.cols[c].panes, ref);
     if (r >= 0) return { col: c, row: r };
@@ -181,11 +184,13 @@ function findInGrid(grid: Grid, ref: PaneRef): { col: number; row: number } | nu
 
 /** Drop malformed entries and duplicates, cap at MAX_PANES, clamp focus. */
 export function normalizeLayout(input: Partial<LayoutState> | null | undefined): LayoutState {
-  const panes: PaneRef[] = [];
+  const panes: LayoutPane[] = [];
   const raw = Array.isArray(input?.panes) ? input.panes : [];
   for (const p of raw) {
     if (!p || typeof p.id !== 'string' || !p.id) continue;
-    if (p.provider !== 'claude' && p.provider !== 'codex' && p.provider !== 'antigravity') continue;
+    if (p.provider === 'terminal') {
+      if (typeof (p as { cwd?: unknown }).cwd !== 'string' || !(p as { cwd: string }).cwd) continue;
+    } else if (p.provider !== 'claude' && p.provider !== 'codex' && p.provider !== 'antigravity') continue;
     if (indexOf(panes, p) >= 0) continue;
     if (panes.length >= MAX_PANES) break;
     panes.push(pick(p));
@@ -216,7 +221,14 @@ export function layoutReducer(state: LayoutState, action: LayoutAction): LayoutS
       const at = indexOf(state.panes, action.ref);
       if (at >= 0) return at === state.focus ? state : { ...state, focus: at };
       if (state.panes.length === 0) return { ...state, panes: [pick(action.ref)], focus: 0 };
-      const focus = clamp(state.focus, last);
+      let focus = clamp(state.focus, last);
+      // A sidebar click is not an explicit terminal close. Keep terminal tabs
+      // alive when opening a conversation from the list.
+      if (state.panes[focus].provider === 'terminal') {
+        if (state.panes.length < MAX_PANES) return layoutReducer(state, { type: 'split', index: focus, ref: action.ref });
+        focus = state.panes.findIndex((p) => p.provider !== 'terminal');
+        if (focus < 0) return state;
+      }
       const panes = state.panes.slice();
       panes[focus] = pick(action.ref);
       return { ...state, panes, focus };
@@ -226,6 +238,7 @@ export function layoutReducer(state: LayoutState, action: LayoutAction): LayoutS
       const i = clamp(action.index, last);
       const j = indexOf(state.panes, action.ref);
       if (j === i) return state.focus === i ? state : { ...state, focus: i };
+      if (j < 0 && state.panes[i].provider === 'terminal') return state;
       const panes = state.panes.slice();
       // Already open elsewhere: swap, so no session is ever shown twice.
       if (j >= 0) panes[j] = panes[i];
@@ -278,6 +291,19 @@ export function layoutReducer(state: LayoutState, action: LayoutAction): LayoutS
       if (action.index < focus) focus -= 1;
       const next = fromGrid(state, grid, null);
       return { ...next, focus: clamp(focus, Math.max(0, next.panes.length - 1)) };
+    }
+    case 'move': {
+      const n = state.panes.length;
+      const from = action.from;
+      if (from < 0 || from >= n) return state;
+      const to = clamp(action.to, n - 1);
+      if (from === to) return state;
+      const panes = state.panes.slice();
+      const [moved] = panes.splice(from, 1);
+      panes.splice(to, 0, moved);
+      const focusRef = state.panes[state.focus] ?? null;
+      const focus = focusRef ? indexOf(panes, focusRef) : 0;
+      return { ...state, panes, focus: Math.max(0, focus) };
     }
     case 'focus': {
       if (action.index < 0 || action.index >= state.panes.length || action.index === state.focus) {

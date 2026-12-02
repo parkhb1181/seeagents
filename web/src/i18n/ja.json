@@ -726,11 +726,32 @@
   },
   "terminal": {
     "title": "このフォルダーでターミナル",
-    "open": "セッションのフォルダーのシェル",
+    "open": "シェル接続済み",
     "connecting": "開いています…",
     "closed": "ターミナルが閉じました。",
     "resume": "このセッションをここで再開",
-    "reopen": "もう一度開く"
+    "reopen": "もう一度開く",
+    "resize": "ターミナルのサイズ変更",
+    "collapse": "ターミナルを折りたたむ",
+    "end": "ターミナルを終了"
+  },
+  "tabs": {
+    "label": "開いているタブ",
+    "add": "タブを追加",
+    "close": "{title} を閉じる",
+    "newSession": "新しい {agent} セッション",
+    "terminal": "ターミナル",
+    "openSession": "既存のセッションを開く",
+    "full": "{n} 個のペインが開いています。タブを閉じて追加してください。",
+    "pickFolder": "フォルダーを選択",
+    "noFolders": "最近のフォルダーなし",
+    "browse": "参照…",
+    "pickFailed": "フォルダーを選択できませんでした。",
+    "back": "戻る",
+    "searchSessions": "セッションを検索",
+    "noMatch": "一致するセッションなし",
+    "closeTerminal": "{name} のターミナルを閉じる",
+    "phoneNoTerminal": "リモートではターミナルを利用できません。"
   },
   "git": {
     "stagedOnly": "ステージ済みのみ",

@@ -190,6 +190,8 @@ impl ServerHandle {
         if let Some(tx) = self.shutdown.take() {
             self.remote.shutdown();
             self.oauth.shutdown();
+            #[cfg(not(test))] // tests share one process: never end another test's terminal
+            crate::terminal::close_all();
             let _ = std::fs::remove_file(&self.port_file);
             let _ = tx.send(());
         }
@@ -797,6 +799,8 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
             post(post_terminal_ticket),
         )
         .route("/terminal/ws", get(get_terminal_ws))
+        .route("/terminal/ticket", post(post_folder_terminal_ticket))
+        .route("/terminal/{id}", axum::routing::delete(delete_terminal))
         .route("/sessions/open", post(post_open_native_app))
         .route("/sessions/focus", post(post_focus_session))
         .route("/sessions/send", post(post_send_session_prompt))
@@ -3086,8 +3090,12 @@ async fn post_terminal_ticket(
 ) -> axum::response::Response {
     match crate::remote::board_cwd(&provider.to_ascii_lowercase(), &id).await {
         Some(cwd) if std::path::Path::new(&cwd).is_dir() => {
-            Json(serde_json::json!({ "ticket": crate::terminal::issue(cwd.into()) }))
-                .into_response()
+            let term = crate::terminal::session_term_id(&provider.to_ascii_lowercase(), &id);
+            Json(serde_json::json!({
+                "ticket": crate::terminal::issue(term.clone(), cwd.into()),
+                "term": term,
+            }))
+            .into_response()
         }
         _ => (
             StatusCode::NOT_FOUND,
@@ -3095,6 +3103,39 @@ async fn post_terminal_ticket(
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize)]
+struct FolderTerminalReq {
+    /// `term-…`, chosen by the page; the same id attaches to the same shell again.
+    id: String,
+    cwd: String,
+}
+
+/// A single-use ticket for a terminal of its own in a folder (a terminal tab). The
+/// folder must be an existing directory given as an absolute path.
+async fn post_folder_terminal_ticket(
+    Json(req): Json<FolderTerminalReq>,
+) -> axum::response::Response {
+    if !req.id.starts_with("term-") || !crate::terminal::valid_id(&req.id) {
+        return error_json(StatusCode::BAD_REQUEST, "bad_id", "invalid terminal id");
+    }
+    match crate::terminal::checked_dir(&req.cwd) {
+        Some(cwd) => Json(serde_json::json!({
+            "ticket": crate::terminal::issue(req.id.clone(), cwd),
+            "term": req.id,
+        }))
+        .into_response(),
+        None => error_json(StatusCode::BAD_REQUEST, "bad_folder", "not a folder"),
+    }
+}
+
+/// End a terminal (its tab or drawer was closed).
+async fn delete_terminal(Path(id): Path<String>) -> axum::response::Response {
+    if !crate::terminal::valid_id(&id) {
+        return error_json(StatusCode::BAD_REQUEST, "bad_id", "invalid terminal id");
+    }
+    Json(serde_json::json!({ "closed": crate::terminal::close(&id) })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -3108,7 +3149,7 @@ async fn get_terminal_ws(
     Query(q): Query<TerminalQuery>,
 ) -> axum::response::Response {
     match crate::terminal::redeem(&q.ticket) {
-        Some(cwd) => ws.on_upgrade(move |socket| crate::terminal::serve(socket, cwd)),
+        Some(ticket) => ws.on_upgrade(move |socket| crate::terminal::serve(socket, ticket)),
         None => (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "bad_ticket" })),

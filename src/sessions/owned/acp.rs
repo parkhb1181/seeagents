@@ -1210,10 +1210,9 @@ pub fn quota_error(id: &str) -> Option<(String, Option<std::time::SystemTime>)> 
     let owned = OWNED.try_lock().ok()?;
     let key = key(AGY, id);
     owned.get(&key).filter(|run| alive(run))?;
-    let error = lock(run_tracker()).last_error.get(&key).cloned()?;
-    let at = registry::get(&key)
-        .and_then(|record| chrono::DateTime::from_timestamp_millis(record.last_used))
-        .map(std::time::SystemTime::from);
+    let tracker = lock(run_tracker());
+    let error = tracker.last_error.get(&key).cloned()?;
+    let at = tracker.error_at.get(&key).copied();
     Some((error, at))
 }
 
@@ -1906,6 +1905,11 @@ pub async fn send(
 ) -> Result<(), String> {
     let old = {
         let mut owned = OWNED.lock().await;
+        if registry::eviction_pending(&key(AGY, id)) {
+            return Err(
+                "The previous session process is still exiting; try again in a moment".into(),
+            );
+        }
         match owned.get_mut(&key(AGY, id)).filter(|r| alive(r)) {
             Some(run) if run.choice.skip_permissions == choice.skip_permissions => {
                 let epoch = run.epoch.load(Ordering::SeqCst);
@@ -2103,6 +2107,7 @@ pub(super) async fn release(k: &str) -> Option<u32> {
     if owned.get(k).is_some_and(|r| idle(id, r))
         && let Some(run) = owned.remove(k)
     {
+        registry::evicting(k, run.pid);
         Some(run.pid)
     } else {
         None

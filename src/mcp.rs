@@ -793,7 +793,10 @@ async fn handle_mcp_request(req: Value, id: Value) -> Value {
                 }
                 "seeagents_delegate" => {
                     let str_arg = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
-                    let target = args.get("to").map(|v| v.as_str().unwrap_or(""));
+                    let target = args
+                        .get("to")
+                        .filter(|v| !v.is_null())
+                        .map(|v| v.as_str().unwrap_or(""));
                     let to = target.and_then(crate::delegate::Target::parse);
                     let cwd = std::path::PathBuf::from(str_arg("cwd"));
                     if target.is_some_and(|v| !v.eq_ignore_ascii_case("auto")) && to.is_none() {

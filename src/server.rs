@@ -183,7 +183,9 @@ impl ServerHandle {
         &self.api_token
     }
 
-    fn stop_background(&mut self) {
+    fn stop_background(&mut self) -> Vec<tokio::sync::watch::Receiver<bool>> {
+        #[allow(unused_mut)]
+        let mut terminals = Vec::new();
         for task in self.background.drain(..) {
             task.abort();
         }
@@ -193,17 +195,20 @@ impl ServerHandle {
             crate::notices::stop_watcher();
             self.oauth.shutdown();
             #[cfg(not(test))] // tests share one process: never end another test's terminal
-            crate::terminal::close_all();
+            {
+                terminals = crate::terminal::close_all();
+            }
             let _ = std::fs::remove_file(&self.port_file);
             let _ = tx.send(());
         }
+        terminals
     }
 
     /// Stop accepting connections, let in-flight requests finish (up to 1.5 seconds),
     /// stop the background jobs, end the agent processes SeeAgents runs itself (up to
     /// 3 seconds) and remove the port file.
     pub async fn shutdown(mut self) {
-        self.stop_background();
+        let terminals = self.stop_background();
         // In-flight requests get a moment; the page's open connections (live
         // streams, keep-alive) are not worth keeping the app from quitting.
         if let Some(mut task) = self.serve_task.take()
@@ -213,6 +218,16 @@ impl ServerHandle {
         {
             task.abort();
             let _ = task.await;
+        }
+        if tokio::time::timeout(Duration::from_secs(3), async {
+            for mut done in terminals {
+                let _ = done.wait_for(|finished| *finished).await;
+            }
+        })
+        .await
+        .is_err()
+        {
+            tracing::warn!("terminals did not all stop in time");
         }
         if tokio::time::timeout(Duration::from_secs(3), owned::stop_all())
             .await
@@ -228,7 +243,7 @@ impl ServerHandle {
         if let Some(task) = self.serve_task.take() {
             let _ = task.await;
         }
-        self.stop_background();
+        self.shutdown().await;
     }
 }
 
@@ -504,6 +519,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         }
     });
 
+    crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
     // Warm the agent board so the first window opens on data instead of a spinner.
     // Tied to background tasks so tests and `--no-background` runs never scan logs early.
     if opts.background_tasks {
@@ -948,6 +964,7 @@ async fn get_settings(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 /// Things that have to happen outside the store when a setting changes.
 async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings) {
     settings::set_current(new.clone());
+    crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
     if old.privacy.redact_secrets != new.privacy.redact_secrets {
         board::clear_caches();
     }
@@ -1143,6 +1160,7 @@ async fn refresh_all_accounts(state: &AppState) -> bool {
             saved = false;
         }
     }
+    crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
     saved
 }
 
@@ -1617,11 +1635,14 @@ async fn post_manual_account(
     };
 
     match state.store.upsert_account(account).await {
-        Ok(saved) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({ "id": saved.id })),
-        )
-            .into_response(),
+        Ok(saved) => {
+            crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({ "id": saved.id })),
+            )
+                .into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e })),
@@ -1729,7 +1750,10 @@ async fn patch_account(
         .await;
 
     match res {
-        Ok(Some(_)) => StatusCode::OK.into_response(),
+        Ok(Some(_)) => {
+            crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
+            StatusCode::OK.into_response()
+        }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1744,7 +1768,10 @@ async fn delete_account(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     match state.store.delete_account(&id).await {
-        Ok(true) => StatusCode::OK.into_response(),
+        Ok(true) => {
+            crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
+            StatusCode::OK.into_response()
+        }
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1774,7 +1801,9 @@ async fn post_refresh_one(
         );
     }
     match sync_existing_account(&state, acc).await {
-        Ok(true) => {}
+        Ok(true) => {
+            crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
+        }
         Ok(false) => return StatusCode::NOT_FOUND.into_response(),
         Err(_) => {
             return error_json(
@@ -2551,7 +2580,13 @@ async fn post_session_compact(
 }
 
 async fn post_stop_session_run(Json(req): Json<sessions::StopSessionRunReq>) -> impl IntoResponse {
-    Json(sessions::stop_session_run(req).await)
+    let result = sessions::stop_session_run(req).await;
+    let status = if result.ok {
+        StatusCode::OK
+    } else {
+        StatusCode::BAD_GATEWAY
+    };
+    (status, Json(result))
 }
 
 /// Ask the system folder picker for a folder (new session, schedules).
@@ -2801,7 +2836,7 @@ const BOARD_FIRST_BUILD_WAIT: Duration = Duration::from_secs(120);
 /// The unredacted paths never go into the HTTP response.
 #[derive(Default)]
 pub(crate) struct BoardAccess {
-    pub(crate) sessions: HashMap<String, HashMap<String, String>>,
+    pub(crate) sessions: HashMap<String, HashMap<String, Option<String>>>,
     pub(crate) folders: std::collections::HashSet<String>,
 }
 
@@ -2817,13 +2852,11 @@ impl BoardAccess {
             .chain(&groups.stopped)
             .chain(&groups.done)
         {
-            if let Some(cwd) = &session.actual_cwd {
-                access
-                    .sessions
-                    .entry(session.provider.to_owned())
-                    .or_default()
-                    .insert(session.id.clone(), cwd.clone());
-            }
+            access
+                .sessions
+                .entry(session.provider.to_owned())
+                .or_default()
+                .insert(session.id.clone(), session.actual_cwd.clone());
             // Folder-only requests are restricted to paths shown on the board.
             if let Some(cwd) = &session.cwd {
                 access.folders.insert(cwd.clone());
@@ -2832,8 +2865,11 @@ impl BoardAccess {
         access
     }
 
-    pub(crate) fn cwd(&self, provider: &str, id: &str) -> Option<String> {
+    pub(crate) fn session(&self, provider: &str, id: &str) -> Option<Option<String>> {
         self.sessions.get(provider)?.get(id).cloned()
+    }
+    pub(crate) fn cwd(&self, provider: &str, id: &str) -> Option<String> {
+        self.session(provider, id).flatten()
     }
 }
 
@@ -2970,7 +3006,16 @@ pub(crate) async fn cached_board() -> Option<Bytes> {
 /// Phone authorization and session folder lookup use the same cached generation
 /// as the board response, with no log reads or process probes on the request path.
 pub(crate) fn cached_board_access() -> Option<Arc<BoardAccess>> {
-    cached_board_for(0).map(|board| board.access)
+    #[cfg(not(test))]
+    {
+        cached_board_for(0).map(|board| board.access)
+    }
+    #[cfg(test)]
+    {
+        BOARD_CACHE.lock().ok()?.last[0]
+            .as_ref()
+            .map(|(_, board)| board.access.clone())
+    }
 }
 
 fn board_not_ready() -> axum::response::Response {
@@ -3319,9 +3364,21 @@ struct DiffQuery {
 async fn get_session_diff(
     Path((provider, id)): Path<(String, String)>,
     Query(q): Query<DiffQuery>,
+    phone: Option<Extension<security::InProcess>>,
 ) -> axum::response::Response {
     let area = crate::review::Area::parse(q.area.as_deref());
-    match crate::review::review_session(&provider.to_ascii_lowercase(), &id, area).await {
+    let provider = provider.to_ascii_lowercase();
+    // Keep phone diff access bounded to the cached board even though local desktop
+    // actions can resolve a session's recorded folder outside that cache.
+    let result = if phone.is_some() {
+        match cached_board_access().and_then(|board| board.cwd(&provider, &id)) {
+            Some(cwd) => crate::review::review_dir_area(&cwd, area).await,
+            None => Err("not_found".into()),
+        }
+    } else {
+        crate::review::review_session(&provider, &id, area).await
+    };
+    match result {
         Ok(r) => Json(r).into_response(),
         Err(e) if e == "not_found" => (
             StatusCode::NOT_FOUND,

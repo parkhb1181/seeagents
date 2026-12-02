@@ -279,12 +279,14 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
             }
             ("event_msg", Some(payload)) => match str_of(payload, "type") {
                 "task_complete" | "turn_complete" => {
+                    aborted = false;
                     final_response = true;
                     ended_with_error = false;
                     outstanding.clear();
                     approvals.clear();
                 }
                 "agent_message" => {
+                    aborted = false;
                     final_response = str_of(payload, "phase") != "commentary"
                         && !payload
                             .get("message")
@@ -319,6 +321,7 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
                     approvals.clear();
                 }
                 "error" | "stream_error" => {
+                    aborted = false;
                     final_response = false;
                     ended_with_error = true;
                     let text = payload
@@ -361,6 +364,7 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
                 let kind = str_of(payload, "type");
                 let role = str_of(payload, "role");
                 if role == "assistant" {
+                    aborted = false;
                     final_response = str_of(payload, "phase") != "commentary"
                         && !payload
                             .get("content")
@@ -390,6 +394,9 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
                     final_response = false;
                     ended_with_error = false;
                     let call_id = str_of(payload, "call_id");
+                    if matches!(kind, "function_call" | "custom_tool_call") {
+                        aborted = false;
+                    }
                     if kind.ends_with("_output") {
                         approvals.retain(|(id, _, _)| id != call_id);
                     }
@@ -1451,6 +1458,17 @@ mod tests {
             Status::Running
         );
         let error = json!({"type":"event_msg","timestamp":"2026-01-02T10:00:00Z","payload":{"type":"error","message":"You've hit your usage limit. Try again in 2 hours."}});
+        assert_eq!(
+            classify_native(
+                ACTIVE_SECONDS + 1.0,
+                Writer::Alive,
+                &tail_state(&items(vec![
+                    json!({"type":"event_msg","payload":{"type":"turn_aborted"}}),
+                    error.clone()
+                ]))
+            ),
+            Status::Failed
+        );
         assert_eq!(
             tail_state(&items(vec![error]))
                 .limit

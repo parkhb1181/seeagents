@@ -1230,7 +1230,7 @@ impl Remote {
             // A moved or deleted folder is refused by the send itself (it never runs
             // in another folder), which also recreates a cleaned-up Claude scratch
             // folder the session recorded.
-            obj.insert("cwd".into(), Value::String(cwd));
+            obj.insert("cwd".into(), cwd.map(Value::String).unwrap_or(Value::Null));
         }
         if route == "/api/sessions/new" {
             // A new session only in a folder one of the board's sessions already uses,
@@ -1299,18 +1299,17 @@ impl Remote {
             let session_id = query
                 .get("session_id")
                 .filter(|id| crate::sessions::is_session_id(id));
-            let session_known = if let Some(id) = session_id {
-                self.board_cwd(&provider, id)
-                    .is_some_and(|folder| folder == cwd)
-            } else {
-                false
-            };
+            let session_folder = session_id.and_then(|id| self.board_cwd(&provider, id));
             let mut q = url::form_urlencoded::Serializer::new(String::new());
             q.append_pair("provider", &provider);
-            if session_known && let Some(id) = session_id {
-                q.append_pair("session_id", id);
-            }
-            if known {
+            if let Some(folder) = session_folder {
+                if let Some(id) = session_id {
+                    q.append_pair("session_id", id);
+                }
+                if let Some(folder) = folder {
+                    q.append_pair("cwd", &folder);
+                }
+            } else if known {
                 q.append_pair("cwd", &cwd);
             }
             path = format!("/api/commands?{}", q.finish());
@@ -1361,12 +1360,36 @@ impl Remote {
                     prefs.insert(field.to_owned(), v.clone());
                 }
             }
+            if let Some(layout) = prefs.get_mut("layout")
+                && let Some(panes) = layout.get_mut("panes").and_then(Value::as_array_mut)
+            {
+                let before = panes.len();
+                panes.retain(|p| p.get("provider").and_then(Value::as_str) != Some("terminal"));
+                if panes.len() != before {
+                    layout["focus"] = json!(0);
+                    layout["sizes"] = json!([]);
+                    layout["rows"] = json!([]);
+                    layout["heights"] = json!([]);
+                }
+            }
             return (status, Value::Object(prefs));
         }
         if route == "/api/worktrees" && status == 200 {
             let mut value = value;
             value["setup"] =
                 json!({"sources": [], "copy": [], "run": [], "trusted": false, "error": null});
+            fn mask_field(row: &mut Value, field: &str) {
+                if let Some(raw) = row.get(field).and_then(Value::as_str) {
+                    row[field] = json!(crate::board::redact::redact(raw));
+                }
+            }
+            mask_field(&mut value, "root");
+            if let Some(trees) = value.get_mut("worktrees").and_then(Value::as_array_mut) {
+                for tree in trees {
+                    mask_field(tree, "path");
+                    mask_field(tree, "subject");
+                }
+            }
             return (status, value);
         }
         (status, value)
@@ -1542,15 +1565,33 @@ impl Remote {
             .is_some_and(|board| board.folders.contains(cwd))
     }
 
-    fn board_cwd(&self, provider: &str, id: &str) -> Option<String> {
-        self.board_snapshot()?.cwd(provider, id)
+    fn board_cwd(&self, provider: &str, id: &str) -> Option<Option<String>> {
+        self.board_snapshot()?
+            .session(provider, id)
+            .filter(|cwd| cwd.is_some() || provider == "antigravity")
     }
 }
 
-/// Working folder of a session on the cached default board. The private index
-/// contains the original path, so even redacted folders need no new log scan.
+/// Local desktop folder lookup: prefer the private board cache, then resolve the
+/// session transcript when the board is cold or the session is no longer visible.
+/// Phone authorization uses the separate, cache-only Remote method.
 pub(crate) async fn board_cwd(provider: &str, id: &str) -> Option<String> {
-    crate::server::cached_board_access()?.cwd(provider, id)
+    if let Some(cwd) =
+        crate::server::cached_board_access().and_then(|board| board.cwd(provider, id))
+    {
+        return Some(cwd);
+    }
+    #[cfg(not(test))]
+    {
+        let provider = provider.to_owned();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || crate::board::recorded_cwd(&provider, &id))
+            .await
+            .ok()
+            .flatten()
+    }
+    #[cfg(test)]
+    None
 }
 
 // ── relay client ──
@@ -2595,7 +2636,7 @@ mod tests {
         Arc::get_mut(&mut remote).unwrap().board_fixture = Arc::new(crate::server::BoardAccess {
             sessions: HashMap::from([(
                 "claude".into(),
-                HashMap::from([("abc".into(), "/fixture/project".into())]),
+                HashMap::from([("abc".into(), Some("/fixture/project".into()))]),
             )]),
             folders: ["/fixture/project".into()].into_iter().collect(),
         });
@@ -2864,6 +2905,22 @@ mod tests {
             .await;
         assert_eq!(code, 200);
         assert_eq!(prefs, json!({"language":"ko", "theme":"dark"}));
+    }
+
+    #[tokio::test]
+    async fn phone_layout_omits_desktop_terminals() {
+        let remote = Remote::in_memory();
+        remote.lock().dispatch = Some((Router::new().route("/api/settings", get(|| async {
+            Json(json!({"layout":{"panes":[{"provider":"terminal","id":"term-a","cwd":"/fixture/private"},{"provider":"claude","id":"abc"}],"focus":1,"rows":[2],"sizes":[10000],"heights":[5000,5000]}}))
+        })), "127.0.0.1:4747".parse().unwrap()));
+        let (code, prefs) = remote.dispatch("GET", "/api/settings", Value::Null).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            prefs["layout"]["panes"],
+            json!([{"provider":"claude","id":"abc"}])
+        );
+        assert_eq!(prefs["layout"]["focus"], 0);
+        assert_eq!(prefs["layout"]["rows"], json!([]));
     }
 
     #[tokio::test]

@@ -315,6 +315,7 @@ struct Term {
     screen: Mutex<Screen>,
     out: broadcast::Sender<Out>,
     stop: Notify,
+    finished: tokio::sync::watch::Sender<bool>,
 }
 
 impl Term {
@@ -326,6 +327,13 @@ impl Term {
 fn registry() -> &'static Mutex<HashMap<String, Arc<Term>>> {
     static R: OnceLock<Mutex<HashMap<String, Arc<Term>>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// Includes terminals removed from the tab registry whose OS cleanup is still pending.
+#[cfg(not(test))]
+fn completion_list() -> &'static Mutex<Vec<tokio::sync::watch::Receiver<bool>>> {
+    static LIVE: OnceLock<Mutex<Vec<tokio::sync::watch::Receiver<bool>>>> = OnceLock::new();
+    LIVE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 fn push_ring(ring: &mut VecDeque<u8>, bytes: &[u8]) {
@@ -359,7 +367,7 @@ pub fn close(id: &str) -> bool {
 
 /// End every terminal (the server is stopping).
 #[cfg(not(test))]
-pub fn close_all() {
+pub fn close_all() -> Vec<tokio::sync::watch::Receiver<bool>> {
     let mut tickets = tickets().lock().unwrap_or_else(|e| e.into_inner());
     tickets.clear();
     let all: Vec<_> = registry()
@@ -369,9 +377,11 @@ pub fn close_all() {
         .map(|(_, t)| t)
         .collect();
     drop(tickets);
-    for t in all {
-        t.kill();
+    for term in all {
+        term.kill();
     }
+    let mut live = completion_list().lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *live)
 }
 
 /// Ids of the terminals running now.
@@ -444,13 +454,20 @@ fn open_with_shell(
         }),
         out,
         stop: Notify::new(),
+        finished: tokio::sync::watch::channel(false).0,
     });
+    #[cfg(not(test))]
+    {
+        let mut live = completion_list().lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|done| !*done.borrow());
+        live.push(term.finished.subscribe());
+    }
     reg.insert(id.to_string(), term.clone());
     drop(reg);
     tokio::spawn(run(
         id.to_string(),
         term.clone(),
-        child,
+        ShellChild(child),
         out_rx,
         pumps,
         #[cfg(windows)]
@@ -459,11 +476,23 @@ fn open_with_shell(
     Ok(term)
 }
 
+/// Fallback for a runtime that drops the terminal task before it reaches its
+/// normal blocking cleanup. The guard owns the actual child, not a stale PID.
+struct ShellChild(Box<dyn Child + Send + Sync>);
+
+impl Drop for ShellChild {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None)) && self.0.kill().is_ok() {
+            let _ = self.0.wait();
+        }
+    }
+}
+
 /// Own the shell: keep its output, hand it to attached pages, clean up when it ends.
 async fn run(
     id: String,
     term: Arc<Term>,
-    mut child: Box<dyn Child + Send + Sync>,
+    mut child: ShellChild,
     mut out_rx: mpsc::Receiver<Vec<u8>>,
     pumps: JoinSet<()>,
     #[cfg(windows)] job: std::os::windows::io::OwnedHandle,
@@ -474,7 +503,7 @@ async fn run(
         let _ = term.out.send(Out::Data(Arc::from(bytes)));
     };
     {
-        let exited = shell_exited(&mut *child);
+        let exited = shell_exited(&mut *child.0);
         tokio::pin!(exited);
         loop {
             tokio::select! {
@@ -487,8 +516,10 @@ async fn run(
             }
         }
     }
-    // The shell's last words.
-    while let Ok(b) = out_rx.try_recv() {
+    // Stop producers before draining the bounded queue.
+    out_rx.close();
+    for _ in 0..64 {
+        let Ok(b) = out_rx.try_recv() else { break };
         keep(&b);
     }
     {
@@ -510,13 +541,11 @@ async fn run(
     let _ = tokio::task::spawn_blocking(move || {
         #[cfg(windows)]
         drop(job);
-        if !matches!(child.try_wait(), Ok(Some(_))) {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        drop(child);
         drop(master);
     })
     .await;
+    term.finished.send_replace(true);
 }
 
 /// Attach `socket` to terminal `id` (starting it in `cwd` when it is not running):
@@ -796,6 +825,11 @@ mod tests {
         .await;
         assert!(ended.is_ok());
         assert!(term.screen.lock().unwrap().ended);
+        let mut done = term.finished.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), done.wait_for(|v| *v))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!open_ids().contains(&id));
         let reopened = open_with_shell(&id, &std::env::temp_dir(), fake_shell).unwrap();
         assert!(!Arc::ptr_eq(&term, &reopened));

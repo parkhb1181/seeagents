@@ -550,24 +550,30 @@ pub async fn answer_result(id: &str, mut reply: Reply) -> AnswerResult {
         if !fits {
             return None;
         }
-        let tx = p.answer.take()?;
-        // An owned ask has no waiter to take it off the list: it goes now.
-        let gone = owned.then(|| t.remove(id)).flatten().map(|p| p.approval);
-        Some((tx, gone))
+        Some((p.answer.take(), owned))
     });
     match taken {
-        Some((tx, gone)) => {
-            if let Some(a) = gone {
-                owned_changed(&a.provider, &a.session_id);
-            }
-            // Once taken, delivery must finish even if the HTTP requester disconnects.
-            if tokio::spawn(tx(reply)).await.unwrap_or(false) {
+        Some((Some(tx), owned)) => {
+            // Keep the ask visible until confirmed delivery, and complete cleanup even
+            // when the requester disconnects. Never repeat a partially written reply.
+            let id = id.to_owned();
+            if tokio::spawn(async move {
+                let delivered = tx(reply).await;
+                if delivered && owned {
+                    close_owned(&id);
+                }
+                delivered
+            })
+            .await
+            .unwrap_or(false)
+            {
                 AnswerResult::Delivered
             } else {
                 AnswerResult::DeliveryFailed
             }
         }
-        None => AnswerResult::NotFound,
+        Some((None, true)) => AnswerResult::DeliveryFailed,
+        _ => AnswerResult::NotFound,
     }
 }
 
@@ -1047,11 +1053,27 @@ mod tests {
                 })
             }),
         );
-        let task = tokio::spawn(async move { answer_result(&id, deny()).await });
+        let answering = id.clone();
+        let task = tokio::spawn(async move { answer_result(&answering, deny()).await });
         waiting.await.unwrap();
         assert!(!task.is_finished());
+        assert!(
+            owned_for("claude", "owned-write-failure")
+                .iter()
+                .any(|a| a.id == id)
+        );
         finish.send(false).unwrap();
         assert_eq!(task.await.unwrap(), AnswerResult::DeliveryFailed);
+        assert!(
+            owned_for("claude", "owned-write-failure")
+                .iter()
+                .any(|a| a.id == id)
+        );
+        assert_eq!(
+            answer_result(&id, deny()).await,
+            AnswerResult::DeliveryFailed
+        );
+        clear_owned("claude", Some("owned-write-failure"));
     }
 
     #[tokio::test]

@@ -181,6 +181,8 @@ fn set_error(provider: ProviderKind, id: &str, msg: &str) {
     if let Ok(mut g) = run_tracker().lock() {
         g.last_error
             .insert(key(provider, id), msg.chars().take(400).collect());
+        g.error_at
+            .insert(key(provider, id), std::time::SystemTime::now());
     }
     registry::set_error(&key(provider, id), msg);
 }
@@ -188,6 +190,7 @@ fn set_error(provider: ProviderKind, id: &str, msg: &str) {
 fn clear_error(provider: ProviderKind, id: &str) {
     if let Ok(mut g) = run_tracker().lock() {
         g.last_error.remove(&key(provider, id));
+        g.error_at.remove(&key(provider, id));
         g.cancelled.remove(&key(provider, id));
     }
 }

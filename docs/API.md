@@ -3,8 +3,9 @@
 The web UI and desktop shell use a loopback HTTP server. The board reads local agent
 history and quota refresh calls each provider's usage endpoints. On macOS and Linux,
 moving a Claude or Codex session to Trash also moves its original transcript. Paired
-phones can retrieve session content, and optional ntfy or webhook notices can send
-titles and project names to the configured destination.
+phones can retrieve session content. If you enable external notifications, ntfy or
+your webhook receives the project name and a session title or a short summary of
+a permission request or question. Webhooks also include the session ID and time.
 
 - Base URL: `http://127.0.0.1:<port>`, API under `/api`. Everything else serves the built web UI
   (unknown paths return `index.html` so the client router can take over).
@@ -183,6 +184,27 @@ Body: a partial `Settings` object. Returns the full object after the change.
 ---
 
 ## Workspace
+
+- **Find a session or command.** Open the command palette from the sidebar, or press
+  `⌘ Shift P` on macOS or `Ctrl Shift P` on Windows and Linux. With a session open,
+  search for **Review Git changes** to show its diff.
+- **Bookmark a message.** Select the bookmark beside a prompt or reply. Open
+  **Conversation bookmarks** above the conversation to jump back or rename it.
+- **Branch a conversation.** In a Claude session, `/fork` sends your next message
+  in a new branch from the end of the conversation. To branch earlier, use the
+  branch icon beside a completed reply in an idle Claude or Codex session.
+  For Codex, choose the final reply of a completed turn.
+- **Rewind to a message.** Use the rewind icon beside your message. You can branch
+  from just before it, restore files when a checkpoint is available, or select both.
+  Check the preview for files marked **Remove**. To reverse a file restore, open
+  **Undo file restore** above the conversation and select the saved state.
+- **Work in a separate checkout.** Select **Start in a new Git worktree** when
+  creating a session. Use the branch icon beside the project in the session list
+  to manage its worktrees. Clearing a missing folder’s registration updates Git’s
+  records. Deleting a selected worktree removes its checkout.
+- **Choose a Claude account.** On the desktop, open a Claude account’s details in
+  **Accounts · limits**. Set up its CLI profile, sign in with the displayed command,
+  then select **Check sign-in**. A ready, enabled account appears in the new session form.
 
 ### `GET /api/board[?all=1]`
 Sessions from enabled Claude Code, Codex and Antigravity providers, grouped by status.
@@ -392,7 +414,7 @@ Body `{ "provider": "claude" | "codex" | "antigravity", "id": "<session id>" }` 
 | `POST /api/sessions/handoff` | `{ provider, session_id, account? }` | `{ ok, session_id, account_id, account_label, cwd }`. Claude only. Source must be stopped at a limit; uses the source's recorded folder and redacted recent conversation. Optional account restricts recommendation candidates. |
 | `GET /api/permission-modes` | — | `{ claude, codex, antigravity }`: each a list of axes `{ id, label, default, options: [{ id, label, description, level: safe\|caution\|danger }] }`. Claude: `mode` (manual, acceptEdits, plan, auto, dontAsk, bypassPermissions). Codex: `approval` (untrusted, on-request, auto-review, never) and `sandbox` (read-only, workspace-write, danger-full-access; `default` null = `config.toml`). Antigravity: `mode` (default, accept-edits, plan, auto, bypass = `--dangerously-skip-permissions`). |
 | `GET /api/sessions/{provider}/{id}/permission-mode` | — | `{ picks }`: axis → option picked for the session (in memory; empty = as the CLI runs without one). |
-| `POST /api/sessions/{provider}/{id}/permission-mode` | `{ picks }` | `{ picks, applies: now\|next_turn }`. Claude switches a running process with `set_permission_mode` (bypass restarts it before the next message); Antigravity sets its ACP mode at once (skipping permissions restarts `agy acp` before the next message); Codex applies it on the next `turn/start`. `400` for a mode the CLI does not offer. |
+| `POST /api/sessions/{provider}/{id}/permission-mode` | `{ picks }` | `{ picks, applies: now\|next_turn }`. Claude switches a running process with `set_permission_mode` (bypass restarts it before the next message); Antigravity sets its ACP mode at once (skipping permissions restarts `agy acp` before the next message); Codex applies it on the next `turn/start`. Selecting Claude bypass, Codex `never` or Antigravity bypass immediately allows this session’s pending tool requests in SeeAgents. Questions still wait for your answer. `400` for a mode the CLI does not offer. |
 | `POST /api/sessions/trash` | `{ provider, id }` for Claude or Codex | Moves the original transcript to Trash on macOS or Linux, including a Claude subagent folder when present. Returns `{ ok: true, moved }` with the number of moved entries. |
 | `POST /api/sessions/shell` | `{ command, cwd? }` | Runs the command locally in the supplied directory (home by default) and waits up to 120 seconds. Returns `{ exit_code, stdout, stderr, truncated, timed_out, cwd }`. |
 | `POST /api/sessions/{provider}/{id}/compact` | — | Requests compaction for a managed Claude or Codex session. Returns `{ ok: true }` or `409 not_compacted` if unavailable. |
@@ -587,8 +609,10 @@ the pairing QR and use their per-device key for RPC and events.
 | `POST /m/api/rpc` | `{device, env}` where `env` seals `{ts, rid, method, path, body?}`. For the board, use `method: "GET"` and `path: "/api/board"` inside the envelope. | `{env}` sealing `{rid, status, body}` |
 | `GET /m/api/events?device=…&n=…&c=…` | fresh device-key proof for the event stream | SSE, one encrypted `{n,c}` envelope per data event |
 
-RPC allows selected reads and writes. Transcript events, subagents and diffs are
-available for Claude and Codex. The owned-session live stream is desktop-only.
+A paired phone can read transcript events, subagents and diffs for Claude, Codex
+and Antigravity. To follow a live reply, the phone requests a watch over RPC and
+receives snapshots on the encrypted event stream. The phone can start a session
+in a folder already used by a session on the board.
 The relay has its own transport endpoints. [Phone protocol and transport details](REMOTE-PROTOCOL.md)
 
 ## Data directory and logs

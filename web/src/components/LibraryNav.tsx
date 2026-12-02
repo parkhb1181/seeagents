@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { Command, Clock, Copy, Plug, Plus, Smartphone } from 'lucide-react';
+import { paletteKeys } from './Shortcuts';
 import { useT } from '../i18n';
 
 // The library's entry points, on first paint in the sidebar; the pages themselves
@@ -59,7 +60,7 @@ export function SidebarNav({
         </button>
       </li>
       <li>
-        <button type="button" className="nav-item" aria-keyshortcuts="Control+Shift+P Meta+Shift+P" onClick={onPalette}>
+        <button type="button" className="nav-item" title={t('palette.hint', { shortcut: paletteKeys.join('+') })} aria-keyshortcuts="Control+Shift+P Meta+Shift+P" onClick={onPalette}>
           <Command size={16} aria-hidden="true" />
           <span>{t('palette.title')}</span>
         </button>

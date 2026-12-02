@@ -147,7 +147,7 @@ export function PaneHeader({
         </IconButton>
         {!phoneMode() && (
           <IconButton
-            label={t('terminal.title')}
+            label={t('terminal.toggle')}
             aria-pressed={terminal}
             aria-expanded={terminal}
             disabled={!session}

@@ -1066,7 +1066,7 @@ mod tests {
         let dash = build_dashboard(&store, NewsSnapshot::default(), "en");
         let estimate = &dash.accounts[0].token_estimate;
         let headline = &dash.recommendations[0].headline;
-        assert!(headline.contains("2 Banked Resets expiring within 7 days · soonest D-3"));
+        assert!(headline.contains("2 Banked Resets expiring D-3"));
         assert!(headline.contains(&format_tokens_short(2 * estimate.weekly_capacity_tokens)));
     }
 

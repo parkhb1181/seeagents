@@ -114,7 +114,7 @@ pub fn axes(provider: ProviderKind) -> Vec<ModeAxis> {
                 opt(
                     CLAUDE_BYPASS,
                     "Bypass",
-                    "Runs every tool without asking. Use only in a sandbox",
+                    "Runs tools without asking and immediately allows pending tool requests in this session. Use only in an isolated environment.",
                     Danger,
                 ),
             ],
@@ -146,7 +146,7 @@ pub fn axes(provider: ProviderKind) -> Vec<ModeAxis> {
                     opt(
                         "never",
                         "Never",
-                        "Never asks; failures go back to the model",
+                        "Immediately allows pending tool requests in this session. Codex then runs commands under the selected sandbox policy without asking.",
                         Danger,
                     ),
                 ],
@@ -205,7 +205,7 @@ pub fn axes(provider: ProviderKind) -> Vec<ModeAxis> {
                 opt(
                     AGY_BYPASS,
                     "Skip permissions",
-                    "Approves every tool request (--dangerously-skip-permissions)",
+                    "Runs tools without asking and immediately allows pending tool requests in this session.",
                     Danger,
                 ),
             ],

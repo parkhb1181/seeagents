@@ -100,6 +100,7 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
   // Plans without a 5-hour limit (Codex above $100) leave the 5h column empty.
   const showFive = Boolean(five || !week);
   const syncError = error ?? account.last_error;
+  const detailsLabel = t(!phoneMode() && account.provider === 'claude' ? 'acct.profileDetails' : 'acct.details');
   const detailsId = `acct-more-${account.id}`;
   const synced = t('acct.synced', { when: fmtRelative(account.last_synced_at, lang) });
 
@@ -159,8 +160,8 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
           <button
             type="button"
             className="icon-btn acct-chevron"
-            aria-label={t('acct.details')}
-            title={t('acct.details')}
+            aria-label={detailsLabel}
+            title={detailsLabel}
             aria-expanded={open}
             aria-controls={detailsId}
             onClick={() => setOpen((v) => !v)}
@@ -301,7 +302,7 @@ export function Accounts() {
           <StateCard tone="error" title={t('state.offlineTitle')} body={t('state.offlineBody')} action={{ label: t('common.retry'), onClick: dashboard.refresh }} />
         )}
         {data && data.accounts.length === 0 && (
-          <StateCard title={t('acct.emptyTitle')} body={t('acct.emptyBody')} action={phoneMode() ? undefined : { label: t('acct.add'), onClick: () => setAdding(true) }} />
+          <StateCard title={t('acct.emptyTitle')} body={t(phoneMode() ? 'acct.emptyPhone' : 'acct.emptyBody')} action={phoneMode() ? undefined : { label: t('acct.add'), onClick: () => setAdding(true) }} />
         )}
 
         {accounts.length > 0 && (

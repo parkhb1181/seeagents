@@ -22,8 +22,10 @@
 //!
 //! Protocol flow follows Orca (stablyai/orca, MIT): src/main/claude/
 
+#[cfg(test)]
+use super::is_busy;
 use super::registry::{self, Record, Role};
-use super::{clear_error, is_busy, key, live, set_busy, set_error, terminate};
+use super::{clear_error, key, live, set_busy, set_error, terminate};
 use crate::models::ProviderKind;
 use crate::sessions::perm;
 use crate::sessions::{enriched_path, run_tracker};
@@ -334,6 +336,9 @@ type Stdin = Arc<tokio::sync::Mutex<ChildStdin>>;
 
 pub(super) struct Owned {
     stdin: Stdin,
+    dispatch: Arc<tokio::sync::Mutex<()>>,
+    shutdown: Arc<tokio::sync::Notify>,
+    finished: tokio::sync::watch::Receiver<()>,
     pid: u32,
     /// Spawn token in its environment (registry identity).
     token: String,
@@ -396,7 +401,7 @@ struct TurnState {
     /// `cancel_async_message` request id → the message it withdraws.
     withdrawals: HashMap<String, String>,
     /// Our `set_permission_mode` requests waiting for their answer → the mode.
-    modes: HashMap<String, String>,
+    modes: HashMap<String, tokio::sync::oneshot::Sender<Result<(), String>>>,
     /// Messages written lately that no `result` named yet, with when they were
     /// written (see `UNCONFIRMED_FOR`).
     unconfirmed: Vec<(String, Instant)>,
@@ -661,20 +666,16 @@ async fn write_held(stdin: &Stdin, line: &str, within: Duration) -> std::io::Res
 /// Take process `pid` of session `k` out of the map and end it, unless another
 /// process holds the session by now.
 async fn let_go(k: &str, pid: u32) {
-    let old = {
-        let mut owned = OWNED.lock().await;
-        if owned.get(k).is_some_and(|r| r.pid == pid) {
-            owned.remove(k)
-        } else {
-            None
-        }
-    };
-    if old.is_some() {
-        terminate(pid).await;
-        // No longer counted against the cap (a restart right after needs the room);
-        // its identity stays until its reader sees it end.
-        registry::ending(k, pid);
+    let owned = OWNED.lock().await;
+    if let Some(run) = owned.get(k).filter(|r| r.pid == pid) {
+        end_process(run);
     }
+}
+
+// The reader owns the Child and reaps it before releasing the session and slot.
+fn end_process(run: &Owned) {
+    run.in_turn.retire();
+    run.shutdown.notify_one();
 }
 
 /// Send `prompt` to session `id`, starting (or, with `fork`, branching into a new id;
@@ -694,9 +695,16 @@ pub async fn send(
     let k = key(provider, id);
     let target = if fork { new_uuid() } else { id.to_owned() };
     let mut profile = None;
-    let mut failed_write = false;
+    let mut retry: Option<(Arc<Turns>, u64)> = None;
+    let mut dispatch = None;
     let mut owned = loop {
         let mut owned = OWNED.lock().await;
+        if retry
+            .as_ref()
+            .is_some_and(|(turns, stops)| turns.stops() != *stops)
+        {
+            return Err("the session was stopped before it took the message".into());
+        }
         if registry::eviction_pending(&k) {
             return Err(
                 "The previous session process is still exiting; try again in a moment".into(),
@@ -714,41 +722,55 @@ pub async fn send(
             }
             break owned;
         };
+        if run.in_turn.retired() {
+            let mut finished = run.finished.clone();
+            drop(owned);
+            let _ = finished.changed().await;
+            continue;
+        }
+        if !dispatch.as_ref().is_some_and(|guard| {
+            Arc::ptr_eq(tokio::sync::OwnedMutexGuard::mutex(guard), &run.dispatch)
+        }) {
+            let gate = run.dispatch.clone();
+            let turns = run.in_turn.clone();
+            let stops = turns.stops();
+            drop(owned);
+            dispatch = Some(gate.lock_owned().await);
+            if turns.stops() != stops {
+                return Err("the session was stopped before it took the message".into());
+            }
+            continue;
+        }
         // A different model or effort needs a new process; a turn in flight keeps
         // the old one (the message then runs with the settings it already has).
-        let busy = run.in_turn.busy() || is_busy(provider, id);
         let switch = mode_switch(cli, run, &args);
         // Folders found later (`--add-dir`) never restart a running process.
         if (!same_choice(&run.args, &args)
             || dirs_differ(&run.args, &args)
             || switch == Switch::Restart)
-            && !busy
+            && idle(&k, run)
         {
             if cli == Cli::Claude && profile.is_none() {
                 drop(owned);
                 profile = Some(resolve_profile(provider, Some(id), None).await?);
                 continue;
             }
-            if let Some(old) = owned.remove(&k) {
-                old.in_turn.replace();
-                terminate(old.pid).await;
-                // Its room goes to the new process (its reader, which records the
-                // exit, waits for this lock).
-                registry::ending(&k, old.pid);
-            }
-            break owned;
+            end_process(run);
+            continue;
         }
-        // Claude switches its permission mode in place, before the message.
-        let mode_line = match switch {
-            Switch::Live(m) => {
-                let (req, line) = mode_line(&m);
-                run.in_turn.with(|t| t.modes.insert(req, m.clone()));
-                run.mode = Some(m);
-                Some(line)
-            }
-            _ => None,
-        };
+        if switch == Switch::Restart {
+            return Err("the session must be idle to change permission mode".into());
+        }
         let (stdin, in_turn, pid) = (run.stdin.clone(), run.in_turn.clone(), run.pid);
+        let stops = in_turn.stops();
+        if let Switch::Live(mode) = switch {
+            drop(owned);
+            change_mode(&k, pid, &mode).await?;
+            owned = OWNED.lock().await;
+            if in_turn.retired() || in_turn.stops() != stops {
+                return Err("the session was stopped before it took the message".into());
+            }
+        }
         // Antigravity's results name no message (`spawn` writes its first one so too).
         let uuid = match cli {
             Cli::Claude => new_uuid(),
@@ -759,24 +781,10 @@ pub async fn send(
         // it is written: its `result` and `idle` can come back at once and must not
         // be undone by this side afterwards.
         in_turn.start(uuid.clone());
-        let stops = in_turn.stops();
-        drop(owned);
-        // Claude's permission mode changes in place, before the message.
-        if let Some(line) = mode_line
-            && let Err(e) = write_held(&stdin, &line, WRITE_TIMEOUT).await
-        {
-            in_turn.with(|t| t.unsend(&uuid));
-            tracing::warn!(key = %k, "owned session stdin failed ({e}); restarting it");
-            let_go(&k, pid).await;
-            if failed_write {
-                return Err(format!("could not reach the session: {e}"));
-            }
-            failed_write = true;
-            continue;
-        }
         live::sent(provider, id, prompt);
         clear_error(provider, id);
         set_busy(provider, id, true);
+        drop(owned);
         match write_held(&stdin, &cli.user_line(prompt, &uuid), WRITE_TIMEOUT).await {
             Ok(()) => {
                 in_turn.used();
@@ -799,10 +807,10 @@ pub async fn send(
                 }
                 tracing::warn!(key = %k, "owned session stdin failed ({e}); restarting it");
                 let_go(&k, pid).await;
-                if failed_write {
+                if retry.is_some() {
                     return Err(format!("could not reach the session: {e}"));
                 }
-                failed_write = true;
+                retry = Some((in_turn, stops));
             }
         }
     };
@@ -897,47 +905,85 @@ fn mode_line(mode: &str) -> (String, String) {
 /// holds it or it must restart for the mode (the next message does that).
 pub async fn set_claude_mode(id: &str, mode: &str) -> bool {
     let k = key(ProviderKind::Claude, id);
-    let (stdin, pid, line) = {
-        let mut owned = OWNED.lock().await;
-        let Some(run) = owned.get_mut(&k) else {
-            return false;
-        };
-        match switch_for(Some(mode), run.mode.as_deref(), run.bypass_ok) {
-            Switch::None => return true,
-            Switch::Restart => return false,
-            Switch::Live(m) => {
-                let (req, line) = mode_line(&m);
-                run.in_turn.with(|t| t.modes.insert(req, m.clone()));
-                run.mode = Some(m);
-                (run.stdin.clone(), run.pid, line)
-            }
-        }
-    };
-    if write_held(&stdin, &line, WRITE_TIMEOUT).await.is_err() {
-        // The next message starts a new process, in the mode picked.
-        let_go(&k, pid).await;
-        return false;
-    }
-    true
-}
-
-/// Claude refused a mode we set: the process keeps the one it had, and the next
-/// message asks again.
-async fn mode_refused(id: &str, pid: u32, mode: &str, error: &str) {
-    if let Some(run) = OWNED
+    let Some((gate, pid)) = OWNED
         .lock()
         .await
-        .get_mut(&key(ProviderKind::Claude, id))
-        .filter(|r| r.pid == pid)
-        && run.mode.as_deref() == Some(mode)
-    {
-        run.mode = None;
+        .get(&k)
+        .map(|r| (r.dispatch.clone(), r.pid))
+    else {
+        return false;
+    };
+    let _dispatch = gate.lock().await;
+    change_mode(&k, pid, mode).await.is_ok()
+}
+
+// A cancelled caller may have written part or all of a control request. Retire
+// that process before releasing the dispatch lock if its mode is uncertain.
+struct PendingMode {
+    turns: Arc<Turns>,
+    shutdown: Arc<tokio::sync::Notify>,
+    settled: bool,
+}
+
+impl Drop for PendingMode {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.turns.retire();
+            self.shutdown.notify_one();
+        }
     }
-    set_error(
-        ProviderKind::Claude,
-        id,
-        &format!("Claude did not switch to permission mode {mode}: {error}"),
-    );
+}
+
+async fn change_mode(k: &str, pid: u32, mode: &str) -> Result<(), String> {
+    let (stdin, mut pending, line, receipt) = {
+        let owned = OWNED.lock().await;
+        let run = owned
+            .get(k)
+            .filter(|r| r.pid == pid && !r.in_turn.retired())
+            .ok_or("the session process ended")?;
+        match switch_for(Some(mode), run.mode.as_deref(), run.bypass_ok) {
+            Switch::None => return Ok(()),
+            Switch::Restart => {
+                return Err("the session must restart to change permission mode".into());
+            }
+            Switch::Live(_) => {}
+        }
+        let (req, line) = mode_line(mode);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        run.in_turn.with(|t| t.modes.insert(req, tx));
+        let pending = PendingMode {
+            turns: run.in_turn.clone(),
+            shutdown: run.shutdown.clone(),
+            settled: false,
+        };
+        (run.stdin.clone(), pending, line, rx)
+    };
+    write_held(&stdin, &line, WRITE_TIMEOUT)
+        .await
+        .map_err(|e| e.to_string())?;
+    let verdict = tokio::time::timeout(WRITE_TIMEOUT, receipt)
+        .await
+        .map_err(|_| "timed out waiting for the permission mode change")?
+        .map_err(|_| "the session process ended")?;
+    let mut owned = OWNED.lock().await;
+    let run = owned
+        .get_mut(k)
+        .filter(|r| Arc::ptr_eq(&r.in_turn, &pending.turns) && !r.in_turn.retired())
+        .ok_or("the session process ended")?;
+    pending.settled = true;
+    match verdict {
+        Ok(()) => {
+            run.mode = Some(mode.to_owned());
+            Ok(())
+        }
+        Err(reason) => {
+            let error = format!("Claude did not switch to permission mode {mode}: {reason}");
+            if let Some(id) = k.strip_prefix("claude:") {
+                set_error(ProviderKind::Claude, id, &error);
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Start a new Antigravity conversation held by SeeAgents. Returns once the first
@@ -1168,7 +1214,12 @@ async fn spawn(
     let mode = (cli == Cli::Claude)
         .then(|| perm::claude_mode_in(&args).map(str::to_owned))
         .flatten();
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let (finished, finished_rx) = tokio::sync::watch::channel(());
     let run = Owned {
+        dispatch: Arc::new(tokio::sync::Mutex::new(())),
+        shutdown: shutdown.clone(),
+        finished: finished_rx,
         stdin: stdin.clone(),
         pid,
         token: token.clone(),
@@ -1231,6 +1282,10 @@ async fn spawn(
         pid,
         cwd: cwd.map(|d| d.display().to_string()),
         watched: known.clone(),
+        first_message: unnamed.as_ref().map(|_| live::UserMsg {
+            text: prompt.to_owned(),
+            at: chrono::Utc::now().timestamp_millis(),
+        }),
         unnamed,
         checkpoint,
         asks: HashMap::new(),
@@ -1241,6 +1296,7 @@ async fn spawn(
         // The process's exit is watched apart from its output: once it exited, what is
         // left is read for a moment, not until a descendant lets go of the pipe.
         // Follows Orca (stablyai/orca, MIT): src/main/claude/claude-stream-json-connection.ts
+        let _finished = finished;
         let mut status = None;
         if let Some(out) = stdout {
             let mut out = BufReader::new(out);
@@ -1250,6 +1306,10 @@ async fn spawn(
             let mut drain_until: Option<tokio::time::Instant> = None;
             loop {
                 let next = tokio::select! {
+                    () = shutdown.notified(), if status.is_none() => {
+                        terminate(pid).await;
+                        break;
+                    }
                     // Cancel safe: what was read stays in `buf` for the next call.
                     n = super::read_frame(&mut out, &mut buf) => n,
                     s = child.wait(), if status.is_none() => {
@@ -1291,10 +1351,18 @@ async fn spawn(
             }
         }
         // A conversation that never named itself is let go with its stdin.
+        reader.in_turn.retire();
         drop(reader.unnamed.take());
         let status = match status {
             Some(s) => s,
-            None => child.wait().await,
+            None => match tokio::time::timeout(DRAIN_AFTER_EXIT, child.wait()).await {
+                Ok(status) => status,
+                Err(_) => {
+                    // The unreaped Child handle still identifies this exact process.
+                    let _ = child.start_kill();
+                    child.wait().await
+                }
+            },
         };
         if let Some(mut drain) = stderr
             && tokio::time::timeout(DRAIN_AFTER_EXIT, &mut drain)
@@ -1315,24 +1383,23 @@ async fn spawn(
         // A process replaced by a newer one (another model, a restart) says nothing
         // about the session any more: leave its live state and errors alone, and take
         // back only the approvals it asked itself.
-        let superseded = reader.in_turn.replaced()
-            || OWNED
-                .lock()
-                .await
+        let mut owned = OWNED.lock().await;
+        for approval in reader.asks.values() {
+            crate::approvals::close_owned(approval);
+        }
+        reader.in_turn.with(|t| t.modes.clear());
+        if reader.in_turn.replaced()
+            || owned
                 .get(&key(provider, &id))
-                .is_some_and(|r| r.pid != pid);
-        if superseded {
-            for a in reader.asks.values() {
-                crate::approvals::close_owned(a);
-            }
+                .is_some_and(|r| !Arc::ptr_eq(&r.in_turn, &reader.in_turn))
+        {
             registry::exited(&key(provider, &id), pid, None);
             return;
         }
         // Ended in the middle of a turn: say so even when it printed nothing.
         let in_turn = reader.in_turn.busy();
         live::ended(provider, &id);
-        crate::approvals::clear_owned(provider_name(provider), Some(&id));
-        forget(provider, &id, pid).await;
+        owned.remove(&key(provider, &id));
         let failed = status.as_ref().is_ok_and(|s| !s.success());
         let err = match &status {
             Ok(s) if failed && err.is_empty() && in_turn => {
@@ -1402,6 +1469,7 @@ struct Reader {
     watched: Option<String>,
     /// A new Antigravity conversation, held until it names itself.
     unnamed: Option<Owned>,
+    first_message: Option<live::UserMsg>,
     checkpoint: Option<crate::checkpoint::Pending>,
     /// Claude control request id → approval id, while it waits.
     asks: HashMap<String, String>,
@@ -1432,7 +1500,13 @@ impl Reader {
             && let Some(id) = seen.id
             && let Some(run) = self.unnamed.take()
         {
-            register(&mut *OWNED.lock().await, cli, &id, run);
+            {
+                let mut owned = OWNED.lock().await;
+                register(&mut owned, cli, &id, run);
+                if let Some(msg) = self.first_message.take() {
+                    live::sent_at(provider, &id, &msg.text, msg.at);
+                }
+            }
             if let Some(checkpoint) = self.checkpoint.take() {
                 checkpoint.finish(provider, &id).await;
             }
@@ -1522,12 +1596,16 @@ impl Reader {
             let request_id = r.get("request_id").and_then(Value::as_str).unwrap_or("");
             let ok = r.get("subtype").and_then(Value::as_str) == Some("success");
             let body = r.get("response").cloned().unwrap_or(Value::Null);
-            if let Some(mode) = self.in_turn.with(|t| t.modes.remove(request_id)) {
-                if !ok {
-                    let error = r.get("error").and_then(Value::as_str).unwrap_or("refused");
-                    tracing::warn!(session = %id, mode, error, "Claude refused a permission mode");
-                    mode_refused(id, self.pid, &mode, error).await;
-                }
+            if let Some(receipt) = self.in_turn.with(|t| t.modes.remove(request_id)) {
+                let _ = receipt.send(if ok {
+                    Ok(())
+                } else {
+                    Err(r
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("refused")
+                        .to_owned())
+                });
                 return true;
             }
             let lines = self.in_turn.with(|t| t.answer(request_id, ok, &body));
@@ -1871,14 +1949,6 @@ pub async fn holds(provider: ProviderKind, id: &str) -> bool {
     OWNED.lock().await.contains_key(&key(provider, id))
 }
 
-/// Drop the session's entry unless a newer process (`pid` differs) took its place.
-async fn forget(provider: ProviderKind, id: &str, pid: u32) {
-    let mut owned = OWNED.lock().await;
-    if owned.get(&key(provider, id)).is_some_and(|r| r.pid == pid) {
-        owned.remove(&key(provider, id));
-    }
-}
-
 /// Whether the process may be let go now: no turn runs in it, including one Claude
 /// started on its own, and nothing waits on an answer.
 fn idle(k: &str, run: &Owned) -> bool {
@@ -1889,7 +1959,11 @@ fn idle(k: &str, run: &Owned) -> bool {
     let asking = k
         .split_once(':')
         .is_some_and(|(p, id)| crate::approvals::waiting(p, id));
-    !run.in_turn.active() && !busy && !asking
+    !run.in_turn.retired()
+        && !run.in_turn.active()
+        && !busy
+        && !asking
+        && run.in_turn.with(|t| t.modes.is_empty())
 }
 
 /// Claude sessions held now and idle (no turn, nothing asked), with how long.
@@ -1925,10 +1999,10 @@ pub(super) async fn compact(
         }
         // Counted before it is written, under the lock: a send meanwhile sees it.
         run.in_turn.start(uuid.clone());
+        set_busy(provider, id, true);
+        live::compacting(provider, id, auto);
         (run.stdin.clone(), run.in_turn.clone(), run.pid)
     };
-    set_busy(provider, id, true);
-    live::compacting(provider, id, auto);
     if let Err(e) = write_held(
         &stdin,
         &Cli::Claude.user_line("/compact", &uuid),
@@ -1957,15 +2031,12 @@ pub(super) fn release(owned: &mut HashMap<String, Owned>, k: &str) -> Option<u32
 /// Let go of sessions idle past `limit` and not in a turn. Output counts as use, so
 /// background work Claude carries on with never looks idle.
 pub(super) async fn sweep(limit: Duration) {
-    let mut owned = OWNED.lock().await;
-    let stale: Vec<String> = owned
-        .iter()
-        .filter(|(k, run)| run.last_active().elapsed() >= limit && idle(k, run))
-        .map(|(k, _)| k.clone())
-        .collect();
-    for k in stale {
-        tracing::info!(key = %k, "letting go of an idle owned session");
-        owned.remove(&k);
+    let owned = OWNED.lock().await;
+    for (k, run) in owned.iter() {
+        if run.last_active().elapsed() >= limit && idle(k, run) {
+            tracing::info!(key = %k, "letting go of an idle owned session");
+            end_process(run);
+        }
     }
 }
 
@@ -2011,9 +2082,8 @@ async fn stop_of(provider: ProviderKind, id: &str, only: Option<u32>) -> bool {
         return false;
     };
     let k = key(provider, id);
-    let Some((stdin, in_turn, pid)) = OWNED
-        .lock()
-        .await
+    let owned = OWNED.lock().await;
+    let Some((stdin, in_turn, pid)) = owned
         .get(&k)
         .filter(|r| only.is_none_or(|p| p == r.pid))
         .map(|r| (r.stdin.clone(), r.in_turn.clone(), r.pid))
@@ -2042,27 +2112,43 @@ async fn stop_of(provider: ProviderKind, id: &str, only: Option<u32>) -> bool {
         in_turn.with(|t| t.interrupted(&req));
         cancelled();
         let (epoch, settled) = (in_turn.epoch(), in_turn.settled());
+        drop(owned);
         if write_held(&stdin, &line, STOP_WRITE_TIMEOUT).await.is_ok() {
+            let owned = OWNED.lock().await;
+            if !owned
+                .get(&k)
+                .is_some_and(|run| Arc::ptr_eq(&run.in_turn, &in_turn))
+            {
+                return true;
+            }
             registry::set_busy(&k, false);
             // Nothing asked in the turn can be answered after it.
             crate::approvals::clear_owned(provider_name(provider), Some(id));
-            let id = id.to_owned();
             // The process ends only if the stopped turn is still running: it did not
             // go idle since, and no message was sent after the stop.
             tokio::spawn(async move {
                 tokio::time::sleep(INTERRUPT_GRACE).await;
+                let owned = OWNED.lock().await;
+                let Some(run) = owned
+                    .get(&k)
+                    .filter(|run| Arc::ptr_eq(&run.in_turn, &in_turn))
+                else {
+                    return;
+                };
                 if in_turn.busy() && in_turn.epoch() == epoch && in_turn.settled() == settled {
-                    terminate(pid).await;
+                    end_process(run);
                 } else if let Ok(mut g) = run_tracker().lock() {
                     // The turn ended by the interrupt: the next turn's errors count again.
-                    g.cancelled.remove(&key(ProviderKind::Claude, &id));
+                    g.cancelled.remove(&k);
                 }
             });
             return true;
         }
         in_turn.with(|t| t.interrupts.remove(&req));
+    } else {
+        cancelled();
+        drop(owned);
     }
-    cancelled();
     // Only the process stopped: one that took over the session meanwhile stays.
     let_go(&k, pid).await;
     true
@@ -2429,10 +2515,11 @@ mod tests {
     #[test]
     fn a_refused_mode_is_not_taken_for_a_turn_receipt() {
         let mut t = TurnState::new("u1".into());
-        t.modes.insert("m1".into(), "auto".into());
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        t.modes.insert("m1".into(), tx);
         // Our own bookkeeping keeps them apart from interrupt receipts.
         assert!(t.answer("m1", false, &json!({})).is_empty());
-        assert_eq!(t.modes.remove("m1").as_deref(), Some("auto"));
+        assert!(t.modes.contains_key("m1"));
     }
 
     #[test]

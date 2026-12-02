@@ -202,6 +202,7 @@
       "fork": "把下一条消息作为此对话的新分支发送"
     },
     "scopeUser": "我的",
+    "scopeSession": "会话",
     "scopeProject": "项目",
     "scopeApp": "应用",
     "fast": "快速模式",

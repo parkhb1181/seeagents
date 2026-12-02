@@ -286,8 +286,8 @@ export const api = {
     request<PermState>(`/api/sessions/${enc(provider)}/${enc(id)}/permission-mode`),
   setPermission: (provider: BoardProvider, id: string, picks: PermPicks) =>
     post<PermState>(`/api/sessions/${enc(provider)}/${enc(id)}/permission-mode`, { picks }),
-  getCommands: (provider: BoardProvider, cwd: string | null | undefined) =>
-    request<SlashCommand[]>(`/api/commands?provider=${enc(provider)}&cwd=${enc(cwd ?? '')}`),
+  getCommands: (provider: BoardProvider, cwd: string | null | undefined, sessionId?: string) =>
+    request<SlashCommand[]>(`/api/commands?provider=${enc(provider)}&cwd=${enc(cwd ?? '')}${sessionId ? `&session_id=${enc(sessionId)}` : ''}`),
   runShell: (cwd: string | null | undefined, command: string) =>
     post<ShellResp>('/api/sessions/shell', { cwd, command }),
   sendPrompt: (payload: {

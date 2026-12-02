@@ -1,4 +1,4 @@
-//! Scheduled sessions ("예약됨"): start a new Claude Code / Codex session with a saved
+//! Scheduled sessions ("예약됨"): start a new Claude Code / Codex / Antigravity session with a saved
 //! prompt once, every day, on chosen weekdays, or every few hours.
 //!
 //! Stored in `<data dir>/schedules.json` (0600). A ticker checks every 30 seconds; a
@@ -262,9 +262,8 @@ pub fn list() -> Vec<ScheduleView> {
 }
 
 fn validate(input: &ScheduleInput) -> Result<(), String> {
-    if !matches!(input.provider, ProviderKind::Claude | ProviderKind::Codex) {
-        return Err("bad_provider".into());
-    }
+    // Every agent can be scheduled: Antigravity starts and continues through `agy acp`
+    // like a message sent from the app (`sessions::start_new_session` / `send_prompt_to_session`).
     let prompt = input.prompt.trim();
     if prompt.is_empty() || prompt.chars().count() > MAX_PROMPT {
         return Err("bad_prompt".into());
@@ -752,5 +751,32 @@ mod tests {
         delete(&id).unwrap();
         assert!(list().iter().all(|v| v.schedule.id != id));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn every_agent_can_be_scheduled_and_continued() {
+        let dir = std::env::temp_dir();
+        for provider in [
+            ProviderKind::Claude,
+            ProviderKind::Codex,
+            ProviderKind::Antigravity,
+        ] {
+            let mut input = ScheduleInput {
+                name: "n".into(),
+                provider,
+                cwd: dir.display().to_string(),
+                prompt: "Continue".into(),
+                model: None,
+                effort: None,
+                when: When::Interval { hours: 2 },
+                enabled: true,
+                resume: Some(Resume {
+                    session_id: "0ce8a27c-0ba9-4a46-925a-5b5971b52097".into(),
+                }),
+            };
+            assert_eq!(validate(&input), Ok(()), "{provider:?} continuation");
+            input.resume = None;
+            assert_eq!(validate(&input), Ok(()), "{provider:?} new session");
+        }
     }
 }

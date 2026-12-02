@@ -548,7 +548,7 @@ function ProviderField<P extends BoardProvider>({ value, onChange, options }: { 
   );
 }
 
-function ScheduleForm({
+export function ScheduleForm({
   initial,
   folders,
   onClose,
@@ -562,7 +562,7 @@ function ScheduleForm({
   const { t } = useT();
   const models = useModels();
   const [name, setName] = useState(initial?.name ?? '');
-  const [provider, setProvider] = useState<'claude' | 'codex'>(initial?.provider ?? 'claude');
+  const [provider, setProvider] = useState<BoardProvider>(initial?.provider ?? 'claude');
   const [cwd, setCwd] = useState(initial?.cwd ?? folders[0] ?? '');
   const [prompt, setPrompt] = useState(initial?.prompt ?? '');
   const [model, setModel] = useState(initial?.model ?? '');
@@ -612,7 +612,7 @@ function ScheduleForm({
           <span>{t('library.name')}</span>
           <input className="input" value={name} placeholder={t('library.namePlaceholder')} onChange={(e) => setName(e.target.value)} />
         </label>
-        <ProviderField options={initial?.resume ? [initial.provider] : ['claude', 'codex'] as const} value={provider} onChange={(p) => { setProvider(p); setModel(''); setEffort(''); }} />
+        <ProviderField options={initial?.resume ? [initial.provider] : ['claude', 'codex', 'antigravity'] as const} value={provider} onChange={(p) => { setProvider(p); setModel(''); setEffort(''); }} />
         <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />
         <label className="field">
           <span>{t('library.prompt')}</span>

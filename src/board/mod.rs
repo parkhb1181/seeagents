@@ -1799,6 +1799,7 @@ pub fn subagent_events_from(
                 has_older,
             })
         }
+        antigravity::PROVIDER => antigravity::subagent_detail(roots, session_id, agent_id, now),
         _ => None,
     }
 }

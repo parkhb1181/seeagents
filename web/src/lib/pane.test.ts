@@ -27,5 +27,5 @@ describe('composer delivery', () => {
 it('only reads transcripts allowed by the paired-phone API', () => {
   expect(phoneHasTranscript('claude')).toBe(true);
   expect(phoneHasTranscript('codex')).toBe(true);
-  expect(phoneHasTranscript('antigravity')).toBe(false);
+  expect(phoneHasTranscript('antigravity')).toBe(true);
 });

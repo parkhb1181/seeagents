@@ -7,15 +7,15 @@
 
 use super::redact::{redact, summary};
 use super::status::{NeedsSource, RECENT_SECONDS, Status, Writer};
-use super::subagents::{iso, parse_timestamp, seconds_between};
+use super::subagents::{SubagentSummary, iso, parse_timestamp, seconds_between};
 use super::tokens::TokenUsage;
 use super::transcript::{
-    AGY_NOISE_TOOLS, CappedLine, EventLine, MAX_RECORD_BYTES, agy_args, agy_questions,
-    agy_result_text, feed, json_events, read_line_capped,
+    AGY_NOISE_TOOLS, CappedLine, EVENT_LIMIT, EventLine, MAX_RECORD_BYTES, agy_args, agy_questions,
+    agy_result_text, feed, json_events, read_last_events, read_line_capped,
 };
 use super::{
-    BoardSession, NeedsInfo, Roots, StatusCounts, doing_line, folder_name, is_safe_id,
-    plain_request, request_lines,
+    BoardSession, LimitInfo, NeedsInfo, Roots, StatusCounts, SubagentDetail, doing_line,
+    folder_name, is_safe_id, plain_request, request_lines,
 };
 use serde_json::Value;
 use std::{
@@ -580,6 +580,42 @@ fn classify(conversation: &Conversation, scan: &Scan, busy: bool) -> Status {
     }
 }
 
+/// Only explicit Antigravity quota notices; capacity failures and ordinary
+/// token/turn limits are not subscription quotas. Prefer a recorded reset time
+/// over guessing a window from a model name.
+fn quota_limit(text: &str, at: Option<SystemTime>) -> Option<LimitInfo> {
+    let text = text.trim_start_matches(['⚠', ' ']).trim_start();
+    if !text.starts_with("Individual quota reached")
+        && !text.starts_with("You have exhausted your quota on this model")
+    {
+        return None;
+    }
+    static RESET: OnceLock<regex::Regex> = OnceLock::new();
+    let reset_at = at.and_then(|at| {
+        let captures = RESET
+            .get_or_init(|| {
+                regex::Regex::new(r"(?i)resets in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?")
+                    .expect("valid regex")
+            })
+            .captures(text)?;
+        let number = |i| {
+            captures
+                .get(i)
+                .and_then(|m| m.as_str().parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        let seconds = number(1)
+            .saturating_mul(3600)
+            .saturating_add(number(2).saturating_mul(60))
+            .saturating_add(number(3));
+        (seconds > 0 && seconds <= 31 * 86400)
+            .then(|| at.checked_add(std::time::Duration::from_secs(seconds)))
+            .flatten()
+            .map(iso)
+    });
+    Some(LimitInfo { reset_at })
+}
+
 /// One board card per top-level Antigravity conversation inside the board's age
 /// window. Returns the cards with their prompt lines (for title disambiguation),
 /// the number of hidden old "done" cards and the number of child agents counted.
@@ -600,7 +636,12 @@ pub(super) fn board_sessions(
         let (t, c) = conversations(root);
         top.extend(t.into_iter().filter(|conv| seen.insert(conv.id.clone())));
         for (parent, kids) in c {
-            children.entry(parent).or_default().extend(kids);
+            let children = children.entry(parent).or_default();
+            for child in kids {
+                if !children.iter().any(|c| c.id == child.id) {
+                    children.push(child);
+                }
+            }
         }
     }
     let mut out = Vec::new();
@@ -622,19 +663,22 @@ pub(super) fn board_sessions(
         }
 
         let mut subagent_counts = StatusCounts::default();
+        let mut subagents = Vec::new();
         let mut child_running = false;
         for child in children.get(&conversation.id).into_iter().flatten() {
             if seconds_between(now, activity(child)) > thresholds.expire_seconds {
                 continue;
             }
-            let status = if is_busy(child, now, thresholds.stale_seconds) {
-                child_running = true;
-                Status::Running
-            } else {
-                Status::Done
-            };
-            subagent_counts.add(status);
+            let busy = is_busy(child, now, thresholds.stale_seconds);
+            child_running |= busy;
+            if let Some(child_scan) = self::scan(&child.path) {
+                let status = classify(child, &child_scan, busy);
+                child_running |= status.is_live();
+                subagent_counts.add(status);
+                subagents.push(child_summary(child, &child_scan, status, now));
+            }
         }
+        subagents.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
 
         // A turn SeeAgents itself is running is working however long the command
         // stays silent; without this the card turns "done" and loses its stop button.
@@ -650,7 +694,30 @@ pub(super) fn board_sessions(
             child_running,
             owned_turn,
         );
-        let status = classify(&conversation, &scan, busy);
+        let limit = if !owned_turn && !child_running {
+            let logged = scan.tail.back().and_then(|(_, record)| {
+                (record["type"].as_str() == Some("ERROR_MESSAGE"))
+                    .then(|| record["error"].as_str())
+                    .flatten()
+                    .and_then(|text| {
+                        quota_limit(
+                            text,
+                            parse_timestamp(record["created_at"].as_str().unwrap_or("")),
+                        )
+                    })
+            });
+            logged.or_else(|| {
+                crate::sessions::owned::acp::quota_error(&conversation.id)
+                    .and_then(|(text, at)| quota_limit(&text, at))
+            })
+        } else {
+            None
+        };
+        let status = if limit.is_some() {
+            Status::Failed
+        } else {
+            classify(&conversation, &scan, busy)
+        };
         let age = seconds_between(now, last);
         if status == Status::Done
             && age > thresholds.done_visible_seconds
@@ -660,13 +727,14 @@ pub(super) fn board_sessions(
             hidden_done += 1;
             continue;
         }
-        total_children += subagent_counts.running + subagent_counts.done;
+        total_children += subagents.len();
 
         let lines = scan.lines.clone();
         let cwd = conversation
             .summary
             .as_ref()
             .and_then(|s| workspace_dir(&s.workspace_uris))
+            .or_else(|| owned_cwd(&conversation.id))
             .or_else(|| infer_cwd(&scan.paths))
             .unwrap_or_default();
         let title = conversation
@@ -687,7 +755,10 @@ pub(super) fn board_sessions(
                 .map(|q| summary(q.lines().next().unwrap_or(""), 200))
                 .filter(|q| !q.is_empty()),
         });
-        let tokens = scan.tokens();
+        let own_tokens = scan.tokens();
+        let tokens = subagents
+            .iter()
+            .fold(own_tokens, |sum, child| sum.plus(child.tokens));
         let session = BoardSession {
             id: conversation.id.clone(),
             provider: PROVIDER,
@@ -714,20 +785,28 @@ pub(super) fn board_sessions(
             elapsed_seconds: seconds_between(end, started.unwrap_or(last)) as u64,
             tool_calls: scan.tool_calls,
             tokens,
-            own_tokens: tokens,
-            context: None,
-            subagents: Vec::new(),
+            own_tokens,
+            context: crate::sessions::owned::acp::context(&conversation.id),
+            subagents,
             subagent_counts,
             orphan_subagent: false,
             managed: crate::sessions::owns_session(
                 crate::models::ProviderKind::Antigravity,
                 &conversation.id,
             ),
-            limit: None,
+            limit,
         };
         out.push((session, scan.request_lines.clone()));
     }
     (out, hidden_done, total_children)
+}
+
+/// The launch folder of a conversation managed by SeeAgents, even before agy
+/// has written workspace_uris or used a file tool.
+fn owned_cwd(id: &str) -> Option<String> {
+    crate::sessions::owned::registry::get(&format!("{PROVIDER}:{id}"))
+        .and_then(|record| record.cwd)
+        .filter(|cwd| !cwd.is_empty())
 }
 
 /// Working folder of a conversation (`Some("")` = known conversation, folder unknown).
@@ -744,6 +823,7 @@ pub(super) fn conversation_cwd(roots: &Roots, id: &str) -> Option<String> {
         .and_then(|s| workspace_dir(&s.workspace_uris));
     Some(
         from_db
+            .or_else(|| owned_cwd(id))
             .or_else(|| scan(&path).and_then(|s| infer_cwd(&s.paths)))
             .unwrap_or_default(),
     )
@@ -807,9 +887,141 @@ pub(crate) fn index_cwd(entry: &IndexEntry) -> Option<String> {
     Some(parsed.and_then(|s| infer_cwd(&s.paths)).unwrap_or_default())
 }
 
+/// Every transcript written at or after `since` (app and CLI, each id once) with its
+/// working folder (empty when unknown): what token use is counted from.
+pub(crate) fn transcripts_since(
+    roots: &Roots,
+    since: SystemTime,
+) -> Vec<(PathBuf, SystemTime, String)> {
+    let mut out: HashMap<String, (PathBuf, SystemTime, String)> = HashMap::new();
+    for root in &roots.antigravity {
+        let files: Vec<_> = brain_transcripts(root)
+            .into_iter()
+            .filter(|(_, _, modified)| *modified >= since)
+            .collect();
+        if files.is_empty() {
+            continue;
+        }
+        let folders: HashMap<String, String> =
+            read_summaries(&root.join("conversation_summaries.db"))
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|s| Some((s.id.clone(), workspace_dir(&s.workspace_uris)?)))
+                .collect();
+        for (id, path, modified) in files {
+            // The app and CLI may both have a copy. Prefer the freshest transcript,
+            // counting it once, and retain any known folder from the other copy.
+            let cwd = folders
+                .get(&id)
+                .cloned()
+                .or_else(|| owned_cwd(&id))
+                .or_else(|| scan(&path).and_then(|s| infer_cwd(&s.paths)))
+                .unwrap_or_default();
+            let entry = out
+                .entry(id)
+                .or_insert_with(|| (path.clone(), modified, cwd.clone()));
+            if modified > entry.1 {
+                *entry = (
+                    path,
+                    modified,
+                    if cwd.is_empty() { entry.2.clone() } else { cwd },
+                );
+            } else if entry.2.is_empty() {
+                entry.2 = cwd;
+            }
+        }
+    }
+    out.into_values().collect()
+}
+
+/// A child agent's card: what its own transcript says.
+fn child_summary(
+    child: &Conversation,
+    scan: &Scan,
+    status: Status,
+    now: SystemTime,
+) -> SubagentSummary {
+    let last = activity(child);
+    let started = parse_timestamp(&scan.first_ts);
+    let end = if status.is_live() { now } else { last };
+    let title = child
+        .summary
+        .as_ref()
+        .map(|s| s.title.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| scan.request.clone());
+    SubagentSummary {
+        agent_id: child.id.clone(),
+        agent_type: "subagent".to_owned(),
+        description: summary(title.trim_start_matches('#').trim_start(), 160),
+        status,
+        finished: !status.is_live(),
+        depth: 1,
+        parent_agent_id: None,
+        model: Some(scan.model.clone()).filter(|m| !m.is_empty()),
+        started_at: started.map(iso),
+        updated_at: iso(last),
+        elapsed_seconds: seconds_between(end, started.unwrap_or(last)) as u64,
+        tool_calls: scan.tool_calls,
+        tokens: scan.tokens(),
+        now_doing: doing_line(&scan.lines),
+        researching: status == Status::Running
+            && matches!(scan.last_tool.as_str(), "search_web" | "webview_browser"),
+    }
+}
+
+/// `GET /api/sessions/antigravity/{id}/subagents/{agent}`: a child agent of `session_id`.
+pub(super) fn subagent_detail(
+    roots: &Roots,
+    session_id: &str,
+    agent_id: &str,
+    now: SystemTime,
+) -> Option<SubagentDetail> {
+    let child = roots.antigravity.iter().find_map(|root| {
+        let (_, mut children) = conversations(root);
+        children
+            .remove(session_id)?
+            .into_iter()
+            .find(|c| c.id == agent_id)
+    })?;
+    let scan = scan(&child.path)?;
+    let status = classify(
+        &child,
+        &scan,
+        is_busy(&child, now, roots.thresholds.stale_seconds),
+    );
+    let (events, has_older) = read_last_events(&child.path, true, EVENT_LIMIT).ok()?;
+    Some(SubagentDetail {
+        provider: PROVIDER,
+        session_id: session_id.to_owned(),
+        agent_id: agent_id.to_owned(),
+        summary: Some(child_summary(&child, &scan, status, now)),
+        events,
+        has_older,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_quota_notices_use_the_recorded_reset_time() {
+        let at = parse_timestamp("2026-11-30T12:00:00Z").unwrap();
+        assert_eq!(
+            quota_limit("⚠ Individual quota reached. Resets in 2h30m0s.", Some(at))
+                .unwrap()
+                .reset_at,
+            Some(iso(at + std::time::Duration::from_secs(9000)))
+        );
+        assert_eq!(
+            quota_limit("You have exhausted your quota on this model.", Some(at))
+                .unwrap()
+                .reset_at,
+            None
+        );
+        assert!(quota_limit("You have exhausted your capacity on this model.", Some(at)).is_none());
+    }
     use crate::board::process::ProcessSnapshot;
     use crate::board::{BoardSnapshot, build_board_from};
     use serde_json::json;
@@ -987,6 +1199,9 @@ mod tests {
             &[
                 json!({"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
                 "created_at": "2026-11-30T23:00:00Z", "content": "child"}),
+                json!({"step_index": 1, "source":"MODEL", "type":"PLANNER_RESPONSE", "status":"DONE",
+                    "created_at":"2026-11-30T23:00:01Z", "model":"gemini-test-model", "content":"Child result",
+                    "input_tokens":5, "output_tokens":2}),
             ],
             0,
         );
@@ -1044,7 +1259,33 @@ mod tests {
         );
         assert_eq!(done.subagent_counts.running, 1);
         assert_eq!(done.doing, "All done.");
-        assert_eq!(done.tokens.requests, 2);
+        assert_eq!(done.own_tokens.requests, 2);
+        assert_eq!(done.tokens.requests, 3);
+        // The child agent is listed on its parent's card and opens on its own.
+        assert_eq!(done.subagents.len(), 1);
+        assert_eq!(done.subagents[0].agent_id, "conv-child");
+        assert_eq!(done.subagents[0].status, Status::Running);
+        let detail = crate::board::subagent_events_from(
+            &roots,
+            PROVIDER,
+            "conv-done",
+            "conv-child",
+            SystemTime::now(),
+            &ProcessSnapshot::reliable_empty(),
+        )
+        .unwrap();
+        assert_eq!(detail.provider, PROVIDER);
+        assert_eq!(detail.summary.unwrap().agent_id, "conv-child");
+        assert!(
+            detail
+                .events
+                .iter()
+                .any(|event| event.text == "Child result")
+        );
+        assert!(
+            subagent_detail(&roots, "conv-run", "conv-child", SystemTime::now()).is_none(),
+            "only a child of the session asked about"
+        );
 
         assert_eq!(find("conv-err").status, Status::Failed);
         assert_eq!(find("conv-kill").status, Status::Failed);

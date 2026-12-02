@@ -22,13 +22,16 @@ IFS= read -r finish
     })
     .await;
     let ask = pane.borrow().approvals[0].id.clone();
-    assert!(crate::approvals::answer(
-        &ask,
-        crate::approvals::Reply {
-            decision: crate::approvals::Decision::Allow,
-            answers: None,
-        }
-    ));
+    assert!(
+        crate::approvals::answer(
+            &ask,
+            crate::approvals::Reply {
+                decision: crate::approvals::Decision::Allow,
+                answers: None,
+            }
+        )
+        .await
+    );
     assert_eq!(
         fake.read_json("reply").await["response"]["request_id"],
         "after-bad-bytes"

@@ -159,6 +159,9 @@ pub fn start_time(pid: u32) -> Option<u64> {
 static RECORDS: LazyLock<Mutex<BTreeMap<String, Record>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 static PATH: OnceLock<PathBuf> = OnceLock::new();
+// Serialize durable ownership mutations, independent of the read/state lock.
+static SAVE: Mutex<()> = Mutex::new(());
+static OWNER_STARTED: OnceLock<Option<u64>> = OnceLock::new();
 
 fn records() -> std::sync::MutexGuard<'static, BTreeMap<String, Record>> {
     RECORDS.lock().unwrap_or_else(|e| e.into_inner())
@@ -222,7 +225,9 @@ pub fn mark_reconciled() {
         prev.clear();
     }
     RECONCILED.send_replace(true);
-    persist(&records());
+    let _save = SAVE.lock().unwrap_or_else(|e| e.into_inner());
+    let snapshot = records().clone();
+    persist(&snapshot);
 }
 
 /// Wait (at most `limit`) until `mark_reconciled`.
@@ -244,7 +249,7 @@ fn persist(map: &BTreeMap<String, Record>) {
     let journal = Journal {
         version: 1,
         owner_pid: Some(me),
-        owner_started_at: start_time(me),
+        owner_started_at: *OWNER_STARTED.get_or_init(|| start_time(me)),
         records: {
             let mut all: Vec<Record> = map.values().cloned().collect();
             if let Ok(prev) = PREVIOUS.lock() {
@@ -263,45 +268,58 @@ fn persist(map: &BTreeMap<String, Record>) {
 }
 
 fn change<T>(f: impl FnOnce(&mut BTreeMap<String, Record>) -> T) -> T {
-    let mut map = records();
-    let before = map.clone();
-    let out = f(&mut map);
-    if *map != before {
-        persist(&map);
+    // Retain synchronous durability for process identity (crash recovery), but
+    // never keep the registry's read/memory lock over fsync or OS queries.
+    let _save = SAVE.lock().unwrap_or_else(|e| e.into_inner());
+    let (out, snapshot) = {
+        let mut map = records();
+        let before = map.clone();
+        let out = f(&mut map);
+        (out, (*map != before).then(|| map.clone()))
+    };
+    if let Some(snapshot) = snapshot {
+        persist(&snapshot);
     }
     out
 }
 
-/// Add or replace a record. A process record uses up one reservation.
+/// Add or replace a record. The caller's admission guard covers its spawn
+/// until the record is registered; renaming a pending record consumes no guard.
 pub fn put(rec: Record) {
-    if rec.is_process()
-        && let Ok(mut r) = RESERVED.lock()
-    {
-        r.pop();
-    }
     change(|m| {
         m.insert(rec.key.clone(), rec);
     });
 }
 
-/// Room promised to spawns that have not registered yet (they expire after a
-/// minute, for a spawn that failed), so concurrent starts cannot all see room.
-/// Follows Orca (stablyai/orca, MIT): src/main/daemon/admission/terminal-spawn-gate.ts (tryReserve)
-static RESERVED: LazyLock<Mutex<Vec<std::time::Instant>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
-
-/// Live reservations.
-pub fn reserved() -> usize {
-    RESERVED.lock().map_or(0, |mut r| {
-        r.retain(|t| t.elapsed() < std::time::Duration::from_secs(60));
-        r.len()
-    })
+/// Replace a temporary spawn entry in one mutation, never exposing a free
+/// slot between the provisional and named records of the same process.
+pub(super) fn register_pending(pending: &str, rec: Record) {
+    change(|m| {
+        m.remove(pending);
+        m.insert(rec.key.clone(), rec);
+    });
 }
 
-/// Promise room to one spawn.
-pub fn reserve() {
-    if let Ok(mut r) = RESERVED.lock() {
-        r.push(std::time::Instant::now());
+static RESERVED: Mutex<usize> = Mutex::new(0);
+
+pub(super) struct Reservation;
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        *RESERVED.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+    }
+}
+
+/// Atomically decide whether a new spawn fits. Reservations belong to the
+/// actual caller and are returned even on errors or cancelled futures.
+pub(super) fn admit(max: usize) -> Result<Reservation, Room> {
+    let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+    match room_with(&list(), max, *reserved) {
+        Room::Free => {
+            *reserved += 1;
+            Ok(Reservation)
+        }
+        other => Err(other),
     }
 }
 
@@ -344,20 +362,16 @@ pub fn ending(key: &str, pid: u32) {
 
 /// A turn started or ended in the session.
 pub fn set_busy(key: &str, busy: bool) {
-    change(|m| {
-        if let Some(rec) = m.get_mut(key).filter(|r| r.state.live()) {
-            rec.state = if busy { State::Running } else { State::Idle };
-            rec.last_used = now_ms();
-        }
-    });
+    if let Some(rec) = records().get_mut(key).filter(|r| r.state.live()) {
+        rec.state = if busy { State::Running } else { State::Idle };
+        rec.last_used = now_ms();
+    }
 }
 
 pub fn set_error(key: &str, msg: &str) {
-    change(|m| {
-        if let Some(rec) = m.get_mut(key) {
-            rec.last_error = Some(msg.chars().take(400).collect());
-        }
-    });
+    if let Some(rec) = records().get_mut(key) {
+        rec.last_error = Some(msg.chars().take(400).collect());
+    }
 }
 
 /// Threads of a host, removed with it.
@@ -367,11 +381,9 @@ pub fn remove_threads_of(host: &str) {
 
 /// Note use of a record (keeps the least-recently-used order right).
 pub fn touch(key: &str) {
-    change(|m| {
-        if let Some(rec) = m.get_mut(key) {
-            rec.last_used = now_ms();
-        }
-    });
+    if let Some(rec) = records().get_mut(key) {
+        rec.last_used = now_ms();
+    }
 }
 
 /// Forget every record but those of processes in `running` (app shutdown): what

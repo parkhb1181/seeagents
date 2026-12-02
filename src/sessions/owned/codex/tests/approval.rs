@@ -55,14 +55,14 @@ async fn mcp_decisions_reply_once_to_the_original_requests() {
         };
         let allow = find("Inspect preview?");
         let deny = find("Save preview?");
-        assert!(approvals::answer(deny, reply(Decision::Deny)));
+        assert!(approvals::answer(deny, reply(Decision::Deny)).await);
         assert_eq!(
             server.recv().await,
             json!({ "id": "23", "result": { "action": "cancel", "content": null,
             "_meta": { "codex_approval_cancellation_reason": "user" } } })
         );
-        assert!(!approvals::answer(deny, reply(Decision::Allow)));
-        assert!(approvals::answer(allow, reply(Decision::Allow)));
+        assert!(!approvals::answer(deny, reply(Decision::Allow)).await);
+        assert!(approvals::answer(allow, reply(Decision::Allow)).await);
         assert_eq!(
             server.recv().await,
             json!({ "id": 23, "result": { "action": "accept", "content": null, "_meta": null } })
@@ -99,7 +99,7 @@ async fn mcp_form_is_declined_and_withdrawn_approval_cannot_be_answered() {
             .await;
         server.barrier().await;
         assert!(!approvals::waiting("codex", thread));
-        assert!(!approvals::answer(&ask.id, reply(Decision::Allow)));
+        assert!(!approvals::answer(&ask.id, reply(Decision::Allow)).await);
     })
     .await;
 }
@@ -121,7 +121,7 @@ async fn completed_turn_releases_unanswered_mcp_approval_for_idle_close() {
             .await;
         server.barrier().await;
         assert!(!approvals::waiting("codex", thread));
-        assert!(!approvals::answer(&ask.id, reply(Decision::Allow)));
+        assert!(!approvals::answer(&ask.id, reply(Decision::Allow)).await);
         assert!(close_if_idle().await);
     })
     .await;

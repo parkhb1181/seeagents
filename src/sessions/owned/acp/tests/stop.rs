@@ -39,7 +39,7 @@ result(next_prompt["id"], {"stopReason": "end_turn"})
             "outcome": {"outcome": "cancelled"}
         }}))
     );
-    assert!(!crate::approvals::answer(&ask.id, allow()));
+    assert!(!crate::approvals::answer(&ask.id, allow()).await);
     wait_until(|| live.borrow().done).await;
     assert!(!live.borrow().running);
     assert!(holds(&id).await);
@@ -99,13 +99,14 @@ async fn stop_while_a_model_change_is_applied_drops_that_message() {
 prompt = recv()
 assert prompt["method"] == "session/prompt"
 record("running", True)
+wait_signal("finish-first")
+result(prompt["id"], {"stopReason": "end_turn"})
 config = recv()
 assert config["method"] == "session/set_config_option"
 record("config", config["params"])
 wait_signal("answer-config")
 result(config["id"], {})
 assert recv()["method"] == "session/cancel"
-result(prompt["id"], {"stopReason": "cancelled"})
 after = recv()
 record("after", after)
 result(after["id"], {"stopReason": "end_turn"})
@@ -118,13 +119,12 @@ result(after["id"], {"stopReason": "end_turn"})
         model: Some("other-model".into()),
         ..Choice::default()
     };
-    let (sent, ()) = tokio::join!(fake.send_with("changed model", &choice), async {
-        assert_eq!(fake.record("config").await["value"], "other-model");
-        // Stop lands while the message still waits for its model to be set.
-        assert!(super::super::stop(&id).await);
-        fake.signal("answer-config");
-    });
-    sent.unwrap();
+    fake.send_with("changed model", &choice).await.unwrap();
+    // The queued message must not change the active prompt's model.
+    fake.signal("finish-first");
+    assert_eq!(fake.record("config").await["value"], "other-model");
+    assert!(super::super::stop(&id).await);
+    fake.signal("answer-config");
     wait_until(|| {
         live.borrow().done
             && OWNED
@@ -132,8 +132,6 @@ result(after["id"], {"stopReason": "end_turn"})
                 .is_ok_and(|o| o[&key(AGY, &id)].turns.load(Ordering::SeqCst) == 0)
     })
     .await;
-
-    // The next prompt agy sees is the one sent after Stop.
     fake.send_with("after stop", &choice).await.unwrap();
     let after = fake.record("after").await;
     assert_eq!(after["params"], prompt_params(&id, "after stop"));
@@ -206,5 +204,37 @@ sys.exit(17)
         unsent(),
         "exit status must preserve the report for the queued message"
     );
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn autonomous_ask_after_prompt_response_is_not_cleared_by_previous_turn() {
+    let fake = FakeAgy::new(
+        r#"
+prompt = recv()
+result(prompt["id"], {"stopReason": "end_turn"})
+send({"id": "autonomous-ask", "method": "session/request_permission", "params": {
+    "sessionId": sid, "toolCall": {"kind": "edit", "title": "Edit sample.txt"},
+    "options": [{"optionId": "allow", "kind": "allow_once", "name": "Allow"}]
+}})
+record("asked", True)
+record("reply", recv())
+"#,
+    );
+    let id = fake.start("start").await.unwrap();
+    fake.record("asked").await;
+    wait_until(|| {
+        crate::approvals::waiting("antigravity", &id)
+            && OWNED.try_lock().is_ok_and(|o| {
+                o.get(&key(AGY, &id))
+                    .is_some_and(|run| run.turns.load(Ordering::SeqCst) == 0)
+            })
+    })
+    .await;
+    let ask = crate::approvals::owned_for("antigravity", &id)
+        .pop()
+        .unwrap();
+    assert!(crate::approvals::answer(&ask.id, allow()).await);
+    assert_eq!(fake.record("reply").await["id"], "autonomous-ask");
     fake.close().await;
 }

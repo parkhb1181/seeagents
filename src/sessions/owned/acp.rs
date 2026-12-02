@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
 mod metadata;
@@ -952,7 +952,7 @@ fn reply_for(kind: &AskKind, reply: &Reply) -> Value {
 
 /// One `agy acp` process: requests out, replies in.
 struct Peer {
-    tx: mpsc::UnboundedSender<String>,
+    tx: super::Wire,
     next_id: AtomicU64,
     /// Taken at EOF, so calls made after the last response cannot wait forever.
     pending: Mutex<Option<PendingCalls>>,
@@ -973,6 +973,7 @@ struct Peer {
     wake: Mutex<Wake>,
     /// `configOptions` of the open session (`session/new`, `session/load`, updates).
     options: Mutex<Vec<Value>>,
+    applied: tokio::sync::Mutex<Choice>,
     metadata: Mutex<metadata::SessionMetadata>,
     /// Held by Stop while it bumps the epoch and writes `session/cancel`, and by the
     /// turn driver while it checks the epoch and writes `session/prompt`: a message
@@ -998,6 +999,7 @@ struct Wake {
     last: Option<Instant>,
     /// When Stop was pressed: updates trailing it are not new work.
     stopped: Option<Instant>,
+    tools: std::collections::HashSet<String>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1096,10 +1098,10 @@ impl Peer {
 fn wake(peer: &Arc<Peer>, id: &str) -> bool {
     let first = {
         let mut w = lock(&peer.wake);
+        w.last = Some(Instant::now());
         if w.stopped.is_some_and(|t| t.elapsed() < CANCEL_GRACE) {
             return false;
         }
-        w.last = Some(Instant::now());
         !std::mem::replace(&mut w.active, true)
     };
     if !first {
@@ -1114,12 +1116,12 @@ fn wake(peer: &Arc<Peer>, id: &str) -> bool {
             let asking = crate::approvals::waiting("antigravity", &id);
             let wait = {
                 let mut w = lock(&peer.wake);
-                if !w.active {
-                    // A prompt or Stop took over.
+                if !w.active || peer.is_closed() {
+                    // A prompt or Stop took over, or the process exited.
                     return;
                 }
                 let left = WAKE_QUIET.saturating_sub(w.last.map_or(WAKE_QUIET, |t| t.elapsed()));
-                match (left.is_zero(), asking) {
+                match (left.is_zero(), asking || !w.tools.is_empty()) {
                     (true, false) => {
                         w.active = false;
                         None
@@ -1133,7 +1135,10 @@ fn wake(peer: &Arc<Peer>, id: &str) -> bool {
                 None => break,
             }
         }
-        if peer.prompt.load(Ordering::SeqCst) == 0 && peer.turns.load(Ordering::SeqCst) == 0 {
+        if !peer.woke()
+            && peer.prompt.load(Ordering::SeqCst) == 0
+            && peer.turns.load(Ordering::SeqCst) == 0
+        {
             live::apply(AGY, &id, live::Ev::End);
             set_busy(AGY, &id, false);
         }
@@ -1159,6 +1164,7 @@ async fn next_line<R: tokio::io::AsyncRead + Unpin>(
 
 struct Queued {
     text: String,
+    choice: Choice,
     epoch: u64,
 }
 
@@ -1166,7 +1172,7 @@ pub(super) struct Session {
     peer: Arc<Peer>,
     /// A model choice agy did not take, shown once the message is queued.
     note: Option<String>,
-    prompts: mpsc::UnboundedSender<Queued>,
+    prompts: mpsc::Sender<Queued>,
     pid: u32,
     token: String,
     cwd: PathBuf,
@@ -1230,6 +1236,7 @@ async fn spawn(
     bin: &Path,
     cwd: &Path,
     skip_permissions: bool,
+    reservation: registry::Reservation,
 ) -> Result<(Arc<Peer>, u32, String), String> {
     let mut cmd = crate::platform::cli_command(bin);
     cmd.env("PATH", enriched_path())
@@ -1250,7 +1257,7 @@ async fn spawn(
     let pid = child
         .id()
         .ok_or_else(|| format!("{UNAVAILABLE}exited at once"))?;
-    let mut stdin = child
+    let stdin = child
         .stdin
         .take()
         .ok_or_else(|| format!("{UNAVAILABLE}no stdin"))?;
@@ -1265,8 +1272,9 @@ async fn spawn(
         .with_cwd(Some(cwd));
     rec.key = pending_key(&token);
     registry::put(rec);
+    drop(reservation);
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let tx = super::writer(stdin);
     let peer = Arc::new(Peer {
         tx,
         next_id: AtomicU64::new(0),
@@ -1280,26 +1288,13 @@ async fn spawn(
         turns: Arc::new(AtomicUsize::new(0)),
         wake: Mutex::new(Wake::default()),
         options: Mutex::new(Vec::new()),
+        applied: tokio::sync::Mutex::new(Choice::default()),
         metadata: Mutex::new(metadata::SessionMetadata::default()),
         gate: Mutex::new(()),
         fatal: Mutex::new(None),
         driven: tokio::sync::watch::Sender::new(false),
     });
-    // One writer, so requests and replies from any task never interleave.
-    let to = Arc::downgrade(&peer);
-    tokio::spawn(async move {
-        while let Some(l) = rx.recv().await {
-            if stdin.write_all(l.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
-                // A request that never got written is never answered, even while
-                // stdout stays open: fail it (and every later one) now.
-                if let Some(peer) = to.upgrade() {
-                    peer.close();
-                }
-                break;
-            }
-        }
-    });
-    if let Some(err) = stderr {
+    let stderr_task = stderr.map(|err| {
         let peer = peer.clone();
         tokio::spawn(async move {
             let (mut r, mut buf) = (BufReader::new(err), Vec::new());
@@ -1308,9 +1303,16 @@ async fn spawn(
                     *lock(&peer.tail) = l.chars().take(400).collect();
                 }
             }
-        });
-    }
-    tokio::spawn(read(peer.clone(), stdout, child, pid, token.clone()));
+        })
+    });
+    tokio::spawn(read(
+        peer.clone(),
+        stdout,
+        child,
+        pid,
+        token.clone(),
+        stderr_task,
+    ));
     if let Err(e) = peer
         .call("initialize", initialize_params(), Some(INIT_TIMEOUT))
         .await
@@ -1330,16 +1332,48 @@ async fn read(
     mut child: tokio::process::Child,
     pid: u32,
     token: String,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
 ) {
     let mut seg = Segments::default();
     let (mut r, mut buf) = (BufReader::new(stdout), Vec::new());
-    while let Some(raw) = next_line(&mut r, &mut buf).await {
+    let mut status = None;
+    let mut drain = None;
+    let mut writer_failed = false;
+    loop {
+        let n = tokio::select! {
+            n = super::read_frame(&mut r, &mut buf) => n,
+            () = peer.tx.failure(), if status.is_none() && !writer_failed => {
+                writer_failed = true;
+                terminate(pid).await;
+                continue;
+            }
+            s = child.wait(), if status.is_none() => {
+                status = Some(s);
+                drain = Some(tokio::time::Instant::now() + Duration::from_millis(300));
+                continue;
+            }
+            () = tokio::time::sleep_until(drain.unwrap_or_else(tokio::time::Instant::now)), if drain.is_some() => break,
+        };
+        if !matches!(n, Ok(n) if n > 0) {
+            break;
+        }
+        let raw = String::from_utf8_lossy(&buf)
+            .trim_end_matches(['\r', '\n'])
+            .to_owned();
+        buf.clear();
         match classify(&raw) {
             Frame::Response { id, result } => {
                 // The prompt is over: updates from here on are agy's own work.
-                let _ = peer
+                if peer
                     .prompt
-                    .compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
+                    .compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    seg.broken = true;
+                    // End only the asks that existed at this response, not those
+                    // from autonomous work arriving immediately afterwards.
+                    peer.cancel_asks();
+                }
                 if let Some(w) = peer.take_call(id) {
                     let _ = w.send(result);
                 }
@@ -1351,7 +1385,13 @@ async fn read(
                     _ => None,
                 };
                 match (ask, method.as_str()) {
-                    (Some(ask), _) => list_ask(&peer, id, ask, &params),
+                    (Some(ask), _) => {
+                        if peer.prompt.load(Ordering::SeqCst) == 0 && !wake(&peer, &ask.session) {
+                            let _ = peer.tx.send(result_line(&id, cancelled_reply(&ask.kind)));
+                        } else {
+                            list_ask(&peer, id, ask, &params);
+                        }
+                    }
                     (None, "session/request_permission") => {
                         let _ = peer.tx.send(result_line(
                             &id,
@@ -1393,8 +1433,22 @@ async fn read(
                 {
                     *lock(&peer.options) = o.clone();
                 }
-                if peer.prompt.load(Ordering::SeqCst) == 0 && is_work(update) && !wake(&peer, id) {
-                    continue;
+                if peer.prompt.load(Ordering::SeqCst) == 0 && is_work(update) {
+                    if let Some(tool) = s(update, "toolCallId") {
+                        let mut w = lock(&peer.wake);
+                        match s(update, "status") {
+                            Some("completed" | "failed" | "cancelled") => {
+                                w.tools.remove(tool);
+                            }
+                            Some("pending" | "in_progress") => {
+                                w.tools.insert(tool.to_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !wake(&peer, id) {
+                        continue;
+                    }
                 }
                 if update.get("sessionUpdate").and_then(Value::as_str)
                     == Some("agent_message_chunk")
@@ -1414,6 +1468,13 @@ async fn read(
     }
     // The process is gone: nothing it was asked can be answered any more.
     peer.close();
+    peer.tx.close();
+    if let Some(task) = stderr_task {
+        task.abort();
+    }
+    if status.is_none() {
+        terminate(pid).await;
+    }
     let asks: Vec<String> = lock(&peer.asks).drain().map(|(_, a)| a.0).collect();
     for a in asks {
         crate::approvals::close_owned(&a);
@@ -1425,7 +1486,10 @@ async fn read(
         let mut driven = peer.driven.subscribe();
         let _ = tokio::time::timeout(Duration::from_secs(2), driven.wait_for(|d| *d)).await;
     }
-    let status = child.wait().await;
+    let status = match status {
+        Some(s) => s,
+        None => child.wait().await,
+    };
     registry::remove(&pending_key(&token));
     let Some(id) = lock(&peer.session).clone() else {
         return;
@@ -1489,16 +1553,24 @@ fn list_ask(peer: &Arc<Peer>, id: Value, ask: AgyAsk, params: &Value) {
             cwd: cwd.as_deref(),
         },
         Box::new(move |reply| {
-            let Some(peer) = answer_to.upgrade() else {
-                return false;
-            };
-            // Answered once: a cancelled ask is gone from the map.
-            if lock(&peer.asks).remove(&slot).is_none() {
-                return false;
-            }
-            peer.tx
-                .send(result_line(&rpc, reply_for(&kind, &reply)))
-                .is_ok()
+            Box::pin(async move {
+                let Some(peer) = answer_to.upgrade() else {
+                    return false;
+                };
+                // Answered once: a cancelled ask is gone from the map.
+                let receipt = {
+                    let mut asks = lock(&peer.asks);
+                    if asks.remove(&slot).is_none() {
+                        return false;
+                    }
+                    peer.tx
+                        .enqueue_confirmed(result_line(&rpc, reply_for(&kind, &reply)))
+                };
+                match receipt {
+                    Some(rx) => rx.await.unwrap_or(false),
+                    None => false,
+                }
+            })
         }),
     );
     asks.insert(wire, (approval, id, ask.kind));
@@ -1511,8 +1583,9 @@ async fn open(
     cwd: &Path,
     resume: Option<&str>,
     choice: &Choice,
+    reservation: registry::Reservation,
 ) -> Result<(String, Session), String> {
-    let (peer, pid, token) = spawn(bin, cwd, choice.skip_permissions).await?;
+    let (peer, pid, token) = spawn(bin, cwd, choice.skip_permissions, reservation).await?;
     let opened = match resume {
         Some(id) => {
             peer.replaying.store(true, Ordering::SeqCst);
@@ -1560,13 +1633,17 @@ async fn open(
     let applied = if note.is_none() {
         choice.clone()
     } else {
-        Choice::default()
+        Choice {
+            skip_permissions: choice.skip_permissions,
+            ..Choice::default()
+        }
     };
 
+    *peer.applied.lock().await = applied.clone();
     let turns = peer.turns.clone();
     let epoch = Arc::new(AtomicU64::new(0));
     let current = Arc::new(AtomicU64::new(0));
-    let (ptx, prx) = mpsc::unbounded_channel();
+    let (ptx, prx) = mpsc::channel(32);
     tokio::spawn(drive(
         peer.clone(),
         id.clone(),
@@ -1634,7 +1711,7 @@ async fn drive(
     peer: Arc<Peer>,
     id: String,
     pid: u32,
-    mut prompts: mpsc::UnboundedReceiver<Queued>,
+    mut prompts: mpsc::Receiver<Queued>,
     turns: Arc<AtomicUsize>,
     (epoch, current): (Arc<AtomicU64>, Arc<AtomicU64>),
 ) {
@@ -1646,6 +1723,22 @@ async fn drive(
     }
     let _driven = Driven(peer.clone());
     while let Some(q) = prompts.recv().await {
+        if q.epoch < epoch.load(Ordering::SeqCst) {
+            finish_turn(&peer, &id, &turns, None);
+            continue;
+        }
+        // Apply a queued message's selection only once the previous prompt has
+        // finished. A later message cannot change the active turn's model.
+        {
+            let mut applied = peer.applied.lock().await;
+            if *applied != q.choice {
+                if let Some(note) = apply_choice(&peer, &id, &q.choice).await {
+                    set_error(AGY, &id, &note);
+                } else {
+                    *applied = q.choice.clone();
+                }
+            }
+        }
         let sent = {
             // Under the gate, Stop either drops this message here or cancels it
             // after it was written: never cancel first and prompt after.
@@ -1673,7 +1766,6 @@ async fn drive(
         };
         let disconnected = matches!(result, Err(CallError::Disconnected(_)));
         let result = result.map_err(CallError::message);
-        peer.prompt.store(0, Ordering::SeqCst);
         current.store(0, Ordering::SeqCst);
         let notice = lock(&peer.notice).take();
         // A rebuild failure or a lost model key comes as a notice and the prompt
@@ -1721,9 +1813,6 @@ fn finish_turn(peer: &Peer, id: &str, turns: &AtomicUsize, failure: Option<Strin
         })
         .unwrap_or(0)
         .saturating_sub(1);
-    // Nothing asked in the turn can be answered after it.
-    peer.cancel_asks();
-    crate::approvals::clear_owned("antigravity", Some(id));
     let cancelled = run_tracker()
         .lock()
         .map(|g| g.cancelled.contains_key(&key(AGY, id)))
@@ -1733,7 +1822,7 @@ fn finish_turn(peer: &Peer, id: &str, turns: &AtomicUsize, failure: Option<Strin
     {
         set_error(AGY, id, &msg);
     }
-    if left == 0 {
+    if left == 0 && !peer.woke() && !crate::approvals::waiting("antigravity", id) {
         live::apply(AGY, id, live::Ev::End);
         set_busy(AGY, id, false);
         // The process is ending: its reader reads the stop's mark at the exit.
@@ -1749,8 +1838,8 @@ fn register(owned: &mut HashMap<String, Session>, id: &str, run: Session) {
     if let Ok(mut g) = run_tracker().lock() {
         g.pids.insert(key(AGY, id), run.pid);
     }
-    registry::remove(&pending_key(&run.token));
-    registry::put(
+    registry::register_pending(
+        &pending_key(&run.token),
         Record::new(AGY, id, Role::Session)
             .with_process(run.pid, &run.token)
             .with_cwd(Some(&run.cwd)),
@@ -1761,10 +1850,20 @@ fn register(owned: &mut HashMap<String, Session>, id: &str, run: Session) {
 
 /// Queue a message in a held conversation.
 /// `epoch`: read when the message was sent, so a Stop since then drops it.
-fn queue(run: &mut Session, id: &str, prompt: &str, epoch: u64) -> Result<(), String> {
+fn queue(
+    run: &mut Session,
+    id: &str,
+    prompt: &str,
+    epoch: u64,
+    choice: &Choice,
+) -> Result<(), String> {
     if run.peer.is_closed() {
         return Err(run.peer.disconnected().message());
     }
+    let slot = run
+        .prompts
+        .try_reserve()
+        .map_err(|_| "Antigravity message queue is full or closed")?;
     clear_error(AGY, id);
     // A model choice agy did not take stays visible.
     if let Some(n) = run.note.take() {
@@ -1775,17 +1874,12 @@ fn queue(run: &mut Session, id: &str, prompt: &str, epoch: u64) -> Result<(), St
     run.last_used = Instant::now();
     set_busy(AGY, id, true);
     registry::touch(&key(AGY, id));
-    run.prompts
-        .send(Queued {
-            text: prompt.to_owned(),
-            epoch,
-        })
-        .map_err(|_| {
-            run.turns.fetch_sub(1, Ordering::SeqCst);
-            set_busy(AGY, id, false);
-            live::ended(AGY, id);
-            "the Antigravity session ended".to_owned()
-        })
+    slot.send(Queued {
+        text: prompt.to_owned(),
+        epoch,
+        choice: choice.clone(),
+    });
+    Ok(())
 }
 
 /// The directory a conversation runs in: the given one, else the home folder.
@@ -1810,73 +1904,40 @@ pub async fn send(
     prompt: &str,
     choice: &Choice,
 ) -> Result<(), String> {
-    {
-        // A model change can take a while (one request per option): never hold the
-        // map lock over it, or every other Antigravity stop and sweep waits.
-        let change = {
-            let mut owned = OWNED.lock().await;
-            match owned.get_mut(&key(AGY, id)).filter(|r| alive(r)) {
-                Some(run) if run.choice == *choice => {
-                    let epoch = run.epoch.load(Ordering::SeqCst);
-                    return queue(run, id, prompt, epoch);
-                }
-                // Skipping permissions or not is the process's flag: an idle one is
-                // replaced (below); a busy one keeps it until a later message.
-                Some(run)
-                    if run.choice.skip_permissions != choice.skip_permissions
-                        && run.turns.load(Ordering::SeqCst) == 0 =>
-                {
-                    if let Some(old) = owned.remove(&key(AGY, id)) {
-                        let pid = old.pid;
-                        drop(old);
-                        terminate(pid).await;
-                    }
-                    None
-                }
-                Some(run) => Some((run.peer.clone(), run.epoch.load(Ordering::SeqCst))),
-                None => {
-                    owned.remove(&key(AGY, id));
-                    None
-                }
+    let old = {
+        let mut owned = OWNED.lock().await;
+        match owned.get_mut(&key(AGY, id)).filter(|r| alive(r)) {
+            Some(run) if run.choice.skip_permissions == choice.skip_permissions => {
+                let epoch = run.epoch.load(Ordering::SeqCst);
+                return queue(run, id, prompt, epoch, choice);
             }
-        };
-        if let Some((peer, epoch)) = change {
-            let note = apply_choice(&peer, id, choice).await;
-            let mut owned = OWNED.lock().await;
-            if let Some(run) = owned
-                .get_mut(&key(AGY, id))
-                .filter(|r| alive(r) && Arc::ptr_eq(&r.peer, &peer))
-            {
-                // A choice agy refused is not remembered as applied: the next
-                // message with it asks again. Neither is a flag the process lacks.
-                if note.is_none() {
-                    let skip = run.choice.skip_permissions;
-                    run.choice = choice.clone();
-                    run.choice.skip_permissions = skip;
-                }
-                run.note = note;
-                // Stopped while its model was being set: dropped like the messages
-                // queued before the Stop, without showing it as sent.
-                if epoch < run.epoch.load(Ordering::SeqCst) {
-                    return Ok(());
-                }
-                return queue(run, id, prompt, epoch);
+            Some(run) if !idle(id, run) => {
+                return Err("Cannot change skip-permissions while the conversation is busy".into());
             }
+            _ => owned.remove(&key(AGY, id)),
         }
+    };
+    if let Some(old) = old {
+        terminate(old.pid).await;
     }
     // Room first, without our lock: letting go of another session never waits on it.
-    super::make_room(None).await?;
-    let (opened, mut run) = open(bin, &dir_of(cwd), Some(id), choice).await?;
+    let reservation = super::make_room(None).await?;
+    let (opened, mut run) = open(bin, &dir_of(cwd), Some(id), choice, reservation).await?;
     let mut owned = OWNED.lock().await;
     if let Some(other) = owned.get_mut(&key(AGY, &opened)).filter(|r| alive(r)) {
-        // Another message opened it meanwhile: use that one.
         let pid = run.pid;
         drop(run);
-        terminate(pid).await;
         let epoch = other.epoch.load(Ordering::SeqCst);
-        return queue(other, id, prompt, epoch);
+        let result = if other.choice.skip_permissions == choice.skip_permissions {
+            queue(other, id, prompt, epoch, choice)
+        } else {
+            Err("Concurrent conversation opened with different permissions".into())
+        };
+        drop(owned);
+        terminate(pid).await;
+        return result;
     }
-    queue(&mut run, &opened, prompt, 0)?;
+    queue(&mut run, &opened, prompt, 0, choice)?;
     register(&mut owned, &opened, run);
     Ok(())
 }
@@ -1888,10 +1949,10 @@ pub async fn start(
     prompt: &str,
     choice: &Choice,
 ) -> Result<String, String> {
-    super::make_room(None).await?;
-    let (id, mut run) = open(bin, cwd, None, choice).await?;
+    let reservation = super::make_room(None).await?;
+    let (id, mut run) = open(bin, cwd, None, choice, reservation).await?;
     let mut owned = OWNED.lock().await;
-    queue(&mut run, &id, prompt, 0)?;
+    queue(&mut run, &id, prompt, 0, choice)?;
     register(&mut owned, &id, run);
     Ok(id)
 }
@@ -1914,9 +1975,12 @@ pub async fn set_permission(id: &str, mode: Option<String>, skip_permissions: bo
         mode: Some(mode.clone()),
         ..Choice::default()
     };
+    let mut applied = peer.applied.lock().await;
     if apply_choice(&peer, id, &only).await.is_some() {
         return false;
     }
+    applied.mode = Some(mode.clone());
+    drop(applied);
     let mut owned = OWNED.lock().await;
     if let Some(run) = owned
         .get_mut(&key(AGY, id))
@@ -1941,56 +2005,81 @@ pub async fn holds(id: &str) -> bool {
 /// Stop the turn of an owned conversation: `session/cancel`, waiting messages dropped,
 /// waiting asks answered `cancelled`; the process is ended if the turn does not end
 /// within a few seconds. `false` when it is not ours.
+#[cfg(test)]
 pub async fn stop(id: &str) -> bool {
-    let owned = OWNED.lock().await;
-    let Some(run) = owned.get(&key(AGY, id)) else {
-        return false;
-    };
-    // Messages sent before Stop are dropped, also one still setting its model.
-    // Taken first (the driver's order: gate, then wake), so a prompt starting now
-    // cannot clear the mark below.
-    let _gate = lock(&run.peer.gate);
-    // Work agy resumed on its own stops too; updates trailing Stop are not new work.
-    let woke = {
-        let mut w = lock(&run.peer.wake);
-        w.stopped = Some(Instant::now());
-        std::mem::replace(&mut w.active, false)
-    };
-    let stopped = run.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-    if run.turns.load(Ordering::SeqCst) == 0 {
-        // No message of ours runs, but agy may still be at work: cancel it anyway.
+    stop_result(id).await == super::StopResult::Stopped
+}
+
+pub(super) async fn stop_result(id: &str) -> super::StopResult {
+    use super::StopResult::*;
+    let receipt = {
+        let owned = OWNED.lock().await;
+        let Some(run) = owned.get(&key(AGY, id)) else {
+            return NotOwned;
+        };
+        // Messages sent before Stop are dropped, also one still setting its model.
+        // Taken first (the driver's order: gate, then wake), so a prompt starting now
+        // cannot clear the mark below.
+        let _gate = lock(&run.peer.gate);
+        // Work agy resumed on its own stops too; updates trailing Stop are not new work.
+        let woke = {
+            let mut w = lock(&run.peer.wake);
+            w.stopped = Some(Instant::now());
+            std::mem::replace(&mut w.active, false)
+        };
+        let stopped = run.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let running = run.turns.load(Ordering::SeqCst) > 0;
         run.peer.cancel_asks();
         crate::approvals::clear_owned("antigravity", Some(id));
-        let _ = run.peer.tx.send(notification_line(
+        let Some(receipt) = run.peer.tx.enqueue_confirmed(notification_line(
             "session/cancel",
             &json!({ "sessionId": id }),
-        ));
-        if woke {
-            live::apply(AGY, id, live::Ev::End);
+        )) else {
+            return Failed;
+        };
+        if running {
+            if let Ok(mut g) = run_tracker().lock() {
+                g.cancelled.insert(key(AGY, id), true);
+                g.running.insert(key(AGY, id), false);
+            }
+        } else {
+            if woke {
+                live::apply(AGY, id, live::Ev::End);
+            }
+            set_busy(AGY, id, false);
         }
-        set_busy(AGY, id, false);
-        return true;
+        let (pid, current, epoch, peer) = (
+            run.pid,
+            run.current.clone(),
+            run.epoch.clone(),
+            run.peer.clone(),
+        );
+        tokio::spawn(async move {
+            tokio::time::sleep(CANCEL_GRACE).await;
+            // A new message or the process exit invalidates this watchdog.
+            if epoch.load(Ordering::SeqCst) != stopped || peer.is_closed() {
+                return;
+            }
+            let c = current.load(Ordering::SeqCst);
+            let autonomous = {
+                let w = lock(&peer.wake);
+                woke && w.stopped.is_some()
+                    && (!w.tools.is_empty()
+                        || w.last.is_some_and(|t| {
+                            w.stopped.is_some_and(|stop| t > stop) && t.elapsed() < WAKE_QUIET
+                        }))
+            };
+            if (c != 0 && c - 1 < stopped) || autonomous {
+                terminate(pid).await;
+            }
+        });
+        receipt
+    };
+    if receipt.await.unwrap_or(false) {
+        Stopped
+    } else {
+        Failed
     }
-    if let Ok(mut g) = run_tracker().lock() {
-        g.cancelled.insert(key(AGY, id), true);
-        g.running.insert(key(AGY, id), false);
-    }
-    run.peer.cancel_asks();
-    crate::approvals::clear_owned("antigravity", Some(id));
-    let _ = run.peer.tx.send(notification_line(
-        "session/cancel",
-        &json!({ "sessionId": id }),
-    ));
-    let (pid, current) = (run.pid, run.current.clone());
-    tokio::spawn(async move {
-        tokio::time::sleep(CANCEL_GRACE).await;
-        // Still in a turn from before Stop: end the process.
-        let c = current.load(Ordering::SeqCst);
-        if c != 0 && c - 1 < stopped {
-            terminate(pid).await;
-        }
-    });
-    true
 }
 
 /// Whether a process may be let go now: no turn runs or waits, agy does no work of
@@ -2007,17 +2096,16 @@ fn quiet_for(run: &Session) -> Duration {
     own.map_or(run.last_used.elapsed(), |o| o.min(run.last_used.elapsed()))
 }
 
-/// Let go of one conversation (the cap): its process is ended, its reader records
-/// the exit. It stops counting against the cap at once, so `make_room`'s second
-/// look sees the room it made.
-pub(super) async fn release(k: &str) {
+/// Remove an idle conversation; admission terminates it and waits for the exit.
+pub(super) async fn release(k: &str) -> Option<u32> {
     let mut owned = OWNED.lock().await;
     let id = k.trim_start_matches("antigravity:");
     if owned.get(k).is_some_and(|r| idle(id, r))
         && let Some(run) = owned.remove(k)
     {
-        terminate(run.pid).await;
-        registry::ending(k, run.pid);
+        Some(run.pid)
+    } else {
+        None
     }
 }
 

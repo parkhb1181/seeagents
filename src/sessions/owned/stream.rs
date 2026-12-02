@@ -33,7 +33,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
 
 /// How long a Claude interrupt may take before the process is ended instead.
@@ -703,7 +703,11 @@ pub async fn send(
         let busy = run.in_turn.busy() || is_busy(provider, id);
         let switch = mode_switch(cli, run, &args);
         // Folders found later (`--add-dir`) never restart a running process.
-        if (!same_choice(&run.args, &args) || switch == Switch::Restart) && !busy {
+        if (!same_choice(&run.args, &args)
+            || dirs_differ(&run.args, &args)
+            || switch == Switch::Restart)
+            && !busy
+        {
             if let Some(old) = owned.remove(&k) {
                 old.in_turn.replace();
                 terminate(old.pid).await;
@@ -781,11 +785,13 @@ pub async fn send(
             }
         }
     };
-    super::make_room(Some(&mut owned)).await?;
+    let reservation = super::make_room(Some(&mut owned)).await?;
 
     let target = if fork { new_uuid() } else { id.to_owned() };
     live::sent(provider, &target, prompt);
-    let run = spawn(
+    spawn(
+        Some(owned),
+        reservation,
         cli,
         bin,
         cwd,
@@ -795,10 +801,18 @@ pub async fn send(
         args,
     )
     .await
-    .and_then(|r| r.ok_or_else(|| "the session did not start".to_owned()))
     .inspect_err(|_| live::ended(provider, &target))?;
-    register(&mut owned, cli, &target, run);
     Ok(Sent { session_id: target })
+}
+
+fn dirs_differ(a: &[String], b: &[String]) -> bool {
+    let dirs = |args: &[String]| {
+        args.iter()
+            .filter(|s| s.starts_with("--add-dir="))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    dirs(a) != dirs(b)
 }
 
 /// Same model, effort and fast flags; `--add-dir` folders do not count, nor Claude's
@@ -917,8 +931,19 @@ pub async fn start(
     if cli != Cli::Agy {
         return Err("only Antigravity starts an owned conversation here".into());
     }
-    super::make_room(None).await?;
-    spawn(cli, bin, Some(cwd), None, None, prompt, args).await?;
+    let reservation = super::make_room(None).await?;
+    spawn(
+        None,
+        reservation,
+        cli,
+        bin,
+        Some(cwd),
+        None,
+        None,
+        prompt,
+        args,
+    )
+    .await?;
     Ok(())
 }
 
@@ -933,10 +958,12 @@ pub async fn start_claude(
 ) -> Result<(), String> {
     let provider = ProviderKind::Claude;
     let mut owned = OWNED.lock().await;
-    super::make_room(Some(&mut owned)).await?;
+    let reservation = super::make_room(Some(&mut owned)).await?;
     let target = id.to_owned();
     live::sent(provider, &target, prompt);
-    let run = spawn(
+    spawn(
+        Some(owned),
+        reservation,
         Cli::Claude,
         bin,
         Some(cwd),
@@ -946,9 +973,7 @@ pub async fn start_claude(
         args,
     )
     .await
-    .and_then(|r| r.ok_or_else(|| "the session did not start".to_owned()))
     .inspect_err(|_| live::ended(provider, &target))?;
-    register(&mut owned, Cli::Claude, &target, run);
     Ok(())
 }
 
@@ -957,8 +982,8 @@ fn register(owned: &mut HashMap<String, Owned>, cli: Cli, id: &str, run: Owned) 
     if let Ok(mut g) = run_tracker().lock() {
         g.pids.insert(key(provider, id), run.pid);
     }
-    registry::remove(&pending_key(&run.token));
-    registry::put(
+    registry::register_pending(
+        &pending_key(&run.token),
         Record::new(provider, id, Role::Session)
             .with_process(run.pid, &run.token)
             .with_cwd(run.cwd.as_deref()),
@@ -978,7 +1003,10 @@ fn pending_key(token: &str) -> String {
 /// Spawn the CLI, write the first message, and watch its output. `resume`: the
 /// session to continue (none: a new Antigravity conversation, registered by the
 /// reader when it is named, so `None` comes back). `fork_to`: the id of a Claude branch.
+#[allow(clippy::too_many_arguments)]
 async fn spawn(
+    mut owned: Option<tokio::sync::MutexGuard<'static, HashMap<String, Owned>>>,
+    reservation: registry::Reservation,
     cli: Cli,
     bin: &Path,
     cwd: Option<&Path>,
@@ -986,7 +1014,7 @@ async fn spawn(
     fork_to: Option<&String>,
     prompt: &str,
     args: Vec<String>,
-) -> Result<Option<Owned>, String> {
+) -> Result<(), String> {
     let checkpoint = if cli == Cli::Agy && resume.is_none() {
         Some(crate::checkpoint::begin(cwd, prompt).await)
     } else {
@@ -1085,39 +1113,22 @@ async fn spawn(
         .spawn()
         .map_err(|e| format!("could not start {name}: {e}"))?;
     let pid = child.id().ok_or_else(|| format!("{name} exited at once"))?;
-    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let stdin = child.stdin.take().ok_or("no stdin")?;
     let first = match cli {
         Cli::Claude => new_uuid(),
         Cli::Agy => String::new(),
     };
-    // Bounded: the callers hold the `OWNED` lock, which every other session waits for.
-    let wrote = tokio::time::timeout(
-        WRITE_TIMEOUT,
-        write_line(&mut stdin, &cli.user_line(prompt, &first)),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "it did not read its input",
-        ))
-    });
-    if let Err(e) = wrote {
-        drop(stdin);
-        terminate(pid).await;
-        // Reaped in the background, so it does not stay a zombie.
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-        });
-        return Err(format!("could not reach {name}: {e}"));
-    }
-
+    let first_line = cli.user_line(prompt, &first);
+    let stdin = Arc::new(tokio::sync::Mutex::new(stdin));
+    // Reserve the first write before publishing the process. Other senders can
+    // find it immediately, but cannot overtake the first prompt.
+    let mut first_write = stdin.lock().await;
     let in_turn = Arc::new(Turns::started(first));
     let mode = (cli == Cli::Claude)
         .then(|| perm::claude_mode_in(&args).map(str::to_owned))
         .flatten();
     let run = Owned {
-        stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
+        stdin: stdin.clone(),
         pid,
         token: token.clone(),
         cwd: cwd.map(Path::to_path_buf),
@@ -1129,8 +1140,16 @@ async fn spawn(
     // Known now (resume / fork), or learned from the output (a new conversation):
     // then the reader holds the process until the id arrives and registers it.
     let known = fork_to.cloned().or_else(|| resume.map(str::to_owned));
-    let (run, unnamed) = match known {
-        Some(_) => (Some(run), None),
+    let unnamed = match &known {
+        Some(id) => {
+            register(
+                owned.as_deref_mut().expect("known process has map"),
+                cli,
+                id,
+                run,
+            );
+            None
+        }
         None => {
             // Counted against the cap (and cleaned after a crash) before it has a name.
             let mut rec = Record::new(provider, "pending", Role::Session)
@@ -1138,10 +1157,12 @@ async fn spawn(
                 .with_cwd(cwd);
             rec.key = pending_key(&token);
             registry::put(rec);
-            (None, Some(run))
+            Some(run)
         }
     };
 
+    drop(reservation);
+    drop(owned);
     let stdout = child.stdout.take();
     // Drained while the process runs: a full stderr pipe would block the CLI.
     // The last 16 KiB are kept for the exit message.
@@ -1168,7 +1189,7 @@ async fn spawn(
         provider,
         pid,
         cwd: cwd.map(|d| d.display().to_string()),
-        watched: known,
+        watched: known.clone(),
         unnamed,
         checkpoint,
         asks: HashMap::new(),
@@ -1189,7 +1210,7 @@ async fn spawn(
             loop {
                 let next = tokio::select! {
                     // Cancel safe: what was read stays in `buf` for the next call.
-                    n = out.read_until(b'\n', &mut buf) => n,
+                    n = super::read_frame(&mut out, &mut buf) => n,
                     s = child.wait(), if status.is_none() => {
                         status = Some(s);
                         drain_until = Some(tokio::time::Instant::now() + DRAIN_AFTER_EXIT);
@@ -1306,7 +1327,24 @@ async fn spawn(
         }
     });
 
-    Ok(run)
+    let wrote =
+        tokio::time::timeout(WRITE_TIMEOUT, write_line(&mut first_write, &first_line)).await;
+    drop(first_write);
+    match wrote {
+        Ok(Ok(())) => Ok(()),
+        result => {
+            if let Some(id) = known {
+                let_go(&key(provider, &id), pid).await;
+            } else {
+                terminate(pid).await;
+            }
+            let reason = match result {
+                Ok(Err(e)) => e.to_string(),
+                _ => "it did not read its input".to_owned(),
+            };
+            Err(format!("could not reach {name}: {reason}"))
+        }
+    }
 }
 
 /// Reads one process's output.
@@ -1686,20 +1724,21 @@ fn list_ask(id: &str, pid: u32, ask: &ToolAsk, cwd: Option<&str>, turns: Arc<Tur
             cwd,
         },
         Box::new(move |reply| {
-            // The process that asked is no longer the session's: the answer cannot reach it.
-            if turns.retired() {
-                return false;
-            }
-            let line = permission_reply_line(&held.request_id, &held, &reply);
-            tokio::spawn(write_to(k, pid, line));
-            true
+            Box::pin(async move {
+                // The process that asked is no longer the session's: the answer cannot reach it.
+                if turns.retired() {
+                    return false;
+                }
+                let line = permission_reply_line(&held.request_id, &held, &reply);
+                write_to(k, pid, line).await
+            })
         }),
     )
 }
 
 /// Write a line to the stdin of process `pid` holding session `k` (if it still does).
 /// A process that cannot take it any more is let go: the next message starts another.
-async fn write_to(k: String, pid: u32, line: String) {
+async fn write_to(k: String, pid: u32, line: String) -> bool {
     let Some((stdin, in_turn)) = OWNED
         .lock()
         .await
@@ -1707,14 +1746,15 @@ async fn write_to(k: String, pid: u32, line: String) {
         .filter(|r| r.pid == pid)
         .map(|r| (r.stdin.clone(), r.in_turn.clone()))
     else {
-        return;
+        return false;
     };
     if let Err(e) = write_held(&stdin, &line, WRITE_TIMEOUT).await {
         tracing::warn!(key = %k, "owned session stdin failed ({e}); letting it go");
         let_go(&k, pid).await;
-        return;
+        return false;
     }
     in_turn.used();
+    true
 }
 
 /// Whether a stream-json process holds this session now.
@@ -1794,16 +1834,14 @@ pub(super) async fn compact(
     Ok(())
 }
 
-/// Let go of one session: closing its stdin ends the process (its reader then
-/// records the exit). Its record stops counting against the cap at once (the
-/// caller, `make_room`, looks again while it holds the map its reader waits for),
-/// and keeps the process's identity until that exit, like the Codex server's.
-pub(super) fn release(owned: &mut HashMap<String, Owned>, k: &str) {
+/// Remove an idle process from the map; admission waits for its actual exit.
+pub(super) fn release(owned: &mut HashMap<String, Owned>, k: &str) -> Option<u32> {
     if owned.get(k).is_some_and(|run| idle(k, run))
         && let Some(run) = owned.remove(k)
     {
-        registry::ending(k, run.pid);
+        return Some(run.pid);
     }
+    None
 }
 
 /// Let go of sessions idle past `limit` and not in a turn. Output counts as use, so
@@ -2609,13 +2647,16 @@ mod tests {
         }
         let asked = asked.expect("Claude asked to run Bash");
         eprintln!("3: asked {} {}", asked.tool, asked.detail);
-        assert!(crate::approvals::answer(
-            &asked.id,
-            crate::approvals::Reply {
-                decision: crate::approvals::Decision::Deny,
-                answers: None,
-            },
-        ));
+        assert!(
+            crate::approvals::answer(
+                &asked.id,
+                crate::approvals::Reply {
+                    decision: crate::approvals::Decision::Deny,
+                    answers: None,
+                },
+            )
+            .await
+        );
         assert!(
             wait_idle(&id, 120).await,
             "busy never cleared after the denial"

@@ -662,7 +662,16 @@ impl Remote {
             }
         }
         self.ensure_watcher();
-        self.restart_relay();
+        // A relay that is already running stays connected (a LAN switch or a new
+        // pairing QR must not drop the phones that use it).
+        let relay_running = self
+            .lock()
+            .relay
+            .as_ref()
+            .is_some_and(|task| !task.is_finished());
+        if !relay_running {
+            self.restart_relay();
+        }
         Ok(())
     }
 
@@ -1119,10 +1128,9 @@ impl Remote {
             let Some(cwd) = board_cwd(&provider, &id).await else {
                 return (404, json!({ "error": "session_not_on_board" }));
             };
-            // A moved or deleted project must not turn into a run in another folder.
-            if !std::path::Path::new(&cwd).is_dir() {
-                return (409, json!({ "error": "folder_missing" }));
-            }
+            // A moved or deleted folder is refused by the send itself (it never runs
+            // in another folder), which also recreates a cleaned-up Claude scratch
+            // folder the session recorded.
             obj.insert("cwd".into(), Value::String(cwd));
         }
         if route == "/api/sessions/new" {
@@ -1392,12 +1400,13 @@ async fn board_cwds() -> HashSet<String> {
         .unwrap_or_default()
 }
 
-/// The working folder the board has for a session.
+/// The working folder of a session on the board. The board shows paths redacted:
+/// a folder whose name looks like a secret is read from the session's own log.
 pub(crate) async fn board_cwd(provider: &str, id: &str) -> Option<String> {
     let body = crate::server::cached_board().await?;
     let board: Value = serde_json::from_slice(&body).ok()?;
     let groups = board.get("groups")?.as_object()?;
-    groups
+    let shown = groups
         .values()
         .filter_map(Value::as_array)
         .flatten()
@@ -1405,7 +1414,15 @@ pub(crate) async fn board_cwd(provider: &str, id: &str) -> Option<String> {
             (s.get("provider")?.as_str()? == provider && s.get("id")?.as_str()? == id)
                 .then(|| s.get("cwd")?.as_str().map(str::to_owned))
                 .flatten()
-        })
+        })?;
+    if !shown.contains(crate::board::redact::MASK) {
+        return Some(shown);
+    }
+    let (provider, id) = (provider.to_owned(), id.to_owned());
+    tokio::task::spawn_blocking(move || crate::board::session_owner(&provider, &id).cwd)
+        .await
+        .ok()
+        .flatten()
 }
 
 // ── relay client ──

@@ -194,8 +194,24 @@ fn rank(mut counts: HashMap<PathBuf, usize>, policy: &ProjectFolders) -> Vec<Pat
                     .any(|(child, _)| child != p && child.starts_with(p))
         })
         .take(MAX_DIRS)
-        .map(|(p, _)| p.clone())
+        .map(|(p, _)| without_verbatim_prefix(p.clone()))
         .collect()
+}
+
+/// A canonical path as other programs take it. On Windows `canonicalize` gives
+/// `\\?\C:\…`, which `cmd.exe` (the `.cmd` wrappers of agent CLIs) refuses as a
+/// working folder; a plain drive path loses the prefix. Elsewhere unchanged.
+pub(crate) fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
+            && rest.as_bytes().get(1) == Some(&b':')
+            && rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path
 }
 
 #[derive(Default)]

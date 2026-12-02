@@ -454,10 +454,42 @@ pub async fn commit(provider: &str, id: &str, message: &str) -> Result<String, S
 }
 
 async fn commit_dir(dir: &Path, msg: &str) -> Result<String, String> {
-    git_plain(dir, &["add", "-A", "--", "."]).await?;
-    git_plain(dir, &["commit", "--only", "-m", msg, "--", "."]).await?;
+    // A merge, cherry-pick, revert or rebase in progress cannot be committed in part
+    // (`--only`): at the repository root it is concluded with everything; from a
+    // subfolder it is refused before anything is staged.
+    if operation_in_progress(dir).await? {
+        let prefix = git(dir, &["rev-parse", "--show-prefix"]).await?;
+        if !prefix.trim_ascii().is_empty() {
+            return Err("operation_in_progress".into());
+        }
+        git_plain(dir, &["add", "-A", "--", "."]).await?;
+        git_plain(dir, &["commit", "-m", msg]).await?;
+    } else {
+        git_plain(dir, &["add", "-A", "--", "."]).await?;
+        git_plain(dir, &["commit", "--only", "-m", msg, "--", "."]).await?;
+    }
     let head = git(dir, &["rev-parse", "--short", "HEAD"]).await?;
     Ok(String::from_utf8_lossy(&head).trim().to_owned())
+}
+
+/// A merge, cherry-pick, revert or rebase is waiting to be concluded.
+async fn operation_in_progress(dir: &Path) -> Result<bool, String> {
+    for name in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "REBASE_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+    ] {
+        // Relative to `dir` (or absolute, which `join` keeps).
+        let path = git(dir, &["rev-parse", "--git-path", name]).await?;
+        let path = String::from_utf8_lossy(&path);
+        if dir.join(path.trim_end_matches(['\r', '\n'])).exists() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Push the current branch (sets the upstream the first time).
@@ -477,17 +509,20 @@ async fn push_dir(dir: &Path) -> Result<(), String> {
         .trim_end();
     let fields = git(
         dir,
-        &[
-            "for-each-ref",
-            "--format=%(push:remotename)%00%(upstream:remoteref)",
-            head,
-        ],
+        &["for-each-ref", "--format=%(push:remotename)%00", head],
     )
     .await?;
-    let (remote, upstream_ref) = std::str::from_utf8(&fields)
+    let remote = std::str::from_utf8(&fields)
         .ok()
         .and_then(|s| s.trim_end().split_once('\0'))
+        .map(|(remote, _)| remote)
         .ok_or("no_push_target")?;
+    let branch = head.strip_prefix("refs/heads/").ok_or("invalid_branch")?;
+    // An upstream is configured even when no fetch refspec maps it (a single-branch
+    // clone): `%(upstream)` is empty then, and it must not be replaced.
+    let has_upstream = config_get(dir, &format!("branch.{branch}.merge"))
+        .await
+        .is_some();
     let remotes;
     let remote = if remote.is_empty() {
         remotes = git(dir, &["remote"]).await?;
@@ -502,39 +537,99 @@ async fn push_dir(dir: &Path) -> Result<(), String> {
     };
     // Let Git resolve refspecs and apply push.default safety checks (including
     // differently named upstreams and matching branches absent on the remote).
-    let preview = git_plain(
-        dir,
-        &[
-            "-c",
-            "push.autoSetupRemote=true",
-            "push",
-            "--dry-run",
-            "--no-verify",
-            "--no-follow-tags",
-            "--porcelain",
-            "--",
-            remote,
-        ],
-    )
-    .await?;
-    let mut targets = std::str::from_utf8(&preview)
-        .map_err(|_| "invalid_push_target")?
-        .lines()
-        .filter_map(|line| {
-            let refs = line.split('\t').nth(1)?;
-            let (src, dst) = refs.split_once(':')?;
-            (src == head && dst.starts_with("refs/heads/")).then_some(refs)
-        });
-    let refspec = targets.next().ok_or("no_push_target")?;
+    let dry_run = [
+        "-c",
+        "push.autoSetupRemote=true",
+        "push",
+        "--dry-run",
+        "--no-verify",
+        "--no-follow-tags",
+        "--porcelain",
+        "--",
+        remote,
+    ];
+    let first = push_target(dir, &dry_run, head).await;
+    // Git before 2.37 ignores `push.autoSetupRemote`: a branch without an upstream
+    // then has no target (or the dry run fails). Name it, as that setting would:
+    // the same branch name on the remote.
+    let unnamed = !matches!(first, Ok(Some(_)));
+    let target = if unnamed
+        && !has_upstream
+        && config_get(dir, &format!("remote.{remote}.push"))
+            .await
+            .is_none()
+        && matches!(
+            config_get(dir, "push.default").await.as_deref(),
+            None | Some("simple" | "current" | "upstream")
+        ) {
+        let mut named = dry_run[2..].to_vec();
+        named.push(head);
+        push_target(dir, &named, head).await?
+    } else {
+        first?
+    };
+    let refspec = target.ok_or("no_push_target")?;
+    let mut args = vec!["push", "--no-follow-tags"];
+    if !has_upstream {
+        args.push("--set-upstream");
+    }
+    args.extend(["--", remote, refspec.as_str()]);
+    git_plain(dir, &args).await.map(|_| ())
+}
+
+/// The refspec a dry run would push the branch `head` with. Only that branch's
+/// line counts: another branch that a `matching` push would reject does not stop
+/// it, while a rejection of this branch is reported.
+async fn push_target(dir: &Path, dry_run: &[&str], head: &str) -> Result<Option<String>, String> {
+    let (ok, stdout, stderr) = git_output(dir, dry_run).await?;
+    let text = String::from_utf8_lossy(&stdout);
+    let mut targets = text.lines().filter_map(|line| {
+        let mut fields = line.split('\t');
+        let flag = fields.next()?;
+        let refs = fields.next()?;
+        let (src, dst) = refs.split_once(':')?;
+        (src == head && dst.starts_with("refs/heads/")).then(|| (flag, refs, fields.next()))
+    });
+    let found = targets.next();
     if targets.next().is_some() {
         return Err("ambiguous_push_target".into());
     }
-    let mut args = vec!["push", "--no-follow-tags"];
-    if upstream_ref.is_empty() {
-        args.push("--set-upstream");
+    match found {
+        Some(("!", _, summary)) => Err(summary.unwrap_or("rejected").trim().to_owned()),
+        Some((_, refs, _)) => Ok(Some(refs.to_owned())),
+        // No line for this branch: nothing to push to, or Git stopped before any.
+        None if ok => Ok(None),
+        None => Err(stderr),
     }
-    args.extend(["--", remote, refspec]);
-    git_plain(dir, &args).await.map(|_| ())
+}
+
+/// `git config --get`, `None` when unset.
+async fn config_get(dir: &Path, key: &str) -> Option<String> {
+    let value = git(dir, &["config", "--get", key]).await.ok()?;
+    let value = String::from_utf8_lossy(&value).trim_end().to_owned();
+    (!value.is_empty()).then_some(value)
+}
+
+/// Run git; whether it succeeded, its output and (capped) error text.
+async fn git_output(dir: &Path, args: &[&str]) -> Result<(bool, Vec<u8>, String), String> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.current_dir(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| "git_timeout")?
+        .map_err(|e| format!("git: {e}"))?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    let err = if err.trim().is_empty() {
+        String::from_utf8_lossy(&out.stdout)
+    } else {
+        err
+    };
+    let err: String = err.trim().chars().take(300).collect();
+    Ok((out.status.success(), out.stdout, err))
 }
 
 /// Open a pull request for the current branch with `gh`.
@@ -740,6 +835,123 @@ mod tests {
             )
             .await
             .is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn test_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        run(dir, &["init", "-q", "-b", "main"]);
+        run(dir, &["config", "user.name", "test"]);
+        run(dir, &["config", "user.email", "test@invalid"]);
+        run(dir, &["config", "commit.gpgSign", "false"]);
+        run(dir, &["config", "core.hooksPath", ".git/no-hooks"]);
+    }
+
+    #[tokio::test]
+    async fn a_merge_is_concluded_from_the_root_and_refused_from_a_subfolder() {
+        let repo = std::env::temp_dir().join(format!("seeagents-merge-{}", uuid::Uuid::new_v4()));
+        test_repo(&repo);
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join("f"), "base\n").unwrap();
+        std::fs::write(repo.join("sub/g"), "base\n").unwrap();
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "-qm", "base"]);
+        run(&repo, &["switch", "-qc", "side"]);
+        std::fs::write(repo.join("f"), "side\n").unwrap();
+        run(&repo, &["commit", "-qam", "side"]);
+        run(&repo, &["switch", "-q", "main"]);
+        std::fs::write(repo.join("f"), "main\n").unwrap();
+        run(&repo, &["commit", "-qam", "main"]);
+        // Conflicts: the merge stops and waits to be concluded.
+        let merged = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["merge", "-q", "side"])
+            .output()
+            .unwrap();
+        assert!(!merged.status.success());
+        std::fs::write(repo.join("f"), "resolved\n").unwrap();
+
+        assert_eq!(
+            commit_dir(&repo.join("sub"), "partial").await.unwrap_err(),
+            "operation_in_progress"
+        );
+        commit_dir(&repo, "merged").await.unwrap();
+        let parents = git(&repo, &["rev-list", "--parents", "-n1", "HEAD"])
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&parents).split_whitespace().count(),
+            3
+        );
+        assert!(!operation_in_progress(&repo).await.unwrap());
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_keeps_an_unmapped_upstream_and_ignores_other_branches() {
+        let dir = std::env::temp_dir().join(format!("seeagents-push-{}", uuid::Uuid::new_v4()));
+        let repo = dir.join("repo");
+        let origin = dir.join("origin");
+        let fork = dir.join("fork");
+        test_repo(&repo);
+        for bare in [&origin, &fork] {
+            std::fs::create_dir_all(bare).unwrap();
+            run(bare, &["init", "-q", "--bare"]);
+        }
+        std::fs::write(repo.join("f"), "one\n").unwrap();
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "-qm", "one"]);
+        run(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        run(
+            &repo,
+            &["push", "-q", "origin", "main", "main:refs/heads/other"],
+        );
+        // A single-branch clone: only `main` is fetched, `other` is tracked anyway.
+        run(
+            &repo,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/main:refs/remotes/origin/main",
+            ],
+        );
+        run(&repo, &["switch", "-qc", "other"]);
+        run(&repo, &["config", "branch.other.remote", "origin"]);
+        run(&repo, &["config", "branch.other.merge", "refs/heads/other"]);
+        std::fs::write(repo.join("f"), "two\n").unwrap();
+        run(&repo, &["commit", "-qam", "two"]);
+        run(&repo, &["remote", "add", "fork", fork.to_str().unwrap()]);
+        run(&repo, &["config", "branch.other.pushRemote", "fork"]);
+        push_dir(&repo).await.unwrap();
+        // Pushed to the fork; the upstream stays on origin.
+        assert_eq!(
+            config_get(&repo, "branch.other.remote").await.as_deref(),
+            Some("origin")
+        );
+        assert_eq!(
+            git(&fork, &["rev-parse", "refs/heads/other"])
+                .await
+                .unwrap(),
+            git(&repo, &["rev-parse", "HEAD"]).await.unwrap()
+        );
+        run(&repo, &["config", "--unset", "branch.other.pushRemote"]);
+
+        // `matching`: `main` is behind the remote, which must not stop `other`.
+        run(&repo, &["config", "push.default", "matching"]);
+        run(&repo, &["push", "-q", "origin", "other:refs/heads/main"]);
+        std::fs::write(repo.join("f"), "three\n").unwrap();
+        run(&repo, &["commit", "-qam", "three"]);
+        run(&repo, &["branch", "-qf", "main", "HEAD~2"]);
+        push_dir(&repo).await.unwrap();
+        assert_eq!(
+            git(&origin, &["rev-parse", "refs/heads/other"])
+                .await
+                .unwrap(),
+            git(&repo, &["rev-parse", "HEAD"]).await.unwrap()
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

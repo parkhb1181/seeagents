@@ -65,7 +65,9 @@ pub fn clear_cache() {
 /// Id, folder and first request from the head of a transcript.
 fn read_light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> {
     let file = File::open(path).ok()?;
-    let mut reader = BufReader::with_capacity(128 * 1024, file);
+    // The budget bounds the bytes read, not only the records kept: one giant line
+    // must not be read through to its end.
+    let mut reader = BufReader::with_capacity(128 * 1024, std::io::Read::take(file, HEAD_BUDGET));
     let mut parsed = Parsed::default();
     let mut consumed: u64 = 0;
     let mut line = Vec::new();

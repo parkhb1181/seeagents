@@ -217,11 +217,15 @@ pub fn load_or_create_token(data_dir: &Path) -> std::io::Result<String> {
 /// Answer to `GET /api/health?challenge=…`: proves that the server knows this
 /// user's token without revealing it. Clients check it before they send the token,
 /// so a process of another user that took over the port never receives it.
-pub fn server_proof(token: &str, challenge: &str) -> String {
+/// The proof names the port the server listens on: a process on another port that
+/// relays the challenge to the real server gets a proof for the wrong port.
+pub fn server_proof(token: &str, port: u16, challenge: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(b"seeagents-server-proof\0");
     h.update(token.as_bytes());
+    h.update(b"\0");
+    h.update(port.to_be_bytes());
     h.update(b"\0");
     h.update(challenge.as_bytes());
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()

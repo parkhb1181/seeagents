@@ -13,6 +13,7 @@
 
 mod face;
 mod notify;
+mod serve;
 mod shell;
 mod strings;
 mod tray;
@@ -40,20 +41,36 @@ fn started_in_background() -> bool {
 
 /// Make the OS login item match `settings.launchAtLogin`. The shell owns it: the
 /// backend only stores the setting (see `seeagents::desktop::attach_shell`).
-fn apply_autostart(app: &AppHandle, wanted: bool) {
+fn apply_autostart(app: &AppHandle, wanted: bool) -> Result<(), tauri_plugin_autostart::Error> {
     let autostart = app.autolaunch();
-    let current = autostart.is_enabled().unwrap_or(false);
-    if current == wanted {
-        return;
+    if autostart.is_enabled()? != wanted {
+        if wanted {
+            autostart.enable()?;
+        } else {
+            autostart.disable()?;
+        }
+        tracing::info!(enabled = wanted, "launch at login updated");
     }
-    let applied = if wanted {
-        autostart.enable()
-    } else {
-        autostart.disable()
-    };
-    match applied {
-        Ok(()) => tracing::info!(enabled = wanted, "launch at login updated"),
-        Err(error) => tracing::warn!(%error, enabled = wanted, "could not update launch at login"),
+    Ok(())
+}
+
+#[derive(Default)]
+struct AutostartState {
+    applied: Option<bool>,
+    failed: Option<(bool, Instant)>,
+}
+
+impl AutostartState {
+    fn due(&self, wanted: bool, now: Instant) -> bool {
+        self.applied != Some(wanted)
+            && self.failed.is_none_or(|(value, at)| {
+                value != wanted || now.duration_since(at) >= Duration::from_secs(60)
+            })
+    }
+
+    fn record(&mut self, wanted: bool, success: bool, now: Instant) {
+        self.applied = success.then_some(wanted);
+        self.failed = (!success).then_some((wanted, now));
     }
 }
 
@@ -62,7 +79,7 @@ fn apply_autostart(app: &AppHandle, wanted: bool) {
 async fn follow(app: AppHandle) {
     let mut tracker = watch::Tracker::default();
     let mut lang = desktop::language();
-    let mut autostart: Option<bool> = None;
+    let mut autostart = AutostartState::default();
     let mut shown = None;
     let mut tooltip = String::new();
     let mut ticker = tokio::time::interval(POLL_EVERY);
@@ -75,9 +92,24 @@ async fn follow(app: AppHandle) {
         }
         let settings = seeagents::settings::current();
 
-        if autostart != Some(settings.launch_at_login) {
-            autostart = Some(settings.launch_at_login);
-            apply_autostart(&app, settings.launch_at_login);
+        let wanted = settings.launch_at_login;
+        let now = Instant::now();
+        if autostart.due(wanted, now) {
+            let result = apply_autostart(&app, wanted);
+            if let Err(error) = &result {
+                tracing::warn!(%error, enabled = wanted, "could not update launch at login");
+                if autostart
+                    .failed
+                    .is_none_or(|(previous, _)| previous != wanted)
+                {
+                    notify::plain(
+                        &app,
+                        "SeeAgents",
+                        strings::autostart_failed(desktop::language()),
+                    );
+                }
+            }
+            autostart.record(wanted, result.is_ok(), now);
         }
 
         let now_lang = desktop::language();
@@ -96,8 +128,10 @@ async fn follow(app: AppHandle) {
         if !notices.is_empty() {
             let local = chrono::Local::now();
             let minute_of_day = local.hour() * 60 + local.minute();
-            let visible = if shell::main_in_view(&app) {
-                desktop::open_panes()
+            let visible = if settings.notifications.done
+                && notices.iter().any(|n| n.kind == watch::NoticeKind::Done)
+            {
+                shell::visible_sessions(&app).await
             } else {
                 Vec::new()
             };
@@ -322,9 +356,13 @@ fn start(app: &mut tauri::App) -> Result<(), StartError> {
         loop {
             let req = desktop::next_window_request().await;
             let app = windows.clone();
-            let _ = windows.run_on_main_thread(move || {
+            if let Err(error) = tauri::async_runtime::spawn_blocking(move || {
                 shell::open_session_window(&app, &req.session, req.at);
-            });
+            })
+            .await
+            {
+                tracing::error!(%error, "session window worker failed");
+            }
         }
     });
     // Launches that arrived while this one was starting.
@@ -406,6 +444,12 @@ fn main() -> ExitCode {
         return tauri::async_runtime::block_on(command.run());
     }
 
+    if serve::requested(&args) {
+        #[cfg(windows)]
+        attach_parent_console();
+        return tauri::async_runtime::block_on(serve::run(&args));
+    }
+
     let app = tauri::Builder::default()
         // Must be first: a second launch only wakes the running app.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -456,21 +500,8 @@ fn main() -> ExitCode {
         } => api.prevent_exit(),
         RunEvent::Exit => shell::stop_server_blocking(app),
         #[cfg(target_os = "macos")]
-        RunEvent::Reopen { .. } => {
-            // Dock click, or a click on one of our notifications.
-            let Some(shell) = app.try_state::<Shell>() else {
-                return;
-            };
-            let recent = shell
-                .last_notified
-                .lock()
-                .ok()
-                .and_then(|mut last| last.take())
-                .filter(|(at, _)| at.elapsed() < Duration::from_secs(20));
-            match recent {
-                Some((_, key)) => shell::open_session(app, &key),
-                None => shell::show_main(app, None),
-            }
+        RunEvent::Reopen { .. } if app.try_state::<Shell>().is_some() => {
+            shell::show_main(app, None)
         }
         _ => {}
     });
@@ -480,6 +511,20 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_at_login_retries_failed_values_and_applies_changed_values_immediately() {
+        let mut state = AutostartState::default();
+        let now = Instant::now();
+        assert!(state.due(false, now));
+        state.record(false, false, now);
+        assert!(!state.due(false, now + Duration::from_secs(59)));
+        assert!(state.due(false, now + Duration::from_secs(60)));
+        assert!(state.due(true, now));
+        state.record(true, true, now);
+        assert!(!state.due(true, now + Duration::from_secs(60)));
+        assert!(state.due(false, now));
+    }
 
     #[test]
     fn launches_during_the_start_are_kept_until_it_is_done() {

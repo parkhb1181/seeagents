@@ -35,6 +35,9 @@ tracing = "0.1"
 open = "5"
 url = "2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+mac-notification-sys = "0.6"
+
 [target.'cfg(windows)'.dependencies]
 # Toasts that report a click, so a notification can open its session.
 tauri-winrt-notification = "0.8"

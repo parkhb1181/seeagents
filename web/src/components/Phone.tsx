@@ -462,9 +462,11 @@ export function NoticesBar({ onOpen, initial }: { onOpen: (ref: PaneRef) => void
     };
     load();
     window.addEventListener(NOTICES, load);
+    window.addEventListener('seeagents:phone-live-ready', load);
     return () => {
       requestId.current++;
       window.removeEventListener(NOTICES, load);
+      window.removeEventListener('seeagents:phone-live-ready', load);
     };
   }, []);
   if (list.length === 0) return null;

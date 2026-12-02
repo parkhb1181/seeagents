@@ -207,6 +207,9 @@ pub fn sent(provider: ProviderKind, id: &str, prompt: &str) {
 }
 
 pub fn apply(provider: ProviderKind, id: &str, ev: Ev) {
+    if matches!(ev, Ev::Compacted { .. }) {
+        super::compact::mark(&key(provider, id));
+    }
     with(provider, id, |s| s.apply(ev));
 }
 
@@ -621,7 +624,7 @@ mod tests {
                 questions: None,
                 cwd: None,
             },
-            Box::new(|_| true),
+            Box::new(|_| Box::pin(async { true })),
         );
         let stale = crate::approvals::owned_for("claude", id);
         assert_eq!(rx.borrow().approvals, stale);

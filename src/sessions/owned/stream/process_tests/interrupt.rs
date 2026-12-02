@@ -34,13 +34,16 @@ IFS= read -r finish
     assert!(is_busy(provider, &fake.id));
     assert!(view.borrow().running);
     let ask = view.borrow().approvals[0].id.clone();
-    assert!(crate::approvals::answer(
-        &ask,
-        crate::approvals::Reply {
-            decision: crate::approvals::Decision::Allow,
-            answers: None,
-        }
-    ));
+    assert!(
+        crate::approvals::answer(
+            &ask,
+            crate::approvals::Reply {
+                decision: crate::approvals::Decision::Allow,
+                answers: None,
+            }
+        )
+        .await
+    );
     wait_for("both user messages settled", || {
         !is_busy(provider, &fake.id) && !view.borrow().running
     })

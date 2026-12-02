@@ -1262,14 +1262,20 @@ async fn post_approval_answer(
         decision: req.decision,
         answers: req.answers,
     };
-    if crate::approvals::answer(&id, reply) {
-        Json(serde_json::json!({ "ok": true })).into_response()
-    } else {
-        (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "not_found" })),
+    match crate::approvals::answer_result(&id, reply).await {
+        crate::approvals::AnswerResult::Delivered => {
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        crate::approvals::AnswerResult::DeliveryFailed => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({"error":"delivery_failed"})),
         )
-            .into_response()
+            .into_response(),
+        crate::approvals::AnswerResult::NotFound => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error":"not_found"})),
+        )
+            .into_response(),
     }
 }
 

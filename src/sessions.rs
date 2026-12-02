@@ -266,7 +266,10 @@ pub async fn set_permission_mode(
     if new.is_empty() {
         return Err("No permission mode given".into());
     }
-    let all = perm::set(provider, id, new);
+    let session_id = id.to_owned();
+    let all = tokio::task::spawn_blocking(move || perm::set(provider, &session_id, new))
+        .await
+        .map_err(|e| e.to_string())??;
     let now = match provider {
         ProviderKind::Claude => match perm::claude_mode(&all) {
             Some(m) => owned::stream::set_claude_mode(id, m).await,
@@ -1688,10 +1691,17 @@ pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp,
     }
 
     // Direct thread deep-link when opening a specific session (codex://threads/<UUID>, claude://code/continue?session=local_..., claude://resume?session=<UUID>)
-    if req.app_override.is_none()
-        && let Some((deep_url, app_label)) =
-            build_session_deep_link(req.provider, req.resume_id.as_deref(), req.cwd.as_deref())
-    {
+    let deep_link = if req.app_override.is_none() {
+        let (provider, resume_id, cwd) = (req.provider, req.resume_id.clone(), req.cwd.clone());
+        tokio::task::spawn_blocking(move || {
+            build_session_deep_link(provider, resume_id.as_deref(), cwd.as_deref())
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        None
+    };
+    if let Some((deep_url, app_label)) = deep_link {
         // On macOS the bundle ID (`-b com.openai.codex`) makes sure the `open-url` event reaches
         // the active ChatGPT/Codex app (never a trashed app copy). Elsewhere the OS URL handler is used.
         if crate::platform::open_deep_link(&deep_url, req.provider == ProviderKind::Codex).await {
@@ -1796,16 +1806,29 @@ async fn try_codex_queue_fallback(
     qcmd.arg("queue")
         .arg(format!("--thread={resume_id}"))
         .arg(format!("--message={prompt}"));
-    let out = qcmd
-        .output()
-        .await
+    qcmd.kill_on_drop(true);
+    let mut child = qcmd
+        .spawn()
         .map_err(|e| format!("codex queue spawn failed: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    let stdout = child.stdout.take().ok_or("codex queue stdout missing")?;
+    let stderr = child.stderr.take().ok_or("codex queue stderr missing")?;
+    let (status, (stdout, _), (stderr, _)) =
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::try_join!(
+                child.wait(),
+                read_capped(stdout, 64 * 1024),
+                read_capped(stderr, 64 * 1024)
+            )
+        })
+        .await
+        .map_err(|_| "codex queue timed out")?
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
     } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let err = String::from_utf8_lossy(&stderr).trim().to_owned();
         Err(if err.is_empty() {
-            format!("codex queue exited with status {}", out.status)
+            format!("codex queue exited with status {status}")
         } else {
             err.lines().take(2).collect::<Vec<_>>().join(" ")
         })
@@ -1854,12 +1877,21 @@ async fn send_to_live_session(
     }
 }
 
+#[cfg(target_os = "macos")]
+async fn native_output(cmd: &mut tokio::process::Command) -> std::io::Result<std::process::Output> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        cmd.kill_on_drop(true).output(),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "native command timed out"))?
+}
+
 /// The clipboard's text. `None` when it holds no text (an image or files, which
 /// `pbpaste` cannot give back): nothing is restored over the message then.
 #[cfg(target_os = "macos")]
 async fn read_clipboard() -> Option<String> {
-    let out = tokio::process::Command::new("/usr/bin/pbpaste")
-        .output()
+    let out = native_output(&mut tokio::process::Command::new("/usr/bin/pbpaste"))
         .await
         .ok()?;
     (out.status.success() && !out.stdout.is_empty())
@@ -1869,14 +1901,12 @@ async fn read_clipboard() -> Option<String> {
 /// Bundle id of the frontmost app (`com.apple.Safari`, `app.seeagents.desktop`, ...).
 #[cfg(target_os = "macos")]
 async fn frontmost_app_id() -> Option<String> {
-    let out = tokio::process::Command::new("/usr/bin/osascript")
-        .args([
-            "-e",
-            "id of application (path to frontmost application as text)",
-        ])
-        .output()
-        .await
-        .ok()?;
+    let out = native_output(tokio::process::Command::new("/usr/bin/osascript").args([
+        "-e",
+        "id of application (path to frontmost application as text)",
+    ]))
+    .await
+    .ok()?;
     let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     // A bundle id is letters, digits, dots and dashes; anything else is not used in a script.
     (out.status.success()
@@ -1947,22 +1977,20 @@ async fn paste_into_session_window(
     {
         tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
     }
-    let out = tokio::process::Command::new("/usr/bin/osascript")
-        .args(["-e", LIVE_PASTE_SCRIPT])
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
+    let out = native_output(
+        tokio::process::Command::new("/usr/bin/osascript").args(["-e", LIVE_PASTE_SCRIPT]),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     if out.status.success()
         && let Some(front) = &front
     {
         tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-        let _ = tokio::process::Command::new("/usr/bin/osascript")
-            .args([
-                "-e",
-                &format!("tell application id \"{front}\" to activate"),
-            ])
-            .output()
-            .await;
+        let _ = native_output(tokio::process::Command::new("/usr/bin/osascript").args([
+            "-e",
+            &format!("tell application id \"{front}\" to activate"),
+        ]))
+        .await;
     }
     if out.status.success()
         && let Some(text) = previous
@@ -2107,6 +2135,18 @@ async fn read_capped(
     }
 }
 
+async fn finish_pipe(
+    mut task: tokio::task::JoinHandle<std::io::Result<(Vec<u8>, bool)>>,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    match tokio::time::timeout(std::time::Duration::from_secs(2), &mut task).await {
+        Ok(result) => result.map_err(std::io::Error::other)?,
+        Err(_) => {
+            task.abort();
+            Ok((Vec::new(), true))
+        }
+    }
+}
+
 fn codex_exec_command(bin: &Path, cwd: Option<&Path>) -> tokio::process::Command {
     let mut cmd = crate::platform::cli_command(bin);
     cmd.env("PATH", enriched_path())
@@ -2227,10 +2267,9 @@ async fn legacy_codex_resume(
     );
     let stderr = child.stderr.take().expect("piped stderr");
     let monitor = tokio::spawn(async move {
-        let (status, output) = tokio::join!(
-            wait_for_legacy(&mut child, receiver),
-            read_capped(stderr, 64 * 1024)
-        );
+        let output = tokio::spawn(read_capped(stderr, 64 * 1024));
+        let status = wait_for_legacy(&mut child, receiver).await;
+        let output = finish_pipe(output).await;
         let result = async {
             let (status, stopped) = status.map_err(|e| e.to_string())?;
             let bytes = output.map_err(|e| e.to_string())?.0;
@@ -2270,11 +2309,10 @@ async fn legacy_codex_resume(
 async fn monitor_new_codex(mut child: tokio::process::Child, dir: PathBuf) -> Result<(), String> {
     let stderr = child.stderr.take().expect("piped stderr");
     let stdout = child.stdout.take().expect("piped stdout");
-    let (status, errors, events) = tokio::join!(
-        child.wait(),
-        read_capped(stderr, 64 * 1024),
-        read_capped(stdout, 64 * 1024)
-    );
+    let errors = tokio::spawn(read_capped(stderr, 64 * 1024));
+    let events = tokio::spawn(read_capped(stdout, 64 * 1024));
+    let status = child.wait().await;
+    let (errors, events) = tokio::join!(finish_pipe(errors), finish_pipe(events));
     let error = match status {
         Ok(s) if s.success() => return Ok(()),
         Ok(s) => format_cli_error(
@@ -2432,7 +2470,7 @@ async fn send_prompt_inner(req: SendSessionPromptReq) -> Result<SendSessionPromp
                 owned::stream::send(cli, &bin, cwd, resume_id, &prompt, args, req.fork).await?;
             let forked = sent.session_id != resume_id;
             if forked {
-                perm::set(req.provider, &sent.session_id, picks.clone());
+                perm::remember(req.provider, &sent.session_id, picks.clone()).await;
             }
             // A fork's log may hold no folder (only what follows a summary): keep them.
             workdirs::remember(&sent.session_id, &extra);
@@ -2461,7 +2499,7 @@ async fn send_prompt_inner(req: SendSessionPromptReq) -> Result<SendSessionPromp
                 }
                 Ok(thread) => {
                     if thread != resume_id {
-                        perm::set(req.provider, &thread, picks.clone());
+                        perm::remember(req.provider, &thread, picks.clone()).await;
                     }
                     return Ok(SendSessionPromptResp {
                         ok: true,
@@ -2528,11 +2566,20 @@ pub async fn stop_session_run(req: StopSessionRunReq) -> StopSessionRunResp {
         ProviderKind::Claude => "claude",
         ProviderKind::Antigravity => "antigravity",
     };
-    if owned::stop(req.provider, &req.session_id).await {
-        return StopSessionRunResp {
-            ok: true,
-            stopped: true,
-        };
+    match owned::stop(req.provider, &req.session_id).await {
+        owned::StopResult::Stopped => {
+            return StopSessionRunResp {
+                ok: true,
+                stopped: true,
+            };
+        }
+        owned::StopResult::Failed => {
+            return StopSessionRunResp {
+                ok: false,
+                stopped: false,
+            };
+        }
+        owned::StopResult::NotOwned => {}
     }
     let tracker_key = format!("{prov_key}:{}", req.session_id);
     // Only a legacy process has this channel. A rejected owned interrupt must
@@ -2687,7 +2734,7 @@ async fn start_session_in(
     if let Some(id) = &new_id
         && !picks.is_empty()
     {
-        perm::set(provider, id, picks.clone());
+        perm::remember(provider, id, picks.clone()).await;
     }
     if new_id.is_some() {
         return Ok(StartNewSessionResp {

@@ -5,7 +5,7 @@ use futures_util::FutureExt;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use tokio::io::Lines;
+use tokio::io::{AsyncWriteExt, Lines};
 use tokio::net::unix::pipe;
 
 mod approval;

@@ -29,8 +29,8 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::sync::oneshot;
 
 const CODEX: ProviderKind = ProviderKind::Codex;
 /// Opening a thread loads its history and MCP servers: give it time.
@@ -85,7 +85,7 @@ fn merge_choice(applied: &mut Choice, new: &Choice) {
 }
 
 struct Conn {
-    tx: mpsc::UnboundedSender<String>,
+    tx: super::Wire,
     pid: u32,
     generation: u64,
 }
@@ -117,6 +117,7 @@ struct Waiter {
     /// A turn request cannot succeed after its thread has closed.
     turn_thread: Option<String>,
     starts_turn: bool,
+    opens_thread: bool,
     /// `turn/start`: the thread's settlements when it was sent, so a timeout can
     /// tell whether a turn ended meanwhile.
     settlements: u64,
@@ -145,6 +146,7 @@ struct Thread {
     /// A `turn/start` went unanswered: a turn may run that we have
     /// not seen yet.
     unsure: bool,
+    compacting: bool,
     /// Model / effort / tier the thread's turns run with, as far as we set them.
     applied: Choice,
     /// Messages whose choice differs from the running turn's: started in order once
@@ -163,6 +165,7 @@ impl Thread {
             settlements: 0,
             starting: 0,
             unsure: false,
+            compacting: false,
             applied: Choice::default(),
             queued: VecDeque::new(),
         }
@@ -170,7 +173,11 @@ impl Thread {
 
     /// Something of ours may be running in the thread.
     fn active(&self) -> bool {
-        self.turn.is_some() || self.starting > 0 || self.unsure || !self.queued.is_empty()
+        self.turn.is_some()
+            || self.starting > 0
+            || self.unsure
+            || self.compacting
+            || !self.queued.is_empty()
     }
 
     /// The end of turn `turn` (`None`: whatever runs). `true` when it ends what the
@@ -200,6 +207,7 @@ impl Thread {
         self.turn = None;
         self.opened = None;
         self.unsure = false;
+        self.compacting = false;
         self.last_used = Instant::now();
         true
     }
@@ -238,6 +246,7 @@ struct State {
     /// `turn/start` requests that timed out (request id → thread, and its
     /// settlements then): a late refusal still settles a thread left unsure.
     late: HashMap<u64, (String, u64)>,
+    late_open: std::collections::HashSet<u64>,
 }
 
 static CONN: LazyLock<tokio::sync::Mutex<Option<Conn>>> =
@@ -712,11 +721,15 @@ fn steer_params(thread: &str, turn: &str, prompt: &str) -> Value {
 
 /// Start the shared app-server when it is not running.
 async fn ensure(bin: &Path) -> Result<(), String> {
+    static ENSURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _ensure = ENSURE.lock().await;
     // Room first, without the connection lock: letting go of a stream session never
     // waits on it.
-    if CONN.lock().await.is_none() {
-        super::make_room(None).await?;
-    }
+    let reservation = if CONN.lock().await.is_none() {
+        Some(super::make_room(None).await?)
+    } else {
+        None
+    };
     let mut conn = CONN.lock().await;
     if conn.is_some() {
         return Ok(());
@@ -739,7 +752,7 @@ async fn ensure(bin: &Path) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("could not start codex app-server: {e}"))?;
     let pid = child.id().ok_or("codex app-server exited at once")?;
-    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let stdin = child.stdin.take().ok_or("no stdin")?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let stderr = child.stderr.take();
     let generation = {
@@ -754,17 +767,11 @@ async fn ensure(bin: &Path) -> Result<(), String> {
             .with_cwd(home.as_deref()),
     );
 
+    drop(reservation);
     // One writer, so requests and replies from any task never interleave.
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    tokio::spawn(async move {
-        while let Some(l) = rx.recv().await {
-            if stdin.write_all(l.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
-                break;
-            }
-        }
-    });
+    let tx = super::writer(stdin);
     let tail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    if let Some(err) = stderr {
+    let stderr_task = stderr.map(|err| {
         let tail = tail.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(err).lines();
@@ -773,9 +780,16 @@ async fn ensure(bin: &Path) -> Result<(), String> {
                     *t = l.chars().take(400).collect();
                 }
             }
-        });
-    }
-    tokio::spawn(read(generation, stdout, tx.clone(), child, tail));
+        })
+    });
+    tokio::spawn(read(
+        generation,
+        stdout,
+        tx.clone(),
+        child,
+        tail,
+        stderr_task,
+    ));
 
     // Nothing else is sent before the handshake: the lock is held until it is done.
     let init = call(
@@ -818,7 +832,7 @@ async fn ensure(bin: &Path) -> Result<(), String> {
 }
 
 async fn call(
-    tx: &mpsc::UnboundedSender<String>,
+    tx: &super::Wire,
     method: &str,
     params: Value,
     turn_thread: Option<&str>,
@@ -838,6 +852,7 @@ async fn call(
                 tx: wtx,
                 turn_thread: turn_thread.map(str::to_owned),
                 starts_turn: method == "turn/start",
+                opens_thread: matches!(method, "thread/start" | "thread/fork" | "thread/resume"),
                 settlements,
             },
         );
@@ -855,21 +870,27 @@ async fn call(
         Ok(Err(_)) => Err(CallError::Gone("codex app-server exited".into())),
         Err(_) => {
             let mut st = state();
-            if let Some(w) = st.pending.remove(&id)
-                && let Some(t) = answered(&mut st, &w)
-            {
-                // The turn may be running: its notifications (or the thread going
-                // idle) settle it, unless a turn ended while the request was out.
-                // Noted under the same lock as the timeout, so a late reply read
-                // right after it finds the thread unsure.
-                if t.settlements == w.settlements && t.turn.is_none() {
-                    t.unsure = true;
+            if let Some(w) = st.pending.remove(&id) {
+                if w.opens_thread {
+                    if st.late_open.len() >= LATE_KEPT {
+                        st.late_open.clear();
+                    }
+                    st.late_open.insert(id);
                 }
-                if st.late.len() >= LATE_KEPT {
-                    st.late.clear();
-                }
-                if let Some(thread) = w.turn_thread {
-                    st.late.insert(id, (thread, w.settlements));
+                if let Some(t) = answered(&mut st, &w) {
+                    // The turn may be running: its notifications (or the thread going
+                    // idle) settle it, unless a turn ended while the request was out.
+                    // Noted under the same lock as the timeout, so a late reply read
+                    // right after it finds the thread unsure.
+                    if t.settlements == w.settlements && t.turn.is_none() {
+                        t.unsure = true;
+                    }
+                    if st.late.len() >= LATE_KEPT {
+                        st.late.clear();
+                    }
+                    if let Some(thread) = w.turn_thread {
+                        st.late.insert(id, (thread, w.settlements));
+                    }
                 }
             }
             Err(CallError::Timeout(format!(
@@ -906,26 +927,56 @@ async fn request(
 async fn read(
     generation: u64,
     stdout: tokio::process::ChildStdout,
-    tx: mpsc::UnboundedSender<String>,
+    tx: super::Wire,
     mut child: tokio::process::Child,
     tail: std::sync::Arc<std::sync::Mutex<String>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
 ) {
     let pid = child.id();
     // Bytes, not `lines()`: invalid UTF-8 from the child must not end the reader
     // while the server runs.
     let mut out = BufReader::new(stdout);
     let mut buf = Vec::new();
+    let mut status = None;
+    let mut drain = None;
+    let mut writer_failed = false;
     loop {
-        buf.clear();
-        match out.read_until(b'\n', &mut buf).await {
+        let n = tokio::select! {
+            n = super::read_frame(&mut out, &mut buf) => n,
+            () = tx.failure(), if status.is_none() && !writer_failed => {
+                writer_failed = true;
+                if let Some(pid) = pid { terminate(pid).await; }
+                continue;
+            }
+            s = child.wait(), if status.is_none() => {
+                status = Some(s);
+                drain = Some(tokio::time::Instant::now() + Duration::from_millis(300));
+                continue;
+            }
+            () = tokio::time::sleep_until(drain.unwrap_or_else(tokio::time::Instant::now)), if drain.is_some() => break,
+        };
+        match n {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
         let raw = String::from_utf8_lossy(&buf);
-        match classify(raw.trim_end()) {
+        let frame = classify(raw.trim_end());
+        buf.clear();
+        match frame {
             Frame::Response { id, result } => {
                 let mut st = state();
                 let Some(w) = st.pending.remove(&id) else {
+                    if st.late_open.remove(&id) {
+                        drop(st);
+                        if let Ok(r) = result
+                            && let Some(thread) = str_at(&r, "/thread/id")
+                                .filter(|id| crate::sessions::is_session_id(id))
+                        {
+                            let cwd = str_at(&r, "/thread/cwd").map(Path::new);
+                            hold_with_cwd(thread, cwd);
+                        }
+                        continue;
+                    }
                     // A `turn/start` answered after its timeout: a turn it names
                     // runs (unless it already ended); a refusal means none will,
                     // so the thread left unsure settles now.
@@ -990,6 +1041,40 @@ async fn read(
             }
             Frame::Notification { method, params } => match turn_event(&method, &params) {
                 None => {
+                    if method == "thread/compacted"
+                        && let Some(thread) = thread_of(&params)
+                    {
+                        let (compacted, next, active) = {
+                            let mut st = state();
+                            st.threads
+                                .get_mut(&thread)
+                                .map_or((false, None, false), |t| {
+                                    let compacted = std::mem::replace(&mut t.compacting, false);
+                                    t.last_used = Instant::now();
+                                    let next = if compacted
+                                        && t.turn.is_none()
+                                        && t.starting == 0
+                                        && !t.unsure
+                                    {
+                                        t.take_next()
+                                    } else {
+                                        None
+                                    };
+                                    (compacted, next, t.active())
+                                })
+                        };
+                        if compacted {
+                            if let Some(ev) = live::codex_event(&method, &params) {
+                                live::apply(CODEX, &thread, ev);
+                            }
+                            if next.is_some() || !active {
+                                live::apply(CODEX, &thread, live::Ev::End);
+                            }
+                            set_busy(CODEX, &thread, active);
+                            start_queued(&thread, next);
+                            continue;
+                        }
+                    }
                     if let Some((item, text)) = file_change_of(&method, &params) {
                         let mut st = state();
                         if st.files.len() > 64 {
@@ -1072,6 +1157,15 @@ async fn read(
             Frame::Other => {}
         }
     }
+    tx.close();
+    if let Some(task) = stderr_task {
+        task.abort();
+    }
+    if status.is_none()
+        && let Some(pid) = pid
+    {
+        terminate(pid).await;
+    }
     // The server is gone: its threads are not ours any more and nothing runs in them.
     let reason = tail.lock().map(|t| t.clone()).unwrap_or_default();
     let (threads, pending, asks) = {
@@ -1081,6 +1175,7 @@ async fn read(
         } else {
             st.files.clear();
             st.late.clear();
+            st.late_open.clear();
             (
                 st.threads.drain().map(|(k, _)| k).collect::<Vec<_>>(),
                 st.pending.drain().map(|(_, w)| w).collect::<Vec<_>>(),
@@ -1108,7 +1203,10 @@ async fn read(
         *conn = None;
     }
     drop(conn);
-    let status = child.wait().await;
+    let status = match status {
+        Some(s) => s,
+        None => child.wait().await,
+    };
     if let Some(pid) = pid {
         let failed = status.is_ok_and(|s| !s.success()) && !reason.is_empty();
         registry::exited(CODEX_SERVER, pid, failed.then_some(reason));
@@ -1189,24 +1287,43 @@ pub(super) fn idle_threads() -> Vec<(String, Duration)> {
 
 /// Ask Codex to summarise a held thread (`thread/compact/start`); `thread/compacted`
 /// reports the end.
-pub(super) async fn compact(thread: &str, auto: bool) -> Result<(), String> {
-    let idle = state()
-        .threads
-        .get(thread)
-        .map(|t| !t.active())
-        .ok_or("SeeAgents is not running this thread")?;
-    if !idle {
-        return Err("the thread is busy".into());
+pub(super) async fn compact(
+    thread: &str,
+    auto: bool,
+    idle_for: Option<Duration>,
+) -> Result<(), String> {
+    let _ops = OPS.read().await;
+    {
+        let mut st = state();
+        let t = st
+            .threads
+            .get_mut(thread)
+            .ok_or("SeeAgents is not running this thread")?;
+        if t.active()
+            || idle_for.is_some_and(|d| t.last_used.elapsed() < d)
+            || crate::approvals::waiting("codex", thread)
+        {
+            return Err("the thread is busy".into());
+        }
+        t.compacting = true;
     }
+    set_busy(CODEX, thread, true);
     live::compacting(CODEX, thread, auto);
-    request(
+    if let Err(e) = request(
         "thread/compact/start",
         json!({ "threadId": thread }),
         None,
         OPEN_TIMEOUT,
     )
     .await
-    .inspect_err(|_| live::apply(CODEX, thread, live::Ev::End))?;
+    {
+        // On timeout the operation may still be running; only an explicit
+        // refusal/connection loss can release the reservation.
+        if !matches!(e, CallError::Timeout(_)) {
+            finish(thread, None, None);
+        }
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -1234,17 +1351,18 @@ pub(super) async fn sweep(limit: Duration) {
         st.late.retain(|_, (t, _)| !idle.contains(t));
         idle
     };
-    for t in idle {
+    futures_util::future::join_all(idle.into_iter().map(|t| async move {
         tracing::info!(thread = %t, "letting go of an idle codex thread");
         registry::remove(&key(CODEX, &t));
         let _ = request(
             "thread/unsubscribe",
             json!({ "threadId": t }),
             None,
-            REQUEST_TIMEOUT,
+            Duration::from_secs(5),
         )
         .await;
-    }
+    }))
+    .await;
     // Decided now, after the unsubscribes, from what holds at this moment.
     let stop_server = {
         let mut st = state();
@@ -1264,14 +1382,12 @@ pub(super) async fn sweep(limit: Duration) {
 }
 
 /// List an ask; the user's answer goes back as the reply to request `id`.
-fn list_ask(
-    generation: u64,
-    tx: &mpsc::UnboundedSender<String>,
-    id: Value,
-    ask: CodexAsk,
-    params: &Value,
-) {
+fn list_ask(generation: u64, tx: &super::Wire, id: Value, ask: CodexAsk, params: &Value) {
     let (out, rpc) = (tx.clone(), id.clone());
+    let mut st = state();
+    if st.generation != generation {
+        return;
+    }
     let kind = ask.kind;
     let cwd = str_at(params, "/cwd").map(str::to_owned);
     let approval = crate::approvals::open_owned(
@@ -1285,18 +1401,22 @@ fn list_ask(
             cwd: cwd.as_deref(),
         },
         Box::new(move |reply| {
-            out.send(result_line(&rpc, codex_reply(&kind, &reply)))
-                .is_ok()
+            Box::pin(async move {
+                let receipt = {
+                    let mut st = state();
+                    if st.generation != generation || st.asks.remove(&rpc.to_string()).is_none() {
+                        return false;
+                    }
+                    out.enqueue_confirmed(result_line(&rpc, codex_reply(&kind, &reply)))
+                };
+                match receipt {
+                    Some(rx) => rx.await.unwrap_or(false),
+                    None => false,
+                }
+            })
         }),
     );
-    // The server was let go meanwhile (`forget` cleared its asks): not kept.
-    let mut st = state();
-    if st.generation == generation {
-        st.asks.insert(id.to_string(), (ask.thread, approval));
-    } else {
-        drop(st);
-        crate::approvals::close_owned(&approval);
-    }
+    st.asks.insert(id.to_string(), (ask.thread, approval));
 }
 
 fn clear_asks(thread: &str) {
@@ -1377,6 +1497,9 @@ enum Plan {
 /// message asks for.
 /// Follows Orca (stablyai/orca, MIT): src/main/codex/structured/turns/codex-structured-turn-start.ts
 fn plan(t: &Thread, choice: &Choice) -> Plan {
+    if t.compacting {
+        return Plan::Queue;
+    }
     let running = t
         .turn
         .clone()
@@ -1616,14 +1739,20 @@ pub async fn start(
 /// the stopped turn ends. `false` when nothing of ours runs or Codex refused (the
 /// error is noted on the thread and the queue kept).
 /// Follows Orca (stablyai/orca, MIT): src/main/native-chat/agent-session-journal/queued-messages/queued-message-pause.ts
-pub async fn stop(thread: &str) -> bool {
+#[cfg(test)]
+async fn stop(thread: &str) -> bool {
+    stop_result(thread).await == super::StopResult::Stopped
+}
+
+pub(super) async fn stop_result(thread: &str) -> super::StopResult {
+    use super::StopResult::*;
     // Taken before the interrupt goes out: its turn may end before the reply is read.
     let Some((turn_id, queued)) = state()
         .threads
         .get_mut(thread)
         .and_then(|t| Some((t.turn.clone()?, std::mem::take(&mut t.queued))))
     else {
-        return false;
+        return if holds(thread) { Failed } else { NotOwned };
     };
     if let Ok(mut g) = run_tracker().lock() {
         g.cancelled.insert(key(CODEX, thread), true);
@@ -1647,9 +1776,9 @@ pub async fn stop(thread: &str) -> bool {
                 // A late acknowledgement can arrive after the next turn started.
                 set_busy(CODEX, thread, false);
             }
-            true
+            Stopped
         }
-        Err(CallError::ThreadClosed) => false,
+        Err(CallError::ThreadClosed) => Failed,
         Err(e) => {
             if let Ok(mut g) = run_tracker().lock() {
                 g.cancelled.remove(&key(CODEX, thread));
@@ -1668,7 +1797,7 @@ pub async fn stop(thread: &str) -> bool {
             let e = String::from(e);
             tracing::warn!(thread, "codex turn/interrupt failed: {e}");
             set_error(CODEX, thread, &format!("Could not stop the turn: {e}"));
-            false
+            Failed
         }
     }
 }
@@ -1740,6 +1869,7 @@ async fn forget(conn: Option<Conn>) -> Option<u32> {
         st.asks.clear();
         st.files.clear();
         st.late.clear();
+        st.late_open.clear();
         st.empty_since = None;
         st.threads.drain().map(|(k, _)| k).collect()
     };

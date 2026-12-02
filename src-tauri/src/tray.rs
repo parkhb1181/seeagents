@@ -40,9 +40,8 @@ fn face_image(face: Face, scale: f64) -> Option<Image<'static>> {
     #[cfg(target_os = "macos")]
     {
         // The menu bar gets the monochrome template; the system tints it.
-        let _ = face;
         let px = face::pixel_size(TRAY_LOGICAL_PX, scale.max(2.0));
-        face::rasterize(face::MENUBAR_TEMPLATE_SVG, px).map(|rgba| Image::new_owned(rgba, px, px))
+        face::rasterize(&face::template_svg(face), px).map(|rgba| Image::new_owned(rgba, px, px))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -135,15 +134,67 @@ fn tray(app: &AppHandle) -> Option<TrayIcon> {
     app.tray_by_id(TRAY_ID)
 }
 
-pub fn set_face(app: &AppHandle, face: Face, scale: f64) {
-    if let (Some(tray), Some(image)) = (tray(app), face_image(face, scale)) {
-        #[cfg(target_os = "macos")]
-        let result = tray.set_icon_templated(Some(image));
-        #[cfg(not(target_os = "macos"))]
-        let result = tray.set_icon(Some(image));
-        if let Err(error) = result {
-            tracing::warn!(%error, "could not update the tray icon");
+/// Remaining percentage and time until reset (compact, language-neutral units).
+pub fn quota_text(quota: Option<&seeagents::desktop::TrayQuota>) -> String {
+    let Some(q) = quota else {
+        return "—".into();
+    };
+    let window = if q.weekly { "7d" } else { "5h" };
+    let mut text = format!("{window} {}%", q.remaining);
+    if let Some(reset) = q.resets_at {
+        let minutes = (reset - chrono::Utc::now()).num_minutes().max(0);
+        let remaining = if minutes >= 1440 {
+            format!("{}d{}h", minutes / 1440, minutes % 1440 / 60)
+        } else if minutes >= 60 {
+            format!("{}h{}m", minutes / 60, minutes % 60)
+        } else {
+            format!("{minutes}m")
+        };
+        text.push_str(&format!(" · {remaining}"));
+    }
+    text
+}
+
+pub fn set_display(
+    app: &AppHandle,
+    face: Face,
+    scale: f64,
+    mode: &str,
+    quota: Option<&seeagents::desktop::TrayQuota>,
+    text: &str,
+) {
+    let Some(tray) = tray(app) else {
+        return;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        let _ = quota;
+        let image = (mode != "percent")
+            .then(|| face_image(face, scale))
+            .flatten();
+        let _ = tray.set_icon_templated(image);
+        let _ = tray.set_title((mode != "face").then_some(text));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let image = if mode == "face" {
+            face_image(face, scale)
+        } else {
+            face::render_percent(
+                face,
+                mode == "faceAndPercent",
+                quota.map(|q| q.remaining),
+                TRAY_LOGICAL_PX,
+                scale,
+            )
+            .map(|(rgba, px)| Image::new_owned(rgba, px, px))
+        };
+        if let Some(image) = image {
+            let _ = tray.set_icon(Some(image));
         }
+        // Windows has no tray title; the icon contains the percentage and the
+        // tooltip contains reset time. Linux panels may also show the title.
+        let _ = tray.set_title((mode != "face").then_some(text));
     }
 }
 

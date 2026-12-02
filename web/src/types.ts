@@ -83,6 +83,13 @@ export interface TokenEstimate {
   burn_pace: BurnPace | null;
 }
 
+export interface WindowPace {
+  window_id: string; label: string; kind: "five" | "week" | "other";
+  remaining_percent: number; window_seconds: number; started_at: string; resets_at: string;
+  pct_per_hour: number | null; even_pct_per_hour: number; empty_at: string | null;
+  status: string; basis: "recent" | "window"; samples: { at: string; remaining: number }[];
+}
+
 export interface PublicAccount {
   id: string;
   provider: ProviderKind;
@@ -100,6 +107,7 @@ export interface PublicAccount {
   earliest_banked_expiry_hours: number | null;
   windows: QuotaWindow[];
   extra_credits_balance: number | null;
+  window_paces?: WindowPace[];
   token_estimate: TokenEstimate;
   last_synced_at: string | null;
   last_error: string | null;

@@ -9,9 +9,14 @@ use std::process::ExitCode;
 pub enum Command<'a> {
     Cook {
         full: bool,
+        json: bool,
         refresh: bool,
         task: Option<&'a str>,
         lang: Option<&'a str>,
+    },
+    Usage {
+        days: u64,
+        json: bool,
     },
     Delegate(&'a [String]),
     ApproveHook,
@@ -35,6 +40,7 @@ impl<'a> Command<'a> {
         Some(match name.as_str() {
             "cook" | "status" | "refresh" => {
                 let mut task = None;
+                let mut json = false;
                 let mut lang = None;
                 let mut refresh = name == "refresh";
                 let mut options = args.iter().map(String::as_str).peekable();
@@ -42,6 +48,7 @@ impl<'a> Command<'a> {
                     match arg {
                         "--task" | "-t" if options.peek().is_some() => task = options.next(),
                         "--lang" | "-l" if options.peek().is_some() => lang = options.next(),
+                        "--json" => json = true,
                         "--ko" => lang = Some("ko"),
                         "--refresh" | "-r" => refresh = true,
                         _ => {}
@@ -49,11 +56,20 @@ impl<'a> Command<'a> {
                 }
                 Self::Cook {
                     full: name == "status",
+                    json,
                     refresh,
                     task,
                     lang,
                 }
             }
+            "usage" => Self::Usage {
+                days: args
+                    .windows(2)
+                    .find(|a| a[0] == "--days")
+                    .and_then(|a| a[1].parse().ok())
+                    .unwrap_or(30),
+                json: args.iter().any(|a| a == "--json"),
+            },
             "delegate" => Self::Delegate(args),
             "approve-hook" => Self::ApproveHook,
             "open" => Self::Open,
@@ -75,13 +91,37 @@ impl<'a> Command<'a> {
         match self {
             Self::Cook {
                 full,
+                json,
                 refresh,
                 task,
                 lang,
             } => {
                 let default_lang = std::env::var("SEEAGENTS_LANG").ok();
                 let lang = lang.or(default_lang.as_deref()).unwrap_or("en");
-                cook(task.map(str::to_owned), full, refresh, lang).await;
+                mcp::run_cli_cook(task.map(str::to_owned), full, refresh, lang, json).await;
+            }
+            Self::Usage { days, json } => {
+                load_saved_settings().await;
+                let rows = crate::usage::report(days);
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
+                    );
+                } else {
+                    for row in rows {
+                        println!(
+                            "{}\t{}\t{}\t{}\t{}",
+                            row.day,
+                            row.provider,
+                            row.model,
+                            row.project,
+                            row.cost
+                                .map(|c| format!("${c:.4}"))
+                                .unwrap_or_else(|| "—".into())
+                        );
+                    }
+                }
             }
             Self::Delegate(args) => {
                 load_saved_settings().await;
@@ -108,7 +148,8 @@ impl<'a> Command<'a> {
             Self::Version => println!("{}", version_line()),
             Self::Help => println!(
                 "seeagents [serve] [--port N] [--no-port-fallback] [--static-dir DIR] [--data-dir DIR] [--no-background]   (standalone build; the desktop app opens its window instead)\n\
-                 seeagents cook | status | refresh [--lang ko|en|ja|zh-CN] [--refresh]   (--task T: cook and refresh only)\n\
+                 seeagents cook | status | refresh [--lang ko|en|ja|zh-CN] [--refresh] [--json]   (--task T: cook and refresh only)\n\
+                 seeagents usage [--days N] [--json]\n\
                  seeagents delegate [--to auto|codex|claude|agy] [--write] [--fresh] [--cd DIR] [--max-chars N] [--timeout SECS] [--json] TASK...\n\
                  seeagents board [--all] | open | update [--check] | skill | --mcp | version"
             ),
@@ -138,7 +179,7 @@ pub fn skill_guide() {
 
 /// `seeagents cook | status | refresh`.
 pub async fn cook(task: Option<String>, full: bool, refresh: bool, lang: &str) {
-    mcp::run_cli_cook(task, full, refresh, lang).await;
+    mcp::run_cli_cook(task, full, refresh, lang, false).await;
 }
 
 /// `seeagents board [--all]`: counts only, never titles or transcript text.
@@ -437,12 +478,47 @@ mod tests {
                 Command::parse(&args),
                 Some(Command::Cook {
                     full,
+                    json: false,
                     refresh,
                     task,
                     lang
                 })
             );
         }
+    }
+
+    #[test]
+    fn quota_cli_json_and_usage_days() {
+        let status = ["status", "--json"].map(str::to_owned);
+        assert_eq!(
+            Command::parse(&status),
+            Some(Command::Cook {
+                full: true,
+                json: true,
+                refresh: false,
+                task: None,
+                lang: None
+            })
+        );
+        let cook = ["cook", "--json", "--task", "coding"].map(str::to_owned);
+        assert_eq!(
+            Command::parse(&cook),
+            Some(Command::Cook {
+                full: false,
+                json: true,
+                refresh: false,
+                task: Some("coding"),
+                lang: None
+            })
+        );
+        let usage = ["usage", "--days", "7", "--json"].map(str::to_owned);
+        assert_eq!(
+            Command::parse(&usage),
+            Some(Command::Usage {
+                days: 7,
+                json: true
+            })
+        );
     }
 
     #[test]

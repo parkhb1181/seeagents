@@ -237,6 +237,8 @@ pub struct PublicAccount {
     pub earliest_banked_expiry_hours: Option<f64>,
     pub windows: Vec<QuotaWindow>,
     pub extra_credits_balance: Option<f64>,
+    /// Burn pace of each timed window (5h, weekly, per-model weekly).
+    pub window_paces: Vec<crate::pace::WindowPace>,
     pub token_estimate: TokenEstimate,
     pub last_synced_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,

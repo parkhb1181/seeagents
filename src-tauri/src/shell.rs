@@ -505,7 +505,7 @@ pub fn stop_server_blocking(app: &AppHandle) {
     if let Some(server) = shell.take_server() {
         // The app must quit even if a part of the clean-up never returns: the
         // shutdown runs on the async runtime and the main thread waits for it at
-        // most a few seconds (its own steps are bounded at about 8 s).
+        // most SHUTDOWN_WAIT.
         let stopped = Arc::clone(&shell.stopped);
         tauri::async_runtime::spawn(async move {
             server.shutdown().await;
@@ -515,6 +515,7 @@ pub fn stop_server_blocking(app: &AppHandle) {
     // Whoever took the server (this call, the tray's Quit, the update hook) is stopping
     // it: wait for that to finish, at most 10 s, so the process does not end mid-way.
     if !shell.stopped.wait(SHUTDOWN_WAIT) {
+        tracing::warn!("desktop exit timed out waiting for server shutdown");
         eprintln!("SeeAgents: server shutdown did not finish in time; quitting anyway");
         shell.stopped.mark();
     }
@@ -544,7 +545,12 @@ pub fn quit(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         if let Some(server) = server {
             // Never let a stuck clean-up keep the app from quitting.
-            let _ = tokio::time::timeout(SHUTDOWN_WAIT, server.shutdown()).await;
+            if tokio::time::timeout(SHUTDOWN_WAIT, server.shutdown())
+                .await
+                .is_err()
+            {
+                tracing::warn!("tray quit timed out waiting for server shutdown");
+            }
             stopped.mark();
         }
         app.exit(0);

@@ -5,7 +5,8 @@
 
 use super::redact::{redact, summary};
 use super::{
-    LogKind, Parsed, Roots, apply_record, desktop_title, folder_name, jsonl_files, transcript_title,
+    LogKind, Parsed, Roots, apply_record, desktop_title, folder_name, jsonl_files_until,
+    transcript_title,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -153,13 +154,16 @@ fn cached_light(kind: LogKind, path: &Path) -> Option<Light> {
 }
 
 /// Every session file under the roots, newest first.
-fn files_in_root_order(roots: &Roots) -> Vec<(LogKind, PathBuf, SystemTime)> {
+pub(crate) fn files_in_root_order(
+    roots: &Roots,
+    stop: &dyn Fn() -> bool,
+) -> Vec<(LogKind, PathBuf, SystemTime)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for root in roots.claude_dirs() {
         let mut files = Vec::new();
         // `<projects>/<proj>/<sessionId>.jsonl` only; subagent files live deeper.
-        jsonl_files(root, 2, &mut files);
+        jsonl_files_until(root, 2, &mut files, stop);
         for (path, modified) in files {
             if seen.insert(path.clone()) {
                 out.push((LogKind::Claude, path, modified));
@@ -168,7 +172,7 @@ fn files_in_root_order(roots: &Roots) -> Vec<(LogKind, PathBuf, SystemTime)> {
     }
     for root in roots.codex_dirs() {
         let mut files = Vec::new();
-        jsonl_files(root, 5, &mut files);
+        jsonl_files_until(root, 5, &mut files, stop);
         for (path, modified) in files {
             if seen.insert(path.clone()) {
                 out.push((LogKind::Codex, path, modified));
@@ -180,7 +184,7 @@ fn files_in_root_order(roots: &Roots) -> Vec<(LogKind, PathBuf, SystemTime)> {
 }
 
 pub(crate) fn all_files(roots: &Roots) -> Vec<(LogKind, PathBuf, SystemTime)> {
-    let mut out = files_in_root_order(roots);
+    let mut out = files_in_root_order(roots, &|| false);
     out.sort_by_key(|(_, _, modified)| std::cmp::Reverse(*modified));
     out
 }
@@ -218,7 +222,7 @@ pub fn history_from(
     let mut items = Vec::new();
     let mut total = 0usize;
     let mut ids = HashSet::new();
-    for (kind, path, modified) in files_in_root_order(roots) {
+    for (kind, path, modified) in files_in_root_order(roots, &|| false) {
         let name = match kind {
             LogKind::Claude => "claude",
             LogKind::Codex => "codex",

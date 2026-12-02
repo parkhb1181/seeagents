@@ -18,7 +18,7 @@
 use crate::board::{
     Roots,
     antigravity::{self, IndexEntry},
-    history::{all_files, light},
+    history::{files_in_root_order, light},
     redact::{redact, summary},
     tokens::LogKind,
     transcript::{CappedLine, read_line_capped},
@@ -108,15 +108,20 @@ impl Drop for StopOnDrop {
 /// The background job: a first pass shortly after start, then one a minute (or a few
 /// seconds after a search asks for fresher results). Aborting the task stops a pass in
 /// progress between two files.
-pub fn spawn() -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async {
+pub fn spawn(lease: std::sync::Arc<crate::server::DataDirLease>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
         let _stop = StopOnDrop;
         // Let the board, quotas and the window load first.
         tokio::time::sleep(Duration::from_secs(8)).await;
         loop {
             let settings = crate::settings::current();
             let roots = Roots::from_settings(&settings);
-            let pass = tokio::task::spawn_blocking(move || run_pass(&roots)).await;
+            let writer = std::sync::Arc::clone(&lease);
+            let pass = tokio::task::spawn_blocking(move || {
+                let _lease = writer;
+                run_pass(&roots)
+            })
+            .await;
             match pass {
                 Ok(Ok(stats)) if stats.read > 0 || stats.removed > 0 => {
                     tracing::info!(
@@ -285,8 +290,8 @@ struct Candidate {
     agy: Option<IndexEntry>,
 }
 
-fn candidates(roots: &Roots) -> Vec<Candidate> {
-    let mut out: Vec<Candidate> = all_files(roots)
+fn candidates(roots: &Roots, stop: &dyn Fn() -> bool) -> Vec<Candidate> {
+    let mut out: Vec<Candidate> = files_in_root_order(roots, stop)
         .into_iter()
         .map(|(kind, path, modified)| Candidate {
             source: match kind {
@@ -299,7 +304,10 @@ fn candidates(roots: &Roots) -> Vec<Candidate> {
         })
         .collect();
     for root in &roots.antigravity {
-        for entry in antigravity::index_entries(root) {
+        if stop() {
+            return Vec::new();
+        }
+        for entry in antigravity::index_entries(root, stop) {
             out.push(Candidate {
                 source: Source::Antigravity,
                 path: entry.transcript.clone(),
@@ -309,6 +317,9 @@ fn candidates(roots: &Roots) -> Vec<Candidate> {
         }
     }
     // Most recent first: what people look for most becomes searchable first.
+    if stop() {
+        return Vec::new();
+    }
     out.sort_by_key(|c| std::cmp::Reverse(c.modified));
     let mut ids = HashSet::new();
     out.retain(|c| {
@@ -556,6 +567,9 @@ fn index_into(
             ))
         })?;
         for row in rows.flatten() {
+            if stop() {
+                return Ok(stats);
+            }
             known.insert(row.0, row.1);
         }
     }
@@ -563,7 +577,7 @@ fn index_into(
     let mut session_keys = HashSet::new();
     let mut finished = true;
     let mut agy_updates = Vec::new();
-    for c in candidates(roots) {
+    for c in candidates(roots, stop) {
         if stop() {
             finished = false;
             break;

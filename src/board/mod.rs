@@ -779,21 +779,36 @@ fn folder_name(cwd: &str) -> Option<String> {
 // ------------------------------------------------------------
 
 fn jsonl_files(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, SystemTime)>) {
-    if depth == 0 {
+    jsonl_files_until(dir, depth, out, &|| false);
+}
+
+fn jsonl_files_until(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(PathBuf, SystemTime)>,
+    stop: &dyn Fn() -> bool,
+) {
+    if depth == 0 || stop() {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut entries: Vec<_> = entries.flatten().collect();
+    let mut entries: Vec<_> = entries.flatten().take_while(|_| !stop()).collect();
+    if stop() {
+        return;
+    }
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
+        if stop() {
+            return;
+        }
         let path = entry.path();
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
         if file_type.is_dir() {
-            jsonl_files(&path, depth - 1, out);
+            jsonl_files_until(&path, depth - 1, out, stop);
         } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
             && let Ok(modified) = entry.metadata().and_then(|m| m.modified())
         {

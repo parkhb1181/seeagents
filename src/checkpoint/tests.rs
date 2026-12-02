@@ -124,6 +124,30 @@ async fn snapshot_restore_and_undo_preserve_head_index_ignored_and_sibling() {
 }
 
 #[tokio::test]
+async fn rewind_restores_case_only_rename() {
+    let f = Fixture::new();
+    f.put("Foo.ts", "before");
+    f.git(&["add", "."]);
+    f.git(&["commit", "-qm", "initial"]);
+    let repo = f.repo("").await;
+    let n = capture(&repo, "rename file").await;
+    f.git(&["mv", "-f", "Foo.ts", "foo.ts"]);
+    let p = preview_at(&repo, PROVIDER, SESSION, n).await.unwrap();
+    let restored = restore_at(&repo, PROVIDER, SESSION, n, &p.tree)
+        .await
+        .unwrap();
+    assert!(restored.failed.is_empty(), "{:?}", restored.failed);
+    let names: Vec<_> = fs::read_dir(&f.0)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(names.iter().any(|n| n == "Foo.ts"));
+    assert!(!names.iter().any(|n| n == "foo.ts"));
+    assert_eq!(f.read("Foo.ts"), "before");
+}
+
+#[tokio::test]
 async fn retention_scope_and_unborn_repository() {
     let f = Fixture::new();
     f.put("work/file", "first");
@@ -164,7 +188,8 @@ fn picks_conversation_point_only_from_user_record() {
     let preceding = concat!(
         "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"turn-one\"}}\n",
         "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"turn-one\"}}\n",
-        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"turn-two\"}}\n"
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"turn-two\"}}\n",
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"text\":\"<environment_context>cwd</environment_context>\"}]}}\n"
     );
     f.put("log", &format!("{preceding}{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"hello\"}}}}\n"));
     assert_eq!(

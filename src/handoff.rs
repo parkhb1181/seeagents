@@ -146,23 +146,97 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
     let key = req.session_id.clone();
     // Serialize manual and automatic handoffs, including launch.
     let mut done = DONE.lock().await;
-    for (source, link) in crate::profiles::continuations()? {
+    let provider = req.provider;
+    let (provider_s, id) = (provider_name(provider), req.session_id.clone());
+    let (events, cwd, marker) = tokio::task::spawn_blocking(move || {
+        if crate::sessions::owns_session(ProviderKind::Claude, &id)
+            && !crate::sessions::owned::owned_idle(ProviderKind::Claude, &id)
+        {
+            return Err("The session is still running");
+        }
+        let board = crate::board::build_board(true);
+        let _limit = board
+            .groups
+            .failed
+            .iter()
+            .find(|s| s.provider == provider_s && s.id == id)
+            .and_then(|s| s.limit.as_ref())
+            .ok_or("The session is not stopped at a usage limit")?;
+        let cwd = crate::board::session_owner(provider_s, &id)
+            .cwd
+            .ok_or("The session's folder is not known")?;
+        let page = crate::board::session_events(provider_s, &id, None, 200)
+            .ok_or("The session transcript is not available")?;
+        let marker = page
+            .events
+            .last()
+            .map(|e| format!("{}:{}:{}", e.offset, e.index, e.timestamp))
+            .ok_or("The session transcript is not available")?;
+        let mut cursor = page.next_before;
+        let mut events = page.events;
+        for _ in 0..9 {
+            if events
+                .iter()
+                .filter(|e| e.kind == "user" && !e.text.trim().is_empty())
+                .count()
+                >= REQUESTS
+            {
+                break;
+            }
+            let Some(before) = cursor else { break };
+            let Some(mut older) = crate::board::session_events(provider_s, &id, Some(before), 200)
+            else {
+                break;
+            };
+            cursor = older.next_before.filter(|n| *n < before);
+            older.events.append(&mut events);
+            events = older.events;
+        }
+        if !events
+            .iter()
+            .any(|e| e.kind == "user" && !e.text.trim().is_empty())
+        {
+            return Err("No recent user request found in the transcript");
+        }
+        Ok((events, cwd, marker))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let links = tokio::task::spawn_blocking(crate::profiles::continuations)
+        .await
+        .map_err(|e| e.to_string())??;
+    for (source, link) in links {
         done.entry(source).or_insert(link);
     }
     let persisted = store.snapshot().await;
-    if let Some(link) = done.get(&key) {
-        return Ok(HandoffResp {
-            ok: true,
-            session_id: Some(link.next.clone()),
-            account_id: link.account.clone(),
-            account_label: persisted
-                .accounts
-                .iter()
-                .find(|a| a.id == link.account)
-                .map(|a| a.label.clone())
-                .unwrap_or_else(|| link.account.clone()),
-            cwd: link.cwd.clone(),
-        });
+    if let Some(link) = done.get(&key)
+        && link.source_marker.as_deref() == Some(marker.as_str())
+    {
+        if req.account.as_ref().is_some_and(|a| a != &link.account) {
+            return Err("This limit was already handed off to another account".into());
+        }
+        check_account(store, req.provider, Some(&link.account)).await?;
+        let next = link.next.clone();
+        let still_exists = tokio::task::spawn_blocking(move || {
+            crate::sessions::owns_session(provider, &next)
+                || crate::board::session_owner(provider_s, &next).found
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if still_exists {
+            return Ok(HandoffResp {
+                ok: true,
+                session_id: Some(link.next.clone()),
+                account_id: link.account.clone(),
+                account_label: persisted
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == link.account)
+                    .map(|a| a.label.clone())
+                    .unwrap_or_else(|| link.account.clone()),
+                cwd: link.cwd.clone(),
+            });
+        }
     }
     let accounts = persisted.accounts.clone();
     let (provider, session) = (req.provider, req.session_id.clone());
@@ -190,7 +264,12 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
         let Some((parent, link)) = done.iter().find(|(_, link)| link.next == ancestor) else {
             break;
         };
-        if let Some(account) = crate::profiles::account_of(req.provider, parent)? {
+        let (provider, parent_id) = (req.provider, parent.clone());
+        if let Some(account) =
+            tokio::task::spawn_blocking(move || crate::profiles::account_of(provider, &parent_id))
+                .await
+                .map_err(|e| e.to_string())??
+        {
             exclude_ids.insert(account);
         }
         if let Some(email) = &link.source_email {
@@ -227,38 +306,6 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
         .ok_or("Unknown account")?;
     check_account(store, req.provider, Some(&account_id)).await?;
 
-    let (provider_s, id) = (provider_name(req.provider), req.session_id.clone());
-    let (events, cwd) = tokio::task::spawn_blocking(move || {
-        if crate::sessions::owns_session(ProviderKind::Claude, &id)
-            && !crate::sessions::owned::owned_idle(ProviderKind::Claude, &id)
-        {
-            return Err("The session is still running");
-        }
-        let board = crate::board::build_board(true);
-        if !board
-            .groups
-            .failed
-            .iter()
-            .any(|s| s.provider == provider_s && s.id == id && s.limit.is_some())
-        {
-            return Err("The session is not stopped at a usage limit");
-        }
-        let cwd = crate::board::session_owner(provider_s, &id)
-            .cwd
-            .ok_or("The session's folder is not known")?;
-        let events = crate::board::session_events(provider_s, &id, None, 200)
-            .ok_or("The session transcript is not available")?
-            .events;
-        if !events
-            .iter()
-            .any(|e| e.kind == "user" && !e.text.trim().is_empty())
-        {
-            return Err("No recent user request found in the transcript");
-        }
-        Ok((events, cwd))
-    })
-    .await
-    .map_err(|e| e.to_string())??;
     let prompt = summary_prompt(&events, &cwd);
     let started = crate::sessions::start_new_session(crate::sessions::StartNewSessionReq {
         provider: req.provider,
@@ -278,9 +325,16 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
             next: next.clone(),
             account: account.id.clone(),
             source_email: exclude_email,
+            source_marker: Some(marker),
             cwd: started.cwd.clone(),
         };
-        if let Err(e) = crate::profiles::record_continuation(&key, link.clone()) {
+        let (source, record) = (key.clone(), link.clone());
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            crate::profiles::record_continuation(&source, record)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        {
             tracing::warn!(error = %e, "could not persist account continuation");
         }
         done.insert(key, link);

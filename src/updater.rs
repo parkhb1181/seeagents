@@ -70,7 +70,7 @@ pub struct UpdatePrefsReq {
 }
 
 pub struct UpdateManager {
-    inner: RwLock<UpdateStatus>,
+    inner: Arc<RwLock<UpdateStatus>>,
 }
 
 fn prefs_path() -> Option<PathBuf> {
@@ -293,7 +293,7 @@ impl UpdateManager {
         let prefs = load_prefs();
 
         Self {
-            inner: RwLock::new(UpdateStatus {
+            inner: Arc::new(RwLock::new(UpdateStatus {
                 current_version: CURRENT_VERSION.to_owned(),
                 current_commit: CURRENT_COMMIT.to_owned(),
                 latest_version: None,
@@ -311,7 +311,7 @@ impl UpdateManager {
                 progress: None,
                 last_error: None,
                 checked_at: None,
-            }),
+            })),
         }
     }
 
@@ -320,15 +320,23 @@ impl UpdateManager {
     }
 
     pub async fn set_prefs(&self, req: UpdatePrefsReq) -> UpdateStatus {
-        let mut g = self.inner.write().await;
-        if let Some(v) = req.auto_check {
-            g.prefs.auto_check = v;
+        let mut g = Arc::clone(&self.inner).write_owned().await;
+        // Retain ordering even if the HTTP caller disconnects during the write.
+        match tokio::task::spawn_blocking(move || {
+            if let Some(v) = req.auto_check {
+                g.prefs.auto_check = v;
+            }
+            if let Some(v) = req.auto_install_releases {
+                g.prefs.auto_install_releases = v;
+            }
+            save_prefs(&g.prefs);
+            g.clone()
+        })
+        .await
+        {
+            Ok(status) => status,
+            Err(_) => self.status().await,
         }
-        if let Some(v) = req.auto_install_releases {
-            g.prefs.auto_install_releases = v;
-        }
-        save_prefs(&g.prefs);
-        g.clone()
     }
 
     /// Check GitHub Releases (and latest `main` commit for git-cloned installs).

@@ -75,7 +75,13 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
 
     if recs.is_empty() {
         let url = server::local_server_url();
-        return if ko {
+        return if task_clean.is_some() && !dash.accounts.is_empty() {
+            if ko {
+                "해당 작업에 맞는 우선순위 계정이 없습니다.".into()
+            } else {
+                "No recommendations match this task.".into()
+            }
+        } else if ko {
             format!("연결된 계정이 없습니다. {url} 에서 로컬 감지 또는 계정을 추가해 주세요.")
         } else {
             format!(
@@ -85,6 +91,21 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
     }
 
     let mut out = String::new();
+    let stale_count = dash
+        .accounts
+        .iter()
+        .filter(|a| a.enabled && a.last_error.is_some())
+        .count();
+    if stale_count > 0 {
+        if ko {
+            out.push_str(&format!("주의: {stale_count}개 계정의 최신 조회가 실패했습니다. 표시된 한도는 이전 값일 수 있습니다.\n\n"));
+        } else {
+            out.push_str(&format!(
+                "Warning: {stale_count} account refresh(es) failed. Quotas shown may be cached.\n\n"
+            ));
+        }
+    }
+
     let header_task = task_clean
         .as_deref()
         .map(|t| {
@@ -239,12 +260,12 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
     out.trim_end().to_owned()
 }
 
-pub fn format_full_status_text(dash: &DashboardResponse, lang: &str) -> String {
+pub fn format_full_status_text(dash: &DashboardResponse, task: Option<&str>, lang: &str) -> String {
     // The CLI text exists in Korean and English; ja / zh-CN get English labels around
     // the (fully translated) advisor sentences.
     let ko = Lang::parse(lang) == Lang::Ko;
     let tz_label = Local::now().format("%Z").to_string();
-    let mut out = format_cook_order_text(dash, None, lang);
+    let mut out = format_cook_order_text(dash, task, lang);
     if ko {
         out.push_str(&format!(
             "\n\n--- 전체 계정 현황 (시간대: {tz_label}) ---\n"
@@ -361,10 +382,16 @@ Use `seeagents` directly inside chat to tell the user which AI account (OpenAI C
 
 ## Commands
 - `seeagents cook [--lang ko|en|ja|zh-CN]` — Instant #1–#3 Cook Order with remaining tokens, dollar value at risk, native app to open, and soonest local-TZ expiry.
-- `seeagents cook --task <coding|agent|refactoring|reasoning|writing> [--lang ko|en]` — Filter Cook Order by the user's current task.
-- `seeagents status [--lang ko|en]` — Full quota breakdown for every connected account + 14-day local-TZ deadline agenda + codex-reset.com odds.
-- `seeagents refresh [--lang ko|en]` — Force-sync live provider quotas & feeds, then print the updated Cook Order.
-- `seeagents open` — Open the visual dashboard (http://127.0.0.1:4747).
+- `seeagents cook --task <coding|agent|refactoring|reasoning|writing> [--lang ko|en|ja|zh-CN]` — Filter Cook Order by the user's current task.
+- `seeagents status [--task T] [--lang ko|en|ja|zh-CN] [--json]` — Full quota breakdown for every connected account + 14-day local-TZ deadline agenda + codex-reset.com odds.
+- `seeagents refresh [--lang ko|en|ja|zh-CN] [--json]` — Force-sync live provider quotas & feeds, then print the updated Cook Order.
+- `seeagents open` — Open the verified local dashboard.
+- `seeagents board [--all]` — Session counts.
+- `seeagents usage [--days N] [--json]` — Daily session usage.
+- `seeagents update [--check]` — Check for or install updates.
+- `seeagents delegate --cd <folder> [--to auto|codex|claude|agy] TASK` — Request a second opinion.
+- `seeagents --mcp` — Run the stdio MCP server.
+- `seeagents skill`, `seeagents version`, `seeagents --help` — Guide, version, and usage.
 
 ## Response Style
 - Lead with **#1 COOK FIRST**: account name, plan tier, which native app to open, remaining tokens/value, and soonest local-TZ expiry.
@@ -408,12 +435,21 @@ fn offline_refresh_accounts(snapshot: PersistedStore) -> impl Iterator<Item = Ac
 }
 
 pub fn quota_json(dash: &DashboardResponse, task: Option<&str>, full: bool) -> serde_json::Value {
-    if full {
-        return serde_json::json!(dash);
-    }
     let task = task
         .map(str::trim)
         .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("all"));
+    if full {
+        let mut result = serde_json::json!(dash);
+        if let Some(task) = task {
+            result["recommendations"] = serde_json::json!(
+                dash.recommendations
+                    .iter()
+                    .filter(|r| r.task_tags.iter().any(|tag| tag.eq_ignore_ascii_case(task)))
+                    .collect::<Vec<_>>()
+            );
+        }
+        return result;
+    }
     let recommendations: Vec<_> = dash
         .recommendations
         .iter()
@@ -548,7 +584,7 @@ async fn fetch_text_for_client(
             .map_err(|e| e.to_string());
     }
     if full {
-        Ok(format_full_status_text(&dash, norm_lang))
+        Ok(format_full_status_text(&dash, task, norm_lang))
     } else {
         Ok(format_cook_order_text(&dash, task, norm_lang))
     }
@@ -675,6 +711,7 @@ async fn handle_mcp_request(req: Value, id: Value) -> Value {
                         "inputSchema": {
                             "type": "object",
                             "properties": {
+                                "lang": { "type": "string", "enum": ["en", "ko", "ja", "zh-CN"], "default": "en" },
                                 "task": {
                                     "type": "string",
                                     "enum": ["all", "coding", "agent", "refactoring", "reasoning", "writing"],
@@ -693,6 +730,7 @@ async fn handle_mcp_request(req: Value, id: Value) -> Value {
                         "inputSchema": {
                             "type": "object",
                             "properties": {
+                                "lang": { "type": "string", "enum": ["en", "ko", "ja", "zh-CN"], "default": "en" },
                                 "refresh": {
                                     "type": "boolean",
                                     "description": "Force-refresh all connected accounts first."
@@ -705,7 +743,7 @@ async fn handle_mcp_request(req: Value, id: Value) -> Value {
                         "description": "Force-sync live quotas & reset radar across all connected Codex, Claude, and Antigravity accounts, then return the updated Cook Order.",
                         "inputSchema": {
                             "type": "object",
-                            "properties": {}
+                            "properties": { "lang": { "type": "string", "enum": ["en", "ko", "ja", "zh-CN"], "default": "en" } }
                         }
                     },
                     {
@@ -755,20 +793,27 @@ async fn handle_mcp_request(req: Value, id: Value) -> Value {
                 }
                 "seeagents_delegate" => {
                     let str_arg = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
-                    let to = crate::delegate::Target::parse(str_arg("to"));
+                    let target = args.get("to").map(|v| v.as_str().unwrap_or(""));
+                    let to = target.and_then(crate::delegate::Target::parse);
                     let cwd = std::path::PathBuf::from(str_arg("cwd"));
-                    let req = crate::delegate::DelegateReq {
-                        to,
-                        task: str_arg("task").to_owned(),
-                        cwd,
-                        write: args.get("write").and_then(Value::as_bool).unwrap_or(false),
-                        fresh: args.get("fresh").and_then(Value::as_bool).unwrap_or(false),
-                        max_chars: 6000,
-                        timeout: std::time::Duration::from_secs(1200),
-                    };
-                    crate::delegate::run(req)
-                        .await
-                        .map(|r| crate::delegate::format_result(&r))
+                    if target.is_some_and(|v| !v.eq_ignore_ascii_case("auto")) && to.is_none() {
+                        Err("Unknown delegate target (auto, codex, claude, agy)".into())
+                    } else if !cwd.is_absolute() {
+                        Err("cwd must be an absolute path".into())
+                    } else {
+                        let req = crate::delegate::DelegateReq {
+                            to,
+                            task: str_arg("task").to_owned(),
+                            cwd,
+                            write: args.get("write").and_then(Value::as_bool).unwrap_or(false),
+                            fresh: args.get("fresh").and_then(Value::as_bool).unwrap_or(false),
+                            max_chars: 6000,
+                            timeout: std::time::Duration::from_secs(1200),
+                        };
+                        crate::delegate::run(req)
+                            .await
+                            .map(|r| crate::delegate::format_result(&r))
+                    }
                 }
                 other => Err(format!("Unknown tool: {other}")),
             };
@@ -869,6 +914,43 @@ mod tests {
             "refresh timed out"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn schema_languages_and_invalid_delegate_arguments() {
+        let listed = handle_mcp_request(json!({"method":"tools/list"}), json!(1)).await;
+        for name in [
+            "seeagents_cook_order",
+            "seeagents_status",
+            "seeagents_refresh",
+        ] {
+            let tool = listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap();
+            assert_eq!(tool["inputSchema"]["properties"]["lang"]["default"], "en");
+        }
+        // Both invalid requests must be rejected before any actual agent lookup.
+        let absolute = std::env::temp_dir();
+        for (target, cwd, message) in [
+            (
+                "unknown",
+                absolute.to_str().unwrap(),
+                "Unknown delegate target",
+            ),
+            ("auto", "relative", "absolute path"),
+        ] {
+            let reply = handle_mcp_request(json!({"method":"tools/call","params":{"name":"seeagents_delegate","arguments":{"task":"fixture","to":target,"cwd":cwd}}}), json!(2)).await;
+            assert_eq!(reply["result"]["isError"], true);
+            assert!(
+                reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(message)
+            );
+        }
     }
 
     #[tokio::test]

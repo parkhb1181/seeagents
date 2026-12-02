@@ -39,7 +39,7 @@ pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 pub(crate) async fn git_raw(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let off = crate::review::filters_off(dir);
+    let off = crate::review::filters_off_async(dir).await?;
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(dir)
         // The repository's hooks, fsmonitor and content filters do not run for this.

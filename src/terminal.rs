@@ -14,7 +14,7 @@
 
 use axum::extract::ws::{Message, WebSocket};
 use portable_pty::{
-    Child, ChildKiller, CommandBuilder, MasterPty, NativePtySystem, PtySize, PtySystem, SlavePty,
+    Child, CommandBuilder, MasterPty, NativePtySystem, PtySize, PtySystem, SlavePty,
 };
 use serde::Deserialize;
 use std::{
@@ -181,6 +181,38 @@ fn spawn_shell(slave: &dyn SlavePty, cwd: &Path) -> Result<Box<dyn Child + Send 
     slave.spawn_command(cmd).map_err(|e| e.to_string())
 }
 
+/// Keep the terminal shell and its descendants in the same Windows Job Object.
+#[cfg(windows)]
+fn terminal_job(child: &dyn Child) -> io::Result<std::os::windows::io::OwnedHandle> {
+    use std::{os::windows::io::FromRawHandle, ptr};
+    use windows_sys::Win32::System::JobObjects::*;
+    let process = child
+        .as_raw_handle()
+        .ok_or_else(|| io::Error::other("missing shell process handle"))?;
+    // SAFETY: the returned Job Object handle is owned here; the process handle
+    // remains valid while the child is borrowed. Closing the job kills its members.
+    unsafe {
+        let job = CreateJobObjectW(ptr::null(), ptr::null());
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let owned = std::os::windows::io::OwnedHandle::from_raw_handle(job);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) == 0
+            || AssignProcessToJobObject(job, process) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(owned)
+    }
+}
+
 // Reads and writes are independent so a full PTY input buffer cannot prevent a
 // WebSocket close or a shell exit from tearing down the terminal.
 #[cfg(unix)]
@@ -280,7 +312,6 @@ struct Term {
     cwd: PathBuf,
     input: Mutex<Option<mpsc::Sender<String>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
-    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     screen: Mutex<Screen>,
     out: broadcast::Sender<Out>,
     stop: Notify,
@@ -288,7 +319,6 @@ struct Term {
 
 impl Term {
     fn kill(&self) {
-        let _ = self.killer.lock().unwrap_or_else(|e| e.into_inner()).kill();
         self.stop.notify_one();
     }
 }
@@ -393,13 +423,21 @@ fn open_with_shell(
     let pumps =
         pump_io(&*pty.master, out_tx, in_rx).map_err(|e| format!("terminal failed: {e}"))?;
     let child = spawn(&*pty.slave, cwd).map_err(|e| format!("shell failed: {e}"))?;
+    #[cfg(windows)]
+    let job = match terminal_job(&*child) {
+        Ok(job) => job,
+        Err(e) => {
+            let mut child = child;
+            let _ = child.kill();
+            return Err(format!("Could not contain shell process: {e}"));
+        }
+    };
     drop(pty.slave);
     let (out, _) = broadcast::channel(1024);
     let term = Arc::new(Term {
         cwd: cwd.to_path_buf(),
         input: Mutex::new(Some(in_tx)),
         master: Mutex::new(Some(pty.master)),
-        killer: Mutex::new(child.clone_killer()),
         screen: Mutex::new(Screen {
             ring: VecDeque::new(),
             ended: false,
@@ -409,7 +447,15 @@ fn open_with_shell(
     });
     reg.insert(id.to_string(), term.clone());
     drop(reg);
-    tokio::spawn(run(id.to_string(), term.clone(), child, out_rx, pumps));
+    tokio::spawn(run(
+        id.to_string(),
+        term.clone(),
+        child,
+        out_rx,
+        pumps,
+        #[cfg(windows)]
+        job,
+    ));
     Ok(term)
 }
 
@@ -420,6 +466,7 @@ async fn run(
     mut child: Box<dyn Child + Send + Sync>,
     mut out_rx: mpsc::Receiver<Vec<u8>>,
     pumps: JoinSet<()>,
+    #[cfg(windows)] job: std::os::windows::io::OwnedHandle,
 ) {
     let keep = |bytes: &[u8]| {
         let mut screen = term.screen.lock().unwrap_or_else(|e| e.into_inner());
@@ -461,6 +508,8 @@ async fn run(
     let master = term.master.lock().unwrap_or_else(|e| e.into_inner()).take();
     // Terminating a shell and closing a Windows pseudoconsole can block.
     let _ = tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        drop(job);
         if !matches!(child.try_wait(), Ok(Some(_))) {
             let _ = child.kill();
             let _ = child.wait();
@@ -474,7 +523,10 @@ async fn run(
 /// replay its scrollback, then stream until the page or the shell goes away. The
 /// shell keeps running when only the page goes away.
 pub async fn serve(mut socket: WebSocket, ticket: String) {
-    let term = match attach(&ticket) {
+    let term = match tokio::task::spawn_blocking(move || attach(&ticket))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
         Ok(t) => t,
         Err(e) => {
             let _ = socket

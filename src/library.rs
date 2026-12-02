@@ -74,49 +74,46 @@ fn rfc3339(t: SystemTime) -> String {
 
 /// Text a person or the agent wrote in one transcript record (no tool payloads).
 pub(crate) fn message_texts(v: &Value) -> Vec<(&'static str, String)> {
-    let mut out = Vec::new();
-    let push_content =
-        |out: &mut Vec<(&'static str, String)>, role: &'static str, c: &Value| match c {
-            Value::String(s) => out.push((role, s.clone())),
-            Value::Array(parts) => {
-                for p in parts {
-                    let ty = p.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                    if matches!(ty, "text" | "input_text" | "output_text")
-                        && let Some(t) = p.get("text").and_then(|t| t.as_str())
-                    {
-                        out.push((role, t.to_owned()));
-                    }
-                }
-            }
-            _ => {}
-        };
-    match v.get("type").and_then(|t| t.as_str()) {
-        Some("user") | Some("assistant") => {
-            let role = if v["type"] == "user" {
-                "user"
-            } else {
-                "assistant"
+    let (role, content) = match v["type"].as_str() {
+        Some("user") => ("user", &v["message"]["content"]),
+        Some("assistant") => ("assistant", &v["message"]["content"]),
+        Some("response_item") if v["payload"]["type"] == "message" => {
+            let role = match v["payload"]["role"].as_str() {
+                Some("user") => "user",
+                Some("assistant") => "assistant",
+                _ => return Vec::new(),
             };
-            if let Some(c) = v.get("message").and_then(|m| m.get("content")) {
-                push_content(&mut out, role, c);
-            }
+            (role, &v["payload"]["content"])
         }
-        Some("response_item") => {
-            let p = &v["payload"];
-            if p.get("type").and_then(|t| t.as_str()) == Some("message") {
-                let role = match p.get("role").and_then(Value::as_str) {
-                    Some("user") => "user",
-                    Some("assistant") => "assistant",
-                    _ => return out,
-                };
-                if let Some(c) = p.get("content") {
-                    push_content(&mut out, role, c);
-                }
-            }
+        _ => return Vec::new(),
+    };
+    let visible = |text: &str| {
+        if role == "user" {
+            crate::sessions::visible_user_text(text)
+        } else {
+            Some(text.to_owned())
         }
-        _ => {}
+    };
+    let text = match content {
+        Value::String(text) => visible(text).unwrap_or_default(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p["type"].as_str(),
+                    Some("text" | "input_text" | "output_text")
+                )
+            })
+            .filter_map(|p| visible(p["text"].as_str()?))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return Vec::new(),
+    };
+    if text.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![(role, text)]
     }
-    out
 }
 
 // ── full-text search ──────────────────────────────────────────────────────────
@@ -201,16 +198,16 @@ pub fn search_from(roots: &Roots, query: &str, limit: usize, budget: Duration) -
             partial = true;
             break;
         }
-        if !filters.provider_ok(provider_name(kind)) || !filters.time_ok(modified) {
+        if !filters.provider_ok(provider_name(kind)) {
             continue;
         }
         let Some(info) = light(roots, kind, &path) else {
             continue;
         };
-        if !filters.project_ok(&info.cwd) {
+        if info.subagent || !seen.insert((provider_name(kind), info.id.clone())) {
             continue;
         }
-        if info.subagent || !seen.insert((provider_name(kind), info.id.clone())) {
+        if !filters.project_ok(&info.cwd) || !filters.time_ok(modified) {
             continue;
         }
         if words.is_empty() {
@@ -242,14 +239,6 @@ pub fn search_from(roots: &Roots, query: &str, limit: usize, budget: Duration) -
                 continue;
             };
             for (role, text) in message_texts(&v) {
-                let text = if role == "user" {
-                    let Some(visible) = crate::sessions::visible_user_text(&text) else {
-                        continue;
-                    };
-                    visible
-                } else {
-                    text
-                };
                 let t = text.to_lowercase();
                 if words.iter().all(|w| t.contains(w.as_str())) {
                     count += 1;
@@ -322,11 +311,21 @@ fn patch_paths(p: &Value, cwd: &str) -> Vec<Change> {
         .or_else(|| arguments.as_ref()?.get("input"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    for line in patch.lines() {
+    let mut lines = patch.lines().peekable();
+    while let Some(line) = lines.next() {
         let (rest, action) = if let Some(r) = line.strip_prefix("*** Add File: ") {
             (r, "created")
         } else if let Some(r) = line.strip_prefix("*** Update File: ") {
-            (r, "edited")
+            if let Some(dest) = lines.peek().and_then(|l| l.strip_prefix("*** Move to: ")) {
+                out.push((
+                    Path::new(cwd).join(r.trim()).display().to_string(),
+                    "deleted",
+                ));
+                lines.next();
+                (dest, "created")
+            } else {
+                (r, "edited")
+            }
         } else if let Some(r) = line.strip_prefix("*** Delete File: ") {
             (r, "deleted")
         } else {
@@ -825,6 +824,19 @@ mod tests {
                 "type":"message", "role":role, "content":"internal"}});
             assert!(message_texts(&record).is_empty());
         }
+    }
+
+    #[test]
+    fn patch_move_records_source_and_destination() {
+        let p = serde_json::json!({"input":"*** Update File: old.rs\n*** Move to: new.rs\n*** Update File: keep.rs"});
+        assert_eq!(
+            patch_paths(&p, ""),
+            vec![
+                ("old.rs".into(), "deleted"),
+                ("new.rs".into(), "created"),
+                ("keep.rs".into(), "edited")
+            ]
+        );
     }
 
     #[test]

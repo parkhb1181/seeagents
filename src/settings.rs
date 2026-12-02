@@ -256,7 +256,15 @@ pub struct PhoneNotify {
     pub done: bool,
     /// Also push while the user is at the computer (input within two minutes).
     pub when_active: bool,
+    /// Phone pushes and ntfy / webhook notices keep the desktop's quiet hours too.
+    pub quiet_hours: bool,
+    /// Projects (folder names as the board shows them) that never push or notify.
+    pub muted_projects: Vec<String>,
 }
+
+/// Most muted projects kept, and the longest name.
+pub const MAX_MUTED_PROJECTS: usize = 50;
+const MAX_PROJECT_NAME: usize = 120;
 
 impl Default for PhoneNotify {
     fn default() -> Self {
@@ -266,6 +274,8 @@ impl Default for PhoneNotify {
             failed: true,
             done: false,
             when_active: false,
+            quiet_hours: true,
+            muted_projects: Vec::new(),
         }
     }
 }
@@ -657,6 +667,18 @@ impl Settings {
                 90,
             )?;
         }
+        let muted = &self.phone_notify.muted_projects;
+        if muted.len() > MAX_MUTED_PROJECTS
+            || muted
+                .iter()
+                .any(|p| p.trim().is_empty() || p.chars().count() > MAX_PROJECT_NAME)
+        {
+            return Err(FieldError::new(
+                "phoneNotify.mutedProjects",
+                "invalid_list",
+                "at most 50 non-empty project names of up to 120 characters",
+            ));
+        }
 
         let q = &self.notifications.quiet_hours;
         for (field, value) in [
@@ -980,7 +1002,7 @@ mod tests {
                 "defaultView": "split", "trayIcon": "faceAndPercent", "clock": "24h",
                 "providers": { "codex": true, "claude": true, "antigravity": true },
                 "credentialVault": true, "autoDelegate": true, "phoneApprovals": false,
-                "phoneNotify": { "needs": true, "approvals": true, "failed": true, "done": false, "whenActive": false },
+                "phoneNotify": { "needs": true, "approvals": true, "failed": true, "done": false, "whenActive": false, "quietHours": true, "mutedProjects": [] },
                 "externalNotify": { "kind": "off", "url": "" },
                 "sessions": {
                     "extraClaudeRoots": [], "extraCodexRoots": [], "claudePath": null, "codexPath": null,
@@ -1222,6 +1244,19 @@ mod tests {
         for junk in [json!(null), json!("x"), json!([]), json!(7)] {
             assert_eq!(from_stored(&junk), Settings::default());
         }
+    }
+
+    #[test]
+    fn muted_projects_are_checked() {
+        let s = Settings::default();
+        let ok = apply_patch(
+            &s,
+            &json!({ "phoneNotify": { "mutedProjects": ["a", "b"] } }),
+        );
+        assert_eq!(ok.unwrap().phone_notify.muted_projects, ["a", "b"]);
+        assert!(apply_patch(&s, &json!({ "phoneNotify": { "mutedProjects": [" "] } })).is_err());
+        let many: Vec<String> = (0..51).map(|i| format!("p{i}")).collect();
+        assert!(apply_patch(&s, &json!({ "phoneNotify": { "mutedProjects": many } })).is_err());
     }
 
     #[test]

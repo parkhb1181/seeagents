@@ -5326,3 +5326,13 @@ body.is-tray {
 .profile-more { min-width: 0; }
 .profile-more summary { cursor: pointer; }
 .profile-box > button { justify-self: start; }
+.phone-hosts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.phone-hosts select {
+  flex: 1;
+  min-width: 0;
+  max-width: 100%;
+}

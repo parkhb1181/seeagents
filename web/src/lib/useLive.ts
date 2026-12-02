@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { api, ApiError } from '../api';
 import type { BoardProvider } from '../types';
 import { cutAt, revealStep, type LiveSnapshot } from './live';
-import { phoneMode } from './phone';
+import { phoneMode, phoneRequest } from './phone';
 
 /**
  * A session's live feed, held outside React state: every SSE frame would otherwise
@@ -124,8 +124,29 @@ export function useFollowLive(
 ): void {
   useEffect(() => {
     store.set(null);
-    // A phone's relay allows only short requests: it keeps to the transcript.
-    if (!enabled || phoneMode()) return;
+    if (!enabled) return;
+    if (phoneMode()) {
+      const ctl = new AbortController();
+      const path = `/api/sessions/${provider}/${encodeURIComponent(id)}/live`;
+      const receive = (event: Event) => {
+        const data = (event as CustomEvent<{ provider: string; id: string; snap: LiveSnapshot }>).detail;
+        if (data?.provider === provider && data.id === id && data.snap) store.set(data.snap);
+      };
+      window.addEventListener('seeagents:phone-live', receive);
+      const renew = () => void phoneRequest('GET', path, undefined, ctl.signal).catch(() => {});
+      window.addEventListener('seeagents:phone-live-ready', renew);
+      renew();
+      const timer = setInterval(renew, 15_000);
+      return () => {
+        ctl.abort();
+        clearInterval(timer);
+        window.removeEventListener('seeagents:phone-live', receive);
+        window.removeEventListener('seeagents:phone-live-ready', renew);
+        // The server expires the old watch; an out-of-order stop must not cancel
+        // another pane's newly started watch.
+        store.set(null);
+      };
+    }
     const ctl = new AbortController();
     let fails = 0;
     void (async () => {

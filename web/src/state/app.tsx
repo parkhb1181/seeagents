@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import { ApiError, api } from '../api';
-import { phoneMode } from '../lib/phone';
+import { phoneMode, phoneStorageKey } from '../lib/phone';
 import { I18nContext, resolveLang, translate, type I18n } from '../i18n';
 import { deepMerge, usePoll, type PollState } from '../lib/poll';
 import { shareSnapshot } from '../lib/share';
@@ -105,12 +105,12 @@ export function AppProviders({ children }: { children: ReactNode }) {
         confirmed.current = deepMerge(DEFAULT_SETTINGS, remote);
         setRedactApplied(confirmed.current.privacy.redactSecrets);
         if (store.current === 'phone') {
-          const overrides = readLocal(PHONE_OVERRIDES_KEY);
+          const overrides = readLocal(phoneStorageKey(PHONE_OVERRIDES_KEY));
           const legacy = !overrides && readLocal(LOCAL_KEY);
           phoneOverrides.current = overrides ?? legacyPhonePreferences(legacy || undefined, confirmed.current);
           if (legacy) {
             try {
-              localStorage.setItem(PHONE_OVERRIDES_KEY, JSON.stringify(phoneOverrides.current));
+              localStorage.setItem(phoneStorageKey(PHONE_OVERRIDES_KEY), JSON.stringify(phoneOverrides.current));
               localStorage.removeItem(LOCAL_KEY);
             } catch { /* Storage may be unavailable; the in-memory overrides still apply. */ }
           }
@@ -151,7 +151,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
       const phone = store.current === 'phone';
       const next = deepMerge(phone ? phoneOverrides.current : confirmed.current, body);
       try {
-        localStorage.setItem(phone ? PHONE_OVERRIDES_KEY : LOCAL_KEY, JSON.stringify(next));
+        localStorage.setItem(phone ? phoneStorageKey(PHONE_OVERRIDES_KEY) : LOCAL_KEY, JSON.stringify(next));
         if (phone) phoneOverrides.current = next;
         confirmed.current = deepMerge(confirmed.current, body);
         pending.current = null;

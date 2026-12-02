@@ -10,6 +10,7 @@ import nacl from 'tweetnacl';
 import { sha256 } from '@noble/hashes/sha256';
 
 const STORE = 'seeagents.phone';
+const HOSTS = 'seeagents.phone.hosts';
 
 export interface PhoneCreds {
   desktop: string;
@@ -19,6 +20,7 @@ export interface PhoneCreds {
   /** `lan` (same origin) or a relay origin (`https://…`). */
   via: 'lan' | string;
   name: string;
+  desktopName?: string;
 }
 
 const enc = new TextEncoder();
@@ -80,26 +82,97 @@ export function isPhoneOrigin(): boolean {
   return true;
 }
 
-export function loadCreds(): PhoneCreds | null {
+export interface PhoneHosts {
+  active: string | null;
+  hosts: PhoneCreds[];
+}
+
+export function readHosts(storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> = localStorage): PhoneHosts {
   try {
-    const raw = localStorage.getItem(STORE);
-    const c = raw ? (JSON.parse(raw) as PhoneCreds) : null;
-    return c && c.device && c.key && c.desktop ? c : null;
+    const raw = storage.getItem(HOSTS);
+    if (raw) {
+      const parsed = JSON.parse(raw) as PhoneHosts;
+      if (Array.isArray(parsed.hosts)) return parsed;
+    }
+    const old = JSON.parse(storage.getItem(STORE) ?? 'null') as PhoneCreds | null;
+    const state = old?.device && old.key && old.desktop
+      ? { active: old.desktop, hosts: [old] }
+      : { active: null, hosts: [] };
+    storage.setItem(HOSTS, JSON.stringify(state));
+    storage.removeItem(STORE);
+    return state;
   } catch {
-    return null;
+    return { active: null, hosts: [] };
   }
 }
 
-export function forgetCreds() {
-  localStorage.removeItem(STORE);
-  void workerKey(null);
+// Pin the host for this page's lifetime. Switching in another tab must never
+// silently redirect a message from the session currently displayed here.
+let pageCreds: PhoneCreds | null | undefined;
+export function loadCreds(): PhoneCreds | null {
+  if (pageCreds !== undefined) return pageCreds;
+  if (typeof localStorage === 'undefined') return null;
+  const state = readHosts();
+  return (pageCreds = state.hosts.find((c) => c.desktop === state.active) ?? null);
 }
 
-/**
- * Give the service worker the device key (IndexedDB is the storage both can reach),
- * so it can open the sealed text of a push. `null` removes it.
- */
-export function workerKey(key: string | null): Promise<void> {
+/** A notification tap chooses an already paired computer before any app requests. */
+export function selectNotificationHost() {
+  if (!isPhoneOrigin()) return;
+  const url = new URL(location.href);
+  const desktop = url.searchParams.get('phoneHost');
+  if (!desktop) return;
+  const state = readHosts();
+  if (state.hosts.some((h) => h.desktop === desktop)) {
+    localStorage.setItem(HOSTS, JSON.stringify({ ...state, active: desktop }));
+    pageCreds = undefined;
+  } else {
+    // Never open a notice's session on a different computer.
+    url.hash = '';
+  }
+  url.searchParams.delete('phoneHost');
+  history.replaceState(null, '', url);
+}
+
+/** Scope local session/layout preferences and notice cursors to the current computer. */
+export function phoneStorageKey(base: string): string {
+  const desktop = loadCreds()?.desktop;
+  if (!desktop) return base;
+  const scoped = `${base}.${desktop}`;
+  const old = localStorage.getItem(base);
+  if (old !== null) {
+    if (localStorage.getItem(scoped) === null) localStorage.setItem(scoped, old);
+    localStorage.removeItem(base);
+  }
+  return scoped;
+}
+
+export function hostLabel(c: PhoneCreds): string {
+  return c.desktopName || c.desktop.slice(-8);
+}
+
+export function withHost(state: PhoneHosts, c: PhoneCreds): PhoneHosts {
+  return { active: c.desktop, hosts: [...state.hosts.filter((h) => h.desktop !== c.desktop), c] };
+}
+
+async function saveHosts(state: PhoneHosts) {
+  localStorage.setItem(HOSTS, JSON.stringify(state));
+  await workerHosts(state.hosts);
+}
+
+export async function switchHost(desktop: string) {
+  const state = readHosts();
+  if (state.hosts.some((c) => c.desktop === desktop)) await saveHosts({ ...state, active: desktop });
+}
+
+export async function forgetCreds() {
+  const state = readHosts();
+  const hosts = state.hosts.filter((h) => h.desktop !== loadCreds()?.desktop);
+  await saveHosts({ active: hosts.some((h) => h.desktop === state.active) ? state.active : hosts[0]?.desktop ?? null, hosts });
+}
+
+/** Give the service worker the host list, never just the currently selected key. */
+export function workerHosts(hosts: PhoneCreds[]): Promise<void> {
   return new Promise((resolve) => {
     if (typeof indexedDB === 'undefined') return resolve();
     const req = indexedDB.open('seeagents', 1);
@@ -108,9 +181,9 @@ export function workerKey(key: string | null): Promise<void> {
     req.onsuccess = () => {
       const db = req.result;
       const tx = db.transaction('kv', 'readwrite');
-      if (key) tx.objectStore('kv').put(key, 'device_key');
-      else tx.objectStore('kv').delete('device_key');
-      tx.oncomplete = tx.onerror = () => {
+      tx.objectStore('kv').put(hosts, 'phone_hosts');
+      tx.objectStore('kv').delete('device_key');
+      tx.oncomplete = tx.onerror = tx.onabort = () => {
         db.close();
         resolve();
       };
@@ -167,11 +240,10 @@ export async function pair(secret: Uint8Array, desktop: string, relay: string | 
   });
   const body = (await res.json().catch(() => ({}))) as { device_id?: string; box?: Envelope; error?: string };
   if (!res.ok || !body.device_id || !body.box) throw new Error(body.error ?? `HTTP ${res.status}`);
-  const inner = open<{ device_key: string }>(pairWrap(secret), body.box);
+  const inner = open<{ device_key: string; desktop_name?: string }>(pairWrap(secret), body.box);
   if (!inner) throw new Error('bad_pairing_answer');
-  const creds: PhoneCreds = { desktop, device: body.device_id, key: inner.device_key, via: relay ?? 'lan', name };
-  localStorage.setItem(STORE, JSON.stringify(creds));
-  void workerKey(creds.key);
+  const creds: PhoneCreds = { desktop, device: body.device_id, key: inner.device_key, via: relay ?? 'lan', name, desktopName: inner.desktop_name };
+  await saveHosts(withHost(readHosts(), creds));
   return creds;
 }
 
@@ -227,7 +299,7 @@ export async function phoneRequest(method: string, path: string, body?: unknown,
 }
 
 export interface PhoneEvent {
-  type: 'board' | 'notice';
+  type: 'board' | 'notice' | 'live';
   data: unknown;
 }
 
@@ -241,7 +313,7 @@ export function lanEventsUrl(device: string, key: Uint8Array, now = Date.now()):
 }
 
 /** Live events from the desktop (decrypted). Returns a stop function. */
-export function subscribe(onEvent: (e: PhoneEvent) => void): () => void {
+export function subscribe(onEvent: (e: PhoneEvent) => void, onOpen?: () => void): () => void {
   const creds = loadCreds();
   if (!creds || typeof EventSource === 'undefined') return () => {};
   const key = keyOf(creds);
@@ -254,6 +326,7 @@ export function subscribe(onEvent: (e: PhoneEvent) => void): () => void {
       ? lanEventsUrl(creds.device, key)
       : `${creds.via}/v1/events/${creds.desktop}?device=${encodeURIComponent(creds.device)}&token=${relayToken(key)}`;
     source = new EventSource(url);
+    source.onopen = () => onOpen?.();
     source.onmessage = (m) => {
       try {
         const env = JSON.parse(m.data) as Envelope;
@@ -290,12 +363,19 @@ export async function enablePush(): Promise<boolean> {
   if ((await Notification.requestPermission()) !== 'granted') return false;
   const reg = await navigator.serviceWorker.ready;
   const { public_key } = (await (await fetch(`${creds.via}/v1/vapid`)).json()) as { public_key: string };
-  await (await reg.pushManager.getSubscription())?.unsubscribe().catch(() => false);
-  const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64(public_key) });
-  const res = await fetch(`${creds.via}/v1/push/${creds.desktop}`, {
-    method: 'POST',
-    headers: relayHeaders(creds, keyOf(creds)),
-    body: JSON.stringify({ device: creds.device, subscription: sub.toJSON() }),
-  });
-  return res.ok;
+  const sub = (await reg.pushManager.getSubscription()) ?? await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64(public_key) });
+  const hosts = readHosts().hosts.filter((h) => h.via === creds.via);
+  const results = await Promise.all(hosts.map(async (h) => {
+    try {
+      const res = await fetch(`${h.via}/v1/push/${h.desktop}`, {
+        method: 'POST',
+        headers: relayHeaders(h, keyOf(h)),
+        body: JSON.stringify({ device: h.device, subscription: sub.toJSON() }),
+      });
+      return h.desktop === creds.desktop ? res.ok : true;
+    } catch {
+      return h.desktop !== creds.desktop;
+    }
+  }));
+  return results.every(Boolean);
 }

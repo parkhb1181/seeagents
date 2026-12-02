@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, ApiError } from '../api';
 import { useT } from '../i18n';
-import { APK_URL, enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerKey } from '../lib/phone';
+import { APK_URL, enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerHosts, readHosts, switchHost, hostLabel, phoneStorageKey } from '../lib/phone';
 import { useData } from '../state/app';
 import { answersComplete, buildAnswers, type Picks, type Typed } from '../lib/approvals';
 import type { Approval, ApprovalQuestion, Notice, PaneRef } from '../types';
@@ -44,6 +44,7 @@ export function PhoneGate({ children }: { children: ReactNode }) {
   if (!loadCreds()) return <Unpaired />;
   return (
     <>
+      <HostSwitcher />
       <PhoneBridge />
       {children}
     </>
@@ -119,6 +120,25 @@ function Unpaired() {
   );
 }
 
+export function HostSwitcher() {
+  const { t } = useT();
+  const { hosts, active } = readHosts();
+  const selected = loadCreds()?.desktop ?? active;
+  return (
+    <div className="phone-banner phone-hosts">
+      <label htmlFor="phone-host">{t('phoneApp.host')}</label>
+      <select id="phone-host" className="input" value={selected ?? ''} onChange={(e) => {
+        void switchHost(e.target.value).then(() => {
+          history.replaceState(null, '', '/');
+          location.reload();
+        });
+      }}>
+        {hosts.map((h) => <option key={h.desktop} value={h.desktop}>{hostLabel(h)}</option>)}
+      </select>
+    </div>
+  );
+}
+
 /** Live events → refresh; push and service worker on secure origins. */
 function PhoneBridge() {
   const { t } = useT();
@@ -140,26 +160,37 @@ function PhoneBridge() {
       navigator.serviceWorker.register('/sw.js').catch(() => {});
     }
     const creds = loadCreds();
-    if (creds) void workerKey(creds.key);
+    if (creds) void workerHosts(readHosts().hosts);
     // Already allowed: register again on every start, so a new pairing or a subscription
     // the push service dropped does not leave the phone silently without pushes.
     if (creds && creds.via !== 'lan' && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
       enablePush().then((ok) => !ok && setPush('off'), () => setPush('off'));
     }
     const stop = subscribe((e) => {
+      if (e.type === 'live') {
+        window.dispatchEvent(new CustomEvent('seeagents:phone-live', { detail: e.data }));
+        return;
+      }
       refresh.current();
       window.dispatchEvent(new Event(CHANGED));
-      if (e.type === 'notice') window.dispatchEvent(new Event(NOTICES));
-      if (e.type === 'notice' && document.hidden && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-        new Notification('SeeAgents', { body: t('phoneApp.noticeBody'), tag: 'seeagents' });
+      if (e.type === 'notice') {
+        window.dispatchEvent(new Event(NOTICES));
+        // Relay notifications arrive via Web Push. A LAN notification, where the
+        // browser permits it, obeys the same server-side rules instead of notifying
+        // for every notice (including those kept silent by quiet hours).
+        const wanted = (e.data as { push?: unknown[] } | null)?.push;
+        if (creds?.via === 'lan' && wanted?.length && document.hidden &&
+          typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          try { new Notification('SeeAgents', { body: t('phoneApp.noticeBody'), tag: 'seeagents' }); } catch { /* unsupported */ }
+        }
       }
-    });
+    }, () => window.dispatchEvent(new Event('seeagents:phone-live-ready')));
     return stop;
   }, [t]);
 
   // A revoked phone gets 401s: forget the pairing so the next load asks for a QR.
   useEffect(() => {
-    if (board.error && (board.error as { status?: number }).status === 401) setLost(true);
+    if (board.error && [401, 404].includes((board.error as { status?: number }).status ?? 0)) setLost(true);
   }, [board.error]);
 
   if (lost) {
@@ -170,8 +201,7 @@ function PhoneBridge() {
           type="button"
           className="link-btn"
           onClick={() => {
-            forgetCreds();
-            location.reload();
+            void forgetCreds().then(() => location.reload());
           }}
         >
           {t('phoneApp.forget')}
@@ -379,6 +409,7 @@ export function QuestionForm({
 /** Fired when a notice arrives over the encrypted channel. */
 const NOTICES = 'seeagents:notices';
 const SEEN = 'seeagents.noticesSeen';
+const seenKey = () => phoneStorageKey(SEEN);
 
 /** A restarted desktop numbers notices from zero again. */
 export async function unreadNotices(seen: number, load = api.getNotices) {
@@ -396,10 +427,10 @@ export function NoticesBar({ onOpen }: { onOpen: (ref: PaneRef) => void }) {
   useEffect(() => {
     const load = () => {
       const request = ++requestId.current;
-      const seen = Number(localStorage.getItem(SEEN) ?? '0') || 0;
+      const seen = Number(localStorage.getItem(seenKey()) ?? '0') || 0;
       unreadNotices(seen).then(({ page, reset }) => {
         if (request !== requestId.current) return;
-        if (reset) localStorage.setItem(SEEN, '0');
+        if (reset) localStorage.setItem(seenKey(), '0');
         setList(page.notices.slice(-10).reverse());
         setLast(page.last);
       }, () => {});
@@ -415,7 +446,7 @@ export function NoticesBar({ onOpen }: { onOpen: (ref: PaneRef) => void }) {
   const fmt = dateFormat(lang, { hour: '2-digit', minute: '2-digit' });
   const clear = () => {
     requestId.current++;
-    localStorage.setItem(SEEN, String(last));
+    localStorage.setItem(seenKey(), String(last));
     setList([]);
   };
   const shape = (k: string) => (k === 'failed' ? 'failed' : k === 'done' ? 'done' : 'needs');

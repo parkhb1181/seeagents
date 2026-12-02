@@ -3194,7 +3194,7 @@ async fn get_session_live(
 /// Operate on the outgoing copy. While the reply is still streaming, hold back the
 /// word being written: a secret's first characters may only become recognizable
 /// (and masked) once the rest of it has arrived.
-fn redact_live_text(snap: &mut owned::live::Snapshot) {
+pub(crate) fn redact_live_text(snap: &mut owned::live::Snapshot) {
     if let Some(user) = &mut snap.user {
         user.text = board::redact::redact_always(&user.text);
     }

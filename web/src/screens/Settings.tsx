@@ -240,6 +240,8 @@ export function Settings() {
         ]
       : []),
     { kind: 'toggle', label: t('phone.pushWhenActive'), desc: t('phone.pushWhenActiveDesc'), value: s.phoneNotify.whenActive, set: (v) => patch({ phoneNotify: { whenActive: v } }) },
+    { kind: 'toggle', label: t('phone.pushQuietHours'), value: s.phoneNotify.quietHours ?? true, set: (v) => patch({ phoneNotify: { quietHours: v } }) },
+    { kind: 'text', label: t('phone.mutedProjects'), desc: t('phone.mutedProjectsDesc'), value: (s.phoneNotify.mutedProjects ?? []).join(', '), set: (v) => patch({ phoneNotify: { mutedProjects: splitList(v) } }) },
     { kind: 'button', label: t('phone.pair'), desc: phoneError ?? t('phone.pairDesc'), action: t('phone.pairAction'), primary: true, onClick: pairPhone },
     ...(remote?.devices ?? []).map(
       (d): Row => ({

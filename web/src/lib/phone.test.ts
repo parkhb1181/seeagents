@@ -68,3 +68,41 @@ describe('LAN event stream proof', () => {
     expect(open(nacl.randomBytes(32), { n: a.searchParams.get('n')!, c: a.searchParams.get('c')! })).toBeNull();
   });
 });
+
+import { readHosts, withHost, hostLabel, type PhoneCreds } from './phone';
+
+describe('paired computer list', () => {
+  const old: PhoneCreds = { desktop: 'd_old', device: 'p_old', key: 'old-key', via: 'https://relay.example', name: 'Phone' };
+  const next = { ...old, desktop: 'd_new', device: 'p_new', key: 'new-key', desktopName: 'Office PC' };
+  it('migrates the legacy pairing once and retains it on adding another computer', () => {
+    const data = new Map([['seeagents.phone', JSON.stringify(old)]]);
+    const storage = {
+      getItem: (k: string) => data.get(k) ?? null,
+      setItem: (k: string, v: string) => void data.set(k, v),
+      removeItem: (k: string) => void data.delete(k),
+    };
+    expect(readHosts(storage)).toEqual({ active: old.desktop, hosts: [old] });
+    expect(data.has('seeagents.phone')).toBe(false);
+    const state = withHost(readHosts(storage), next);
+    expect(state).toEqual({ active: next.desktop, hosts: [old, next] });
+    expect(withHost(state, { ...next, key: 'rotated' }).hosts).toEqual([old, { ...next, key: 'rotated' }]);
+    expect(hostLabel(next)).toBe('Office PC');
+  });
+});
+
+it('does not redirect an already open tab to another host when another tab changes selection', async () => {
+  const { vi } = await import('vitest');
+  const a = { desktop: 'd_a', device: 'p_a', key: 'a', via: 'lan', name: 'Phone' };
+  const b = { ...a, desktop: 'd_b', device: 'p_b' };
+  let active = a.desktop;
+  vi.stubGlobal('localStorage', { getItem: () => JSON.stringify({ active, hosts: [a, b] }) });
+  try {
+    vi.resetModules();
+    const { loadCreds } = await import('./phone');
+    expect(loadCreds()).toEqual(a);
+    active = b.desktop;
+    expect(loadCreds()).toEqual(a);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

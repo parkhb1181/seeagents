@@ -6,6 +6,7 @@ import { ArrowUp, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Plus, Termi
 import { api, ApiError } from '../api';
 import { approvalsFor } from '../lib/approvals';
 import { QuestionForm } from './Phone';
+import { VoiceInput } from './VoiceInput';
 import { phoneMode } from '../lib/phone';
 import { imageForUpload, imageLines, PHONE_MAX_BYTES } from '../lib/attach';
 import { PortLinks } from './PortLinks';
@@ -820,6 +821,7 @@ const Composer = memo(function Composer({
             e.target.value = '';
           }}
         />
+        {!bash && <VoiceInput key={key} disabled={locked || busy} onText={(words) => setText((cur) => cur.trim() ? `${cur.trimEnd()} ${words}` : words)} />}
         {bash && <span className="bash-badge">bash</span>}
         {newNext && !bash && (
           <button type="button" className="bash-badge fork-badge" onClick={() => { setNewNext(false); setNotice(null); }}>
@@ -1003,7 +1005,7 @@ function PaneView({
   const feed = useLiveStore();
   const liveRunning = useLiveSelect(feed, selRunning);
   const wantFeed = useLinger(Boolean(session) && (Boolean(session?.managed) || pendingHere.length > 0), FEED_LINGER_MS);
-  useFollowLive(feed, paneRef.provider, paneRef.id, wantFeed && visible);
+  useFollowLive(feed, paneRef.provider, paneRef.id, wantFeed && visible && (!phoneMode() || focused));
   const phone = phoneMode();
   const hasTranscript = !phone || phoneHasTranscript(paneRef.provider);
   // The phone keeps its layout locally. Opening a past session there does not add

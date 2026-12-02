@@ -720,6 +720,11 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/schedules/{id}/enabled", post(post_schedule_enabled))
         .route("/schedules/{id}/run", post(post_schedule_run))
         .route("/models", get(get_models))
+        .route("/permission-modes", get(get_permission_modes))
+        .route(
+            "/sessions/{provider}/{id}/permission-mode",
+            get(get_session_permission).post(post_session_permission),
+        )
         .route("/commands", get(get_commands))
         .route(
             "/sessions/{provider}/{id}/subagents/{agent_id}",
@@ -1909,6 +1914,39 @@ async fn get_commands(Query(q): Query<CommandsQuery>) -> impl IntoResponse {
             .await
             .unwrap_or_default();
     Json(list)
+}
+
+/// Every permission mode each CLI offers (`sessions::perm`).
+async fn get_permission_modes() -> impl IntoResponse {
+    Json(sessions::perm::catalog())
+}
+
+/// A session's permission picks.
+async fn get_session_permission(
+    Path((provider, id)): Path<(String, String)>,
+) -> axum::response::Response {
+    let Some(provider) = parse_provider(&provider) else {
+        return error_json(StatusCode::BAD_REQUEST, "bad_provider", "Unknown provider");
+    };
+    match sessions::permission_state(provider, &id) {
+        Ok(s) => Json(s).into_response(),
+        Err(e) => error_json(StatusCode::BAD_REQUEST, "bad_request", e),
+    }
+}
+
+/// Pick a session's permission mode: the running process switches at once when the
+/// CLI can, else the next message runs with it.
+async fn post_session_permission(
+    Path((provider, id)): Path<(String, String)>,
+    Json(req): Json<sessions::SetPermissionReq>,
+) -> axum::response::Response {
+    let Some(provider) = parse_provider(&provider) else {
+        return error_json(StatusCode::BAD_REQUEST, "bad_provider", "Unknown provider");
+    };
+    match sessions::set_permission_mode(provider, &id, req).await {
+        Ok(s) => Json(s).into_response(),
+        Err(e) => error_json(StatusCode::BAD_REQUEST, "bad_request", e),
+    }
 }
 
 /// Models and efforts the composer can switch to.

@@ -25,6 +25,7 @@
 use super::registry::{self, Record, Role};
 use super::{clear_error, is_busy, key, live, set_busy, set_error, terminate};
 use crate::models::ProviderKind;
+use crate::sessions::perm;
 use crate::sessions::{enriched_path, run_tracker};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -339,6 +340,10 @@ pub(super) struct Owned {
     cwd: Option<std::path::PathBuf>,
     /// `--model` / `--effort` / fast it was started with: a different choice restarts it.
     args: Vec<String>,
+    /// Claude's permission mode as last set (`--permission-mode`, `set_permission_mode`).
+    mode: Option<String>,
+    /// Started in `bypassPermissions`: only such a process can switch back to it.
+    bypass_ok: bool,
     /// Whether a turn runs in this process.
     in_turn: Arc<Turns>,
 }
@@ -384,6 +389,8 @@ struct TurnState {
     interrupts: HashSet<String>,
     /// `cancel_async_message` request id → the message it withdraws.
     withdrawals: HashMap<String, String>,
+    /// Our `set_permission_mode` requests waiting for their answer → the mode.
+    modes: HashMap<String, String>,
     /// Messages written lately that no `result` named yet, with when they were
     /// written (see `UNCONFIRMED_FOR`).
     unconfirmed: Vec<(String, Instant)>,
@@ -405,6 +412,7 @@ impl TurnState {
             cancel_queued: false,
             interrupts: HashSet::new(),
             withdrawals: HashMap::new(),
+            modes: HashMap::new(),
             unconfirmed: Vec::new(),
             settled: 0,
             output_at: Instant::now(),
@@ -658,21 +666,43 @@ pub async fn send(
     let mut failed_write = false;
     let mut owned = loop {
         let mut owned = OWNED.lock().await;
-        let Some(run) = owned.get(&k).filter(|_| !fork) else {
+        let Some(run) = owned.get_mut(&k).filter(|_| !fork) else {
             break owned;
         };
         // A different model or effort needs a new process; a turn in flight keeps
         // the old one (the message then runs with the settings it already has).
         let busy = run.in_turn.busy() || is_busy(provider, id);
+        let switch = mode_switch(cli, run, &args);
         // Folders found later (`--add-dir`) never restart a running process.
-        if !same_choice(&run.args, &args) && !busy {
+        if (!same_choice(&run.args, &args) || switch == Switch::Restart) && !busy {
             if let Some(old) = owned.remove(&k) {
                 terminate(old.pid).await;
             }
             break owned;
         }
+        // Claude switches its permission mode in place, before the message.
+        let mode_line = match switch {
+            Switch::Live(m) => {
+                let (req, line) = mode_line(&m);
+                run.in_turn.with(|t| t.modes.insert(req, m.clone()));
+                run.mode = Some(m);
+                Some(line)
+            }
+            _ => None,
+        };
         let (stdin, in_turn, pid) = (run.stdin.clone(), run.in_turn.clone(), run.pid);
         drop(owned);
+        if let Some(line) = mode_line
+            && let Err(e) = write_held(&stdin, &line, WRITE_TIMEOUT).await
+        {
+            tracing::warn!(key = %k, "owned session stdin failed ({e}); restarting it");
+            let_go(&k, pid).await;
+            if failed_write {
+                return Err(format!("could not reach the session: {e}"));
+            }
+            failed_write = true;
+            continue;
+        }
         let uuid = new_uuid();
         // Counted (and shown) before it is written: its `result` and `idle` can come
         // back at once and must not be undone by this side afterwards.
@@ -722,15 +752,106 @@ pub async fn send(
     Ok(Sent { session_id: target })
 }
 
-/// Same model, effort and fast flags; `--add-dir` folders do not count.
+/// Same model, effort and fast flags; `--add-dir` folders do not count, nor Claude's
+/// permission mode (switched in place, see `mode_switch`).
 fn same_choice(a: &[String], b: &[String]) -> bool {
     let core = |v: &[String]| {
         v.iter()
-            .filter(|x| !x.starts_with("--add-dir="))
+            .filter(|x| !x.starts_with("--add-dir=") && !x.starts_with(perm::CLAUDE_MODE_ARG))
             .cloned()
             .collect::<Vec<_>>()
     };
     core(a) == core(b)
+}
+
+/// What a new Claude permission mode needs from a running process.
+#[derive(Debug, PartialEq)]
+enum Switch {
+    None,
+    /// `set_permission_mode` now.
+    Live(String),
+    /// Claude refuses `bypassPermissions` to a process not started in it.
+    Restart,
+}
+
+fn switch_for(want: Option<&str>, current: Option<&str>, bypass_ok: bool) -> Switch {
+    match want {
+        Some(m) if Some(m) != current => {
+            if m == perm::CLAUDE_BYPASS && !bypass_ok {
+                Switch::Restart
+            } else {
+                Switch::Live(m.to_owned())
+            }
+        }
+        _ => Switch::None,
+    }
+}
+
+fn mode_switch(cli: Cli, run: &Owned, args: &[String]) -> Switch {
+    if cli != Cli::Claude {
+        return Switch::None;
+    }
+    switch_for(
+        perm::claude_mode_in(args),
+        run.mode.as_deref(),
+        run.bypass_ok,
+    )
+}
+
+/// `set_permission_mode` for a running Claude process.
+/// Follows Orca (stablyai/orca, MIT): src/main/claude/relay/claude-kept-agent-query.ts
+fn mode_line(mode: &str) -> (String, String) {
+    control_line(json!({
+        "subtype": "set_permission_mode",
+        "mode": perm::claude_control_mode(mode),
+    }))
+}
+
+/// Switch a running Claude session's permission mode now. `false` when no process
+/// holds it or it must restart for the mode (the next message does that).
+pub async fn set_claude_mode(id: &str, mode: &str) -> bool {
+    let k = key(ProviderKind::Claude, id);
+    let (stdin, pid, line) = {
+        let mut owned = OWNED.lock().await;
+        let Some(run) = owned.get_mut(&k) else {
+            return false;
+        };
+        match switch_for(Some(mode), run.mode.as_deref(), run.bypass_ok) {
+            Switch::None => return true,
+            Switch::Restart => return false,
+            Switch::Live(m) => {
+                let (req, line) = mode_line(&m);
+                run.in_turn.with(|t| t.modes.insert(req, m.clone()));
+                run.mode = Some(m);
+                (run.stdin.clone(), run.pid, line)
+            }
+        }
+    };
+    if write_held(&stdin, &line, WRITE_TIMEOUT).await.is_err() {
+        // The next message starts a new process, in the mode picked.
+        let_go(&k, pid).await;
+        return false;
+    }
+    true
+}
+
+/// Claude refused a mode we set: the process keeps the one it had, and the next
+/// message asks again.
+async fn mode_refused(id: &str, pid: u32, mode: &str, error: &str) {
+    if let Some(run) = OWNED
+        .lock()
+        .await
+        .get_mut(&key(ProviderKind::Claude, id))
+        .filter(|r| r.pid == pid)
+        && run.mode.as_deref() == Some(mode)
+    {
+        run.mode = None;
+    }
+    set_error(
+        ProviderKind::Claude,
+        id,
+        &format!("Claude did not switch to permission mode {mode}: {error}"),
+    );
 }
 
 /// Start a new Antigravity conversation held by SeeAgents. Returns once the first
@@ -894,11 +1015,16 @@ async fn spawn(
         .map_err(|e| format!("could not reach {name}: {e}"))?;
 
     let in_turn = Arc::new(Turns::started(first));
+    let mode = (cli == Cli::Claude)
+        .then(|| perm::claude_mode_in(&args).map(str::to_owned))
+        .flatten();
     let run = Owned {
         stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
         pid,
         token: token.clone(),
         cwd: cwd.map(Path::to_path_buf),
+        bypass_ok: mode.as_deref() == Some(perm::CLAUDE_BYPASS),
+        mode,
         args,
         in_turn: in_turn.clone(),
     };
@@ -1190,6 +1316,14 @@ impl Reader {
             let request_id = r.get("request_id").and_then(Value::as_str).unwrap_or("");
             let ok = r.get("subtype").and_then(Value::as_str) == Some("success");
             let body = r.get("response").cloned().unwrap_or(Value::Null);
+            if let Some(mode) = self.in_turn.with(|t| t.modes.remove(request_id)) {
+                if !ok {
+                    let error = r.get("error").and_then(Value::as_str).unwrap_or("refused");
+                    tracing::warn!(session = %id, mode, error, "Claude refused a permission mode");
+                    mode_refused(id, self.pid, &mode, error).await;
+                }
+                return true;
+            }
             let lines = self.in_turn.with(|t| t.answer(request_id, ok, &body));
             for line in lines {
                 write_to(key(provider, id), self.pid, line).await;
@@ -1924,6 +2058,57 @@ mod tests {
         let updated = &answered["response"]["response"]["updatedInput"];
         assert_eq!(updated["answers"]["Color?"], "Blue");
         assert_eq!(updated["questions"], q["questions"]);
+    }
+
+    #[test]
+    fn permission_modes_switch_in_place_or_restart() {
+        let a = |m: &str| {
+            vec![
+                "--model".to_owned(),
+                "opus".to_owned(),
+                format!("--permission-mode={m}"),
+            ]
+        };
+        // The mode never counts as a new model choice.
+        assert!(same_choice(&a("plan"), &a("acceptEdits")));
+        assert!(!same_choice(
+            &a("plan"),
+            &["--model".to_owned(), "haiku".to_owned()]
+        ));
+        assert_eq!(switch_for(None, Some("plan"), false), Switch::None);
+        assert_eq!(switch_for(Some("plan"), Some("plan"), false), Switch::None);
+        assert_eq!(
+            switch_for(Some("acceptEdits"), None, false),
+            Switch::Live("acceptEdits".into())
+        );
+        // Bypass only in a process that started in it.
+        assert_eq!(
+            switch_for(Some("bypassPermissions"), Some("plan"), false),
+            Switch::Restart
+        );
+        assert_eq!(
+            switch_for(Some("bypassPermissions"), Some("plan"), true),
+            Switch::Live("bypassPermissions".into())
+        );
+        let (id, line) = mode_line("manual");
+        let v: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(v["type"], "control_request");
+        assert_eq!(v["request_id"], id);
+        assert_eq!(
+            v["request"],
+            json!({ "subtype": "set_permission_mode", "mode": "default" })
+        );
+        let (_, line) = mode_line("dontAsk");
+        assert!(line.contains(r#""mode":"dontAsk""#));
+    }
+
+    #[test]
+    fn a_refused_mode_is_not_taken_for_a_turn_receipt() {
+        let mut t = TurnState::new("u1".into());
+        t.modes.insert("m1".into(), "auto".into());
+        // Our own bookkeeping keeps them apart from interrupt receipts.
+        assert!(t.answer("m1", false, &json!({})).is_empty());
+        assert_eq!(t.modes.remove("m1").as_deref(), Some("auto"));
     }
 
     #[test]

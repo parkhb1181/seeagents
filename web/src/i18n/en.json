@@ -787,5 +787,78 @@
     "setMinutes": "Idle minutes before summarising",
     "setTokens": "Smallest context to summarise (tokens, at least 100000)",
     "notCompacted": "Can’t summarise right now. Try again once the current turn ends."
+  },
+  "perm": {
+    "title": "Permissions",
+    "fromConfig": "from config",
+    "fromConfigHint": "Codex's config.toml decides until you pick one",
+    "appliedNow": "Switched now",
+    "appliedNext": "Applies from the next message",
+    "failed": "Could not change the permission mode: {msg}",
+    "dangerPrefix": "Dangerous:",
+    "axis": {
+      "claude": {
+        "mode": "Mode"
+      },
+      "codex": {
+        "approval": "Approval",
+        "sandbox": "Sandbox"
+      },
+      "antigravity": {
+        "mode": "Mode"
+      }
+    },
+    "opt": {
+      "claude": {
+        "manual": "Ask",
+        "acceptEdits": "Accept edits",
+        "plan": "Plan",
+        "auto": "Auto",
+        "dontAsk": "Don't ask",
+        "bypassPermissions": "Bypass"
+      },
+      "codex": {
+        "untrusted": "Untrusted",
+        "on-request": "On request",
+        "auto-review": "Auto review",
+        "never": "Never ask",
+        "read-only": "Read only",
+        "workspace-write": "Workspace",
+        "danger-full-access": "Full access"
+      },
+      "antigravity": {
+        "default": "Ask",
+        "accept-edits": "Accept edits",
+        "plan": "Plan",
+        "auto": "Auto",
+        "bypass": "Skip permissions"
+      }
+    },
+    "desc": {
+      "claude": {
+        "manual": "Asks before edits and commands",
+        "acceptEdits": "Edits files without asking; asks before other commands",
+        "plan": "Reads and plans only; changes nothing",
+        "auto": "A classifier approves safe actions and asks about the rest",
+        "dontAsk": "Never asks: anything that needs approval is denied",
+        "bypassPermissions": "Runs every tool without asking. Use only in a sandbox"
+      },
+      "codex": {
+        "untrusted": "Asks before any command not known to be safe",
+        "on-request": "The model asks when it needs to",
+        "auto-review": "A reviewer agent answers the approval requests",
+        "never": "Never asks; failures go back to the model",
+        "read-only": "Commands can read files but not change them",
+        "workspace-write": "Commands can change files in the project folder",
+        "danger-full-access": "No sandbox: commands can change anything and use the network"
+      },
+      "antigravity": {
+        "default": "Asks before edits and commands",
+        "accept-edits": "Edits files without asking",
+        "plan": "Plans first; changes nothing until the plan is handed off",
+        "auto": "Edits in the workspace and runs commands in the terminal sandbox",
+        "bypass": "Approves every tool request (--dangerously-skip-permissions)"
+      }
+    }
   }
 }

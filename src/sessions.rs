@@ -1,6 +1,8 @@
 use crate::models::ProviderKind;
 
+pub(crate) mod agy_models;
 pub(crate) mod owned;
+pub(crate) mod perm;
 pub(crate) mod workdirs;
 use chrono::{DateTime, Utc};
 pub(crate) use owned::owns as owns_session;
@@ -140,12 +142,21 @@ fn model_args(
                 out.extend(["-c".to_owned(), format!("service_tier=\"{tier}\"")]);
             }
         }
-        // `agy` has no fast mode.
+        // `agy` has no fast mode. A model picked with a level is the listed slug
+        // (`gemini-4-neon` + `high` → `gemini-4-neon-high`).
         ProviderKind::Antigravity => {
+            let (model, joined) = match model {
+                Some(m) => {
+                    let (slug, joined) =
+                        agy_models::slug(&m, effort.as_deref(), &agy_models::known());
+                    (Some(slug), joined)
+                }
+                None => (None, false),
+            };
             if let Some(m) = model {
                 out.extend(["--model".to_owned(), m]);
             }
-            if let Some(e) = effort {
+            if let Some(e) = effort.filter(|_| !joined) {
                 out.extend(["--effort".to_owned(), e]);
             }
         }
@@ -153,25 +164,116 @@ fn model_args(
     out
 }
 
-/// Model, effort and service tier of a Codex app-server turn, checked like `model_args`.
+/// Model, effort and service tier of a Codex app-server turn, checked like `model_args`,
+/// with the session's permission picks (already `perm::clean`).
 fn codex_choice(
     model: &Option<String>,
     effort: &Option<String>,
     fast: &Option<String>,
+    picks: &perm::Picks,
 ) -> owned::codex::Choice {
+    let policy = perm::codex_policy(picks);
     owned::codex::Choice {
         model: clean_choice(model.as_deref()),
         effort: clean_choice(effort.as_deref()),
         service_tier: clean_choice(fast.as_deref()),
+        approval: policy.approval,
+        reviewer: policy.reviewer,
+        sandbox: policy.sandbox,
     }
 }
 
-/// Model and thinking level of an Antigravity ACP conversation, checked like `model_args`.
-fn acp_choice(model: &Option<String>, effort: &Option<String>) -> owned::acp::Choice {
+/// Model and thinking level of an Antigravity ACP conversation, checked like
+/// `model_args`, with the session's permission mode.
+fn acp_choice(
+    model: &Option<String>,
+    effort: &Option<String>,
+    picks: &perm::Picks,
+) -> owned::acp::Choice {
+    let (mode, skip_permissions) = perm::agy_mode(picks);
+    let effort = clean_choice(effort.as_deref());
+    // A model picked with a level is the listed slug; the level then is not set apart.
+    let (model, joined) = match clean_choice(model.as_deref()) {
+        Some(m) => {
+            let (slug, joined) = agy_models::slug(&m, effort.as_deref(), &agy_models::known());
+            (Some(slug), joined)
+        }
+        None => (None, false),
+    };
     owned::acp::Choice {
-        model: clean_choice(model.as_deref()),
-        effort: clean_choice(effort.as_deref()),
+        model,
+        effort: effort.filter(|_| !joined),
+        mode,
+        skip_permissions,
     }
+}
+
+/// The permission picks a message to `session_id` (resumed as `resume_id`) runs with.
+fn session_picks(provider: ProviderKind, session_id: &str, resume_id: &str) -> perm::Picks {
+    let p = perm::get(provider, session_id);
+    if p.is_empty() {
+        perm::get(provider, resume_id)
+    } else {
+        p
+    }
+}
+
+/// A session's permission picks (`GET`/`POST /api/sessions/{provider}/{id}/permission-mode`).
+#[derive(Debug, Serialize)]
+pub struct PermissionState {
+    pub picks: perm::Picks,
+    /// After a change: `now` (the running process switched) or `next_turn` (the next
+    /// message runs with it, restarting the process when the mode needs that).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applies: Option<&'static str>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetPermissionReq {
+    pub picks: perm::Picks,
+}
+
+pub fn permission_state(provider: ProviderKind, id: &str) -> Result<PermissionState, String> {
+    if !is_session_id(id) {
+        return Err("Invalid session id".into());
+    }
+    Ok(PermissionState {
+        picks: perm::get(provider, id),
+        applies: None,
+    })
+}
+
+/// Pick permission modes for a session, switching its running process at once when
+/// the CLI can (Claude `set_permission_mode`, Antigravity ACP `mode`). Codex takes
+/// them with its next turn.
+pub async fn set_permission_mode(
+    provider: ProviderKind,
+    id: &str,
+    req: SetPermissionReq,
+) -> Result<PermissionState, String> {
+    if !is_session_id(id) {
+        return Err("Invalid session id".into());
+    }
+    let new = perm::clean(provider, &req.picks)?;
+    if new.is_empty() {
+        return Err("No permission mode given".into());
+    }
+    let all = perm::set(provider, id, new);
+    let now = match provider {
+        ProviderKind::Claude => match perm::claude_mode(&all) {
+            Some(m) => owned::stream::set_claude_mode(id, m).await,
+            None => false,
+        },
+        ProviderKind::Antigravity => {
+            let (mode, skip) = perm::agy_mode(&all);
+            owned::acp::set_permission(id, mode, skip).await
+        }
+        ProviderKind::Codex => false,
+    };
+    Ok(PermissionState {
+        picks: all,
+        applies: Some(if now { "now" } else { "next_turn" }),
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -214,6 +316,9 @@ pub struct StartNewSessionReq {
     /// Start in a new git worktree on this new branch (next to the repository).
     #[serde(default)]
     pub worktree: Option<String>,
+    /// Permission modes to start with (`perm`); none: as the CLI runs without one.
+    #[serde(default)]
+    pub permission: Option<perm::Picks>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2193,6 +2298,7 @@ pub async fn send_prompt_to_session(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&req.session_id);
+    let picks = session_picks(req.provider, &req.session_id, resume_id);
     if let Some(bin) = find_cli_binary(cli_name(req.provider)) {
         let cwd = resume_directory(req.provider, resume_id, req.cwd.as_deref()).await?;
         let cwd = cwd.as_deref();
@@ -2206,7 +2312,7 @@ pub async fn send_prompt_to_session(
                 cwd,
                 resume_id,
                 &prompt,
-                &acp_choice(&req.model, &req.effort),
+                &acp_choice(&req.model, &req.effort, &picks),
             )
             .await
             {
@@ -2238,6 +2344,7 @@ pub async fn send_prompt_to_session(
                 req.effort.as_deref(),
                 fast,
             );
+            args.extend(perm::cli_args(req.provider, &picks));
             // The projects a scratch-workspace session really worked in, connected
             // again so the resumed or forked session does not ask for them.
             let mut extra: Vec<PathBuf> = Vec::new();
@@ -2256,6 +2363,9 @@ pub async fn send_prompt_to_session(
             let sent =
                 owned::stream::send(cli, &bin, cwd, resume_id, &prompt, args, req.fork).await?;
             let forked = sent.session_id != resume_id;
+            if forked {
+                perm::set(req.provider, &sent.session_id, picks.clone());
+            }
             // A fork's log may hold no folder (only what follows a summary): keep them.
             workdirs::remember(&sent.session_id, &extra);
             return Ok(SendSessionPromptResp {
@@ -2275,7 +2385,7 @@ pub async fn send_prompt_to_session(
                 cwd,
                 resume_id,
                 &prompt,
-                &codex_choice(&req.model, &req.effort, &req.fast),
+                &codex_choice(&req.model, &req.effort, &req.fast, &picks),
                 req.fork,
             )
             .await
@@ -2284,6 +2394,9 @@ pub async fn send_prompt_to_session(
                     return Err("Codex did not return a new thread for the fork".into());
                 }
                 Ok(thread) => {
+                    if thread != resume_id {
+                        perm::set(req.provider, &thread, picks.clone());
+                    }
                     return Ok(SendSessionPromptResp {
                         ok: true,
                         mode: "owned".into(),
@@ -2304,19 +2417,14 @@ pub async fn send_prompt_to_session(
                 Err(e) => return Err(e),
             }
         }
-        return legacy_codex_resume(
-            &bin,
-            cwd,
-            resume_id,
-            &prompt,
-            model_args(
-                req.provider,
-                req.model.as_deref(),
-                req.effort.as_deref(),
-                req.fast.as_deref(),
-            ),
-        )
-        .await;
+        let mut args = model_args(
+            req.provider,
+            req.model.as_deref(),
+            req.effort.as_deref(),
+            req.fast.as_deref(),
+        );
+        args.extend(perm::cli_args(req.provider, &picks));
+        return legacy_codex_resume(&bin, cwd, resume_id, &prompt, args).await;
     }
     if req.fork {
         return Err("Forking a session requires a CLI that supports it.".into());
@@ -2408,6 +2516,9 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
     if prompt.is_empty() {
         return Err("Prompt is empty".into());
     }
+    if let Some(p) = &req.permission {
+        perm::clean(req.provider, p)?;
+    }
 
     let mut dir = session_directory(req.cwd.as_deref())?;
     let bin_name = cli_name(req.provider);
@@ -2437,12 +2548,14 @@ async fn start_session_in(
 ) -> Result<StartNewSessionResp, String> {
     let dir_str = dir.display().to_string();
     let provider = req.provider;
+    let picks = req.permission.clone().unwrap_or_default();
+    let perm_args = perm::cli_args(provider, &picks);
     // A session SeeAgents holds (see `owned`), started before answering so a failure
     // reaches the user and the new id lets the page open it at once. The one-shot
     // CLI run below only when that way is not available at all.
     let new_id: Option<String> = match provider {
         ProviderKind::Codex => {
-            let choice = codex_choice(&req.model, &req.effort, &req.fast);
+            let choice = codex_choice(&req.model, &req.effort, &req.fast, &picks);
             match owned::codex::start(bin, &dir, prompt, &choice).await {
                 Ok(id) => Some(id),
                 Err(e) if owned::codex::unavailable(&e) => None,
@@ -2450,12 +2563,14 @@ async fn start_session_in(
             }
         }
         ProviderKind::Antigravity => {
-            match owned::acp::start(bin, &dir, prompt, &acp_choice(&req.model, &req.effort)).await {
+            let choice = acp_choice(&req.model, &req.effort, &picks);
+            match owned::acp::start(bin, &dir, prompt, &choice).await {
                 Ok(id) => Some(id),
                 Err(e) if owned::acp::unavailable(&e) => {
                     tracing::warn!(error = %e, "agy acp unavailable; using stream-json");
-                    let args =
+                    let mut args =
                         model_args(provider, req.model.as_deref(), req.effort.as_deref(), None);
+                    args.extend(perm_args);
                     owned::stream::start(owned::stream::Cli::Agy, bin, &dir, prompt, args).await?;
                     // Named by agy once it answers: the board shows it then.
                     return Ok(StartNewSessionResp {
@@ -2471,16 +2586,22 @@ async fn start_session_in(
         }
         ProviderKind::Claude => {
             let id = uuid::Uuid::new_v4().to_string();
-            let args = model_args(
+            let mut args = model_args(
                 provider,
                 req.model.as_deref(),
                 req.effort.as_deref(),
                 req.fast.as_deref(),
             );
+            args.extend(perm_args.iter().cloned());
             owned::stream::start_claude(bin, &dir, &id, prompt, args).await?;
             Some(id)
         }
     };
+    if let Some(id) = &new_id
+        && !picks.is_empty()
+    {
+        perm::set(provider, id, picks.clone());
+    }
     if new_id.is_some() {
         return Ok(StartNewSessionResp {
             ok: true,
@@ -2500,6 +2621,7 @@ async fn start_session_in(
             req.effort.as_deref(),
             req.fast.as_deref(),
         ))
+        .args(&perm_args)
         .args(["--", prompt]);
     let monitor = tokio::spawn(monitor_new_codex(spawn_legacy(&mut cmd)?, dir.clone()));
     early_result(monitor).await?;
@@ -2589,6 +2711,8 @@ pub struct ProviderModels {
 pub struct ModelsResp {
     pub claude: ProviderModels,
     pub codex: ProviderModels,
+    /// From `agy models` (`agy_models`): a model's levels are its efforts.
+    pub antigravity: ProviderModels,
 }
 
 /// `GET /api/models`: what the model and effort pickers offer. Claude takes
@@ -2699,12 +2823,47 @@ pub fn available_models() -> ModelsResp {
         default_model: toml_value("model"),
         default_effort: toml_value("model_reasoning_effort"),
     };
-    ModelsResp { claude, codex }
+    let agy = find_cli_binary(cli_name(ProviderKind::Antigravity));
+    ModelsResp {
+        claude,
+        codex,
+        antigravity: agy_models::provider_models(agy.as_deref()),
+    }
 }
 
 #[cfg(test)]
 mod model_arg_tests {
     use super::*;
+
+    #[test]
+    fn antigravity_gets_the_listed_slug() {
+        // Nothing listed yet in tests: a model and level join into the slug.
+        assert_eq!(
+            model_args(
+                ProviderKind::Antigravity,
+                Some("gemini-4-neon"),
+                Some("high"),
+                None
+            ),
+            ["--model", "gemini-4-neon-high"]
+        );
+        assert_eq!(
+            model_args(
+                ProviderKind::Antigravity,
+                Some("gemini-4-neon-low"),
+                None,
+                None
+            ),
+            ["--model", "gemini-4-neon-low"]
+        );
+        let c = acp_choice(
+            &Some("gemini-4-neon".into()),
+            &Some("xhigh".into()),
+            &perm::Picks::new(),
+        );
+        assert_eq!(c.model.as_deref(), Some("gemini-4-neon-xhigh"));
+        assert_eq!(c.effort, None);
+    }
 
     #[test]
     fn model_effort_and_fast_become_safe_cli_args() {

@@ -11,6 +11,20 @@ function fastName(t: TFn, tier: FastTier | undefined): string {
   return t('composer.fast');
 }
 
+/**
+ * A slug that names a model and its level (Antigravity's `gemini-4-neon-high`) as the
+ * picker shows it: the listed model and the effort. Null when the list has no such model.
+ */
+export function fromSlug(list: ProviderModels, slug: string | null | undefined): { model: string; effort: string } | null {
+  if (!slug) return null;
+  for (const m of list.models) {
+    if (m.id === slug) return { model: m.id, effort: '' };
+    const level = slug.startsWith(`${m.id}-`) ? slug.slice(m.id.length + 1) : '';
+    if (level && m.efforts.includes(level)) return { model: m.id, effort: level };
+  }
+  return null;
+}
+
 /** A reasoning effort by its localized name; one this app does not know keeps the provider's name. */
 export function effortLabel(t: TFn, effort: string): string {
   const key = `composer.effortLevels.${effort}` as TKey;

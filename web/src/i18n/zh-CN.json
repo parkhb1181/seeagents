@@ -787,5 +787,78 @@
     "setMinutes": "空闲多少分钟后压缩",
     "setTokens": "压缩的最小上下文(词元，至少 100000)",
     "notCompacted": "现在无法摘要。请在当前一轮结束后重试。"
+  },
+  "perm": {
+    "title": "权限",
+    "fromConfig": "沿用配置",
+    "fromConfigHint": "在你选择之前，沿用 Codex 的 config.toml 设置",
+    "appliedNow": "已立即切换",
+    "appliedNext": "从下一条消息起生效",
+    "failed": "无法更改权限模式：{msg}",
+    "dangerPrefix": "危险：",
+    "axis": {
+      "claude": {
+        "mode": "模式"
+      },
+      "codex": {
+        "approval": "审批",
+        "sandbox": "沙箱"
+      },
+      "antigravity": {
+        "mode": "模式"
+      }
+    },
+    "opt": {
+      "claude": {
+        "manual": "询问",
+        "acceptEdits": "允许编辑",
+        "plan": "计划",
+        "auto": "自动",
+        "dontAsk": "不询问",
+        "bypassPermissions": "全部允许"
+      },
+      "codex": {
+        "untrusted": "不信任",
+        "on-request": "按需询问",
+        "auto-review": "自动审核",
+        "never": "从不询问",
+        "read-only": "只读",
+        "workspace-write": "工作区",
+        "danger-full-access": "完全访问"
+      },
+      "antigravity": {
+        "default": "询问",
+        "accept-edits": "允许编辑",
+        "plan": "计划",
+        "auto": "自动",
+        "bypass": "跳过权限"
+      }
+    },
+    "desc": {
+      "claude": {
+        "manual": "编辑和执行命令前先询问",
+        "acceptEdits": "编辑文件不询问，其他命令仍询问",
+        "plan": "只读取和计划，不做任何更改",
+        "auto": "由分类器批准安全操作，其余仍询问",
+        "dontAsk": "从不询问：需要批准的操作会被拒绝",
+        "bypassPermissions": "不询问就运行所有工具。只在沙箱中使用"
+      },
+      "codex": {
+        "untrusted": "凡是未知是否安全的命令都先询问",
+        "on-request": "由模型在需要时询问",
+        "auto-review": "由审核代理回答审批请求",
+        "never": "从不询问；失败会返回给模型",
+        "read-only": "命令只能读取文件，不能更改",
+        "workspace-write": "命令可以更改项目文件夹中的文件",
+        "danger-full-access": "无沙箱：命令可以更改任何内容并使用网络"
+      },
+      "antigravity": {
+        "default": "编辑和执行命令前先询问",
+        "accept-edits": "编辑文件不询问",
+        "plan": "先做计划；交出计划前不做任何更改",
+        "auto": "在工作区内编辑，并在终端沙箱中运行命令",
+        "bypass": "批准所有工具请求 (--dangerously-skip-permissions)"
+      }
+    }
   }
 }

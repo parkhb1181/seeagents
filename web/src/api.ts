@@ -3,6 +3,9 @@ import type {
   UsageRow,
   GitStatus,
   ReviewResp,
+  ReviewArea,
+  GitAction,
+  PrComment,
   Listening,
   NoticesPage,
   Artifact,
@@ -206,13 +209,18 @@ export const api = {
   getGit: (provider: string, id: string) => request<GitStatus>(`/api/sessions/${enc(provider)}/${enc(id)}/git`),
   failedLog: (provider: string, id: string, run: string) =>
     request<{ log: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/failed-log?run=${enc(run)}`),
-  gitCommit: (provider: string, id: string, message: string) =>
-    post<{ commit: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/commit`, { message }),
+  gitCommit: (provider: string, id: string, message: string, stagedOnly = false) =>
+    post<{ commit: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/commit`, { message, staged_only: stagedOnly }),
+  gitFiles: (provider: string, id: string, action: GitAction, paths: string[]) =>
+    post<{ backups: string[] }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/files`, { action, paths }),
+  gitHunk: (provider: string, id: string, action: GitAction, path: string, hunk: string) =>
+    post<{ backups: string[] }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/hunk`, { action, path, hunk }),
+  prComments: (provider: string, id: string) => request<PrComment[]>(`/api/sessions/${enc(provider)}/${enc(id)}/git/pr-comments`),
   gitPush: (provider: string, id: string) => post<{ ok: boolean }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/push`),
   gitPr: (provider: string, id: string, title: string, body: string) =>
     post<{ url: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/pr`, { title, body }),
-  getReview: (provider: string, id: string) =>
-    request<ReviewResp>(`/api/sessions/${enc(provider)}/${enc(id)}/diff`),
+  getReview: (provider: string, id: string, area: ReviewArea = 'all') =>
+    request<ReviewResp>(`/api/sessions/${enc(provider)}/${enc(id)}/diff${area === 'all' ? '' : `?area=${area}`}`),
   getUsage: (days: number) => request<UsageRow[]>(`/api/usage?days=${days}`),
   getPorts: () => request<Listening[]>('/api/ports'),
   attachImage: (data: string) => post<{ path: string }>('/api/attachments', { data }),

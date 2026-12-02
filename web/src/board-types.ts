@@ -339,6 +339,31 @@ export interface ReviewResp {
   repo: boolean;
   diff: string;
   truncated: boolean;
+  /** Changed paths and where each change is (index / work tree). */
+  files?: GitFileState[];
+}
+
+/** One changed path (`git status` letters; `' '` when that side has nothing). */
+export interface GitFileState {
+  path: string;
+  staged: string;
+  unstaged: string;
+  untracked: boolean;
+}
+
+export type ReviewArea = 'all' | 'unstaged' | 'staged';
+export type GitAction = 'stage' | 'unstage' | 'discard';
+
+/** `GET /api/sessions/{provider}/{id}/git/pr-comments` */
+export interface PrComment {
+  kind: 'review' | 'inline' | 'comment' | string;
+  author: string;
+  body: string;
+  path: string | null;
+  line: number | null;
+  url: string;
+  at: string;
+  state: string | null;
 }
 
 /** `GET /api/usage?days=`: tokens per day, model and project from local logs. */

@@ -25,6 +25,7 @@ pub mod cli;
 pub mod delegate;
 pub mod desktop;
 mod focus;
+mod git_ops;
 pub mod i18n;
 mod library;
 pub mod logging;

@@ -1,5 +1,7 @@
 // In-browser stand-in for the backend, used only in mock mode (loaded lazily, never in a normal build path).
 import { ApiError } from '../api';
+import { mockGit } from './git';
+import type { ReviewArea } from '../types';
 import { deepMerge } from '../lib/poll';
 import type { LiveSnapshot } from '../lib/live';
 import type { ChatEvent, DeepPartial, OAuthSessionView, PairingOffer, ProviderKind, PublicAccount, RemoteStatus, Settings } from '../types';
@@ -73,16 +75,18 @@ export async function mockLive(provider: string, id: string, onSnap: (s: LiveSna
     if (!turn || turn.at === seen) continue;
     seen = turn.at;
     const user = { text: turn.prompt, at: turn.at };
+    const tag = turn.prompt.match(/seeagents-draft-[a-z0-9-]+/)?.[0];
+    const reply = tag ? '```' + tag + '\nImprove review workflow\n\nAdd staging controls and diff comparison.\n```' : REPLY;
     setTimeout(() => appendExtra(key, 'user', turn.prompt), 900);
     await delay(700);
     let i = 0;
-    while (i < REPLY.length && !signal.aborted) {
-      i = Math.min(REPLY.length, i + 4 + Math.floor(Math.random() * 40));
-      snap({ running: true, user, text: REPLY.slice(0, i), segment: 1 });
+    while (i < reply.length && !signal.aborted) {
+      i = Math.min(reply.length, i + 4 + Math.floor(Math.random() * 40));
+      snap({ running: true, user, text: reply.slice(0, i), segment: 1 });
       await delay(80 + Math.random() * 260);
     }
-    snap({ running: false, user, text: REPLY, done: true, segment: 1 });
-    setTimeout(() => appendExtra(key, 'assistant', REPLY), 1200);
+    snap({ running: false, user, text: reply, done: true, segment: 1 });
+    setTimeout(() => appendExtra(key, 'assistant', reply), 1200);
   }
 }
 const notFound = () => new ApiError(404, 'not found');
@@ -290,6 +294,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
     if (seg[1] === 'new') return { ok: true, provider: data.provider, cwd: data.cwd ?? '/demo/projects', hint: null };
     const m = findSession(seg[1], seg[2]);
     if (!m) throw notFound();
+    if (seg[3] === 'diff' || seg[3] === 'git') return mockGit(`${seg[1]}:${seg[2]}`, seg[4] || seg[3], (q.get('area') ?? 'all') as ReviewArea, data, m.session.cwd ?? '/demo/projects');
     if (seg[3] === 'subagents') {
       const events = subagentEvents(m, seg[4]);
       if (!events) throw notFound();

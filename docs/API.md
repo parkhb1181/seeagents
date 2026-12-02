@@ -416,10 +416,13 @@ These routes resolve the working directory from the session on the board.
 
 | Route | Request | Result |
 |---|---|---|
-| `GET /api/sessions/{provider}/{id}/diff` | — | `{ cwd, repo, diff, truncated }`. Unified diff against HEAD plus eligible untracked files. |
+| `GET /api/sessions/{provider}/{id}/diff` | Optional query `area`: `all` (default), `unstaged`, `staged` | `{ cwd, repo, diff, truncated, files }`. Diff against HEAD, work tree against index, or index against HEAD; untracked files included except in staged view. Each file state has root-relative `path`, `staged` and `unstaged` status letters, and `untracked`. |
 | `GET /api/sessions/{provider}/{id}/git` | — | `{ branch, ahead, behind, gh, pr }`. When present, `pr` contains `number, title, state, url, checks`. A check contains `name, bucket, link, run_id`. |
 | `GET /api/sessions/{provider}/{id}/git/failed-log` | Required query `run` (GitHub Actions run ID) | `{ log }` containing up to the last 150 lines from the failed run log. |
-| `POST /api/sessions/{provider}/{id}/git/commit` | `{ message }` | Stages all changes under the session folder and commits the index, running repository hooks. Returns `{ commit }` with the short hash. |
+| `POST /api/sessions/{provider}/{id}/git/commit` | `{ message, staged_only? }` | Defaults to committing all changes under the session folder, running repository hooks; staged-only commits the existing index and refuses staged paths outside the session folder. Returns `{ commit }`. |
+| `POST /api/sessions/{provider}/{id}/git/files` | `{ action, paths }` | Stages, unstages or discards unstaged changes in the named current changed paths. Action: `stage\|unstage\|discard`. Returns `{ backups }` (Recovery paths for discarded content (OS Trash where available)). |
+| `POST /api/sessions/{provider}/{id}/git/hunk` | `{ action, path, hunk }` | As above, for an exact current hunk from the staged (unstage) or unstaged (stage/discard) diff. Untracked files use whole-file operations. |
+| `GET /api/sessions/{provider}/{id}/git/pr-comments` | — | PR review summaries, conversation comments, and inline comments from `gh`, with author, body, path/line where applicable, URL, timestamp and review state. |
 | `POST /api/sessions/{provider}/{id}/git/push` | — | Pushes the current HEAD to origin and sets the upstream. Returns `{ ok: true }`. |
 | `POST /api/sessions/{provider}/{id}/git/pr` | `{ title, body? }` | Creates a GitHub pull request with `gh` and returns `{ url }`. |
 | `POST /api/sessions/{provider}/{id}/terminal` | — | Issues a single-use `{ ticket }`, valid for 30 seconds. A missing session folder returns `404 not_found`. |

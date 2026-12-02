@@ -5277,3 +5277,13 @@ body.is-tray {
 }
 
 
+
+/* Turn rewind: plain confirmation, with a scrollable list of affected files. */
+.rewind-undo { align-self: flex-end; }
+.rewind-choice { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
+.rewind-choice textarea, .rewind-choice select { width: 100%; min-width: 0; color: inherit; background: transparent; border: 1px solid var(--border); border-radius: 6px; padding: 8px; }
+.rewind-prompt { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 100px; overflow-y: auto; }
+.rewind-files { max-height: 200px; overflow-y: auto; padding: 0; list-style: none; }
+.rewind-files li { display: flex; gap: 8px; padding: 4px 0; align-items: baseline; }
+.rewind-files li span { flex: 0 0 auto; }
+.rewind-files code { min-width: 0; overflow-wrap: anywhere; }

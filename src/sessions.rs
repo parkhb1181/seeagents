@@ -94,6 +94,10 @@ pub struct SendSessionPromptReq {
     /// original session stays as it was.
     #[serde(default)]
     pub fork: bool,
+    /// With `fork`: branch before this point of the conversation (a rewind; Claude
+    /// `--resume-session-at`, Codex `lastTurnId`).
+    #[serde(default)]
+    pub resume_at: Option<String>,
 }
 
 /// A model or effort name is passed to the CLI as one argument: letters, digits
@@ -209,7 +213,11 @@ fn acp_choice(
 }
 
 /// The permission picks a message to `session_id` (resumed as `resume_id`) runs with.
-fn session_picks(provider: ProviderKind, session_id: &str, resume_id: &str) -> perm::Picks {
+pub(crate) fn session_picks(
+    provider: ProviderKind,
+    session_id: &str,
+    resume_id: &str,
+) -> perm::Picks {
     let p = perm::get(provider, session_id);
     if p.is_empty() {
         perm::get(provider, resume_id)
@@ -2297,6 +2305,22 @@ async fn monitor_new_codex(mut child: tokio::process::Child, dir: PathBuf) -> Re
 pub async fn send_prompt_to_session(
     req: SendSessionPromptReq,
 ) -> Result<SendSessionPromptResp, String> {
+    let lock = crate::checkpoint::session_lock(req.provider, &req.session_id);
+    let _held = lock.lock().await;
+    send_prompt_with_checkpoint(req).await
+}
+
+pub(crate) async fn send_prompt_with_checkpoint(
+    req: SendSessionPromptReq,
+) -> Result<SendSessionPromptResp, String> {
+    let checkpoint = crate::checkpoint::before_send(&req).await;
+    let (provider, session) = (req.provider, req.session_id.clone());
+    let resp = send_prompt_inner(req).await;
+    crate::checkpoint::after_send(checkpoint, provider, &session, &resp).await;
+    resp
+}
+
+async fn send_prompt_inner(req: SendSessionPromptReq) -> Result<SendSessionPromptResp, String> {
     let prompt = req.prompt.trim().to_owned();
     if prompt.is_empty() {
         return Err("Prompt is empty".into());
@@ -2307,8 +2331,12 @@ pub async fn send_prompt_to_session(
             .resume_id
             .as_deref()
             .is_some_and(|r| !r.trim().is_empty() && !is_session_id(r.trim()))
+        || req.resume_at.as_deref().is_some_and(|r| !is_session_id(r))
     {
         return Err("Invalid session id".into());
+    }
+    if req.resume_at.is_some() && (!req.fork || req.provider == ProviderKind::Antigravity) {
+        return Err("conversation_unsupported".into());
     }
     if !req.auto_send {
         return Err("Automatic submission is disabled for this request.".into());
@@ -2385,6 +2413,9 @@ pub async fn send_prompt_to_session(
                     args.push(format!("--add-dir={}", dir.display()));
                 }
             }
+            if let Some(at) = req.resume_at.as_deref().filter(|_| req.fork) {
+                args.push(format!("--resume-session-at={at}"));
+            }
             let sent =
                 owned::stream::send(cli, &bin, cwd, resume_id, &prompt, args, req.fork).await?;
             let forked = sent.session_id != resume_id;
@@ -2405,16 +2436,14 @@ pub async fn send_prompt_to_session(
         // Codex: the shared app-server SeeAgents holds. A thread another program is
         // writing (Codex Desktop) gets the message through `codex queue` instead.
         if req.provider == ProviderKind::Codex {
-            match owned::codex::send(
-                &bin,
-                cwd,
-                resume_id,
-                &prompt,
-                &codex_choice(&req.model, &req.effort, &req.fast, &picks),
-                req.fork,
-            )
-            .await
-            {
+            let choice = codex_choice(&req.model, &req.effort, &req.fast, &picks);
+            let sent = match req.resume_at.as_deref().filter(|_| req.fork) {
+                Some(at) => {
+                    owned::codex::send_fork_at(&bin, cwd, resume_id, at, &prompt, &choice).await
+                }
+                None => owned::codex::send(&bin, cwd, resume_id, &prompt, &choice, req.fork).await,
+            };
+            match sent {
                 Ok(thread) if req.fork && thread == resume_id => {
                     return Err("Codex did not return a new thread for the fork".into());
                 }
@@ -2575,6 +2604,11 @@ async fn start_session_in(
     let provider = req.provider;
     let picks = req.permission.clone().unwrap_or_default();
     let perm_args = perm::cli_args(provider, &picks);
+    let checkpoint = crate::checkpoint::begin(
+        (provider != ProviderKind::Codex).then_some(dir.as_path()),
+        prompt,
+    )
+    .await;
     // A session SeeAgents holds (see `owned`), started before answering so a failure
     // reaches the user and the new id lets the page open it at once. The one-shot
     // CLI run below only when that way is not available at all.
@@ -2622,6 +2656,9 @@ async fn start_session_in(
             Some(id)
         }
     };
+    if let Some(id) = &new_id {
+        checkpoint.finish(provider, id).await;
+    }
     if let Some(id) = &new_id
         && !picks.is_empty()
     {
@@ -3387,6 +3424,7 @@ mod session_id_tests {
             fast: None,
             route: None,
             fork: false,
+            resume_at: None,
         };
         assert_eq!(
             send_prompt_to_session(req).await.unwrap_err(),

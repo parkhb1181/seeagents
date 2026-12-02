@@ -1,3 +1,4 @@
+import { promptHash } from '../lib/checkpoints';
 // In-browser stand-in for the backend, used only in mock mode (loaded lazily, never in a normal build path).
 import { ApiError } from '../api';
 import { deepMerge } from '../lib/poll';
@@ -332,6 +333,18 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
         has_older: false,
       };
     }
+    if (seg[3] === 'checkpoints') {
+      if (seg[4] === 'preview') return { tree: 'demo-tree', total: 3, files: [
+        { path: 'src/index.ts', change: 'modify' }, { path: 'src/new.ts', change: 'remove' }, { path: 'src/old.ts', change: 'restore' },
+      ] };
+      const messages = sessionEvents(m).filter((e) => e.kind === 'user');
+      return { repo: Boolean(m.session.cwd), conversation: seg[1] !== 'antigravity', checkpoints: [
+        ...messages.map((e, i) => ({ n: i + 1, kind: 'turn', at: Date.parse(e.timestamp) - 100, prompt_hash: promptHash(e.text), partial: false, skipped: 0 })),
+        { n: messages.length + 1, kind: 'rewind', at: Date.now(), prompt_hash: promptHash('#1'), partial: false, skipped: 0 },
+      ] };
+    }
+    if (seg[3] === 'rewind') return { restored: data.checkpoint ? { undo: 99, written: 2, removed: 1, failed: [] } : null,
+      session_id: data.conversation ? m.session.id : null, error: null };
     if (seg[3] === 'events') {
       const all = [...sessionEvents(m), ...(extra.get(`${m.session.provider}:${m.session.id}`) ?? [])];
       const limit = Number(q.get('limit') ?? 400);

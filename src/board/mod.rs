@@ -1616,6 +1616,12 @@ fn cached_session_path(roots: &Roots, provider: &str, session_id: &str) -> Optio
     Some(path)
 }
 
+/// A main session's transcript file (`claude` / `codex` / `antigravity`).
+pub fn transcript_path(provider: &str, session_id: &str) -> Option<PathBuf> {
+    let settings = crate::settings::current();
+    cached_session_path(&Roots::from_settings(&settings), provider, session_id)
+}
+
 type EventPageKey = (String, String, Option<u64>, usize, bool);
 type EventPage = (u64, Option<SystemTime>, String, std::sync::Arc<Vec<u8>>);
 

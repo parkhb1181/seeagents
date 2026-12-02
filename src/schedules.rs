@@ -428,6 +428,7 @@ async fn start(s: Schedule) {
         fast: None,
         worktree: None,
         permission: None,
+        account: None,
     };
     match crate::sessions::start_new_session(req).await {
         Ok(_) => tracing::info!(schedule = %s.id, "scheduled session started"),

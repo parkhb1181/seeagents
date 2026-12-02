@@ -336,3 +336,22 @@ export interface PairingOffer {
   /** Where the QR points: the local network or the relay. */
   via: 'lan' | 'relay';
 }
+
+/** An account's own CLI home (`GET /api/profiles`). */
+export interface AccountProfile {
+  account_id: string;
+  provider: ProviderKind;
+  state: 'unsupported' | 'none' | 'needs_login' | 'ready' | 'mismatch';
+  dir: string | null;
+  login_command: string | null;
+  logout_command: string | null;
+  login_email: string | null;
+}
+
+export interface HandoffResp {
+  ok: boolean;
+  session_id: string | null;
+  account_id: string;
+  account_label: string;
+  cwd: string;
+}

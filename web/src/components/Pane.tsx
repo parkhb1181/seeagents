@@ -1192,7 +1192,7 @@ function PaneView({
         </p>
       )}
 
-      {session?.limit && !phoneMode() && <LimitBanner session={session} />}
+      {session?.limit && !phoneMode() && <LimitBanner session={session} onSwitch={onSwitch} />}
       {session ? (
         <>
           {!hasTranscript ? (

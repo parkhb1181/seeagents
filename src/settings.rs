@@ -135,6 +135,9 @@ pub struct SessionSettings {
     pub compact_idle_minutes: u32,
     /// And at least this much context in use (100k floor).
     pub compact_min_tokens: u32,
+    /// A session SeeAgents runs that stops at a usage limit goes on by itself on the
+    /// next account whose profile is ready (`handoff`). Off by default.
+    pub auto_continue_other_account: bool,
 }
 
 impl Default for SessionSettings {
@@ -154,6 +157,7 @@ impl Default for SessionSettings {
             auto_compact: true,
             compact_idle_minutes: 54,
             compact_min_tokens: 200_000,
+            auto_continue_other_account: false,
         }
     }
 }
@@ -886,7 +890,8 @@ mod tests {
                     "staleMinutes": 30, "doneHideMinutes": 30, "boardHours": 24,
                     "processProbe": true, "restoreLayout": true,
                     "ownedIdleMinutes": 60, "ownedMax": 8,
-                    "autoCompact": true, "compactIdleMinutes": 54, "compactMinTokens": 200000
+                    "autoCompact": true, "compactIdleMinutes": 54, "compactMinTokens": 200000,
+                    "autoContinueOtherAccount": false
                 },
                 "layout": { "view": "split", "panes": [], "focus": 0, "sidebarOpen": true },
                 "notifications": {

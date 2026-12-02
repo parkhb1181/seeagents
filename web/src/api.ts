@@ -20,6 +20,8 @@ import type {
   HistoryPage,
   ModelsResp,
   ShellResp,
+  AccountProfile,
+  HandoffResp,
   SlashCommand,
   Meta,
   NewsSnapshot,
@@ -306,11 +308,16 @@ export const api = {
     post<{ ok: boolean }>(`/api/sessions/${enc(provider)}/${enc(id)}/compact`, {}),
   stopRun: (provider: BoardProvider, sessionId: string) =>
     post<{ ok: boolean; stopped: boolean }>('/api/sessions/stop', { provider, session_id: sessionId }),
-  newSession: (payload: { provider: BoardProvider; cwd?: string | null; prompt: string; model?: string; effort?: string; fast?: string; worktree?: string; permission?: PermPicks }) =>
+  newSession: (payload: { provider: BoardProvider; cwd?: string | null; prompt: string; model?: string; effort?: string; fast?: string; worktree?: string; permission?: PermPicks; account?: string }) =>
     post<{ ok: boolean; provider: ProviderKind; cwd: string; hint: string | null; session_id?: string }>(
       '/api/sessions/new',
       payload,
     ),
+  /** Continue a session stopped at a limit on another account (next ready one when `account` is absent). */
+  handoffSession: (payload: { provider: BoardProvider; session_id: string; account?: string }) =>
+    post<HandoffResp>('/api/sessions/handoff', payload),
+  getProfiles: () => request<AccountProfile[]>('/api/profiles'),
+  createProfile: (accountId: string) => post<AccountProfile>(`/api/profiles/${enc(accountId)}`, {}),
   focusWindow: (provider: BoardProvider, id: string) =>
     post<FocusResp>('/api/sessions/focus', { provider, id }),
 

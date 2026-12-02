@@ -1,0 +1,559 @@
+//! Continuing on another account: a session stopped at a usage limit goes on in a new
+//! session of the same agent, in the same folder, on the next account the advisor
+//! recommends whose profile is signed in (`profiles`). The new session cannot read the
+//! old transcript, so its first message carries a short summary: the latest requests
+//! and the start of the last reply, with secrets masked.
+//!
+//! By hand from the limit banner, or by itself (`sessions.autoContinueOtherAccount`,
+//! off by default) for sessions SeeAgents runs. Same provider only.
+//! Follows Orca (stablyai/orca, MIT): src/main/native-chat/agent-session-wire/recovery/structured-agent-session-usage-limit-continue.ts
+
+use crate::board::redact::redact_always;
+use crate::board::transcript::ChatEvent;
+use crate::models::{AccountRecord, BurnRecommendation, NewsSnapshot, ProviderKind};
+use crate::profiles::Continuation;
+use crate::store::Store;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+/// Below this many percent left an account is not picked.
+const MIN_LEFT: f64 = 3.0;
+const REQUESTS: usize = 3;
+const REQUEST_CHARS: usize = 600;
+const REPLY_CHARS: usize = 1500;
+
+#[derive(Debug, Deserialize)]
+pub struct HandoffReq {
+    pub provider: ProviderKind,
+    pub session_id: String,
+    /// A ready account of the same provider; none: the advisor's next one.
+    #[serde(default)]
+    pub account: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HandoffResp {
+    pub ok: bool,
+    pub session_id: Option<String>,
+    pub account_id: String,
+    pub account_label: String,
+    pub cwd: String,
+}
+
+/// Old session → the one that continues it (one handoff per session).
+static DONE: LazyLock<tokio::sync::Mutex<BTreeMap<String, Continuation>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(BTreeMap::new()));
+
+fn cut(text: &str, limit: usize) -> String {
+    let t = redact_always(text);
+    let t = t.trim();
+    if t.chars().count() <= limit {
+        return t.to_owned();
+    }
+    let mut s: String = t.chars().take(limit.saturating_sub(1)).collect();
+    s.push('…');
+    s
+}
+
+/// The first message of the continuing session.
+pub fn summary_prompt(events: &[ChatEvent], cwd: &str) -> String {
+    let mut requests: Vec<&str> = events
+        .iter()
+        .rev()
+        .filter(|e| e.kind == "user" && !e.text.trim().is_empty())
+        .take(REQUESTS)
+        .map(|e| e.text.as_str())
+        .collect();
+    requests.reverse();
+    let reply = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == "assistant" && !e.text.trim().is_empty())
+        .map(|e| e.text.as_str());
+    let mut out = String::from(
+        "This continues a session that stopped at a usage limit on another account. \
+         Its transcript is not available here, so here is a short summary of it.\n\n",
+    );
+    out.push_str(&format!("Folder: {}\n\n", redact_always(cwd)));
+    if !requests.is_empty() {
+        out.push_str("Latest requests (oldest first):\n");
+        for r in requests {
+            out.push_str(&format!(
+                "- {}\n",
+                cut(r, REQUEST_CHARS).replace('\n', "\n  ")
+            ));
+        }
+        out.push('\n');
+    }
+    if let Some(r) = reply {
+        out.push_str("Start of the last reply:\n");
+        out.push_str(&cut(r, REPLY_CHARS));
+        out.push_str("\n\n");
+    }
+    out.push_str(
+        "Check the current state of the folder (git status, recent changes) and continue \
+         the work from where it stopped. Ask if anything is unclear.",
+    );
+    out
+}
+
+/// The account to continue on: the advisor's order, ready profiles only, not the one
+/// (or the login) that hit the limit, and not itself out of quota.
+pub fn pick(
+    recs: &[BurnRecommendation],
+    provider: ProviderKind,
+    ready: &HashSet<String>,
+    exclude_ids: &HashSet<String>,
+    exclude_email: Option<&str>,
+) -> Option<String> {
+    let low = |v: Option<f64>| v.is_some_and(|x| x < MIN_LEFT);
+    let mut ranked: Vec<&BurnRecommendation> = recs.iter().collect();
+    ranked.sort_by_key(|r| r.rank);
+    ranked
+        .into_iter()
+        .filter(|r| r.provider == provider && ready.contains(&r.account_id))
+        .filter(|r| !exclude_ids.contains(&r.account_id))
+        .filter(|r| {
+            !matches!((exclude_email, r.email.as_deref()), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
+        })
+        .find(|r| !low(r.session_remaining) && !low(r.weekly_remaining))
+        .map(|r| r.account_id.clone())
+}
+
+/// The login the session ran on: its profile's account, or the default login.
+fn current_login(
+    provider: ProviderKind,
+    session: &str,
+) -> Result<(HashSet<String>, Option<String>), String> {
+    Ok(match crate::profiles::account_of(provider, session)? {
+        Some(id) => {
+            let email = crate::profiles::session_email(provider, session)?;
+            (HashSet::from([id]), email)
+        }
+        None => (HashSet::new(), crate::profiles::default_claude_email()),
+    })
+}
+
+pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, String> {
+    if !crate::profiles::supported(req.provider) {
+        return Err(format!(
+            "{} sessions cannot continue on another account yet",
+            req.provider.display_name()
+        ));
+    }
+    let key = req.session_id.clone();
+    // Serialize manual and automatic handoffs, including launch.
+    let mut done = DONE.lock().await;
+    for (source, link) in crate::profiles::continuations()? {
+        done.entry(source).or_insert(link);
+    }
+    let persisted = store.snapshot().await;
+    if let Some(link) = done.get(&key) {
+        return Ok(HandoffResp {
+            ok: true,
+            session_id: Some(link.next.clone()),
+            account_id: link.account.clone(),
+            account_label: persisted
+                .accounts
+                .iter()
+                .find(|a| a.id == link.account)
+                .map(|a| a.label.clone())
+                .unwrap_or_else(|| link.account.clone()),
+            cwd: link.cwd.clone(),
+        });
+    }
+    let accounts = persisted.accounts.clone();
+    let (provider, session) = (req.provider, req.session_id.clone());
+    let (ready, (exclude_ids, exclude_email)) = tokio::task::spawn_blocking({
+        let accounts = accounts.clone();
+        let registered = persisted.account_profiles.clone();
+        move || {
+            let enabled: Vec<_> = accounts.iter().filter(|a| a.enabled).cloned().collect();
+            let ready: HashSet<String> = crate::profiles::ready_ids(&enabled, &registered)
+                .into_iter()
+                .collect();
+            Ok::<_, String>((ready, current_login(provider, &session)?))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let (mut exclude_ids, exclude_email) = (exclude_ids, exclude_email);
+    if exclude_ids.is_empty() && exclude_email.is_none() {
+        return Err("The original login cannot be identified".into());
+    }
+    // Do not bounce between exhausted accounts in a continuation chain.
+    let mut ancestor = key.clone();
+    let mut visited = HashSet::new();
+    while visited.insert(ancestor.clone()) {
+        let Some((parent, link)) = done.iter().find(|(_, link)| link.next == ancestor) else {
+            break;
+        };
+        if let Some(account) = crate::profiles::account_of(req.provider, parent)? {
+            exclude_ids.insert(account);
+        }
+        if let Some(email) = &link.source_email {
+            exclude_ids.extend(
+                accounts
+                    .iter()
+                    .filter(|a| {
+                        a.email
+                            .as_deref()
+                            .is_some_and(|e| e.eq_ignore_ascii_case(email))
+                    })
+                    .map(|a| a.id.clone()),
+            );
+        }
+        ancestor = parent.clone();
+    }
+    let dash = crate::advisor::build_dashboard(&persisted, NewsSnapshot::default(), "en");
+    let candidates: Vec<_> = dash
+        .recommendations
+        .into_iter()
+        .filter(|r| req.account.as_deref().is_none_or(|id| id == r.account_id))
+        .collect();
+    let account_id = pick(
+        &candidates,
+        req.provider,
+        &ready,
+        &exclude_ids,
+        exclude_email.as_deref(),
+    )
+    .ok_or("no_ready_account")?;
+    let account = accounts
+        .iter()
+        .find(|a| a.id == account_id && a.provider == req.provider)
+        .ok_or("Unknown account")?;
+    check_account(store, req.provider, Some(&account_id)).await?;
+
+    let (provider_s, id) = (provider_name(req.provider), req.session_id.clone());
+    let (events, cwd) = tokio::task::spawn_blocking(move || {
+        if crate::sessions::owns_session(ProviderKind::Claude, &id)
+            && !crate::sessions::owned::owned_idle(ProviderKind::Claude, &id)
+        {
+            return Err("The session is still running");
+        }
+        let board = crate::board::build_board(true);
+        if !board
+            .groups
+            .failed
+            .iter()
+            .any(|s| s.provider == provider_s && s.id == id && s.limit.is_some())
+        {
+            return Err("The session is not stopped at a usage limit");
+        }
+        let cwd = crate::board::session_owner(provider_s, &id)
+            .cwd
+            .ok_or("The session's folder is not known")?;
+        let events = crate::board::session_events(provider_s, &id, None, 200)
+            .ok_or("The session transcript is not available")?
+            .events;
+        if !events
+            .iter()
+            .any(|e| e.kind == "user" && !e.text.trim().is_empty())
+        {
+            return Err("No recent user request found in the transcript");
+        }
+        Ok((events, cwd))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let prompt = summary_prompt(&events, &cwd);
+    let started = crate::sessions::start_new_session(crate::sessions::StartNewSessionReq {
+        provider: req.provider,
+        cwd: Some(cwd.clone()),
+        prompt,
+        model: None,
+        effort: None,
+        fast: None,
+        worktree: None,
+        permission: None,
+        account: Some(account.id.clone()),
+    })
+    .await?;
+    if let Some(next) = started.session_id.as_ref() {
+        let link = Continuation {
+            next: next.clone(),
+            account: account.id.clone(),
+            source_email: exclude_email,
+            cwd: started.cwd.clone(),
+        };
+        if let Err(e) = crate::profiles::record_continuation(&key, link.clone()) {
+            tracing::warn!(error = %e, "could not persist account continuation");
+        }
+        done.insert(key, link);
+    }
+    Ok(HandoffResp {
+        ok: true,
+        session_id: started.session_id,
+        account_id: account.id.clone(),
+        account_label: account.label.clone(),
+        cwd: started.cwd,
+    })
+}
+
+fn provider_name(p: ProviderKind) -> &'static str {
+    match p {
+        ProviderKind::Claude => "claude",
+        ProviderKind::Codex => "codex",
+        ProviderKind::Antigravity => "antigravity",
+    }
+}
+
+/// Sessions SeeAgents runs that newly stopped at a limit, from a board JSON.
+fn newly_limited(
+    board: &serde_json::Value,
+    seen: &mut HashSet<String>,
+    was_owned: impl Fn(&str) -> bool,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut current = HashSet::new();
+    let Some(failed) = board.pointer("/groups/failed").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for s in failed {
+        let limited = s.get("limit").is_some_and(|l| !l.is_null());
+        let managed = s.get("managed").and_then(|v| v.as_bool()) == Some(true);
+        let provider = s.get("provider").and_then(|v| v.as_str());
+        let (Some(id), Some(cwd)) = (
+            s.get("id").and_then(|v| v.as_str()),
+            s.get("cwd").and_then(|v| v.as_str()),
+        ) else {
+            continue;
+        };
+        if !limited || provider != Some("claude") || (!managed && !was_owned(id)) {
+            continue;
+        }
+        if current.insert(id.to_owned()) && !seen.contains(id) {
+            out.push((id.to_owned(), cwd.to_owned()));
+        }
+    }
+    *seen = current;
+    out
+}
+
+/// With `sessions.autoContinueOtherAccount` on, continue owned sessions that stop at
+/// a limit on the next ready account, once per failure. Old transcripts without
+/// an owned registry record from this run are left to the user.
+pub fn spawn_watcher(store: Arc<Store>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut seen: HashSet<String> = HashSet::new();
+        loop {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let Some(body) = crate::server::cached_board().await else {
+                continue;
+            };
+            let Ok(board) = serde_json::from_slice::<serde_json::Value>(&body) else {
+                continue;
+            };
+            let fresh = newly_limited(&board, &mut seen, |id| {
+                crate::sessions::owned::registry::get(&format!("claude:{id}")).is_some()
+            });
+            if !crate::settings::current()
+                .sessions
+                .auto_continue_other_account
+            {
+                continue;
+            }
+            for (id, _) in fresh {
+                let req = HandoffReq {
+                    provider: ProviderKind::Claude,
+                    session_id: id.clone(),
+                    account: None,
+                };
+                match handoff(&store, req).await {
+                    Ok(r) => {
+                        tracing::info!(session = %id, next = ?r.session_id, "continued on another account")
+                    }
+                    Err(e) => {
+                        tracing::warn!(session = %id, error = %e, "could not continue on another account")
+                    }
+                }
+            }
+        }
+    })
+}
+
+// ---- API helpers (thin handlers in `server`) ----
+
+/// `GET /api/profiles`: every account's profile, accounts the dashboard shows only.
+pub async fn profile_views(store: &Store) -> Vec<crate::profiles::ProfileView> {
+    let snapshot = store.snapshot().await;
+    tokio::task::spawn_blocking(move || {
+        crate::profiles::views(&snapshot.accounts, &snapshot.account_profiles)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+async fn account(store: &Store, id: &str) -> Result<AccountRecord, String> {
+    store
+        .snapshot()
+        .await
+        .accounts
+        .into_iter()
+        .find(|a| a.id == id)
+        .ok_or_else(|| "Unknown account".to_owned())
+}
+
+/// `POST /api/profiles/{id}`: make (or refresh) the profile and say how to sign in.
+pub async fn create_profile(
+    store: &Store,
+    id: &str,
+) -> Result<crate::profiles::ProfileView, String> {
+    let acc = account(store, id).await?;
+    let view = tokio::task::spawn_blocking(move || crate::profiles::create(&acc))
+        .await
+        .map_err(|e| e.to_string())??;
+    store
+        .set_account_profile(id, crate::profiles::folder_name(id))
+        .await?;
+    Ok(view)
+}
+
+/// A new session may run on `account` only when its profile is signed in to it.
+pub async fn check_account(
+    store: &Store,
+    provider: ProviderKind,
+    id: Option<&str>,
+) -> Result<(), String> {
+    let Some(id) = id.filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let acc = account(store, id).await?;
+    if acc.provider != provider {
+        return Err("That account is for another agent".into());
+    }
+    let registered = store.snapshot().await.account_profiles;
+    tokio::task::spawn_blocking(move || crate::profiles::ready_dir(&acc, &registered).map(|_| ()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(kind: &'static str, text: &str) -> ChatEvent {
+        ChatEvent {
+            offset: 0,
+            index: 0,
+            kind,
+            text: text.into(),
+            file: String::new(),
+            failed: false,
+            timestamp: String::new(),
+            tool: String::new(),
+            truncated: false,
+        }
+    }
+
+    fn rec(rank: usize, id: &str, email: &str, left: Option<f64>) -> BurnRecommendation {
+        BurnRecommendation {
+            rank,
+            account_id: id.into(),
+            provider: ProviderKind::Claude,
+            provider_name: "Claude".into(),
+            label: id.into(),
+            email: Some(email.into()),
+            tier_label: String::new(),
+            native_app_note: String::new(),
+            task_tags: vec![],
+            score: 0.0,
+            urgency: "low".into(),
+            headline: String::new(),
+            action_tip: String::new(),
+            reasons: vec![],
+            session_remaining: left,
+            weekly_remaining: Some(50.0),
+            remaining_weekly_tokens: None,
+            total_available_tokens: None,
+            remaining_weekly_value_usd: None,
+            total_available_value_usd: None,
+            banked_count: 0,
+            earliest_banked_expiry_hours: None,
+            renewal_days_left: None,
+        }
+    }
+
+    #[test]
+    fn summary_has_the_latest_requests_and_reply_without_secrets() {
+        let long = "y".repeat(5000);
+        let events = vec![
+            ev("user", "obsolete-request-marker"),
+            ev("assistant", "old reply"),
+            ev("user", "second"),
+            ev(
+                "user",
+                "use key sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA please",
+            ),
+            ev("command", "ls"),
+            ev("user", "fourth"),
+            ev("assistant", &long),
+        ];
+        let p = summary_prompt(&events, "/work/app");
+        assert!(
+            !p.contains("obsolete-request-marker"),
+            "only the last three requests"
+        );
+        assert!(p.contains("second") && p.contains("fourth"));
+        assert!(!p.contains("sk-ant-api03-AAAA"), "secrets are masked: {p}");
+        assert!(p.contains("/work/app"));
+        assert!(p.chars().count() < 4000);
+        assert!(!p.contains("old reply"));
+    }
+
+    #[test]
+    fn picks_the_best_ready_account_that_is_not_the_one_that_ran_out() {
+        let recs = vec![
+            rec(1, "a", "me@x.com", Some(80.0)),
+            rec(2, "b", "b@x.com", Some(1.0)),
+            rec(3, "c", "c@x.com", Some(40.0)),
+            rec(4, "d", "d@x.com", None),
+        ];
+        let ready: HashSet<String> = ["a", "b", "c", "d"].map(String::from).into();
+        let none = HashSet::new();
+        // The default login (me@x.com) hit the limit: not `a`, `b` is empty → `c`.
+        assert_eq!(
+            pick(&recs, ProviderKind::Claude, &ready, &none, Some("ME@x.com")).as_deref(),
+            Some("c")
+        );
+        let excl: HashSet<String> = ["c".to_string()].into();
+        assert_eq!(
+            pick(&recs, ProviderKind::Claude, &ready, &excl, Some("me@x.com")).as_deref(),
+            Some("d")
+        );
+        let only_a: HashSet<String> = ["a".to_string()].into();
+        assert_eq!(
+            pick(
+                &recs,
+                ProviderKind::Claude,
+                &only_a,
+                &none,
+                Some("me@x.com")
+            ),
+            None
+        );
+        assert_eq!(pick(&recs, ProviderKind::Codex, &ready, &none, None), None);
+    }
+
+    #[test]
+    fn the_watcher_sees_each_owned_limited_claude_session_once() {
+        let board = serde_json::json!({"groups": {"failed": [
+            {"id": "s1", "provider": "claude", "cwd": "/a", "managed": true, "limit": {"reset_at": null}},
+            {"id": "s2", "provider": "claude", "cwd": "/a", "managed": false, "limit": {"reset_at": null}},
+            {"id": "s3", "provider": "codex", "cwd": "/a", "managed": true, "limit": {"reset_at": null}},
+            {"id": "s4", "provider": "claude", "cwd": "/a", "managed": true}
+        ]}});
+        let mut seen = HashSet::new();
+        assert_eq!(
+            newly_limited(&board, &mut seen, |_| false),
+            vec![("s1".to_string(), "/a".to_string())]
+        );
+        assert!(newly_limited(&board, &mut seen, |_| false).is_empty());
+        let no_failures = serde_json::json!({"groups": {"failed": []}});
+        assert!(newly_limited(&no_failures, &mut seen, |_| false).is_empty());
+        assert_eq!(newly_limited(&board, &mut seen, |_| false).len(), 1);
+    }
+}

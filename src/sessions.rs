@@ -319,6 +319,9 @@ pub struct StartNewSessionReq {
     /// Permission modes to start with (`perm`); none: as the CLI runs without one.
     #[serde(default)]
     pub permission: Option<perm::Picks>,
+    /// Run on this account's profile (`profiles`); none: the CLI's default login.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1215,6 +1218,9 @@ fn collect_claude_files(limit: usize) -> Vec<(PathBuf, SystemTime)> {
     let root = home.join(".claude/projects");
     let mut files = Vec::new();
     collect_jsonl_recursive(&root, 2, &mut files);
+    for root in crate::profiles::project_roots() {
+        collect_jsonl_recursive(&root, 2, &mut files);
+    }
     files.sort_by_key(|a| std::cmp::Reverse(a.1));
     files.truncate(limit);
     files
@@ -2544,6 +2550,11 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
     if let Some(p) = &req.permission {
         perm::clean(req.provider, p)?;
     }
+    if req.account.as_deref().is_some_and(|a| !a.is_empty())
+        && !crate::profiles::supported(req.provider)
+    {
+        return Err("This agent cannot start on another account yet".into());
+    }
 
     let mut dir = session_directory(req.cwd.as_deref())?;
     let bin_name = cli_name(req.provider);
@@ -2574,6 +2585,7 @@ async fn start_session_in(
     let dir_str = dir.display().to_string();
     let provider = req.provider;
     let picks = req.permission.clone().unwrap_or_default();
+    let account = req.account.clone().filter(|a| !a.is_empty());
     let perm_args = perm::cli_args(provider, &picks);
     // A session SeeAgents holds (see `owned`), started before answering so a failure
     // reaches the user and the new id lets the page open it at once. The one-shot
@@ -2611,6 +2623,10 @@ async fn start_session_in(
         }
         ProviderKind::Claude => {
             let id = uuid::Uuid::new_v4().to_string();
+            // The profile goes with the id, so the launch (and every resume) uses it.
+            if let Some(account) = &account {
+                crate::profiles::bind(provider, &id, account)?;
+            }
             let mut args = model_args(
                 provider,
                 req.model.as_deref(),
@@ -2618,7 +2634,10 @@ async fn start_session_in(
                 req.fast.as_deref(),
             );
             args.extend(perm_args.iter().cloned());
-            owned::stream::start_claude(bin, &dir, &id, prompt, args).await?;
+            if let Err(e) = owned::stream::start_claude(bin, &dir, &id, prompt, args).await {
+                crate::profiles::unbind(provider, &id);
+                return Err(e);
+            }
             Some(id)
         }
     };

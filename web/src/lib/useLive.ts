@@ -115,6 +115,10 @@ export function useLiveStore(): LiveStore & { set: (s: LiveSnapshot | null) => v
   return useMemo(createLiveStore, []);
 }
 
+// The desktop keeps a single watch for this phone. Finish the previous request
+// before starting one for the newly focused pane.
+let phoneRenewal = Promise.resolve();
+
 /** Fill `store` from the session's live feed while `enabled`; empty otherwise. */
 export function useFollowLive(
   store: LiveStore & { set: (s: LiveSnapshot | null) => void },
@@ -126,19 +130,26 @@ export function useFollowLive(
     store.set(null);
     if (!enabled) return;
     if (phoneMode()) {
-      const ctl = new AbortController();
+      let stopped = false;
+      let queued = false;
       const path = `/api/sessions/${provider}/${encodeURIComponent(id)}/live`;
       const receive = (event: Event) => {
         const data = (event as CustomEvent<{ provider: string; id: string; snap: LiveSnapshot }>).detail;
         if (data?.provider === provider && data.id === id && data.snap) store.set(data.snap);
       };
       window.addEventListener('seeagents:phone-live', receive);
-      const renew = () => void phoneRequest('GET', path, undefined, ctl.signal).catch(() => {});
+      const renew = () => {
+        if (queued) return;
+        queued = true;
+        phoneRenewal = phoneRenewal.then(async () => {
+          if (!stopped) await phoneRequest('GET', path, undefined, AbortSignal.timeout(10_000));
+        }).catch(() => {}).finally(() => { queued = false; });
+      };
       window.addEventListener('seeagents:phone-live-ready', renew);
       renew();
       const timer = setInterval(renew, 15_000);
       return () => {
-        ctl.abort();
+        stopped = true;
         clearInterval(timer);
         window.removeEventListener('seeagents:phone-live', receive);
         window.removeEventListener('seeagents:phone-live-ready', renew);

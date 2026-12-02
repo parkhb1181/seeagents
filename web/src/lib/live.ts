@@ -2,7 +2,8 @@
 // sent (until the transcript has them) and the reply streaming in before the
 // transcript file catches up.
 
-import type { Approval } from '../types';
+import { Lru } from './share';
+import type { Approval, ChatEvent } from '../types';
 
 /** What `GET /api/sessions/{provider}/{id}/live` sends on every change. */
 export interface LiveSnapshot {
@@ -24,6 +25,24 @@ export interface LiveSnapshot {
 
 export type PendingState = 'sending' | 'sent' | 'failed';
 
+type EventCursor = Pick<ChatEvent, 'offset' | 'index'>;
+const newestPages = new Lru<string, { cursor: EventCursor; events: WeakRef<ChatEvent[]> }>(64);
+
+/** Remember only newest reads. An earlier-page read cannot acknowledge a send. */
+export function observeNewestPage(key: string, events: ChatEvent[]) {
+  const last = events.at(-1);
+  const cursor = { offset: last?.offset ?? -1, index: last?.index ?? -1 };
+  newestPages.set(key, { cursor, events: new WeakRef(events) });
+}
+
+export function forgetNewestPages() {
+  newestPages.clear();
+}
+
+function after(event: EventCursor, cursor: EventCursor): boolean {
+  return event.offset > cursor.offset || (event.offset === cursor.offset && event.index > cursor.index);
+}
+
 export interface Pending {
   id: number;
   /** Session key (`provider:id`) the message went to. */
@@ -31,8 +50,8 @@ export interface Pending {
   text: string;
   at: number;
   state: PendingState;
-  /** Matching user messages the transcript already had when this one was sent. */
-  baseline: number;
+  /** Last event observed before this send. */
+  cursor?: EventCursor;
   error?: string;
 }
 
@@ -123,12 +142,10 @@ function maskedRest(parts: string[], typed: string, start: number, sharedBefore:
   return shared > 0;
 }
 
-const matches = (userTexts: string[], text: string) => userTexts.filter((u) => sameMessage(u, text)).length;
-
-/** Add a message being sent; same-text messages already waiting raise its baseline. */
-export function addPending(list: Pending[], p: Omit<Pending, 'baseline'>, userTexts: string[]): Pending[] {
-  const waiting = list.filter((q) => q.key === p.key && q.state !== 'failed' && sameMessage(q.text, p.text)).length;
-  return [...list, { ...p, baseline: matches(userTexts, p.text) + waiting }];
+/** Capture the newest event before sending, independently of older pages in the pane. */
+export function addPending(list: Pending[], p: Pending, _userTexts: string[]): Pending[] {
+  const cursor = newestPages.get(p.key)?.cursor;
+  return [...list, { ...p, cursor }];
 }
 
 /**
@@ -136,13 +153,47 @@ export function addPending(list: Pending[], p: Omit<Pending, 'baseline'>, userTe
  * when sent) or that waited past the TTL. Failed ones stay until dismissed or retried.
  * Returns `list` itself when nothing changed.
  */
-export function reconcilePending(list: Pending[], key: string, userTexts: string[], now: number): Pending[] {
-  const out = list.filter((p) => {
-    if (p.key !== key || p.state === 'failed') return true;
-    if (p.state === 'sent' && now - p.at > PENDING_TTL_MS) return false;
-    return matches(userTexts, p.text) <= p.baseline;
-  });
-  return out.length === list.length ? list : out;
+export function reconcilePending(list: Pending[], key: string, _userTexts: string[], now: number): Pending[] {
+  if (!list.length) return list;
+  const page = newestPages.get(key)?.events.deref();
+  const consumed = new Set<ChatEvent>();
+  const reserved = new Set<ChatEvent>();
+  let changed = false;
+  const out: Pending[] = [];
+  for (const p of list) {
+    if (p.key !== key || p.state === 'failed') {
+      out.push(p);
+      continue;
+    }
+    if (p.state === 'sent' && now - p.at > PENDING_TTL_MS) {
+      changed = true;
+      continue;
+    }
+    let cursor = p.cursor;
+    let acknowledged = false;
+    for (const event of page ?? []) {
+      if (event.kind !== 'user') continue;
+      // A new session can receive its first send before its first page arrives.
+      const newer = cursor ? after(event, cursor) : Date.parse(event.timestamp) >= p.at;
+      if (!newer || !sameMessage(event.text, p.text)) continue;
+      if (consumed.has(event)) {
+        cursor = { offset: event.offset, index: event.index };
+        continue;
+      }
+      // Keep an in-flight send until its outcome (and possible retry) is known.
+      if (reserved.has(event)) break;
+      if (p.state === 'sending') {
+        reserved.add(event);
+        break;
+      }
+      consumed.add(event);
+      acknowledged = true;
+      break;
+    }
+    if (!acknowledged) out.push(cursor === p.cursor ? p : { ...p, cursor });
+    changed ||= acknowledged || cursor !== p.cursor;
+  }
+  return changed ? out : list;
 }
 
 /**

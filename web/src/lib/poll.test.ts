@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { api } from '../api';
+import { api, forgetRemembered } from '../api';
 import { readPoll } from './poll';
 import { waitForReconnect } from './useLive';
 
@@ -26,6 +26,33 @@ describe('poll lifetime', () => {
     await vi.advanceTimersByTimeAsync(30_000);
     await failed;
     expect(ctl.signal.aborted).toBe(true);
+  });
+
+  it('gives the shared port read its own body deadline', async () => {
+    const ctl = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(ctl.signal);
+    vi.stubGlobal('fetch', async (_url: string, { signal }: RequestInit) => ({
+      status: 200, ok: true,
+      text: () => new Promise((_resolve, reject) => {
+        signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+      }),
+    }));
+    try {
+      const failed = expect(api.getPorts()).rejects.toHaveProperty('name', 'AbortError');
+      await Promise.resolve();
+      expect(timeout).toHaveBeenCalledWith(30_000);
+      ctl.abort();
+      await failed;
+    } finally { timeout.mockRestore(); }
+  });
+
+  it('discards an older transcript read completed after a privacy change', async () => {
+    let finish!: (value: Response) => void;
+    vi.stubGlobal('fetch', () => new Promise<Response>(resolve => { finish = resolve; }));
+    const read = api.getSessionEvents('claude', 'test', 100);
+    forgetRemembered();
+    finish(new Response(JSON.stringify({ events: [], has_older: false })));
+    await expect(read).rejects.toHaveProperty('name', 'AbortError');
   });
 
   it('releases the live reconnect listener on timeout and on early abort', async () => {

@@ -60,3 +60,42 @@ export function diagnostics(settings: Settings, meta: Meta | null, saveFailed: b
     saveFailed,
   };
 }
+
+const JOURNAL = 'seeagents.settings.unconfirmed.';
+
+/** Created only when a desktop window leaves with a save outstanding. */
+export function recordUnconfirmed(key: string | null, patch: Patch | null): string | null {
+  if (!key && !patch) return null;
+  key ??= JOURNAL + Date.now() + '.' + crypto.getRandomValues(new Uint32Array(1))[0];
+  if (patch) localStorage.setItem(key, JSON.stringify(patch));
+  else localStorage.removeItem(key);
+  return patch ? key : null;
+}
+
+export async function replayUnconfirmed(send: (patch: Patch) => Promise<unknown>): Promise<void> {
+  let keys: string[];
+  try { keys = Object.keys(localStorage).filter(k => k.startsWith(JOURNAL)).sort(); }
+  catch { return; }
+  const replay = async () => {
+    for (const key of keys) {
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      let patch: Patch;
+      try { patch = JSON.parse(raw); } catch { continue; }
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) continue;
+      while (Object.keys(patch).length) {
+        try {
+          await send(patch);
+          break;
+        } catch (error) {
+          if (!(error instanceof Error && 'status' in error && error.status === 400)) throw error;
+          patch = withoutInvalidField(patch, 'field' in error && typeof error.field === 'string' ? error.field : undefined);
+        }
+      }
+      if (localStorage.getItem(key) === raw) localStorage.removeItem(key);
+    }
+  };
+  if (!keys.length) return;
+  if (navigator.locks) await navigator.locks.request(JOURNAL, replay);
+  else await replay();
+}

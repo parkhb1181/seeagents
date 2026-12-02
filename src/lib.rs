@@ -21,6 +21,7 @@ mod advisor_text;
 mod approvals;
 mod attachments;
 mod board;
+mod checkpoint;
 pub mod cli;
 pub mod delegate;
 pub mod desktop;

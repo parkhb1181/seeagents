@@ -860,5 +860,28 @@
         "bypass": "Approves every tool request (--dangerously-skip-permissions)"
       }
     }
+  },
+  "rewind": {
+    "here": "Rewind to here",
+    "undo": "Undo a rewind",
+    "savedState": "Saved state",
+    "files": "Restore files",
+    "conversation": "Branch conversation",
+    "noRepo": "No Git repository — file checkpoints are unavailable.",
+    "noCheckpoint": "No matching checkpoint is available.",
+    "unsupported": "Conversation rewind is not supported by this provider.",
+    "fileWarning": "Files changed since this checkpoint will be restored or removed. The current state is saved first. Ignored files and submodule contents are not restored.",
+    "branchWarning": "The original conversation is kept. A new conversation starts before this message and sends the prompt below.",
+    "prompt": "Prompt to send",
+    "fileCount": "{n} affected files",
+    "modify": "Modify",
+    "remove": "Remove",
+    "restore": "Restore",
+    "more": "{n} more files",
+    "busy": "Wait until the session is idle.",
+    "confirm": "Confirm rewind",
+    "completed": "Restored {written}, removed {removed}. Undo checkpoint: #{n}.",
+    "failed": "Rewind failed or incomplete",
+    "openBranch": "Open new conversation"
   }
 }

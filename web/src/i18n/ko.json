@@ -860,5 +860,28 @@
         "bypass": "모든 도구 요청을 승인합니다 (--dangerously-skip-permissions)"
       }
     }
+  },
+  "rewind": {
+    "here": "여기로 되감기",
+    "undo": "되감기 취소",
+    "savedState": "저장된 상태",
+    "files": "파일 복원",
+    "conversation": "대화 분기",
+    "noRepo": "Git 저장소가 아니므로 파일 체크포인트가 없습니다.",
+    "noCheckpoint": "일치하는 체크포인트가 없습니다.",
+    "unsupported": "이 공급자는 대화 되감기를 지원하지 않습니다.",
+    "fileWarning": "이 체크포인트 이후 변경된 파일을 복원하거나 제거합니다. 현재 상태는 먼저 저장되며, 무시된 파일과 서브모듈 내부는 복원하지 않습니다.",
+    "branchWarning": "원래 대화는 유지합니다. 이 메시지 직전의 대화에서 분기하고 아래 메시지를 보냅니다.",
+    "prompt": "보낼 메시지",
+    "fileCount": "영향받는 파일 {n}개",
+    "modify": "수정",
+    "remove": "제거",
+    "restore": "복원",
+    "more": "외 {n}개 파일",
+    "busy": "세션이 대기 상태가 될 때까지 기다리세요.",
+    "confirm": "되감기 확인",
+    "completed": "복원 {written}개, 제거 {removed}개. 취소 체크포인트: #{n}.",
+    "failed": "되감기 실패 또는 일부 미완료",
+    "openBranch": "새 대화 열기"
   }
 }

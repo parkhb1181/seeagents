@@ -129,6 +129,18 @@ pub fn already_running(lang: Lang, url: &str) -> String {
     )
 }
 
+pub fn could_not_start(lang: Lang, reason: &str) -> String {
+    lang.fill(
+        [
+            "SeeAgents를 시작하지 못했습니다 · {0}",
+            "SeeAgents could not start · {0}",
+            "SeeAgents を起動できませんでした · {0}",
+            "SeeAgents 无法启动 · {0}",
+        ],
+        &[&reason],
+    )
+}
+
 pub fn update_failed(lang: Lang) -> &'static str {
     lang.pick([
         "업데이트를 설치하지 못했습니다 · 앱을 다시 시작합니다",
@@ -188,6 +200,7 @@ mod tests {
             assert!(menu_update(lang, "1.2.3").contains("1.2.3"));
             assert!(update_ready(lang, "1.2.3").contains("1.2.3"));
             assert!(already_running(lang, "http://127.0.0.1:4747").contains("127.0.0.1:4747"));
+            assert!(could_not_start(lang, "web/ missing").contains("web/ missing"));
         }
     }
 }

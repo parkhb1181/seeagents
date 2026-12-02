@@ -63,12 +63,12 @@ async fn serve(args: &[String]) -> ExitCode {
         }
     };
     // One server per data directory is enough: point at the one that is already up.
-    if opts.data_dir.is_none() && opts.port == seeagents::DEFAULT_PORT {
-        let existing = cli::server_url();
-        if cli::is_running(&existing).await {
-            println!("seeagents is already running at {existing}");
-            return ExitCode::SUCCESS;
-        }
+    if opts.data_dir.is_none()
+        && opts.port == seeagents::DEFAULT_PORT
+        && let Some(existing) = cli::running_server().await
+    {
+        println!("seeagents is already running at {existing}");
+        return ExitCode::SUCCESS;
     }
     let server = match seeagents::run(opts).await {
         Ok(server) => server,

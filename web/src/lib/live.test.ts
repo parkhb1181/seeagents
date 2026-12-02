@@ -25,6 +25,16 @@ describe('pending messages', () => {
     expect(sameMessage('use api_key=[REDACTED] for the review', typed)).toBe(false);
     expect(sameMessage('token: [REDACTED]', 'password: hunter2')).toBe(false);
     expect(sameMessage('[REDACTED] hi', 'hello')).toBe(false);
+    // A shared last character or word is not enough: a masked spot is not prose.
+    expect(sameMessage('use api_key=[REDACTED]. Please deploy', 'Fix the tests.')).toBe(false);
+    expect(sameMessage('call [REDACTED] today', 'finish this today')).toBe(false);
+    expect(sameMessage('[REDACTED]', 'fix the tests')).toBe(false);
+    expect(sameMessage('note [REDACTED] then more text', 'note abc then')).toBe(false);
+    // Masked spots in shell output before the message, a quoted value with spaces,
+    // a secret right before an attachment note.
+    expect(sameMessage('$ env\nTOKEN=[REDACTED] ok\n\nuse api_key=[REDACTED] for the deploy', typed)).toBe(true);
+    expect(sameMessage('password: [REDACTED] please', 'password: "two words" please')).toBe(true);
+    expect(sameMessage('token: [REDACTED]\n\n[Image: /tmp/a.png]', 'token: abc123')).toBe(true);
   });
 
   it('stay until the transcript shows one more copy than when sent', () => {

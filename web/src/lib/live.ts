@@ -55,42 +55,72 @@ const MASK = '[REDACTED]';
 
 /**
  * Whether a redacted transcript message is `typed` with its secrets masked: each
- * masked spot stands for some text. Context may come before the typed text, and the
- * transcript may be clipped (` …`) at the end. Without this the typed copy, secrets
+ * masked spot stands for some text. Context may come before the typed text (masked
+ * spots in it included), the transcript may be clipped (` …`) at the end, and an
+ * attachment note (` [Image: …]`) may follow. Without this the typed copy, secrets
  * and all, would stay on screen beside the masked one until it expired.
  */
 function maskedSame(have: string, typed: string): boolean {
   const parts = have.split(MASK);
-  if (parts.length < 2) return false;
-  // The longest end of the first part that starts the typed text (context may precede it).
+  // The typed text starts in part `from`; the parts before it are context.
+  for (let from = 0; from < parts.length - 1; from++) {
+    if (maskedFrom(parts.slice(from), typed)) return true;
+  }
+  return false;
+}
+
+/**
+ * What a masked spot can stand for: one word, or a quoted value, a PEM block or a
+ * phone number (the only masked values with spaces). So a mask never swallows prose,
+ * and an unrelated message cannot line up with a few shared characters.
+ */
+const maskable = (text: string) =>
+  text.length > 0 &&
+  (!/\s/.test(text) || /^["']/.test(text) || text.startsWith('-----BEGIN') || /^[+(\d][\d\s().+-]*$/.test(text));
+
+const literal = (text: string) => text.replace(/\s/g, '').length;
+
+function maskedFrom(parts: string[], typed: string): boolean {
   const first = parts[0];
-  let k = Math.min(first.length, typed.length);
-  while (k > 0 && !typed.startsWith(first.slice(first.length - k))) k--;
-  let at = k;
-  // Literal text the two share: none means only the masked spots could line up.
-  let shared = k;
+  // Every end of the first part that starts the typed text, longest first (none: context only).
+  for (let k = Math.min(first.length, typed.length); k >= 0; k--) {
+    if (!typed.startsWith(first.slice(first.length - k))) continue;
+    if (maskedRest(parts, typed, k, literal(typed.slice(0, k)))) return true;
+  }
+  return false;
+}
+
+function maskedRest(parts: string[], typed: string, start: number, sharedBefore: number): boolean {
+  let at = start;
+  let shared = sharedBefore;
   for (let i = 1; i < parts.length; i++) {
     const last = i === parts.length - 1;
     const clipped = last && parts[i].endsWith('…');
     const part = clipped ? parts[i].slice(0, -1).trimEnd() : parts[i];
-    // A masked spot covers at least one character.
     if (!part) {
-      if (at >= typed.length) return false;
-      at += 1;
-      continue;
+      // Two masked spots in a row: the next span covers both. At the end: the typed text ends masked.
+      if (!last) continue;
+      return maskable(typed.slice(at)) && (shared > 0 || parts.every((p) => !p.trim()));
     }
     const found = typed.indexOf(part, at + 1);
-    if (found < 0) {
-      // Text added after the typed message (image paths): the typed text ends inside it.
-      for (let j = Math.max(at + 1, typed.length - part.length); j < typed.length; j++) {
-        if (part.startsWith(typed.slice(j))) return true;
-      }
-      return false;
+    if (found >= 0) {
+      if (!maskable(typed.slice(at, found))) return false;
+      at = found + part.length;
+      shared += literal(part);
+      continue;
     }
-    at = found + part.length;
-    shared += part.length;
+    if (!last) return false;
+    // The typed text ends inside the last part: what follows it there is clipped
+    // away or an attachment note the agent added (` [Image: …]`).
+    for (let j = at + 1; j <= typed.length; j++) {
+      const tail = typed.slice(j);
+      if (!part.startsWith(tail) || !maskable(typed.slice(at, j))) continue;
+      const after = part.slice(tail.length);
+      if (clipped || /^\s*[[<]/.test(after)) return shared + literal(tail) > 0;
+    }
+    return false;
   }
-  return shared > 0 || parts.every((p) => !p.trim());
+  return shared > 0;
 }
 
 const matches = (userTexts: string[], text: string) => userTexts.filter((u) => sameMessage(u, text)).length;

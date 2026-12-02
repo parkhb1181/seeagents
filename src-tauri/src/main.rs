@@ -137,24 +137,133 @@ fn web_ui_dir(
         .find(|dir| dir.join("index.html").is_file())
 }
 
+/// What a second launch asks of the running app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wake {
+    Main,
+    Popover,
+}
+
+impl Wake {
+    fn from_args(args: &[String]) -> Option<Self> {
+        if args.iter().any(|arg| arg == POPOVER_ARG) {
+            Some(Self::Popover)
+        } else if args.iter().any(|arg| arg == BACKGROUND_ARG) {
+            None
+        } else {
+            Some(Self::Main)
+        }
+    }
+
+    fn apply(self, app: &AppHandle) {
+        match self {
+            Self::Popover => tray::toggle_popover_from_icon(app),
+            Self::Main => shell::show_main(app, None),
+        }
+    }
+}
+
+/// Second launches that arrive before `setup` has finished.
+#[derive(Default)]
+struct PendingWake(std::sync::Mutex<WakeSlot>);
+
+#[derive(Default)]
+struct WakeSlot {
+    ready: bool,
+    held: Option<Wake>,
+}
+
+impl PendingWake {
+    /// `Some(wake)` when the app can act on it now; otherwise it is kept for
+    /// [`Self::ready`] (a request for the main window wins over a popover toggle).
+    fn hold_or_pass(&self, wake: Wake) -> Option<Wake> {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.ready {
+            return Some(wake);
+        }
+        if slot.held != Some(Wake::Main) {
+            slot.held = Some(wake);
+        }
+        None
+    }
+
+    /// The start is done: from now on requests pass; returns the one kept meanwhile.
+    fn ready(&self) -> Option<Wake> {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        slot.ready = true;
+        slot.held.take()
+    }
+}
+
+/// How long a start waits for the data directory while another process still holds it:
+/// after an update the previous process may take up to `SHUTDOWN_WAIT` (10 s) to stop.
+const DATA_DIR_WAIT: Duration = Duration::from_secs(15);
+
+/// Start the embedded server, waiting while the data directory is still held by a
+/// SeeAgents that is shutting down (an update restart). `seeagents::run` takes the
+/// data-directory lock itself, which is the single "already running" check: a server
+/// of another account or data directory on the port is no reason not to start.
+fn start_server(static_dir: std::path::PathBuf) -> Result<seeagents::ServerHandle, StartError> {
+    let deadline = Instant::now() + DATA_DIR_WAIT;
+    loop {
+        let started = tauri::async_runtime::block_on(seeagents::run(ServerOptions {
+            static_dir: Some(static_dir.clone()),
+            background_tasks: true,
+            log_to_stdout: cfg!(debug_assertions),
+            ..ServerOptions::default()
+        }));
+        match started {
+            Ok(server) => return Ok(server),
+            Err(seeagents::server::ServerError::DataDir(error))
+                if error.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(StartError::DataDirInUse);
+                }
+            }
+            Err(error) => return Err(StartError::Other(error.to_string())),
+        }
+    }
+}
+
+enum StartError {
+    /// Another SeeAgents (a `seeagents serve`) keeps this data directory.
+    DataDirInUse,
+    Other(String),
+}
+
+/// Tauri panics when `setup` returns an error (and skips its clean-up), so a start
+/// that cannot go on says why and asks the event loop to exit instead.
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
-
-    // One server per data directory: a second one (next to a `seeagents serve` that
-    // is already up) would keep its own copy of the store, and whichever saved last
-    // would silently undo the other's changes. Same rule as `seeagents serve`.
-    let existing = seeagents::cli::server_url();
-    if tauri::async_runtime::block_on(seeagents::cli::is_running(&existing)) {
-        notify::plain(
-            &handle,
-            "SeeAgents",
-            &strings::already_running(desktop::language(), &existing),
-        );
-        return Err(format!(
-            "another SeeAgents server is already running at {existing} for this data directory"
-        )
-        .into());
+    if let Err(error) = start(app) {
+        let lang = desktop::language();
+        let text = match &error {
+            StartError::DataDirInUse => {
+                strings::already_running(lang, &seeagents::cli::server_url())
+            }
+            StartError::Other(message) => strings::could_not_start(lang, message),
+        };
+        let message = match &error {
+            StartError::DataDirInUse => {
+                "the data directory is in use by another SeeAgents".to_owned()
+            }
+            StartError::Other(message) => message.clone(),
+        };
+        tracing::error!(error = %message, "SeeAgents could not start");
+        eprintln!("SeeAgents could not start: {message}");
+        notify::plain(&handle, "SeeAgents", &text);
+        // A moment for the notification to go out before the process ends.
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            handle.exit(1);
+        });
     }
+    Ok(())
+}
+
+fn start(app: &mut tauri::App) -> Result<(), StartError> {
+    let handle = app.handle().clone();
 
     // From here on the backend leaves launch-at-login to us and forwards "Quit".
     desktop::attach_shell();
@@ -172,13 +281,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     if cfg!(debug_assertions) {
         candidates.push(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/dist"));
     }
-    let static_dir = Some(web_ui_dir(candidates).ok_or("the built web UI (web/) is missing")?);
-    let server = tauri::async_runtime::block_on(seeagents::run(ServerOptions {
-        static_dir,
-        background_tasks: true,
-        log_to_stdout: cfg!(debug_assertions),
-        ..ServerOptions::default()
-    }))?;
+    let static_dir = web_ui_dir(candidates)
+        .ok_or_else(|| StartError::Other("the built web UI (web/) is missing".to_owned()))?;
+    let server = start_server(static_dir)?;
     tracing::info!(
         port = server.port(),
         version = env!("CARGO_PKG_VERSION"),
@@ -188,8 +293,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(updates::Pending::default());
 
     let lang: Lang = desktop::language();
-    tray::create(&handle, lang)?;
-    shell::create_main(&handle, !started_in_background())?;
+    tray::create(&handle, lang).map_err(|e| StartError::Other(e.to_string()))?;
+    shell::create_main(&handle, !started_in_background())
+        .map_err(|e| StartError::Other(e.to_string()))?;
 
     tauri::async_runtime::spawn(follow(handle.clone()));
     tauri::async_runtime::spawn(updates::run(handle.clone()));
@@ -204,6 +310,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             });
         }
     });
+    // Launches that arrived while this one was starting.
+    if let Some(wake) = app.state::<PendingWake>().ready() {
+        wake.apply(app.handle());
+    }
     // Tray popover "Quit" arrives through the local API.
     tauri::async_runtime::spawn(async move {
         desktop::quit_requested().await;
@@ -275,16 +385,16 @@ fn main() -> ExitCode {
     let app = tauri::Builder::default()
         // Must be first: a second launch only wakes the running app.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            // A launch while this one is still starting: its own window is on the way.
-            if app.try_state::<Shell>().is_none() {
+            let Some(wake) = Wake::from_args(&args) else {
                 return;
-            }
-            if args.iter().any(|arg| arg == POPOVER_ARG) {
-                tray::toggle_popover_from_icon(app);
-            } else if !args.iter().any(|arg| arg == BACKGROUND_ARG) {
-                shell::show_main(app, None);
+            };
+            // A launch while this one is still starting (a login-item start, say) is
+            // kept and carried out once the window and the tray exist.
+            if let Some(wake) = app.state::<PendingWake>().hold_or_pass(wake) {
+                wake.apply(app);
             }
         }))
+        .manage(PendingWake::default())
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 // We decide when the window shows (tray start, hide on close).
@@ -346,6 +456,23 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launches_during_the_start_are_kept_until_it_is_done() {
+        let args = |list: &[&str]| list.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        assert_eq!(Wake::from_args(&args(&[])), Some(Wake::Main));
+        assert_eq!(Wake::from_args(&args(&[POPOVER_ARG])), Some(Wake::Popover));
+        assert_eq!(Wake::from_args(&args(&[BACKGROUND_ARG])), None);
+
+        let pending = PendingWake::default();
+        assert_eq!(pending.hold_or_pass(Wake::Popover), None);
+        assert_eq!(pending.hold_or_pass(Wake::Main), None);
+        // The main window wins over a later popover toggle.
+        assert_eq!(pending.hold_or_pass(Wake::Popover), None);
+        assert_eq!(pending.ready(), Some(Wake::Main));
+        assert_eq!(pending.hold_or_pass(Wake::Popover), Some(Wake::Popover));
+        assert_eq!(pending.ready(), None);
+    }
 
     #[test]
     fn web_ui_is_only_taken_from_the_given_folders() {

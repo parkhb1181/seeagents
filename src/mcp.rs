@@ -626,23 +626,22 @@ where
     Fut: Future<Output = Value>,
 {
     let mut lines = input.lines();
-    let mut reading = true;
     // Delegations share the session-resume file and may write into the same
     // checkout. Keep those calls serial while servicing other requests.
     let delegate_slot = tokio::sync::Mutex::new(());
     let mut pending = FuturesUnordered::new();
     let mut active = HashMap::<Value, AbortHandle>::new();
-    while reading || !pending.is_empty() {
+    loop {
         let response = tokio::select! {
             Some((id, result)) = pending.next(), if !pending.is_empty() => {
                 active.remove(&id);
                 let Ok(reply) = result else { continue };
                 reply
             }
-            line = lines.next_line(), if reading => {
+            line = lines.next_line() => {
                 let Some(line) = line? else {
-                    reading = false;
-                    continue;
+                    // Dropping pending futures releases the queue and kill-on-drop children.
+                    break;
                 };
                 let Ok(req) = serde_json::from_str::<Value>(&line) else { continue };
                 let method = req.get("method").and_then(Value::as_str).unwrap_or("");
@@ -957,6 +956,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn eof_releases_running_and_queued_delegations() {
+        let (client, server) = io::duplex(4096);
+        let (input, output) = io::split(server);
+        let (started, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(serve_mcp(BufReader::new(input), output, move |_, id| {
+            let started = started.clone();
+            async move {
+                started.send(id).unwrap();
+                std::future::pending().await
+            }
+        }));
+        let (_, mut write) = io::split(client);
+        for id in [1, 2] {
+            let request =
+                json!({"method":"tools/call","id":id,"params":{"name":"seeagents_delegate"}});
+            write
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        assert_eq!(events.recv().await, Some(json!(1)));
+        write.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(events.recv().await, None);
+    }
+
+    #[tokio::test]
     async fn pending_call_allows_ping_and_cancellation_by_id() {
         let (client, server) = io::duplex(4096);
         let (input, output) = io::split(server);
@@ -967,6 +997,9 @@ mod tests {
                 if id == "long" {
                     std::future::pending::<()>().await;
                 }
+                if id == "next" {
+                    return json!({"id":id});
+                }
                 handle_mcp_request(req, id).await
             },
         ));
@@ -975,7 +1008,7 @@ mod tests {
         write
             .write_all(
                 concat!(
-                    "{\"method\":\"tools/call\",\"id\":\"long\"}\n",
+                    "{\"method\":\"tools/call\",\"id\":\"long\",\"params\":{\"name\":\"seeagents_delegate\"}}\n",
                     "{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n",
                     "{\"method\":\"ping\",\"id\":1}\n",
                 )
@@ -996,6 +1029,22 @@ mod tests {
             )
             .await
             .unwrap();
+        // The next serial delegation must run before the client disconnects.
+        let next =
+            json!({"method":"tools/call","id":"next","params":{"name":"seeagents_delegate"}});
+        write
+            .write_all(format!("{next}\n").as_bytes())
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(3), replies.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&reply).unwrap(),
+            json!({"id":"next"})
+        );
         write.shutdown().await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), task)
             .await

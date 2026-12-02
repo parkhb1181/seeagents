@@ -41,7 +41,7 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{RwLock, oneshot},
+    sync::{RwLock, watch},
     task::JoinHandle,
 };
 use tower_http::services::{ServeDir, ServeFile};
@@ -146,7 +146,7 @@ pub struct ServerHandle {
     port_file: PathBuf,
     remote: Arc<remote::Remote>,
     oauth: Arc<OAuthManager>,
-    shutdown: Option<oneshot::Sender<()>>,
+    shutdown: Option<watch::Sender<bool>>,
     serve_task: Option<JoinHandle<()>>,
     background: Vec<JoinHandle<()>>,
 }
@@ -178,64 +178,95 @@ impl ServerHandle {
         &self.data_dir
     }
 
-    /// This user's API token (see [`security`]): what the desktop shell hands its windows.
+    /// Browser credential for this run, handed to the desktop shell's windows.
     pub fn api_token(&self) -> &str {
         &self.api_token
     }
 
-    fn stop_background(&mut self) -> Vec<tokio::sync::watch::Receiver<bool>> {
-        #[allow(unused_mut)]
-        let mut terminals = Vec::new();
+    fn begin_shutdown(&mut self) -> bool {
+        let Some(closing) = self.shutdown.take() else {
+            return false;
+        };
+        closing.send_replace(true);
+        self.oauth.shutdown();
         for task in self.background.drain(..) {
             task.abort();
         }
-        if let Some(tx) = self.shutdown.take() {
-            self.remote.shutdown();
-            #[cfg(not(test))]
-            crate::notices::stop_watcher();
-            self.oauth.shutdown();
-            #[cfg(not(test))] // tests share one process: never end another test's terminal
-            {
-                terminals = crate::terminal::close_all();
-            }
-            let _ = std::fs::remove_file(&self.port_file);
-            let _ = tx.send(());
-        }
-        terminals
+        let _ = std::fs::remove_file(&self.port_file);
+        true
     }
 
-    /// Stop accepting connections, let in-flight requests finish (up to 1.5 seconds),
-    /// stop the background jobs, end the agent processes SeeAgents runs itself (up to
-    /// 3 seconds) and remove the port file.
+    /// Close admission first, then drain connections and child processes concurrently.
     pub async fn shutdown(mut self) {
-        let terminals = self.stop_background();
-        // In-flight requests get a moment; the page's open connections (live
-        // streams, keep-alive) are not worth keeping the app from quitting.
-        if let Some(mut task) = self.serve_task.take()
-            && tokio::time::timeout(Duration::from_millis(1500), &mut task)
-                .await
-                .is_err()
-        {
-            task.abort();
-            let _ = task.await;
-        }
-        if tokio::time::timeout(Duration::from_secs(3), async {
-            for mut done in terminals {
-                let _ = done.wait_for(|finished| *finished).await;
+        let start = Instant::now();
+        self.begin_shutdown();
+        let remote = Arc::clone(&self.remote);
+        let phone = tokio::task::spawn_blocking(move || {
+            remote.shutdown();
+            #[cfg(not(test))]
+            crate::notices::stop_watcher();
+            tracing::info!(ms = start.elapsed().as_millis(), "phone shutdown complete");
+        });
+        let http = async {
+            if let Some(mut task) = self.serve_task.take()
+                && tokio::time::timeout(Duration::from_millis(1500), &mut task)
+                    .await
+                    .is_err()
+            {
+                tracing::warn!("HTTP drain timed out");
+                task.abort();
+                let _ = task.await;
             }
-        })
-        .await
-        .is_err()
-        {
-            tracing::warn!("terminals did not all stop in time");
+            tracing::info!(ms = start.elapsed().as_millis(), "HTTP drain complete");
+        };
+        let terminals = async {
+            #[cfg(not(test))]
+            {
+                let closing = tokio::task::spawn_blocking(crate::terminal::close_all);
+                match closing.await {
+                    Ok(terminals) => {
+                        tracing::info!(
+                            ms = start.elapsed().as_millis(),
+                            "terminal close requested"
+                        );
+                        if tokio::time::timeout(Duration::from_secs(3), async {
+                            for mut done in terminals {
+                                let _ = done.wait_for(|finished| *finished).await;
+                            }
+                        })
+                        .await
+                        .is_err()
+                        {
+                            tracing::warn!("terminals did not all stop in time");
+                        }
+                    }
+                    Err(error) => tracing::warn!(%error, "terminal shutdown failed"),
+                }
+            }
+            tracing::info!(ms = start.elapsed().as_millis(), "terminal drain finished");
+        };
+        // Keep cleanup and the directory lease alive if the desktop stops waiting.
+        let lease = Arc::clone(&self.oauth);
+        let owned_task = tokio::spawn(async move {
+            let _lease = lease;
+            owned::stop_all().await;
+            tracing::info!(
+                ms = start.elapsed().as_millis(),
+                "owned session drain complete"
+            );
+        });
+        let owned = async {
+            match tokio::time::timeout(Duration::from_millis(7500), owned_task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "owned session shutdown failed"),
+                Err(_) => tracing::warn!("owned session cleanup continuing after drain deadline"),
+            }
+        };
+        let (_, phone, _, _) = tokio::join!(owned, phone, http, terminals);
+        if let Err(error) = phone {
+            tracing::warn!(%error, "phone shutdown failed");
         }
-        if tokio::time::timeout(Duration::from_secs(3), owned::stop_all())
-            .await
-            .is_err()
-        {
-            tracing::warn!("owned sessions did not all stop in time");
-        }
-        tracing::info!("server stopped");
+        tracing::info!(ms = start.elapsed().as_millis(), "server stopped");
     }
 
     /// Wait until the server task ends on its own (it normally never does).
@@ -249,7 +280,14 @@ impl ServerHandle {
 
 impl Drop for ServerHandle {
     fn drop(&mut self) {
-        self.stop_background();
+        if self.begin_shutdown() {
+            self.remote.shutdown();
+            #[cfg(not(test))]
+            {
+                crate::notices::stop_watcher();
+                crate::terminal::close_all();
+            }
+        }
     }
 }
 
@@ -501,17 +539,29 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     let serves_ui = static_dir.is_some();
     // Ends the live feeds on shutdown: graceful shutdown waits for open streams.
     let (closing_tx, closing_rx) = tokio::sync::watch::channel(false);
+    let mut shutdown_rx = closing_rx.clone();
+    let admission = closing_rx.clone();
     let app = build_router(Arc::clone(&state), static_dir.clone())
+        .layer(axum::middleware::from_fn(
+            move |req, next: axum::middleware::Next| {
+                let closing = *admission.borrow();
+                async move {
+                    if closing {
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    } else {
+                        next.run(req).await
+                    }
+                }
+            },
+        ))
         .layer(axum::Extension(Closing(closing_rx)));
     // Phone requests are checked against an allow-list, then served by this same router.
     state.remote.attach(app.clone(), addr, static_dir);
 
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let serve_task = tokio::spawn(async move {
         let served = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
-                let _ = shutdown_rx.await;
-                let _ = closing_tx.send(true);
+                let _ = shutdown_rx.wait_for(|closed| *closed).await;
             })
             .await;
         if let Err(error) = served {
@@ -540,11 +590,11 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     Ok(ServerHandle {
         addr,
         data_dir,
-        api_token,
+        api_token: state.guard.browser_token().to_owned(),
         port_file,
         remote: Arc::clone(&state.remote),
         oauth: Arc::clone(&state.oauth),
-        shutdown: Some(shutdown_tx),
+        shutdown: Some(closing_tx),
         serve_task: Some(serve_task),
         background,
     })
@@ -3644,10 +3694,8 @@ mod tests {
         let (server, dir) = start("token").await;
         let url = server.url();
         // The token is in the data directory, owner-only.
-        assert_eq!(
-            security::read_token(&dir).as_deref(),
-            Some(server.api_token())
-        );
+        let cli_token = security::read_token(&dir).unwrap();
+        assert_ne!(cli_token, server.api_token());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -3724,11 +3772,19 @@ mod tests {
         assert_eq!(json_of(first).await["token"], server.api_token());
         assert_eq!(exchange(ticket).await.unwrap().status(), 401);
         assert_eq!(exchange("nope".into()).await.unwrap().status(), 401);
-        // The same token survives a restart (CLI and open browser tabs keep working).
+        // Only the CLI token survives a restart.
         let token = server.api_token().to_owned();
         server.shutdown().await;
         let again = run(quiet(&dir)).await.unwrap();
-        assert_eq!(again.api_token(), token);
+        for (credential, status) in [(token, 401), (cli_token, 200)] {
+            let response = anon
+                .get(format!("{}/api/settings", again.url()))
+                .bearer_auth(credential)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+        }
         again.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -3799,7 +3855,7 @@ mod tests {
         let (server, dir) = start("proof").await;
         let client = http();
         let url = server.url();
-        let token = server.api_token().to_owned();
+        let token = security::read_token(&dir).unwrap();
         assert_eq!(
             verify_server(&client, url.clone(), &token).await.unwrap(),
             url
@@ -3834,7 +3890,7 @@ mod tests {
     #[tokio::test]
     async fn a_relayed_health_proof_is_not_trusted() {
         let (server, dir) = start("proof-relay").await;
-        let token = server.api_token().to_owned();
+        let token = security::read_token(&dir).unwrap();
         let real = server.url();
         let relay = Router::new().route(
             "/api/health",
@@ -4489,7 +4545,8 @@ mod tests {
         server.shutdown().await;
         let server = run(quiet(&dir)).await.unwrap();
         let reloaded = json_of(
-            http.get(format!("{}/api/settings", server.url()))
+            authed(&server)
+                .get(format!("{}/api/settings", server.url()))
                 .send()
                 .await
                 .unwrap(),

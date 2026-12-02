@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, MessageSquarePlus, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
-import { notesPrompt, parseDiff, type DiffFile, type DiffLine, type LineNote } from '../lib/diff';
-import type { PaneRef, ReviewResp } from '../types';
-import { Skeleton, StateCard } from './ui';
+import { notesPrompt, parseDiff, splitRows, type DiffFile, type DiffLine, type LineNote } from '../lib/diff';
+import type { BoardSession, ChatEvent, GitAction, PaneRef, ReviewArea, ReviewResp } from '../types';
+import { Dialog, Skeleton, StateCard } from './ui';
+import { phoneMode } from '../lib/phone';
+import type { highlightLine, langOf } from '../lib/highlight';
 import { GitBar } from './GitBar';
 
 const noteKey = (path: string, l: DiffLine) => `${path}:${l.kind === 'del' ? `-${l.old}` : l.new}`;
@@ -13,7 +15,7 @@ const noteKey = (path: string, l: DiffLine) => `${path}:${l.kind === 'del' ? `-$
  * "Review changes": what the session changed in its folder, file by file. Click a line to
  * leave a note; the notes go into the message box as one message for the agent.
  */
-export function ReviewPanel({ pane, title, onInsert }: { pane: PaneRef; title: string; onInsert: (text: string) => void }) {
+export function ReviewPanel({ pane, title, onInsert, session, events = [], running = false }: { pane: PaneRef; title: string; onInsert: (text: string) => void; session?: BoardSession; events?: ChatEvent[]; running?: boolean }) {
   const { t } = useT();
   const [data, setData] = useState<ReviewResp | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -22,18 +24,53 @@ export function ReviewPanel({ pane, title, onInsert }: { pane: PaneRef; title: s
   const [notes, setNotes] = useState<Map<string, LineNote>>(() => new Map());
   const [editing, setEditing] = useState<string | null>(null);
 
+  const [area, setArea] = useState<ReviewArea>('all');
+  const [filter, setFilter] = useState('');
+  const [split, setSplit] = useState(false);
+  const [syntax, setSyntax] = useState<{ highlightLine: typeof highlightLine; langOf: typeof langOf } | null>(null);
+  const [actionError, setActionError] = useState('');
+  const [mutating, setMutating] = useState(false);
+  const [discard, setDiscard] = useState<{ path: string; hunk?: string } | null>(null);
+  const request = useRef(0);
+  const desktop = !phoneMode();
+  useEffect(() => { let active = true; import('../lib/highlight').then((m) => { if (active) setSyntax(m); }); return () => { active = false; }; }, []);
+
   const load = () => {
+    const seq = ++request.current;
     setBusy(true);
-    api.getReview(pane.provider, pane.id).then(
-      (r) => {
-        setData(r);
-        setError(null);
-      },
-      (e: unknown) => setError(e instanceof Error ? e.message : String(e)),
-    ).finally(() => setBusy(false));
+    api.getReview(pane.provider, pane.id, area).then(
+      (r) => { if (request.current === seq) { setData(r); setError(null); } },
+      (e: unknown) => { if (request.current === seq) setError(e instanceof Error ? e.message : String(e)); },
+    ).finally(() => { if (request.current === seq) setBusy(false); });
   };
-  useEffect(load, [pane.provider, pane.id]);
-  const files = useMemo(() => (data ? parseDiff(data.diff) : []), [data]);
+  useEffect(() => { setError(null); load(); return () => { request.current++; }; }, [pane.provider, pane.id, area]);
+  const states = data?.files ?? [];
+  const files = useMemo(() => {
+    if (!data) return [];
+    const parsed = parseDiff(data.diff);
+    for (const f of data.files ?? []) {
+      if (area === 'staged' && f.staged === ' ') continue;
+      if (area === 'unstaged' && f.unstaged === ' ') continue;
+      if (!parsed.some((p) => p.path === f.path)) parsed.push({ path: f.path, hunks: [], added: 0, removed: 0, binary: false, status: f.untracked || f.staged === 'A' ? 'added' : f.staged === 'D' || f.unstaged === 'D' ? 'deleted' : 'modified' });
+    }
+    return parsed;
+  }, [data, area]);
+  const operate = async (action: GitAction, path: string, hunk?: string) => {
+    setMutating(true); setActionError('');
+    try {
+      const result = hunk === undefined ? await api.gitFiles(pane.provider, pane.id, action, [path]) : await api.gitHunk(pane.provider, pane.id, action, path, hunk);
+      if (result.backups.length) setActionError(t('review.backups', { paths: result.backups.join(', ') }));
+    } catch (e) { setActionError(e instanceof Error ? e.message : String(e)); }
+    finally { setMutating(false); load(); }
+  };
+  const actions = (path: string, staged: boolean, unstaged: boolean, hunk?: string) => (
+    <div className="review-actions" aria-label={hunk ? hunk.split('\n')[0] : path}>
+      {unstaged && <button className="btn" disabled={busy || mutating || running} onClick={() => void operate('stage', path, hunk)}>{t('review.stage')}</button>}
+      {staged && <button className="btn" disabled={busy || mutating || running} onClick={() => void operate('unstage', path, hunk)}>{t('review.unstage')}</button>}
+      {unstaged && <button className="btn" disabled={busy || mutating || running} onClick={() => setDiscard({ path, hunk })}>{t('review.discard')}</button>}
+    </div>
+  );
+  const code = (path: string, line: DiffLine) => syntax ? syntax.highlightLine(line.text, syntax.langOf(path)).map((token, i) => <span key={i} className={token.kind ? 'diff-syntax-' + token.kind : undefined}>{token.text}</span>) : line.text;
 
   const startNote = (file: DiffFile, l: DiffLine) => {
     const key = noteKey(file.path, l);
@@ -57,7 +94,7 @@ export function ReviewPanel({ pane, title, onInsert }: { pane: PaneRef; title: s
     setEditing(null);
   };
 
-  if (error) return <p className="inline-error review-pad" role="alert">{t('common.failed', { msg: error })}</p>;
+  if (error) return <div className="review-pad"><p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p><button className="btn" onClick={load}>{t('review.refresh')}</button></div>;
   if (!data) return <div className="review-pad"><Skeleton lines={6} /></div>;
   if (!data.repo) return <div className="review-pad"><StateCard title={t('review.noRepo')} body={t('review.noRepoBody')} /></div>;
 
@@ -92,12 +129,21 @@ export function ReviewPanel({ pane, title, onInsert }: { pane: PaneRef; title: s
           <RefreshCw size={14} aria-hidden="true" />
         </button>
       </header>
-      <GitBar pane={pane} title={title} dirty={files.length > 0} onInsert={onInsert} onChanged={load} />
-      {files.length === 0 && <div className="review-pad"><StateCard title={t('review.clean')} body={t('review.cleanBody')} /></div>}
+      <GitBar pane={pane} title={title} dirty={states.length > 0 || files.length > 0} staged={states.some((f) => f.staged !== ' ')} blocked={mutating || busy || running} session={session} events={events} revision={data} onInsert={onInsert} onChanged={load} />
+      <div className="review-tools">
+        <select className="input" aria-label={t('review.area')} value={area} disabled={mutating} onChange={(e) => setArea(e.target.value as ReviewArea)}>
+          <option value="all">{t('review.all')}</option><option value="unstaged">{t('review.unstaged')}</option><option value="staged">{t('review.staged')}</option>
+        </select>
+        <input className="input" aria-label={t('review.filter')} placeholder={t('review.filter')} value={filter} onChange={(e) => setFilter(e.target.value)} />
+        <button className="btn" aria-pressed={split} onClick={() => setSplit(!split)}>{t('review.split')}</button>
+      </div>
+      {actionError && <p className="review-pad small" role="status">{actionError}</p>}
+      {files.length === 0 && <div className="review-pad"><StateCard title={t('review.clean')} body={area === 'all' ? t('review.cleanBody') : t('review.cleanScope')} /></div>}
       {data.truncated && <p className="muted small review-pad">{t('review.truncated')}</p>}
       <div className="review-files">
-        {files.map((f) => {
+        {files.filter((f) => f.path.toLowerCase().includes(filter.toLowerCase())).map((f) => {
           const open = !closed.has(f.path);
+          const state = states.find((s) => s.path === f.path);
           return (
             <div key={f.path} className="review-file">
               <button
@@ -122,42 +168,52 @@ export function ReviewPanel({ pane, title, onInsert }: { pane: PaneRef; title: s
                 <span className="diff-add">+{f.added}</span>
                 <span className="diff-del">−{f.removed}</span>
               </button>
+              {desktop && state && actions(f.path, area !== 'unstaged' && state.staged !== ' ', area !== 'staged' && state.unstaged !== ' ')}
               {open && f.binary && <p className="muted small review-pad">{t('review.binary')}</p>}
               {open &&
                 f.hunks.map((h, hi) => (
-                  <table key={hi} className="diff-table">
+                  <div key={hi}>
+                    {desktop && state && (area === 'staged' || !state.untracked) && !data.truncated && h.lines.length > 0 && area !== 'all' && actions(f.path, area === 'staged', area === 'unstaged', h.raw)}
+                    <table className={`diff-table${split ? ' diff-split' : ''}`}>
                     <tbody>
-                      <tr className="diff-hunk">
-                        <td colSpan={3}>{h.header}</td>
-                      </tr>
-                      {h.lines.map((l, li) => {
+                      <tr className="diff-hunk"><td colSpan={split ? 4 : 3}>{h.header}</td></tr>
+                      {split ? splitRows(h.lines).map(({ left, right }, li) => (
+                        <SplitLine key={li} left={left} right={right} render={(l) => code(f.path, l)}
+                          noteFor={(l) => notes.get(noteKey(f.path, l))?.note}
+                          editing={(l) => editing === noteKey(f.path, l)}
+                          onStart={(l) => startNote(f, l)} onSave={(l, draft) => saveNote(f, l, draft)}
+                          onCancel={() => setEditing(null)} />
+                      )) : h.lines.map((l, li) => {
                         const key = noteKey(f.path, l);
                         const note = notes.get(key);
                         return (
-                          <LineRow
-                            key={li}
-                            line={l}
-                            note={note?.note}
-                            editing={editing === key}
-                            onStart={() => startNote(f, l)}
-                            onSave={(draft) => saveNote(f, l, draft)}
-                            onCancel={() => setEditing(null)}
-                          />
+                          <LineRow key={li} line={l} code={code(f.path, l)} note={note?.note} editing={editing === key}
+                            onStart={() => startNote(f, l)} onSave={(draft) => saveNote(f, l, draft)} onCancel={() => setEditing(null)} />
                         );
                       })}
                     </tbody>
-                  </table>
+                    </table>
+                  </div>
                 ))}
             </div>
           );
         })}
       </div>
+      {discard && <Dialog title={t('review.discard')} onClose={() => setDiscard(null)}>
+        <p>{t('review.confirmDiscard', { path: discard.path })}</p>
+        {discard.hunk && <p className="muted small">{discard.hunk.split('\n')[0]}</p>}
+        <div className="btn-row">
+          <button className="btn btn-danger" disabled={busy || mutating || running} onClick={() => { const { path, hunk } = discard; setDiscard(null); void operate('discard', path, hunk); }}>{t('review.discard')}</button>
+          <button className="btn" onClick={() => setDiscard(null)}>{t('common.cancel')}</button>
+        </div>
+      </Dialog>}
     </section>
   );
 }
 
 function LineRow({
   line,
+  code,
   note,
   editing,
   onStart,
@@ -165,6 +221,7 @@ function LineRow({
   onCancel,
 }: {
   line: DiffLine;
+  code: React.ReactNode;
   note?: string;
   editing: boolean;
   onStart: () => void;
@@ -183,7 +240,7 @@ function LineRow({
             <MessageSquarePlus size={12} aria-hidden="true" />
           </button>
           <span className="diff-sign" aria-hidden="true">{sign}</span>
-          {line.text || ' '}
+          {code || ' '}
         </td>
       </tr>
       {(editing || note) && (
@@ -230,4 +287,27 @@ function NoteEditor({ initial, onSave, onCancel }: { initial: string; onSave: (d
       </div>
     </div>
   );
+}
+
+export function SplitLine({ left, right, render, noteFor, editing, onStart, onSave, onCancel }: {
+  left: DiffLine | null; right: DiffLine | null; render: (line: DiffLine) => React.ReactNode;
+  noteFor?: (line: DiffLine) => string | undefined; editing?: (line: DiffLine) => boolean;
+  onStart?: (line: DiffLine) => void; onSave?: (line: DiffLine, draft: string) => void; onCancel?: () => void;
+}) {
+  const { t } = useT();
+  const lines = left === right ? [right] : [left, right];
+  return <>
+    <tr>{([left, right] as const).map((l, side) => (
+      <React.Fragment key={side}>
+        <td className="diff-no">{side === 0 ? l?.old : l?.new}</td>
+        <td className={`diff-code diff-side-${l?.kind ?? 'empty'}`}>
+          {l && onStart && (side === 1 || left !== right) && <button type="button" className="diff-note-btn" title={t('review.addNote')} aria-label={t('review.addNote')} onClick={() => onStart(l)}><MessageSquarePlus size={12} /></button>}
+          {l && render(l)}
+        </td>
+      </React.Fragment>
+    ))}</tr>
+    {lines.map((l, i) => l && (editing?.(l) || noteFor?.(l)) && <tr key={i} className="diff-note-row"><td colSpan={4}>
+      {editing?.(l) ? <NoteEditor initial={noteFor?.(l) ?? ''} onSave={(draft) => onSave?.(l, draft)} onCancel={() => onCancel?.()} /> : <button className="diff-note-show" onClick={() => onStart?.(l)}>{noteFor?.(l)}</button>}
+    </td></tr>)}
+  </>;
 }

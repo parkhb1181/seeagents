@@ -5287,3 +5287,32 @@ body.is-tray {
 .rewind-files li { display: flex; gap: 8px; padding: 4px 0; align-items: baseline; }
 .rewind-files li span { flex: 0 0 auto; }
 .rewind-files code { min-width: 0; overflow-wrap: anywhere; }
+/* Review controls and side-by-side diff. */
+.review-head, .review-tools, .review-actions, .git-commit {
+  flex-wrap: wrap;
+}
+.review-tools, .review-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+}
+.review-tools { border-bottom: 1px solid var(--border); }
+.review-tools .input { min-width: 0; flex: 1 1 100px; }
+.review-actions { justify-content: flex-end; }
+.diff-split { table-layout: fixed; }
+.diff-split .diff-no { width: 3em; }
+.diff-split .diff-code { width: auto; padding: 0 6px; vertical-align: top; }
+.diff-side-add { background: color-mix(in srgb, var(--running) 12%, transparent); }
+.diff-side-del { background: color-mix(in srgb, var(--failed) 12%, transparent); }
+.diff-side-empty { background: var(--surface-2); }
+.diff-syntax-kw { color: var(--accent); font-weight: 600; }
+.diff-syntax-str { color: var(--running); }
+.diff-syntax-num { color: var(--warning, var(--accent)); }
+.diff-syntax-com { color: var(--text-2); font-style: italic; }
+.git-pr-form { display: grid; gap: 6px; flex: 1 1 100%; min-width: 0; }
+.git-pr-form .input { width: 100%; box-sizing: border-box; }
+.git-branch { overflow-wrap: anywhere; min-width: 0; }
+.diff-split .diff-code { padding-left: 20px; }
+.git-commit { min-width: 0; max-width: 100%; }
+.git-commit textarea.input { height: auto; min-height: 32px; }

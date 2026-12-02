@@ -1220,7 +1220,7 @@ function PaneView({
             </Suspense>
           ) : review ? (
             <Suspense fallback={<div className="tx-wrap"><Skeleton lines={3} /></div>}>
-              <ReviewPanel pane={paneRef} title={title} onInsert={onReviewInsert} />
+              <ReviewPanel key={here} pane={paneRef} title={title} onInsert={onReviewInsert} session={session} events={state.events} running={liveRunning || session.status === 'running' || session.status === 'needs'} />
             </Suspense>
           ) : (
             <Transcript

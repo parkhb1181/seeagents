@@ -21,6 +21,30 @@ pub struct Review {
     /// Unified diff (`git diff HEAD`, then new files as additions).
     pub diff: String,
     pub truncated: bool,
+    /// Each changed path and where its change is (index / work tree), for staging.
+    pub files: Vec<crate::git_ops::FileState>,
+}
+
+/// Which changes a review shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Area {
+    /// Everything against `HEAD`, new files included.
+    #[default]
+    All,
+    /// Not staged yet: the work tree against the index, new files included.
+    Unstaged,
+    /// Staged: the index against `HEAD`.
+    Staged,
+}
+
+impl Area {
+    pub fn parse(s: Option<&str>) -> Self {
+        match s {
+            Some("unstaged") => Self::Unstaged,
+            Some("staged") => Self::Staged,
+            _ => Self::All,
+        }
+    }
 }
 
 /// `-c` overrides that switch off every content filter the repository configures
@@ -55,7 +79,11 @@ pub fn filters_off(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-async fn git_capped(cwd: &Path, args: &[&str], limit: usize) -> Result<(Vec<u8>, bool), String> {
+pub(crate) async fn git_capped(
+    cwd: &Path,
+    args: &[&str],
+    limit: usize,
+) -> Result<(Vec<u8>, bool), String> {
     use tokio::io::AsyncReadExt;
 
     let off = filters_off(cwd);
@@ -119,7 +147,7 @@ async fn git_capped(cwd: &Path, args: &[&str], limit: usize) -> Result<(Vec<u8>,
         .map_err(|_| "git_timeout")?
 }
 
-async fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) async fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let (output, truncated) = git_capped(cwd, args, MAX_DIFF).await?;
     if truncated {
         return Err("git_output_too_large".into());
@@ -163,7 +191,12 @@ fn new_file_diff(root: &Path, rel: &str) -> Result<String, &'static str> {
 }
 
 /// The review for a folder (tests call this directly).
+#[cfg(test)]
 pub async fn review_dir(cwd: &str) -> Result<Review, String> {
+    review_dir_area(cwd, Area::All).await
+}
+
+pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
     let dir = Path::new(cwd);
     if !dir.is_dir() {
         return Err("no_folder".into());
@@ -177,43 +210,42 @@ pub async fn review_dir(cwd: &str) -> Result<Review, String> {
             repo: false,
             diff: String::new(),
             truncated: false,
+            files: Vec::new(),
         });
     }
     // An unborn branch has no HEAD: diff the index then.
     let has_head = git(dir, &["rev-parse", "--verify", "-q", "HEAD"])
         .await
         .is_ok();
-    let base: &[&str] = if has_head {
-        &[
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-U3",
-            "HEAD",
-            "--",
-            ".",
-        ]
-    } else {
-        &[
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-U3",
-            "--cached",
-            "--",
-            ".",
-        ]
-    };
+    let mut base = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--no-relative",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "-U3",
+    ];
+    match area {
+        Area::All if has_head => base.push("HEAD"),
+        // An unborn branch has nothing to compare with but the index.
+        Area::All | Area::Staged => base.push("--cached"),
+        Area::Unstaged => {}
+    }
+    base.extend(["--", "."]);
+    let base = base.as_slice();
     let (tracked, mut truncated) = git_capped(dir, base, MAX_DIFF).await?;
     let mut diff = String::from_utf8_lossy(&tracked).into_owned();
-    if !truncated {
+    if !truncated && area != Area::Staged {
+        let root = crate::git_ops::toplevel(dir).await?;
         let (mut untracked, paths_cut) = git_capped(
             dir,
             &[
                 "ls-files",
                 "--others",
+                "--full-name",
                 "--exclude-standard",
                 "-z",
                 "--",
@@ -234,7 +266,7 @@ pub async fn review_dir(cwd: &str) -> Result<Review, String> {
         {
             let rel = String::from_utf8_lossy(bytes);
             let result = if index < MAX_NEW_FILES {
-                new_file_diff(dir, &rel)
+                new_file_diff(&root, &rel)
             } else {
                 Err("new file count limit")
             };
@@ -261,23 +293,28 @@ pub async fn review_dir(cwd: &str) -> Result<Review, String> {
         }
         diff.truncate(cut);
     }
+    let mut files = crate::git_ops::file_states(dir).await?;
     if crate::settings::current().privacy.redact_secrets {
         diff = crate::board::redact::redact(&diff);
+        // The path is also an operation identifier; do not expose it when masked
+        // or turn a masked path into a potentially ambiguous file operation.
+        files.retain(|f| crate::board::redact::redact(&f.path) == f.path);
     }
     Ok(Review {
         cwd: cwd.to_owned(),
         repo: true,
         diff,
         truncated,
+        files,
     })
 }
 
-/// `GET /api/sessions/{provider}/{id}/diff`
-pub async fn review_session(provider: &str, id: &str) -> Result<Review, String> {
+/// `GET /api/sessions/{provider}/{id}/diff[?area=unstaged|staged]`
+pub async fn review_session(provider: &str, id: &str, area: Area) -> Result<Review, String> {
     let cwd = crate::remote::board_cwd(provider, id)
         .await
         .ok_or("not_found")?;
-    review_dir(&cwd).await
+    review_dir_area(&cwd, area).await
 }
 
 // ── branch, pull request and CI checks (gh) ──────────────────────────────────
@@ -312,8 +349,13 @@ pub struct GitStatus {
     pub pr: Option<PullRequest>,
 }
 
-async fn gh(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) async fn gh(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let bin = crate::platform::find_cli_binary("gh").ok_or("no_gh")?;
+    gh_at(&bin, cwd, args).await
+}
+
+/// `gh` from a given path (tests use a stand-in).
+pub(crate) async fn gh_at(bin: &Path, cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.current_dir(cwd)
         .args(args)
@@ -326,7 +368,12 @@ async fn gh(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         .await
         .map_err(|_| "gh_timeout")?
         .map_err(|e| format!("gh: {e}"))?;
-    if !out.status.success() {
+    // gh pr checks exits 1 for failed checks and 8 for pending checks, while
+    // still emitting the requested JSON. Those are valid check results.
+    let check_result = args.starts_with(&["pr", "checks"])
+        && matches!(out.status.code(), Some(1 | 8))
+        && serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout).is_ok();
+    if !out.status.success() && !check_result {
         return Err(String::from_utf8_lossy(&out.stderr)
             .trim()
             .chars()
@@ -344,7 +391,7 @@ pub fn run_id_of(link: &str) -> Option<String> {
 }
 
 async fn branch_status(dir: &Path) -> GitStatus {
-    let branch = git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+    let branch = git(dir, &["symbolic-ref", "--short", "HEAD"])
         .await
         .ok()
         .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
@@ -440,9 +487,15 @@ pub async fn failed_log(provider: &str, id: &str, run: &str) -> Result<String, S
     Ok(crate::board::redact::redact(&tail))
 }
 
-/// Commit everything in the session's folder (`git add -A` + `git commit -m`).
-/// The repository's own hooks run as they would for the user.
-pub async fn commit(provider: &str, id: &str, message: &str) -> Result<String, String> {
+/// Commit everything in the session's folder (`git add -A` + `git commit -m`), or with
+/// `staged_only` just what is staged. The repository's own hooks run as they would
+/// for the user.
+pub async fn commit(
+    provider: &str,
+    id: &str,
+    message: &str,
+    staged_only: bool,
+) -> Result<String, String> {
     let msg = message.trim();
     if msg.is_empty() || msg.len() > 5000 {
         return Err("bad_message".into());
@@ -450,7 +503,58 @@ pub async fn commit(provider: &str, id: &str, message: &str) -> Result<String, S
     let cwd = crate::remote::board_cwd(provider, id)
         .await
         .ok_or("not_found")?;
+    if staged_only {
+        return commit_staged_dir(Path::new(&cwd), msg).await;
+    }
     commit_dir(Path::new(&cwd), msg).await
+}
+
+/// Commit the index as it is. Something staged outside the session's folder would go
+/// in too, so that is refused, as is an empty index.
+pub(crate) async fn commit_staged_dir(dir: &Path, msg: &str) -> Result<String, String> {
+    if operation_in_progress(dir).await?
+        && !git(dir, &["rev-parse", "--show-prefix"])
+            .await?
+            .trim_ascii()
+            .is_empty()
+    {
+        return Err("operation_in_progress".into());
+    }
+    let inside = git(
+        dir,
+        &[
+            "diff",
+            "--cached",
+            "--no-renames",
+            "--no-relative",
+            "--name-only",
+            "-z",
+            "--",
+            ".",
+        ],
+    )
+    .await?;
+    let all = git(
+        dir,
+        &[
+            "diff",
+            "--cached",
+            "--no-renames",
+            "--no-relative",
+            "--name-only",
+            "-z",
+        ],
+    )
+    .await?;
+    if all.is_empty() {
+        return Err("nothing_staged".into());
+    }
+    if inside != all {
+        return Err("staged_outside".into());
+    }
+    git_plain(dir, &["commit", "-m", msg]).await?;
+    let head = git(dir, &["rev-parse", "--short", "HEAD"]).await?;
+    Ok(String::from_utf8_lossy(&head).trim().to_owned())
 }
 
 async fn commit_dir(dir: &Path, msg: &str) -> Result<String, String> {
@@ -646,8 +750,19 @@ pub async fn create_pr(
     let cwd = crate::remote::board_cwd(provider, id)
         .await
         .ok_or("not_found")?;
-    let out = gh(
-        Path::new(&cwd),
+    let bin = crate::platform::find_cli_binary("gh").ok_or("no_gh")?;
+    create_pr_at(&bin, Path::new(&cwd), title, body).await
+}
+
+pub(crate) async fn create_pr_at(
+    bin: &Path,
+    dir: &Path,
+    title: &str,
+    body: &str,
+) -> Result<String, String> {
+    let out = gh_at(
+        bin,
+        dir,
         &["pr", "create", "--title", title, "--body", body],
     )
     .await?;
@@ -660,7 +775,7 @@ pub async fn create_pr(
 }
 
 /// Git as the user runs it (hooks on), for commit and push.
-async fn git_plain(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) async fn git_plain(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(dir)
         .args(args)

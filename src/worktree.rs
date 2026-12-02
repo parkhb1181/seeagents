@@ -123,6 +123,23 @@ pub async fn create_with(cwd: &Path, name: &str, base: Option<&str>) -> Result<C
         .parent()
         .ok_or("not_a_repo")?
         .join(format!("{repo_name}.worktrees"));
+    let expected_parent = root
+        .parent()
+        .ok_or("not_a_repo")?
+        .canonicalize()
+        .map_err(|e| e.to_string())?
+        .join(format!("{repo_name}.worktrees"));
+    let check_parent = || {
+        if std::fs::symlink_metadata(&parent_dir).is_ok_and(|m| m.is_dir())
+            && parent_dir
+                .canonicalize()
+                .is_ok_and(|p| p == expected_parent)
+        {
+            Ok(())
+        } else {
+            Err("unsafe_worktree_parent".to_owned())
+        }
+    };
     // '+' is outside valid_name's alphabet, so a separator cannot collide with a dash.
     let mut dir = parent_dir.join(name.replace('/', "+"));
     let legacy = parent_dir.join(name.replace('/', "-"));
@@ -155,9 +172,18 @@ pub async fn create_with(cwd: &Path, name: &str, base: Option<&str>) -> Result<C
         .map_err(|_| "bad_base")?,
         None => git(cwd, &["rev-parse", "--verify", "HEAD"]).await?,
     };
-    std::fs::create_dir_all(&parent_dir).map_err(|e| e.to_string())?;
+    match std::fs::create_dir(&parent_dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    check_parent()?;
     let dir_s = dir.display().to_string();
     git(&root, &["worktree", "add", "-b", name, &dir_s, &start]).await?;
+    check_parent()?;
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        return Err("unsafe_worktree_parent".into());
+    }
     let (from, to) = (root.clone(), dir.clone());
     let (copied, skipped) =
         tokio::task::spawn_blocking(move || crate::worktree_setup::copy_includes(&from, &to))

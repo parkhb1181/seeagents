@@ -184,11 +184,41 @@ fn spawn_shell(slave: &dyn SlavePty, cwd: &Path) -> Result<Box<dyn Child + Send 
 /// Keep the terminal shell and its descendants in the same Windows Job Object.
 #[cfg(windows)]
 fn terminal_job(child: &dyn Child) -> io::Result<std::os::windows::io::OwnedHandle> {
-    use std::{os::windows::io::FromRawHandle, ptr};
-    use windows_sys::Win32::System::JobObjects::*;
     let process = child
         .as_raw_handle()
         .ok_or_else(|| io::Error::other("missing shell process handle"))?;
+    process_job(process)
+}
+
+// Attach before the suspended child can start a descendant.
+#[cfg(windows)]
+pub(crate) fn resume_in_job(
+    child: &tokio::process::Child,
+) -> io::Result<std::os::windows::io::OwnedHandle> {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtResumeProcess(process: std::os::windows::io::RawHandle) -> i32;
+    }
+    let process = child
+        .raw_handle()
+        .ok_or_else(|| io::Error::other("missing process handle"))?;
+    let job = process_job(process)?;
+    // SAFETY: child owns this handle for the duration of the call.
+    let status = unsafe { NtResumeProcess(process) };
+    if status < 0 {
+        return Err(io::Error::other(format!(
+            "NtResumeProcess failed: {status:#x}"
+        )));
+    }
+    Ok(job)
+}
+
+#[cfg(windows)]
+fn process_job(
+    process: std::os::windows::io::RawHandle,
+) -> io::Result<std::os::windows::io::OwnedHandle> {
+    use std::{os::windows::io::FromRawHandle, ptr};
+    use windows_sys::Win32::System::JobObjects::*;
     // SAFETY: the returned Job Object handle is owned here; the process handle
     // remains valid while the child is borrowed. Closing the job kills its members.
     unsafe {
@@ -482,6 +512,23 @@ struct ShellChild(Box<dyn Child + Send + Sync>);
 
 impl Drop for ShellChild {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0.process_id() {
+            // portable-pty calls setsid before exec. Jobs may have their own
+            // process groups but still belong to this shell's session.
+            let sid = sysinfo::Pid::from_u32(pid);
+            let mut processes = sysinfo::System::new();
+            processes.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::All,
+                true,
+                sysinfo::ProcessRefreshKind::nothing(),
+            );
+            for process in processes.processes().values() {
+                if process.session_id() == Some(sid) {
+                    process.kill();
+                }
+            }
+        }
         if matches!(self.0.try_wait(), Ok(None)) && self.0.kill().is_ok() {
             let _ = self.0.wait();
         }
@@ -528,11 +575,6 @@ async fn run(
             reg.remove(&id);
         }
     }
-    {
-        let mut screen = term.screen.lock().unwrap_or_else(|e| e.into_inner());
-        screen.ended = true;
-        let _ = term.out.send(Out::End);
-    }
     drop(out_rx);
     term.input.lock().unwrap_or_else(|e| e.into_inner()).take();
     drop(pumps);
@@ -545,6 +587,11 @@ async fn run(
         drop(master);
     })
     .await;
+    {
+        let mut screen = term.screen.lock().unwrap_or_else(|e| e.into_inner());
+        screen.ended = true;
+        let _ = term.out.send(Out::End);
+    }
     term.finished.send_replace(true);
 }
 
@@ -735,6 +782,36 @@ mod tests {
         let _ = in_tx.try_send("x".repeat(MAX_INPUT_BYTES));
         tokio::time::timeout(limit, pumps.shutdown()).await.unwrap();
         assert!(out_rx.is_closed());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_the_terminal_ends_background_job_groups() {
+        let _slot = crate::sessions::owned::test_gate::slot().await;
+        let dir = std::env::temp_dir().join(format!("seeagents-term-job-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let pair = NativePtySystem::default()
+            .openpty(PtySize::default())
+            .unwrap();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.env_clear();
+        cmd.cwd(&dir);
+        cmd.args([
+            "-mc",
+            "(trap '' HUP; touch ready; sleep 2; touch survived) & wait",
+        ]);
+        let child = ShellChild(pair.slave.spawn_command(cmd).unwrap());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !dir.join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(child);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!dir.join("survived").exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

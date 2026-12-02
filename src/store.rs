@@ -9,6 +9,7 @@ pub struct Store {
     path: PathBuf,
     data: Arc<RwLock<PersistedStore>>,
     load_error: Option<String>,
+    server_lease: Option<Arc<crate::server::DataDirLease>>,
 }
 
 fn legacy_local_login(old: &AccountRecord, new: &AccountRecord) -> bool {
@@ -254,7 +255,13 @@ impl Store {
             path,
             data: Arc::new(RwLock::new(data)),
             load_error,
+            server_lease: None,
         }
+    }
+
+    pub(crate) fn with_server_lease(mut self, lease: Arc<crate::server::DataDirLease>) -> Self {
+        self.server_lease = Some(lease);
+        self
     }
 
     #[cfg(test)]
@@ -273,7 +280,9 @@ impl Store {
             return Err(error.clone());
         }
         let path = self.path.clone();
+        let lease = self.server_lease.clone();
         tokio::task::spawn_blocking(move || {
+            let _lease = lease;
             let json = serde_json::to_string_pretty(&next).map_err(|e| e.to_string())?;
             write_store(&path, &json)?;
             *guard = next;

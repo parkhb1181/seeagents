@@ -216,12 +216,11 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       return;
     }
     const saved = settings.layout;
-    // Dedicated terminal tabs belong to the desktop layout. Session drawers can be shared.
-    if (!settings.sessions.restoreLayout && !phoneMode()) {
-      for (const pane of saved.panes) if (!isTerminal(pane)) setDrawerOpen(paneKey(pane), false);
-      discardLayoutTerminals(saved.panes.filter(isTerminal), false, api.closeTerminal);
+    const remote = phoneMode();
+    if (!settings.sessions.restoreLayout) {
+      discardLayoutTerminals(saved.panes, remote, api.closeTerminal);
     }
-    const restoredLayout = phoneMode() ? phoneLayout(saved) : saved;
+    const restoredLayout = remote ? phoneLayout(saved) : saved;
     dispatch({
       type: 'restore',
       layout: settings.sessions.restoreLayout ? restoredLayout : { view: 'split', panes: [], focus: 0, sidebarOpen: saved.sidebarOpen },

@@ -47,10 +47,12 @@ export function setDrawerOpen(key: string, open: boolean): void {
   }
 }
 
-/** A saved layout can describe shells still in use by another window. */
-export function discardLayoutTerminals(panes: LayoutPane[], remote: boolean, _close: (id: string) => Promise<unknown>): void {
+/** Discarding the desktop layout ends its tab and drawer shells. */
+export function discardLayoutTerminals(panes: LayoutPane[], remote: boolean, close: (id: string) => Promise<unknown>): void {
   if (remote) return;
   for (const pane of panes) {
     if (!isTerminal(pane)) setDrawerOpen(`${pane.provider}:${pane.id}`, false);
+    const id = isTerminal(pane) ? pane.id : sessionTermId(pane.provider, pane.id);
+    close(id).catch(() => undefined);
   }
 }

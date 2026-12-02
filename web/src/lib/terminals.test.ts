@@ -1,8 +1,11 @@
 import { expect, it, vi } from 'vitest';
 import { discardLayoutTerminals } from './terminals';
 
-it('keeps a shell another window may still be using when layout restore is off', () => {
-  const close = vi.fn();
-  discardLayoutTerminals([{ provider: 'terminal', id: 'term-1', cwd: '/work' }], false, close);
-  expect(close).not.toHaveBeenCalled();
+it('discards the remaining desktop shells when one is already gone', () => {
+  const close = vi.fn().mockRejectedValueOnce(new Error('gone')).mockResolvedValue({ closed: true });
+  discardLayoutTerminals([
+    { provider: 'terminal', id: 'term-1', cwd: '/work' },
+    { provider: 'terminal', id: 'term-2', cwd: '/work' },
+  ], false, close);
+  expect(close.mock.calls).toEqual([['term-1'], ['term-2']]);
 });

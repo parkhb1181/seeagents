@@ -26,6 +26,21 @@ function group(rows: UsageRow[], key: (r: UsageRow) => string) {
   return [...m.entries()].sort((a, b) => b[1].tokens - a[1].tokens);
 }
 
+export function dailyTokens(rows: UsageRow[] | null, days: number, today = new Date()) {
+  if (!rows) return [];
+  const m = new Map<string, number>();
+  for (const r of rows) m.set(r.day, (m.get(r.day) ?? 0) + tokensOf(r));
+  // Every day of the range, oldest first, empty days included.
+  const out: { day: string; tokens: number }[] = [];
+  for (let i = days - 1; i >= 0; i--) {
+    const d = new Date(today);
+    d.setDate(today.getDate() - i);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    out.push({ day: key, tokens: m.get(key) ?? 0 });
+  }
+  return out;
+}
+
 /** Quote CSV delimiters and keep spreadsheet formulas in text cells inert. */
 export function csvText(value: string): string {
   const text = /^[\t\r\n]|^\s*[=+@-]/u.test(value) ? `'${value}` : value;
@@ -58,19 +73,7 @@ export function UsageView() {
     return () => { active = false; };
   }, [days, pricesApplied, attempt]);
   const money = useMemo(() => new Intl.NumberFormat(lang, { style: 'currency', currency: 'USD', maximumFractionDigits: 2 }), [lang]);
-  const byDay = useMemo(() => {
-    if (!rows) return [];
-    const m = new Map<string, number>();
-    for (const r of rows) m.set(r.day, (m.get(r.day) ?? 0) + tokensOf(r));
-    // Every day of the range, oldest first, empty days included.
-    const out: { day: string; tokens: number }[] = [];
-    for (let i = days - 1; i >= 0; i--) {
-      const d = new Date(Date.now() - i * 86_400_000);
-      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-      out.push({ day: key, tokens: m.get(key) ?? 0 });
-    }
-    return out;
-  }, [rows, days]);
+  const byDay = useMemo(() => dailyTokens(rows, days), [rows, days]);
 
   const { total, cost, unpriced, models, projects } = useMemo(() => {
     const list = rows ?? [];

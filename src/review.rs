@@ -58,7 +58,31 @@ pub fn filters_off(dir: &Path) -> Vec<String> {
         .stdin(std::process::Stdio::null())
         .output();
     let Ok(out) = out else { return Vec::new() };
-    let mut names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+    filter_overrides(&out.stdout)
+}
+
+pub(crate) async fn filters_off_async(dir: &Path) -> Result<Vec<String>, String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new("git")
+            .current_dir(dir)
+            .args(["config", "--name-only", "--get-regexp", r"^filter\."])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "git config timed out".to_owned())?
+    .map_err(|e| format!("git config: {e}"))?;
+    if !out.status.success() && out.status.code() != Some(1) {
+        return Err("Could not read repository filters".into());
+    }
+    Ok(filter_overrides(&out.stdout))
+}
+
+fn filter_overrides(stdout: &[u8]) -> Vec<String> {
+    let mut names: Vec<String> = String::from_utf8_lossy(stdout)
         .lines()
         .filter_map(|k| {
             let rest = k.strip_prefix("filter.")?;
@@ -86,7 +110,7 @@ pub(crate) async fn git_capped(
 ) -> Result<(Vec<u8>, bool), String> {
     use tokio::io::AsyncReadExt;
 
-    let off = filters_off(cwd);
+    let off = filters_off_async(cwd).await?;
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(cwd)
         .args(&off)
@@ -266,7 +290,13 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
         {
             let rel = String::from_utf8_lossy(bytes);
             let result = if index < MAX_NEW_FILES {
-                new_file_diff(&root, &rel)
+                {
+                    let root = root.clone();
+                    let rel = rel.to_string();
+                    tokio::task::spawn_blocking(move || new_file_diff(&root, &rel))
+                        .await
+                        .unwrap_or(Err("new file read failed"))
+                }
             } else {
                 Err("new file count limit")
             };
@@ -354,6 +384,71 @@ pub(crate) async fn gh(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     gh_at(&bin, cwd, args).await
 }
 
+/// Drain a command pipe while retaining only a bounded prefix or suffix.
+async fn capture_pipe(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    limit: usize,
+    tail: bool,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    use tokio::io::AsyncReadExt;
+    let mut output = std::collections::VecDeque::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        let n = pipe.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if tail {
+            let kept = n.min(limit);
+            let over = (output.len() + n).saturating_sub(limit);
+            truncated |= over > 0;
+            output.drain(..over.min(output.len()));
+            output.extend(&chunk[n - kept..n]);
+        } else {
+            let kept = n.min(limit.saturating_sub(output.len()));
+            truncated |= kept < n;
+            output.extend(&chunk[..kept]);
+        }
+    }
+    Ok((output.into(), truncated))
+}
+
+async fn capture_command(
+    cmd: &mut tokio::process::Command,
+    timeout: Duration,
+    limit: usize,
+    tail: bool,
+    name: &str,
+) -> Result<(std::process::Output, bool), String> {
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("{name}: {e}"))?;
+    let stdout = child.stdout.take().ok_or("missing stdout")?;
+    let stderr = child.stderr.take().ok_or("missing stderr")?;
+    let (status, (stdout, truncated), (stderr, _)) = tokio::time::timeout(timeout, async {
+        tokio::try_join!(
+            child.wait(),
+            capture_pipe(stdout, limit, tail),
+            capture_pipe(stderr, 4096, false)
+        )
+    })
+    .await
+    .map_err(|_| format!("{name}_timeout"))?
+    .map_err(|e| format!("{name}: {e}"))?;
+    Ok((
+        std::process::Output {
+            status,
+            stdout,
+            stderr,
+        },
+        truncated,
+    ))
+}
+
 /// `gh` from a given path (tests use a stand-in).
 pub(crate) async fn gh_at(bin: &Path, cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let mut cmd = tokio::process::Command::new(bin);
@@ -364,10 +459,12 @@ pub(crate) async fn gh_at(bin: &Path, cwd: &Path, args: &[&str]) -> Result<Vec<u
         .env("NO_COLOR", "1")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
-        .await
-        .map_err(|_| "gh_timeout")?
-        .map_err(|e| format!("gh: {e}"))?;
+    let tail = args.starts_with(&["run", "view"]) && args.contains(&"--log-failed");
+    let (out, truncated) =
+        capture_command(&mut cmd, Duration::from_secs(20), 8 * MAX_DIFF, tail, "gh").await?;
+    if truncated && !tail {
+        return Err("gh_output_too_large".into());
+    }
     // gh pr checks exits 1 for failed checks and 8 for pending checks, while
     // still emitting the requested JSON. Those are valid check results.
     let check_result = args.starts_with(&["pr", "checks"])
@@ -722,10 +819,11 @@ async fn git_output(dir: &Path, args: &[&str]) -> Result<(bool, Vec<u8>, String)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
-        .await
-        .map_err(|_| "git_timeout")?
-        .map_err(|e| format!("git: {e}"))?;
+    let (out, truncated) =
+        capture_command(&mut cmd, Duration::from_secs(120), MAX_DIFF, false, "git").await?;
+    if truncated {
+        return Err("git_output_too_large".into());
+    }
     let err = String::from_utf8_lossy(&out.stderr);
     let err = if err.trim().is_empty() {
         String::from_utf8_lossy(&out.stdout)
@@ -782,10 +880,10 @@ pub(crate) async fn git_plain(dir: &Path, args: &[&str]) -> Result<Vec<u8>, Stri
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
-        .await
-        .map_err(|_| "git_timeout")?
-        .map_err(|e| format!("git: {e}"))?;
+    // A successful commit/push remains successful even when its hook printed
+    // more than the retained output limit; drain instead of killing the command.
+    let (out, _) =
+        capture_command(&mut cmd, Duration::from_secs(120), MAX_DIFF, false, "git").await?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let outp = String::from_utf8_lossy(&out.stdout);
@@ -798,6 +896,23 @@ pub(crate) async fn git_plain(dir: &Path, args: &[&str]) -> Result<Vec<u8>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn command_capture_keeps_only_the_requested_prefix_or_tail() {
+        let input = b"0123456789";
+        assert_eq!(
+            capture_pipe(input.as_slice(), 4, false).await.unwrap(),
+            (b"0123".to_vec(), true)
+        );
+        assert_eq!(
+            capture_pipe(input.as_slice(), 4, true).await.unwrap(),
+            (b"6789".to_vec(), true)
+        );
+        assert_eq!(
+            capture_pipe(input.as_slice(), 10, true).await.unwrap(),
+            (input.to_vec(), false)
+        );
+    }
 
     fn run(dir: &Path, args: &[&str]) {
         let ok = std::process::Command::new("git")

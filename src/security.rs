@@ -194,6 +194,146 @@ pub fn read_token(data_dir: &Path) -> Option<String> {
         .filter(|raw| valid_token(raw))
 }
 
+/// Restrict a Windows file/directory to the current process user and SYSTEM.
+/// Returns whether its ACL was already the desired protected ACL.
+#[cfg(windows)]
+pub(crate) fn restrict_windows_acl(path: &Path, directory: bool) -> std::io::Result<bool> {
+    use std::{ffi::c_void, os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, LocalFree},
+        Security::{Authorization::*, *},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    struct Local(*mut c_void);
+    impl Drop for Local {
+        fn drop(&mut self) {
+            // SAFETY: these pointers are allocated by the Windows security APIs.
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+    let failed = std::io::Error::last_os_error;
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let path = wide(path.as_os_str());
+    // SAFETY: all pointer outputs refer to local storage, and the allocated
+    // token buffer is aligned for TOKEN_USER. Windows owns the returned ACLs
+    // until the corresponding LocalFree below.
+    unsafe {
+        let mut token = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(failed());
+        }
+        let mut length = 0;
+        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut length);
+        if length == 0 {
+            let e = failed();
+            CloseHandle(token);
+            return Err(e);
+        }
+        let mut buffer = vec![0usize; (length as usize).div_ceil(size_of::<usize>())];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            length,
+            &mut length,
+        );
+        let e = failed();
+        CloseHandle(token);
+        if ok == 0 {
+            return Err(e);
+        }
+        let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+        let mut sid = ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid) == 0 {
+            return Err(failed());
+        }
+        let _sid = Local(sid.cast());
+        let len = (0..).find(|&i| *sid.add(i) == 0).unwrap();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid, len));
+        let inherit = if directory { "OICI" } else { "" };
+        let sddl = wide(std::ffi::OsStr::new(&format!(
+            "D:P(A;{inherit};FA;;;{sid})(A;{inherit};FA;;;SY)"
+        )));
+        let mut descriptor = ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            ptr::null_mut(),
+        ) == 0
+        {
+            return Err(failed());
+        }
+        let _desired = Local(descriptor);
+        let mut dacl = ptr::null_mut();
+        let mut present = 0;
+        let mut defaulted = 0;
+        if GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) == 0
+            || present == 0
+            || dacl.is_null()
+        {
+            return Err(failed());
+        }
+        let mut old = ptr::null_mut();
+        let mut old_dacl = ptr::null_mut();
+        let code = GetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut old_dacl,
+            ptr::null_mut(),
+            &mut old,
+        );
+        if code != 0 {
+            return Err(std::io::Error::from_raw_os_error(code as i32));
+        }
+        let _old = Local(old);
+        let mut control = 0;
+        let mut revision = 0;
+        if GetSecurityDescriptorControl(old, &mut control, &mut revision) == 0 {
+            return Err(failed());
+        }
+        // ACL buffers can contain spare capacity. Compare complete ACEs, not
+        // unused bytes or header padding, so a private token stays stable.
+        if !old_dacl.is_null()
+            && control & SE_DACL_PROTECTED != 0
+            && (*old_dacl).AceCount == (*dacl).AceCount
+            && (0..u32::from((*dacl).AceCount)).all(|index| {
+                let mut current = ptr::null_mut();
+                let mut expected = ptr::null_mut();
+                if GetAce(old_dacl, index, &mut current) == 0
+                    || GetAce(dacl, index, &mut expected) == 0
+                {
+                    return false;
+                }
+                let size = (*current.cast::<ACE_HEADER>()).AceSize;
+                size == (*expected.cast::<ACE_HEADER>()).AceSize
+                    && std::slice::from_raw_parts(current.cast::<u8>(), size as usize)
+                        == std::slice::from_raw_parts(expected.cast::<u8>(), size as usize)
+            })
+        {
+            return Ok(true);
+        }
+        let code = SetNamedSecurityInfoW(
+            path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null(),
+        );
+        if code != 0 {
+            return Err(std::io::Error::from_raw_os_error(code as i32));
+        }
+        Ok(false)
+    }
+}
+
 /// The stored token, or a new one written owner-only (0600 in a 0700 directory).
 /// A file that is readable by others is replaced with a fresh token.
 pub fn load_or_create_token(data_dir: &Path) -> std::io::Result<String> {
@@ -204,7 +344,12 @@ pub fn load_or_create_token(data_dir: &Path) -> std::io::Result<String> {
         std::fs::symlink_metadata(&path)
             .is_ok_and(|m| m.file_type().is_file() && m.permissions().mode() & 0o077 == 0)
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let private = match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() => restrict_windows_acl(&path, false)?,
+        _ => false,
+    };
+    #[cfg(not(any(unix, windows)))]
     let private = true;
     if private && let Some(token) = read_token(data_dir) {
         return Ok(token);

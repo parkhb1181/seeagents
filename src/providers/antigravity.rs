@@ -29,11 +29,16 @@ pub async fn discover_local_rpc(_client: &Client) -> Option<AccountRecord> {
     if !cfg!(target_os = "macos") {
         return None;
     }
-    let ps = Command::new("/bin/ps")
-        .args(["-ax", "-o", "pid=,command="])
-        .output()
-        .await
-        .ok()?;
+    let ps = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        Command::new("/bin/ps")
+            .args(["-ax", "-o", "pid=,command="])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let ps_text = String::from_utf8_lossy(&ps.stdout);
 
     let mut candidates: Vec<(String, String)> = Vec::new();
@@ -77,11 +82,17 @@ pub async fn discover_local_rpc(_client: &Client) -> Option<AccountRecord> {
         .ok()?;
 
     for (pid, csrf) in candidates {
-        let lsof = Command::new("/usr/sbin/lsof")
-            .args(["-a", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn", "-p", &pid])
-            .output()
-            .await
-            .ok()?;
+        let Ok(Ok(lsof)) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            Command::new("/usr/sbin/lsof")
+                .args(["-a", "-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn", "-p", &pid])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        else {
+            continue;
+        };
         let lsof_text = String::from_utf8_lossy(&lsof.stdout);
         for port in loopback_listeners(&lsof_text, &pid).into_iter().take(4) {
             for scheme in ["https", "http"] {

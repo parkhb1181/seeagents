@@ -179,23 +179,42 @@ pub fn subscribe() -> tokio::sync::broadcast::Receiver<Update> {
 }
 
 fn new_session_state(
-    previous: Option<&HashMap<String, crate::desktop::SessionState>>,
+    previous: Option<&HashMap<String, (crate::desktop::SessionState, Instant)>>,
     key: &str,
     state: crate::desktop::SessionState,
 ) -> bool {
-    previous.is_some_and(|states| states.get(key) != Some(&state))
+    previous.is_some_and(|states| states.get(key).map(|(state, _)| *state) != Some(state))
+}
+
+fn watcher() -> &'static Mutex<Option<tokio::task::JoinHandle<()>>> {
+    static WATCHER: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
+    &WATCHER
+}
+
+/// Stop the process-wide watcher with the embedded server, allowing a fresh run.
+#[cfg(not(test))]
+pub fn stop_watcher() {
+    if let Some(task) = watcher().lock().unwrap_or_else(|e| e.into_inner()).take() {
+        task.abort();
+    }
 }
 
 /// One loop per process: watch the board and pending prompts every two seconds,
 /// record notices, tell subscribers (phones), and send them out (ntfy / webhook).
 pub fn ensure_watcher() {
-    static STARTED: OnceLock<()> = OnceLock::new();
-    if STARTED.set(()).is_err() || tokio::runtime::Handle::try_current().is_err() {
+    if tokio::runtime::Handle::try_current().is_err() {
         return;
     }
-    tokio::spawn(async {
+    let mut task = watcher().lock().unwrap_or_else(|e| e.into_inner());
+    if task.as_ref().is_some_and(|t| !t.is_finished()) {
+        return;
+    }
+    *task = Some(tokio::spawn(async {
         use crate::desktop::SessionState as S;
         let mut last_states: Option<HashMap<String, S>> = None;
+        // Keep the last observed state when a session is temporarily hidden.
+        let mut seen = HashMap::<String, (S, Instant)>::new();
+        let mut last_filters: Option<std::sync::Arc<crate::settings::Settings>> = None;
         let mut last_approvals: std::collections::HashSet<String> = Default::default();
         let mut first = true;
         loop {
@@ -203,6 +222,16 @@ pub fn ensure_watcher() {
             let mut changed = false;
             let mut fresh = Vec::new();
             if let Some(brief) = crate::desktop::board().await {
+                let filters = crate::settings::current();
+                // Expanding the visible history or re-enabling a provider exposes
+                // old cards, not new finished/failed work.
+                let filter_changed = last_filters.as_ref().is_some_and(|old| {
+                    old.providers != filters.providers
+                        || old.sessions.board_hours != filters.sessions.board_hours
+                        || old.sessions.done_hide_minutes != filters.sessions.done_hide_minutes
+                        || old.sessions.extra_claude_roots != filters.sessions.extra_claude_roots
+                        || old.sessions.extra_codex_roots != filters.sessions.extra_codex_roots
+                });
                 let now: HashMap<String, S> =
                     brief.sessions.iter().map(|s| (s.key(), s.state)).collect();
                 if last_states.as_ref() != Some(&now) {
@@ -214,7 +243,13 @@ pub fn ensure_watcher() {
                             S::Done => Kind::Done,
                             _ => continue,
                         };
-                        if new_session_state(last_states.as_ref(), &s.key(), s.state) {
+                        if (!filter_changed || seen.contains_key(&s.key()))
+                            && new_session_state(
+                                last_states.as_ref().map(|_| &seen),
+                                &s.key(),
+                                s.state,
+                            )
+                        {
                             fresh.push(record(
                                 kind,
                                 Some(s.key()),
@@ -224,6 +259,16 @@ pub fn ensure_watcher() {
                         }
                     }
                     last_states = Some(now);
+                    last_filters = Some(filters);
+                }
+                let at = Instant::now();
+                // The maximum board history is 30 days. Keep observations through
+                // that window, including temporarily disabled providers.
+                seen.retain(|_, (_, last)| {
+                    at.duration_since(*last) < Duration::from_secs(30 * 86400)
+                });
+                for s in &brief.sessions {
+                    seen.insert(s.key(), (s.state, at));
                 }
             }
             let pending = crate::approvals::pending();
@@ -260,7 +305,7 @@ pub fn ensure_watcher() {
                 let _ = channel().send(Update { changed, fresh });
             }
         }
-    });
+    }));
 }
 
 /// `ntfy` / `webhook` from the `externalNotify` settings: the notices the user wants,
@@ -278,13 +323,9 @@ async fn send_external(fresh: &[Notice]) {
     if wanted.is_empty() || quiet_now(&s) || !(s.phone_notify.when_active || user_away().await) {
         return;
     }
-    let Ok(url) = url::Url::parse(ext.url.trim()) else {
+    let Some(url) = ext.destination() else {
         return;
     };
-    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
-    if url.scheme() != "https" && !(url.scheme() == "http" && local) {
-        return;
-    }
     let Ok(http) = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
@@ -368,9 +409,19 @@ mod tests {
         for state in [Needs, Failed, Done] {
             assert!(!new_session_state(None, "new", state));
             assert!(new_session_state(Some(&HashMap::new()), "new", state));
-            let previous = HashMap::from([("new".to_owned(), state)]);
+            let previous = HashMap::from([("new".to_owned(), (state, Instant::now()))]);
             assert!(!new_session_state(Some(&previous), "new", state));
         }
+    }
+
+    #[test]
+    fn returning_hidden_session_does_not_notify_until_its_state_changes() {
+        use crate::desktop::SessionState::*;
+        let seen = HashMap::from([("hidden".to_owned(), (Done, Instant::now()))]);
+        // The visible snapshot may be empty while the observation survives.
+        assert!(!new_session_state(Some(&seen), "hidden", Done));
+        assert!(new_session_state(Some(&seen), "hidden", Failed));
+        assert!(new_session_state(Some(&seen), "new", Needs));
     }
 
     #[test]

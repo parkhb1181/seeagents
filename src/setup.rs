@@ -43,6 +43,8 @@ pub struct SetupStatus {
     pub accounts_count: usize,
     pub cli_installed: bool,
     pub cli_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_path_hint: Option<String>,
     pub skills_installed: Vec<String>,
     pub notifications_enabled: bool,
     pub launch_at_login: bool,
@@ -267,6 +269,31 @@ fn detect_cli_path() -> Option<String> {
     None
 }
 
+/// Do not edit the Windows user PATH silently. Explain the remaining setup step
+/// when the installed executable is not discoverable by a new command shell.
+fn cli_path_hint(path: Option<&str>) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let folder = Path::new(path?).parent()?;
+    let on_path = std::env::var_os("PATH").is_some_and(|value| {
+        std::env::split_paths(&value).any(|p| {
+            p.to_string_lossy()
+                .eq_ignore_ascii_case(&folder.to_string_lossy())
+                || std::fs::canonicalize(&p)
+                    .ok()
+                    .zip(std::fs::canonicalize(folder).ok())
+                    .is_some_and(|(a, b)| a == b)
+        })
+    });
+    (!on_path).then(|| {
+        format!(
+            "Add {} to your user PATH, then reopen your terminal.",
+            folder.display()
+        )
+    })
+}
+
 fn detect_installed_skills() -> Vec<String> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
@@ -296,7 +323,8 @@ pub fn build_setup_status(store: &PersistedStore) -> SetupStatus {
     let accessibility_granted = is_accessibility_trusted();
     let accounts_count = store.accounts.iter().filter(|a| a.enabled).count();
     let cli_path = detect_cli_path();
-    let cli_installed = cli_path.is_some();
+    let cli_path_hint = cli_path_hint(cli_path.as_deref());
+    let cli_installed = cli_path.is_some() && cli_path_hint.is_none();
     let skills_installed = detect_installed_skills();
     let notifications_enabled = store.notifications.enabled;
 
@@ -320,6 +348,7 @@ pub fn build_setup_status(store: &PersistedStore) -> SetupStatus {
         accounts_count,
         cli_installed,
         cli_path,
+        cli_path_hint,
         skills_installed,
         notifications_enabled,
         launch_at_login: is_launch_at_login_enabled(),

@@ -1304,8 +1304,8 @@ function PaneView({
           <button
             type="button"
             className="icon-btn"
-            aria-label={t('terminal.title')}
-            title={t('terminal.title')}
+            aria-label={t('terminal.toggle')}
+            title={t('terminal.toggle')}
             aria-pressed={terminal}
             aria-expanded={terminal}
             disabled={!session}

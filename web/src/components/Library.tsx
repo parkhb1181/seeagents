@@ -241,7 +241,7 @@ function ArtifactsView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => voi
     const f = filter.trim().toLowerCase();
     return !f || a.path.toLowerCase().includes(f) || a.session_title.toLowerCase().includes(f);
   });
-  if (error) return <p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p>;
+  if (error) return <p className="inline-error" role="alert">{t('library.artifactsError', { msg: error })}</p>;
   if (!list) return <Skeleton lines={6} />;
   if (list.length === 0) return <StateCard title={t('library.noArtifacts')} body={t('library.noArtifactsBody')} />;
   return (
@@ -251,6 +251,7 @@ function ArtifactsView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => voi
         <Search size={14} aria-hidden="true" />
         <input type="search" value={filter} placeholder={t('library.filter')} aria-label={t('library.filter')} onChange={(e) => setFilter(e.target.value)} />
       </div>
+      {shown.length === 0 && <p className="muted small" role="status">{t('library.artifactsNoMatch', { q: filter.trim() })}</p>}
       <ul className="library-list">
         {shown.map((a) => (
           <li key={a.path} className={`library-item${a.exists ? '' : ' gone'}`}>
@@ -813,6 +814,7 @@ export function NewSessionDialog({
         <div className="form-stack">
           <ProviderField options={['claude', 'codex', 'antigravity'] as const} value={provider} onChange={(p) => { setProvider(p); setAccount(null); setModel(''); setEffort(''); setPerm({}); }} />
           {readyList === undefined && <p className="muted small">{t('common.loading')}</p>}
+          {!phoneMode() && provider === 'claude' && readyList?.length === 0 && <p className="muted small">{t('profile.newSessionHint')}</p>}
           {!phoneMode() && <AccountField ready={readyAccounts} value={account} onChange={setAccount} />}
           {!created && <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />}
           <label className="field">

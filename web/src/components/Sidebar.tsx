@@ -818,7 +818,7 @@ export const Sidebar = memo(function Sidebar({
       {worktreeCwd && <WorktreesDialog cwd={worktreeCwd} sessions={sessions} onOpen={onOpen} onClose={() => setWorktreeCwd(null)} />}
       {trashing && (
         <Dialog title={t('sidebar.trashTitle')} onClose={() => setTrashing(null)}>
-          <p>{t('sidebar.trashBody', { title: meta[sessionKey(trashing)]?.title?.trim() || trashing.title || t('sidebar.untitled') })}</p>
+          <p>{t(trashing.provider === 'claude' ? 'sidebar.trashClaudeBody' : 'sidebar.trashBody', { title: meta[sessionKey(trashing)]?.title?.trim() || trashing.title || t('sidebar.untitled') })}</p>
           {trashError && (
             <p className="inline-error" role="alert">
               {t('common.failed', { msg: trashError })}

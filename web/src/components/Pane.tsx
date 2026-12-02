@@ -16,7 +16,8 @@ import { folderOf, sessionKey } from '../lib/status';
 import { useSessionMeta } from '../state/app';
 import { QuotaRing } from './QuotaRing';
 import { ContextRing, fmtTokens } from './ContextRing';
-import { ModelCard } from './ModelCard';
+import { fromSlug, ModelCard } from './ModelCard';
+import { PermissionBar } from './PermissionModes';
 import type { Approval, BoardSession, ModelsResp, QuotaWindow, PaneRef, ShellResp, SlashCommand } from '../types';
 import { Menu, type MenuItem } from './Menu';
 
@@ -329,9 +330,11 @@ const Composer = memo(function Composer({
   const slashQuery = !bash && /^\/\S*$/.test(text) ? text.slice(1).toLowerCase() : null;
 
   // Models and efforts this agent offers; the chosen one, else what the session last used.
-  const list = models ? models[session.provider] : null;
-  const model = m.model || session.model || list?.default_model || '';
-  const effort = m.effort || session.effort || list?.default_effort || '';
+  const list = (models ? models[session.provider] : null) ?? null;
+  // Antigravity names the model and its level in one slug (`gemini-4-neon-high`).
+  const fromSession = list && session.provider === 'antigravity' ? fromSlug(list, session.model) : null;
+  const model = m.model || fromSession?.model || session.model || list?.default_model || '';
+  const effort = m.effort || fromSession?.effort || session.effort || list?.default_effort || '';
 
   // Grow with the text. Where CSS `field-sizing` works the browser does it; else
   // measure only when the line count changes (see `autosizeStep`).
@@ -829,6 +832,9 @@ const Composer = memo(function Composer({
           </button>
         )}
       </div>
+      {/* Messages run here (not handed to another app): every permission mode the CLI
+          offers, one click to switch. */}
+      {!live && <PermissionBar provider={session.provider} sessionId={session.id} />}
       <div className="composer-foot">
         {list && (
           <ModelCard

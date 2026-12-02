@@ -792,5 +792,78 @@
     "setMinutes": "自動要約までの待機時間(分)",
     "setTokens": "自動要約する最小コンテキスト(トークン、100000以上)",
     "notCompacted": "今は要約できません。進行中の処理が終わってから、もう一度お試しください。"
+  },
+  "perm": {
+    "title": "権限",
+    "fromConfig": "設定に従う",
+    "fromConfigHint": "選ぶまでは Codex の config.toml の設定に従います",
+    "appliedNow": "すぐに切り替えました",
+    "appliedNext": "次のメッセージから適用",
+    "failed": "権限モードを変更できませんでした: {msg}",
+    "dangerPrefix": "危険:",
+    "axis": {
+      "claude": {
+        "mode": "モード"
+      },
+      "codex": {
+        "approval": "承認",
+        "sandbox": "サンドボックス"
+      },
+      "antigravity": {
+        "mode": "モード"
+      }
+    },
+    "opt": {
+      "claude": {
+        "manual": "確認する",
+        "acceptEdits": "編集を許可",
+        "plan": "計画",
+        "auto": "自動",
+        "dontAsk": "確認しない",
+        "bypassPermissions": "すべて許可"
+      },
+      "codex": {
+        "untrusted": "信頼しない",
+        "on-request": "必要なとき",
+        "auto-review": "自動レビュー",
+        "never": "確認しない",
+        "read-only": "読み取り専用",
+        "workspace-write": "作業フォルダ",
+        "danger-full-access": "フルアクセス"
+      },
+      "antigravity": {
+        "default": "確認する",
+        "accept-edits": "編集を許可",
+        "plan": "計画",
+        "auto": "自動",
+        "bypass": "権限をスキップ"
+      }
+    },
+    "desc": {
+      "claude": {
+        "manual": "編集とコマンドの前に確認します",
+        "acceptEdits": "ファイル編集は確認せず、ほかのコマンドは確認します",
+        "plan": "読んで計画するだけで、何も変更しません",
+        "auto": "分類器が安全な操作を承認し、残りは確認します",
+        "dontAsk": "確認しません。承認が必要な操作は拒否されます",
+        "bypassPermissions": "すべてのツールを確認なしで実行します。サンドボックスでのみ使ってください"
+      },
+      "codex": {
+        "untrusted": "安全と分かっていないコマンドはすべて確認します",
+        "on-request": "モデルが必要なときに確認します",
+        "auto-review": "レビュー用エージェントが承認リクエストに答えます",
+        "never": "確認しません。失敗はモデルに返されます",
+        "read-only": "コマンドはファイルを読むだけで変更できません",
+        "workspace-write": "コマンドはプロジェクトフォルダのファイルを変更できます",
+        "danger-full-access": "サンドボックスなし: コマンドは何でも変更でき、ネットワークも使えます"
+      },
+      "antigravity": {
+        "default": "編集とコマンドの前に確認します",
+        "accept-edits": "ファイル編集は確認しません",
+        "plan": "まず計画し、計画を渡すまで何も変更しません",
+        "auto": "作業フォルダ内で編集し、コマンドはターミナルのサンドボックスで実行します",
+        "bypass": "すべてのツールリクエストを承認します (--dangerously-skip-permissions)"
+      }
+    }
   }
 }

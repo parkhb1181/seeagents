@@ -1,0 +1,152 @@
+import { useEffect, useRef, useState } from 'react';
+import { api } from '../api';
+import { useT } from '../i18n';
+import type { BoardProvider } from '../types';
+import {
+  axisLabel,
+  currentOption,
+  optionLabel,
+  optionTitle,
+  withPick,
+  type PermAxis,
+  type PermCatalog,
+  type PermPicks,
+} from '../lib/perm';
+
+let catalogCache: Promise<PermCatalog> | null = null;
+
+/** Every permission mode each CLI offers, fetched once. Null until it arrives (or on an older server). */
+export function usePermissionModes(): PermCatalog | null {
+  const [catalog, setCatalog] = useState<PermCatalog | null>(null);
+  useEffect(() => {
+    catalogCache ??= api.getPermissionModes();
+    let live = true;
+    catalogCache.then(
+      (c) => live && setCatalog(c),
+      () => {
+        catalogCache = null;
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
+  return catalog;
+}
+
+/**
+ * Segmented buttons, one row per axis: every mode the CLI offers, the one in effect
+ * pressed, a dangerous one in red with its warning in the tooltip. One click picks.
+ */
+export function PermissionPicker({
+  provider,
+  axes,
+  picks,
+  onPick,
+  disabled,
+}: {
+  provider: BoardProvider;
+  axes: PermAxis[];
+  picks: PermPicks;
+  onPick: (axis: string, option: string) => void;
+  disabled?: boolean;
+}) {
+  const { t } = useT();
+  return (
+    <>
+      {axes.map((axis) => {
+        const current = currentOption(axis, picks);
+        const name = axisLabel(t, provider, axis);
+        return (
+          <div key={axis.id} className="perm-axis">
+            {axes.length > 1 && <span className="perm-axis-name">{name}</span>}
+            <div className="perm-seg" role="radiogroup" aria-label={name}>
+              {axis.options.map((o) => {
+                const on = o.id === current;
+                return (
+                  <button
+                    key={o.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={on}
+                    className={`perm-opt perm-${o.level}${on ? ' on' : ''}`}
+                    title={optionTitle(t, provider, o)}
+                    disabled={disabled}
+                    onClick={() => !on && onPick(axis.id, o.id)}
+                  >
+                    {optionLabel(t, provider, o)}
+                  </button>
+                );
+              })}
+            </div>
+            {current === null && (
+              <span className="perm-config muted" title={t('perm.fromConfigHint')}>
+                {t('perm.fromConfig')}
+              </span>
+            )}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+/** The composer's permission row for one session: read, picked and applied at once. */
+export function PermissionBar({ provider, sessionId }: { provider: BoardProvider; sessionId: string }) {
+  const { t } = useT();
+  const catalog = usePermissionModes();
+  const [picks, setPicks] = useState<PermPicks>({});
+  const [note, setNote] = useState<{ error: boolean; text: string } | null>(null);
+  // Answers to an older click (or another session) must not undo a newer one.
+  const seq = useRef(0);
+
+  useEffect(() => {
+    setPicks({});
+    setNote(null);
+    const mine = ++seq.current;
+    api.getPermission(provider, sessionId).then(
+      (s) => mine === seq.current && setPicks(s.picks),
+      () => {},
+    );
+  }, [provider, sessionId]);
+
+  useEffect(() => {
+    if (!note || note.error) return;
+    const timer = setTimeout(() => setNote(null), 4000);
+    return () => clearTimeout(timer);
+  }, [note]);
+
+  const axes = catalog?.[provider];
+  if (!axes || axes.length === 0) return null;
+
+  const pick = (axis: string, option: string) => {
+    const before = picks;
+    const next = withPick(picks, axis, option);
+    if (next === picks) return;
+    setPicks(next);
+    const mine = ++seq.current;
+    api.setPermission(provider, sessionId, { [axis]: option }).then(
+      (s) => {
+        if (mine !== seq.current) return;
+        setPicks(s.picks);
+        setNote({ error: false, text: t(s.applies === 'now' ? 'perm.appliedNow' : 'perm.appliedNext') });
+      },
+      (e: unknown) => {
+        if (mine !== seq.current) return;
+        setPicks(before);
+        setNote({ error: true, text: t('perm.failed', { msg: e instanceof Error ? e.message : String(e) }) });
+      },
+    );
+  };
+
+  return (
+    <div className="perm-bar" role="group" aria-label={t('perm.title')}>
+      <PermissionPicker provider={provider} axes={axes} picks={picks} onPick={pick} />
+      {note && (
+        <span className={`perm-note small${note.error ? ' inline-error' : ' muted'}`} role="status">
+          {note.text}
+        </span>
+      )}
+    </div>
+  );
+}

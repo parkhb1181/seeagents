@@ -792,5 +792,78 @@
     "setMinutes": "자동 요약까지 쉬는 시간(분)",
     "setTokens": "자동 요약 최소 문맥(토큰, 최소 100000)",
     "notCompacted": "지금은 요약할 수 없습니다. 진행 중인 작업이 끝난 뒤 다시 시도하세요."
+  },
+  "perm": {
+    "title": "권한",
+    "fromConfig": "설정 따름",
+    "fromConfigHint": "고르기 전까지는 Codex의 config.toml 설정을 따릅니다",
+    "appliedNow": "바로 바꿈",
+    "appliedNext": "다음 메시지부터 적용",
+    "failed": "권한 모드를 바꾸지 못했습니다: {msg}",
+    "dangerPrefix": "위험:",
+    "axis": {
+      "claude": {
+        "mode": "모드"
+      },
+      "codex": {
+        "approval": "승인",
+        "sandbox": "샌드박스"
+      },
+      "antigravity": {
+        "mode": "모드"
+      }
+    },
+    "opt": {
+      "claude": {
+        "manual": "묻기",
+        "acceptEdits": "편집 허용",
+        "plan": "계획",
+        "auto": "자동",
+        "dontAsk": "묻지 않음",
+        "bypassPermissions": "모두 허용"
+      },
+      "codex": {
+        "untrusted": "신뢰 안 함",
+        "on-request": "필요할 때",
+        "auto-review": "자동 검토",
+        "never": "묻지 않음",
+        "read-only": "읽기 전용",
+        "workspace-write": "작업 폴더",
+        "danger-full-access": "전체 접근"
+      },
+      "antigravity": {
+        "default": "묻기",
+        "accept-edits": "편집 허용",
+        "plan": "계획",
+        "auto": "자동",
+        "bypass": "권한 건너뛰기"
+      }
+    },
+    "desc": {
+      "claude": {
+        "manual": "편집과 명령 전에 묻습니다",
+        "acceptEdits": "파일 편집은 묻지 않고, 다른 명령은 묻습니다",
+        "plan": "읽고 계획만 합니다. 아무것도 바꾸지 않습니다",
+        "auto": "분류기가 안전한 작업은 승인하고 나머지는 묻습니다",
+        "dontAsk": "묻지 않습니다. 승인이 필요한 일은 거절됩니다",
+        "bypassPermissions": "모든 도구를 묻지 않고 실행합니다. 샌드박스에서만 쓰세요"
+      },
+      "codex": {
+        "untrusted": "안전하다고 알려지지 않은 명령은 모두 묻습니다",
+        "on-request": "모델이 필요할 때 묻습니다",
+        "auto-review": "검토 에이전트가 승인 요청에 답합니다",
+        "never": "묻지 않습니다. 실패는 모델에게 돌아갑니다",
+        "read-only": "명령이 파일을 읽을 수만 있습니다",
+        "workspace-write": "명령이 프로젝트 폴더의 파일을 바꿀 수 있습니다",
+        "danger-full-access": "샌드박스 없음: 명령이 무엇이든 바꾸고 네트워크를 쓸 수 있습니다"
+      },
+      "antigravity": {
+        "default": "편집과 명령 전에 묻습니다",
+        "accept-edits": "파일 편집은 묻지 않습니다",
+        "plan": "먼저 계획합니다. 계획을 넘기기 전에는 아무것도 바꾸지 않습니다",
+        "auto": "작업 폴더 안에서 편집하고, 명령은 터미널 샌드박스에서 실행합니다",
+        "bypass": "모든 도구 요청을 승인합니다 (--dangerously-skip-permissions)"
+      }
+    }
   }
 }

@@ -12,6 +12,8 @@ import {
 import { api } from '../api';
 import { scheduleError, scheduleInput } from '../lib/schedule';
 import { effortLabel } from './ModelCard';
+import { PermissionPicker, usePermissionModes } from './PermissionModes';
+import { withPick, type PermPicks } from '../lib/perm';
 import { phoneMode } from '../lib/phone';
 import { useT, type TKey } from '../i18n';
 import type {
@@ -470,11 +472,23 @@ function ModelFields({
   const { t } = useT();
   const list = models?.[provider];
   if (!list) return null;
+  // A model's own levels (Antigravity, Codex), else the provider's.
+  const picked = list.models.find((m) => m.id === model);
+  const efforts = picked?.efforts.length ? picked.efforts : list.efforts;
   return (
     <div className="field-row">
       <label className="field">
         <span>{t('library.model')}</span>
-        <select className="input" value={model} onChange={(e) => onChange({ model: e.target.value })}>
+        <select
+          className="input"
+          value={model}
+          onChange={(e) => {
+            // A level the new model does not have goes back to the default.
+            const next = list.models.find((m) => m.id === e.target.value);
+            const keep = !effort || !next?.efforts.length || next.efforts.includes(effort);
+            onChange({ model: e.target.value, ...(keep ? {} : { effort: '' }) });
+          }}
+        >
           <option value="">{t('library.defaultModel')}</option>
           {list.models.map((m) => (
             <option key={m.id} value={m.id}>
@@ -483,12 +497,12 @@ function ModelFields({
           ))}
         </select>
       </label>
-      {list.efforts.length > 0 && (
+      {efforts.length > 0 && (
         <label className="field">
           <span>{t('library.effort')}</span>
           <select className="input" value={effort} onChange={(e) => onChange({ effort: e.target.value })}>
             <option value="">{t('library.defaultModel')}</option>
-            {list.efforts.map((x) => (
+            {efforts.map((x) => (
               <option key={x} value={x}>
                 {effortLabel(t, x)}
               </option>
@@ -673,6 +687,9 @@ export function NewSessionDialog({
   const [started, setStarted] = useState(false);
   const [useWorktree, setUseWorktree] = useState(false);
   const [branch, setBranch] = useState('');
+  // Nothing picked: the agent runs as it does today (Claude asks here, Codex on-request).
+  const permCatalog = usePermissionModes();
+  const [perm, setPerm] = useState<PermPicks>({});
   // A branch name from the first words of the message until the user types one.
   const suggested = useMemo(() => slugBranch(prompt), [prompt]);
   const start = () => {
@@ -687,6 +704,7 @@ export function NewSessionDialog({
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
         ...(worktree ? { worktree } : {}),
+        ...(Object.keys(perm).length > 0 ? { permission: perm } : {}),
       })
       .then(
         (r) => {
@@ -714,7 +732,7 @@ export function NewSessionDialog({
         </>
       ) : (
         <div className="form-stack">
-          <ProviderField options={['claude', 'codex', 'antigravity'] as const} value={provider} onChange={(p) => { setProvider(p); setModel(''); setEffort(''); }} />
+          <ProviderField options={['claude', 'codex', 'antigravity'] as const} value={provider} onChange={(p) => { setProvider(p); setModel(''); setEffort(''); setPerm({}); }} />
           <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />
           <label className="field">
             <span>{t('library.firstMessage')}</span>
@@ -731,6 +749,19 @@ export function NewSessionDialog({
             />
           </label>
           <ModelFields models={models} provider={provider} model={model} effort={effort} onChange={(n) => { if (n.model !== undefined) setModel(n.model); if (n.effort !== undefined) setEffort(n.effort); }} />
+          {permCatalog && permCatalog[provider].length > 0 && (
+            <div className="field">
+              <span>{t('perm.title')}</span>
+              <div className="perm-bar perm-bar-form">
+                <PermissionPicker
+                  provider={provider}
+                  axes={permCatalog[provider]}
+                  picks={perm}
+                  onPick={(axis, option) => setPerm((p) => withPick(p, axis, option))}
+                />
+              </div>
+            </div>
+          )}
           <label className="check-row">
             <input type="checkbox" checked={useWorktree} onChange={(e) => setUseWorktree(e.target.checked)} />
             <span>

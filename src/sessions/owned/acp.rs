@@ -59,11 +59,17 @@ const SIGN_IN: &str = "Sign in to Antigravity (run agy once) and try again";
 const POISONED_MODEL: &str = "unknown model key MODEL_PLACEHOLDER_";
 const POISONED: &str = "Antigravity lost the model setting of this conversation and cannot continue it; start a new conversation.";
 
-/// Model and thinking level of a conversation (already checked by `clean_choice`).
+/// Model, thinking level and permission mode of a conversation (already checked by
+/// `clean_choice` / `perm::clean`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Choice {
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// agy's execution mode: `default`, `accept-edits`, `auto`, `plan`.
+    pub mode: Option<String>,
+    /// `agy acp --dangerously-skip-permissions`: a flag of the process, so a change
+    /// starts a new one.
+    pub skip_permissions: bool,
 }
 
 // ---- framing (pure) ----
@@ -221,14 +227,48 @@ fn option_id(options: &[Value], category: &str, fallback: &str) -> String {
         .to_owned()
 }
 
+/// The model option's value for a picked slug, and a level to set apart: a slug
+/// agy lists as is goes as is; `gemini-4-neon-high` where only `gemini-4-neon` is
+/// listed becomes that model with thinking level `high`.
+fn model_value(options: &[Value], slug: &str) -> (String, Option<String>) {
+    let listed: Vec<&str> = options
+        .iter()
+        .find(|o| {
+            o.get("category").and_then(Value::as_str) == Some("model")
+                || o.get("id").and_then(Value::as_str) == Some("model")
+        })
+        .map(|o| {
+            option_items(o)
+                .into_iter()
+                .filter_map(|i| s(i, "value"))
+                .collect()
+        })
+        .unwrap_or_default();
+    if listed.is_empty() || listed.contains(&slug) {
+        return (slug.to_owned(), None);
+    }
+    match crate::sessions::agy_models::split_level(slug) {
+        Some((base, level)) if listed.contains(&base) => (base.to_owned(), Some(level.to_owned())),
+        _ => (slug.to_owned(), None),
+    }
+}
+
 /// `session/set_config_option` calls for a choice, ids looked up in the session's
 /// `configOptions` by category.
 fn config_params(id: &str, choice: &Choice, options: &[Value]) -> Vec<Value> {
+    let (model, level) = match &choice.model {
+        Some(m) => {
+            let (v, level) = model_value(options, m);
+            (Some(v), level)
+        }
+        None => (None, None),
+    };
+    let effort = choice.effort.clone().or(level);
     [
-        (option_id(options, "model", "model"), &choice.model),
+        (option_id(options, "model", "model"), &model),
         (
             option_id(options, "thought_level", "thinking_level"),
-            &choice.effort,
+            &effort,
         ),
     ]
     .into_iter()
@@ -237,6 +277,74 @@ fn config_params(id: &str, choice: &Choice, options: &[Value]) -> Vec<Value> {
             .map(|v| json!({ "sessionId": id, "configId": k, "value": v }))
     })
     .collect()
+}
+
+/// Lowercase letters and digits only: `accept-edits`, `accept_edits` and
+/// `Accept Edits` are one mode.
+fn squash(v: &str) -> String {
+    v.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// The choices of a select option, groups flattened.
+fn option_items(option: &Value) -> Vec<&Value> {
+    let mut items: Vec<&Value> = Vec::new();
+    for o in option
+        .get("options")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        match o.get("options").and_then(Value::as_array) {
+            Some(group) => items.extend(group),
+            None => items.push(o),
+        }
+    }
+    items
+}
+
+/// The value agy lists for `mode` in a select option (flat or grouped), else `mode`.
+fn listed_value(option: &Value, mode: &str) -> String {
+    let want = squash(mode);
+    let items = option_items(option);
+    items
+        .iter()
+        .filter_map(|o| s(o, "value"))
+        .find(|v| squash(v) == want)
+        // The name when the value is an opaque id.
+        .or_else(|| {
+            items
+                .iter()
+                .find(|o| s(o, "name").is_some_and(|n| squash(n) == want))
+                .and_then(|o| s(o, "value"))
+        })
+        .unwrap_or(mode)
+        .to_owned()
+}
+
+/// The call that sets the permission mode: the session's `mode` config option when it
+/// lists one (agy 1.4+), else ACP's `session/set_mode`.
+/// Follows Orca (stablyai/orca, MIT): src/main/acp/protocol/acp-session-runtime.ts
+fn mode_call(id: &str, mode: &str, options: &[Value]) -> (&'static str, Value) {
+    match options
+        .iter()
+        .find(|o| o.get("category").and_then(Value::as_str) == Some("mode"))
+    {
+        Some(o) => (
+            "session/set_config_option",
+            json!({
+                "sessionId": id,
+                "configId": s(o, "id").unwrap_or("mode"),
+                "value": listed_value(o, mode),
+            }),
+        ),
+        None => (
+            "session/set_mode",
+            json!({ "sessionId": id, "modeId": mode }),
+        ),
+    }
 }
 
 /// The `configOptions` of a `session/new` or `session/load` reply.
@@ -1074,15 +1182,28 @@ fn pending_key(token: &str) -> String {
     format!("antigravity:pending-{token}")
 }
 
+/// `agy acp` and its flags.
+fn acp_args(skip_permissions: bool) -> Vec<&'static str> {
+    let mut args = vec!["acp"];
+    if skip_permissions {
+        args.push("--dangerously-skip-permissions");
+    }
+    args
+}
+
 /// Start `agy acp` in `cwd` and initialize it.
-async fn spawn(bin: &Path, cwd: &Path) -> Result<(Arc<Peer>, u32, String), String> {
+async fn spawn(
+    bin: &Path,
+    cwd: &Path,
+    skip_permissions: bool,
+) -> Result<(Arc<Peer>, u32, String), String> {
     let mut cmd = crate::platform::cli_command(bin);
     cmd.env("PATH", enriched_path())
         // Orca (stablyai/orca, MIT): antigravity-acp-launch-spec.ts.
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
-        .arg("acp")
+        .args(acp_args(skip_permissions))
         .current_dir(cwd)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -1335,7 +1456,7 @@ async fn open(
     resume: Option<&str>,
     choice: &Choice,
 ) -> Result<(String, Session), String> {
-    let (peer, pid, token) = spawn(bin, cwd).await?;
+    let (peer, pid, token) = spawn(bin, cwd, choice.skip_permissions).await?;
     let opened = match resume {
         Some(id) => {
             peer.replaying.store(true, Ordering::SeqCst);
@@ -1410,21 +1531,21 @@ async fn open(
     ))
 }
 
-/// Set the model and thinking level. A value agy does not take is returned, to be
-/// shown once the message is queued (queuing clears the last error); the message
+/// Set the model, thinking level and mode. A value agy does not take is returned, to
+/// be shown once the message is queued (queuing clears the last error); the message
 /// still goes.
 async fn apply_choice(peer: &Peer, id: &str, choice: &Choice) -> Option<String> {
     let options = lock(&peer.options).clone();
     let mut notes = Vec::new();
-    for p in config_params(id, choice, &options) {
-        match peer
-            .call(
-                "session/set_config_option",
-                p.clone(),
-                Some(REQUEST_TIMEOUT),
-            )
-            .await
-        {
+    let mut calls: Vec<(&str, Value)> = config_params(id, choice, &options)
+        .into_iter()
+        .map(|p| ("session/set_config_option", p))
+        .collect();
+    if let Some(m) = &choice.mode {
+        calls.push(mode_call(id, m, &options));
+    }
+    for (method, p) in calls {
+        match peer.call(method, p.clone(), Some(REQUEST_TIMEOUT)).await {
             Ok(r) => {
                 // The reply lists the options as they now are.
                 let now = config_options(&r);
@@ -1437,8 +1558,8 @@ async fn apply_choice(peer: &Peer, id: &str, choice: &Choice) -> Option<String> 
                 tracing::warn!(error = %e, "agy acp did not take a model choice");
                 notes.push(format!(
                     "Antigravity did not take {} {}: {e}",
-                    p["configId"].as_str().unwrap_or(""),
-                    p["value"].as_str().unwrap_or("")
+                    p["configId"].as_str().unwrap_or("mode"),
+                    p["value"].as_str().or(p["modeId"].as_str()).unwrap_or("")
                 ));
             }
         }
@@ -1619,6 +1740,19 @@ pub async fn send(
                     let epoch = run.epoch.load(Ordering::SeqCst);
                     return queue(run, id, prompt, epoch);
                 }
+                // Skipping permissions or not is the process's flag: an idle one is
+                // replaced (below); a busy one keeps it until a later message.
+                Some(run)
+                    if run.choice.skip_permissions != choice.skip_permissions
+                        && run.turns.load(Ordering::SeqCst) == 0 =>
+                {
+                    if let Some(old) = owned.remove(&key(AGY, id)) {
+                        let pid = old.pid;
+                        drop(old);
+                        terminate(pid).await;
+                    }
+                    None
+                }
                 Some(run) => Some((run.peer.clone(), run.epoch.load(Ordering::SeqCst))),
                 None => {
                     owned.remove(&key(AGY, id));
@@ -1634,9 +1768,11 @@ pub async fn send(
                 .filter(|r| alive(r) && Arc::ptr_eq(&r.peer, &peer))
             {
                 // A choice agy refused is not remembered as applied: the next
-                // message with it asks again.
+                // message with it asks again. Neither is a flag the process lacks.
                 if note.is_none() {
+                    let skip = run.choice.skip_permissions;
                     run.choice = choice.clone();
+                    run.choice.skip_permissions = skip;
                 }
                 run.note = note;
                 return queue(run, id, prompt, epoch);
@@ -1673,6 +1809,37 @@ pub async fn start(
     queue(&mut run, &id, prompt, 0)?;
     register(&mut owned, &id, run);
     Ok(id)
+}
+
+/// Switch the mode of a held conversation now. `false` when nothing holds it, when
+/// the process must be replaced for `skip_permissions` (the next message does that),
+/// or when agy refused: the next message then sets it.
+pub async fn set_permission(id: &str, mode: Option<String>, skip_permissions: bool) -> bool {
+    let peer = {
+        let owned = OWNED.lock().await;
+        match owned.get(&key(AGY, id)).filter(|r| alive(r)) {
+            Some(run) if run.choice.skip_permissions == skip_permissions => run.peer.clone(),
+            _ => return false,
+        }
+    };
+    let Some(mode) = mode else {
+        return true;
+    };
+    let only = Choice {
+        mode: Some(mode.clone()),
+        ..Choice::default()
+    };
+    if apply_choice(&peer, id, &only).await.is_some() {
+        return false;
+    }
+    let mut owned = OWNED.lock().await;
+    if let Some(run) = owned
+        .get_mut(&key(AGY, id))
+        .filter(|r| alive(r) && Arc::ptr_eq(&r.peer, &peer))
+    {
+        run.choice.mode = Some(mode);
+    }
+    true
 }
 
 /// ACP could not be used at all (an `agy` without `acp`, say): the caller may use
@@ -1817,6 +1984,8 @@ mod tests {
     #[cfg(unix)]
     mod errors;
     #[cfg(unix)]
+    mod perm;
+    #[cfg(unix)]
     mod stop;
 
     // Captured from `agy acp` 1.5.20.
@@ -1924,6 +2093,7 @@ mod tests {
         let choice = Choice {
             model: Some("gemini-4-neon".into()),
             effort: Some("low".into()),
+            ..Choice::default()
         };
         // Without a listing: agy's own ids.
         let c = config_params("s", &choice, &[]);
@@ -1949,6 +2119,92 @@ mod tests {
         let c = config_params("s", &choice, &renamed);
         assert_eq!(c[0]["configId"], "llm");
         assert_eq!(c[1]["configId"], "effort");
+    }
+
+    #[test]
+    fn a_model_slug_meets_the_listed_models() {
+        let options = [
+            json!({ "id": "model", "category": "model", "options": [
+                { "value": "gemini-4-neon", "name": "Gemini 4 Neon" },
+                { "value": "gemini-pro-orchestrator", "name": "Orchestrator" }
+            ]}),
+            json!({ "id": "thinking_level", "category": "thought_level" }),
+        ];
+        let pick = |m: &str| Choice {
+            model: Some(m.into()),
+            ..Choice::default()
+        };
+        // Listed by its model: the level goes to the thinking level option.
+        let c = config_params("s", &pick("gemini-4-neon-high"), &options);
+        assert_eq!(c[0]["value"], "gemini-4-neon");
+        assert_eq!(
+            c[1],
+            json!({ "sessionId": "s", "configId": "thinking_level", "value": "high" })
+        );
+        let c = config_params("s", &pick("gemini-pro-orchestrator"), &options);
+        assert_eq!(
+            (c.len(), c[0]["value"].as_str()),
+            (1, Some("gemini-pro-orchestrator"))
+        );
+        // Listed by its full slug (or no listing): as is.
+        let full = [json!({ "id": "model", "category": "model", "options": [
+            { "value": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" }
+        ]})];
+        let c = config_params("s", &pick("gemini-4-neon-high"), &full);
+        assert_eq!(
+            (c.len(), c[0]["value"].as_str()),
+            (1, Some("gemini-4-neon-high"))
+        );
+        let c = config_params("s", &pick("gemini-4-neon-high"), &[]);
+        assert_eq!(
+            (c.len(), c[0]["value"].as_str()),
+            (1, Some("gemini-4-neon-high"))
+        );
+    }
+
+    #[test]
+    fn permission_modes_reach_agy() {
+        // The session's `mode` option, its value looked up in agy's own listing.
+        let options = [json!({
+            "id": "mode", "category": "mode", "type": "select", "currentValue": "default",
+            "options": [
+                { "value": "default", "name": "Default" },
+                { "value": "accept_edits", "name": "Accept Edits" },
+                { "value": "plan", "name": "Plan" },
+                { "value": "auto", "name": "Auto" }
+            ]
+        })];
+        let (method, p) = mode_call("s", "accept-edits", &options);
+        assert_eq!(method, "session/set_config_option");
+        assert_eq!(
+            p,
+            json!({ "sessionId": "s", "configId": "mode", "value": "accept_edits" })
+        );
+        assert_eq!(mode_call("s", "plan", &options).1["value"], "plan");
+        // Grouped options, and a value that is an opaque id.
+        let grouped = [json!({
+            "id": "agent_mode", "category": "mode",
+            "options": [{ "group": "g", "name": "Modes", "options": [
+                { "value": "m1", "name": "Accept edits" }
+            ]}]
+        })];
+        let (_, g) = mode_call("s", "accept-edits", &grouped);
+        assert_eq!(
+            (g["configId"].as_str(), g["value"].as_str()),
+            (Some("agent_mode"), Some("m1"))
+        );
+        let flat_named = [json!({
+            "id": "mode", "category": "mode",
+            "options": [{ "value": "m1", "name": "Accept edits" }]
+        })];
+        assert_eq!(mode_call("s", "accept-edits", &flat_named).1["value"], "m1");
+        // No mode option listed: ACP's own call.
+        let (method, p) = mode_call("s", "auto", &[]);
+        assert_eq!(method, "session/set_mode");
+        assert_eq!(p, json!({ "sessionId": "s", "modeId": "auto" }));
+        // Skipping permissions is a process flag.
+        assert_eq!(acp_args(false), ["acp"]);
+        assert_eq!(acp_args(true), ["acp", "--dangerously-skip-permissions"]);
     }
 
     #[test]

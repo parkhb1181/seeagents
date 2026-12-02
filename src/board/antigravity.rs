@@ -765,7 +765,11 @@ pub(super) fn board_sessions(
         let kept = roots
             .keep
             .contains(&format!("{PROVIDER}:{}", conversation.id));
-        let last = activity(&conversation);
+        let kids = children.remove(&conversation.id).unwrap_or_default();
+        let last = kids
+            .iter()
+            .map(activity)
+            .fold(activity(&conversation), SystemTime::max);
         if seconds_between(now, last) > thresholds.expire_seconds && !kept {
             continue;
         }
@@ -780,7 +784,7 @@ pub(super) fn board_sessions(
         let mut subagent_counts = StatusCounts::default();
         let mut subagents = Vec::new();
         let mut child_running = false;
-        for child in children.get(&conversation.id).into_iter().flatten() {
+        for child in &kids {
             if seconds_between(now, activity(child)) > thresholds.expire_seconds {
                 continue;
             }
@@ -1230,6 +1234,29 @@ mod tests {
             ..Roots::default()
         };
         (base, roots)
+    }
+
+    #[test]
+    fn recent_child_keeps_an_expired_parent_visible() {
+        let (base, roots) = temp_root("old-parent");
+        let root = &roots.antigravity[0];
+        create_db(
+            root,
+            &[
+                ("parent", "", IDLE, "", false),
+                ("child", "", "CASCADE_RUN_STATUS_RUNNING", "parent", false),
+            ],
+        );
+        rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap()
+            .execute("UPDATE conversation_summaries SET last_modified_time = '2001-01-01 00:00:00+00:00'", []).unwrap();
+        write_transcript(root, "parent", &[user(0, "parent")], 200_000);
+        write_transcript(root, "child", &[user(0, "child")], 0);
+        let (sessions, _, _) = board_sessions(&roots, SystemTime::now(), false);
+        let row = &sessions[0].0;
+        assert_eq!(row.id, "parent");
+        assert_eq!(row.status, Status::Running);
+        assert_eq!(row.updated_at, row.subagents[0].updated_at);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

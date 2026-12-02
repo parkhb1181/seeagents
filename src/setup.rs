@@ -242,10 +242,14 @@ const CLI_NAME: &str = if cfg!(windows) {
 };
 
 /// The executable the CLI link should point at: this process, with symlinks resolved,
-/// so a run through the link itself never makes the link point at itself.
+/// so a run through the link itself never makes the link point at itself. On Windows
+/// the link is a copy and `current_exe` is already absolute: no `canonicalize`, whose
+/// `\\?\` verbatim form ends up in the hook command and fails as a shell command.
 fn cli_target() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot resolve executable: {e}"))?;
-    Ok(std::fs::canonicalize(&exe).unwrap_or(exe))
+    #[cfg(unix)]
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    Ok(exe)
 }
 
 fn detect_cli_path() -> Option<String> {
@@ -481,24 +485,71 @@ fn remove_our_hooks(list: &mut Vec<serde_json::Value>) -> bool {
     removed
 }
 
+/// The file a write to `file` lands in: symlinks followed (also one whose target does
+/// not exist yet, so a dotfile link is kept rather than replaced by a plain file).
+fn write_target(file: &Path) -> PathBuf {
+    let mut path = file.to_path_buf();
+    for _ in 0..16 {
+        let is_link = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+        if !is_link {
+            break;
+        }
+        let Ok(next) = std::fs::read_link(&path) else {
+            break;
+        };
+        path = match path.parent() {
+            Some(dir) if next.is_relative() => dir.join(next),
+            _ => next,
+        };
+    }
+    std::fs::canonicalize(&path).unwrap_or(path)
+}
+
 /// Replace `file` in one rename (through symlinks, keeping its permissions), so a
-/// failed write never leaves a truncated settings file behind.
+/// failed write never leaves a truncated settings file behind. The temporary file is
+/// created with its final mode (a new file: owner only), so the settings (which may
+/// hold secrets in `env`) are never readable by others in between, and a read-only
+/// file is left alone.
 fn write_atomically(file: &Path, text: &str) -> Result<(), String> {
-    let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    use std::io::Write;
+    let file = write_target(file);
+    let fail = |e: std::io::Error| format!("cannot write {}: {e}", file.display());
+    let existing = match std::fs::metadata(&file) {
+        Ok(meta) => Some(meta.permissions()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(fail(e)),
+    };
+    if existing.as_ref().is_some_and(|p| p.readonly()) {
+        return Err(format!("{} is read-only", file.display()));
+    }
     let dir = file.parent().ok_or("bad settings path")?;
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(fail)?;
     let temp = dir.join(format!(".settings.{}.tmp", uuid::Uuid::new_v4()));
-    let result = std::fs::write(&temp, text)
-        .and_then(|()| match std::fs::metadata(&file) {
-            Ok(meta) => std::fs::set_permissions(&temp, meta.permissions()),
-            Err(_) => Ok(()),
-        })
-        .and_then(|()| std::fs::rename(&temp, &file));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(existing.as_ref().map_or(0o600, |p| p.mode() & 0o7777));
+    }
+    let result = options.open(&temp).and_then(|mut out| {
+        out.write_all(text.as_bytes())?;
+        // The creation mode is filtered by the umask: set the exact one.
+        if let Some(permissions) = existing {
+            out.set_permissions(permissions)?;
+        }
+        out.sync_all()
+    });
+    let result = result.and_then(|()| std::fs::rename(&temp, &file));
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
-    result.map_err(|e| format!("cannot write {}: {e}", file.display()))
+    result.map_err(fail)
 }
+
+/// One settings-file update at a time: two quick `phoneApprovals` toggles must not
+/// each read the file before the other wrote it.
+static SETTINGS_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Add (or remove) SeeAgents' `PermissionRequest` hook in `~/.claude/settings.json`,
 /// leaving every other setting and hook as it was.
@@ -520,6 +571,7 @@ pub(crate) fn sync_approval_hook_in(
     enabled: bool,
     command: Option<String>,
 ) -> Result<bool, String> {
+    let _one_at_a_time = SETTINGS_FILE.lock().unwrap_or_else(|e| e.into_inner());
     // Only a missing or empty file starts from `{}`: a file that cannot be read (no
     // permission, not UTF-8) is never replaced by a fresh one.
     let mut doc: serde_json::Value = match std::fs::read_to_string(file) {
@@ -671,6 +723,63 @@ mod approval_hook_tests {
 #[cfg(all(test, unix))]
 mod cli_link_tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn settings_writes_keep_the_mode_links_and_read_only_files() {
+        let dir = std::env::temp_dir().join(format!("seeagents-atomic-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        // A new file is owner-only; an existing one keeps its mode.
+        let fresh = dir.join("fresh.json");
+        write_atomically(&fresh, "{}").unwrap();
+        assert_eq!(mode(&fresh), 0o600);
+        let shared = dir.join("shared.json");
+        std::fs::write(&shared, "{}").unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write_atomically(&shared, "{\"a\":1}").unwrap();
+        assert_eq!(mode(&shared), 0o640);
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), "{\"a\":1}");
+
+        // A read-only file is not replaced.
+        let locked = dir.join("locked.json");
+        std::fs::write(&locked, "{}").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(write_atomically(&locked, "{\"a\":1}").is_err());
+        assert_eq!(std::fs::read_to_string(&locked).unwrap(), "{}");
+
+        // A dotfile link whose target does not exist yet stays a link.
+        let link = dir.join("settings.json");
+        std::os::unix::fs::symlink("dotfiles/settings.json", &link).unwrap();
+        std::fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        std::fs::remove_dir(dir.join("dotfiles")).unwrap();
+        write_atomically(&link, "{}").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("dotfiles/settings.json")).unwrap(),
+            "{}"
+        );
+
+        let leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn relinking_through_the_link_itself_keeps_the_executable() {

@@ -155,12 +155,12 @@ Body: a partial `Settings` object. Returns the full object after the change.
 | `theme`, `defaultView`, `trayIcon`, `clock`, `privacy.mask`, `sessions.restoreLayout`, `updates.channel` | see defaults | stored for the UI / shell |
 | `layout.view`, `panes`, `focus`, `sidebarOpen` | `split` or `single`, up to 4 `{provider,id}` panes, a zero-based index (0 if empty), boolean | saved pane layout |
 | `layout.rows`, `sizes`, `heights` | arrays of positive integers, omitted when empty | `rows` gives the number of panes per column and sums to the pane count (default one per column). `sizes` has one width per column and `heights` one height per pane. Weights are 1–10000 and default to equal. |
-| `launchAtLogin` | bool | applied on macOS (LaunchAgent); on Windows the desktop shell applies it |
+| `launchAtLogin` | bool | under the desktop app, the app sets the OS login item (macOS and Windows); a standalone server applies it on macOS only (LaunchAgent) |
 | `providers.*` | bool | filters board providers and accepted discovery results. Discovery probes providers before filtering. Bulk refresh skips disabled providers and accounts. Refresh by account ID calls the provider directly. |
 | `credentialVault` | bool | off = discovery never reads the OS credential store |
 | `autoDelegate`, `phoneApprovals` | bool | manages the cross-agent delegation skill and the Claude Code phone approval hook, respectively |
 | `phoneNotify.*` | bool | selects which notices trigger phone pushes and whether to push while the user is active |
-| `externalNotify.kind`, `externalNotify.url` | `off`, `ntfy` or `webhook`, and a destination URL | forwards selected notices when configured |
+| `externalNotify.kind`, `externalNotify.url` | `off`, `ntfy` or `webhook`, and a destination URL | forwards selected notices when configured. Not checked on save: a URL that is not `https` (or `http` to `localhost` / `127.0.0.1`) is stored but never sent to |
 | `sessions.extraClaudeRoots` / `extraCodexRoots` | ≤ 16 absolute paths (or `~/…`) | scanned in addition to `~/.claude/projects` / `~/.codex/sessions`; the folder itself or its parent is accepted |
 | `sessions.claudePath` / `codexPath` | absolute path or `null` | CLI used for send / new session; a path that no longer exists falls back to auto-discovery |
 | `sessions.staleMinutes` | 1–1440 | quiet longer than this with no owning process = `stopped` |

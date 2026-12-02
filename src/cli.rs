@@ -94,7 +94,11 @@ impl<'a> Command<'a> {
                     return ExitCode::FAILURE;
                 }
             }
-            Self::Board { all } => board_counts(all),
+            Self::Board { all } => {
+                // The board follows the saved roots and provider toggles.
+                load_saved_settings().await;
+                board_counts(all);
+            }
             Self::Update { check } => update(check).await,
             Self::Skill => skill_guide(),
             Self::Mcp => {
@@ -103,7 +107,7 @@ impl<'a> Command<'a> {
             }
             Self::Version => println!("{}", version_line()),
             Self::Help => println!(
-                "seeagents [serve] [--port N] [--no-port-fallback] [--static-dir DIR] [--data-dir DIR] [--no-background]\n\
+                "seeagents [serve] [--port N] [--no-port-fallback] [--static-dir DIR] [--data-dir DIR] [--no-background]   (standalone build; the desktop app opens its window instead)\n\
                  seeagents cook | status | refresh [--lang ko|en|ja|zh-CN] [--refresh]   (--task T: cook and refresh only)\n\
                  seeagents delegate [--to auto|codex|claude|agy] [--write] [--fresh] [--cd DIR] [--max-chars N] [--timeout SECS] [--json] TASK...\n\
                  seeagents board [--all] | open | update [--check] | skill | --mcp | version"
@@ -115,7 +119,8 @@ impl<'a> Command<'a> {
 
 /// The settings saved by the app (custom agent CLI paths, enabled providers) for the
 /// commands that find and start agents themselves instead of asking the server.
-/// Read only: no legacy migration, nothing written back.
+/// No legacy migration and no settings written back (loading may still create the
+/// data directory, or set a corrupt store file aside, like any store load).
 async fn load_saved_settings() {
     let store = crate::store::Store::load_from(&crate::store::default_data_dir());
     crate::settings::set_current(store.settings().await);
@@ -202,22 +207,14 @@ pub async fn open_dashboard() -> Result<(), String> {
     }
 }
 
-/// Is a SeeAgents server already answering at `url`?
-pub async fn is_running(url: &str) -> bool {
-    let Ok(http) = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_millis(800))
-        .build()
-    else {
-        return false;
-    };
-    match http.get(format!("{url}/api/health")).send().await {
-        Ok(resp) if resp.status().is_success() => resp
-            .json::<serde_json::Value>()
-            .await
-            .is_ok_and(|body| body.get("app").and_then(|v| v.as_str()) == Some("seeagents")),
-        _ => false,
-    }
+/// URL of this user's SeeAgents server for the default data directory, when one is
+/// running: it has to prove it knows this user's API token (the token itself is not
+/// sent). A server of another account, an older build or a `--data-dir` server on the
+/// recorded or default port does not count.
+pub async fn running_server() -> Option<String> {
+    let token = api_token()?;
+    let http = reqwest::Client::builder().no_proxy().build().ok()?;
+    server::verified_local_server(&http, &token).await.ok()
 }
 
 /// `seeagents delegate [options] TASK...`: run one task on another company's agent

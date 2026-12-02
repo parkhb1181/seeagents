@@ -439,6 +439,11 @@ const Composer = memo(function Composer({
       setRuns((current) => current.filter((run) => !runs.includes(run)));
       setImages((current) => current.filter((image) => !images.includes(image)));
     };
+    const restoreSubmitted = () => {
+      setText((current) => current || text);
+      setRuns((current) => (current.length ? current : runs));
+      setImages((current) => (current.length ? current : images));
+    };
     if (!mayNeedPaste) clearSubmitted();
     setForkNext(false);
     setNotice(null);
@@ -452,6 +457,8 @@ const Composer = memo(function Composer({
           if (!target) {
             outbox.discard(pendingId);
             if (override !== undefined) setText((current) => current || raw);
+            // Any agent can end up handed to its app (no CLI found): give the cleared draft back.
+            else if (!mayNeedPaste) restoreSubmitted();
             setNotice({ tone: 'ok', text: t('composer.manualPaste') });
             return;
           }
@@ -476,6 +483,8 @@ const Composer = memo(function Composer({
         })
         .catch((e: unknown) => {
           fail(e);
+          // The failed message (with Retry) holds it now, as for the other agents.
+          if (mayNeedPaste) clearSubmitted();
           outbox.failed(pendingId, e instanceof Error ? e.message : String(e), deliver);
         })
         .finally(() => setBusy(false));

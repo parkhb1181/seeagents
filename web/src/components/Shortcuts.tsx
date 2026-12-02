@@ -4,6 +4,10 @@ import { Dialog } from './ui';
 const MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 const MOD = MAC ? '⌘' : 'Ctrl';
 
+export function hasWorkspaceModifier(e: Pick<KeyboardEvent, 'metaKey' | 'ctrlKey'>) {
+  return MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+}
+
 /** Every shortcut that exists, grouped; keys are shown as written on the keyboard. */
 const GROUPS: { title: TKey; rows: [TKey, string[]][] }[] = [
   {

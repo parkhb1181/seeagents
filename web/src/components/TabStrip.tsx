@@ -9,6 +9,7 @@ import { folderName, isTerminal, newTerminalRef, type TerminalState } from '../l
 import { paneKey } from '../lib/layout';
 import type { BoardProvider, BoardSession, HistoryItem, LayoutPane, PaneRef, TerminalRef } from '../types';
 import { ProviderMark, StatusDot } from './ui';
+import { DISMISS_MENUS } from './Menu';
 import './tabs.css';
 
 const AGENTS: { provider: BoardProvider; name: string }[] = [
@@ -113,6 +114,11 @@ export function TabStrip(props: TabStripProps) {
     else if (e.key === 'Delete') {
       e.preventDefault();
       onClose(index);
+      requestAnimationFrame(() => {
+        const target = strip.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') ??
+          strip.current?.querySelector<HTMLElement>('.tab-add');
+        target?.focus();
+      });
       return;
     }
     if (next < 0) return;
@@ -234,15 +240,18 @@ export function AddMenu({
       if (!box.current?.contains(e.target as Node) && !(e.target as HTMLElement).closest?.('.tab-add')) doneRef.current();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (box.current?.contains(e.target as Node) && !e.isComposing && e.key === 'Escape') {
         e.stopPropagation();
         doneRef.current();
         document.querySelector<HTMLElement>('.tab-add')?.focus();
       }
     };
+    const dismiss = () => doneRef.current();
+    window.addEventListener(DISMISS_MENUS, dismiss);
     document.addEventListener('mousedown', onDown, true);
     document.addEventListener('keydown', onKey, true);
     return () => {
+      window.removeEventListener(DISMISS_MENUS, dismiss);
       document.removeEventListener('mousedown', onDown, true);
       document.removeEventListener('keydown', onKey, true);
     };
@@ -381,6 +390,7 @@ export function AddMenu({
               aria-label={t('tabs.searchSessions')}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                 if (e.key === 'Enter' && matches[0] && (!full || open.has(sessionKey(matches[0])))) {
                   onDone();
                   onOpenSession({ provider: matches[0].provider, id: matches[0].id });

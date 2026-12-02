@@ -2,6 +2,8 @@ import { useEffect, useLayoutEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { popoverPosition } from '../lib/popover';
 
+export const DISMISS_MENUS = 'seeagents:dismiss-menus';
+
 export interface MenuItem {
   key: string;
   label: ReactNode;
@@ -77,6 +79,7 @@ export function Menu({
       if (!ref.current?.contains(e.target as Node)) closeRef.current();
     };
     const onKey = (e: KeyboardEvent) => {
+      if (!ref.current?.contains(e.target as Node) || e.isComposing) return;
       if (e.key === 'Escape') {
         e.stopPropagation();
         closeRef.current();
@@ -108,9 +111,12 @@ export function Menu({
         list[next]?.focus();
       }
     };
+    const dismiss = () => closeRef.current();
+    window.addEventListener(DISMISS_MENUS, dismiss);
     document.addEventListener('mousedown', onDown, true);
     document.addEventListener('keydown', onKey, true);
     return () => {
+      window.removeEventListener(DISMISS_MENUS, dismiss);
       document.removeEventListener('mousedown', onDown, true);
       document.removeEventListener('keydown', onKey, true);
     };

@@ -11,6 +11,7 @@ import { CopyButton } from './ui';
 // One list for every screen that asks (accounts, new session, limit banner).
 let cache: AccountProfile[] | null = null;
 let inflight: Promise<AccountProfile[]> | null = null;
+let requestVersion = 0;
 const listeners = new Set<(p: AccountProfile[]) => void>();
 
 function publish(list: AccountProfile[]) {
@@ -19,15 +20,17 @@ function publish(list: AccountProfile[]) {
 }
 
 /** Load the profiles again (after a sign-in, say). */
-export function reloadProfiles(): Promise<AccountProfile[]> {
-  inflight ??= api
+export function reloadProfiles(force = false): Promise<AccountProfile[]> {
+  if (inflight && !force) return inflight;
+  const version = ++requestVersion;
+  inflight = api
     .getProfiles()
     .then((list) => {
-      publish(list);
+      if (version === requestVersion) publish(list);
       return list;
     })
     .finally(() => {
-      inflight = null;
+      if (version === requestVersion) inflight = null;
     });
   return inflight;
 }
@@ -37,7 +40,7 @@ export function useProfiles(): AccountProfile[] | null {
   useEffect(() => {
     if (phoneMode()) return;
     listeners.add(setList);
-    reloadProfiles().catch(() => { if (!cache) publish([]); });
+    reloadProfiles().catch(() => { if (!cache && !inflight) publish([]); });
     return () => {
       listeners.delete(setList);
     };
@@ -81,11 +84,14 @@ export function ProfileSection({ account }: { account: PublicAccount }) {
   const profile = profiles?.find((p) => p.account_id === account.id);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const run = useCallback((job: () => Promise<unknown>) => {
+  const run = useCallback((job: () => Promise<AccountProfile | void>) => {
     setBusy(true);
     setError(null);
     job()
-      .then(() => reloadProfiles())
+      .then((profile) => {
+        if (profile) publish([...(cache ?? []).filter(p => p.account_id !== profile.account_id), profile]);
+        return reloadProfiles(true);
+      })
       .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
       .finally(() => setBusy(false));
   }, []);

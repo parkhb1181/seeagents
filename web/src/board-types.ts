@@ -30,6 +30,7 @@ export interface ChatEvent {
   timestamp: string;
   /** True when the server returned only the start of the event. */
   truncated?: boolean;
+  tool_use_id?: string;
 }
 
 export interface StatusCounts {

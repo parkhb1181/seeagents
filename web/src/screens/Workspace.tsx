@@ -3,7 +3,7 @@ import { AddAccountDialog, useDiscover } from '../components/AccountDialogs';
 import { DropTarget, Pane, type DropZone, type PaneAccount } from '../components/Pane';
 import { TabStrip } from '../components/TabStrip';
 import { TerminalPane } from '../components/TerminalPane';
-import { isTerminal, newTerminalRef, sessionTermId, setDrawerOpen, type TerminalState } from '../lib/terminals';
+import { discardLayoutTerminals, isTerminal, sessionTermId, setDrawerOpen, type TerminalState } from '../lib/terminals';
 import { Sidebar } from '../components/Sidebar';
 import { CommandPalette, isPaletteKey, PALETTE_KEY } from '../components/CommandPalette';
 import { ShortcutsDialog, isHelpKey } from '../components/Shortcuts';
@@ -18,7 +18,7 @@ import { Splitter, drawnSizes } from '../components/Splitter';
 import { Mark, Skeleton, StateCard } from '../components/ui';
 import { useT } from '../i18n';
 import { modelName, rankedAccounts, headlineWindow } from '../lib/format';
-import { EMPTY_LAYOUT, MAX_PANES, columnsOf, layoutReducer, paneKey } from '../lib/layout';
+import { EMPTY_LAYOUT, MAX_PANES, columnsOf, layoutReducer, paneKey, phoneLayout } from '../lib/layout';
 import { parseOpenKey, soloHash } from '../lib/route';
 import { api } from '../api';
 import { allSessions, byUrgency, folderOf, isUnseen, nextNeeds, sessionKey } from '../lib/status';
@@ -93,6 +93,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   const suppressClick = useRef(false);
   const autoOpened = useRef(false);
   const savedLayout = useRef('');
+  const restoredOnce = useRef(false);
   const statuses = useRef(new Map<string, AgentStatus>());
 
   const { meta, update: updateMeta, baseline } = useSessionMeta();
@@ -148,7 +149,8 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
 
   // Restore the saved layout once settings are known.
   useEffect(() => {
-    if (!loaded || restored) return;
+    if (!loaded || restored || restoredOnce.current) return;
+    restoredOnce.current = true;
     if (solo) {
       const ref = parseOpenKey(solo);
       dispatch({ type: 'restore', layout: { view: 'split', panes: ref ? [ref] : [], focus: 0, sidebarOpen: false } });
@@ -156,9 +158,13 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       return;
     }
     const saved = settings.layout;
+    // A discarded desktop layout owns these shells even when no pane mounted.
+    // Phone layouts are only views of the desktop and must never close its shells.
+    if (!settings.sessions.restoreLayout) discardLayoutTerminals(saved.panes, phoneMode(), api.closeTerminal);
+    const restoredLayout = phoneMode() ? phoneLayout(saved) : saved;
     dispatch({
       type: 'restore',
-      layout: settings.sessions.restoreLayout ? saved : { view: 'split', panes: [], focus: 0, sidebarOpen: saved.sidebarOpen },
+      layout: settings.sessions.restoreLayout ? restoredLayout : { view: 'split', panes: [], focus: 0, sidebarOpen: saved.sidebarOpen },
     });
     savedLayout.current = JSON.stringify(saved);
     setRestored(true);
@@ -301,7 +307,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       dispatch({ type: 'focus', index: existing });
     } else if (layout.panes.length < MAX_PANES) {
       if (!isTerminal(ref)) expectArrival(ref);
-      dispatch({ type: 'split', index: focus, ref, side: phoneMode() ? 'bottom' : 'right' });
+      dispatch({ type: 'split', index: focus, ref, side: 'right' });
     }
     if (window.matchMedia('(max-width: 760px)').matches) dispatch({ type: 'sidebar', open: false });
   };
@@ -671,7 +677,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
           {!solo && <TabStrip panes={layout.panes} focus={focus} max={MAX_PANES}
             byKey={byKey} terminalStates={terminalStates} sessions={sessions} folders={folders} onFocus={tabFocus}
             onClose={closePane} onMove={tabMove} onNewSession={(provider) => setNewSession({ provider, tab: true })}
-            onTerminal={(cwd) => { if (!phoneMode()) addTab(newTerminalRef(cwd)); }}
+            onTerminal={(term) => { if (!phoneMode()) addTab(term); }}
             onOpenSession={addTab} />}
           {libraryView && (
             <Suspense

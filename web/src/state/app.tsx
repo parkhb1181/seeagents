@@ -12,7 +12,7 @@ import { ApiError, api } from '../api';
 import { phoneMode, phoneStorageKey, workerLanguage } from '../lib/phone';
 import { I18nContext, resolveLang, translate, type I18n } from '../i18n';
 import { deepMerge, usePoll, type PollState } from '../lib/poll';
-import { shareBoard, shareSnapshot } from '../lib/share';
+import { shareBoard, shareSnapshot, structuralShare } from '../lib/share';
 import type { BoardSnapshot, DashboardResponse, DeepPartial, Meta, SessionMeta, Settings } from '../types';
 import { DEFAULT_SETTINGS } from './defaults';
 
@@ -36,6 +36,7 @@ interface SettingsCtx {
    * null without a settings server. Lags `settings` until a change is saved.
    */
   redactApplied: boolean | null;
+  pricesApplied: Settings['prices'];
 }
 
 const SettingsContext = createContext<SettingsCtx>({
@@ -45,6 +46,7 @@ const SettingsContext = createContext<SettingsCtx>({
   saveError: null,
   patch: () => {},
   redactApplied: null,
+  pricesApplied: DEFAULT_SETTINGS.prices,
 });
 
 export const useSettings = () => useContext(SettingsContext);
@@ -96,6 +98,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const [loaded, setLoaded] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [redactApplied, setRedactApplied] = useState<boolean | null>(null);
+  const [pricesApplied, setPricesApplied] = useState(DEFAULT_SETTINGS.prices);
   /** 'remote' once /api/settings answered; 'local' when the route does not exist (older backend). */
   const store = useRef<'remote' | 'local' | 'phone' | 'pending'>('pending');
   const pending = useRef<DeepPartial<Settings> | null>(null);
@@ -115,6 +118,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
         store.current = phoneMode() ? 'phone' : 'remote';
         confirmed.current = deepMerge(DEFAULT_SETTINGS, remote);
         setRedactApplied(confirmed.current.privacy.redactSecrets);
+        setPricesApplied(p => structuralShare(p, confirmed.current.prices));
         if (store.current === 'phone') {
           const overrides = readLocal(phoneStorageKey(PHONE_OVERRIDES_KEY));
           const legacy = !overrides && readLocal(LOCAL_KEY);
@@ -179,15 +183,14 @@ export function AppProviders({ children }: { children: ReactNode }) {
     pending.current = null;
     saving.current = true;
     let flushRemaining = true;
-    // The backend replaces `sessionMeta` as a whole: send the stored map with only
-    // this window's changes merged in.
-    const send = body.sessionMeta
-      ? api.getSettings().then((latest) => api.patchSettings({ ...body, sessionMeta: deepMerge(latest.sessionMeta ?? {}, body.sessionMeta) }, keepalive))
-      : api.patchSettings(body, keepalive);
+    // The backend merges session metadata by key. Send only this window's patch,
+    // including on pagehide (no preliminary non-keepalive request).
+    const send = api.patchSettings(body, keepalive);
     send.then(
       (saved) => {
         confirmed.current = deepMerge(DEFAULT_SETTINGS, saved);
         setRedactApplied(confirmed.current.privacy.redactSecrets);
+        setPricesApplied(p => structuralShare(p, confirmed.current.prices));
         setSaveError(null);
       },
       (e: unknown) => {
@@ -254,8 +257,8 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const dashboard = usePoll((signal) => api.getDashboard(lang, signal), dashboardMs, { key: lang, share: shareSnapshot });
 
   const settingsValue = useMemo(
-    () => ({ settings, meta, loaded, saveError, patch, redactApplied }),
-    [settings, meta, loaded, saveError, patch, redactApplied],
+    () => ({ settings, meta, loaded, saveError, patch, redactApplied, pricesApplied }),
+    [settings, meta, loaded, saveError, patch, redactApplied, pricesApplied],
   );
 
   return (
@@ -273,7 +276,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
 
 /**
  * Per-session choices (name, pin, unread, archive) kept in the settings store.
- * The whole map is always sent: the backend keeps unknown top-level keys as given.
+ * Only changed session fields are sent; the backend merges them by key.
  */
 export function useSessionMeta() {
   const { settings, patch, loaded } = useSettings();

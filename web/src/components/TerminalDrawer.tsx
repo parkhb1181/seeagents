@@ -11,6 +11,9 @@ const TerminalPanel = lazy(() => import('./TerminalPanel').then((m) => ({ defaul
 
 const HEIGHT_KEY = 'seeagents.terminalDrawerHeight';
 const MIN_HEIGHT = 120;
+export function drawerMax(paneHeight: number): number {
+  return Math.max(0, Math.min(paneHeight * 0.45, Math.max(MIN_HEIGHT, paneHeight - 160)));
+}
 
 function savedHeight(): number {
   try {
@@ -60,10 +63,10 @@ export function TerminalDrawer({ pane, onCollapse }: { pane: PaneRef; onCollapse
     e.preventDefault();
     const startY = e.clientY;
     const start = el.getBoundingClientRect().height;
-    const max = Math.max(MIN_HEIGHT, paneEl.getBoundingClientRect().height - 160);
+    const max = drawerMax(paneEl.getBoundingClientRect().height);
     const target = e.currentTarget;
     target.setPointerCapture(e.pointerId);
-    const move = (ev: PointerEvent) => setHeight(Math.min(max, Math.max(MIN_HEIGHT, start + startY - ev.clientY)));
+    const move = (ev: PointerEvent) => setHeight(Math.min(max, Math.max(Math.min(MIN_HEIGHT, max), start + startY - ev.clientY)));
     const up = () => {
       target.removeEventListener('pointermove', move);
       target.removeEventListener('pointerup', up);
@@ -74,9 +77,13 @@ export function TerminalDrawer({ pane, onCollapse }: { pane: PaneRef; onCollapse
     target.addEventListener('pointercancel', up);
   };
   const onGripKey = (e: ReactKeyboardEvent) => {
-    if (e.key === 'ArrowUp') setHeight((h) => h + 24);
-    else if (e.key === 'ArrowDown') setHeight((h) => Math.max(MIN_HEIGHT, h - 24));
-    else return;
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    const el = box.current;
+    const paneEl = el?.closest('.pane');
+    if (!el || !paneEl) return;
+    const max = drawerMax(paneEl.getBoundingClientRect().height);
+    const current = el.getBoundingClientRect().height;
+    setHeight(Math.min(max, Math.max(Math.min(MIN_HEIGHT, max), current + (e.key === 'ArrowUp' ? 24 : -24))));
     e.preventDefault();
   };
 

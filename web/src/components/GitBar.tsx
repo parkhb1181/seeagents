@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { ExternalLink, GitBranch, GitCommitHorizontal, GitPullRequest, Upload } from 'lucide-react';
 import { api } from '../api';
 import { Dialog } from './ui';
+import { useSettings } from '../state/app';
 import { phoneMode } from '../lib/phone';
 import { useT, type TFn, type TKey } from '../i18n';
 import { fencedBlock, splitDraft } from '../lib/diff';
@@ -45,6 +46,7 @@ export function GitBar({
   onChanged: () => void;
 }) {
   const { t } = useT();
+  const { settings } = useSettings();
   const [git, setGit] = useState<GitStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
@@ -71,7 +73,9 @@ export function GitBar({
     if (!session?.managed) { onInsert(prompt); return; }
     setBusy(true); setMsg(null);
     try {
-      const r = await api.sendPrompt({ provider: pane.provider, session_id: pane.id, cwd: session.cwd, prompt });
+      const m = settings.sessionMeta?.[`${pane.provider}:${pane.id}`];
+      const r = await api.sendPrompt({ provider: pane.provider, session_id: pane.id, cwd: session.cwd, prompt,
+        model: (m?.model ?? session.model) || undefined, effort: (m?.effort ?? session.effort) || undefined, fast: m?.fast || undefined });
       if (!r.ok || !r.auto_sent || (r.session_id && r.session_id !== pane.id)) throw new Error(r.hint || t('git.draftFailed'));
     } catch (e) { setDraft(null); setMsg({ ok: false, text: errText(e) }); }
     finally { setBusy(false); }

@@ -285,14 +285,7 @@ async fn fetch_codex_feed(client: &Client) -> Result<Vec<NewsFeedItem>, String> 
             .get("explicit_reset_claim")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let lower = text.to_lowercase();
-        let is_reset_signal = explicit_reset
-            || lane.contains("reset")
-            || lower.contains("banked reset")
-            || lower.contains("reset")
-            || lower.contains("2x")
-            || lower.contains("bonus")
-            || lower.contains("limit");
+        let is_reset_signal = explicit_reset || reset_signal(&kind, lane, &text);
 
         let first_line = text.lines().next().unwrap_or(&text);
         let title = if first_line.chars().count() > 72 {
@@ -316,4 +309,48 @@ async fn fetch_codex_feed(client: &Client) -> Result<Vec<NewsFeedItem>, String> 
     }
 
     Ok(items)
+}
+
+fn reset_signal(kind: &str, lane: &str, text: &str) -> bool {
+    if [kind, lane].iter().any(|label| {
+        matches!(
+            label.to_ascii_lowercase().replace('-', "_").as_str(),
+            "reset"
+                | "banked_reset"
+                | "weekly_reset"
+                | "quota_reset"
+                | "reset_claim"
+                | "explicit_reset"
+        )
+    }) {
+        return true;
+    }
+    let text = text.to_ascii_lowercase();
+    [
+        "banked reset",
+        "limits have been reset",
+        "limits were reset",
+        "reset the limits",
+        "reset your limits",
+        "quota has been reset",
+        "weekly limits reset",
+        "weekly limits restored",
+        "weekly limits refreshed",
+        "weekly quota restored",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn general_limit_news_is_not_a_reset_signal() {
+        for text in ["Upload limit increased", "2x bonus", "Reset your password"] {
+            assert!(!reset_signal("update", "", text));
+        }
+        assert!(reset_signal("update", "banked_reset", "Available now"));
+        assert!(reset_signal("update", "", "Weekly limits restored"));
+    }
 }

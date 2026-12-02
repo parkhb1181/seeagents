@@ -1,14 +1,13 @@
 use crate::advisor_text::Text;
 use crate::models::*;
-use chrono::{Datelike, NaiveDate, Utc};
+use chrono::{Datelike, Local, NaiveDate, TimeZone, Utc};
 
 const KRW_PER_USD: f64 = 1400.0;
 
-pub fn compute_next_renewal(billing: &BillingInfo) -> (Option<String>, Option<i64>) {
+fn compute_next_renewal(billing: &BillingInfo, today: NaiveDate) -> (Option<String>, Option<i64>) {
     if !billing.auto_renew {
         return (None, None);
     }
-    let today = Utc::now().date_naive();
 
     if let Some(ref raw) = billing.next_renewal_date
         && let Ok(date) = NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d")
@@ -57,6 +56,10 @@ fn primary_window(w: &QuotaWindow) -> bool {
     !["agy-m-", "codex-add-", "claude-limit-", "seven_day_"]
         .iter()
         .any(|p| w.id.starts_with(p))
+}
+
+fn remaining(w: &QuotaWindow) -> Option<f64> {
+    w.remaining_percent.filter(|p| (0.0..=100.0).contains(p))
 }
 
 fn find_primary_windows(windows: &[QuotaWindow]) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
@@ -142,8 +145,8 @@ fn format_tokens_short(tokens: u64) -> String {
 fn build_token_estimate(
     acc: &AccountRecord,
     weekly_win: Option<&QuotaWindow>,
-    session_win: Option<&QuotaWindow>,
     banked: &[BankedResetCredit],
+    now: chrono::DateTime<Utc>,
 ) -> TokenEstimate {
     let raw_plan = acc
         .billing
@@ -187,9 +190,7 @@ fn build_token_estimate(
             (price_scaled_baseline, "tier_baseline".to_owned())
         };
 
-    let rem_pct = weekly_win
-        .and_then(|w| w.remaining_percent)
-        .or_else(|| session_win.and_then(|w| w.remaining_percent));
+    let rem_pct = weekly_win.and_then(remaining);
 
     let remaining_weekly_tokens =
         rem_pct.map(|p| ((weekly_capacity_tokens as f64) * (p / 100.0)).round() as u64);
@@ -212,12 +213,11 @@ fn build_token_estimate(
         None => None,
     };
 
-    let now = Utc::now();
     let expiring_banked_7d_count = banked
         .iter()
         .filter(|b| {
             b.expires_at
-                .is_some_and(|exp| (exp - now).num_hours() <= 168)
+                .is_some_and(|exp| exp <= now + chrono::Duration::days(7))
         })
         .count();
     let expiring_banked_7d_tokens =
@@ -253,7 +253,7 @@ fn build_token_estimate(
         let days_recorded = ps.daily_tokens_7d.len().max(1) as f64;
         let total_hist: u64 = ps.daily_tokens_7d.iter().map(|b| b.tokens).sum();
         let avg_daily = (total_hist as f64 / days_recorded).round() as u64;
-        let rem_tok = remaining_weekly_tokens.unwrap_or(0);
+        let rem_tok = remaining_weekly_tokens?;
         let days_left = weekly_win
             .and_then(|w| w.resets_at)
             .map(|r| ((r - now).num_minutes() as f64 / 1440.0).max(0.25))
@@ -339,10 +339,11 @@ pub fn build_dashboard(
         .as_ref()
         .and_then(|f| f.prob_48h)
         .unwrap_or(0);
-    let has_recent_codex_banked_news = news.feed_items.iter().take(4).any(|item| {
-        item.provider == Some(ProviderKind::Codex)
-            && (item.text.to_lowercase().contains("banked reset") || item.is_reset_signal)
-    });
+    let has_recent_codex_banked_news = news
+        .feed_items
+        .iter()
+        .take(4)
+        .any(|item| item.provider == Some(ProviderKind::Codex) && item.is_reset_signal);
 
     for acc in store
         .accounts
@@ -377,7 +378,8 @@ pub fn build_dashboard(
             }
         }
 
-        let (next_renewal_iso, renewal_days_left) = compute_next_renewal(&acc.billing);
+        let (next_renewal_iso, renewal_days_left) =
+            compute_next_renewal(&acc.billing, now.with_timezone(&Local).date_naive());
         if let Some(days) = renewal_days_left
             && days <= 7
         {
@@ -385,10 +387,10 @@ pub fn build_dashboard(
         }
 
         let (session_win, weekly_win) = find_primary_windows(&acc.windows);
-        let session_rem = session_win.and_then(|w| w.remaining_percent);
-        let weekly_rem = weekly_win.and_then(|w| w.remaining_percent);
+        let session_rem = session_win.and_then(remaining);
+        let weekly_rem = weekly_win.and_then(remaining);
 
-        let token_est = build_token_estimate(acc, weekly_win, session_win, &banked);
+        let token_est = build_token_estimate(acc, weekly_win, &banked, now);
 
         if acc.enabled {
             if let Some(rem_tok) = token_est.remaining_weekly_tokens {
@@ -429,18 +431,16 @@ pub fn build_dashboard(
         let model_only = acc.provider == ProviderKind::Antigravity
             && session_win.is_none()
             && weekly_win.is_none();
-        let model_remaining = acc
-            .windows
-            .iter()
-            .filter_map(|w| w.remaining_percent)
-            .reduce(f64::max);
-        let has_usable_quota = !is_session_empty
-            && !is_weekly_empty
-            && (!model_only || model_remaining.is_some_and(|remaining| remaining > 1.0));
-        let quota_unknown = model_only
-            && !has_usable_quota
-            && (acc.windows.is_empty()
-                || acc.windows.iter().any(|w| w.remaining_percent.is_none()));
+        let model_remaining = acc.windows.iter().filter_map(remaining).reduce(f64::max);
+        let observed = weekly_rem
+            .or(session_rem)
+            .or(model_remaining.filter(|_| model_only));
+        let has_usable_quota =
+            !is_session_empty && !is_weekly_empty && observed.is_some_and(|r| r > 1.0);
+        let quota_unknown = observed.is_none()
+            || (model_only
+                && !has_usable_quota
+                && acc.windows.iter().any(|w| remaining(w).is_none()));
 
         if !acc.enabled {
             reasons.push(text.disabled());
@@ -468,19 +468,12 @@ pub fn build_dashboard(
                 if let Some(hrs) = earliest_banked_hours {
                     if hrs <= 24.0 {
                         score += 42.0 * tier_weight.min(1.3);
-                        let exp_tok = format_tokens_short(
-                            token_est
-                                .expiring_banked_7d_tokens
-                                .max(token_est.weekly_capacity_tokens),
-                        );
-                        let exp_val = token_est
-                            .expiring_banked_7d_value_usd
-                            .max(token_est.effective_monthly_usd / 4.33);
+                        let exp_tok = format_tokens_short(token_est.expiring_banked_7d_tokens);
                         reasons.push(text.banked_expiring_soon(
-                            banked.len(),
+                            token_est.expiring_banked_7d_count,
                             hrs.max(0.5),
                             &exp_tok,
-                            exp_val,
+                            token_est.expiring_banked_7d_value_usd,
                         ));
                         primary_action = Some(
                             text.banked_expiring_soon_action(&token_est.tier_label, hrs.max(1.0)),
@@ -489,24 +482,22 @@ pub fn build_dashboard(
                         let days = (hrs / 24.0).ceil();
                         let risk_bonus = (token_est.expiring_banked_7d_value_usd * 0.12).min(18.0);
                         score += (18.0 + risk_bonus) * tier_weight.min(1.25);
-                        let tot_str = format_tokens_short(
-                            token_est
-                                .total_available_tokens
-                                .unwrap_or(token_est.banked_reset_tokens),
-                        );
-                        let rem_str =
-                            format_tokens_short(token_est.remaining_weekly_tokens.unwrap_or(0));
+                        let expiring = format_tokens_short(token_est.expiring_banked_7d_tokens);
+                        let rem_str = token_est
+                            .remaining_weekly_tokens
+                            .map(format_tokens_short)
+                            .unwrap_or_else(|| "?".into());
                         reasons.push(text.banked_expiring_week(
                             token_est.expiring_banked_7d_count,
                             days,
-                            &format_tokens_short(token_est.expiring_banked_7d_tokens),
+                            &expiring,
                             token_est.expiring_banked_7d_value_usd,
                         ));
                         primary_action = Some(text.banked_expiring_week_action(
                             &token_est.tier_label,
                             token_est.expiring_banked_7d_count,
                             days,
-                            &tot_str,
+                            &expiring,
                             &rem_str,
                             token_est.expiring_banked_7d_value_usd,
                         ));
@@ -599,8 +590,9 @@ pub fn build_dashboard(
             }
 
             // 5. Billing renewal date approaching
-            if let Some(days) = renewal_days_left {
-                let effective_rem = weekly_rem.or(session_rem).unwrap_or(50.0);
+            if let (Some(days), Some(effective_rem)) = (renewal_days_left, observed)
+                && has_usable_quota
+            {
                 if days <= 3 && effective_rem >= 20.0 {
                     score += 20.0 * tier_weight.min(1.3);
                     reasons.push(text.renewal_burn(days));
@@ -657,11 +649,10 @@ pub fn build_dashboard(
                 reasons.insert(0, text.exhausted_banked_ready(banked.len()));
             }
 
-            if score == 0.0 && has_usable_quota {
-                let rem = weekly_rem
-                    .or(session_rem)
-                    .or(model_remaining.filter(|_| model_only))
-                    .unwrap_or(50.0);
+            if score == 0.0
+                && has_usable_quota
+                && let Some(rem) = observed
+            {
                 score = (rem * 0.15 * tier_weight).clamp(5.0, 25.0);
             }
         }
@@ -678,7 +669,9 @@ pub fn build_dashboard(
         };
 
         let (headline, action_tip) = primary_action.unwrap_or_else(|| {
-            if !has_usable_quota && !banked.is_empty() {
+            if quota_unknown {
+                (text.quota_unknown(), reasons.join(" · "))
+            } else if !has_usable_quota && !banked.is_empty() {
                 text.banked_ready_action(
                     &token_est.tier_label,
                     banked.len(),
@@ -769,13 +762,14 @@ pub fn build_dashboard(
             if let (Some(iso), Some(days)) = (&next_renewal_iso, renewal_days_left)
                 && (0..=14).contains(&days)
                 && let Ok(nd) = NaiveDate::parse_from_str(iso, "%Y-%m-%d")
-                && let Some(ndt) = nd.and_hms_opt(0, 0, 0)
+                && let Some(at) = Local
+                    .from_local_datetime(&nd.and_time(chrono::NaiveTime::MIN))
+                    .earliest()
             {
-                let at = chrono::DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc);
                 timeline.push(TimelineEvent {
                     id: format!("tl-ren-{}", acc.id),
                     kind: "renewal".into(),
-                    at,
+                    at: at.with_timezone(&Utc),
                     days_from_now: days as f64,
                     provider: Some(acc.provider),
                     account_id: Some(acc.id.clone()),
@@ -1036,6 +1030,47 @@ mod tests {
     }
 
     #[test]
+    fn primary_quota_needs_a_reading_and_weekly_estimates_need_weekly_data() {
+        for provider in [ProviderKind::Claude, ProviderKind::Codex] {
+            let mut acc = account("primary", 10.0, 4, &[]);
+            acc.provider = provider;
+            let mut session = acc.windows.pop().unwrap();
+            let mut store = PersistedStore {
+                accounts: vec![acc],
+                ..Default::default()
+            };
+            let dash = build_dashboard(&store, NewsSnapshot::default(), "en");
+            assert!(dash.recommendations.is_empty());
+            assert!(
+                dash.accounts[0]
+                    .burn_reasons
+                    .contains(&Text::new("en").quota_unknown())
+            );
+            session.label = "Session".into();
+            session.window_seconds = Some(18_000);
+            store.accounts[0].windows.push(session);
+            let dash = build_dashboard(&store, NewsSnapshot::default(), "en");
+            assert_eq!(dash.recommendations.len(), 1);
+            assert_eq!(dash.recommendations[0].remaining_weekly_tokens, None);
+            assert_eq!(dash.recommendations[0].remaining_weekly_value_usd, None);
+        }
+    }
+
+    #[test]
+    fn expiry_headline_counts_only_credits_expiring_this_week() {
+        let acc = account("expiry", 50.0, 100, &[72, 96, 720]);
+        let store = PersistedStore {
+            accounts: vec![acc],
+            ..Default::default()
+        };
+        let dash = build_dashboard(&store, NewsSnapshot::default(), "en");
+        let estimate = &dash.accounts[0].token_estimate;
+        let headline = &dash.recommendations[0].headline;
+        assert!(headline.contains("2 Banked Resets expiring within 7 days · soonest D-3"));
+        assert!(headline.contains(&format_tokens_short(2 * estimate.weekly_capacity_tokens)));
+    }
+
+    #[test]
     fn future_promo_does_not_affect_recommendation() {
         let mut store = PersistedStore {
             accounts: vec![account("example", 50.0, 100, &[])],
@@ -1068,18 +1103,46 @@ mod tests {
     }
 
     #[test]
+    fn renewal_event_begins_on_the_local_billing_date() {
+        let mut acc = account("renewal", 50.0, 72, &[]);
+        let today = Local::now().date_naive();
+        acc.billing.next_renewal_date = Some(today.to_string());
+        let store = PersistedStore {
+            accounts: vec![acc],
+            ..Default::default()
+        };
+        let dash = build_dashboard(&store, NewsSnapshot::default(), "en");
+        let renewal = dash
+            .timeline
+            .iter()
+            .find(|event| event.kind == "renewal")
+            .unwrap();
+        assert_eq!(renewal.days_from_now, 0.0);
+        assert_eq!(
+            renewal.at.with_timezone(&Local).naive_local(),
+            today.and_time(chrono::NaiveTime::MIN)
+        );
+    }
+
+    #[test]
     fn cancelled_billing_does_not_generate_a_renewal() {
         let mut billing = BillingInfo {
             renewal_day: Some(1),
-            next_renewal_date: Some(Utc::now().date_naive().to_string()),
+            next_renewal_date: Some(Local::now().date_naive().to_string()),
             auto_renew: false,
             ..Default::default()
         };
-        assert_eq!(compute_next_renewal(&billing), (None, None));
+        assert_eq!(
+            compute_next_renewal(&billing, Local::now().date_naive()),
+            (None, None)
+        );
         // Accounts created in code renew like ones deserialized without the field.
         assert!(BillingInfo::default().auto_renew);
         billing.auto_renew = true;
-        assert_eq!(compute_next_renewal(&billing).1, Some(0));
+        assert_eq!(
+            compute_next_renewal(&billing, Local::now().date_naive()).1,
+            Some(0)
+        );
     }
 
     #[test]

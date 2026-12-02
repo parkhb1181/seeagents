@@ -53,10 +53,10 @@ impl Text {
     ) -> String {
         self.t(
             [
-                "Banked Reset {0}개 보유 — {1}시간 뒤 만료 임박 (증발 위험 ~{2} tok · ≈ ${3})",
-                "{0} Banked Resets — expires in {1}h (~{2} tok · ≈ ${3} at risk)",
-                "Banked Reset {0}個 — あと{1}時間で期限切れ(失効リスク 約 {2} tok · ≈ ${3})",
-                "持有 {0} 个 Banked Reset — {1} 小时后到期(可能损失约 {2} tok · ≈ ${3})",
+                "7일 내 리셋권 {0}개 만료 — 가장 빠른 만료까지 {1}시간 (증발 위험 ~{2} tok · ≈ ${3})",
+                "{0} Banked Resets expiring within 7 days — soonest in {1}h (~{2} tok · ≈ ${3} at risk)",
+                "7日以内に Banked Reset {0}個が失効 — 最短であと{1}時間(失効リスク 約 {2} tok · ≈ ${3})",
+                "7 天内有 {0} 个 Banked Reset 到期 — 最早在 {1} 小时后(可能损失约 {2} tok · ≈ ${3})",
             ],
             &[&count, &n0(hours), &tokens, &n0(value)],
         )
@@ -104,7 +104,7 @@ impl Text {
         tier: &str,
         count: usize,
         days: f64,
-        total_tokens: &str,
+        expiring_tokens: &str,
         remaining_tokens: &str,
         value: f64,
     ) -> (String, String) {
@@ -116,12 +116,12 @@ impl Text {
         (
             self.t(
                 [
-                    "{0} — 리셋권 {1}개 만료 D-{2} (~{3} tok)",
-                    "{0} — {1} {4} expiring D-{2} (~{3} tok)",
-                    "{0} — Banked Reset {1}個が D-{2} で失効(約 {3} tok)",
-                    "{0} — {1} 个 Banked Reset 将于 D-{2} 到期(约 {3} tok)",
+                    "{0} — 7일 내 리셋권 {1}개 만료 · 최단 D-{2} (~{3} tok)",
+                    "{0} — {1} {4} expiring within 7 days · soonest D-{2} (~{3} tok)",
+                    "{0} — 7日以内に Banked Reset {1}個が失効 · 最短 D-{2}(約 {3} tok)",
+                    "{0} — 7 天内有 {1} 个 Banked Reset 到期 · 最早 D-{2}(约 {3} tok)",
                 ],
-                &[&tier, &count, &n0(days), &total_tokens, &word],
+                &[&tier, &count, &n0(days), &expiring_tokens, &word],
             ),
             self.t(
                 [

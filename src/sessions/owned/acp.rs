@@ -115,7 +115,12 @@ impl CallError {
 }
 
 type CallResult = Result<Value, CallError>;
-type PendingCalls = HashMap<u64, oneshot::Sender<CallResult>>;
+struct PendingCall {
+    reply: oneshot::Sender<CallResult>,
+    opens_session: bool,
+}
+
+type PendingCalls = HashMap<u64, PendingCall>;
 
 #[derive(Debug, PartialEq)]
 enum Frame {
@@ -825,6 +830,15 @@ fn form_ask(params: &Value) -> Option<AgyAsk> {
                 (v, l)
             })
             .collect();
+        // The shared answer format joins multi-select labels with ", ". Keep
+        // a comma in the visible wording, but reserve the wire separator.
+        // Number the choices to distinguish labels that normalize identically.
+        let mut choices = choices;
+        if multi && choices.iter().any(|(_, label)| label.contains(", ")) {
+            for (index, (_, label)) in choices.iter_mut().enumerate() {
+                *label = format!("{}. {}", index + 1, label.replace(", ", ",\u{a0}"));
+            }
+        }
         questions.push(Question {
             question: text.clone(),
             header: s(p, "title")
@@ -985,7 +999,8 @@ struct Peer {
     wake: Mutex<Wake>,
     /// `configOptions` of the open session (`session/new`, `session/load`, updates).
     options: Mutex<Vec<Value>>,
-    applied: tokio::sync::Mutex<Choice>,
+    applied: tokio::sync::Mutex<Applied>,
+
     metadata: Mutex<metadata::SessionMetadata>,
     /// Held by Stop while it bumps the epoch and writes `session/cancel`, and by the
     /// turn driver while it checks the epoch and writes `session/prompt`: a message
@@ -997,6 +1012,13 @@ struct Peer {
     /// Set once the turn driver is done: the reader waits for it before it records
     /// the exit, so `fatal` and the stop are known by then.
     driven: tokio::sync::watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct Applied {
+    choice: Choice,
+    /// A live permission change supersedes permission snapshots in queued sends.
+    permission: Option<(String, bool)>,
 }
 
 /// agy goes on after `end_turn` (commands past their wait, subagents, schedules) and
@@ -1023,7 +1045,7 @@ impl Peer {
         lock(&self.pending).is_none()
     }
 
-    fn take_call(&self, id: u64) -> Option<oneshot::Sender<CallResult>> {
+    fn take_call(&self, id: u64) -> Option<PendingCall> {
         lock(&self.pending).as_mut()?.remove(&id)
     }
 
@@ -1053,7 +1075,13 @@ impl Peer {
         lock(&self.pending)
             .as_mut()
             .ok_or_else(|| self.disconnected())?
-            .insert(id, wtx);
+            .insert(
+                id,
+                PendingCall {
+                    reply: wtx,
+                    opens_session: method == "session/new",
+                },
+            );
         if method == "session/prompt" {
             self.prompt.store(id, Ordering::SeqCst);
         }
@@ -1188,7 +1216,7 @@ pub(super) struct Session {
     pid: u32,
     token: String,
     cwd: PathBuf,
-    choice: Choice,
+    skip_permissions: bool,
     last_used: Instant,
     /// Messages sent and not finished yet (the running turn and those waiting).
     turns: Arc<AtomicUsize>,
@@ -1299,7 +1327,7 @@ async fn spawn(
         turns: Arc::new(AtomicUsize::new(0)),
         wake: Mutex::new(Wake::default()),
         options: Mutex::new(Vec::new()),
-        applied: tokio::sync::Mutex::new(Choice::default()),
+        applied: tokio::sync::Mutex::new(Applied::default()),
         metadata: Mutex::new(metadata::SessionMetadata::default()),
         gate: Mutex::new(()),
         fatal: Mutex::new(None),
@@ -1385,8 +1413,15 @@ async fn read(
                     // from autonomous work arriving immediately afterwards.
                     peer.cancel_asks();
                 }
-                if let Some(w) = peer.take_call(id) {
-                    let _ = w.send(result);
+                if let Some(call) = peer.take_call(id) {
+                    // Bind the id before reading any frames following session/new.
+                    if call.opens_session
+                        && let Ok(response) = &result
+                        && let Some(session) = opened_id(response)
+                    {
+                        *lock(&peer.session) = Some(session.to_owned());
+                    }
+                    let _ = call.reply.send(result);
                 }
             }
             Frame::Request { id, method, params } => {
@@ -1397,7 +1432,10 @@ async fn read(
                 };
                 match (ask, method.as_str()) {
                     (Some(ask), _) => {
-                        if peer.prompt.load(Ordering::SeqCst) == 0 && !wake(&peer, &ask.session) {
+                        if lock(&peer.session).as_deref() != Some(ask.session.as_str())
+                            || (peer.prompt.load(Ordering::SeqCst) == 0
+                                && !wake(&peer, &ask.session))
+                        {
                             let _ = peer.tx.send(result_line(&id, cancelled_reply(&ask.kind)));
                         } else {
                             list_ask(&peer, id, ask, &params);
@@ -1429,12 +1467,10 @@ async fn read(
                 else {
                     continue;
                 };
-                // Metadata can arrive during session/load, before its response.
-                if crate::sessions::is_session_id(id)
-                    && lock(&peer.session).as_deref().is_none_or(|held| held == id)
-                {
-                    lock(&peer.metadata).update(id, update);
+                if lock(&peer.session).as_deref() != Some(id) {
+                    continue;
                 }
+                lock(&peer.metadata).update(id, update);
                 if peer.replaying.load(Ordering::SeqCst) {
                     continue;
                 }
@@ -1594,6 +1630,10 @@ fn list_ask(peer: &Arc<Peer>, id: Value, ask: AgyAsk, params: &Value) {
     asks.insert(wire, (approval, id, ask.kind));
 }
 
+fn opened_id(response: &Value) -> Option<&str> {
+    s(response, "sessionId").filter(|id| crate::sessions::is_session_id(id))
+}
+
 /// Open a conversation in a new process: `session/load` for `resume`, else
 /// `session/new`. Returns its id and the process.
 async fn open(
@@ -1607,6 +1647,7 @@ async fn open(
     let opened = match resume {
         Some(id) => {
             peer.replaying.store(true, Ordering::SeqCst);
+            *lock(&peer.session) = Some(id.to_owned());
             let r = peer
                 .call(
                     "session/load",
@@ -1623,8 +1664,7 @@ async fn open(
             .await
             .map_err(CallError::message)
             .and_then(|r| {
-                s(&r, "sessionId")
-                    .filter(|i| crate::sessions::is_session_id(i))
+                opened_id(&r)
                     .map(|i| (i.to_owned(), config_options(&r)))
                     .ok_or_else(|| "no session id".to_owned())
             }),
@@ -1645,8 +1685,13 @@ async fn open(
             });
         }
     };
-    *lock(&peer.session) = Some(id.clone());
-    let note = apply_choice(&peer, &id, choice).await;
+    let note = match apply_choice(&peer, &id, choice).await {
+        Ok(note) => note,
+        Err(reason) => {
+            terminate(pid).await;
+            return Err(reason);
+        }
+    };
     // A choice agy refused is not remembered as applied (as in `send`).
     let applied = if note.is_none() {
         choice.clone()
@@ -1657,7 +1702,7 @@ async fn open(
         }
     };
 
-    *peer.applied.lock().await = applied.clone();
+    peer.applied.lock().await.choice = applied;
     let turns = peer.turns.clone();
     let epoch = Arc::new(AtomicU64::new(0));
     let current = Arc::new(AtomicU64::new(0));
@@ -1679,7 +1724,7 @@ async fn open(
             pid,
             token,
             cwd: cwd.to_path_buf(),
-            choice: applied,
+            skip_permissions: choice.skip_permissions,
             last_used: Instant::now(),
             turns,
             epoch,
@@ -1690,38 +1735,40 @@ async fn open(
 
 /// Set the model, thinking level and mode. A value agy does not take is returned, to
 /// be shown once the message is queued (queuing clears the last error); the message
-/// still goes.
-async fn apply_choice(peer: &Peer, id: &str, choice: &Choice) -> Option<String> {
+/// still goes. A rejected permission mode blocks the prompt.
+async fn apply_choice(peer: &Peer, id: &str, choice: &Choice) -> Result<Option<String>, String> {
     let options = lock(&peer.options).clone();
     let mut notes = Vec::new();
-    let mut calls: Vec<(&str, Value)> = config_params(id, choice, &options)
-        .into_iter()
-        .map(|p| ("session/set_config_option", p))
-        .collect();
-    if let Some(m) = &choice.mode {
-        calls.push(mode_call(id, m, &options));
-    }
-    for (method, p) in calls {
-        match peer.call(method, p.clone(), Some(REQUEST_TIMEOUT)).await {
-            Ok(r) => {
-                // The reply lists the options as they now are.
-                let now = config_options(&r);
-                if !now.is_empty() {
-                    *lock(&peer.options) = now;
-                }
-            }
-            Err(e) => {
-                let e = e.message();
-                tracing::warn!(error = %e, "agy acp did not take a model choice");
-                notes.push(format!(
-                    "Antigravity did not take {} {}: {e}",
-                    p["configId"].as_str().unwrap_or("mode"),
-                    p["value"].as_str().or(p["modeId"].as_str()).unwrap_or("")
-                ));
-            }
+    for params in config_params(id, choice, &options) {
+        if let Err(e) = set_option(peer, "session/set_config_option", params.clone()).await {
+            notes.push(format!(
+                "Antigravity did not take {} {}: {e}",
+                params["configId"].as_str().unwrap_or(""),
+                params["value"].as_str().unwrap_or("")
+            ));
         }
     }
-    (!notes.is_empty()).then(|| notes.join("\n"))
+    if let Some(mode) = &choice.mode {
+        let (method, params) = mode_call(id, mode, &lock(&peer.options));
+        set_option(peer, method, params).await.map_err(|e| {
+            format!(
+                "Message was not sent. Antigravity could not confirm permission mode {mode}: {e}"
+            )
+        })?;
+    }
+    Ok((!notes.is_empty()).then(|| notes.join("\n")))
+}
+
+async fn set_option(peer: &Peer, method: &str, params: Value) -> Result<(), String> {
+    let result = peer
+        .call(method, params, Some(REQUEST_TIMEOUT))
+        .await
+        .map_err(CallError::message)?;
+    let options = config_options(&result);
+    if !options.is_empty() {
+        *lock(&peer.options) = options;
+    }
+    Ok(())
 }
 
 /// Runs the conversation's messages one after the other.
@@ -1747,13 +1794,39 @@ async fn drive(
         }
         // Apply a queued message's selection only once the previous prompt has
         // finished. A later message cannot change the active turn's model.
-        {
-            let mut applied = peer.applied.lock().await;
-            if *applied != q.choice {
-                if let Some(note) = apply_choice(&peer, &id, &q.choice).await {
+        let mut applied = peer.applied.lock().await;
+        let mut choice = q.choice;
+        if let Some((mode, skip)) = &applied.permission {
+            if choice.skip_permissions != *skip {
+                finish_turn(
+                    &peer,
+                    &id,
+                    &turns,
+                    Some(
+                        "Message was not sent. Changing skip-permissions requires a new process."
+                            .into(),
+                    ),
+                );
+                continue;
+            }
+            choice.mode = Some(mode.clone());
+        }
+        if applied.choice != choice {
+            match apply_choice(&peer, &id, &choice).await {
+                Ok(None) => applied.choice = choice,
+                Ok(Some(note)) => {
+                    applied.choice = Choice::default();
                     set_error(AGY, &id, &note);
-                } else {
-                    *applied = q.choice.clone();
+                }
+                Err(reason) => {
+                    applied.choice = Choice::default();
+                    finish_turn(
+                        &peer,
+                        &id,
+                        &turns,
+                        (q.epoch == epoch.load(Ordering::SeqCst)).then_some(reason),
+                    );
+                    continue;
                 }
             }
         }
@@ -1771,6 +1844,7 @@ async fn drive(
                 Some(peer.request("session/prompt", &prompt_params(&id, &q.text)))
             }
         };
+        drop(applied);
         let Some(sent) = sent else {
             // Stopped before it began.
             finish_turn(&peer, &id, &turns, None);
@@ -1930,7 +2004,7 @@ pub async fn send(
             );
         }
         match owned.get_mut(&key(AGY, id)).filter(|r| alive(r)) {
-            Some(run) if run.choice.skip_permissions == choice.skip_permissions => {
+            Some(run) if run.skip_permissions == choice.skip_permissions => {
                 let epoch = run.epoch.load(Ordering::SeqCst);
                 return queue(run, id, prompt, epoch, choice);
             }
@@ -1951,7 +2025,7 @@ pub async fn send(
         let pid = run.pid;
         drop(run);
         let epoch = other.epoch.load(Ordering::SeqCst);
-        let result = if other.choice.skip_permissions == choice.skip_permissions {
+        let result = if other.skip_permissions == choice.skip_permissions {
             queue(other, id, prompt, epoch, choice)
         } else {
             Err("Concurrent conversation opened with different permissions".into())
@@ -1984,33 +2058,30 @@ pub async fn start(
 /// the process must be replaced for `skip_permissions` (the next message does that),
 /// or when agy refused: the next message then sets it.
 pub async fn set_permission(id: &str, mode: Option<String>, skip_permissions: bool) -> bool {
-    let peer = {
+    let (peer, process_skips) = {
         let owned = OWNED.lock().await;
         match owned.get(&key(AGY, id)).filter(|r| alive(r)) {
-            Some(run) if run.choice.skip_permissions == skip_permissions => run.peer.clone(),
+            Some(run) => (run.peer.clone(), run.skip_permissions),
             _ => return false,
         }
     };
     let Some(mode) = mode else {
-        return true;
+        return process_skips == skip_permissions;
     };
     let only = Choice {
         mode: Some(mode.clone()),
         ..Choice::default()
     };
     let mut applied = peer.applied.lock().await;
-    if apply_choice(&peer, id, &only).await.is_some() {
+    applied.permission = Some((mode.clone(), skip_permissions));
+    if process_skips != skip_permissions {
         return false;
     }
-    applied.mode = Some(mode.clone());
-    drop(applied);
-    let mut owned = OWNED.lock().await;
-    if let Some(run) = owned
-        .get_mut(&key(AGY, id))
-        .filter(|r| alive(r) && Arc::ptr_eq(&r.peer, &peer))
-    {
-        run.choice.mode = Some(mode);
+    if apply_choice(&peer, id, &only).await.is_err() {
+        applied.choice.mode = None;
+        return false;
     }
+    applied.choice.mode = Some(mode);
     true
 }
 

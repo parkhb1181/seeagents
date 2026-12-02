@@ -189,6 +189,7 @@ pub type Responder = Box<
 >;
 
 struct Pending {
+    auto_eligible: bool,
     approval: Approval,
     answer: Option<Responder>,
     created: Instant,
@@ -493,6 +494,7 @@ pub async fn request(req: HookRequest, has_phone: bool) -> (Reply, Option<Approv
         t.insert(
             approval.id.clone(),
             Pending {
+                auto_eligible: false,
                 approval: approval.clone(),
                 answer: Some(Box::new(move |r| {
                     Box::pin(async move { tx.send(r).is_ok() })
@@ -539,42 +541,56 @@ pub enum AnswerResult {
 }
 
 /// Answer once, waiting for the receiver to confirm actual delivery.
-pub async fn answer_result(id: &str, mut reply: Reply) -> AnswerResult {
-    let taken = table().lock().ok().and_then(|mut t| {
-        let p = t.get_mut(id)?;
-        let owned = p.approval.source == OWNED;
-        let fits = match (&p.approval.questions, reply.decision, &mut reply.answers) {
-            (_, Decision::None, _) if owned => false,
-            (None, Decision::AllowAlways, None) => owned && p.approval.allow_always,
-            (_, Decision::AllowAlways, _) => false,
-            (Some(q), Decision::Allow, Some(a)) => {
-                *a = original_answers(q, a)?;
-                true
+pub async fn answer_result(id: &str, reply: Reply) -> AnswerResult {
+    // Finish delivery and cleanup even if the HTTP caller disconnects.
+    let id = id.to_owned();
+    tokio::spawn(async move { answer_if_current(&id, reply, None).await })
+        .await
+        .unwrap_or(AnswerResult::DeliveryFailed)
+}
+
+async fn answer_if_current(
+    id: &str,
+    mut reply: Reply,
+    auto: Option<(crate::models::ProviderKind, &str, u64)>,
+) -> AnswerResult {
+    let mut claim = || {
+        table().lock().ok().and_then(|mut t| {
+            let p = t.get_mut(id)?;
+            let owned = p.approval.source == OWNED;
+            let fits = match (&p.approval.questions, reply.decision, &mut reply.answers) {
+                (_, Decision::None, _) if owned => false,
+                (None, Decision::AllowAlways, None) => owned && p.approval.allow_always,
+                (_, Decision::AllowAlways, _) => false,
+                (Some(q), Decision::Allow, Some(a)) => {
+                    *a = original_answers(q, a)?;
+                    true
+                }
+                (Some(_), Decision::Allow, None) => false,
+                (None, _, Some(_)) => false,
+                _ => true,
+            };
+            if !fits {
+                return None;
             }
-            (Some(_), Decision::Allow, None) => false,
-            (None, _, Some(_)) => false,
-            _ => true,
-        };
-        if !fits {
-            return None;
+            Some((p.answer.take(), owned))
+        })
+    };
+    let taken = match auto {
+        Some((kind, session, revision)) => {
+            crate::sessions::perm::with_auto_allow(kind, session, |current| {
+                (current == revision).then(&mut claim).flatten()
+            })
+            .flatten()
         }
-        Some((p.answer.take(), owned))
-    });
+        None => claim(),
+    };
     match taken {
         Some((Some(tx), owned)) => {
-            // Keep the ask visible until confirmed delivery, and complete cleanup even
-            // when the requester disconnects. Never repeat a partially written reply.
-            let id = id.to_owned();
-            if tokio::spawn(async move {
-                let delivered = tx(reply).await;
-                if delivered && owned {
-                    close_owned(&id);
+            if tx(reply).await {
+                if owned {
+                    close_owned(id);
                 }
-                delivered
-            })
-            .await
-            .unwrap_or(false)
-            {
                 AnswerResult::Delivered
             } else {
                 AnswerResult::DeliveryFailed
@@ -635,7 +651,7 @@ pub fn open_owned(ask: Ask<'_>, respond: Responder) -> String {
         id: uuid::Uuid::new_v4().to_string(),
         source: OWNED,
         provider: ask.provider.chars().take(20).collect(),
-        session_id: ask.session_id.chars().take(120).collect(),
+        session_id: ask.session_id.to_owned(),
         tool: crate::board::redact::summary(ask.tool, 60),
         detail,
         project: project_of(ask.cwd),
@@ -649,6 +665,9 @@ pub fn open_owned(ask: Ask<'_>, respond: Responder) -> String {
         t.insert(
             id.clone(),
             Pending {
+                auto_eligible: approval.questions.is_none()
+                    && crate::board::status::call_gate(ask.tool)
+                        != crate::board::status::CallGate::Question,
                 approval,
                 answer: Some(respond),
                 created: Instant::now(),
@@ -656,30 +675,25 @@ pub fn open_owned(ask: Ask<'_>, respond: Responder) -> String {
         );
     }
     owned_changed(&provider, &session);
-    if auto_allows(&provider, &session) {
-        auto_allow_session(&provider, &session);
-    }
+    auto_allow_session(&provider, &session);
     id
 }
 
-/// The user picked, for this session, the mode in which the agent asks nothing.
-fn auto_allows(provider: &str, session: &str) -> bool {
+/// Only ordinary owned permission requests can be answered on the user's behalf.
+pub fn auto_allow_session(provider: &str, session: &str) {
     use crate::models::ProviderKind;
     let kind = match provider {
         "claude" => ProviderKind::Claude,
-        "codex" => ProviderKind::Codex,
         "antigravity" => ProviderKind::Antigravity,
-        _ => return false,
+        _ => return,
     };
-    crate::sessions::perm::skips(kind, session)
-}
-
-/// Answer every permission ask of an owned session with Allow (for the session
-/// when the agent offers it). Questions and forms still wait for the user. Used
-/// while the session runs in a mode the user picked to skip approvals, until the
-/// CLI itself runs with that mode.
-pub fn auto_allow_session(provider: &str, session: &str) {
-    let asks: Vec<(String, bool, String, String)> = table()
+    let Some(revision) = crate::sessions::perm::with_auto_allow(kind, session, |r| r) else {
+        return;
+    };
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let asks: Vec<String> = table()
         .lock()
         .map(|t| {
             t.values()
@@ -687,43 +701,30 @@ pub fn auto_allow_session(provider: &str, session: &str) {
                     p.approval.source == OWNED
                         && p.approval.provider == provider
                         && p.approval.session_id == session
-                        && p.approval.questions.is_none()
-                        && p.approval.tool != ASK_TOOL
+                        && p.auto_eligible
                         && p.answer.is_some()
                 })
-                .map(|p| {
-                    (
-                        p.approval.id.clone(),
-                        p.approval.allow_always,
-                        p.approval.tool.clone(),
-                        p.approval.detail.chars().take(120).collect(),
-                    )
-                })
+                .map(|p| p.approval.id.clone())
                 .collect()
         })
         .unwrap_or_default();
-    if asks.is_empty() {
-        return;
-    }
-    let Ok(rt) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    for (id, always, tool, detail) in asks {
-        tracing::info!(provider, session, tool = %tool, detail = %detail, "auto-allowed (permissions skipped for this session)");
-        let decision = if always {
-            Decision::AllowAlways
-        } else {
-            Decision::Allow
-        };
+    for id in asks {
+        let session = session.to_owned();
         rt.spawn(async move {
-            answer_result(
+            let result = answer_if_current(
                 &id,
                 Reply {
-                    decision,
+                    decision: Decision::Allow,
                     answers: None,
                 },
+                Some((kind, &session, revision)),
             )
             .await;
+            if result == AnswerResult::Delivered {
+                tracing::info!(provider = ?kind, "auto-allowed permission request");
+            } else if result == AnswerResult::DeliveryFailed {
+                tracing::debug!(provider = ?kind, "permission response delivery unconfirmed");
+            }
         });
     }
 }
@@ -1189,43 +1190,61 @@ mod tests {
             })
         };
         let input = serde_json::json!({ "command": "ls" });
-        let tool = Ask {
-            provider: "antigravity",
-            session_id: "skip-s",
-            tool: "run_command",
-            detail: None,
-            input: &input,
-            questions: None,
-            allow_always: true,
-            cwd: None,
-        };
-        open_owned(tool, sink(got.clone()));
+        let base = "q".repeat(120);
+        let session = format!("{base}1");
+        let other = format!("{base}2");
         let q_input = ask_input();
-        open_owned(
-            Ask {
-                provider: "antigravity",
-                session_id: "skip-s",
-                tool: ASK_TOOL,
-                detail: None,
-                input: &q_input,
-                questions: None,
-                allow_always: false,
-                cwd: None,
-            },
-            sink(got.clone()),
-        );
-        auto_allow_session("antigravity", "skip-s");
+        for (id, tool, args) in [
+            (&session, "Bash", &input),
+            (&session, "ExitPlanMode", &input),
+            (&session, ASK_TOOL, &q_input),
+            (&base, "Bash", &input),
+            (&other, "Bash", &input),
+        ] {
+            open_owned(
+                Ask {
+                    provider: "claude",
+                    session_id: id,
+                    tool,
+                    input: args,
+                    questions: None,
+                    detail: None,
+                    allow_always: true,
+                    cwd: None,
+                },
+                sink(got.clone()),
+            );
+        }
+        let mode = |value: &str| {
+            crate::sessions::perm::set(
+                crate::models::ProviderKind::Claude,
+                &session,
+                [("mode".to_owned(), value.to_owned())].into(),
+            )
+            .unwrap();
+        };
+        mode("bypassPermissions");
+        mode("manual");
+        // A queued auto-answer must leave the responder available after revocation.
+        tokio::task::yield_now().await;
+        assert!(got.lock().unwrap().is_empty());
+        mode("bypassPermissions");
         for _ in 0..50 {
             if !got.lock().unwrap().is_empty() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert_eq!(*got.lock().unwrap(), vec![Decision::AllowAlways]);
-        let left = owned_for("antigravity", "skip-s");
-        assert_eq!(left.len(), 1);
-        assert!(left[0].questions.is_some());
-        clear_owned("antigravity", Some("skip-s"));
+        assert_eq!(*got.lock().unwrap(), vec![Decision::Allow]);
+        let left = owned_for("claude", &session);
+        assert_eq!(left.len(), 2);
+        assert!(left.iter().any(|a| a.questions.is_some()));
+        assert!(left.iter().any(|a| a.tool == "ExitPlanMode"));
+        assert_eq!(owned_for("claude", &base).len(), 1);
+        assert_eq!(owned_for("claude", &other).len(), 1);
+        for id in [&base, &session, &other] {
+            clear_owned("claude", Some(id));
+        }
     }
 
     #[tokio::test]

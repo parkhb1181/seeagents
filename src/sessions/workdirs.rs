@@ -125,7 +125,13 @@ pub fn claude_extra_dirs(id: &str, cwd: Option<&Path>) -> Vec<PathBuf> {
         .unwrap_or_default();
     let mut counts = found;
     for dir in remembered(id) {
-        counts.entry(dir).or_default();
+        // Older Windows caches stored the plain drive spelling. Only accept
+        // it when it still denotes the identical canonical path.
+        if let Ok(canonical) = dir.canonicalize()
+            && (dir == canonical || dir == without_verbatim_prefix(canonical.clone()))
+        {
+            counts.entry(canonical).or_default();
+        }
     }
     rank(counts, &policy)
 }
@@ -194,7 +200,7 @@ fn rank(mut counts: HashMap<PathBuf, usize>, policy: &ProjectFolders) -> Vec<Pat
                     .any(|(child, _)| child != p && child.starts_with(p))
         })
         .take(MAX_DIRS)
-        .map(|(p, _)| without_verbatim_prefix(p.clone()))
+        .map(|(p, _)| p.clone())
         .collect()
 }
 
@@ -428,6 +434,18 @@ mod tests {
             (parent.parent().unwrap().to_owned(), 8),
         ]);
         assert_eq!(rank(counts, &f.0), vec![parent, nested]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fork_keeps_the_canonical_directory_when_the_cli_needs_a_drive_path() {
+        let f = Fixture::new();
+        let project = f.root("project");
+        let dirs = rank(HashMap::from([(project.clone(), 1)]), &f.0);
+        assert_eq!(dirs, vec![project.clone()]);
+        let cli_path = without_verbatim_prefix(dirs[0].clone());
+        assert_eq!(cli_path.canonicalize().unwrap(), project);
+        assert_eq!(rank(HashMap::from([(dirs[0].clone(), 0)]), &f.0), dirs);
     }
 
     #[test]

@@ -1,7 +1,8 @@
+import { MaskedContent } from './MaskedContent';
 import { PALETTE_KEY, type PaneCommand } from './CommandPalette';
 import { RewindDialog } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
-import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
+import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import { AppWindow, CornerDownLeft, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Plus, Terminal as TerminalSquare, Square, SquareArrowOutUpRight, X } from 'lucide-react';
 import { api, ApiError } from '../api';
 import { approvalsFor, canAllowAlways } from '../lib/approvals';
@@ -252,7 +253,7 @@ function PaneAsks({ asks, onFailure }: { asks: Approval[]; onFailure: () => void
             <QuestionForm questions={a.questions} busy={blocked.has(a.id)} onSend={(ans) => answer(a.id, 'allow', ans)} onSkip={() => answer(a.id, 'deny')} />
           ) : (
             <>
-              {a.detail && <pre className="needs-ask pane-ask-detail">{a.detail}</pre>}
+              {a.detail && <MaskedContent><pre className="needs-ask pane-ask-detail">{a.detail}</pre></MaskedContent>}
               <div className="approval-actions pane-ask-actions">
                 <button type="button" className="btn btn-danger-quiet" disabled={blocked.has(a.id)} onClick={() => answer(a.id, 'deny')}>
                   {t('approvals.deny')}
@@ -361,6 +362,7 @@ const Composer = memo(function Composer({
   const fileInput = useRef<HTMLInputElement>(null);
   const [cardOpen, setCardOpen] = useState(0);
   const [commands, setCommands] = useState<SlashCommand[] | null>(null);
+  const slashId = useId();
   const [slashAt, setSlashAt] = useState(0);
   const input = useRef<HTMLTextAreaElement>(null);
   const key = sessionKey(session);
@@ -438,7 +440,11 @@ const Composer = memo(function Composer({
       : [...localCommands, ...(commands ?? []).filter(c => c.kind !== 'app' || !appNames.includes(c.name))]
           .filter((c) => c.name.toLowerCase().includes(slashQuery))
           .slice(0, 50);
+  const activeSlash = Math.min(slashAt, shown.length - 1);
   useEffect(() => setSlashAt(0), [slashQuery]);
+  useEffect(() => {
+    if (activeSlash >= 0) document.getElementById(`${slashId}-${activeSlash}`)?.scrollIntoView({ block: 'nearest' });
+  }, [slashId, activeSlash]);
 
   const fail = (e: unknown) =>
     setNotice({ tone: 'error', text: t('composer.sendError', { msg: e instanceof Error ? e.message : String(e) }) });
@@ -655,6 +661,7 @@ const Composer = memo(function Composer({
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (e.key === 'Escape' && (menuDraft.current || slashQuery !== null)) {
       e.preventDefault();
       finishMenu();
@@ -673,7 +680,7 @@ const Composer = memo(function Composer({
       }
       if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.nativeEvent.isComposing) {
         e.preventDefault();
-        pick(shown[Math.min(slashAt, shown.length - 1)]);
+        pick(shown[activeSlash]);
         return;
       }
     }
@@ -772,9 +779,9 @@ const Composer = memo(function Composer({
             <StatusDot status="needs" /> {t('composer.needsTitle')}
           </span>
           {session.doing && (
-            <code className="needs-ask">
+            <MaskedContent><code className="needs-ask">
               <RichText text={session.doing} />
-            </code>
+            </code></MaskedContent>
           )}
           <div className="needs-foot">
             <span>{session.managed ? t('composer.needsOwnedHelp') : t('composer.needsHelp')}</span>
@@ -862,12 +869,11 @@ const Composer = memo(function Composer({
         }}
       >
         {shown.length > 0 && (
-          <ul className="slash-list" role="listbox" aria-label="/">
+          <ul id={slashId} className="slash-list" role="listbox" aria-label={t('composer.plusCommands')}>
             {shown.map((c, i) => (
-              <li key={`${c.kind}:${c.name}`} role="option" aria-selected={i === slashAt}>
-                <button
-                  type="button"
-                  className={i === slashAt ? 'active' : undefined}
+              <li key={`${c.kind}:${c.name}`} role="presentation">
+                <button type="button" role="option" id={`${slashId}-${i}`} tabIndex={-1}
+                  className={i === activeSlash ? 'active' : undefined} aria-selected={i === activeSlash}
                   onMouseEnter={() => setSlashAt(i)}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => pick(c)}
@@ -899,6 +905,9 @@ const Composer = memo(function Composer({
         </div>
         <textarea
           ref={input}
+          aria-autocomplete={slashQuery !== null ? 'list' : undefined}
+          aria-controls={shown.length ? slashId : undefined}
+          aria-activedescendant={activeSlash >= 0 ? `${slashId}-${activeSlash}` : undefined}
           rows={1}
           value={bash ? text.slice(1) : text}
           disabled={locked}

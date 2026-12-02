@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
+import { useReducedMotion } from '../lib/useLive';
 import { MOCK } from '../api';
 import { useT } from '../i18n';
 import type { PaneRef } from '../types';
@@ -35,6 +36,10 @@ export function TerminalPanel({
   onState?: (state: TerminalState) => void;
 }) {
   const { t } = useT();
+  const hintId = useId();
+  const header = useRef<HTMLElement>(null);
+  const terminal = useRef<Terminal | null>(null);
+  const reduce = useReducedMotion();
   const host = useRef<HTMLDivElement>(null);
   const sock = useRef<WebSocket | null>(null);
   const connectRef = useRef(connect);
@@ -50,7 +55,7 @@ export function TerminalPanel({
     const term = new Terminal({
       fontFamily: css.getPropertyValue('--mono').trim() || 'ui-monospace, Menlo, monospace',
       fontSize: 12,
-      cursorBlink: true,
+      screenReaderMode: true,
       scrollback: 5000,
       theme: {
         background: css.getPropertyValue('--surface').trim() || '#111',
@@ -61,6 +66,8 @@ export function TerminalPanel({
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(el);
+    terminal.current = term;
+    term.textarea?.setAttribute('aria-describedby', hintId);
     const safeFit = () => {
       // A collapsed or hidden host has no size; fitting it would throw away the rows.
       if (el.clientWidth > 0 && el.clientHeight > 0) fit.fit();
@@ -119,9 +126,13 @@ export function TerminalPanel({
       typed.dispose();
       ws?.close();
       sock.current = null;
+      terminal.current = null;
       term.dispose();
     };
-  }, [connKey, attempt]);
+  }, [connKey, attempt, hintId]);
+  useEffect(() => {
+    if (terminal.current) terminal.current.options.cursorBlink = !reduce;
+  }, [reduce, connKey, attempt]);
 
   const resumeHere = () => {
     if (!resume || !SAFE_ID.test(resume.id)) return;
@@ -135,12 +146,20 @@ export function TerminalPanel({
   };
 
   return (
-    <section className="terminal-panel" aria-label={t('terminal.title')}>
-      <header className="terminal-bar">
+    <section className="terminal-panel" aria-label={t('terminal.title')} aria-keyshortcuts="F6"
+      onKeyDownCapture={e => {
+        if (e.key !== 'F6' || e.altKey || e.ctrlKey || e.metaKey) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (host.current?.contains(e.target as Node)) header.current?.focus();
+        else terminal.current?.focus();
+      }}>
+      <header ref={header} tabIndex={-1} className="terminal-bar">
         {label}
         <span className="terminal-state" role="status">
           {state === 'open' ? t('terminal.open') : state === 'connecting' ? t('terminal.connecting') : state === 'error' ? t('terminal.error') : t('terminal.closed')}
         </span>
+        <span id={hintId} className="small muted">{t('a11y.terminalFocus')}</span>
         <span className="grow" />
         {resume && (
           <button type="button" className="btn btn-small" disabled={state !== 'open'} onClick={resumeHere}>

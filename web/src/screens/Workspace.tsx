@@ -20,7 +20,7 @@ import { Splitter, drawnSizes } from '../components/Splitter';
 import { Mark, Skeleton, StateCard } from '../components/ui';
 import { useT } from '../i18n';
 import { modelName, rankedAccounts, headlineWindow } from '../lib/format';
-import { EMPTY_LAYOUT, MAX_PANES, columnsOf, layoutReducer, paneKey, phoneLayout } from '../lib/layout';
+import { EMPTY_LAYOUT, MAX_PANES, columnsOf, layoutReducer, paneKey, phoneLayout, type SplitSide } from '../lib/layout';
 import { parseOpenKey, soloHash } from '../lib/route';
 import { api } from '../api';
 import { allSessions, byUrgency, folderOf, isUnseen, nextNeeds, sessionKey } from '../lib/status';
@@ -329,7 +329,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     [expectArrival],
   );
   const openNew = useCallback(
-    (ref: PaneRef) => {
+    (ref: PaneRef, side?: SplitSide) => {
       setLibraryView(null);
       expectArrival(ref);
       if (phoneMode()) {
@@ -342,7 +342,8 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         dispatch({ type: 'sidebar', open: false });
         return;
       }
-      dispatch({ type: 'split', index: focus, ref });
+      dispatch({ type: 'split', index: focus, ref, side });
+      if (window.matchMedia('(max-width: 760px)').matches) dispatch({ type: 'sidebar', open: false });
     },
     [focus, layout, expectArrival],
   );
@@ -687,7 +688,8 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         mounted.push(<MountedPane key={paneKey(ref)} slotId={slotId}>
           {renderPane(ref, index, !single && col.panes.length > 1 ? { flex: `${heights[r]} 1 0` } : undefined)}
         </MountedPane>);
-        const pane = <div key={paneKey(ref)} id={slotId}
+        const pane = <div key={paneKey(ref)} id={slotId} role={solo ? undefined : 'tabpanel'}
+          aria-labelledby={solo ? undefined : `${slotId}-tab`}
           style={{ display: single && index !== focus ? 'none' : 'contents' }} />;
         return single || r === 0
           ? [pane]
@@ -755,6 +757,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         {!solo && (
         <Sidebar
             open={layout.sidebarOpen}
+            narrow={narrow}
             onToggle={toggleSidebar}
             sessions={sessions}
             loading={board.loading}
@@ -774,11 +777,11 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
             onLibrary={toggleLibrary}
           />
         )}
-        <main id="main" className="panes-wrap">
+        <main id="main" className="panes-wrap" inert={!solo && narrow && layout.sidebarOpen}>
           {blockedLink && <a className="banner" href={soloHash(blockedLink.provider, blockedLink.id)} target="_blank" rel="noopener"
             onClick={() => setBlockedLink(null)}>{t('sidebar.openWindow')} · {byKey.get(paneKey(blockedLink))?.title ?? blockedLink.id}</a>}
           {!phone && <ApprovalsBar initial={initialApprovals ?? undefined} skip={libraryView ? undefined : (a) => shownInPane(a, (narrow || single) ? { has: key => key === focusedKey } : paneNumbers)} />}
-          {!solo && <TabStrip panes={layout.panes} focus={focus} max={MAX_PANES}
+          {!solo && <TabStrip panelPrefix={slotPrefix} panes={layout.panes} focus={focus} max={MAX_PANES}
             byKey={byKey} terminalStates={terminalStates} sessions={sessions} folders={folders} onFocus={tabFocus}
             onClose={closePane} onMove={tabMove} onNewSession={(provider) => setNewSession({ provider, tab: true })}
             onTerminal={(term) => { if (!phoneMode()) addTab(term); }}

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Copy, X } from 'lucide-react';
 import { copyText } from '../lib/actions';
@@ -348,17 +348,23 @@ export function Dialog({
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     const node = ref.current;
+    const root = document.getElementById('root');
+    const wasInert = root?.inert ?? false;
+    if (root) root.inert = true;
     const focusable = () =>
       Array.from(
         node?.querySelectorAll<HTMLElement>(
           'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled])',
         ) ?? [],
-      );
-    (focusable()[1] ?? focusable()[0] ?? node)?.focus({ preventScroll: true });
+      ).filter(el => el.tabIndex >= 0 && el.getClientRects().length > 0);
+    const initial = node?.querySelector<HTMLElement>('[data-dialog-initial]');
+    const items = focusable();
+    (initial ?? items[1] ?? items[0] ?? node)?.focus({ preventScroll: true });
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.stopPropagation();
         closeRef.current();
@@ -367,7 +373,10 @@ export function Dialog({
         if (items.length === 0) return;
         const first = items[0];
         const lastItem = items[items.length - 1];
-        if (e.shiftKey && document.activeElement === first) {
+        if (!node?.contains(document.activeElement)) {
+          e.preventDefault();
+          (e.shiftKey ? lastItem : first).focus();
+        } else if (e.shiftKey && document.activeElement === first) {
           e.preventDefault();
           lastItem.focus();
         } else if (!e.shiftKey && document.activeElement === lastItem) {
@@ -379,6 +388,7 @@ export function Dialog({
     document.addEventListener('keydown', onKey, true);
     return () => {
       document.removeEventListener('keydown', onKey, true);
+      if (root) root.inert = wasInert;
       previous?.focus?.({ preventScroll: true });
     };
   }, []);

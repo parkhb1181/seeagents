@@ -130,7 +130,7 @@ export function RewindDialog({ session, target, messages, onClose, onBranch }: {
       {busy && <p className="muted small">{t('rewind.busy')}</p>}
       {error && <p className="inline-error" role="alert">{t('rewind.failed')}: {error}</p>}
       <div className="dialog-actions">
-        <button className="btn" disabled={pending} onClick={onClose}>{t('common.cancel')}</button>
+        <button className="btn" data-dialog-initial disabled={pending} onClick={onClose}>{t('common.cancel')}</button>
         <button className="btn btn-primary" disabled={!canConfirm} onClick={confirm}>{pending ? t('common.loading') : t(target?.after ? 'chapter.fork' : 'rewind.confirm')}</button>
       </div>
     </>}

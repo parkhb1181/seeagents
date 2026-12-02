@@ -1,3 +1,4 @@
+import { MaskedContent } from './MaskedContent';
 import { RewindAction } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -276,11 +277,11 @@ const CommandGroup = memo(function CommandGroup({ block }: { block: Extract<Bloc
         {failed && <span className="st-failed"> ▲ {t('status.failed')}</span>} <span aria-hidden="true">{open ? '⌄' : '›'}</span>
       </button>
       {open && (
-        <ul className="tx-cmd-list">
+        <MaskedContent><ul className="tx-cmd-list">
           {block.items.map((item) => (
             <CommandRow key={item.key} item={item} />
           ))}
-        </ul>
+        </ul></MaskedContent>
       )}
     </div>
   );
@@ -322,8 +323,8 @@ function UserBubble({ text, at, actions, editOnly, rewind, chapter, messageKey }
   const [open, setOpen] = useState(false);
   const clipped = long && !open;
   return (
-    <div className="tx-msg tx-msg-user" data-message-key={messageKey}>
-      <div className={clipped ? 'tx-user tx-user-clipped' : 'tx-user'}>
+    <div className="tx-msg tx-msg-user" tabIndex={-1} data-message-key={messageKey}>
+      <MaskedContent><div className={clipped ? 'tx-user tx-user-clipped' : 'tx-user'}>
         <span className="sr-only">{t('ev.user')}: </span>
         <RichText text={text} />
         {long && (
@@ -331,7 +332,7 @@ function UserBubble({ text, at, actions, editOnly, rewind, chapter, messageKey }
             {open ? t('tx.showLess') : t('tx.showMore')}
           </button>
         )}
-      </div>
+      </div></MaskedContent>
       <MsgActions text={text} at={at} end>
         {rewind && <RewindAction onClick={rewind} />}
         {chapter}
@@ -408,8 +409,8 @@ const BlockView = memo(function BlockView({ block, actions, rewind, fork, chapte
       return <UserBubble chapter={chapter} messageKey={block.key} text={block.text} at={block.at} actions={actions} editOnly={block.editOnly} rewind={rewind && (() => rewind({ offset: Number(block.key.split(':')[0]), text: block.text, at: block.at, editOnly: block.editOnly }))} />;
     case 'say':
       return (
-        <div className="tx-msg" data-message-key={block.key}>
-          <Markdown text={block.text} />
+        <div className="tx-msg" tabIndex={-1} data-message-key={block.key}>
+          <MaskedContent><Markdown text={block.text} /></MaskedContent>
           <LinkButtons text={block.text} />
           <MsgActions text={block.text} at={block.at}>
             {fork && <button type="button" className="icon-btn icon-sm" aria-label={t('chapter.fork')} title={t('chapter.fork')}
@@ -493,13 +494,13 @@ function LiveReplyView({ reply }: { reply: LiveReply }) {
   const tail = reply.text.slice(chunkStart, visible);
   const typing = !reply.finished || shown.length < reply.text.length;
   return (
-    <div className={typing ? 'md tx-stream tx-typing' : 'md tx-stream'} aria-busy={typing}>
+    <MaskedContent><div className={typing ? 'md tx-stream tx-typing' : 'md tx-stream'} aria-busy={typing}>
       <span className="sr-only">{t('tx.replying')}</span>
       {done.map((c, i) => (
         <StreamChunk key={i} text={c} />
       ))}
       {tail.trim() && (typing ? <PlainTail key={`tail:${done.length}`} text={tail} /> : <StreamChunk key={done.length} text={tail} />)}
-    </div>
+    </div></MaskedContent>
   );
 }
 
@@ -507,7 +508,7 @@ function LiveReplyView({ reply }: { reply: LiveReply }) {
 function PendingBubble({ p, onRetry, onDiscard }: { p: Pending; onRetry: (id: number) => void; onDiscard: (id: number) => void }) {
   const { t } = useT();
   return (
-    <div className={`tx-user tx-pending tx-pending-${p.state}`}>
+    <MaskedContent><div className={`tx-user tx-pending tx-pending-${p.state}`}>
       <span className="sr-only">{t('ev.user')}: </span>
       <RichText text={p.text} />
       {p.state === 'failed' ? (
@@ -523,7 +524,7 @@ function PendingBubble({ p, onRetry, onDiscard }: { p: Pending; onRetry: (id: nu
       ) : (
         p.state === 'sending' && <span className="sr-only">{t('tx.sending')}</span>
       )}
-    </div>
+    </div></MaskedContent>
   );
 }
 
@@ -737,6 +738,7 @@ export const Transcript = memo(function Transcript({
     state.loadEarlier();
   };
 
+  const chapterToggle = useRef<HTMLButtonElement>(null);
   const [chapterOpen, setChapterOpen] = useState(false);
   const [editingChapter, setEditingChapter] = useState<string | null>(null);
   const [chapterDraft, setChapterDraft] = useState('');
@@ -751,9 +753,11 @@ export const Transcript = memo(function Transcript({
     if (target && el) {
       stick.current = false;
       setFollowing(false);
+      target.focus({ preventScroll: true });
       target.scrollIntoView({ block: 'start' });
       setJump(null);
     } else if (state.older === 'error' || !state.hasOlder) {
+      chapterToggle.current?.focus();
       setJumpFailed(true);
       setJump(null);
     } else if (state.older === 'idle') {
@@ -768,7 +772,7 @@ export const Transcript = memo(function Transcript({
   return (
     <div className="tx-wrap tx-with-chapters">
       {!changesOnly && chapterEntries.length > 0 && <div className="chapter-bar">
-        <button type="button" className="foot-pick chapter-toggle" aria-expanded={chapterOpen} onClick={() => setChapterOpen(v => !v)}>
+        <button type="button" className="foot-pick chapter-toggle" ref={chapterToggle} aria-expanded={chapterOpen} onClick={() => setChapterOpen(v => !v)}>
           <Bookmark size={14} aria-hidden="true" /> {t('chapter.title')} ({chapterEntries.length}) <ChevronDown size={12} aria-hidden="true" />
         </button>
         {chapterOpen && <ul className="chapter-list">
@@ -778,8 +782,8 @@ export const Transcript = memo(function Transcript({
               <button type="submit" className="btn btn-small" disabled={!chapterDraft.trim()}>{t('common.save')}</button>
             </form> : <>
               <button type="button" className="chapter-link" title={name} onClick={() => { setChapterOpen(false); setJumpFailed(false); setJump(key); }}>{name}</button>
-              <button type="button" className="icon-btn icon-sm" aria-label={t('chapter.rename')} title={t('chapter.rename')} onClick={() => { setChapterDraft(name); setEditingChapter(key); }}><Pencil size={13} aria-hidden="true" /></button>
-              <button type="button" className="icon-btn icon-sm" aria-label={t('chapter.remove')} title={t('chapter.remove')} onClick={() => onChapter?.(key, null)}><X size={14} aria-hidden="true" /></button>
+              <button type="button" className="icon-btn icon-sm" aria-label={`${t('chapter.rename')} · ${name}`} title={t('chapter.rename')} onClick={() => { setChapterDraft(name); setEditingChapter(key); }}><Pencil size={13} aria-hidden="true" /></button>
+              <button type="button" className="icon-btn icon-sm" aria-label={`${t('chapter.remove')} · ${name}`} title={t('chapter.remove')} onClick={() => onChapter?.(key, null)}><X size={14} aria-hidden="true" /></button>
             </>}
           </li>)}
         </ul>}

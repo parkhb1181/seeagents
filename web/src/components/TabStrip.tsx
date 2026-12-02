@@ -19,6 +19,7 @@ const AGENTS: { provider: BoardProvider; name: string }[] = [
 ];
 
 export interface TabStripProps {
+  panelPrefix?: string;
   panes: LayoutPane[];
   focus: number;
   max: number;
@@ -158,6 +159,8 @@ export function TabStrip(props: TabStripProps) {
               <button
                 type="button"
                 role="tab"
+                id={props.panelPrefix && `${props.panelPrefix}-${i}-tab`}
+                aria-controls={props.panelPrefix && `${props.panelPrefix}-${i}`}
                 className="tab-main"
                 aria-selected={i === focus}
                 tabIndex={i === focus ? 0 : -1}
@@ -193,7 +196,7 @@ export function TabStrip(props: TabStripProps) {
           className="tab-add icon-btn"
           aria-label={t('tabs.add')}
           title={t('tabs.add')}
-          aria-haspopup="menu"
+          aria-haspopup="dialog"
           aria-expanded={adding}
           onClick={() => setAdding((v) => !v)}
         >
@@ -246,12 +249,17 @@ export function AddMenu({
         document.querySelector<HTMLElement>('.tab-add')?.focus();
       }
     };
+    const onFocus = (e: FocusEvent) => {
+      if (!box.current?.parentElement?.contains(e.target as Node)) doneRef.current();
+    };
     const dismiss = () => doneRef.current();
     window.addEventListener(DISMISS_MENUS, dismiss);
+    document.addEventListener('focusin', onFocus);
     document.addEventListener('mousedown', onDown, true);
     document.addEventListener('keydown', onKey, true);
     return () => {
       window.removeEventListener(DISMISS_MENUS, dismiss);
+      document.removeEventListener('focusin', onFocus);
       document.removeEventListener('mousedown', onDown, true);
       document.removeEventListener('keydown', onKey, true);
     };
@@ -317,7 +325,7 @@ export function AddMenu({
   const full = panes.length >= max;
 
   return (
-    <div ref={box} className="menu tab-menu" role="menu" aria-label={t('tabs.add')}>
+    <div ref={box} className="menu tab-menu" role="dialog" aria-label={t('tabs.add')}>
       {full && <p className="tab-menu-note muted small">{t('tabs.full', { n: max })}</p>}
       {view === 'root' && (
         <>
@@ -325,9 +333,9 @@ export function AddMenu({
             <button
               key={a.provider}
               type="button"
-              role="menuitem"
               disabled={full}
               onClick={() => {
+                box.current?.parentElement?.querySelector<HTMLButtonElement>('.tab-add')?.focus();
                 onDone();
                 onNewSession(a.provider);
               }}
@@ -338,12 +346,12 @@ export function AddMenu({
           ))}
           <hr className="menu-sep" aria-hidden="true" />
           {!phone && (
-            <button type="button" role="menuitem" disabled={full} onClick={() => setView('terminal')}>
+            <button type="button" disabled={full} onClick={() => setView('terminal')}>
               <TerminalIcon size={14} aria-hidden="true" />
               <span className="menu-text">{t('tabs.terminal')}</span>
             </button>
           )}
-          <button type="button" role="menuitem" onClick={() => setView('sessions')}>
+          <button type="button" onClick={() => setView('sessions')}>
             <History size={14} aria-hidden="true" />
             <span className="menu-text">{t('tabs.openSession')}</span>
           </button>
@@ -357,7 +365,7 @@ export function AddMenu({
           </button>
           {folders.length === 0 && <p className="tab-menu-note muted small">{t('tabs.noFolders')}</p>}
           {folders.slice(0, 12).map((f) => (
-            <button key={f} type="button" role="menuitem" title={f} disabled={validating} onClick={() => terminal(f)}>
+            <button key={f} type="button" title={f} disabled={validating} onClick={() => terminal(f)}>
               <FolderOpen size={14} aria-hidden="true" />
               <span className="menu-text">
                 {folderName(f)} <span className="muted">{f}</span>
@@ -365,7 +373,7 @@ export function AddMenu({
             </button>
           ))}
           <hr className="menu-sep" aria-hidden="true" />
-          {meta?.platform === 'macos' ? <button type="button" role="menuitem" disabled={validating} onClick={browse}>
+          {meta?.platform === 'macos' ? <button type="button" disabled={validating} onClick={browse}>
             <FolderOpen size={14} aria-hidden="true" />
             <span className="menu-text">{t('tabs.browse')}</span>
           </button> : <form className="tab-menu-note" onSubmit={e => { e.preventDefault(); if (folderPath.trim()) terminal(folderPath.trim()); }}>
@@ -406,7 +414,6 @@ export function AddMenu({
               <button
                 key={key}
                 type="button"
-                role="menuitem"
                 aria-current={here ? 'true' : undefined}
                 disabled={full && !here}
                 onClick={() => {

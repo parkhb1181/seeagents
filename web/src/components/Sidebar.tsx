@@ -1,4 +1,4 @@
-import { memo, useDeferredValue, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
 import { BarChart3, ChevronRight, CornerDownLeft, Eye, EyeOff, Folder, GitBranch, Gauge, MoreHorizontal, PanelLeft, Pin, Rows2, Search, Settings as Gear, Zap } from 'lucide-react';
 import { useT } from '../i18n';
 import { dateFormat, fmtDuration, fmtPercent, fmtTime, maskEmails, quotaLevel, rankedAccounts, headlineWindow, secondsUntil, type Lang } from '../lib/format';
@@ -12,6 +12,7 @@ import { prefetchSessionEvents } from './Transcript';
 import { PastSessions } from './History';
 import { SidebarNav, seedSearch, type LibraryView } from './LibraryNav';
 import { SubagentTally } from './SubagentTally';
+import type { SplitSide } from '../lib/layout';
 import { Menu } from './Menu';
 import { WorktreesDialog } from './Worktrees';
 import { AgentMark, Dialog, Mark, ProviderMark, Skeleton, StatusDot, Wordmark } from './ui';
@@ -160,7 +161,8 @@ function SidebarFoot({ compact, usageOn, onUsage }: { compact: boolean; usageOn:
 /** What a sidebar row can do; one stable object for all rows, so rows skip rendering. */
 interface RowActions {
   open: (ref: PaneRef) => void;
-  openNew: (ref: PaneRef) => void;
+  openNew: (ref: PaneRef, side?: SplitSide) => void;
+  movePin: (key: string, offset: -1 | 1) => void;
   openWindow: (ref: PaneRef) => void;
   dragStart: (session: BoardSession, e: ReactMouseEvent) => void;
   rename: (key: string | null) => void;
@@ -222,6 +224,9 @@ const SessionRow = memo(function SessionRow({
   canSplit,
   splitBelow,
   pinZone,
+  canMoveUp,
+  canMoveDown,
+  directionalSplit,
   dropBefore,
   dragging,
   subsOpen,
@@ -242,6 +247,9 @@ const SessionRow = memo(function SessionRow({
   splitBelow: boolean;
   /** Drawn in the pinned section: a drop here puts the dragged session before this one. */
   pinZone: boolean;
+  canMoveUp: boolean;
+  canMoveDown: boolean;
+  directionalSplit: boolean;
   /** A dragged session would land just above this row. */
   dropBefore: boolean;
   /** This row is being dragged. */
@@ -402,13 +410,16 @@ const SessionRow = memo(function SessionRow({
                 key: 'new',
                 label: (
                   <>
-                    <span className="menu-text">{t('sidebar.openNew')}</span>
+                    <span className="menu-text">{t(directionalSplit ? 'a11y.right' : 'sidebar.openNew')}</span>
                     <kbd>Ctrl \</kbd>
                   </>
                 ),
                 disabled: !canSplit,
                 onSelect: () => actions.openNew(ref),
               },
+              ...(directionalSplit ? (['left', 'top', 'bottom'] as const).map(side => ({
+                key: side, label: t(`a11y.${side}`), disabled: !canSplit, onSelect: () => actions.openNew(ref, side),
+              })) : []),
               // A phone has no windows to open or bring forward.
               ...(onPhone
                 ? []
@@ -427,6 +438,10 @@ const SessionRow = memo(function SessionRow({
                 shortcut: 'p',
                 onSelect: () => actions.update(key, m.pinned ? { pinned: false } : { pinned: true, archived: false, pinOrder: Date.now() }),
               },
+              ...(pinZone ? [
+                { key: 'move-up', label: t('a11y.movePinUp'), disabled: !canMoveUp, onSelect: () => actions.movePin(key, -1) },
+                { key: 'move-down', label: t('a11y.movePinDown'), disabled: !canMoveDown, onSelect: () => actions.movePin(key, 1) },
+              ] : []),
               {
                 key: 'unread',
                 label: <MenuLabel text={unseen ? t('sidebar.markRead') : t('sidebar.markUnread')} keys="U" />,
@@ -475,7 +490,7 @@ const SessionRow = memo(function SessionRow({
 });
 
 export const Sidebar = memo(function Sidebar({
-  open,
+  open, narrow,
   onToggle,
   sessions,
   loading,
@@ -495,6 +510,7 @@ export const Sidebar = memo(function Sidebar({
   onLibrary,
 }: {
   open: boolean;
+  narrow: boolean;
   onToggle: () => void;
   sessions: BoardSession[];
   loading: boolean;
@@ -506,7 +522,7 @@ export const Sidebar = memo(function Sidebar({
   hiddenDone: number;
   searchRef: RefObject<HTMLInputElement | null>;
   onOpen: (ref: PaneRef) => void;
-  onOpenNew: (ref: PaneRef) => void;
+  onOpenNew: (ref: PaneRef, side?: SplitSide) => void;
   onOpenWindow: (ref: PaneRef) => void;
   onDragStart: (session: BoardSession, e: ReactMouseEvent) => void;
   /** The library page open in the main area, if any. */
@@ -561,13 +577,22 @@ export const Sidebar = memo(function Sidebar({
     if (libraryView !== 'search') onLibrary('search');
   };
 
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const lastOpen = useRef(open);
+  useLayoutEffect(() => {
+    const covered = narrow && open && (document.activeElement === document.body || document.activeElement?.closest('main[inert]'));
+    if (covered || open !== lastOpen.current) toggleRef.current?.focus({ preventScroll: true });
+    lastOpen.current = open;
+  }, [open, narrow]);
+
   const toggle = (
     <button
       type="button"
       className="icon-btn"
       aria-label={t('nav.toggleSidebar')}
       title={t('nav.toggleSidebar')}
-      aria-pressed={open}
+      aria-expanded={open}
+      ref={toggleRef}
       onClick={onToggle}
     >
       <PanelLeft size={16} aria-hidden="true" />
@@ -580,8 +605,20 @@ export const Sidebar = memo(function Sidebar({
   const pinned = groups[0]?.key === 'pinned' ? groups[0].sessions : [];
   const pinnedRef = useRef(pinned);
   pinnedRef.current = pinned;
-  const metaRef = useRef(meta);
-  metaRef.current = meta;
+  const rowData = useRef({ sessions, meta });
+  rowData.current = { sessions, meta };
+  const placePin = useCallback((key: string, before: string | null) => {
+    if (key === before) return;
+    const { sessions, meta } = rowData.current;
+    const all = groupByProject(sessions, meta).groups.find(group => group.key === 'pinned');
+    const order = (all?.sessions ?? []).map(sessionKey).filter(k => k !== key);
+    const at = before ? order.indexOf(before) : -1;
+    order.splice(at < 0 ? order.length : at, 0, key);
+    order.forEach((k, i) => {
+      if (k === key) update(k, { pinned: true, archived: false, pinOrder: i });
+      else if (meta[k]?.pinOrder !== i) update(k, { pinOrder: i });
+    });
+  }, [update]);
   const press = useRef<{ key: string; x: number; y: number } | null>(null);
   const dragKeyRef = useRef<string | null>(null);
   const [dragKey, setDragKey] = useState<string | null>(null);
@@ -607,7 +644,7 @@ export const Sidebar = memo(function Sidebar({
         setDragKey(p.key);
       }
       const target = targetAt(e.clientX, e.clientY);
-      const isPinned = Boolean(metaRef.current[p.key]?.pinned);
+      const isPinned = Boolean(rowData.current.meta[p.key]?.pinned);
       // Dropping an unpinned row on the list it is already in does nothing.
       setDrop(target?.kind === 'unpin' && !isPinned ? null : target);
     };
@@ -623,11 +660,7 @@ export const Sidebar = memo(function Sidebar({
         update(key, { pinned: false });
         return;
       }
-      if (target.before === key) return;
-      const order = pinnedRef.current.map(sessionKey).filter((k) => k !== key);
-      const at = target.before ? order.indexOf(target.before) : -1;
-      order.splice(at < 0 ? order.length : at, 0, key);
-      order.forEach((k, i) => update(k, k === key ? { pinned: true, archived: false, pinOrder: i } : { pinOrder: i }));
+      placePin(key, target.before);
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
@@ -635,7 +668,7 @@ export const Sidebar = memo(function Sidebar({
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
     };
-  }, [update]);
+  }, [update, placePin]);
 
   // Pointer resting on a row: its events are read ahead, so opening it paints at once.
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -647,6 +680,11 @@ export const Sidebar = memo(function Sidebar({
         onOpen(ref);
       },
       openNew: onOpenNew,
+      movePin: (key, step) => {
+        const order = pinnedRef.current.map(sessionKey);
+        const at = order.indexOf(key);
+        if (at >= 0 && order[at + step]) placePin(key, order[at + (step < 0 ? -1 : 2)] ?? null);
+      },
       openWindow: onOpenWindow,
       dragStart: (session, e) => {
         onDragStart(session, e);
@@ -673,7 +711,7 @@ export const Sidebar = memo(function Sidebar({
           return next;
         }),
     }),
-    [update, onOpen, onOpenNew, onOpenWindow, onDragStart],
+    [update, placePin, onOpen, onOpenNew, onOpenWindow, onDragStart],
   );
 
   const renderRow = (s: BoardSession, pinZone = false) => {
@@ -695,6 +733,9 @@ export const Sidebar = memo(function Sidebar({
         canSplit={menuOpen ? canSplit || paneNo !== undefined : false}
         splitBelow={onPhone && Boolean(focusedKey) && key !== focusedKey}
         pinZone={pinZone}
+        directionalSplit={menuOpen && !onPhone && Boolean(focusedKey) && key !== focusedKey}
+        canMoveUp={pinZone && menuOpen && pinned[0] !== s}
+        canMoveDown={pinZone && menuOpen && pinned.at(-1) !== s}
         dropBefore={pinZone && drop?.kind === 'pin' && drop.before === key && dragKey !== key}
         dragging={dragKey === key}
         subsOpen={subsOpen.has(key)}
@@ -742,6 +783,7 @@ export const Sidebar = memo(function Sidebar({
           aria-keyshortcuts="Control+K"
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
             if (e.key === 'Escape' && query) {
               e.stopPropagation();
               setQuery('');
@@ -828,7 +870,7 @@ export const Sidebar = memo(function Sidebar({
             <button type="button" className="btn btn-danger" onClick={confirmTrash}>
               {t('sidebar.trashConfirm')}
             </button>
-            <button type="button" className="btn" onClick={() => setTrashing(null)}>
+            <button type="button" className="btn" data-dialog-initial onClick={() => setTrashing(null)}>
               {t('common.cancel')}
             </button>
           </div>

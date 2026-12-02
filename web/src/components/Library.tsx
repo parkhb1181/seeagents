@@ -397,15 +397,15 @@ function ScheduledView({ folders }: { folders: string[] }) {
                 <span className="library-title">{s.name}</span>
                 <span className="muted small">{whenText(s.when, t, fmt)}</span>
                 <span className="grow" />
-                <Switch checked={s.enabled} label={t('library.enabled')} onChange={(on) => act(api.setScheduleEnabled(s.id, on))} />
-                <button type="button" className="icon-btn" title={t('library.runNow')} aria-label={t('library.runNow')} disabled={running.has(s.id)} onClick={() => void run(s.id)}>
+                <Switch checked={s.enabled} label={`${t('library.enabled')} · ${s.name}`} onChange={(on) => act(api.setScheduleEnabled(s.id, on))} />
+                <button type="button" className="icon-btn" title={t('library.runNow')} aria-label={`${t('library.runNow')} · ${s.name}`} disabled={running.has(s.id)} onClick={() => void run(s.id)}>
                   <Play size={14} aria-hidden="true" />
                 </button>
                 {running.has(s.id) && <small role="status">{t('library.starting')}</small>}
-                <button type="button" className="icon-btn" title={t('library.edit')} aria-label={t('library.edit')} onClick={() => setEditing(s)}>
+                <button type="button" className="icon-btn" title={t('library.edit')} aria-label={`${t('library.edit')} · ${s.name}`} onClick={() => setEditing(s)}>
                   <Pencil size={14} aria-hidden="true" />
                 </button>
-                <button type="button" className="icon-btn" title={t('library.delete')} aria-label={t('library.delete')} onClick={() => setDeleting(s)}>
+                <button type="button" className="icon-btn" title={t('library.delete')} aria-label={`${t('library.delete')} · ${s.name}`} onClick={() => setDeleting(s)}>
                   <Trash2 size={14} aria-hidden="true" />
                 </button>
               </span>
@@ -450,7 +450,7 @@ function ScheduledView({ folders }: { folders: string[] }) {
             >
               {t('library.delete')}
             </button>
-            <button type="button" className="btn" onClick={() => setDeleting(null)}>
+            <button type="button" className="btn" data-dialog-initial onClick={() => setDeleting(null)}>
               {t('common.cancel')}
             </button>
           </div>
@@ -821,7 +821,7 @@ export function NewSessionDialog({
               className="input"
               rows={5}
               value={prompt}
-              autoFocus
+              data-dialog-initial
               placeholder={t('library.firstMessagePlaceholder')}
               onChange={(e) => setPrompt(e.target.value)}
               onKeyDown={(e) => {

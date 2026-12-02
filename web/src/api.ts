@@ -1,3 +1,4 @@
+import type { PermCatalog, PermPicks, PermState } from './lib/perm';
 import type {
   UsageRow,
   GitStatus,
@@ -267,6 +268,11 @@ export const api = {
   openWindow: (provider: BoardProvider, id: string, x?: number, y?: number) =>
     post<{ ok: boolean }>('/api/app/window', { session: `${provider}:${id}`, x, y }),
   getModels: () => request<ModelsResp>('/api/models'),
+  getPermissionModes: () => request<PermCatalog>('/api/permission-modes'),
+  getPermission: (provider: BoardProvider, id: string) =>
+    request<PermState>(`/api/sessions/${enc(provider)}/${enc(id)}/permission-mode`),
+  setPermission: (provider: BoardProvider, id: string, picks: PermPicks) =>
+    post<PermState>(`/api/sessions/${enc(provider)}/${enc(id)}/permission-mode`, { picks }),
   getCommands: (provider: BoardProvider, cwd: string | null | undefined) =>
     request<SlashCommand[]>(`/api/commands?provider=${enc(provider)}&cwd=${enc(cwd ?? '')}`),
   runShell: (cwd: string | null | undefined, command: string) =>
@@ -300,7 +306,7 @@ export const api = {
     post<{ ok: boolean }>(`/api/sessions/${enc(provider)}/${enc(id)}/compact`, {}),
   stopRun: (provider: BoardProvider, sessionId: string) =>
     post<{ ok: boolean; stopped: boolean }>('/api/sessions/stop', { provider, session_id: sessionId }),
-  newSession: (payload: { provider: BoardProvider; cwd?: string | null; prompt: string; model?: string; effort?: string; fast?: string; worktree?: string }) =>
+  newSession: (payload: { provider: BoardProvider; cwd?: string | null; prompt: string; model?: string; effort?: string; fast?: string; worktree?: string; permission?: PermPicks }) =>
     post<{ ok: boolean; provider: ProviderKind; cwd: string; hint: string | null; session_id?: string }>(
       '/api/sessions/new',
       payload,

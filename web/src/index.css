@@ -1738,6 +1738,102 @@ html.mask .needs-ask:hover {
   font-size: 11px;
   color: var(--text-2);
 }
+/* Permission modes: one segmented row per axis, every mode the CLI offers. */
+.perm-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-width: 0;
+  padding: 0 4px 4px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+.perm-bar-form {
+  padding: 0;
+  font-size: 12px;
+}
+.perm-axis {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.perm-axis-name {
+  flex: none;
+}
+.perm-seg {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  scrollbar-width: none;
+}
+.perm-seg::-webkit-scrollbar {
+  display: none;
+}
+.perm-opt {
+  flex: none;
+  padding: 2px 8px;
+  border: 0;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.perm-opt:first-child {
+  border-left: 0;
+}
+.perm-opt:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.perm-opt.on {
+  background: var(--surface-2);
+  color: var(--text);
+  font-weight: 600;
+  cursor: default;
+}
+.perm-opt.perm-caution.on {
+  color: var(--needs);
+}
+.perm-opt.perm-danger {
+  color: color-mix(in srgb, var(--failed) 80%, var(--text-2));
+}
+.perm-opt.perm-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--failed) 8%, transparent);
+  color: var(--failed);
+}
+.perm-opt.perm-danger.on {
+  background: color-mix(in srgb, var(--failed) 14%, transparent);
+  color: var(--failed);
+}
+.perm-opt:focus-visible {
+  outline: 2px solid var(--border-strong);
+  outline-offset: -2px;
+}
+.perm-config {
+  flex: none;
+  font-style: italic;
+}
+.perm-note {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+@media (max-width: 720px) {
+  /* Each axis on its own line; a long one scrolls sideways instead of breaking. */
+  .perm-axis {
+    flex: 1 1 100%;
+  }
+  .perm-opt {
+    padding: 4px 9px;
+  }
+}
 .composer-notice {
   min-height: 0;
   padding: 0 4px;

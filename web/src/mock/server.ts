@@ -86,6 +86,16 @@ export async function mockLive(provider: string, id: string, onSnap: (s: LiveSna
   }
 }
 const notFound = () => new ApiError(404, 'not found');
+const permPicks = new Map<string, Record<string, string>>();
+const permOpt = (id: string, level: 'safe' | 'caution' | 'danger') => ({ id, label: id, description: id, level });
+const PERM_CATALOG = {
+  claude: [{ id: 'mode', label: 'Mode', default: 'manual', options: [permOpt('manual', 'safe'), permOpt('acceptEdits', 'caution'), permOpt('plan', 'safe'), permOpt('auto', 'caution'), permOpt('dontAsk', 'safe'), permOpt('bypassPermissions', 'danger')] }],
+  codex: [
+    { id: 'approval', label: 'Approval', default: 'on-request', options: [permOpt('untrusted', 'safe'), permOpt('on-request', 'safe'), permOpt('auto-review', 'caution'), permOpt('never', 'danger')] },
+    { id: 'sandbox', label: 'Sandbox', default: null, options: [permOpt('read-only', 'safe'), permOpt('workspace-write', 'caution'), permOpt('danger-full-access', 'danger')] },
+  ],
+  antigravity: [{ id: 'mode', label: 'Mode', default: 'default', options: [permOpt('default', 'safe'), permOpt('accept-edits', 'caution'), permOpt('plan', 'safe'), permOpt('auto', 'caution'), permOpt('bypass', 'danger')] }],
+};
 
 export async function mockRequest(method: string, fullPath: string, body: unknown): Promise<unknown> {
   await delay(60 + Math.random() * 120);
@@ -100,8 +110,19 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
   if (seg[0] === 'models') {
     return {
       claude: { models: [{ id: 'fable', label: 'Fable', efforts: [], fast: [] }, { id: 'opus', label: 'Opus', efforts: [], fast: [] }, { id: 'sonnet', label: 'Sonnet', efforts: [], fast: [] }], efforts: ['low', 'medium', 'high', 'xhigh', 'max'], fast: [{ id: 'fast', name: 'Fast', description: 'Faster output' }], default_model: null, default_effort: null },
+      antigravity: { models: [{ id: 'gemini-demo-neon', label: 'Gemini Demo Neon', efforts: ['low', 'medium', 'high', 'xhigh'], fast: [] }, { id: 'gemini-demo-orchestrator', label: 'Orchestrator (Demo)', efforts: [], fast: [] }], efforts: [], fast: [], default_model: null, default_effort: null },
       codex: { models: [{ id: 'gpt-demo', label: 'GPT-Demo', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], fast: [{ id: 'priority', name: 'Fast', description: '2x speed' }, { id: 'ultrafast', name: 'Ultrafast', description: 'Fastest' }] }], efforts: ['low', 'medium', 'high'], fast: [], default_model: 'gpt-demo', default_effort: 'medium' },
     };
+  }
+  if (seg[0] === 'permission-modes') return PERM_CATALOG;
+  if (seg[0] === 'sessions' && seg[3] === 'permission-mode') {
+    const k = `${seg[1]}:${seg[2]}`;
+    if (method === 'POST') {
+      const picks = { ...(permPicks.get(k) ?? {}), ...((data as { picks?: Record<string, string> }).picks ?? {}) };
+      permPicks.set(k, picks);
+      return { picks, applies: seg[1] === 'codex' ? 'next_turn' : 'now' };
+    }
+    return { picks: permPicks.get(k) ?? {} };
   }
   if (seg[0] === 'commands') {
     return [

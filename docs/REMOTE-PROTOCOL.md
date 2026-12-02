@@ -145,10 +145,12 @@ last-seen time (registrations not seen for 90 days are forgotten), and one push 
 
 `GET`: `/api/health`, `/api/meta`, `/api/board`, `/api/dashboard`, `/api/settings`, `/api/models`,
 `/api/history`, `/api/commands`, `/api/approvals`, `/api/sessions/{provider}/{id}/events`,
-`/api/sessions/{provider}/{id}/subagents/{agent}`.
+`/api/sessions/{provider}/{id}/subagents/{agent}`, `/api/permission-modes`,
+`/api/sessions/{provider}/{id}/permission-mode`.
 
 `POST`: `/api/sessions/send` (no `cwd` from the phone: the desktop uses the board's),
-`/api/sessions/stop`, `/api/approvals/{id}`.
+`/api/sessions/stop`, `/api/approvals/{id}`, `/api/sessions/{provider}/{id}/permission-mode`
+(a session on the board only).
 
 Never: shell commands, Trash, new sessions, settings changes, accounts, OAuth, updates, quit,
 windows, phone management.

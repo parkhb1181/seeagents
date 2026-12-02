@@ -404,7 +404,7 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
             [
                 "api",
                 "health" | "meta" | "board" | "dashboard" | "settings" | "models" | "history"
-                | "commands" | "approvals" | "notices",
+                | "commands" | "approvals" | "notices" | "permission-modes",
             ],
         ) => true,
         ("GET", ["api", "sessions", "claude" | "codex", id, "events" | "diff"]) => safe(id),
@@ -421,6 +421,18 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
                 agent,
             ],
         ) => safe(id) && safe(agent),
+        // Permission modes: read, and picked like a message is sent (a board session
+        // only, checked in `dispatch`).
+        (
+            "GET" | "POST",
+            [
+                "api",
+                "sessions",
+                "claude" | "codex" | "antigravity",
+                id,
+                "permission-mode",
+            ],
+        ) => safe(id),
         ("POST", ["api", "sessions", "send" | "stop" | "new"]) => true,
         // Photos for a message: images only, saved under a server-chosen name.
         ("POST", ["api", "attachments"]) => true,
@@ -1066,6 +1078,13 @@ impl Remote {
             return (403, json!({ "error": "not_allowed" }));
         }
         let mut path = path.to_owned();
+        if method == "POST"
+            && let ["", "api", "sessions", provider, id, "permission-mode"] =
+                route.split('/').collect::<Vec<_>>().as_slice()
+            && board_cwd(provider, id).await.is_none()
+        {
+            return (404, json!({ "error": "session_not_on_board" }));
+        }
         if route == "/api/sessions/send" {
             // Only to a session on the board, resuming that same session, in the folder
             // the board knows; and never a `!` message (Claude Code would run it as a
@@ -1959,6 +1978,10 @@ mod tests {
             ("POST", "/api/attachments"),
             ("POST", "/api/sessions/new"),
             ("GET", "/api/sessions/antigravity/x/events"),
+            ("GET", "/api/permission-modes"),
+            ("GET", "/api/sessions/codex/abc/permission-mode"),
+            ("POST", "/api/sessions/claude/abc-1/permission-mode"),
+            ("POST", "/api/sessions/antigravity/x/permission-mode"),
         ] {
             assert!(phone_may_call(m, p), "{m} {p}");
         }
@@ -1995,6 +2018,11 @@ mod tests {
             ("POST", "/api/sessions/claude/abc/git/push"),
             ("POST", "/api/sessions/claude/abc/terminal"),
             ("POST", "/api/attachments?x=1"),
+            ("POST", "/api/sessions/claude/abc/permission-mode?x=1"),
+            ("POST", "/api/sessions/claude/a b/permission-mode"),
+            ("PUT", "/api/sessions/claude/abc/permission-mode"),
+            ("POST", "/api/sessions/gemini/abc/permission-mode"),
+            ("POST", "/api/permission-modes"),
         ] {
             assert!(!phone_may_call(m, p), "{m} {p}");
         }

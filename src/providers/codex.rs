@@ -278,9 +278,9 @@ async fn fetch_reset_credits(
     resp.json::<Value>().await.map_err(|e| e.to_string())
 }
 
-fn parse_window(w: &Value, id: String, label: String) -> Option<QuotaWindow> {
-    if w.is_null() || !w.is_object() {
-        return None;
+fn parse_window(w: &Value, id: String, label: String) -> Result<Option<QuotaWindow>, String> {
+    if w.is_null() {
+        return Ok(None);
     }
     let used = w.get("used_percent").and_then(Value::as_f64);
     let remaining = used.map(|u| (100.0 - u).clamp(0.0, 100.0));
@@ -290,7 +290,10 @@ fn parse_window(w: &Value, id: String, label: String) -> Option<QuotaWindow> {
         .and_then(Value::as_i64)
         .and_then(|ts| DateTime::from_timestamp(ts, 0));
 
-    Some(QuotaWindow {
+    if used.is_none() && window_seconds.is_none() && resets_at.is_none() {
+        return Err("Unrecognized Codex usage window".into());
+    }
+    Ok(Some(QuotaWindow {
         id,
         label,
         remaining_percent: remaining,
@@ -298,16 +301,25 @@ fn parse_window(w: &Value, id: String, label: String) -> Option<QuotaWindow> {
         window_seconds,
         resets_at,
         extra_note: None,
-    })
+    }))
+}
+
+fn validate_rate(rate: &Value) -> Result<(), String> {
+    if rate.is_null()
+        || rate.get("primary_window").is_some()
+        || rate.get("secondary_window").is_some()
+    {
+        Ok(())
+    } else {
+        Err("Unrecognized Codex rate limit".into())
+    }
 }
 
 fn parse_usage(value: &Value, account: &mut AccountRecord) -> Result<(), String> {
-    if let Some(plan) = value.get("plan_type").and_then(Value::as_str) {
-        account.plan = Some(plan.to_owned());
-    }
-
     let mut windows = Vec::new();
-    if let Some(rate) = value.get("rate_limit") {
+    let primary = value.get("rate_limit");
+    if let Some(rate) = primary {
+        validate_rate(rate)?;
         if let Some(p) = rate.get("primary_window") {
             let secs = p.get("limit_window_seconds").and_then(Value::as_u64);
             let label = if secs == Some(604800) {
@@ -315,7 +327,7 @@ fn parse_usage(value: &Value, account: &mut AccountRecord) -> Result<(), String>
             } else {
                 "Session (5h)"
             };
-            if let Some(w) = parse_window(p, "codex-primary".into(), label.into()) {
+            if let Some(w) = parse_window(p, "codex-primary".into(), label.into())? {
                 windows.push(w);
             }
         }
@@ -326,16 +338,17 @@ fn parse_usage(value: &Value, account: &mut AccountRecord) -> Result<(), String>
             } else {
                 "Weekly (7d)"
             };
-            if let Some(w) = parse_window(s, "codex-secondary".into(), label.into()) {
+            if let Some(w) = parse_window(s, "codex-secondary".into(), label.into())? {
                 windows.push(w);
             }
         }
     }
 
-    if let Some(additional) = value
-        .get("additional_rate_limits")
-        .and_then(Value::as_array)
-    {
+    let additional = value.get("additional_rate_limits").filter(|v| !v.is_null());
+    if let Some(additional) = additional {
+        let additional = additional
+            .as_array()
+            .ok_or("Invalid Codex additional limits")?;
         for (idx, item) in additional.iter().enumerate() {
             let raw_name = item
                 .get("limit_name")
@@ -346,21 +359,39 @@ fn parse_usage(value: &Value, account: &mut AccountRecord) -> Result<(), String>
             } else {
                 raw_name
             };
-            if let Some(rate) = item.get("rate_limit") {
-                if let Some(p) = rate.get("primary_window")
-                    && let Some(w) =
-                        parse_window(p, format!("codex-add-{idx}-p"), format!("{name} Session"))
-                {
-                    windows.push(w);
-                }
-                if let Some(s) = rate.get("secondary_window")
-                    && let Some(w) =
-                        parse_window(s, format!("codex-add-{idx}-s"), format!("{name} Weekly"))
-                {
-                    windows.push(w);
-                }
+            let rate = item
+                .get("rate_limit")
+                .ok_or("Missing Codex additional rate limit")?;
+            validate_rate(rate)?;
+            if let Some(p) = rate.get("primary_window")
+                && let Some(w) =
+                    parse_window(p, format!("codex-add-{idx}-p"), format!("{name} Session"))?
+            {
+                windows.push(w);
+            }
+            if let Some(s) = rate.get("secondary_window")
+                && let Some(w) =
+                    parse_window(s, format!("codex-add-{idx}-s"), format!("{name} Weekly"))?
+            {
+                windows.push(w);
             }
         }
+    }
+
+    let has_limits = primary.is_some() || additional.is_some();
+    let credits = value.get("credits");
+    if !has_limits
+        && !credits.is_some_and(|c| {
+            ["balance", "has_credits", "unlimited"]
+                .iter()
+                .any(|key| c.get(key).is_some())
+        })
+    {
+        return Err("Unrecognized Codex usage response".into());
+    }
+
+    if let Some(plan) = value.get("plan_type").and_then(Value::as_str) {
+        account.plan = Some(plan.to_owned());
     }
 
     account.extra_credits_balance = match value.pointer("/credits/balance") {
@@ -369,7 +400,9 @@ fn parse_usage(value: &Value, account: &mut AccountRecord) -> Result<(), String>
         _ => None,
     };
 
-    account.windows = windows;
+    if has_limits {
+        account.windows = windows;
+    }
     Ok(())
 }
 
@@ -532,7 +565,21 @@ mod tests {
         let mut account = super::super::test_account(ProviderKind::Codex);
         parse_usage(&json!({"credits":{"balance":"5"}}), &mut account).unwrap();
         assert_eq!(account.extra_credits_balance, Some(5.0));
-        parse_usage(&json!({}), &mut account).unwrap();
+        parse_usage(
+            &json!({"credits":{"balance":"5"},"rate_limit":{"primary_window":{"used_percent":24}}}),
+            &mut account,
+        )
+        .unwrap();
+        for invalid in [
+            json!({}),
+            json!({"rate_limit":{}}),
+            json!({"rate_limit":{"primary_window":{"unknown":true}}}),
+        ] {
+            assert!(parse_usage(&invalid, &mut account).is_err());
+            assert_eq!(account.windows[0].used_percent, Some(24.0));
+        }
+        assert_eq!(account.extra_credits_balance, Some(5.0));
+        parse_usage(&json!({"rate_limit":null}), &mut account).unwrap();
         assert_eq!(account.extra_credits_balance, None);
     }
 

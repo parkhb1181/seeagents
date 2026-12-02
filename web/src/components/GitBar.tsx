@@ -199,7 +199,7 @@ export function GitBar({
           </button>
         </span>
       )}
-      {desktop && !dirty && git.ahead > 0 && (
+      {desktop && !dirty && (git.ahead > 0 || git.behind === 0) && (
         <button type="button" className="btn" disabled={busy || blocked} onClick={() => setConfirm('push')}>
           <Upload size={13} aria-hidden="true" /> {t('git.push')}
         </button>

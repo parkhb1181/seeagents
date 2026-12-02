@@ -110,7 +110,8 @@ function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }
   const fmt = useDateFmt();
   const { settings } = useSettings();
   const [q, setQ] = useState(takeSearchSeed);
-  const [hits, setHits] = useState<SearchHit[] | null>(null);
+  const [result, setResult] = useState<{ query: string; hits: SearchHit[] } | null>(null);
+  const hits = result?.query === q.trim() ? result.hits : null;
   const [partial, setPartial] = useState(false);
   const [indexing, setIndexing] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -128,7 +129,7 @@ function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }
   useEffect(() => {
     const query = q.trim();
     if (query.length < 2) {
-      setHits(null);
+      setResult(null);
       setPartial(false);
       setIndexing(false);
       setBusy(false);
@@ -141,7 +142,7 @@ function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }
       api.search(query).then(
         (page) => {
           if (!live) return;
-          setHits(page.hits);
+          setResult({ query, hits: page.hits });
           setPartial(page.partial);
           setIndexing(Boolean(page.indexing));
           setError(null);
@@ -198,7 +199,7 @@ function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }
           ))}
         </ul>
       )}
-      {partial && <p className="muted small">{t('library.partial')}</p>}
+      {hits && partial && <p className="muted small">{t('library.partial')}</p>}
       {hits === null && !busy && <p className="muted small">{t('library.searchHint')}</p>}
     </>
   );
@@ -350,14 +351,30 @@ function ScheduledView({ folders }: { folders: string[] }) {
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<Schedule | 'new' | null>(null);
   const [deleting, setDeleting] = useState<Schedule | null>(null);
-  const load = () => api.getSchedules().then(setList, (e) => setError(errText(e)));
+  const [listError, setListError] = useState('');
+  const pending = useRef(new Set<string>());
+  const [running, setRunning] = useState(new Set<string>());
+  const load = () => api.getSchedules().then(
+    rows => { setList(rows); setListError(''); },
+    e => setListError(errText(e)),
+  );
   useEffect(() => {
     load();
     const id = setInterval(load, 30_000);
     return () => clearInterval(id);
   }, []);
   const replace = (s: Schedule) => setList((l) => (l ?? []).map((x) => (x.id === s.id ? s : x)));
-  const act = (p: Promise<Schedule>) => p.then(replace, (e) => setError(errText(e)));
+  const act = (p: Promise<Schedule>) => p.then(s => { replace(s); setError(null); }, e => setError(errText(e)));
+  const run = async (id: string) => {
+    if (pending.current.has(id)) return;
+    pending.current.add(id);
+    setRunning(new Set(pending.current));
+    try { await act(api.runSchedule(id)); }
+    finally {
+      pending.current.delete(id);
+      setRunning(new Set(pending.current));
+    }
+  };
   return (
     <>
       <div className="library-toolbar">
@@ -368,7 +385,8 @@ function ScheduledView({ folders }: { folders: string[] }) {
         </button>
       </div>
       {error && <p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p>}
-      {!list && !error && <Skeleton lines={4} />}
+      {listError && <p className="inline-error" role="alert">{t('common.failed', { msg: listError })}</p>}
+      {!list && !listError && <Skeleton lines={4} />}
       {list && list.length === 0 && <StateCard title={t('library.noSchedules')} body={t('library.noSchedulesBody')} />}
       {list && list.length > 0 && (
         <ul className="library-list">
@@ -380,9 +398,10 @@ function ScheduledView({ folders }: { folders: string[] }) {
                 <span className="muted small">{whenText(s.when, t, fmt)}</span>
                 <span className="grow" />
                 <Switch checked={s.enabled} label={t('library.enabled')} onChange={(on) => act(api.setScheduleEnabled(s.id, on))} />
-                <button type="button" className="icon-btn" title={t('library.runNow')} aria-label={t('library.runNow')} onClick={() => act(api.runSchedule(s.id))}>
+                <button type="button" className="icon-btn" title={t('library.runNow')} aria-label={t('library.runNow')} disabled={running.has(s.id)} onClick={() => void run(s.id)}>
                   <Play size={14} aria-hidden="true" />
                 </button>
+                {running.has(s.id) && <small role="status">{t('library.starting')}</small>}
                 <button type="button" className="icon-btn" title={t('library.edit')} aria-label={t('library.edit')} onClick={() => setEditing(s)}>
                   <Pencil size={14} aria-hidden="true" />
                 </button>
@@ -422,6 +441,7 @@ function ScheduledView({ folders }: { folders: string[] }) {
                 api.deleteSchedule(deleting.id).then(
                   () => {
                     setDeleting(null);
+                    setError(null);
                     load();
                   },
                   (e) => setError(errText(e)),

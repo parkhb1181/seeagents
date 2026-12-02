@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import { api } from '../api';
+import { PriceEditor, ThresholdEditor } from '../components/QuotaSettings';
 import { AddAccountDialog } from '../components/AccountDialogs';
 import { Mark, Switch } from '../components/ui';
 import { LANGS, LANG_NAMES, useT, type TKey } from '../i18n';
@@ -329,6 +330,7 @@ export function Settings() {
       id: 'accounts',
       label: t('set.accounts'),
       desc: t('set.accountsDesc'),
+      extra: <PriceEditor prices={s.prices} save={(prices) => patch({ prices })} />,
       rows: [
         { kind: 'toggle', label: 'OpenAI Codex', desc: connected('codex'), value: s.providers.codex, set: (v) => patch({ providers: { codex: v } }) },
         { kind: 'toggle', label: 'Anthropic Claude', desc: connected('claude'), value: s.providers.claude, set: (v) => patch({ providers: { claude: v } }) },
@@ -396,6 +398,7 @@ export function Settings() {
       id: 'notify',
       label: t('set.notify'),
       desc: t('set.notifyDesc'),
+      extra: <ThresholdEditor key={s.notifications.limitLowLevels.join(',')} levels={s.notifications.limitLowLevels} save={(limitLowLevels) => patch({ notifications: { limitLowLevels } })} />,
       rows: [
         { kind: 'toggle', label: t('status.needs'), desc: t('set.nNeedsDesc'), value: s.notifications.needsInput, set: (v) => patch({ notifications: { needsInput: v } }) },
         { kind: 'toggle', label: t('status.failed'), desc: t('set.nFailedDesc'), value: s.notifications.failed, set: (v) => patch({ notifications: { failed: v } }) },

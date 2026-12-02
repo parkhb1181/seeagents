@@ -151,7 +151,10 @@ export interface LayoutState {
 
 export type QuotaRefresh = 'adaptive' | 60 | 120 | 300 | 900 | 1800;
 
+export interface PriceOverride { model: string; input: number; output: number; cacheWrite?: number | null; cacheRead?: number | null; }
+
 export interface Settings {
+  prices: PriceOverride[];
   language: LangSetting;
   theme: ThemeSetting;
   launchAtLogin: boolean;
@@ -191,6 +194,7 @@ export interface Settings {
     failed: boolean;
     done: boolean;
     limitLow: boolean;
+    limitLowLevels: number[];
     bankedExpiry: boolean;
     resetCountdown: boolean;
     quotaEvaporation: boolean;
@@ -344,15 +348,16 @@ export interface ReviewResp {
 /** `GET /api/usage?days=`: tokens per day, model and project from local logs. */
 export interface UsageRow {
   day: string;
-  provider: 'claude' | 'codex';
+  provider: 'claude' | 'codex' | 'antigravity';
   model: string;
   project: string;
   input: number;
   output: number;
   cache_write: number;
   cache_read: number;
-  /** USD at Anthropic API list prices; null when the model's price is not known. */
+  /** API-equivalent USD, null when unknown. */
   cost: number | null;
+  price_source?: "list" | "estimate" | "custom" | null;
 }
 
 /** `GET /api/ports`: a TCP port listening on this computer. */

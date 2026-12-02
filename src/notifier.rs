@@ -149,10 +149,13 @@ impl Notifier {
         now: DateTime<Utc>,
         countdown: bool,
         evaporation: bool,
+        low_levels: &[u8],
         lang: Lang,
     ) {
         self.retry_at.lock().await.retain(|_, until| *until > now);
-        for alert in clock_alerts(accounts, now, countdown, evaporation, lang) {
+        let mut alerts = clock_alerts(accounts, now, countdown, evaporation, lang);
+        alerts.extend(low_alerts(accounts, now, low_levels, lang));
+        for alert in alerts {
             self.send_if_due(
                 &alert.key,
                 now,
@@ -329,6 +332,107 @@ pub fn clock_alerts(
     out
 }
 
+/// A 5-hour, weekly or per-model weekly limit fell to one of `levels` (% left): one
+/// alert per window and level, the lowest level reached only, with the time it runs
+/// out at the current pace when that is before its reset.
+pub fn low_alerts(
+    accounts: &[AccountRecord],
+    now: DateTime<Utc>,
+    levels: &[u8],
+    lang: Lang,
+) -> Vec<ClockAlert> {
+    let mut out = Vec::new();
+    if levels.is_empty() {
+        return out;
+    }
+    for acc in accounts.iter().filter(|a| {
+        a.enabled && a.last_error.is_none() && !crate::models::is_duplicate_login(a, accounts)
+    }) {
+        let paces = crate::pace::paces(acc, now);
+        for w in &acc.windows {
+            let (Some(reset), Some(left)) = (w.resets_at, w.remaining_percent) else {
+                continue;
+            };
+            // A reading from before the reset is stale; even a sudden drop to zero must warn.
+            if !left.is_finite() || reset <= now {
+                continue;
+            }
+            let Some(level) = levels
+                .iter()
+                .copied()
+                .filter(|l| left <= f64::from(*l))
+                .min()
+            else {
+                continue;
+            };
+            let window = if !matches!(
+                w.label.to_ascii_lowercase().as_str(),
+                "weekly" | "weekly (7d)" | "5h" | "session (5h)" | "session"
+            ) {
+                // Model-scoped windows keep their own names.
+                w.label.clone()
+            } else if is_weekly(w) {
+                lang.fill(["주간 한도", "Weekly limit", "週次枠", "每周额度"], &[])
+            } else {
+                lang.fill(["5시간 한도", "5h limit", "5時間枠", "5 小时额度"], &[])
+            };
+            let empty = paces
+                .iter()
+                .find(|p| p.window_id == w.id)
+                .and_then(|p| p.empty_at)
+                .filter(|at| *at > now);
+            let mut body = lang.fill(
+                [
+                    "{0}의 {1}가 {2}% 남았습니다.",
+                    "{0}: {2}% of the {1} left.",
+                    "{0} の{1}は残り {2}% です。",
+                    "{0} 的{1}还剩 {2}%。",
+                ],
+                &[&acc.label, &window, &format!("{left:.0}")],
+            );
+            if let Some(at) = empty {
+                let mins = ((at - now).num_seconds() as f64 / 60.0).max(1.0);
+                let when = if mins >= 90.0 {
+                    lang.fill(
+                        ["{0}시간", "{0}h", "{0}時間", "{0} 小时"],
+                        &[&format!("{:.0}", mins / 60.0)],
+                    )
+                } else {
+                    lang.fill(
+                        ["{0}분", "{0} min", "{0}分", "{0} 分钟"],
+                        &[&format!("{mins:.0}")],
+                    )
+                };
+                body.push(' ');
+                body.push_str(&lang.fill(
+                    [
+                        "지금 속도면 약 {0} 뒤 바닥납니다.",
+                        "At this pace it runs out in about {0}.",
+                        "このペースだと約{0}で尽きます。",
+                        "按当前速度约 {0}后用完。",
+                    ],
+                    &[&when],
+                ));
+            }
+            out.push(ClockAlert {
+                // Reset times move by seconds between readings: key on the 10-minute slot.
+                key: format!(
+                    "low:{}:{}:{}:{level}",
+                    acc.id,
+                    w.id,
+                    reset.timestamp() / 600
+                ),
+                title: lang.fill(
+                    ["한도 부족", "Limit running low", "残り枠わずか", "额度不足"],
+                    &[],
+                ),
+                body,
+            });
+        }
+    }
+    out
+}
+
 fn next_step(m: i64) -> i64 {
     COUNTDOWN.iter().copied().find(|&s| s < m).unwrap_or(0)
 }
@@ -492,7 +596,7 @@ mod tests {
         }
         assert_eq!(attempts.into_inner(), 2);
         notifier
-            .quota_clock(&[], now + Duration::hours(13), true, true, Lang::Ko)
+            .quota_clock(&[], now + Duration::hours(13), true, true, &[], Lang::Ko)
             .await;
         assert!(notifier.retry_at.lock().await.is_empty());
     }
@@ -568,5 +672,41 @@ mod tests {
             "{}",
             a[0].body
         );
+    }
+
+    #[test]
+    fn low_limit_warns_once_at_the_lowest_level_reached() {
+        let now = Utc::now();
+        let at = |left: f64| {
+            vec![acc(vec![win(
+                "five_hour",
+                18000,
+                left,
+                now + Duration::hours(3),
+            )])]
+        };
+        let levels = [20, 10];
+        assert!(low_alerts(&at(35.0), now, &levels, Lang::En).is_empty());
+        assert!(low_alerts(&at(15.0), now, &[], Lang::En).is_empty(), "off");
+        let a = low_alerts(&at(15.0), now, &levels, Lang::En);
+        assert_eq!(keys(&a), vec!["20"]);
+        // 2h in, 85% used: about 42%/h, 15% lasts ~21 minutes, before the reset.
+        assert!(
+            a[0].body.contains("15%") && a[0].body.contains("runs out in about"),
+            "{}",
+            a[0].body
+        );
+        assert_eq!(
+            keys(&low_alerts(&at(8.0), now, &levels, Lang::En)),
+            vec!["10"]
+        );
+        assert!(
+            !low_alerts(&at(0.0), now, &levels, Lang::En).is_empty(),
+            "a sudden drop to zero must warn too"
+        );
+        let mut model = win("opus", 7 * 86400, 12.0, now + Duration::days(2));
+        model.label = "Opus Weekly".into();
+        let a = low_alerts(&[acc(vec![model])], now, &levels, Lang::Ko);
+        assert!(a[0].body.contains("Opus Weekly"), "{}", a[0].body);
     }
 }

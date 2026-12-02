@@ -113,6 +113,8 @@ With **Automatic cross-model delegation** on and no `seeagents` command found, t
 You can also build the standalone CLI with `cargo build --release` in the repository root.
 Run `seeagents cook` for an account recommendation, `status` for all accounts, or
 `refresh` to request a sync and print the recommendation. A failed sync can still return cached quotas.
+Use `seeagents cook --json`, `seeagents status --json` or `seeagents usage --days 30 --json` for
+machine-readable quota and API-equivalent cost reports.
 Use `./target/release/seeagents --help` for more commands. On Windows the binary is `target\release\seeagents.exe`.
 
 ## Code signing policy

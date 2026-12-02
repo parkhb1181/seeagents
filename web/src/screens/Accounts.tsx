@@ -2,6 +2,7 @@ import { useState, type MouseEvent, type ReactNode } from 'react';
 import { ChevronDown, ChevronLeft, ChevronRight, Clock, Pencil, Plus, Power, Radio, RefreshCw, RotateCcw, Zap } from 'lucide-react';
 import { api } from '../api';
 import { AddAccountDialog, EditAccountDialog } from '../components/AccountDialogs';
+import { QuotaDetails } from '../components/QuotaDetails';
 import { ProviderMark, Skeleton, StateCard } from '../components/ui';
 import { useT, type TFn, type TKey } from '../i18n';
 import {
@@ -113,7 +114,6 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
     if (window.getSelection()?.toString()) return;
     setOpen((v) => !v);
   };
-  const resetFull = (w: QuotaWindow) => resetText(w, t, lang, settings.clock).full;
 
   return (
     <li className={`acct-row${account.enabled ? '' : ' disabled'}${open ? ' open' : ''}`}>
@@ -180,16 +180,7 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
               {t('acct.rank', { n: rec.rank })} · {rec.headline}
             </p>
           )}
-          {showFive && five && (
-            <p>
-              {t('acct.five')} · {resetFull(five)}
-            </p>
-          )}
-          {week && (
-            <p>
-              {t('acct.week')} · {resetFull(week)}
-            </p>
-          )}
+          <QuotaDetails account={account} clock={settings.clock} />
           {bankedText && <p>{bankedText}</p>}
         </div>
       )}

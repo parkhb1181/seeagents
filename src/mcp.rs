@@ -407,11 +407,32 @@ fn offline_refresh_accounts(snapshot: PersistedStore) -> impl Iterator<Item = Ac
     })
 }
 
+pub fn quota_json(dash: &DashboardResponse, task: Option<&str>, full: bool) -> serde_json::Value {
+    if full {
+        return serde_json::json!(dash);
+    }
+    let task = task
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("all"));
+    let recommendations: Vec<_> = dash
+        .recommendations
+        .iter()
+        .filter(|r| task.is_none_or(|t| r.task_tags.iter().any(|tag| tag.eq_ignore_ascii_case(t))))
+        .take(3)
+        .collect();
+    let accounts: Vec<_> = recommendations
+        .iter()
+        .filter_map(|r| dash.accounts.iter().find(|a| a.id == r.account_id))
+        .collect();
+    serde_json::json!({"generated_at": dash.generated_at, "summary": dash.summary, "recommendations": recommendations, "accounts": accounts})
+}
+
 async fn fetch_text_for_client(
     task: Option<&str>,
     full: bool,
     force_refresh: bool,
     lang: &str,
+    json: bool,
 ) -> Result<String, String> {
     let local = local_http_client().map_err(|e| e.to_string())?;
     let norm_lang = Lang::parse(lang).code();
@@ -445,12 +466,22 @@ async fn fetch_text_for_client(
         if full {
             params.push(("full", "1"));
         }
+        if json {
+            params.push(("json", "1"));
+        }
         let request = local
             .get(format!("{server_url}/api/cook"))
             .bearer_auth(&token)
             .query(&params)
             .timeout(Duration::from_secs(6));
         if let Some(response) = local_response(request, "Quota lookup").await? {
+            if json {
+                let value: Value = response
+                    .json()
+                    .await
+                    .map_err(|e| format!("Invalid quota JSON: {}", e.without_url()))?;
+                return serde_json::to_string_pretty(&value).map_err(|e| e.to_string());
+            }
             let text = response
                 .text()
                 .await
@@ -506,8 +537,16 @@ async fn fetch_text_for_client(
         .and_then(|r| r)
         .map(|snapshot| persisted = snapshot)?;
     }
-    let news_snap = news::fetch_news(&http).await;
+    let news_snap = if json && !force_refresh {
+        Default::default()
+    } else {
+        news::fetch_news(&http).await
+    };
     let dash = advisor::build_dashboard(&persisted, news_snap, norm_lang);
+    if json {
+        return serde_json::to_string_pretty(&quota_json(&dash, task, full))
+            .map_err(|e| e.to_string());
+    }
     if full {
         Ok(format_full_status_text(&dash, norm_lang))
     } else {
@@ -515,8 +554,14 @@ async fn fetch_text_for_client(
     }
 }
 
-pub async fn run_cli_cook(task: Option<String>, full: bool, force_refresh: bool, lang: &str) {
-    match fetch_text_for_client(task.as_deref(), full, force_refresh, lang).await {
+pub async fn run_cli_cook(
+    task: Option<String>,
+    full: bool,
+    force_refresh: bool,
+    lang: &str,
+    json: bool,
+) {
+    match fetch_text_for_client(task.as_deref(), full, force_refresh, lang, json).await {
         Ok(text) => println!("{text}"),
         Err(e) => {
             eprintln!("seeagents error: {e}");
@@ -694,7 +739,7 @@ async fn handle_mcp_request(req: Value, id: Value) -> Value {
                         .and_then(|r| r.as_bool())
                         .unwrap_or(false);
                     let lang = args.get("lang").and_then(|l| l.as_str()).unwrap_or("en");
-                    fetch_text_for_client(task, false, refresh, lang).await
+                    fetch_text_for_client(task, false, refresh, lang, false).await
                 }
                 "seeagents_status" => {
                     let refresh = args
@@ -702,11 +747,11 @@ async fn handle_mcp_request(req: Value, id: Value) -> Value {
                         .and_then(|r| r.as_bool())
                         .unwrap_or(false);
                     let lang = args.get("lang").and_then(|l| l.as_str()).unwrap_or("en");
-                    fetch_text_for_client(None, true, refresh, lang).await
+                    fetch_text_for_client(None, true, refresh, lang, false).await
                 }
                 "seeagents_refresh" => {
                     let lang = args.get("lang").and_then(|l| l.as_str()).unwrap_or("en");
-                    fetch_text_for_client(None, false, true, lang).await
+                    fetch_text_for_client(None, false, true, lang, false).await
                 }
                 "seeagents_delegate" => {
                     let str_arg = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
@@ -758,6 +803,20 @@ async fn handle_mcp_request(req: Value, id: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_json_has_distinct_cook_and_status_contracts() {
+        let dash =
+            advisor::build_dashboard(&PersistedStore::default(), NewsSnapshot::default(), "en");
+        let cook = quota_json(&dash, Some("coding"), false);
+        assert_eq!(cook["recommendations"], json!([]));
+        assert_eq!(cook["accounts"], json!([]));
+        assert!(cook.get("summary").is_some() && cook.get("timeline").is_none());
+        let status = quota_json(&dash, None, true);
+        assert_eq!(status["accounts"], json!([]));
+        assert_eq!(status["timeline"], json!([]));
+        assert!(status.get("news").is_some());
+    }
 
     #[test]
     fn offline_refresh_respects_stored_provider_and_account_switches() {

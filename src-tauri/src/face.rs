@@ -85,6 +85,17 @@ pub fn svg(face: Face, small: bool) -> String {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const MENUBAR_TEMPLATE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><circle cx="19.5" cy="32" r="12" fill="none" stroke="#000000" stroke-width="5"/><circle cx="44.5" cy="32" r="12" fill="none" stroke="#000000" stroke-width="5"/><circle cx="23" cy="32" r="5.6" fill="#000000"/><circle cx="48" cy="32" r="5.6" fill="#000000"/></svg>"##;
 
+/// System-tinted expression; preserve transparent eyes and remove the coloured body.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn template_svg(face: Face) -> String {
+    if face == Face::Idle {
+        return MENUBAR_TEMPLATE_SVG.to_owned();
+    }
+    svg(face, true)
+        .replace("fill=\"#B6FF00\"", "fill=\"none\"")
+        .replace("fill=\"#FFFFFF\"", "fill=\"none\"")
+}
+
 /// Rasterize a 64×64 SVG to `px`×`px` straight-alpha RGBA.
 pub fn rasterize(svg: &str, px: u32) -> Option<Vec<u8>> {
     let px = px.clamp(8, 512);
@@ -120,6 +131,60 @@ pub fn render(face: Face, logical_px: f64, scale_factor: f64) -> Option<(Vec<u8>
     rasterize(&svg(face, is_small(logical_px)), px).map(|rgba| (rgba, px))
 }
 
+/// Draw a percentage as geometry (no system font required). On Windows the
+/// native title is unsupported, so the icon itself must carry the number.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub fn render_percent(
+    face: Face,
+    with_face: bool,
+    percent: Option<u8>,
+    logical: f64,
+    scale: f64,
+) -> Option<(Vec<u8>, u32)> {
+    let digits = percent
+        .map(|p| p.min(100).to_string())
+        .unwrap_or_else(|| "-".into());
+    let mut shapes = String::new();
+    if with_face {
+        let mark = svg(face, true);
+        let body = mark.split_once('>')?.1.strip_suffix("</svg>")?;
+        shapes.push_str(&format!(
+            r#"<g transform="translate(12,-7) scale(.625)">{body}</g>"#
+        ));
+    }
+    // Seven segment numerals, with a high contrast solid background.
+    let y = if with_face { 35 } else { 15 };
+    let width = 14;
+    let start = (64 - (digits.len() as i32 * (width + 3) - 3)) / 2;
+    let segments = [
+        (3, 0, 8, 3),
+        (11, 3, 3, 8),
+        (11, 14, 3, 8),
+        (3, 22, 8, 3),
+        (0, 14, 3, 8),
+        (0, 3, 3, 8),
+        (3, 11, 8, 3),
+    ];
+    let masks = [0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f];
+    for (i, c) in digits.chars().enumerate() {
+        let mask = c.to_digit(10).map(|n| masks[n as usize]).unwrap_or(0x40);
+        for (j, (x, dy, w, h)) in segments.iter().enumerate() {
+            if mask & (1 << j) != 0 {
+                let x = start + i as i32 * (width + 3) + x;
+                let yy = y + dy;
+                shapes.push_str(&format!(
+                    r#"<rect x="{x}" y="{yy}" width="{w}" height="{h}" fill="white"/>"#
+                ));
+            }
+        }
+    }
+    let source = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" rx="12" fill="#252525"/>{shapes}</svg>"##
+    );
+    let px = pixel_size(logical, scale);
+    rasterize(&source, px).map(|rgba| (rgba, px))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +192,26 @@ mod tests {
     fn pixel(rgba: &[u8], side: u32, x: u32, y: u32) -> [u8; 4] {
         let at = ((y * side + x) * 4) as usize;
         [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]]
+    }
+
+    #[test]
+    fn percent_icons_and_template_expressions_render() {
+        for f in Face::ALL {
+            for mode in [false, true] {
+                for p in [None, Some(0), Some(49), Some(100)] {
+                    let (rgba, px) = render_percent(f, mode, p, 16.0, 2.0).unwrap();
+                    assert_eq!(rgba.len(), (px * px * 4) as usize);
+                    assert!(
+                        rgba.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .any(|p| p[0] > 200 && p[3] > 0)
+                    );
+                }
+            }
+            assert!(rasterize(&template_svg(f), 44).is_some());
+        }
+        assert_ne!(template_svg(Face::Idle), template_svg(Face::Running));
     }
 
     #[test]

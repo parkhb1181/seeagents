@@ -3,6 +3,9 @@ import { Download } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
 import type { UsageRow } from '../types';
+import { QuotaDetails } from './QuotaDetails';
+import { useData, useSettings } from '../state/app';
+import { maskEmails, accountName } from '../lib/format';
 import { Skeleton, StateCard } from './ui';
 
 const tokensOf = (r: UsageRow) => r.input + r.output + r.cache_write + r.cache_read;
@@ -12,12 +15,14 @@ function compact(n: number, lang: string): string {
 }
 
 function group(rows: UsageRow[], key: (r: UsageRow) => string) {
-  const m = new Map<string, { tokens: number; cost: number; priced: boolean; output: number }>();
+  const m = new Map<string, { tokens: number; cost: number; priced: boolean; estimated: boolean; custom: boolean; output: number }>();
   for (const r of rows) {
     const k = key(r);
-    const e = m.get(k) ?? { tokens: 0, cost: 0, priced: true, output: 0 };
+    const e = m.get(k) ?? { tokens: 0, cost: 0, priced: true, estimated: false, custom: false, output: 0 };
     e.tokens += tokensOf(r);
     e.output += r.output;
+    e.estimated ||= r.price_source === "estimate";
+    e.custom ||= r.price_source === "custom";
     if (r.cost == null) e.priced = false;
     else e.cost += r.cost;
     m.set(k, e);
@@ -34,6 +39,13 @@ export function csvText(value: string): string {
 /** Tokens and API-equivalent cost from local logs, per day, model and project. */
 export function UsageView() {
   const { t, lang } = useT();
+  const { dashboard } = useData();
+  const { settings } = useSettings();
+  const paceAccounts = (dashboard.data?.accounts ?? []).filter((a) => a.enabled && a.window_paces?.length);
+  const paces = paceAccounts.length > 0 && <section className="quota-usage" aria-label={t("quota.paces")}>
+    <h3>{t("quota.paces")}</h3>
+    {paceAccounts.map((a) => <details key={a.id} open><summary>{maskEmails(accountName(a), settings.privacy.mask)}</summary><QuotaDetails account={a} clock={settings.clock} pacesOnly /></details>)}
+  </section>;
   const [days, setDays] = useState(30);
   const [rows, setRows] = useState<UsageRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -47,7 +59,7 @@ export function UsageView() {
       (e: unknown) => { if (active) setError(e instanceof Error ? e.message : String(e)); },
     );
     return () => { active = false; };
-  }, [days]);
+  }, [days, settings.prices]);
   const money = useMemo(() => new Intl.NumberFormat(lang, { style: 'currency', currency: 'USD', maximumFractionDigits: 2 }), [lang]);
   const byDay = useMemo(() => {
     if (!rows) return [];
@@ -76,6 +88,7 @@ export function UsageView() {
     return (
       <>
         <div className="library-toolbar">{range}</div>
+        {paces}
         {error ? <p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p>
           : rows ? <StateCard title={t('usage.empty')} body={t('usage.emptyBody')} /> : <Skeleton lines={6} />}
       </>
@@ -89,9 +102,9 @@ export function UsageView() {
   const models = group(rows, (r) => r.model);
   const projects = group(rows, (r) => r.project);
   const csv = () => {
-    const head = 'day,provider,model,project,input,output,cache_write,cache_read,cost_usd';
+    const head = 'day,provider,model,project,input,output,cache_write,cache_read,cost_usd,price_source';
     const body = rows.map((r) =>
-      [csvText(r.day), csvText(r.provider), csvText(r.model), csvText(r.project), r.input, r.output, r.cache_write, r.cache_read, r.cost?.toFixed(4) ?? ''].join(','),
+      [csvText(r.day), csvText(r.provider), csvText(r.model), csvText(r.project), r.input, r.output, r.cache_write, r.cache_read, r.cost?.toFixed(4) ?? '', r.price_source ?? ''].join(','),
     );
     const blob = new Blob([[head, ...body].join('\n')], { type: 'text/csv' });
     const a = document.createElement('a');
@@ -111,6 +124,7 @@ export function UsageView() {
           <Download size={14} aria-hidden="true" /> CSV
         </button>
       </div>
+      {paces}
       <div className="usage-tiles">
         <div className="usage-tile">
           <span className="muted small">{t('usage.tokens')}</span>
@@ -118,7 +132,9 @@ export function UsageView() {
         </div>
         <div className="usage-tile">
           <span className="muted small">{t('usage.cost')}</span>
-          <strong>{money.format(cost)}</strong>
+          <strong>{rows.some((r) => r.cost != null) ? money.format(cost) : "—"}</strong>
+          {rows.some((r) => r.price_source === 'estimate') && <span className="muted small">{t('quota.estimated')}</span>}
+          {rows.some((r) => r.price_source === 'custom') && <span className="muted small">{t('quota.custom')}</span>}
           {unpriced && <span className="muted small">{t('usage.unpriced')}</span>}
         </div>
       </div>
@@ -166,7 +182,7 @@ export function UsageView() {
                 <tr key={name}>
                   <td>{name}</td>
                   <td>{compact(e.tokens, lang)}</td>
-                  <td>{e.priced ? money.format(e.cost) : e.cost > 0 ? `${money.format(e.cost)}+` : '—'}</td>
+                  <td title={e.estimated ? t("quota.estimated") : e.custom ? t("quota.custom") : undefined}>{e.estimated ? "≈ " : ""}{e.priced ? money.format(e.cost) : e.cost > 0 ? `${money.format(e.cost)}+` : '—'}</td>
                 </tr>
               ))}
             </tbody>

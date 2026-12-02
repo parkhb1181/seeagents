@@ -193,6 +193,7 @@ fn clear_error(provider: ProviderKind, id: &str) {
         g.error_at.remove(&key(provider, id));
         g.cancelled.remove(&key(provider, id));
     }
+    registry::clear_error(&key(provider, id));
 }
 
 fn max_owned() -> usize {
@@ -304,7 +305,7 @@ pub async fn sweep() {
     stream::sweep(limit).await;
     acp::sweep(limit).await;
     codex::sweep(limit).await;
-    registry::forget_ended(10 * 60 * 1000);
+    let _ = tokio::task::spawn_blocking(|| registry::forget_ended(10 * 60 * 1000)).await;
 }
 
 /// Ends every owned process (app shutdown), gracefully and within about 3 seconds:
@@ -395,7 +396,7 @@ async fn wait_gone(pids: Vec<u32>, grace: Duration) -> Vec<u32> {
             move || pids.into_iter().filter(|p| registry::alive(*p)).collect()
         })
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|_| pids.clone());
         let left: Vec<u32> = left;
         if left.is_empty() || Instant::now() >= deadline {
             return left;
@@ -455,6 +456,21 @@ mod tests {
         let mut huge = BufReader::new(tokio::io::repeat(b'x'));
         assert!(read_frame(&mut huge, &mut buf).await.is_err());
         assert!(buf.len() <= 16 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn clearing_a_session_error_updates_both_views() {
+        let _slot = test_gate::slot().await;
+        let provider = ProviderKind::Claude;
+        let id = "clear-error-regression";
+        let k = key(provider, id);
+        registry::put(registry::Record::new(provider, id, registry::Role::Session));
+        set_error(provider, id, "failed");
+        assert!(registry::get(&k).unwrap().last_error.is_some());
+        clear_error(provider, id);
+        assert!(registry::get(&k).unwrap().last_error.is_none());
+        assert!(!run_tracker().lock().unwrap().last_error.contains_key(&k));
+        registry::remove(&k);
     }
 
     #[test]

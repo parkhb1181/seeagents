@@ -54,6 +54,16 @@ pub struct Choice {
     pub sandbox: Option<String>,
 }
 
+fn queued_choice(choice: &Choice, picks: &crate::sessions::perm::Picks) -> Choice {
+    let policy = crate::sessions::perm::codex_policy(picks);
+    Choice {
+        approval: policy.approval,
+        reviewer: policy.reviewer,
+        sandbox: policy.sandbox,
+        ..choice.clone()
+    }
+}
+
 /// Whether `new` asks for something the running turn does not use. A field left
 /// unset keeps what the thread has, so only a set field that differs counts.
 /// Follows Orca (stablyai/orca, MIT): src/main/codex/structured/turns/codex-structured-turn-steer.ts
@@ -101,12 +111,14 @@ enum CallError {
     Gone(String),
     /// The server released the thread while this turn request was pending.
     ThreadClosed,
+    Congested,
 }
 
 impl From<CallError> for String {
     fn from(e: CallError) -> String {
         match e {
             CallError::Rpc(s) | CallError::Timeout(s) | CallError::Gone(s) => s,
+            CallError::Congested => "codex app-server input queue is full; retry shortly".into(),
             CallError::ThreadClosed => "Codex closed the thread".into(),
         }
     }
@@ -255,6 +267,8 @@ static CONN: LazyLock<tokio::sync::Mutex<Option<Conn>>> =
 /// threads or of the server holds it alone, so neither cuts off a send in between.
 /// Follows Orca (stablyai/orca, MIT): src/main/runtime/agent-session/termination/structured-agent-session-idle-sweep.ts
 static OPS: LazyLock<tokio::sync::RwLock<()>> = LazyLock::new(|| tokio::sync::RwLock::new(()));
+// A frame and its registry/approval side effects complete before teardown.
+static FRAMES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static STATE: LazyLock<std::sync::Mutex<State>> =
     LazyLock::new(|| std::sync::Mutex::new(State::default()));
 
@@ -752,11 +766,25 @@ fn steer_params(thread: &str, turn: &str, prompt: &str) -> Value {
 
 /// Start the shared app-server when it is not running.
 async fn ensure(bin: &Path) -> Result<(), String> {
-    static ENSURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _ensure = ENSURE.lock().await;
+    // Keep the reader handle across handshakes. If its runtime was cancelled,
+    // the child is killed on drop but its exit may never have been journalled.
+    static READER: tokio::sync::Mutex<Option<tokio::task::AbortHandle>> =
+        tokio::sync::Mutex::const_new(None);
+    let mut reader = READER.lock().await;
     // Room first, without the connection lock: letting go of a stream session never
     // waits on it.
     let reservation = if CONN.lock().await.is_none() {
+        if let Some(pid) = registry::get(CODEX_SERVER).and_then(|r| r.pid) {
+            if !reader.as_ref().is_some_and(|r| r.is_finished())
+                || !super::wait_gone(vec![pid], Duration::from_secs(1))
+                    .await
+                    .is_empty()
+            {
+                return Err("previous codex app-server is still exiting; retry shortly".into());
+            }
+            forget(None).await;
+            registry::exited(CODEX_SERVER, pid, None);
+        }
         Some(super::make_room(None).await?)
     } else {
         None
@@ -773,7 +801,7 @@ async fn ensure(bin: &Path) -> Result<(), String> {
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(false);
+        .kill_on_drop(true);
     let token = super::own(&mut cmd);
     let home = dirs::home_dir();
     if let Some(home) = &home {
@@ -813,14 +841,19 @@ async fn ensure(bin: &Path) -> Result<(), String> {
             }
         })
     });
-    tokio::spawn(read(
-        generation,
-        stdout,
-        tx.clone(),
-        child,
-        tail,
-        stderr_task,
-    ));
+    let (initialized, handshake) = oneshot::channel();
+    *reader = Some(
+        tokio::spawn(read(
+            generation,
+            handshake,
+            stdout,
+            tx.clone(),
+            child,
+            tail,
+            stderr_task,
+        ))
+        .abort_handle(),
+    );
 
     // Nothing else is sent before the handshake: the lock is held until it is done.
     let init = call(
@@ -841,18 +874,27 @@ async fn ensure(bin: &Path) -> Result<(), String> {
         Ok(_) if state().generation != generation => {
             Err(CallError::Gone("SeeAgents is shutting down".into()))
         }
-        other => other,
+        Ok(value) => tx
+            .tx
+            .send((notification_line("initialized"), None))
+            .await
+            .map(|()| value)
+            .map_err(|_| CallError::Gone("codex app-server exited".into())),
+        Err(e) => Err(e),
     };
     if let Err(e) = init {
         let e = String::from(e);
-        state().generation += 1;
+        {
+            let _frame = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+            state().generation += 1;
+        }
         terminate(pid).await;
         // Not `exited`: it may still run; its reader notes the exit once seen.
-        registry::ending(CODEX_SERVER, pid);
+        registry::evicting(CODEX_SERVER, pid);
         registry::set_error(CODEX_SERVER, &e);
         return Err(format!("codex app-server did not start: {e}"));
     }
-    let _ = tx.send(notification_line("initialized"));
+    let _ = initialized.send(());
     registry::set_busy(CODEX_SERVER, false);
     *conn = Some(Conn {
         tx,
@@ -889,12 +931,17 @@ async fn call(
         );
         id
     };
-    if tx.send(request_line(id, method, &params)).is_err() {
+    if let Err(error) = tx.tx.try_send((request_line(id, method, &params), None)) {
         let mut st = state();
         if let Some(w) = st.pending.remove(&id) {
             answered(&mut st, &w);
         }
-        return Err(CallError::Gone("codex app-server is not running".into()));
+        return Err(match error {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => CallError::Congested,
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                CallError::Gone("codex app-server is not running".into())
+            }
+        });
     }
     match tokio::time::timeout(timeout, wrx).await {
         Ok(Ok(r)) => r,
@@ -969,6 +1016,7 @@ async fn request(
 
 async fn read(
     generation: u64,
+    mut handshake: oneshot::Receiver<()>,
     stdout: tokio::process::ChildStdout,
     tx: super::Wire,
     mut child: tokio::process::Child,
@@ -983,8 +1031,14 @@ async fn read(
     let mut status = None;
     let mut drain = None;
     let mut writer_failed = false;
+    let mut initializing = true;
     loop {
         let n = tokio::select! {
+            result = &mut handshake, if initializing => {
+                initializing = false;
+                if result.is_err() { break; }
+                continue;
+            }
             n = super::read_frame(&mut out, &mut buf) => n,
             () = tx.failure(), if status.is_none() && !writer_failed => {
                 writer_failed = true;
@@ -1005,207 +1059,11 @@ async fn read(
         let raw = String::from_utf8_lossy(&buf);
         let frame = classify(raw.trim_end());
         buf.clear();
-        match frame {
-            Frame::Response { id, result } => {
-                let mut st = state();
-                let Some(w) = st.pending.remove(&id) else {
-                    if st.late_open.remove(&id) {
-                        drop(st);
-                        if let Ok(r) = result
-                            && let Some(thread) = str_at(&r, "/thread/id")
-                                .filter(|id| crate::sessions::is_session_id(id))
-                        {
-                            let cwd = str_at(&r, "/thread/cwd").map(Path::new);
-                            hold_with_cwd(thread, cwd);
-                        }
-                        continue;
-                    }
-                    // A `turn/start` answered after its timeout: a turn it names
-                    // runs (unless it already ended); a refusal means none will,
-                    // so the thread left unsure settles now.
-                    let Some((thread, settled)) = st.late.remove(&id) else {
-                        continue;
-                    };
-                    let refused = match (st.threads.get_mut(&thread), &result) {
-                        // A turn that settled since the request went out (an idle
-                        // naming no turn, say) is not brought back.
-                        (Some(t), Ok(r)) => {
-                            if t.settlements == settled
-                                && let Some(turn) = str_at(r, "/turn/id")
-                            {
-                                t.running(turn);
-                            }
-                            None
-                        }
-                        (Some(t), Err(e))
-                            if t.settlements == settled
-                                && (t.unsure || t.compacting)
-                                && t.turn.is_none()
-                                && t.starting == 0 =>
-                        {
-                            Some(e.clone())
-                        }
-                        _ => None,
-                    };
-                    drop(st);
-                    if let Some(e) = refused {
-                        finish(&thread, None, Some(e));
-                    }
-                    continue;
-                };
-                // Noted before anything later on the wire is read, so a quick
-                // `turn/completed` still clears it; a reply naming a turn that
-                // already ended is settled by that end.
-                if let (Some(t), Ok(r)) = (answered(&mut st, &w), &result)
-                    && let Some(turn) = str_at(r, "/turn/id")
-                {
-                    t.running(turn);
-                }
-                drop(st);
-                let _ = w.tx.send(result.map_err(CallError::Rpc));
-            }
-            Frame::Request { id, method, params } => {
-                let file = str_at(&params, "/itemId").and_then(|i| state().files.remove(i));
-                if let Some(ask) = codex_ask(&method, &params, file.as_deref()) {
-                    list_ask(generation, &tx, id, ask, &params);
-                    continue;
-                }
-                let (reply, note) = answer(&method, &params);
-                let _ = tx.send(match reply {
-                    Ok(v) => result_line(&id, v),
-                    Err((code, msg)) => error_line(&id, code, &msg),
-                });
-                if let Some(thread) = note {
-                    set_error(CODEX, &thread, NEEDS_CODEX);
-                }
-            }
-            Frame::Notification { method, params } if method == "serverRequest/resolved" => {
-                let asked = params
-                    .get("requestId")
-                    .and_then(|r| state().asks.remove(&r.to_string()));
-                if let Some((_, a)) = asked {
-                    crate::approvals::close_owned(&a);
-                }
-            }
-            Frame::Notification { method, params } => match turn_event(&method, &params) {
-                None => {
-                    if method == "thread/compacted"
-                        && let Some(thread) = thread_of(&params)
-                    {
-                        let (compacted, next, active) = {
-                            let mut st = state();
-                            st.threads
-                                .get_mut(&thread)
-                                .map_or((false, None, false), |t| {
-                                    let compacted = std::mem::replace(&mut t.compacting, false);
-                                    if compacted {
-                                        t.settlements += 1;
-                                    }
-                                    t.last_used = Instant::now();
-                                    let next = if compacted
-                                        && t.turn.is_none()
-                                        && t.starting == 0
-                                        && !t.unsure
-                                    {
-                                        t.take_next()
-                                    } else {
-                                        None
-                                    };
-                                    (compacted, next, t.active())
-                                })
-                        };
-                        if compacted {
-                            if let Some(ev) = live::codex_event(&method, &params) {
-                                live::apply(CODEX, &thread, ev);
-                            }
-                            if next.is_some() || !active {
-                                live::apply(CODEX, &thread, live::Ev::End);
-                            }
-                            set_busy(CODEX, &thread, active);
-                            start_queued(&thread, next);
-                            continue;
-                        }
-                    }
-                    if let Some((item, text)) = file_change_of(&method, &params) {
-                        let mut st = state();
-                        if st.files.len() > 64 {
-                            st.files.clear();
-                        }
-                        st.files.insert(item, text);
-                    }
-                    if let Some(ev) = live::codex_event(&method, &params)
-                        && let Some(thread) = thread_of(&params)
-                    {
-                        live::apply(CODEX, &thread, ev);
-                    }
-                }
-                Some(TurnEvent::Started { thread, turn }) => {
-                    if let Some(t) = state().threads.get_mut(&thread) {
-                        t.running(&turn);
-                        t.opened = Some(turn);
-                    }
-                    registry::touch(CODEX_SERVER);
-                    set_busy(CODEX, &thread, true);
-                }
-                Some(TurnEvent::Completed {
-                    thread,
-                    turn,
-                    error,
-                }) => finish(&thread, turn.as_deref(), error),
-                Some(TurnEvent::Stopped { thread, error }) => {
-                    // Not while a new turn is being started (the idle of the turn
-                    // before it may still be on the way).
-                    let turn = state()
-                        .threads
-                        .get(&thread)
-                        .filter(|t| t.starting == 0 && stopped_ends(t, error.is_some()))
-                        .map(|t| t.turn.clone());
-                    if let Some(turn) = turn {
-                        finish(&thread, turn.as_deref(), error);
-                    }
-                }
-                Some(TurnEvent::Failed {
-                    thread,
-                    turn,
-                    error,
-                }) => {
-                    // An opened turn still sends `turn/completed`.
-                    let ends = state().threads.get(&thread).is_some_and(|t| {
-                        t.opened.as_deref() != Some(turn.as_str())
-                            && (t.turn.as_deref() == Some(turn.as_str())
-                                || t.starting > 0
-                                || t.unsure)
-                    });
-                    if ends {
-                        finish(&thread, Some(&turn), Some(error));
-                    }
-                }
-                Some(TurnEvent::Closed { thread }) => {
-                    // The next send resumes it.
-                    let mut st = state();
-                    // Late replies of the closed thread say nothing of a resumed one.
-                    st.late.retain(|_, (t, _)| *t != thread);
-                    if st.threads.remove(&thread).is_some() {
-                        let waiters: Vec<_> = st
-                            .pending
-                            .extract_if(|_, w| w.turn_thread.as_ref() == Some(&thread))
-                            .map(|(_, w)| w)
-                            .collect();
-                        drop(st);
-                        clear_asks(&thread);
-                        set_busy(CODEX, &thread, false);
-                        registry::remove(&key(CODEX, &thread));
-                        live::ended(CODEX, &thread);
-                        if let Ok(mut tracker) = run_tracker().lock() {
-                            tracker.cancelled.remove(&key(CODEX, &thread));
-                        }
-                        for w in waiters {
-                            let _ = w.tx.send(Err(CallError::ThreadClosed));
-                        }
-                    }
-                }
-            },
-            Frame::Other => {}
+        let response = handle_frame(generation, &tx, frame);
+        if let Some(line) = response
+            && tx.tx.send((line, None)).await.is_err()
+        {
+            break;
         }
     }
     tx.close();
@@ -1258,10 +1116,217 @@ async fn read(
         Some(s) => s,
         None => child.wait().await,
     };
-    if let Some(pid) = pid {
-        let failed = status.is_ok_and(|s| !s.success()) && !reason.is_empty();
+    if let (Some(pid), Ok(status)) = (pid, status) {
+        let failed = !status.success() && !reason.is_empty();
         registry::exited(CODEX_SERVER, pid, failed.then_some(reason));
     }
+}
+
+fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<String> {
+    let mut response = None;
+    let _frame = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if state().generation != generation {
+        return None;
+    }
+    match frame {
+        Frame::Response { id, result } => {
+            let mut st = state();
+            let Some(w) = st.pending.remove(&id) else {
+                if st.late_open.remove(&id) {
+                    drop(st);
+                    if let Ok(r) = result
+                        && let Some(thread) =
+                            str_at(&r, "/thread/id").filter(|id| crate::sessions::is_session_id(id))
+                    {
+                        let cwd = str_at(&r, "/thread/cwd").map(Path::new);
+                        hold_with_cwd(thread, cwd);
+                    }
+                    return None;
+                }
+                // A `turn/start` answered after its timeout: a turn it names
+                // runs (unless it already ended); a refusal means none will,
+                // so the thread left unsure settles now.
+                let (thread, settled) = st.late.remove(&id)?;
+                let refused = match (st.threads.get_mut(&thread), &result) {
+                    // A turn that settled since the request went out (an idle
+                    // naming no turn, say) is not brought back.
+                    (Some(t), Ok(r)) => {
+                        if t.settlements == settled
+                            && let Some(turn) = str_at(r, "/turn/id")
+                        {
+                            t.running(turn);
+                        }
+                        None
+                    }
+                    (Some(t), Err(e))
+                        if t.settlements == settled
+                            && (t.unsure || t.compacting)
+                            && t.turn.is_none()
+                            && t.starting == 0 =>
+                    {
+                        Some(e.clone())
+                    }
+                    _ => None,
+                };
+                drop(st);
+                if let Some(e) = refused {
+                    finish(&thread, None, Some(e));
+                }
+                return None;
+            };
+            // Noted before anything later on the wire is read, so a quick
+            // `turn/completed` still clears it; a reply naming a turn that
+            // already ended is settled by that end.
+            if let (Some(t), Ok(r)) = (answered(&mut st, &w), &result)
+                && let Some(turn) = str_at(r, "/turn/id")
+            {
+                t.running(turn);
+            }
+            drop(st);
+            let _ = w.tx.send(result.map_err(CallError::Rpc));
+        }
+        Frame::Request { id, method, params } => {
+            let file = str_at(&params, "/itemId").and_then(|i| state().files.remove(i));
+            if let Some(ask) = codex_ask(&method, &params, file.as_deref()) {
+                list_ask(generation, tx, id, ask, &params);
+                return None;
+            }
+            let (reply, note) = answer(&method, &params);
+            response = Some(match reply {
+                Ok(v) => result_line(&id, v),
+                Err((code, msg)) => error_line(&id, code, &msg),
+            });
+            if let Some(thread) = note {
+                set_error(CODEX, &thread, NEEDS_CODEX);
+            }
+        }
+        Frame::Notification { method, params } if method == "serverRequest/resolved" => {
+            let asked = params
+                .get("requestId")
+                .and_then(|r| state().asks.remove(&r.to_string()));
+            if let Some((_, a)) = asked {
+                crate::approvals::close_owned(&a);
+            }
+        }
+        Frame::Notification { method, params } => match turn_event(&method, &params) {
+            None => {
+                if method == "thread/compacted"
+                    && let Some(thread) = thread_of(&params)
+                {
+                    let (compacted, next, active) = {
+                        let mut st = state();
+                        st.threads
+                            .get_mut(&thread)
+                            .map_or((false, None, false), |t| {
+                                let compacted = std::mem::replace(&mut t.compacting, false);
+                                if compacted {
+                                    t.settlements += 1;
+                                }
+                                t.last_used = Instant::now();
+                                let next = if compacted
+                                    && t.turn.is_none()
+                                    && t.starting == 0
+                                    && !t.unsure
+                                {
+                                    t.take_next()
+                                } else {
+                                    None
+                                };
+                                (compacted, next, t.active())
+                            })
+                    };
+                    if compacted {
+                        if let Some(ev) = live::codex_event(&method, &params) {
+                            live::apply(CODEX, &thread, ev);
+                        }
+                        if next.is_some() || !active {
+                            live::apply(CODEX, &thread, live::Ev::End);
+                        }
+                        set_busy(CODEX, &thread, active);
+                        start_queued(&thread, next);
+                        return None;
+                    }
+                }
+                if let Some((item, text)) = file_change_of(&method, &params) {
+                    let mut st = state();
+                    if st.files.len() > 64 {
+                        st.files.clear();
+                    }
+                    st.files.insert(item, text);
+                }
+                if let Some(ev) = live::codex_event(&method, &params)
+                    && let Some(thread) = thread_of(&params)
+                {
+                    live::apply(CODEX, &thread, ev);
+                }
+            }
+            Some(TurnEvent::Started { thread, turn }) => {
+                if let Some(t) = state().threads.get_mut(&thread) {
+                    t.running(&turn);
+                    t.opened = Some(turn);
+                }
+                registry::touch(CODEX_SERVER);
+                set_busy(CODEX, &thread, true);
+            }
+            Some(TurnEvent::Completed {
+                thread,
+                turn,
+                error,
+            }) => finish(&thread, turn.as_deref(), error),
+            Some(TurnEvent::Stopped { thread, error }) => {
+                // Not while a new turn is being started (the idle of the turn
+                // before it may still be on the way).
+                let turn = state()
+                    .threads
+                    .get(&thread)
+                    .filter(|t| t.starting == 0 && stopped_ends(t, error.is_some()))
+                    .map(|t| t.turn.clone());
+                if let Some(turn) = turn {
+                    finish(&thread, turn.as_deref(), error);
+                }
+            }
+            Some(TurnEvent::Failed {
+                thread,
+                turn,
+                error,
+            }) => {
+                // An opened turn still sends `turn/completed`.
+                let ends = state().threads.get(&thread).is_some_and(|t| {
+                    t.opened.as_deref() != Some(turn.as_str())
+                        && (t.turn.as_deref() == Some(turn.as_str()) || t.starting > 0 || t.unsure)
+                });
+                if ends {
+                    finish(&thread, Some(&turn), Some(error));
+                }
+            }
+            Some(TurnEvent::Closed { thread }) => {
+                // The next send resumes it.
+                let mut st = state();
+                // Late replies of the closed thread say nothing of a resumed one.
+                st.late.retain(|_, (t, _)| *t != thread);
+                if st.threads.remove(&thread).is_some() {
+                    let waiters: Vec<_> = st
+                        .pending
+                        .extract_if(|_, w| w.turn_thread.as_ref() == Some(&thread))
+                        .map(|(_, w)| w)
+                        .collect();
+                    drop(st);
+                    clear_asks(&thread);
+                    set_busy(CODEX, &thread, false);
+                    registry::remove(&key(CODEX, &thread));
+                    live::ended(CODEX, &thread);
+                    if let Ok(mut tracker) = run_tracker().lock() {
+                        tracker.cancelled.remove(&key(CODEX, &thread));
+                    }
+                    for w in waiters {
+                        let _ = w.tx.send(Err(CallError::ThreadClosed));
+                    }
+                }
+            }
+        },
+        Frame::Other => {}
+    }
+    response
 }
 
 /// Whether the thread going idle (or into a system error) ends what runs in it.
@@ -1316,10 +1381,11 @@ fn finish(thread: &str, turn: Option<&str>, error: Option<String>) {
 /// counted, so nothing lets go of the thread before the request is out).
 fn start_queued(thread: &str, next: Option<(String, Choice)>) {
     if let Some((prompt, choice)) = next {
+        let generation = state().generation;
         let thread = thread.to_owned();
         tokio::spawn(async move {
             let _ops = OPS.read().await;
-            if holds(&thread) {
+            if state().generation == generation && holds(&thread) {
                 let _ = start_turn(&thread, &prompt, &choice, true, true).await;
             }
         });
@@ -1460,17 +1526,21 @@ fn list_ask(generation: u64, tx: &super::Wire, id: Value, ask: CodexAsk, params:
         },
         Box::new(move |reply| {
             Box::pin(async move {
-                let receipt = {
+                let Ok(slot) = out.tx.reserve().await else {
+                    return false;
+                };
+                let (receipt_tx, receipt) = oneshot::channel();
+                {
                     let mut st = state();
                     if st.generation != generation || st.asks.remove(&rpc.to_string()).is_none() {
                         return false;
                     }
-                    out.enqueue_confirmed(result_line(&rpc, codex_reply(&kind, &reply)))
+                    slot.send((
+                        result_line(&rpc, codex_reply(&kind, &reply)),
+                        Some(receipt_tx),
+                    ));
                 };
-                match receipt {
-                    Some(rx) => rx.await.unwrap_or(false),
-                    None => false,
-                }
+                receipt.await.unwrap_or(false)
             })
         }),
     );
@@ -1623,7 +1693,9 @@ async fn turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), String>
             Ok(())
         }
         // The reader ended the thread's live view.
-        Err(e @ (CallError::Gone(_) | CallError::ThreadClosed)) => Err(e.into()),
+        Err(e @ (CallError::Gone(_) | CallError::ThreadClosed | CallError::Congested)) => {
+            Err(e.into())
+        }
     }
 }
 
@@ -1647,6 +1719,13 @@ async fn start_turn(
     // A held thread records the actual app-server cwd when it opens. Without
     // it, decline a snapshot instead of guessing or scanning unrelated logs.
     let checkpoint = crate::checkpoint::begin(cwd.as_deref().map(Path::new), prompt).await;
+    let refreshed;
+    let choice = if reserved {
+        refreshed = queued_choice(choice, &crate::sessions::perm::get(CODEX, thread));
+        &refreshed
+    } else {
+        choice
+    };
     let r = request(
         "turn/start",
         turn_params(thread, prompt, choice),
@@ -1673,7 +1752,7 @@ async fn start_turn(
         // A later send may have resumed the same thread since the reader closed it.
         Err(e @ CallError::ThreadClosed) => Err(e.into()),
         Err(e) => {
-            let refused = matches!(e, CallError::Rpc(_));
+            let refused = matches!(e, CallError::Rpc(_) | CallError::Congested);
             let e = String::from(e);
             // A refused start has no turn/completed to release the next message.
             let next = if refused {
@@ -1862,7 +1941,20 @@ pub(super) async fn stop_result(thread: &str) -> super::StopResult {
 
 /// End the shared server (cap, or nothing held for a long while).
 pub async fn shutdown() {
-    close().await;
+    if let Some(pid) = close().await {
+        wait_for_exit(pid).await;
+    }
+}
+
+/// Give the reader time to reap the child and release its registry slot.
+async fn wait_for_exit(pid: u32) -> bool {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while registry::get(CODEX_SERVER).is_some_and(|r| r.pid == Some(pid)) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
 }
 
 /// Close the shared server only when nothing would be cut off: no send or sweep in
@@ -1890,9 +1982,11 @@ pub(super) async fn close_if_idle() -> bool {
     if busy {
         return false;
     }
-    let taken = conn.take();
+    let Some(pid) = forget(conn.take()).await else {
+        return false;
+    };
     drop(conn);
-    forget(taken).await.is_some()
+    wait_for_exit(pid).await
 }
 
 /// Forget the shared server and its threads and SIGTERM it (the app-server's own
@@ -1902,18 +1996,14 @@ pub(super) async fn close_if_idle() -> bool {
 /// `initialize` never holds up the app's shutdown.
 pub(super) async fn close() -> Option<u32> {
     match tokio::time::timeout(Duration::from_millis(500), CONN.lock()).await {
-        Ok(mut conn) => {
-            let taken = conn.take();
-            drop(conn);
-            forget(taken).await
-        }
+        Ok(mut conn) => forget(conn.take()).await,
         Err(_) => {
             let pid = registry::get(CODEX_SERVER).and_then(|r| r.pid);
             // Ends the handshake's wait too (`ensure` then gives up on it).
             forget(None).await;
             let pid = pid?;
             terminate(pid).await;
-            registry::ending(CODEX_SERVER, pid);
+            registry::evicting(CODEX_SERVER, pid);
             Some(pid)
         }
     }
@@ -1921,6 +2011,7 @@ pub(super) async fn close() -> Option<u32> {
 
 async fn forget(conn: Option<Conn>) -> Option<u32> {
     let threads: Vec<String> = {
+        let _frame = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
         let mut st = state();
         st.generation += 1;
         st.pending.clear();
@@ -1939,9 +2030,9 @@ async fn forget(conn: Option<Conn>) -> Option<u32> {
     crate::approvals::clear_owned("codex", None);
     let c = conn?;
     let pid = c.pid;
-    let _ = tokio::task::spawn_blocking(move || registry::signal(pid, cfg!(unix), "TERM")).await;
-    // Not `exited` yet: the reader notes that once the process is seen to end.
-    registry::ending(CODEX_SERVER, pid);
+    // The reader releases this slot after waiting on the child.
+    registry::evicting(CODEX_SERVER, pid);
+    terminate(pid).await;
     Some(pid)
 }
 
@@ -2505,6 +2596,67 @@ mod tests {
         assert_eq!(plan(&t, &Choice::default()), Plan::Queue);
         t.unsure = false;
         assert_eq!(plan(&t, &Choice::default()), Plan::Start);
+    }
+
+    #[test]
+    fn queued_turn_uses_current_permissions_and_original_model_settings() {
+        let choice = Choice {
+            approval: Some("never".into()),
+            reviewer: Some("auto_review".into()),
+            sandbox: Some("danger-full-access".into()),
+            model: Some("model-b".into()),
+            effort: Some("high".into()),
+            service_tier: Some("fast".into()),
+        };
+        let picks = [
+            ("approval".into(), "untrusted".into()),
+            ("sandbox".into(), "read-only".into()),
+        ]
+        .into_iter()
+        .collect();
+        let params = turn_params("thread", "next", &queued_choice(&choice, &picks));
+        assert_eq!(params["sandboxPolicy"]["type"], "readOnly");
+        assert_eq!(params["approvalPolicy"], "untrusted");
+        assert_eq!(params["approvalsReviewer"], "user");
+        assert_eq!(params["model"], "model-b");
+        assert_eq!(params["effort"], "high");
+        assert_eq!(params["serviceTier"], "fast");
+    }
+
+    #[tokio::test]
+    async fn full_queue_keeps_the_writer_and_stale_close_keeps_the_thread() {
+        let _exclusive = crate::sessions::owned::test_gate::closing().await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (_failure, failed) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(std::future::pending::<()>());
+        let wire = super::super::Wire {
+            tx,
+            task: worker.abort_handle(),
+            failed,
+        };
+        wire.tx.try_send(("first".into(), None)).unwrap();
+        assert_eq!(
+            call(&wire, "test", Value::Null, None, REQUEST_TIMEOUT).await,
+            Err(CallError::Congested)
+        );
+        assert_eq!(rx.recv().await.unwrap().0, "first");
+        tokio::task::yield_now().await;
+        assert!(!worker.is_finished());
+        let id = "stale-close-regression";
+        hold(id);
+        let stale = state().generation.wrapping_sub(1);
+        handle_frame(
+            stale,
+            &wire,
+            Frame::Notification {
+                method: "thread/closed".into(),
+                params: json!({"threadId":id}),
+            },
+        );
+        assert!(holds(id));
+        state().threads.remove(id);
+        registry::remove(&key(CODEX, id));
+        wire.close();
     }
 
     #[test]

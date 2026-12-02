@@ -189,26 +189,38 @@ pub fn init(data_dir: &Path) -> Option<Journal> {
     };
     // Journals of other instances that are gone now: theirs to reconcile too.
     let mut all = previous.filter(|j| !owner_alive(j)).unwrap_or_default();
+    let mut imported = Vec::new();
     if let Ok(dir) = std::fs::read_dir(data_dir) {
         for e in dir.flatten() {
             let p = e.path();
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if name.starts_with("owned-")
                 && name.ends_with(".json")
-                && p != path
                 && let Some(j) = read(&p)
                 && !owner_alive(&j)
             {
                 all.records.extend(j.records);
-                let _ = std::fs::remove_file(&p);
+                if p != path {
+                    imported.push(p);
+                }
             }
         }
     }
-    let _ = PATH.set(path);
+    let _save = SAVE.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = PATH.set(path.clone());
     // Kept in the journal until reconciliation decides them, so a crash before
     // then does not lose them.
     if let Ok(mut prev) = PREVIOUS.lock() {
         *prev = all.records.clone();
+    }
+    if !all.records.is_empty() {
+        RECONCILED.send_replace(false);
+    }
+    let snapshot = records().clone();
+    if !imported.is_empty() && PATH.get() == Some(&path) && persist(&snapshot) {
+        for source in imported {
+            let _ = std::fs::remove_file(source);
+        }
     }
     (!all.records.is_empty()).then_some(all)
 }
@@ -224,8 +236,12 @@ static RECONCILED: LazyLock<tokio::sync::watch::Sender<bool>> =
 
 /// The last run's processes are decided (or there were none).
 pub fn mark_reconciled() {
-    if let Ok(mut prev) = PREVIOUS.lock() {
-        prev.clear();
+    if !PREVIOUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+    {
+        return;
     }
     RECONCILED.send_replace(true);
     let _save = SAVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -246,8 +262,8 @@ pub fn data_dir() -> Option<PathBuf> {
     PATH.get().and_then(|p| p.parent()).map(Path::to_path_buf)
 }
 
-fn persist(map: &BTreeMap<String, Record>) {
-    let Some(path) = PATH.get() else { return };
+fn persist(map: &BTreeMap<String, Record>) -> bool {
+    let Some(path) = PATH.get() else { return false };
     let me = std::process::id();
     let journal = Journal {
         version: 1,
@@ -256,18 +272,20 @@ fn persist(map: &BTreeMap<String, Record>) {
         records: {
             let mut all: Vec<Record> = map.values().cloned().collect();
             if let Ok(prev) = PREVIOUS.lock() {
-                all.extend(prev.iter().filter(|r| !map.contains_key(&r.key)).cloned());
+                all.extend(prev.iter().cloned());
             }
             all
         },
     };
     let Ok(text) = serde_json::to_string_pretty(&journal) else {
-        return;
+        return false;
     };
     // Owner-only and atomic, like store.json.
     if let Err(error) = crate::store::write_private(path, text.as_bytes()) {
         tracing::warn!(kind = ?error.kind(), "could not save owned.json");
+        return false;
     }
+    true
 }
 
 fn change<T>(f: impl FnOnce(&mut BTreeMap<String, Record>) -> T) -> T {
@@ -394,6 +412,12 @@ pub fn set_error(key: &str, msg: &str) {
     }
 }
 
+pub fn clear_error(key: &str) {
+    if let Some(rec) = records().get_mut(key) {
+        rec.last_error = None;
+    }
+}
+
 /// Threads of a host, removed with it.
 pub fn remove_threads_of(host: &str) {
     change(|m| m.retain(|_, r| r.host.as_deref() != Some(host)));
@@ -439,10 +463,19 @@ pub fn owns(key: &str) -> bool {
 /// stays, so a crash meanwhile leaves it to the next run.
 pub fn forget_ended(older_than_ms: i64) {
     let cutoff = now_ms() - older_than_ms;
-    change(|m| {
-        m.retain(|_, r| {
-            r.state.live() || (r.pid.is_some() && r.role != Role::Thread) || r.last_used >= cutoff
+    let expired = list()
+        .into_iter()
+        .filter(|r| {
+            !r.state.live() && (r.pid.is_none() || r.role == Role::Thread) && r.last_used < cutoff
         })
+        .filter(|r| !owned_group_alive(r))
+        .collect::<Vec<_>>();
+    change(|m| {
+        for r in expired {
+            if m.get(&r.key) == Some(&r) {
+                m.remove(&r.key);
+            }
+        }
     });
 }
 
@@ -657,12 +690,17 @@ pub fn group_is_ours(pgid: u32, token: &str, started: u64) -> bool {
         .lines()
         .filter_map(|l| l.trim().parse::<u32>().ok())
         .filter_map(|pid| observe(pid, token))
-        .any(|o| o.has_token && o.start_time + 1 >= started)
+        .any(|o| o.pgid == Some(pgid) && o.has_token && o.start_time.saturating_add(1) >= started)
 }
 
 #[cfg(not(unix))]
 pub fn group_is_ours(_pgid: u32, _token: &str, _started: u64) -> bool {
     false
+}
+
+fn owned_group_alive(r: &Record) -> bool {
+    matches!((r.pgid, r.spawn_token.as_deref(), r.process_started_at),
+        (Some(g), Some(token), Some(start)) if g > 1 && !token.is_empty() && group_is_ours(g, token, start))
 }
 
 /// Groups of `records` whose members outlived their leader, verified ours: all are
@@ -694,6 +732,14 @@ pub fn end_leftover_groups(records: &[Record]) {
     }
 }
 
+fn current_decision(rec: &Record) -> Decision {
+    let seen = match (rec.pid, rec.spawn_token.as_deref()) {
+        (Some(pid), Some(token)) if rec.role != Role::Thread => observe(pid, token),
+        _ => None,
+    };
+    decide(rec, seen.as_ref())
+}
+
 /// End the processes the previous run left behind, verified one by one; everything
 /// else is only forgotten. Blocking (up to a few seconds per survivor of SIGTERM).
 /// Follows Orca (stablyai/orca, MIT): src/main/runtime/agent-session/ownership/agent-session-restart-reconciliation.ts
@@ -703,37 +749,48 @@ pub fn reconcile(previous: Journal) -> Vec<(Record, Decision)> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for rec in previous.records {
-        let seen = match (rec.pid, rec.spawn_token.as_deref()) {
-            (Some(pid), Some(token)) if rec.role != Role::Thread => observe(pid, token),
-            _ => None,
-        };
-        let decision = decide(&rec, seen.as_ref());
-        if let Decision::Kill { pid, group } = decision {
-            signal(pid, group, "TERM");
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while alive(pid) && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+    let mut pending = previous.records;
+    loop {
+        let mut retry = Vec::new();
+        for rec in pending {
+            let decision = current_decision(&rec);
+            if let Decision::Kill { pid, group } = decision {
+                signal(pid, group, "TERM");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while alive(pid) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                if let Decision::Kill { pid, group } = current_decision(&rec) {
+                    signal(pid, group, "KILL");
+                }
             }
-            if alive(pid) {
-                signal(pid, group, "KILL");
-            }
-            // The leader may have ended on TERM while what it started did not.
-            if group {
+            // A verified leader may have gone while members of its group still run.
+            let check_group = rec.pid.is_none()
+                || matches!(
+                    decision,
+                    Decision::Kill { group: true, .. } | Decision::Drop("gone")
+                );
+            if check_group {
                 end_leftover_groups(std::slice::from_ref(&rec));
             }
-            tracing::info!(key = %rec.key, pid, group, "ended an orphaned owned process");
-        } else if let Decision::Drop(reason) = decision
-            && (rec.pid.is_some() || rec.pgid.is_some())
-        {
-            tracing::info!(key = %rec.key, reason, "owned record dropped");
-            // The agent exited (on its own, or before the last run ended), but what
-            // it started may still run in its group.
-            if reason == "gone" || rec.pid.is_none() {
-                end_leftover_groups(std::slice::from_ref(&rec));
+            if matches!(current_decision(&rec), Decision::Kill { .. })
+                || (check_group && owned_group_alive(&rec))
+            {
+                retry.push(rec);
+            } else {
+                out.push((rec, decision));
             }
         }
-        out.push((rec, decision));
+        *PREVIOUS.lock().unwrap_or_else(|e| e.into_inner()) = retry.clone();
+        if retry.is_empty() || super::CLOSING.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        tracing::warn!(
+            remaining = retry.len(),
+            "owned processes still alive; retrying recovery"
+        );
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        pending = retry;
     }
     out
 }

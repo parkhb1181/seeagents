@@ -29,3 +29,13 @@ describe('rewind', () => {
     for (const s of ['4 affected files', 'Modify', 'Remove', 'Restore', 'changed.ts', 'new.ts', 'old.ts', '1 more files']) expect(html).toContain(s);
   });
 });
+
+
+it('allows only subsecond rounding for a second-precision timestamp', () => {
+  const rounded = { ...target, at: '2026-12-01T00:00:00Z' };
+  const later = { ...cp, at: at + 400 };
+  expect(matchingCheckpoint([later], rounded)).toEqual(later);
+  expect(matchingCheckpoint([later], target)).toBeUndefined();
+  expect(matchingCheckpoint([later], rounded, [{ ...rounded, offset: 1 }, rounded])).toBeUndefined();
+  expect(matchingCheckpoint([{ ...later, at: at + 1000 }], rounded)).toBeUndefined();
+});

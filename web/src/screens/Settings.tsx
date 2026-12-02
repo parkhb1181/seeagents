@@ -48,7 +48,15 @@ function TextRow({ row }: { row: Extract<Row, { kind: 'text' }> }) {
       spellCheck={false}
       onChange={(e) => setDraft(e.target.value)}
       onBlur={commit}
-      onKeyDown={(e) => (e.key === 'Enter' || e.key === 'Escape') && !e.nativeEvent.isComposing && commit()}
+      onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing) return;
+        if (e.key === 'Enter') commit();
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          setDraft(row.value);
+        }
+      }}
     />
   );
 }

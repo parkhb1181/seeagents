@@ -44,14 +44,18 @@ function b64(bytes) {
 async function contents(env) {
   if (!env || !env.n || !env.c) return null;
   const hosts = await readPreference('phone_hosts').catch(() => null);
-  for (const host of Array.isArray(hosts) ? hosts : []) {
+  // Older paired phones may receive a push before opening the upgraded app.
+  // The former key identifies no host/device, so it can only display a notice.
+  const legacy = hosts == null ? await readPreference('device_key').catch(() => null) : null;
+  const candidates = Array.isArray(hosts) ? hosts : typeof legacy === 'string' ? [{ via: self.location.origin, key: legacy }] : [];
+  for (const host of candidates) {
     try {
       if (host.via !== self.location.origin) continue;
       const plain = self.nacl.secretbox.open(unb64(env.c), unb64(env.n), unb64(host.key));
       if (!plain) continue;
       const msg = JSON.parse(new TextDecoder().decode(plain));
       if (msg.type !== 'push' || typeof msg.ts !== 'number' || Math.abs(Date.now() - msg.ts) > 15 * 60 * 1000) return null;
-      if (Array.isArray(msg.notices) && msg.notices.length) return { host, msg };
+      if (Array.isArray(msg.notices) && msg.notices.length) return { host: host.desktop && host.device ? host : null, msg };
     } catch { /* malformed or not for this host */ }
   }
   return null;
@@ -59,7 +63,7 @@ async function contents(env) {
 
 function actionOf(item) {
   const a = item.msg.notices[0]?.approval;
-  return item.msg.notices.length === 1 && item.msg.notices[0].kind === 'approval'
+  return item.host && item.msg.notices.length === 1 && item.msg.notices[0].kind === 'approval'
     && Math.abs(Date.now() - item.msg.ts) < 5 * 60 * 1000
     && typeof a?.id === 'string' && typeof a?.ticket === 'string' ? a : null;
 }
@@ -109,14 +113,14 @@ self.addEventListener('push', (event) => {
       }
       const { host, msg: { notices } } = item;
       const first = notices[0];
-      const title = [host.desktopName || host.desktop.slice(-8), first.project, t[first.kind] || ''].filter(Boolean).join(' · ') || 'SeeAgents';
+      const title = [host?.desktopName || host?.desktop.slice(-8), first.project, t[first.kind] || ''].filter(Boolean).join(' · ') || 'SeeAgents';
       let body = first.title || '';
       if (notices.length > 1) body += `\n${t.more.replace('{n}', notices.length - 1)}`;
       return self.registration.showNotification(title, {
         ...base,
         body,
-        tag: `seeagents:${host.desktop}:${first.key || ''}`,
-        data: { open: first.key || null, host: host.desktop, env },
+        tag: `seeagents:${host?.desktop || ''}:${first.key || ''}`,
+        data: { open: first.key || null, host: host?.desktop, env },
         ...(actionOf(item) ? { actions: [{ action: 'allow', title: t.allow }, { action: 'deny', title: t.deny }] } : {}),
       });
     }),

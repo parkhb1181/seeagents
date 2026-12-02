@@ -106,3 +106,34 @@ it('does not redirect an already open tab to another host when another tab chang
     vi.unstubAllGlobals();
   }
 });
+
+it('renews a cached subscription and registers the new one with every paired PC on the relay', async () => {
+  const { vi } = await import('vitest');
+  const via = 'https://relay.example';
+  const a = { desktop: 'd_a', device: 'p_a', key: b64(new Uint8Array(32).fill(1)), via, name: 'Phone' };
+  const b = { ...a, desktop: 'd_b', device: 'p_b' };
+  const unsubscribe = vi.fn().mockResolvedValue(true);
+  const subscribe = vi.fn().mockResolvedValue({ toJSON: () => ({ endpoint: 'https://push.example/new' }) });
+  const fetch = vi.fn(async (url: string) => url.endsWith('/v1/vapid')
+    ? { ok: true, json: async () => ({ public_key: b64(new Uint8Array(65).fill(2)) }) }
+    : { ok: true });
+  vi.stubGlobal('localStorage', { getItem: () => JSON.stringify({ active: a.desktop, hosts: [a, b] }) });
+  vi.stubGlobal('window', { PushManager: class {} });
+  vi.stubGlobal('navigator', { serviceWorker: { ready: Promise.resolve({ pushManager: {
+    getSubscription: async () => ({ unsubscribe }), subscribe,
+  } }) } });
+  vi.stubGlobal('Notification', { requestPermission: async () => 'granted' });
+  vi.stubGlobal('fetch', fetch);
+  try {
+    vi.resetModules();
+    const { enablePush } = await import('./phone');
+    expect(await enablePush()).toBe(true);
+    expect(unsubscribe).toHaveBeenCalledOnce();
+    expect(subscribe).toHaveBeenCalledOnce();
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      via + '/v1/vapid', via + '/v1/push/d_a', via + '/v1/push/d_b',
+    ]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

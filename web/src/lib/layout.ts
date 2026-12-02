@@ -214,6 +214,17 @@ export function normalizeLayout(input: Partial<LayoutState> | null | undefined):
   return base;
 }
 
+/** Remote layouts cannot attach to desktop terminals. Keep the focused session
+ * when possible and flatten grids that exceed the phone's two-row limit. */
+export function phoneLayout(input: LayoutState): LayoutState {
+  const layout = normalizeLayout(input);
+  const panes = layout.panes.filter(p => p.provider !== 'terminal');
+  if (panes.length === layout.panes.length && columnsOf(layout).every(c => c.panes.length <= 2)) return layout;
+  const active = layout.panes[layout.focus];
+  const focus = active ? panes.findIndex(p => paneKey(p) === paneKey(active)) : -1;
+  return { view: layout.view, panes, focus: Math.max(0, focus), sidebarOpen: layout.sidebarOpen };
+}
+
 export function layoutReducer(state: LayoutState, action: LayoutAction): LayoutState {
   const last = Math.max(0, state.panes.length - 1);
   switch (action.type) {

@@ -136,6 +136,7 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
   let cmds: CommandsBlock | null = null;
   let files: FilesBlock | null = null;
   let delegated: DelegatedBlock | null = null;
+  const commandIds = new Map<string, CommandItem>();
 
   const closeCommands = () => {
     if (!cmds) return;
@@ -157,6 +158,7 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
     if (e.kind === 'user' || e.kind === 'assistant') {
       if (!e.text.trim()) continue;
       closeAll();
+      commandIds.clear();
       const message = { key, text: e.text, at: e.timestamp || undefined };
       if (e.kind === 'user') {
         const editOnly = e.truncated || /\[REDACTED\]|\[가림\]/.test(e.text);
@@ -185,11 +187,13 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
         cmds = { kind: 'commands', key, items: [] };
         blocks.push(cmds);
       }
-      cmds.items.push({ key, cmd: e.text, result: null, failed: false });
+      const item: CommandItem = { key, cmd: e.text, result: null, failed: false };
+      cmds.items.push(item);
+      if (e.tool_use_id) commandIds.set(e.tool_use_id, item);
     } else if (e.kind === 'result') {
       // Results of a delegation or an edit are noise unless they failed.
       const open: CommandsBlock | null = cmds;
-      const target = open ? open.items[open.items.length - 1] : undefined;
+      const target = e.tool_use_id ? commandIds.get(e.tool_use_id) : open?.items.slice().reverse().find(item => item.result === null);
       if (target && target.result === null) {
         target.result = e.text;
         target.failed = e.failed;

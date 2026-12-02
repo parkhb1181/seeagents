@@ -36,7 +36,7 @@ export function csvText(value: string): string {
 export function UsageView() {
   const { t, lang } = useT();
   const dashboard = useDashboard();
-  const { settings } = useSettings();
+  const { settings, pricesApplied } = useSettings();
   const paceAccounts = (dashboard.data?.accounts ?? []).filter((a) => a.enabled && a.window_paces?.length);
   const paces = paceAccounts.length > 0 && <section className="quota-usage" aria-label={t("quota.paces")}>
     <h3>{t("quota.paces")}</h3>
@@ -56,7 +56,7 @@ export function UsageView() {
       (e: unknown) => { if (active) setError(e instanceof Error ? e.message : String(e)); },
     );
     return () => { active = false; };
-  }, [days, settings.prices, attempt]);
+  }, [days, pricesApplied, attempt]);
   const money = useMemo(() => new Intl.NumberFormat(lang, { style: 'currency', currency: 'USD', maximumFractionDigits: 2 }), [lang]);
   const byDay = useMemo(() => {
     if (!rows) return [];

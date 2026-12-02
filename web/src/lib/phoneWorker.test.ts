@@ -10,7 +10,7 @@ const key = new Uint8Array(32).fill(42);
 const host = { desktop: 'd_b', device: 'p_b', key: b64(key), via: 'https://relay.example' };
 const other = { ...host, desktop: 'd_a', device: 'p_a', key: b64(new Uint8Array(32).fill(1)) };
 
-function setup(preferred?: string) {
+function setup(preferred?: string, legacy = false) {
   const showNotification = vi.fn();
   const openWindow = vi.fn();
   const events: Record<string, (e: unknown) => void> = {};
@@ -23,7 +23,7 @@ function setup(preferred?: string) {
     open: () => {
 
       const req = { result: { close: () => {}, transaction: () => ({ objectStore: () => ({ get: (key: string) => {
-        const get = { result: key === 'phone_language' ? preferred : [other, host], onsuccess: () => {} };
+        const get = { result: key === 'phone_language' ? preferred : key === 'phone_hosts' ? (legacy ? undefined : [other, host]) : key === 'device_key' && legacy ? host.key : undefined, onsuccess: () => {} };
         queueMicrotask(() => get.onsuccess());
         return get;
       } }) }) }, onsuccess: () => {} };
@@ -84,4 +84,18 @@ it('uses the saved app language for push actions and generic notices', async () 
   expect(showNotification.mock.calls[0][1].actions.map((a: { title: string }) => a.title)).toEqual(['허용', '거부']);
   await emit('push', {});
   expect(showNotification.mock.calls[1][1].body).toBe('에이전트가 기다리거나 일을 마쳤습니다.');
+});
+
+
+it('displays a pre-migration push without exposing approval actions or a host route', async () => {
+  const { emit, showNotification, fetch, openWindow } = setup('en', true);
+  const env = seal(key, { type: 'push', ts: Date.now(), notices: [notice] });
+  await emit('push', { data: { json: () => env } });
+  const options = showNotification.mock.calls[0][1];
+  expect(options.body).toBe(notice.title);
+  expect(options.actions).toBeUndefined();
+  expect(options.data.host).toBeUndefined();
+  await emit('notificationclick', { notification: { close: () => {}, data: options.data } });
+  expect(fetch).not.toHaveBeenCalled();
+  expect(openWindow).toHaveBeenCalledWith('/#/?open=claude%3As');
 });

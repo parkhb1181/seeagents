@@ -3,9 +3,16 @@ import { describe, expect, it, vi } from 'vitest';
 import { AddMenu, TabStrip, type TabStripProps } from './TabStrip';
 import { TerminalPane } from './TerminalPane';
 import { I18nContext, LANGS, translate } from '../i18n';
-import { sessionTermId } from '../lib/terminals';
+import { discardLayoutTerminals, drawerOpen, sessionTermId, setDrawerOpen } from '../lib/terminals';
 
-const remote = vi.hoisted(() => ({ phone: false }));
+import { DEFAULT_SETTINGS } from '../state/defaults';
+import { drawerMax } from './TerminalDrawer';
+
+const remote = vi.hoisted(() => ({ phone: false, codexEnabled: true }));
+vi.mock('../state/app', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../state/app')>();
+  return { ...actual, useSettings: () => ({ settings: { ...DEFAULT_SETTINGS, providers: { ...DEFAULT_SETTINGS.providers, codex: remote.codexEnabled } }, meta: null }) };
+});
 vi.mock('../lib/phone', () => ({ phoneMode: () => remote.phone }));
 
 const term = { provider: 'terminal' as const, id: 'term-abc', cwd: '/tmp/project' };
@@ -55,4 +62,36 @@ describe('workspace tab components', () => {
     expect(sessionTermId('claude', 'a/b')).toMatch(/^s-[0-9a-f]{64}$/);
     expect(sessionTermId('claude', 'a/b')).not.toBe(sessionTermId('claude', 'a_b'));
   });
+});
+
+
+it('filters disabled providers out of the add menu', () => {
+  remote.codexEnabled = false;
+  try {
+    const html = renderToStaticMarkup(<AddMenu {...props} onDone={vi.fn()} />);
+    expect(html).not.toContain(translate('en', 'tabs.newSession', { agent: 'Codex' }));
+    expect(html).toContain(translate('en', 'tabs.newSession', { agent: 'Claude' }));
+  } finally { remote.codexEnabled = true; }
+});
+
+it('limits terminal resizing to the visible drawer cap', () => {
+  expect(drawerMax(800)).toBe(360);
+  expect(drawerMax(300)).toBe(135);
+  expect(drawerMax(200)).toBe(90);
+});
+
+
+it('discards terminal tabs and drawer shells with a non-restored desktop layout, never remotely', () => {
+  const store = new Map<string, string>();
+  vi.stubGlobal('localStorage', { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => store.set(k, v) });
+  const close = vi.fn().mockResolvedValue({ closed: true });
+  try {
+    setDrawerOpen('claude:session-1', true);
+    discardLayoutTerminals(props.panes, true, close);
+    expect(close).not.toHaveBeenCalled();
+    expect(drawerOpen('claude:session-1')).toBe(true);
+    discardLayoutTerminals(props.panes, false, close);
+    expect(close.mock.calls).toEqual([[sessionTermId('claude', 'session-1')], [term.id]]);
+    expect(drawerOpen('claude:session-1')).toBe(false);
+  } finally { vi.unstubAllGlobals(); }
 });

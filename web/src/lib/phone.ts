@@ -373,13 +373,26 @@ export function subscribe(onEvent: (e: PhoneEvent) => void, onOpen?: () => void)
  * Each call hands the relay a new subscription: the relay drops one the push service
  * reports gone, and an old one kept in the browser would be sent back dead.
  */
-export async function enablePush(): Promise<boolean> {
+let pushInflight: Promise<boolean> | null = null;
+export function enablePush(): Promise<boolean> {
+  pushInflight ??= renewPush().finally(() => { pushInflight = null; });
+  return pushInflight;
+}
+
+async function renewPush(): Promise<boolean> {
   const creds = loadCreds();
   if (!creds || creds.via === 'lan' || !('serviceWorker' in navigator) || !('PushManager' in window)) return false;
   if ((await Notification.requestPermission()) !== 'granted') return false;
   const reg = await navigator.serviceWorker.ready;
-  const { public_key } = (await (await fetch(`${creds.via}/v1/vapid`)).json()) as { public_key: string };
-  const sub = (await reg.pushManager.getSubscription()) ?? await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64(public_key) });
+  const vapid = await fetch(`${creds.via}/v1/vapid`);
+  if (!vapid.ok) return false;
+  const { public_key } = (await vapid.json()) as { public_key: string };
+  const serverKey = unb64(public_key);
+  const existing = await reg.pushManager.getSubscription();
+  // Even a matching key can have a dead endpoint cached by the browser.
+  // Renew and register the replacement for every PC on this relay.
+  if (existing) await existing.unsubscribe();
+  const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: serverKey });
   const hosts = readHosts().hosts.filter((h) => h.via === creds.via);
   const results = await Promise.all(hosts.map(async (h) => {
     try {

@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { maskEmails } from '../lib/format';
 import { useSettings } from '../state/app';
 import { scheduleError, scheduleInput } from '../lib/schedule';
 import { effortLabel } from './ModelCard';
@@ -107,17 +108,20 @@ export function LibraryPanel({
 function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }) {
   const { t } = useT();
   const fmt = useDateFmt();
+  const { settings } = useSettings();
   const [q, setQ] = useState(takeSearchSeed);
   const [hits, setHits] = useState<SearchHit[] | null>(null);
   const [partial, setPartial] = useState(false);
   const [indexing, setIndexing] = useState(false);
   const [retry, setRetry] = useState(0);
+  const [polls, setPolls] = useState(0);
+  const MAX_INDEX_POLLS = 6;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
   useEffect(() => {
     input.current?.focus();
-    const reseed = () => { setQ(takeSearchSeed()); input.current?.focus(); };
+    const reseed = () => { setPolls(0); setQ(takeSearchSeed()); setRetry(v => v + 1); input.current?.focus(); };
     window.addEventListener(SEARCH_SEED_EVENT, reseed);
     return () => window.removeEventListener(SEARCH_SEED_EVENT, reseed);
   }, []);
@@ -142,7 +146,7 @@ function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }
           setIndexing(Boolean(page.indexing));
           setError(null);
         },
-        (e) => live && setError(errText(e)),
+        (e) => { if (live) { setError(errText(e)); setIndexing(false); } },
       ).finally(() => live && setBusy(false));
     }, 300);
     return () => {
@@ -151,10 +155,10 @@ function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }
     };
   }, [q, retry]);
   useEffect(() => {
-    if (!indexing || busy) return;
-    const id = setTimeout(() => setRetry((v) => v + 1), 5000);
+    if (!indexing || busy || polls >= MAX_INDEX_POLLS) return;
+    const id = setTimeout(() => { setPolls(v => v + 1); setRetry(v => v + 1); }, 5000);
     return () => clearTimeout(id);
-  }, [indexing, busy, retry]);
+  }, [indexing, busy, polls, retry]);
   return (
     <>
       <div className="search library-search">
@@ -165,12 +169,13 @@ function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }
           value={q}
           placeholder={t('library.searchPlaceholder')}
           aria-label={t('library.search')}
-          onChange={(e) => setQ(e.target.value)}
+          onChange={(e) => { setPolls(0); setQ(e.target.value); }}
         />
       </div>
       <p className="muted small">{t('palette.filters')}</p>
-      {indexing && <p className="muted small" role="status">{t('palette.indexing')}</p>}
-      {error && <p className="inline-error" role="alert">{t('common.failed', { msg: error })}</p>}
+      {indexing && polls < MAX_INDEX_POLLS && <p className="muted small" role="status">{t('palette.indexing')}</p>}
+      {indexing && polls >= MAX_INDEX_POLLS && !busy && <p className="muted small">{t('library.indexPaused')} <button type="button" className="link-btn" onClick={() => { setPolls(0); setRetry(v => v + 1); }}>{t('common.retry')}</button></p>}
+      {error && <p className="inline-error" role="alert">{t('common.failed', { msg: error })} <button type="button" className="link-btn" onClick={() => { setPolls(0); setRetry(v => v + 1); }}>{t('common.retry')}</button></p>}
       {busy && hits === null && <Skeleton lines={4} />}
       {hits && hits.length === 0 && !busy && <p className="muted small">{t('library.noResults', { q: q.trim() })}</p>}
       {hits && hits.length > 0 && (
@@ -181,7 +186,7 @@ function SearchView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }
                 <span className="library-row-top">
                   <ProviderMark provider={h.provider} />
                   <span className="library-title">{h.title || t('sidebar.untitled')}</span>
-                  <span className="muted small">{folderOf(h.cwd)} · {fmt.format(new Date(h.updated_at))}</span>
+                  <span className="muted small">{folderOf(maskEmails(h.cwd, settings.privacy.mask))} · {fmt.format(new Date(h.updated_at))}</span>
                 </span>
                 {h.snippet && <span className="library-snippet">
                   <span className="muted">{h.role === 'user' ? t('library.you') : t('library.agent')}: </span>
@@ -744,7 +749,7 @@ export function NewSessionDialog({
   const suggested = useMemo(() => slugBranch(prompt), [prompt]);
   const startLock = useRef(false);
   const start = async () => {
-    if (startLock.current || busy || (phoneMode() && !folders.includes(cwd)) || setupRunning || (useWorktree && !created && !repo)) return;
+    if (startLock.current || busy || readyList === undefined || !prompt.trim() || (phoneMode() && !folders.includes(cwd)) || setupRunning || (useWorktree && !created && !repo)) return;
     startLock.current = true;
     setBusy(true);
     setError(null);

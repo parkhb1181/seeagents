@@ -1239,6 +1239,7 @@ pub async fn rewind(
             effort: c.effort,
             fast: c.fast,
             worktree: None,
+            worktree_base: None,
             permission: Some(crate::sessions::session_picks(
                 provider, session_id, session_id,
             )),

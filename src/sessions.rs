@@ -1620,7 +1620,10 @@ fn resolve_native_app_candidates(
         return vec![ov.to_owned()];
     }
     match provider {
-        ProviderKind::Antigravity => vec!["Antigravity".into()],
+        ProviderKind::Antigravity => crate::platform::ANTIGRAVITY_APPS
+            .iter()
+            .map(|a| (*a).to_owned())
+            .collect(),
         ProviderKind::Claude => vec!["Claude".into(), "Terminal".into()],
         ProviderKind::Codex => vec!["Codex".into(), "ChatGPT".into(), "Terminal".into()],
     }
@@ -3151,7 +3154,7 @@ pub struct SlashCommand {
     /// `app` = handled by SeeAgents (model, effort, new, stop); `command` / `skill` =
     /// sent to the agent as text; `prompt` = Codex custom prompt.
     pub kind: &'static str,
-    /// `user`, `project` or `app`.
+    /// `user`, `project`, `session` or `app`.
     pub scope: &'static str,
     /// Text put in the composer when picked (for `app` items: empty).
     pub insert: String,
@@ -3227,6 +3230,31 @@ fn command_files(
             name,
             description,
             kind,
+            scope,
+        });
+    }
+}
+
+/// Antigravity workflows: `<dir>/*.md`, run as `/<file name>`.
+fn workflow_files(dir: &Path, scope: &'static str, out: &mut Vec<SlashCommand>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let (_, description) = front_matter(&text);
+        out.push(SlashCommand {
+            insert: format!("/{name} "),
+            name: name.to_owned(),
+            description,
+            kind: "command",
             scope,
         });
     }
@@ -3316,7 +3344,28 @@ pub fn slash_commands(provider: ProviderKind, cwd: Option<&str>) -> Vec<SlashCom
             }
             skill_dirs(&home.join(".codex/skills"), "user", '$', &mut found);
         }
-        ProviderKind::Antigravity => {}
+        ProviderKind::Antigravity => {
+            // Where `agy` looks (its bundled customization guide): skills and
+            // workflows in the workspace's `.agents` folder (or `.agent`, `_agents`,
+            // `_agent`), then the user's `~/.gemini/config`. Both run as `/name`.
+            if let Some(p) = &project {
+                for folder in [".agents", ".agent", "_agents", "_agent"] {
+                    skill_dirs(&p.join(folder).join("skills"), "project", '/', &mut found);
+                    workflow_files(&p.join(folder).join("workflows"), "project", &mut found);
+                }
+            }
+            let config = home.join(".gemini/config");
+            skill_dirs(&config.join("skills"), "user", '/', &mut found);
+            if let Ok(plugins) = fs::read_dir(config.join("plugins")) {
+                let mut plugins: Vec<PathBuf> = plugins.flatten().map(|e| e.path()).collect();
+                plugins.sort();
+                for plugin in plugins {
+                    skill_dirs(&plugin.join("skills"), "user", '/', &mut found);
+                }
+            }
+            workflow_files(&config.join("global_workflows"), "user", &mut found);
+            workflow_files(&config.join("workflows"), "user", &mut found);
+        }
     }
     // A project item hides a user item of the same name, as in the CLIs.
     let mut seen = std::collections::HashSet::new();
@@ -3358,6 +3407,44 @@ mod slash_tests {
         let review = list.iter().find(|c| c.name == "review").expect("skill");
         assert_eq!((review.kind, review.scope), ("skill", "project"));
         assert_eq!(list[0].kind, "app");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn antigravity_lists_workspace_skills_and_workflows() {
+        let dir = std::env::temp_dir().join(format!("seeagents-slash-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join(".agents/skills/deploy")).unwrap();
+        fs::write(
+            dir.join(".agents/skills/deploy/SKILL.md"),
+            "---\nname: deploy\ndescription: Ship it\n---\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("_agent/workflows")).unwrap();
+        fs::write(
+            dir.join("_agent/workflows/release.md"),
+            "# Release\nCut a release",
+        )
+        .unwrap();
+        // Claude's folders are not Antigravity's.
+        fs::create_dir_all(dir.join(".claude/skills/other")).unwrap();
+        fs::write(
+            dir.join(".claude/skills/other/SKILL.md"),
+            "---\nname: other\n---\n",
+        )
+        .unwrap();
+        let list = slash_commands(ProviderKind::Antigravity, Some(dir.to_str().unwrap()));
+        let deploy = list.iter().find(|c| c.name == "deploy").expect("skill");
+        assert_eq!(
+            (deploy.kind, deploy.scope, deploy.insert.as_str()),
+            ("skill", "project", "/deploy ")
+        );
+        let release = list.iter().find(|c| c.name == "release").expect("workflow");
+        assert_eq!(
+            (release.description.as_str(), release.insert.as_str()),
+            ("Cut a release", "/release ")
+        );
+        assert!(list.iter().all(|c| c.name != "other"));
+        assert!(list.iter().all(|c| c.name != "fork"));
         fs::remove_dir_all(&dir).ok();
     }
 }

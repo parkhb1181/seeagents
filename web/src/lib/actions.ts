@@ -7,7 +7,14 @@ export function shellQuote(s: string): string {
 
 /** The terminal command that resumes this session in its own CLI, or null when there is none. */
 export function resumeCommand(provider: string, id: string, cwd?: string | null): string | null {
-  const cmd = provider === 'claude' ? `claude --resume ${id}` : provider === 'codex' ? `codex resume ${id}` : null;
+  const cmd =
+    provider === 'claude'
+      ? `claude --resume ${id}`
+      : provider === 'codex'
+        ? `codex resume ${id}`
+        : provider === 'antigravity'
+          ? `agy --conversation ${id}`
+          : null;
   if (!cmd) return null;
   return cwd ? `cd ${shellQuote(cwd)} && ${cmd}` : cmd;
 }

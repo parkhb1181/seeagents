@@ -3,20 +3,17 @@
 //! Plain notices go through the Tauri notification plugin on every platform. Session
 //! notices must react to a click ("open that session"), which the plugin does not
 //! report on desktop, so on Windows they are sent as WinRT toasts with an activation
-//! handler; on macOS a click re-activates the app and `RunEvent::Reopen` opens the
-//! session that was announced last.
+//! handler. On macOS each notification receives its own click response.
 //!
 //! Nothing from a transcript is ever put in a notification: the body is the project
 //! folder name and the agent's product name.
 
 use crate::{
-    shell::{self, Shell},
     strings,
     watch::{Notice, NoticeKind},
 };
 use seeagents::i18n::Lang;
-use std::time::Instant;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 use tauri_plugin_notification::NotificationExt;
 
 /// A notification without a click action.
@@ -47,9 +44,6 @@ pub fn session(app: &AppHandle, notice: &Notice, lang: Lang) {
     let title = title_for(notice.kind, lang);
     let body = body_for(notice);
     let key = notice.session.key();
-    if let Ok(mut last) = app.state::<Shell>().last_notified.lock() {
-        *last = Some((Instant::now(), key.clone()));
-    }
     show_clickable(app, title, &body, key);
 }
 
@@ -62,7 +56,7 @@ fn show_clickable(app: &AppHandle, title: &str, body: &str, key: String) {
         .title(title)
         .text1(body)
         .on_activated(move |_action| {
-            shell::open_session(&handle, &key);
+            crate::shell::open_session(&handle, &key);
             Ok(())
         })
         .show();
@@ -92,9 +86,37 @@ fn toast_app_id(app: &AppHandle) -> String {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn show_clickable(app: &AppHandle, title: &str, body: &str, key: String) {
+    use mac_notification_sys::{
+        Notification, NotificationResponse, send_notification, set_application,
+    };
+    let app = app.clone();
+    let title = title.to_owned();
+    let body = body.to_owned();
+    std::thread::spawn(move || {
+        let _ = set_application(if tauri::is_dev() {
+            "com.apple.Terminal"
+        } else {
+            &app.config().identifier
+        });
+        match send_notification(
+            &title,
+            None,
+            &body,
+            Some(Notification::new().wait_for_click(true)),
+        ) {
+            Ok(NotificationResponse::Click | NotificationResponse::ActionButton(_)) => {
+                crate::shell::open_session(&app, &key)
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(%error, "could not show a session notification"),
+        }
+    });
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn show_clickable(app: &AppHandle, title: &str, body: &str, _key: String) {
-    let _ = shell::MAIN;
     plain(app, title, body);
 }
 
@@ -120,6 +142,7 @@ mod tests {
             "web · Claude Code"
         );
         assert_eq!(body_for(&notice("codex", None)), "Codex");
+        assert_eq!(body_for(&notice("antigravity", None)), "Antigravity");
         assert_eq!(title_for(NoticeKind::Failed, Lang::En), "Agent failed");
         assert_eq!(title_for(NoticeKind::Done, Lang::Ko), "작업 완료");
     }

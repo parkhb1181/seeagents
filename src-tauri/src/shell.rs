@@ -37,8 +37,6 @@ pub struct Shell {
     stopped: Arc<Stopped>,
     quitting: AtomicBool,
     popover_hidden_at: Mutex<Option<Instant>>,
-    /// Last session a notification was shown for (macOS reports a click only as "reopen").
-    pub last_notified: Mutex<Option<(Instant, String)>>,
 }
 
 impl Shell {
@@ -51,7 +49,6 @@ impl Shell {
             stopped: Arc::default(),
             quitting: AtomicBool::new(false),
             popover_hidden_at: Mutex::new(None),
-            last_notified: Mutex::new(None),
         }
     }
 
@@ -161,30 +158,31 @@ fn guard_navigation<'a>(
 }
 
 /// Default size, shrunk to fit a small screen.
-fn initial_main_size(app: &AppHandle) -> (f64, f64) {
-    let Ok(Some(monitor)) = app.primary_monitor() else {
-        return MAIN_SIZE;
-    };
-    let scale = monitor.scale_factor().max(0.5);
-    let work = monitor.work_area().size;
-    let (max_w, max_h) = (
-        f64::from(work.width) / scale - 32.0,
-        f64::from(work.height) / scale - 64.0,
-    );
+fn main_sizes(work: Option<(f64, f64)>) -> ((f64, f64), (f64, f64)) {
+    let (max_w, max_h) = work.map_or(MAIN_SIZE, |(w, h)| {
+        ((w - 32.0).max(1.0), (h - 64.0).max(1.0))
+    });
     (
-        MAIN_SIZE.0.min(max_w).max(MAIN_MIN.0),
-        MAIN_SIZE.1.min(max_h).max(MAIN_MIN.1),
+        (MAIN_SIZE.0.min(max_w), MAIN_SIZE.1.min(max_h)),
+        (MAIN_MIN.0.min(max_w), MAIN_MIN.1.min(max_h)),
     )
 }
 
 pub fn create_main(app: &AppHandle, show: bool) -> tauri::Result<WebviewWindow> {
     let shell = app.state::<Shell>();
     let url: Url = shell.ui_url("").parse().expect("loopback url");
-    let (width, height) = initial_main_size(app);
+    let work = app.primary_monitor().ok().flatten().map(|monitor| {
+        let size = monitor
+            .work_area()
+            .size
+            .to_logical::<f64>(monitor.scale_factor());
+        (size.width, size.height)
+    });
+    let ((width, height), (min_w, min_h)) = main_sizes(work);
     let builder = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::External(url))
         .title("SeeAgents")
         .inner_size(width, height)
-        .min_inner_size(MAIN_MIN.0, MAIN_MIN.1)
+        .min_inner_size(min_w, min_h)
         .center()
         .visible(false);
     // The window-state plugin restores the saved size and position while the window is
@@ -220,6 +218,14 @@ pub fn show_main(app: &AppHandle, hash: Option<&str>) {
     let _ = window.set_focus();
 }
 
+fn drop_position((x, y): (f64, f64), width: f64, work: (f64, f64, f64, f64)) -> (f64, f64) {
+    let (left, top, w, h) = work;
+    (
+        (x - width / 2.0).clamp(left, left + (w - width).max(0.0)),
+        (y - 20.0).clamp(top, top + (h - 40.0).max(0.0)),
+    )
+}
+
 /// A window that shows one session (dragged out of the main window). Each gets its
 /// own label; its layout is never saved, so it cannot disturb the main window's.
 pub fn open_session_window(app: &AppHandle, session: &str, at: Option<(f64, f64)>) {
@@ -238,7 +244,32 @@ pub fn open_session_window(app: &AppHandle, session: &str, at: Option<(f64, f64)
             .min_inner_size(520.0, 420.0);
     builder = match at {
         // Centre the top bar under the pointer, where the session was dropped.
-        Some((x, y)) => builder.position(x - width / 2.0, (y - 20.0).max(0.0)),
+        Some((x, y)) => {
+            let position = app
+                .available_monitors()
+                .unwrap_or_default()
+                .iter()
+                .find_map(|m| {
+                    let scale = m.scale_factor();
+                    let origin = m.position().to_logical::<f64>(scale);
+                    let size = m.size().to_logical::<f64>(scale);
+                    if !(origin.x..origin.x + size.width).contains(&x)
+                        || !(origin.y..origin.y + size.height).contains(&y)
+                    {
+                        return None;
+                    }
+                    let area = m.work_area();
+                    let p = area.position.to_logical::<f64>(scale);
+                    let size = area.size.to_logical::<f64>(scale);
+                    Some(drop_position(
+                        (x, y),
+                        width,
+                        (p.x, p.y, size.width, size.height),
+                    ))
+                })
+                .unwrap_or((x - width / 2.0, y - 20.0));
+            builder.position(position.0, position.1)
+        }
         None => builder.center(),
     };
     match guard_navigation(builder, app, shell.port).build() {
@@ -250,18 +281,64 @@ pub fn open_session_window(app: &AppHandle, session: &str, at: Option<(f64, f64)
 }
 
 /// Open one session in the focused pane of the main window.
+#[cfg(any(windows, target_os = "macos"))]
 pub fn open_session(app: &AppHandle, key: &str) {
     let encoded: String = url::form_urlencoded::byte_serialize(key.as_bytes()).collect();
     show_main(app, Some(&format!("#/?open={encoded}")));
 }
 
-/// Is the user looking at the main window right now?
-pub fn main_in_view(app: &AppHandle) -> bool {
-    app.get_webview_window(MAIN).is_some_and(|w| {
-        w.is_visible().unwrap_or(false)
-            && !w.is_minimized().unwrap_or(false)
+/// Read visible pane indices only when a notification is due. Hidden workspace
+/// panes (library, narrow layouts) and pages without panes contribute no keys.
+pub async fn visible_sessions(app: &AppHandle) -> Vec<String> {
+    let Some(window) = app.webview_windows().into_values().find(|w| {
+        (w.label() == MAIN || w.label().starts_with("session-"))
+            && w.is_visible().unwrap_or(false)
             && w.is_focused().unwrap_or(false)
-    })
+            && !w.is_minimized().unwrap_or(true)
+    }) else {
+        return Vec::new();
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let script = r#"({
+        solo: new URLSearchParams(location.hash.split('?')[1]).get('solo'),
+        indices: [...document.querySelectorAll('.panes [data-pane]')]
+            .filter(p => {
+                const r = p.getBoundingClientRect();
+                const view = p.closest('.panes').getBoundingClientRect();
+                return Math.min(r.right, view.right, innerWidth) > Math.max(r.left, view.left, 0)
+                    && Math.min(r.bottom, view.bottom, innerHeight) > Math.max(r.top, view.top, 0);
+            })
+            .map(p => Number(p.dataset.pane))
+    })"#;
+    if window
+        .eval_with_callback(script, move |json| {
+            let _ = tx.try_send(json);
+        })
+        .is_err()
+    {
+        return Vec::new();
+    }
+    #[derive(serde::Deserialize)]
+    struct Visible {
+        solo: Option<String>,
+        indices: Vec<usize>,
+    }
+    let Ok(Some(json)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await else {
+        return Vec::new();
+    };
+    let Ok(visible) = serde_json::from_str::<Visible>(&json) else {
+        return Vec::new();
+    };
+    let keys = if let Some(solo) = visible.solo {
+        vec![solo]
+    } else {
+        seeagents::desktop::open_panes()
+    };
+    visible
+        .indices
+        .into_iter()
+        .filter_map(|i| keys.get(i).cloned())
+        .collect()
 }
 
 /// Closing the main window keeps the app in the tray; say so once.
@@ -477,6 +554,25 @@ pub fn quit(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_work_area_caps_default_and_minimum() {
+        assert_eq!(
+            main_sizes(Some((1024.0, 550.0))),
+            ((992.0, 486.0), (960.0, 486.0))
+        );
+        assert_eq!(main_sizes(None), (MAIN_SIZE, MAIN_MIN));
+    }
+
+    #[test]
+    fn drop_stays_on_monitor_above_primary() {
+        let work = (-100.0, -1080.0, 1920.0, 1040.0);
+        assert_eq!(drop_position((650.0, -500.0), 900.0, work), (200.0, -520.0));
+        assert_eq!(
+            drop_position((-50.0, -1075.0), 900.0, work),
+            (-100.0, -1080.0)
+        );
+    }
 
     #[test]
     fn a_second_quit_waits_for_the_first_one_to_finish() {

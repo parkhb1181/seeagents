@@ -427,6 +427,7 @@ fn u64_at(v: &Value, path: &str) -> Option<u64> {
 
 #[derive(Debug, Default)]
 struct Reply {
+    turn_completed: bool,
     text: String,
     id: Option<String>,
     usage: Usage,
@@ -443,6 +444,7 @@ impl Reply {
                     self.error = None;
                 }
                 Some("turn.completed") => {
+                    self.turn_completed = true;
                     self.usage = Usage {
                         input_tokens: u64_at(v, "/usage/input_tokens"),
                         cached_input_tokens: u64_at(v, "/usage/cached_input_tokens"),
@@ -581,12 +583,12 @@ fn save_full(dir: &Path, target: Target, text: &str) -> Option<String> {
 }
 
 /// `-c` override for `codex exec resume` (which takes no `-s`).
-fn resume_sandbox(write: bool) -> &'static str {
-    if write {
-        "sandbox_mode=\"workspace-write\""
+fn resume_sandbox(write: bool) -> String {
+    crate::sessions::perm::resume_sandbox(if write {
+        "workspace-write"
     } else {
-        "sandbox_mode=\"read-only\""
-    }
+        "read-only"
+    })
 }
 
 fn delegate_input(
@@ -605,7 +607,7 @@ fn delegate_input(
                     "--skip-git-repo-check",
                     "--json",
                     "-c",
-                    resume_sandbox(write),
+                    &resume_sandbox(write),
                     "--",
                     id,
                     "-",
@@ -748,6 +750,9 @@ async fn execute(
     sent.map_err(|e| format!("could not send the task: {e}"))?;
     if let Some(error) = reply.error {
         return Err(error);
+    }
+    if target == Target::Codex && !reply.turn_completed {
+        return Err("Codex stream ended before turn.completed".into());
     }
     if reply.text.trim().is_empty() {
         return Err(format!(
@@ -902,11 +907,21 @@ mod tests {
         let out = r#"{"type":"thread.started","thread_id":"t-1"}
 {"type":"item.completed","item":{"type":"agent_message","text":"hi"}}
 {"type":"turn.completed","usage":{"input_tokens":1200,"cached_input_tokens":800,"output_tokens":90}}"#;
+        let partial = out.rsplit_once('\n').unwrap().0;
+        let incomplete = read_reply(partial.as_bytes(), Target::Codex, MAX_EVENT_BYTES)
+            .await
+            .unwrap();
+        assert!(!incomplete.turn_completed);
         let Reply {
-            text, id, usage, ..
+            text,
+            id,
+            usage,
+            error,
+            turn_completed,
         } = read_reply(out.as_bytes(), Target::Codex, MAX_EVENT_BYTES)
             .await
             .unwrap();
+        assert!(turn_completed && error.is_none());
         assert_eq!(text, "hi");
         assert_eq!(id.as_deref(), Some("t-1"));
         assert_eq!(
@@ -1062,6 +1077,20 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn rejects_partial_answers_on_provider_or_process_error() {
+        let _slot = crate::sessions::owned::test_gate::slot().await;
+        let mut partial = tokio::process::Command::new("/bin/sh");
+        partial.env_clear().args(["-c", r#"cat >/dev/null; echo '{"type":"item.completed","item":{"type":"agent_message","text":"partial"}}'"#]);
+        assert_eq!(
+            execute(
+                partial,
+                Target::Codex,
+                String::new(),
+                Duration::from_secs(5)
+            )
+            .await
+            .unwrap_err(),
+            "Codex stream ended before turn.completed"
+        );
         for (status, exit) in [("ERROR", 0), ("SUCCESS", 1)] {
             let result = serde_json::json!({"event":"result","result":{"response":"partial", "status":status, "conversation_id":"s"}});
             let mut cmd = tokio::process::Command::new("/bin/sh");

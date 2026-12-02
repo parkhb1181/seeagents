@@ -213,15 +213,11 @@ fn acp_choice(
     }
 }
 
-/// The permission picks a message to `session_id` (resumed as `resume_id`) runs with.
-pub(crate) fn session_picks(
-    provider: ProviderKind,
-    session_id: &str,
-    resume_id: &str,
-) -> perm::Picks {
-    let p = perm::get(provider, session_id);
-    if p.is_empty() {
-        perm::get(provider, resume_id)
+/// Prefer the canonical session policy, falling back to its verified legacy file id.
+pub(crate) fn session_picks(provider: ProviderKind, canonical: &str, legacy: &str) -> perm::Picks {
+    let p = perm::get(provider, canonical);
+    if p.is_empty() && canonical != legacy {
+        perm::get(provider, legacy)
     } else {
         p
     }
@@ -246,8 +242,19 @@ pub fn permission_state(provider: ProviderKind, id: &str) -> Result<PermissionSt
     if !is_session_id(id) {
         return Err("Invalid session id".into());
     }
+    // This synchronous API also runs on the server's multithreaded runtime.
+    // Let Tokio replace the worker during a Codex transcript lookup.
+    let lookup = || recorded_session_id(provider, id);
+    let recorded = if provider == ProviderKind::Codex
+        && tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(lookup)
+    } else {
+        lookup()
+    }?;
     Ok(PermissionState {
-        picks: perm::get(provider, id),
+        picks: session_picks(provider, &recorded, id),
         applies: None,
     })
 }
@@ -268,17 +275,21 @@ pub async fn set_permission_mode(
         return Err("No permission mode given".into());
     }
     let session_id = id.to_owned();
-    let all = tokio::task::spawn_blocking(move || perm::set(provider, &session_id, new))
-        .await
-        .map_err(|e| e.to_string())??;
+    let (all, recorded) = tokio::task::spawn_blocking(move || {
+        let recorded = recorded_session_id(provider, &session_id)?;
+        let all = perm::set_with_legacy(provider, &recorded, &session_id, new)?;
+        Ok::<_, String>((all, recorded))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let now = match provider {
         ProviderKind::Claude => match perm::claude_mode(&all) {
-            Some(m) => owned::stream::set_claude_mode(id, m).await,
+            Some(m) => owned::stream::set_claude_mode(&recorded, m).await,
             None => false,
         },
         ProviderKind::Antigravity => {
             let (mode, skip) = perm::agy_mode(&all);
-            owned::acp::set_permission(id, mode, skip).await
+            owned::acp::set_permission(&recorded, mode, skip).await
         }
         ProviderKind::Codex => false,
     };
@@ -826,30 +837,39 @@ fn is_codex_subagent_file(path: &Path) -> bool {
     false
 }
 
-fn collect_codex_files(limit: usize) -> Vec<(PathBuf, SystemTime)> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
-    let root = home.join(".codex/sessions");
+fn collect_codex_files(id: Option<&str>) -> impl Iterator<Item = (PathBuf, SystemTime)> {
     let mut files = Vec::new();
-    collect_jsonl_recursive(&root, 4, &mut files);
+    if let Some(home) = dirs::home_dir() {
+        collect_jsonl_recursive(&home.join(".codex/sessions"), 4, id, &mut files);
+    }
     files.sort_by_key(|a| std::cmp::Reverse(a.1));
 
-    let mut user_threads = Vec::new();
-    for (path, mtime) in files {
-        if is_codex_subagent_file(&path) {
-            continue;
-        }
-        user_threads.push((path, mtime));
-        if user_threads.len() >= limit {
-            break;
-        }
-    }
-    user_threads
+    files
+        .into_iter()
+        .filter(|(path, _)| !is_codex_subagent_file(path))
 }
 
-fn collect_jsonl_recursive(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, SystemTime)>) {
+fn collect_jsonl_recursive(
+    dir: &Path,
+    depth: usize,
+    id: Option<&str>,
+    out: &mut Vec<(PathBuf, SystemTime)>,
+) {
     if depth == 0 {
+        return;
+    }
+    // At the leaves (day directories or Claude projects), an exact lookup
+    // needs only one stat even if the directory has thousands of transcripts.
+    if depth == 1
+        && let Some(id) = id
+    {
+        let path = dir.join(format!("{id}.jsonl"));
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.is_file()
+            && let Ok(mtime) = meta.modified()
+        {
+            out.push((path, mtime));
+        }
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -857,9 +877,16 @@ fn collect_jsonl_recursive(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, Sys
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        if id.is_some()
+            && entry.file_type().is_ok_and(|ty| ty.is_file())
+            && path.file_stem().and_then(|s| s.to_str()) != id
+        {
+            continue;
+        }
         if path.is_dir() {
-            collect_jsonl_recursive(&path, depth - 1, out);
+            collect_jsonl_recursive(&path, depth - 1, id, out);
         } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+            && id.is_none_or(|id| path.file_stem().and_then(|s| s.to_str()) == Some(id))
             && let Ok(meta) = entry.metadata()
             && let Ok(mtime) = meta.modified()
         {
@@ -1226,18 +1253,17 @@ fn read_claude_desktop_index() -> HashMap<String, ClaudeDesktopMeta> {
     map
 }
 
-fn collect_claude_files(limit: usize) -> Vec<(PathBuf, SystemTime)> {
+fn collect_claude_files(id: Option<&str>) -> Vec<(PathBuf, SystemTime)> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
     let root = home.join(".claude/projects");
     let mut files = Vec::new();
-    collect_jsonl_recursive(&root, 2, &mut files);
+    collect_jsonl_recursive(&root, 2, id, &mut files);
     for root in crate::profiles::project_roots() {
-        collect_jsonl_recursive(&root, 2, &mut files);
+        collect_jsonl_recursive(&root, 2, id, &mut files);
     }
     files.sort_by_key(|a| std::cmp::Reverse(a.1));
-    files.truncate(limit);
     files
 }
 
@@ -1394,7 +1420,7 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
 // 3. Antigravity (~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl)
 // ============================================================
 
-fn collect_antigravity_files(limit: usize) -> Vec<(String, PathBuf, SystemTime)> {
+fn collect_antigravity_files() -> Vec<(String, PathBuf, SystemTime)> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
@@ -1419,7 +1445,6 @@ fn collect_antigravity_files(limit: usize) -> Vec<(String, PathBuf, SystemTime)>
         }
     }
     items.sort_by_key(|a| std::cmp::Reverse(a.2));
-    items.truncate(limit);
     items
 }
 
@@ -1557,31 +1582,41 @@ fn parse_antigravity_file(
 // ============================================================
 
 pub fn list_unified_sessions(limit: usize) -> Vec<SessionSummary> {
-    let per_provider = (limit / 2).max(12);
+    if limit == 0 {
+        return Vec::new();
+    }
     let mut all = Vec::new();
     // `providers.*` switches: a provider that is turned off is not scanned at all.
     let settings = crate::settings::current();
 
     if settings.provider_enabled(ProviderKind::Codex) {
-        for (path, mtime) in collect_codex_files(per_provider) {
-            if let Some(detail) = parse_codex_file(&path, mtime, false) {
-                all.push(detail.summary);
-            }
-        }
+        all.extend(
+            collect_codex_files(None)
+                .filter_map(|(path, mtime)| {
+                    parse_codex_file(&path, mtime, false).map(|d| d.summary)
+                })
+                .take(limit),
+        );
     }
     if settings.provider_enabled(ProviderKind::Claude) {
-        for (path, mtime) in collect_claude_files(per_provider) {
-            if let Some(detail) = parse_claude_file(&path, mtime, false) {
-                all.push(detail.summary);
-            }
-        }
+        all.extend(
+            collect_claude_files(None)
+                .into_iter()
+                .filter_map(|(path, mtime)| {
+                    parse_claude_file(&path, mtime, false).map(|d| d.summary)
+                })
+                .take(limit),
+        );
     }
     if settings.provider_enabled(ProviderKind::Antigravity) {
-        for (id, path, mtime) in collect_antigravity_files(per_provider) {
-            if let Some(detail) = parse_antigravity_file(&id, &path, mtime, false) {
-                all.push(detail.summary);
-            }
-        }
+        all.extend(
+            collect_antigravity_files()
+                .into_iter()
+                .filter_map(|(id, path, mtime)| {
+                    parse_antigravity_file(&id, &path, mtime, false).map(|d| d.summary)
+                })
+                .take(limit),
+        );
     }
 
     all.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
@@ -1590,25 +1625,20 @@ pub fn list_unified_sessions(limit: usize) -> Vec<SessionSummary> {
 }
 
 pub fn get_session_detail(provider: ProviderKind, id: &str) -> Option<SessionDetail> {
-    if id.contains('/') || id.contains('\\') || id.contains("..") {
+    if Path::new(id).file_name().and_then(|s| s.to_str()) != Some(id)
+        || id.contains('\\')
+        || id.contains("..")
+    {
         return None;
     }
     match provider {
         ProviderKind::Codex => {
-            for (path, mtime) in collect_codex_files(80) {
-                if codex_session_id_from_path(&path) == id {
-                    return parse_codex_file(&path, mtime, true);
-                }
-            }
-            None
+            let (path, mtime) = collect_codex_files(Some(id)).next()?;
+            parse_codex_file(&path, mtime, true)
         }
         ProviderKind::Claude => {
-            for (path, mtime) in collect_claude_files(80) {
-                if path.file_stem().and_then(|s| s.to_str()) == Some(id) {
-                    return parse_claude_file(&path, mtime, true);
-                }
-            }
-            None
+            let (path, mtime) = collect_claude_files(Some(id)).into_iter().next()?;
+            parse_claude_file(&path, mtime, true)
         }
         ProviderKind::Antigravity => {
             let home = dirs::home_dir()?;
@@ -2348,30 +2378,100 @@ async fn monitor_new_codex(mut child: tokio::process::Child, dir: PathBuf) -> Re
     Err(error)
 }
 
+/// The legacy session list exposes a rollout filename while Codex resumes the
+/// thread named in its metadata. A board/owned session already uses its thread id.
+fn recorded_session_id(provider: ProviderKind, id: &str) -> Result<String, String> {
+    if provider == ProviderKind::Codex
+        && let Some((path, _)) = collect_codex_files(Some(id)).next()
+    {
+        return rollout_resume_id(&path, id);
+    }
+    Ok(id.to_owned())
+}
+
+fn rollout_resume_id(path: &Path, id: &str) -> Result<String, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if !line.contains("session_meta") {
+            continue;
+        }
+        if let Ok(record) = serde_json::from_str::<Value>(&line)
+            && record["type"] == "session_meta"
+        {
+            let payload = &record["payload"];
+            if let Some(thread) = payload
+                .get("id")
+                .or_else(|| payload.get("session_id"))
+                .and_then(Value::as_str)
+            {
+                return is_session_id(thread)
+                    .then(|| thread.to_owned())
+                    .ok_or_else(|| "Invalid session id".into());
+            }
+        }
+    }
+    Ok(id.to_owned())
+}
+
+fn verified_resume(recorded: String, requested: Option<&str>) -> Result<String, String> {
+    if let Some(requested) = requested.map(str::trim).filter(|r| !r.is_empty()) {
+        if !is_session_id(requested) {
+            return Err("Invalid session id".into());
+        }
+        if requested != recorded {
+            return Err("Resume id does not match the session".into());
+        }
+    }
+    Ok(recorded)
+}
+
 /// Send a follow-up prompt into the exact session. Claude, Antigravity and Codex go to
 /// the process SeeAgents holds for them (`owned`); a Codex thread another program is
 /// writing (Codex Desktop) gets it through `codex queue`. Without an app-server Codex
 /// uses `codex exec resume`; without the CLI it falls back to native GUI app
 /// activation + safe copy.
 pub async fn send_prompt_to_session(
-    req: SendSessionPromptReq,
+    mut req: SendSessionPromptReq,
 ) -> Result<SendSessionPromptResp, String> {
-    let lock = crate::checkpoint::session_lock(req.provider, &req.session_id);
+    if !is_session_id(&req.session_id) {
+        return Err("Invalid session id".into());
+    }
+    let (provider, id) = (req.provider, req.session_id.clone());
+    let recorded = tokio::task::spawn_blocking(move || recorded_session_id(provider, &id))
+        .await
+        .map_err(|e| e.to_string())??;
+    let recorded = verified_resume(recorded, req.resume_id.as_deref())?;
+    let lock = crate::checkpoint::session_lock(req.provider, &recorded);
+    req.resume_id = Some(recorded.clone());
     let _held = lock.lock().await;
-    send_prompt_with_checkpoint(req).await
+    let legacy = std::mem::replace(&mut req.session_id, recorded);
+    send_verified(req, Some(&legacy)).await
 }
 
 pub(crate) async fn send_prompt_with_checkpoint(
     req: SendSessionPromptReq,
 ) -> Result<SendSessionPromptResp, String> {
+    // Rewind already holds the checkpoint lock and supplies its canonical id.
+    send_verified(req, None).await
+}
+
+async fn send_verified(
+    req: SendSessionPromptReq,
+    legacy: Option<&str>,
+) -> Result<SendSessionPromptResp, String> {
     let checkpoint = crate::checkpoint::before_send(&req).await;
     let (provider, session) = (req.provider, req.session_id.clone());
-    let resp = send_prompt_inner(req).await;
+    let picks = session_picks(provider, &session, legacy.unwrap_or(&session));
+    let resp = send_prompt_inner(req, picks).await;
     crate::checkpoint::after_send(checkpoint, provider, &session, &resp).await;
     resp
 }
 
-async fn send_prompt_inner(req: SendSessionPromptReq) -> Result<SendSessionPromptResp, String> {
+async fn send_prompt_inner(
+    req: SendSessionPromptReq,
+    picks: perm::Picks,
+) -> Result<SendSessionPromptResp, String> {
     let prompt = req.prompt.trim().to_owned();
     if prompt.is_empty() {
         return Err("Prompt is empty".into());
@@ -2386,7 +2486,9 @@ async fn send_prompt_inner(req: SendSessionPromptReq) -> Result<SendSessionPromp
     {
         return Err("Invalid session id".into());
     }
-    if req.resume_at.is_some() && (!req.fork || req.provider == ProviderKind::Antigravity) {
+    if (req.resume_at.is_some() && !req.fork)
+        || (req.fork && req.provider == ProviderKind::Antigravity)
+    {
         return Err("conversation_unsupported".into());
     }
     if !req.auto_send {
@@ -2402,7 +2504,6 @@ async fn send_prompt_inner(req: SendSessionPromptReq) -> Result<SendSessionPromp
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&req.session_id);
-    let picks = session_picks(req.provider, &req.session_id, resume_id);
     if let Some(bin) = find_cli_binary(cli_name(req.provider)) {
         let cwd = resume_directory(req.provider, resume_id, req.cwd.as_deref()).await?;
         let cwd = cwd.as_deref();
@@ -2461,7 +2562,10 @@ async fn send_prompt_inner(req: SendSessionPromptReq) -> Result<SendSessionPromp
                 .await
                 .unwrap_or_default();
                 for dir in &extra {
-                    args.push(format!("--add-dir={}", dir.display()));
+                    args.push(format!(
+                        "--add-dir={}",
+                        workdirs::without_verbatim_prefix(dir.clone()).display()
+                    ));
                 }
             }
             if let Some(at) = req.resume_at.as_deref().filter(|_| req.fork) {
@@ -2528,7 +2632,7 @@ async fn send_prompt_inner(req: SendSessionPromptReq) -> Result<SendSessionPromp
             req.effort.as_deref(),
             req.fast.as_deref(),
         );
-        args.extend(perm::cli_args(req.provider, &picks));
+        args.extend(perm::codex_args(&picks, true));
         return legacy_codex_resume(&bin, cwd, resume_id, &prompt, args).await;
     }
     if req.fork {
@@ -3564,6 +3668,44 @@ mod session_id_tests {
         assert!(is_session_id("6b4efa94-3e00-4cc3-b36a-b8adcef41c4d"));
         for bad in ["", "--version", "-x", "a b", "a/b", "x;rm", "--settings={}"] {
             assert!(!is_session_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn old_rollout_is_found_by_filename_and_only_resumes_its_recorded_thread() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old-rollout.jsonl");
+        fs::write(
+            &path,
+            r#"{"type":"session_meta","payload":{"id":"thread-a"}}"#,
+        )
+        .unwrap();
+        for i in 0..81 {
+            fs::write(dir.join(format!("recent-{i}.jsonl")), "").unwrap();
+        }
+        let mut files = Vec::new();
+        collect_jsonl_recursive(&dir, 4, Some("old-rollout"), &mut files);
+        assert_eq!(files.len(), 1);
+        let id = rollout_resume_id(&files[0].0, "old-rollout").unwrap();
+        assert!(verified_resume(id.clone(), Some("thread-b")).is_err());
+        assert_eq!(verified_resume(id.clone(), None).unwrap(), "thread-a");
+        assert_eq!(verified_resume(id, Some("thread-a")).unwrap(), "thread-a");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn antigravity_fork_is_refused_before_routing() {
+        for route in ["live", "owned"] {
+            let req = serde_json::from_value(serde_json::json!({"provider":"antigravity",
+                "session_id":"a", "prompt":"hi", "fork":true, "route":route}))
+            .unwrap();
+            assert_eq!(
+                send_prompt_inner(req, perm::Picks::new())
+                    .await
+                    .unwrap_err(),
+                "conversation_unsupported"
+            );
         }
     }
 

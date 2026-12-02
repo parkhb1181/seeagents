@@ -992,5 +992,31 @@
     "force": "Force remove",
     "pruned": "Pruned {n} registrations",
     "removed": "Removed {n} worktree(s)"
+  },
+  "profile": {
+    "title": "CLI account profile",
+    "explain": "Set up this account with a separate CLI home. Sign in yourself; the default login stays unchanged.",
+    "create": "Set up profile",
+    "loginHint": "Run this command in your terminal and sign in to this account.",
+    "mismatch": "Signed in as {email}. Sign in again with the correct account.",
+    "copy": "Copy command",
+    "check": "Check sign-in",
+    "readyHint": "New sessions can use {name}.",
+    "manage": "Manage sign-in",
+    "account": "Account",
+    "topPick": "Recommended",
+    "defaultLogin": "Default CLI login",
+    "unsupported": "Separate profiles are not supported for this provider yet.",
+    "emailRequired": "An account email is required to verify the CLI login.",
+    "continue": "Continue on another account",
+    "noReady": "No other recommended account has a ready profile and available quota.",
+    "auto": "Automatically continue on another account",
+    "autoDesc": "When a managed Claude session hits a usage limit, start a new session on the next ready Claude account with a redacted conversation summary.",
+    "state": {
+      "none": "Not set up",
+      "needs_login": "Sign-in needed",
+      "ready": "Ready",
+      "mismatch": "Wrong account"
+    }
   }
 }

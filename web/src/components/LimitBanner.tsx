@@ -4,7 +4,7 @@ import { api } from '../api';
 import { useT } from '../i18n';
 import { dateFormat } from '../lib/format';
 import { scheduleError } from '../lib/schedule';
-import type { BoardSession } from '../types';
+import type { BoardSession, PaneRef } from '../types';
 
 /** The prompt that picks the work up again (agents read English best). */
 const CONTINUE = 'Continue where you left off before the usage limit stopped you.';
@@ -13,8 +13,9 @@ const CONTINUE = 'Continue where you left off before the usage limit stopped you
  * A session stopped on a usage limit: continue it by itself when the limit resets (a
  * one-time schedule that resumes this session), or look for another account.
  */
-export function LimitBanner({ session }: { session: BoardSession }) {
+export function LimitBanner({ session, onSwitch }: { session: BoardSession; onSwitch: (ref: PaneRef) => void }) {
   const { t, lang } = useT();
+  const [continuing, setContinuing] = useState(false);
   const [done, setDone] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const reset = session.limit?.reset_at ? new Date(session.limit.reset_at) : null;
@@ -37,6 +38,19 @@ export function LimitBanner({ session }: { session: BoardSession }) {
         (e: unknown) => setError(scheduleError(t, e)),
       );
   };
+  const continueNow = async () => {
+    setContinuing(true);
+    setError(null);
+    try {
+      const r = await api.handoffSession({ provider: session.provider, session_id: session.id });
+      if (r.session_id) onSwitch({ provider: session.provider, id: r.session_id });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setError(msg.includes('no_ready_account') ? t('profile.noReady') : msg);
+    } finally {
+      setContinuing(false);
+    }
+  };
   return (
     <div className="limit-banner" role="status">
       <Clock size={14} aria-hidden="true" />
@@ -51,6 +65,7 @@ export function LimitBanner({ session }: { session: BoardSession }) {
           {t('limit.continueLater')}
         </button>
       )}
+      {session.provider === 'claude' && <button type="button" className="btn btn-small" disabled={continuing} onClick={continueNow}>{t('profile.continue')}</button>}
       <a className="link-btn small" href="#/accounts">
         {t('limit.otherAccount')}
       </a>

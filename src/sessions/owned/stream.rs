@@ -1008,6 +1008,28 @@ async fn spawn(
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(false);
     let token = super::own(&mut cmd);
+    // A session started on an account profile keeps running on it (`profiles`).
+    if cli == Cli::Claude {
+        if let (Some(parent), Some(child)) = (resume, fork_to) {
+            crate::profiles::inherit(provider, parent, child)?;
+        }
+        if let Some((var, dir)) =
+            crate::profiles::launch_env(provider, fork_to.map(String::as_str).or(resume))?
+        {
+            // The selected profile uses the provider's own login, not an inherited
+            // gateway or cloud-provider override.
+            for key in [
+                "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_CUSTOM_HEADERS",
+                "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_VERTEX",
+                "CLAUDE_CODE_USE_FOUNDRY",
+            ] {
+                cmd.env_remove(key);
+            }
+            cmd.env(var, dir);
+        }
+    }
     match cli {
         Cli::Claude => {
             // Claude says itself when a turn runs and when it is idle again.

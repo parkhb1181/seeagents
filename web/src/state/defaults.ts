@@ -28,6 +28,7 @@ export const DEFAULT_SETTINGS: Settings = {
     autoCompact: true,
     compactIdleMinutes: 54,
     compactMinTokens: 200000,
+    autoContinueOtherAccount: false,
   },
   layout: { view: 'split', panes: [], focus: 0, sidebarOpen: true },
   notifications: {

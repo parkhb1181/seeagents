@@ -32,7 +32,7 @@ Enforced for every request, pages and static files included (`src/security.rs`):
 
 `GET /api/health` is public. `GET /api/oauth/google/callback` uses OAuth state.
 `POST /api/auth/exchange` takes a browser ticket. `GET /api/terminal/ws` takes a
-separate terminal ticket issued for a session. Both ticket types are single use.
+separate terminal ticket issued for a session or folder terminal. Both ticket types are single use.
 
 | Browser sign-in route | Request | Response |
 | --- | --- | --- |
@@ -153,7 +153,7 @@ Body: a partial `Settings` object. Returns the full object after the change.
 |---|---|---|
 | `language` | `system` `ko` `en` `ja` `zh-CN` | default `lang` of advisor text |
 | `theme`, `defaultView`, `trayIcon`, `clock`, `privacy.mask`, `sessions.restoreLayout`, `updates.channel` | see defaults | stored for the UI / shell |
-| `layout.view`, `panes`, `focus`, `sidebarOpen` | `split` or `single`, up to 4 `{provider,id}` panes, a zero-based index (0 if empty), boolean | saved pane layout |
+| `layout.view`, `panes`, `focus`, `sidebarOpen` | `split` or `single`, up to 4 session `{provider,id}` or terminal `{provider:"terminal",id,cwd}` panes, a zero-based index (0 if empty), boolean | saved pane layout |
 | `layout.rows`, `sizes`, `heights` | arrays of positive integers, omitted when empty | `rows` gives the number of panes per column and sums to the pane count (default one per column). `sizes` has one width per column and `heights` one height per pane. Weights are 1–10000 and default to equal. |
 | `launchAtLogin` | bool | under the desktop app, the app sets the OS login item (macOS and Windows); a standalone server applies it on macOS only (LaunchAgent) |
 | `providers.*` | bool | filters board providers and accepted discovery results. Discovery probes providers before filtering. Bulk refresh skips disabled providers and accounts. Refresh by account ID calls the provider directly. |
@@ -422,12 +422,15 @@ These routes resolve the working directory from the session on the board.
 | `POST /api/sessions/{provider}/{id}/git/commit` | `{ message }` | Stages all changes under the session folder and commits the index, running repository hooks. Returns `{ commit }` with the short hash. |
 | `POST /api/sessions/{provider}/{id}/git/push` | — | Pushes the current HEAD to origin and sets the upstream. Returns `{ ok: true }`. |
 | `POST /api/sessions/{provider}/{id}/git/pr` | `{ title, body? }` | Creates a GitHub pull request with `gh` and returns `{ url }`. |
-| `POST /api/sessions/{provider}/{id}/terminal` | — | Issues a single-use `{ ticket }`, valid for 30 seconds. A missing session folder returns `404 not_found`. |
-| `GET /api/terminal/ws` | WebSocket upgrade with the issued ticket in the `ticket` query parameter | Starts an interactive shell in that folder. The upgrade authenticates with its ticket. An expired or used ticket yields `401 bad_ticket`. |
+| `POST /api/sessions/{provider}/{id}/terminal` | — | Issues a single-use `{ ticket, term }`, valid for 30 seconds. A missing session folder returns `404 not_found`. |
+| `POST /api/terminal/ticket` | `{id,cwd}` | Issues `{ticket,term}` for a standalone terminal. ID must start with `term-`; cwd must be an existing absolute directory. |
+| `DELETE /api/terminal/{id}` | — | Ends the shell and cancels pending tickets for its terminal ID; returns `{closed}`. |
+| `GET /api/terminal/ws` | WebSocket upgrade with the issued ticket in the `ticket` query parameter | Starts or reattaches to the shell with that terminal ID; replays up to 256 KiB of recent output. The upgrade authenticates with its ticket. An expired or used ticket yields `401 bad_ticket`. |
 
 On the terminal socket, send text frames such as `{"t":"in","d":"pwd\r"}` for input or
 `{"t":"resize","cols":100,"rows":30}` to resize the terminal. Shell output arrives as
-binary frames.
+binary frames. Disconnecting the socket leaves the shell alive; closing the tab, ending
+the shell, or shutting down the server ends it. Terminal routes are desktop/local only.
 
 ## Accounts and quota advisor
 

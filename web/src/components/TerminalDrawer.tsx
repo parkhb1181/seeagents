@@ -1,0 +1,113 @@
+import { Suspense, lazy, useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { ChevronDown, X } from 'lucide-react';
+import { api } from '../api';
+import { useT } from '../i18n';
+import { sessionTermId } from '../lib/terminals';
+import type { PaneRef } from '../types';
+import { Skeleton } from './ui';
+import './tabs.css';
+
+const TerminalPanel = lazy(() => import('./TerminalPanel').then((m) => ({ default: m.TerminalPanel })));
+
+const HEIGHT_KEY = 'seeagents.terminalDrawerHeight';
+const MIN_HEIGHT = 120;
+
+function savedHeight(): number {
+  try {
+    const n = Number(localStorage.getItem(HEIGHT_KEY));
+    return Number.isFinite(n) && n >= MIN_HEIGHT ? n : 260;
+  } catch {
+    return 260;
+  }
+}
+
+/**
+ * The session folder's terminal, folded out under the conversation (which stays
+ * visible). Folding it away keeps the shell running; the × ends it.
+ */
+export function TerminalDrawer({ pane, onCollapse }: { pane: PaneRef; onCollapse: () => void }) {
+  const { t } = useT();
+  const [height, setHeight] = useState(savedHeight);
+  const termId = useRef<string | null>(null);
+  const box = useRef<HTMLDivElement>(null);
+  const connect = useCallback(
+    () =>
+      api.terminalTicket(pane.provider, pane.id).then((r) => {
+        if (r.term) termId.current = r.term;
+        return r;
+      }),
+    [pane.provider, pane.id],
+  );
+  useEffect(() => {
+    try {
+      localStorage.setItem(HEIGHT_KEY, String(Math.round(height)));
+    } catch {
+      /* per-browser convenience only */
+    }
+  }, [height]);
+
+  const end = () => {
+    api.closeTerminal(termId.current ?? sessionTermId(pane.provider, pane.id)).catch(() => undefined);
+    onCollapse();
+  };
+
+  // Drag the top edge to change the height (the pane keeps at least ~160px for the conversation).
+  const onGrip = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const el = box.current;
+    const paneEl = el?.closest('.pane') as HTMLElement | null;
+    if (!el || !paneEl) return;
+    e.preventDefault();
+    const startY = e.clientY;
+    const start = el.getBoundingClientRect().height;
+    const max = Math.max(MIN_HEIGHT, paneEl.getBoundingClientRect().height - 160);
+    const target = e.currentTarget;
+    target.setPointerCapture(e.pointerId);
+    const move = (ev: PointerEvent) => setHeight(Math.min(max, Math.max(MIN_HEIGHT, start + startY - ev.clientY)));
+    const up = () => {
+      target.removeEventListener('pointermove', move);
+      target.removeEventListener('pointerup', up);
+      target.removeEventListener('pointercancel', up);
+    };
+    target.addEventListener('pointermove', move);
+    target.addEventListener('pointerup', up);
+    target.addEventListener('pointercancel', up);
+  };
+  const onGripKey = (e: ReactKeyboardEvent) => {
+    if (e.key === 'ArrowUp') setHeight((h) => h + 24);
+    else if (e.key === 'ArrowDown') setHeight((h) => Math.max(MIN_HEIGHT, h - 24));
+    else return;
+    e.preventDefault();
+  };
+
+  return (
+    <div ref={box} className="terminal-drawer" style={{ height }}>
+      <div
+        className="terminal-grip"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label={t('terminal.resize')}
+        tabIndex={0}
+        onPointerDown={onGrip}
+        onKeyDown={onGripKey}
+      />
+      <Suspense fallback={<Skeleton lines={2} />}>
+        <TerminalPanel
+          connect={connect}
+          connKey={`${pane.provider}:${pane.id}`}
+          resume={pane}
+          actions={
+            <>
+              <button type="button" className="icon-btn" aria-label={t('terminal.collapse')} title={t('terminal.collapse')} onClick={onCollapse}>
+                <ChevronDown size={16} aria-hidden="true" />
+              </button>
+              <button type="button" className="icon-btn" aria-label={t('terminal.end')} title={t('terminal.end')} onClick={end}>
+                <X size={16} aria-hidden="true" />
+              </button>
+            </>
+          }
+        />
+      </Suspense>
+    </div>
+  );
+}

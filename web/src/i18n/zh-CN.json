@@ -674,11 +674,32 @@
   },
   "terminal": {
     "title": "在此文件夹打开终端",
-    "open": "会话文件夹中的 shell",
+    "open": "Shell 已连接",
     "connecting": "正在打开…",
     "closed": "终端已关闭。",
     "resume": "在这里继续此会话",
-    "reopen": "重新打开"
+    "reopen": "重新打开",
+    "resize": "调整终端大小",
+    "collapse": "折叠终端",
+    "end": "结束终端"
+  },
+  "tabs": {
+    "label": "打开的标签页",
+    "add": "添加标签页",
+    "close": "关闭 {title}",
+    "newSession": "新建 {agent} 会话",
+    "terminal": "终端",
+    "openSession": "打开现有会话",
+    "full": "已打开 {n} 个面板。请关闭一个标签页后再添加。",
+    "pickFolder": "选择文件夹",
+    "noFolders": "没有最近的文件夹",
+    "browse": "浏览…",
+    "pickFailed": "无法选择文件夹。",
+    "back": "返回",
+    "searchSessions": "搜索会话",
+    "noMatch": "没有匹配的会话",
+    "closeTerminal": "关闭 {name} 的终端",
+    "phoneNoTerminal": "远程模式下无法使用终端。"
   },
   "git": {
     "passed": "{n} 项通过",

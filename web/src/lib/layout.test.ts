@@ -308,3 +308,27 @@ describe('stacking panes (top/bottom)', () => {
     expect(bad.rows).toBeUndefined();
   });
 });
+
+describe('terminal tabs', () => {
+  const term = { provider: 'terminal' as const, id: 'term-abc', cwd: '/project' };
+  it('keeps a terminal folder and identity when restoring, focusing, moving and closing', () => {
+    const saved = normalizeLayout({ ...EMPTY_LAYOUT, panes: [ref('a'), term, ref('b')], focus: 1, rows: [2, 1], sizes: [6000, 4000] });
+    expect(saved.panes[1]).toEqual(term);
+    const moved = run(saved, { type: 'move', from: 1, to: 2 });
+    expect(moved.panes).toEqual([ref('a'), ref('b'), term]);
+    expect(moved.focus).toBe(2);
+    expect(moved.rows).toEqual(saved.rows);
+    expect(moved.sizes).toEqual(saved.sizes);
+    expect(run(moved, { type: 'focus', index: 0 }).panes).toEqual(moved.panes);
+    expect(run(moved, { type: 'close', index: 2 }).panes).toEqual([ref('a'), ref('b')]);
+  });
+  it('does not silently close a terminal when opening a conversation', () => {
+    const before = normalizeLayout({ panes: [term], focus: 0 });
+    expect(run(before, { type: 'open', ref: ref('new') }).panes).toEqual([term, ref('new')]);
+    expect(run(before, { type: 'replace', index: 0, ref: ref('new') })).toBe(before);
+  });
+  it('rejects a terminal without a folder and deduplicates restored tabs', () => {
+    const bad = { ...term, cwd: '' };
+    expect(normalizeLayout({ panes: [bad, term, term] }).panes).toEqual([term]);
+  });
+});

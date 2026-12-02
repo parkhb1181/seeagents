@@ -163,6 +163,9 @@ impl Default for SessionSettings {
 pub struct PaneRef {
     pub provider: String,
     pub id: String,
+    /// The folder of a terminal tab (`provider` = `terminal`); absent for sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -527,11 +530,29 @@ impl Settings {
             one_of(
                 &format!("layout.panes[{i}].provider"),
                 &pane.provider,
-                &["claude", "codex", "antigravity"],
+                &["claude", "codex", "antigravity", "terminal"],
             )?;
+            let cwd_ok = match (&pane.cwd, pane.provider == "terminal") {
+                (Some(c), true) => {
+                    std::path::Path::new(c).is_absolute()
+                        && c.len() <= 4096
+                        && !c.chars().any(char::is_control)
+                }
+                (None, false) => true,
+                _ => false,
+            };
+            if !cwd_ok {
+                return Err(FieldError::new(
+                    format!("layout.panes[{i}].cwd"),
+                    "invalid_cwd",
+                    "a terminal pane needs its folder; a session pane has none",
+                ));
+            }
             let id_ok = !pane.id.is_empty()
                 && pane.id.chars().count() <= 200
-                && !pane.id.chars().any(char::is_control);
+                && !pane.id.chars().any(char::is_control)
+                && (pane.provider != "terminal"
+                    || (pane.id.starts_with("term-") && crate::terminal::valid_id(&pane.id)));
             if !id_ok {
                 return Err(FieldError::new(
                     format!("layout.panes[{i}].id"),
@@ -970,6 +991,29 @@ mod tests {
         );
         let err = apply_patch(&ok, &json!({ "layout": { "rows": [3] } })).unwrap_err();
         assert_eq!(err.field, "layout.rows");
+    }
+
+    #[test]
+    fn terminal_tabs_keep_their_folder() {
+        let base = Settings::default();
+        let cwd = std::env::temp_dir();
+        let ok = apply_patch(
+            &base,
+            &json!({ "layout": { "panes": [ { "provider": "terminal", "id": "term-1", "cwd": cwd }, { "provider": "claude", "id": "a" } ] } }),
+        )
+        .unwrap();
+        assert_eq!(ok.layout.panes[0].cwd.as_deref(), cwd.to_str());
+        assert_eq!(ok.layout.panes[1].cwd, None);
+        let saved = serde_json::to_value(&ok.layout.panes[1]).unwrap();
+        assert!(saved.get("cwd").is_none(), "sessions are saved as before");
+        for bad in [
+            json!([ { "provider": "terminal", "id": "term-1" } ]),
+            json!([ { "provider": "claude", "id": "a", "cwd": "/tmp" } ]),
+            json!([ { "provider": "terminal", "id": "term-1", "cwd": "" } ]),
+        ] {
+            let err = apply_patch(&base, &json!({ "layout": { "panes": bad } })).unwrap_err();
+            assert_eq!(err.field, "layout.panes[0].cwd");
+        }
     }
 
     #[test]

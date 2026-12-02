@@ -407,26 +407,14 @@ fn scan_agy(path: &Path, modified: SystemTime, acc: &mut HashMap<Key, [u64; 4]>)
 fn agy_files(
     roots: &Roots,
     since: chrono::NaiveDate,
-) -> Vec<(Src, std::path::PathBuf, SystemTime)> {
-    let mut out = Vec::new();
-    for root in &roots.antigravity {
-        let Ok(entries) = std::fs::read_dir(root.join("brain")) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let path = crate::board::antigravity::transcript_path(root, &id);
-            let Some(modified) = std::fs::metadata(&path).and_then(|m| m.modified()).ok() else {
-                continue;
-            };
-            if DateTime::<Local>::from(modified).date_naive() >= since {
-                out.push((Src::Antigravity, path, modified));
-            }
-        }
-    }
-    out
+) -> Vec<(std::path::PathBuf, SystemTime, String)> {
+    let start = since.and_hms_opt(0, 0, 0).unwrap();
+    // Allow for a local midnight transition (the date check below is authoritative).
+    let cutoff = chrono::TimeZone::from_local_datetime(&Local, &start)
+        .earliest()
+        .map(SystemTime::from)
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    crate::board::antigravity::transcripts_since(roots, cutoff)
 }
 
 type FileUsage = Vec<(Key, [u64; 4])>;
@@ -477,9 +465,19 @@ fn report_priced(
         .into_iter()
         .take_while(|(_, _, modified)| DateTime::<Local>::from(*modified).date_naive() >= first_day)
         .map(|(kind, path, modified)| (Src::Log(kind), path, modified));
-    for (kind, path, modified) in logs.chain(agy_files(roots, first_day)) {
+    for (kind, path, modified) in logs {
         for (key, t) in scan_cached(kind, &path, modified) {
             if key.0 >= first_day_label && key.0 <= last_day_label {
+                add(&mut acc, key, t);
+            }
+        }
+    }
+    for (path, modified, cwd) in agy_files(roots, first_day) {
+        for (mut key, t) in scan_cached(Src::Antigravity, &path, modified) {
+            if key.0 >= first_day_label && key.0 <= last_day_label {
+                if !cwd.is_empty() {
+                    key.3 = cwd.clone();
+                }
                 add(&mut acc, key, t);
             }
         }
@@ -690,6 +688,24 @@ mod tests {
             6
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn counts_duplicate_antigravity_transcript_once() {
+        let dir =
+            std::env::temp_dir().join(format!("seeagents-usage-agy-{}", uuid::Uuid::new_v4()));
+        let roots = Roots {
+            antigravity: vec![dir.join("app"), dir.join("cli")],
+            ..Roots::default()
+        };
+        for root in &roots.antigravity {
+            let path = crate::board::antigravity::transcript_path(root, "a123");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, serde_json::json!({"type":"PLANNER_RESPONSE","input_tokens":100,"output_tokens":10,"created_at":Utc::now().to_rfc3339()}).to_string()).unwrap();
+        }
+        let rows = report_from(&roots, 1);
+        assert_eq!(rows.iter().map(|r| r.input).sum::<u64>(), 100);
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, Copy, X } from 'lucide-react';
 import { copyText } from '../lib/actions';
 import { useT } from '../i18n';
@@ -356,7 +357,7 @@ export function Dialog({
           'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled])',
         ) ?? [],
       );
-    (focusable()[1] ?? focusable()[0] ?? node)?.focus();
+    (focusable()[1] ?? focusable()[0] ?? node)?.focus({ preventScroll: true });
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.stopPropagation();
@@ -378,11 +379,11 @@ export function Dialog({
     document.addEventListener('keydown', onKey, true);
     return () => {
       document.removeEventListener('keydown', onKey, true);
-      previous?.focus?.();
+      previous?.focus?.({ preventScroll: true });
     };
   }, []);
 
-  return (
+  const dialog = (
     <div className="dialog-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div ref={ref} role="dialog" aria-modal="true" aria-labelledby={id} tabIndex={-1} className={`dialog${wide ? ' dialog-wide' : ''}`}>
         <header className="dialog-head">
@@ -395,6 +396,7 @@ export function Dialog({
       </div>
     </div>
   );
+  return typeof document === 'undefined' ? dialog : createPortal(dialog, document.body);
 }
 
 export function Skeleton({ lines = 3 }: { lines?: number }) {

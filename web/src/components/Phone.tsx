@@ -4,7 +4,7 @@ import { useT } from '../i18n';
 import { APK_URL, enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerHosts, readHosts, switchHost, hostLabel, phoneStorageKey } from '../lib/phone';
 import { useBoard } from '../state/app';
 import { answersComplete, buildAnswers, type Picks, type Typed } from '../lib/approvals';
-import type { Approval, ApprovalQuestion, Notice, PaneRef } from '../types';
+import type { Approval, ApprovalQuestion, Notice, NoticesPage, PaneRef } from '../types';
 import { ChevronDown } from 'lucide-react';
 import { Mark, StateCard, StatusDot } from './ui';
 import { dateFormat } from '../lib/format';
@@ -250,9 +250,9 @@ function PhoneBridge() {
  * Permission requests waiting for an answer, with Allow / Deny (desktop and phone).
  * `skip`: asks a pane already shows (owned sessions open on the desktop).
  */
-export function ApprovalsBar({ skip }: { skip?: (a: Approval) => boolean } = {}) {
+export function ApprovalsBar({ skip, initial }: { skip?: (a: Approval) => boolean; initial?: Approval[] } = {}) {
   const { t } = useT();
-  const [list, setList] = useState<Approval[]>([]);
+  const [list, setList] = useState<Approval[]>(initial ?? []);
   const busy = useRef(new Set<string>());
   const answered = useRef(new Set<string>());
   const [blocked, setBlocked] = useState<Set<string>>(() => new Set());
@@ -260,7 +260,7 @@ export function ApprovalsBar({ skip }: { skip?: (a: Approval) => boolean } = {})
   useEffect(() => {
     let live = true;
     const load = () => api.getApprovals().then((a) => live && setList(a.filter(item => !answered.current.has(item.id))), () => {});
-    load();
+    if (initial === undefined) load();
     const timer = setInterval(load, isPhoneOrigin() ? 15_000 : 3000);
     window.addEventListener(CHANGED, load);
     return () => {
@@ -430,11 +430,18 @@ export async function unreadNotices(seen: number, load = api.getNotices) {
   return page.last < seen ? { reset: true, page: await load(0) } : { reset: false, page };
 }
 
+/** Fetch the initial notice section alongside the board before its first paint. */
+export async function initialPhoneNotices(): Promise<NoticesPage> {
+  const seen = Number(localStorage.getItem(seenKey()) ?? '0') || 0;
+  // NoticesBar still owns the persisted seen cursor and refreshes on mount.
+  return (await unreadNotices(seen)).page;
+}
+
 /** Missed notifications on the phone: what happened since the user last looked. */
-export function NoticesBar({ onOpen }: { onOpen: (ref: PaneRef) => void }) {
+export function NoticesBar({ onOpen, initial }: { onOpen: (ref: PaneRef) => void; initial?: NoticesPage }) {
   const { t, lang } = useT();
-  const [list, setList] = useState<Notice[]>([]);
-  const [last, setLast] = useState(0);
+  const [list, setList] = useState<Notice[]>(() => initial?.notices.slice(-10).reverse() ?? []);
+  const [last, setLast] = useState(initial?.last ?? 0);
   const [open, setOpen] = useState(false);
   const requestId = useRef(0);
   useEffect(() => {

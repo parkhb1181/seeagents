@@ -1010,16 +1010,13 @@
   background: var(--surface);
   box-shadow: inset 0 4px 0 transparent;
 }
-/* A conversation fades in from the side instead of popping up at once.
-   Opacity and transform only, so it stays on the compositor. */
+/* A conversation fades in without translating outside its split slot. */
 @keyframes pane-in {
   from {
     opacity: 0;
-    transform: translateX(16px);
   }
   to {
     opacity: 1;
-    transform: none;
   }
 }
 .panes .pane {
@@ -1055,7 +1052,7 @@
   pointer-events: none;
 }
 .pane.focused {
-  box-shadow: inset 0 1px 0 var(--accent);
+  box-shadow: inset 0 2px 0 var(--accent);
 }
 .pane:focus-visible {
   box-shadow: inset 0 1px 0 var(--accent), inset 0 0 0 2px var(--text);
@@ -1138,7 +1135,7 @@
   border-radius: 10px;
   background: rgba(168, 230, 58, 0.1);
   pointer-events: none;
-  transition: left 0.12s ease, right 0.12s ease;
+  transition: opacity 0.12s ease;
 }
 .drop-replace {
   left: 6px;
@@ -2081,7 +2078,7 @@ html.mask .needs-ask:hover {
 }
 .acct-win {
   display: grid;
-  grid-template-columns: 22px minmax(40px, 1fr) 50px 86px;
+  grid-template-columns: minmax(36px, max-content) minmax(24px, 1fr) 50px 86px;
   align-items: center;
   gap: 8px;
   font-size: 12px;
@@ -2290,7 +2287,7 @@ html.mask .needs-ask:hover {
     grid-column: 1 / -1;
   }
   .acct-win {
-    grid-template-columns: 22px minmax(0, 1fr) 50px 86px;
+    grid-template-columns: minmax(36px, max-content) minmax(0, 1fr) 50px 86px;
   }
   .acct-win-none {
     display: none;
@@ -2827,48 +2824,50 @@ body.is-tray {
   font-size: 13px;
 }
 
-/* Sidebar rows: the end of a row holds the pane number and the service mark; on hover
-   (or keyboard focus) the hide and ··· buttons take their place. */
+/* The status and hover actions share one reserved slot; a hover never moves the title. */
 .row-end {
-  flex: 0 0 auto;
+  flex: 0 0 52px;
   display: inline-flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
   margin-left: 2px;
+  transition: opacity 120ms ease;
 }
 .row-prov {
   display: inline-flex;
   color: var(--text-2);
   opacity: 0.55;
 }
-.row-prov .prov-mark {
-  color: inherit;
-}
-.row.current .row-prov {
-  opacity: 0.9;
-}
+.row-prov .prov-mark { color: inherit; }
+.row.current .row-prov { opacity: 0.9; }
 .row-acts {
-  flex: 0 0 auto;
-  display: none;
+  position: absolute;
+  right: 4px;
+  display: inline-flex;
   align-items: center;
-  padding-right: 2px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
 }
+.row:has(.row-split) .row-acts { right: 36px; }
 .row-acts .icon-btn {
   width: 26px;
   height: 26px;
+  flex: 0 0 26px;
   color: var(--text-2);
 }
-.row-acts .icon-btn:hover {
-  color: var(--text);
-}
+.row-acts .icon-btn:hover { color: var(--text); }
 .row:hover .row-acts,
 .row:focus-within .row-acts,
 .row-acts:has([aria-expanded='true']) {
-  display: inline-flex;
+  opacity: 1;
+  pointer-events: auto;
 }
 .row:hover .row-end,
-.row:focus-within .row-end {
-  display: none;
+.row:focus-within .row-end,
+.row:has(.row-acts [aria-expanded='true']) .row-end {
+  opacity: 0;
 }
 .row.is-hidden .row-main {
   opacity: 0.6;
@@ -3660,7 +3659,7 @@ body.is-tray {
 .drop-bottom {
   left: 6px;
   right: 6px;
-  transition: top 0.12s ease, bottom 0.12s ease;
+  transition: opacity 0.12s ease;
 }
 .drop-top {
   top: 6px;
@@ -4789,7 +4788,10 @@ body.is-tray {
   align-items: flex-start;
 }
 .mobile-qr {
-  flex: 0 0 auto;
+  flex: 0 1 302px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -4798,8 +4800,9 @@ body.is-tray {
 }
 .mobile-qr img,
 .mobile-qr-empty {
-  width: 260px;
-  height: 260px;
+  width: min(260px, 100%);
+  height: auto;
+  aspect-ratio: 1;
   border-radius: var(--r-card);
   background: #fff;
 }
@@ -4818,7 +4821,8 @@ body.is-tray {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  width: 260px;
+  width: min(260px, 100%);
+  flex-wrap: wrap;
 }
 .mobile-steps {
   flex: 1 1 320px;
@@ -4855,68 +4859,6 @@ body.is-tray {
   padding: 10px 14px;
 }
 
-/* ── Neon shimmer (dark theme): the lime lights up a little, like a lit LED strip.
-   Still only on thin lines and small marks, never on a field. ── */
-/* Compositor-only: the highlight moves with `transform` and the glow fades with
-   `opacity`, so nothing is repainted per frame (no animated background or filter). */
-@keyframes neon-sweep {
-  0% { transform: translateX(-100%); }
-  57.3%, 100% { transform: translateX(138.9%); }
-}
-@keyframes neon-glow {
-  0%, 100% { opacity: 0; }
-  50% { opacity: 1; }
-}
-/* Focused pane: a lit top line with a highlight running along it. */
-.pane.focused {
-  position: relative;
-}
-.pane.focused::before,
-.pane.focused::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: 0;
-  height: 2px;
-  z-index: 3;
-  pointer-events: none;
-}
-.pane.focused::before {
-  right: 0;
-  background: var(--accent);
-}
-/* The highlight: a band of the neon tone crossing the line (the pane clips it). */
-.pane.focused::after {
-  width: 72%;
-  background: linear-gradient(90deg, transparent 0%, var(--accent-neon) 50%, transparent 100%);
-  will-change: transform;
-  animation: neon-sweep 2.625s linear infinite;
-}
-:root[data-theme='dark'] .pane.focused::before {
-  box-shadow: 0 0 4px rgba(182, 255, 0, 0.22);
-}
-/* The logo breathes: a steady faint glow, and a stronger one fading in and out over it. */
-:root[data-theme='dark'] .sidebar-head .mark {
-  filter: drop-shadow(0 0 1px rgba(182, 255, 0, 0.3));
-}
-:root[data-theme='dark'] .sidebar-head .brand {
-  position: relative;
-}
-:root[data-theme='dark'] .sidebar-head .brand::before {
-  content: '';
-  position: absolute;
-  left: 4px;
-  top: 50%;
-  width: 22px;
-  height: 22px;
-  margin-top: -11px;
-  border-radius: 5px;
-  box-shadow: 0 0 3px rgba(182, 255, 0, 0.45);
-  pointer-events: none;
-  opacity: 0;
-  will-change: opacity;
-  animation: neon-glow 2.4s ease-in-out infinite;
-}
 /* Working dots and robots keep their steady glow (set above, painted once); the
    ripple already shows they work. */
 /* Primary action: neon text, a thin lit edge on hover. */
@@ -4932,13 +4874,6 @@ body.is-tray {
 :root[data-theme='dark'] .splitter:active {
   background: var(--accent-neon);
   box-shadow: 0 0 4px rgba(182, 255, 0, 0.25);
-}
-@media (prefers-reduced-motion: reduce) {
-  .pane.focused::after,
-  :root[data-theme='dark'] .sidebar-head .brand::before {
-    animation: none;
-    display: none;
-  }
 }
 
 /* A wide pane reads like a document: messages, the subagent dock and the message
@@ -5346,15 +5281,13 @@ body.is-tray {
   .composer-foot .model-card,
   .composer-foot .quota-card { left: 0; right: 0; width: auto; max-height: min(400px, 55vh); overflow: auto; }
   .usage-tables { grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); }
-  .pane-head { flex-wrap: wrap; }
-  .pane-title-wrap { flex: 1 1 100px; }
-  .pane-status { overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+
   .approval { flex-direction: column; align-items: stretch; }
   .approval-actions { justify-content: flex-end; }
 }
 @media (hover: none) {
-  .row .row-acts { display: inline-flex; }
-  .row .row-end { display: inline-flex; }
+  .row .row-acts { opacity: 1; pointer-events: auto; }
+  .row .row-end { opacity: 0; }
 }
 
 /* Compact composer controls: one neutral input and an end-aligned, wrapping row. */
@@ -5418,4 +5351,114 @@ body.is-tray {
 .tx-msg:has(.chapter-pinned) > .tx-acts { opacity: 1; }
 .chapter-status { margin: 4px 14px; }
 
-.composer-foot .foot-pick .fast-off { display: none; }
+
+
+/* Layout invariants: a split is a local scroll region, not an overflowing page.
+   On phones the existing focused-column view still applies. */
+@media (min-width: 761px) {
+  .panes-wrap { container-type: inline-size; }
+  .panes { overflow: auto hidden; scrollbar-width: thin; scroll-snap-type: x proximity; }
+  .panes:has(> .splitter) > .pane-col { min-width: min(280px, 100%); scroll-snap-align: start; }
+  /* If the complete split cannot fit, show whole columns at rest instead of
+     presenting a cut-off sliver of the next conversation. The tab strip still
+     addresses every pane and custom splitter weights remain intact when they fit. */
+  @container (width < 560px) {
+    .panes:has(> .splitter) > .pane-col { min-width: 100%; }
+  }
+  @container (560px <= width < 840px) {
+    .panes:has(> .pane-col:nth-child(5)) > .pane-col { min-width: calc((100% - 1px) / 2); }
+  }
+  @container (840px <= width < 1120px) {
+    .panes:has(> .pane-col:nth-child(7)) > .pane-col { min-width: calc((100% - 2px) / 3); }
+  }
+}
+
+.pane-head { flex-wrap: wrap; }
+.pane-title-wrap { flex: 1 1 120px; }
+.pane-title { width: 100%; }
+.pane-title > svg { flex: 0 0 auto; }
+.pane-status { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.pane-head > .icon-btn { flex: 0 0 auto; }
+.pane-title-text { flex: 1 1 auto; }
+.pane-title { text-align: start; }
+.composer-box textarea { min-width: 48px; }
+.composer-box { flex-wrap: wrap; }
+.composer-box textarea { flex: 1 1 48px; }
+.composer-foot .model-card-wrap { flex: 1 1 100px; }
+.composer-foot .model-card-wrap > .foot-pick {
+  display: flex; align-items: center; justify-content: flex-end; gap: 4px;
+  width: 100%; max-width: 100%; white-space: nowrap; min-width: 0;
+}
+.model-card-wrap .model-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.model-card-wrap .foot-pick svg,
+.model-card-wrap .model-effort-label { flex: 0 0 auto; }
+.mc-model { overflow-wrap: anywhere; min-width: 0; }
+.mc-model svg { flex: 0 0 auto; }
+.mc-ticks { flex-wrap: wrap; }
+.perm-compact .foot-pick { max-width: 100%; overflow-wrap: anywhere; }
+.dock-bar { flex-wrap: wrap; gap: 4px 8px; padding-block: 4px; }
+.dock-count { flex: 0 1 auto; min-width: 0; }
+.dock-count .tally { flex-wrap: wrap; }
+.dock-now { flex: 1 1 0; }
+.dock-toggle { margin-inline-start: auto; }
+.tx-acts { flex-wrap: wrap; flex: 0 0 auto; max-width: 100%; }
+.tx-acts .icon-btn { flex: 0 0 26px; }
+.tx-time { white-space: nowrap; }
+.tx-msg, .tx-wrap, .code-wrap, .table-wrap { min-width: 0; max-width: 100%; }
+.md th, .md td { min-width: 10ch; overflow-wrap: anywhere; }
+.md th:first-child, .md td:first-child { min-width: 16ch; }
+.md img { max-width: 100%; height: auto; }
+.dialog { min-width: 0; }
+.dialog-head { flex: 0 0 auto; }
+.dialog-head h2 { min-width: 0; overflow-wrap: anywhere; }
+.dialog-body { min-height: 0; min-width: 0; overflow-wrap: anywhere; }
+.settings-row > *, .settings-row .input, .settings-row .kbd-text { max-width: 100%; }
+.settings-row .input { min-width: min(180px, 100%); }
+.settings-row .time-range { flex-wrap: wrap; }
+.usage-tables { grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); }
+.library-toolbar, .library-row-top { flex-wrap: wrap; }
+.library-row-top > *, .library-toolbar > * { min-width: 0; max-width: 100%; }
+.library-title { flex: 1 1 100px; }
+.terminal-bar > * { max-width: 100%; min-width: 0; }
+.terminal-bar .btn { white-space: normal; overflow-wrap: anywhere; }
+.terminal-panel { min-width: 0; }
+.mobile-qr > p { max-width: 100%; }
+.mobile-phones li { flex-wrap: wrap; }
+.mobile-phones li > .grow { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 820px) {
+  .acct-head { flex-wrap: wrap; }
+  .acct-head .acct-synced { white-space: normal; }
+}
+
+/* Floating menus escape pane/sidebar scrollers and are clamped by Menu. */
+.menu.menu-floating {
+  position: fixed;
+  inset: auto;
+  z-index: 65;
+  min-width: min(220px, calc(100vw - 16px));
+  width: max-content;
+  max-width: min(360px, calc(100vw - 16px));
+  max-height: min(380px, calc(100vh - 16px));
+  visibility: hidden;
+}
+.menu-floating button { min-width: 0; }
+.menu-floating button > svg { flex: 0 0 auto; }
+.menu-floating .perm-menu-text { overflow-wrap: anywhere; }
+
+/* In a vertically stacked pane, the transcript may become very short when a shell
+   opens. Clip its scroll viewport, never let the messages paint over the dock. */
+.tx-wrap:not(:has(.chapter-list)) { overflow: hidden; }
+.tx { min-height: 0; }
+.pane-col:has(> .splitter-y) { overflow-y: auto; overflow-x: hidden; }
+.pane-col > .pane:not(:only-child) { min-height: 260px; }
+.pane-col > .pane:has(.terminal-drawer):not(:only-child) { min-height: 400px; }
+
+/* Recent blocks are about to be read or followed live. Lay them out at their
+   actual size; older history retains content-visibility optimization. */
+.tx-inner > :nth-last-child(-n + 12) {
+  content-visibility: visible;
+  contain-intrinsic-block-size: none;
+}
+.terminal-drawer .terminal-bar { gap: 4px; padding-inline: 4px; }
+.terminal-drawer .terminal-bar .icon-btn { width: 26px; height: 26px; flex: 0 0 26px; }
+.terminal-drawer .terminal-bar .btn-small { padding-inline: 4px; font-size: 11px; }

@@ -107,6 +107,18 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
   const dashboard = () => buildDashboard(accounts, lang);
   const data = (body ?? {}) as Record<string, unknown>;
 
+  if (seg[0] === 'usage') {
+    if (EMPTY) return [];
+    const days = Math.min(120, Math.max(1, Number(q.get('days') ?? 30)));
+    return Array.from({ length: days }, (_, i) => ({
+      day: new Date(Date.now() - i * 86400000).toISOString().slice(0, 10),
+      provider: ['claude', 'codex', 'antigravity'][i % 3],
+      model: ['claude-opus-5-5', 'gpt-5.3-codex', 'gemini-demo'][i % 3],
+      project: 'Demo', input: 20000 * (i + 1), output: 5000 * (i + 1), cache_write: 0,
+      cache_read: 120000 * (i + 1), cost: .12 * (i + 1),
+      price_source: i % 3 === 2 ? 'estimate' : 'list',
+    }));
+  }
   if (seg[0] === 'models') {
     return {
       claude: { models: [{ id: 'fable', label: 'Fable', efforts: [], fast: [] }, { id: 'opus', label: 'Opus', efforts: [], fast: [] }, { id: 'sonnet', label: 'Sonnet', efforts: [], fast: [] }], efforts: ['low', 'medium', 'high', 'xhigh', 'max'], fast: [{ id: 'fast', name: 'Fast', description: 'Faster output' }], default_model: null, default_effort: null },

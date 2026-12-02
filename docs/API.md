@@ -11,7 +11,7 @@ titles and project names to the configured destination.
 - Port: **4747**. If it is taken at startup the server binds a free loopback port instead. The
   real port is in `GET /api/health`, `GET /api/meta` and `<data dir>/server.json`
   (`{ port, pid, version, started_at }`, removed on shutdown).
-- Most routes exchange UTF-8 JSON and use RFC 3339 timestamps. `GET /api/cook` returns
+- Most routes exchange UTF-8 JSON and use RFC 3339 timestamps. `GET /api/cook` normally returns
   plain text, the OAuth callback returns HTML, live feeds use SSE and the terminal uses
   WebSocket frames. Some successful writes return an empty body. Live `user.at` and
   `compacted.at`, for example, are Unix milliseconds.
@@ -129,13 +129,14 @@ The full `Settings` object with defaults filled in. Defaults:
   },
   "layout": { "view": "split", "panes": [], "focus": 0, "sidebarOpen": true },
   "notifications": {
-    "needsInput": true, "failed": true, "done": false, "limitLow": true, "bankedExpiry": true,
+    "needsInput": true, "failed": true, "done": false, "limitLow": true, "limitLowLevels": [20, 10], "bankedExpiry": true,
     "resetCountdown": true, "quotaEvaporation": true,
     "quietHours": { "enabled": false, "start": "22:00", "end": "08:00" }
   },
   "refresh": { "quota": "adaptive" },
   "privacy": { "mask": false, "redactSecrets": true, "telemetry": false },
-  "updates": { "auto": true, "channel": "stable" }
+  "updates": { "auto": true, "channel": "stable" },
+  "prices": []
 }
 ```
 
@@ -170,6 +171,8 @@ Body: a partial `Settings` object. Returns the full object after the change.
 | `sessions.ownedIdleMinutes`, `sessions.ownedMax` | 5–240 min, 1–32 processes | releases idle agent processes and caps how many SeeAgents runs |
 | `sessions.autoCompact`, `sessions.compactIdleMinutes`, `sessions.compactMinTokens` | bool, 5–240 min, 100000–2000000 tokens | automatic compaction of supported owned sessions. With automatic compaction enabled, the idle threshold must be shorter than `ownedIdleMinutes`. |
 | `notifications.bankedExpiry`, `resetCountdown`, `quotaEvaporation` | bool | controls banked reset, reset countdown and expiring quota notices |
+| `notifications.limitLow`, `notifications.limitLowLevels` | bool, array of up to 4 integers (1–90) | alerts when remaining quota falls to a threshold; empty thresholds disable this alert |
+| `prices` | array of up to 40 objects `{model,input,output,cacheWrite?,cacheRead?}` | USD per million tokens; longest model prefix wins. Optional cache rates default to input. |
 | `notifications.quietHours` | `{enabled, start, end}` | `enabled` is boolean. Start and end are local times in `HH:MM` format. |
 | `refresh.quota` | `"adaptive"` or `60` `120` `300` `900` `1800` (seconds) | background quota refresh interval; adaptive = 3 min while the API is in use, 15 min otherwise |
 | `privacy.redactSecrets` | bool | controls masking on board and transcript-event paths. See Redaction for the legacy list and detail exceptions. |
@@ -258,7 +261,7 @@ a final answer is `done`, a final runtime error is `failed`, and inactivity past
 | `POST /api/open-url` | `{ url }` | Opens an HTTP(S) address with a host in the default browser. Returns `{ ok: true }` or `400`. |
 | `POST /api/attachments` | `{ data }` with base64 image data or a base64 data URL | Saves a PNG, JPEG, GIF or WebP image (up to 10 MiB decoded) and returns its local `{ path }`. |
 | `GET /api/notices` | Optional `since`, default 0 | `{ notices: [{ seq, at, kind, key, project, title }], last }`. Use `last` as the next cursor. Sequence numbers are per server run. |
-| `GET /api/usage` | Optional `days` (default 30, range 1–120) | Array of `{ day, provider, model, project, input, output, cache_write, cache_read, cost }` from local logs. `day` is a local date. `cost` is estimated USD or null. |
+| `GET /api/usage` | Optional `days` (default 30, range 1–120) | Array of `{ day, provider, model, project, input, output, cache_write, cache_read, cost, price_source }` from local logs. `day` is a local date. `cost` is API-equivalent USD or null; `price_source` is `list`, `estimate`, `custom` or null. |
 | `GET /api/ports` | — | Array of listening TCP ports with `{ port, pid, command, cwd, local_only }`. |
 | `GET /api/owned` | — | Array of SeeAgents-managed sessions and processes with `{ provider, session_id, role, state, pid, cwd, started_at, last_used, last_error }`. `started_at` is Unix seconds or null. `last_used` is Unix milliseconds. |
 | `GET /api/models` | — | `{ claude, codex, antigravity }` (Antigravity from `agy models`, cached 10 minutes; a slug ending in a level such as `gemini-4-neon-high` is listed as model `gemini-4-neon` with that effort, and joined again when sent). Each entry has `models`, `efforts`, `fast`, `default_model` and `default_effort`. Each model supplies its `id`, `label`, `efforts` and `fast` tiers. |
@@ -434,7 +437,7 @@ binary frames.
 | Route | Request | Response |
 |---|---|---|
 | `GET /api/dashboard?lang=` | | `DashboardResponse` |
-| `GET /api/cook?task=&full=1&lang=` | `task` filters the cook order. `full=1` selects full status for all accounts. | plain text |
+| `GET /api/cook?task=&full=1&lang=&json=1` | `task` filters the cook order. `full=1` selects full status for all accounts. JSON mode returns the dashboard (full), or the summary, up to 3 recommendations and matching public accounts (cook). | plain text or JSON |
 | `POST /api/refresh?lang=` | | syncs enabled accounts of enabled providers and refreshes news → `DashboardResponse` |
 | `POST /api/discover?lang=` | `{ include_keychain?: bool, lang? }`. No body allows vault access. In a JSON body, the flag defaults to false. Both honor `credentialVault`. | `{ added, updated, dashboard }` |
 | `POST /api/accounts` | `{ provider, label, email?, plan?, native_app_note?, task_tags?, billing?, session_remaining?, session_resets_at?, weekly_remaining?, weekly_resets_at?, manual_banked_resets? }` | `201 { id }` |
@@ -464,13 +467,17 @@ BurnRecommendation { rank, account_id, provider, provider_name, label, email, ti
 PublicAccount { id, provider, provider_name, source: "local_auto"|"o_auth"|"manual", label, email, plan, native_app_note,
                 task_tags, billing, next_renewal_iso, renewal_days_left, banked_resets, earliest_banked_expiry_hours,
                 windows: [{ id, label, remaining_percent, used_percent, window_seconds, resets_at, extra_note }],
-                extra_credits_balance, token_estimate, last_synced_at, last_error, has_credentials, enabled,
+                extra_credits_balance, window_paces: [WindowPace], token_estimate, last_synced_at, last_error, has_credentials, enabled,
                 burn_score, burn_reasons }
+WindowPace { window_id, label, kind, remaining_percent, window_seconds, started_at, resets_at,
+             pct_per_hour, even_pct_per_hour, empty_at, status, basis, samples: [{at, remaining}] }
 TimelineEvent { id, kind: "banked_expiry"|"weekly_reset"|"renewal"|"promo_expiry", at, days_from_now,
                 provider, account_id, account_label, title, detail, urgent }
 ```
 Account objects expose `has_credentials` and `last_error` (the last sync error). Provider
-credentials stay in the account store.
+credentials stay in the account store. Window pace uses recent in-memory readings when
+available, otherwise the average from the current window start through the last sync.
+Null `empty_at` means no depletion is predicted before reset or no estimate is available.
 
 ## OAuth (adding accounts)
 

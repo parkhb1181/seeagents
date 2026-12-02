@@ -34,6 +34,7 @@ mod news;
 mod notices;
 mod notifier;
 mod oauth;
+mod pace;
 mod phone_crypto;
 mod platform;
 mod ports;

@@ -93,17 +93,19 @@ export function pickWindows(windows: QuotaWindow[]): {
   five: QuotaWindow | null;
   week: QuotaWindow | null;
 } {
-  const timed = windows.filter(
+  // Scoped Spark/Opus/Sonnet limits belong in the details, not the main plan columns.
+  const primary = windows.filter((w) => !/^(codex-add-|claude-limit-|agy-m-)/.test(w.id) && !/^seven_day_/.test(w.id));
+  const timed = primary.filter(
     (w): w is QuotaWindow & { window_seconds: number } =>
       w.window_seconds !== null && w.remaining_percent !== null,
   );
   const five =
     timed.filter((w) => w.window_seconds <= SIX_HOURS).sort((a, b) => a.window_seconds - b.window_seconds)[0] ??
-    windows.find((w) => /5\s*h|session/i.test(`${w.id} ${w.label}`) && w.remaining_percent !== null) ??
+    primary.find((w) => /5\s*h|session/i.test(`${w.id} ${w.label}`) && w.remaining_percent !== null) ??
     null;
   const week =
     timed.filter((w) => w.window_seconds >= SIX_DAYS)[0] ??
-    windows.find((w) => /week/i.test(`${w.id} ${w.label}`) && w.remaining_percent !== null) ??
+    primary.find((w) => /week/i.test(`${w.id} ${w.label}`) && w.remaining_percent !== null) ??
     null;
   return { five, week };
 }

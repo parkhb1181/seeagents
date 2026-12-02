@@ -568,7 +568,7 @@ fn parse_summary_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|d| d.with_timezone(&Utc));
 
-            let window_seconds = if raw_id.contains("session") {
+            let window_seconds = if raw_id.contains("session") || raw_id.ends_with("-5h") {
                 Some(5 * 3600)
             } else if raw_id.contains("weekly") {
                 Some(7 * 86400)

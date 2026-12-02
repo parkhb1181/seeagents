@@ -55,6 +55,9 @@ pub struct Settings {
     pub refresh: RefreshSettings,
     pub privacy: PrivacySettings,
     pub updates: UpdateSettings,
+    /// The user's API prices for the usage report (`$` per million tokens), by model
+    /// prefix. They win over the built-in table.
+    pub prices: Vec<PriceOverride>,
     /// Top-level keys this build does not know. Kept and returned untouched.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -81,6 +84,7 @@ impl Default for Settings {
             refresh: RefreshSettings::default(),
             privacy: PrivacySettings::default(),
             updates: UpdateSettings::default(),
+            prices: Vec::new(),
             extra: Map::new(),
         }
     }
@@ -269,6 +273,8 @@ pub struct NotifySettings {
     pub failed: bool,
     pub done: bool,
     pub limit_low: bool,
+    /// % left at which `limit_low` warns (each level once per window), e.g. `[20, 10]`.
+    pub limit_low_levels: Vec<u8>,
     pub banked_expiry: bool,
     /// A used-up 5h or weekly limit: 15, 5 and 1 minutes before it comes back, and when it does.
     pub reset_countdown: bool,
@@ -284,6 +290,7 @@ impl Default for NotifySettings {
             failed: true,
             done: false,
             limit_low: true,
+            limit_low_levels: vec![20, 10],
             banked_expiry: true,
             reset_countdown: true,
             quota_evaporation: true,
@@ -351,6 +358,23 @@ impl Default for UpdateSettings {
         }
     }
 }
+
+/// A model price set by the user, `$` per million tokens. `model` is a prefix of the
+/// model name as the logs write it (`gpt-5.3-codex`, `gemini-4`); cache prices default
+/// to the input price.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PriceOverride {
+    pub model: String,
+    pub input: f64,
+    pub output: f64,
+    #[serde(default)]
+    pub cache_write: Option<f64>,
+    #[serde(default)]
+    pub cache_read: Option<f64>,
+}
+
+const MAX_PRICES: usize = 40;
 
 /// A rejected value: `field` is the camelCase JSON path (`sessions.staleMinutes`),
 /// `code` a stable machine-readable reason, `message` a short English explanation.
@@ -578,6 +602,56 @@ impl Settings {
                 "out_of_range",
                 "must point at an open pane",
             ));
+        }
+
+        if self.prices.len() > MAX_PRICES {
+            return Err(FieldError::new(
+                "prices",
+                "too_many",
+                format!("at most {MAX_PRICES} prices"),
+            ));
+        }
+        for (i, p) in self.prices.iter().enumerate() {
+            let model = p.model.trim();
+            if model.is_empty() || model.chars().count() > 80 || model.chars().any(char::is_control)
+            {
+                return Err(FieldError::new(
+                    format!("prices[{i}].model"),
+                    "invalid_model",
+                    "must be 1 to 80 characters",
+                ));
+            }
+            for (name, value) in [
+                ("input", Some(p.input)),
+                ("output", Some(p.output)),
+                ("cacheWrite", p.cache_write),
+                ("cacheRead", p.cache_read),
+            ] {
+                if value.is_some_and(|v| !v.is_finite() || !(0.0..=10_000.0).contains(&v)) {
+                    return Err(FieldError::new(
+                        format!("prices[{i}].{name}"),
+                        "out_of_range",
+                        "must be between 0 and 10000 ($ per million tokens)",
+                    ));
+                }
+            }
+        }
+
+        let levels = &self.notifications.limit_low_levels;
+        if levels.len() > 4 {
+            return Err(FieldError::new(
+                "notifications.limitLowLevels",
+                "too_many",
+                "at most 4 levels",
+            ));
+        }
+        for (i, level) in levels.iter().enumerate() {
+            in_range(
+                &format!("notifications.limitLowLevels[{i}]"),
+                u32::from(*level),
+                1,
+                90,
+            )?;
         }
 
         let q = &self.notifications.quiet_hours;
@@ -851,6 +925,29 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn quota_thresholds_and_price_overrides_are_validated() {
+        let defaults = Settings::default();
+        let valid = apply_patch(&defaults, &json!({"notifications":{"limitLowLevels":[30, 5]}, "prices":[{"model":"gpt-5","input":1.2,"output":5.0}]})).unwrap();
+        assert_eq!(valid.notifications.limit_low_levels, vec![30, 5]);
+        assert_eq!(valid.prices[0].cache_read, None);
+        assert_eq!(
+            apply_patch(&defaults, &json!({"notifications":{"limitLowLevels":[0]}}))
+                .unwrap_err()
+                .field,
+            "notifications.limitLowLevels[0]"
+        );
+        assert_eq!(
+            apply_patch(
+                &defaults,
+                &json!({"prices":[{"model":"gpt-5","input":-1,"output":5}]})
+            )
+            .unwrap_err()
+            .field,
+            "prices[0].input"
+        );
+    }
+
+    #[test]
     fn legacy_idle_timeout_keeps_the_rest_of_the_sessions_group() {
         for idle in [5, 30] {
             let with_null = from_stored(&json!({"sessions": {
@@ -890,12 +987,13 @@ mod tests {
                 },
                 "layout": { "view": "split", "panes": [], "focus": 0, "sidebarOpen": true },
                 "notifications": {
-                    "needsInput": true, "failed": true, "done": false, "limitLow": true, "bankedExpiry": true, "resetCountdown": true, "quotaEvaporation": true,
+                    "needsInput": true, "failed": true, "done": false, "limitLow": true, "limitLowLevels": [20, 10], "bankedExpiry": true, "resetCountdown": true, "quotaEvaporation": true,
                     "quietHours": { "enabled": false, "start": "22:00", "end": "08:00" }
                 },
                 "refresh": { "quota": "adaptive" },
                 "privacy": { "mask": false, "redactSecrets": true, "telemetry": false },
-                "updates": { "auto": true, "channel": "stable" }
+                "updates": { "auto": true, "channel": "stable" },
+                "prices": []
             })
         );
         assert!(Settings::default().validate().is_ok());

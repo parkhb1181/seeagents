@@ -635,22 +635,34 @@ fn spawn_background(state: &Arc<AppState>) -> Vec<JoinHandle<()>> {
                 tokio::time::sleep(Duration::from_secs(15)).await;
                 let current = settings::current();
                 // Reset clock: from stored reset times, every tick, no network.
+                let mut persisted = st.store.snapshot().await;
+                persisted
+                    .accounts
+                    .retain(|a| current.provider_enabled(a.provider));
+                for account in &persisted.accounts {
+                    crate::pace::observe(account);
+                }
+                crate::desktop::update_tray_quota(&persisted.accounts);
                 let n = &current.notifications;
-                if (n.reset_countdown || n.quota_evaporation)
+                let low_levels: &[u8] = if n.limit_low {
+                    &n.limit_low_levels
+                } else {
+                    &[]
+                };
+                if (n.reset_countdown || n.quota_evaporation || !low_levels.is_empty())
                     && !current.in_quiet_hours(local_minute_of_day())
+                    && persisted.notifications.enabled
                 {
-                    let persisted = st.store.snapshot().await;
-                    if persisted.notifications.enabled {
-                        st.notifier
-                            .quota_clock(
-                                &persisted.accounts,
-                                chrono::Utc::now(),
-                                n.reset_countdown,
-                                n.quota_evaporation,
-                                crate::desktop::language(),
-                            )
-                            .await;
-                    }
+                    st.notifier
+                        .quota_clock(
+                            &persisted.accounts,
+                            chrono::Utc::now(),
+                            n.reset_countdown,
+                            n.quota_evaporation,
+                            low_levels,
+                            crate::desktop::language(),
+                        )
+                        .await;
                 }
                 let ui_active = st.guard.active_within(600);
                 if last_quota.elapsed() < current.quota_interval(ui_active) {
@@ -1329,6 +1341,7 @@ async fn get_dashboard(
 
 #[derive(Deserialize, Default)]
 struct CookQuery {
+    json: Option<String>,
     task: Option<String>,
     full: Option<String>,
     lang: Option<String>,
@@ -1344,10 +1357,13 @@ async fn get_cook_order(
     let news_snap = state.news.read().await.clone();
     let dashboard = advisor::build_dashboard(&persisted, news_snap, lang);
     let is_full = matches!(q.full.as_deref(), Some("1") | Some("true") | Some("yes"));
+    if q.json.as_deref() == Some("1") {
+        return Json(mcp::quota_json(&dashboard, q.task.as_deref(), is_full)).into_response();
+    }
     if is_full {
-        mcp::format_full_status_text(&dashboard, lang)
+        mcp::format_full_status_text(&dashboard, lang).into_response()
     } else {
-        mcp::format_cook_order_text(&dashboard, q.task.as_deref(), lang)
+        mcp::format_cook_order_text(&dashboard, q.task.as_deref(), lang).into_response()
     }
 }
 

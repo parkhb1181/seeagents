@@ -2,9 +2,12 @@
 //!
 //! Claude: each assistant response's `usage` (deduplicated by message id + request id,
 //! like the board). Codex: the growth of its cumulative `token_count` between records.
-//! Cost is what the same tokens would cost on the Anthropic API (list prices, cache write
-//! = 1.25× input); subscriptions are billed differently, so this is a size estimate, not a
-//! bill. Codex models get no price (not guessed).
+//! Antigravity: the token counts of each `PLANNER_RESPONSE` in its transcripts.
+//! Cost is what the same tokens would cost on the provider's API at list prices;
+//! subscriptions are billed differently, so this is a size estimate, not a bill.
+//! `price_source` says where a price came from: `list` (a published price below),
+//! `estimate` (a model newer than the table, priced like its closest listed relative)
+//! or `custom` (the user's `prices` setting, which always wins).
 
 use crate::board::{Roots, history::all_files, tokens::LogKind};
 use chrono::{DateTime, Local, Utc};
@@ -33,6 +36,8 @@ pub struct UsageRow {
     pub cache_read: u64,
     /// USD at API list prices, when the model's price is known.
     pub cost: Option<f64>,
+    /// `list` | `estimate` | `custom`; `None` when there is no price.
+    pub price_source: Option<&'static str>,
 }
 
 /// $ per million tokens: input, output, cache write (5 min), cache read.
@@ -72,9 +77,140 @@ pub fn price(model: &str) -> Option<[f64; 4]> {
         .map(|(_, i, o, r)| [*i, *o, *i * 1.25, *r])
 }
 
+/// `model` is `prefix` or `prefix` followed by a `-`/`_` suffix (`gpt-5` is not `gpt-5.2`).
+fn family(model: &str, prefix: &str) -> bool {
+    model
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '_', ':', '@']))
+}
+
+/// OpenAI and Google prices, $ per million tokens: (prefix, input, output, cache read).
+/// GPT-6 cache write uses 30m rate; other writes use input. Storage, tool charges,
+/// long-context and service-tier surcharges are excluded.
+/// Sources: https://developers.openai.com/api/docs/pricing and
+/// https://ai.google.dev/gemini-api/docs/pricing (standard text, <=200k Gemini prompts).
+const OTHER_TABLE: &[(&str, f64, f64, f64)] = &[
+    ("gpt-6.2-astra", 8.0, 40.0, 0.40),
+    ("gpt-6.2-sol", 2.0, 10.0, 0.10),
+    ("gpt-6.1-sol", 2.0, 10.0, 0.10),
+    ("gpt-6.1-terra", 1.0, 5.0, 0.05),
+    ("gpt-6-astra", 10.0, 50.0, 1.0),
+    ("gpt-6-luna", 0.10, 0.50, 0.01),
+    ("gpt-5.3-codex", 1.75, 14.0, 0.175),
+    ("gpt-5.2-codex", 1.75, 14.0, 0.175),
+    ("gpt-5.2", 1.75, 14.0, 0.175),
+    ("gpt-5.1-codex-mini", 0.25, 2.0, 0.025),
+    ("gpt-5.1-codex-max", 1.25, 10.0, 0.125),
+    ("gpt-5.1-codex", 1.25, 10.0, 0.125),
+    ("gpt-5.1", 1.25, 10.0, 0.125),
+    ("gpt-5-codex-mini", 0.25, 2.0, 0.025),
+    ("gpt-5-codex", 1.25, 10.0, 0.125),
+    ("gpt-5-mini", 0.25, 2.0, 0.025),
+    ("gpt-5-nano", 0.05, 0.40, 0.005),
+    ("gpt-5", 1.25, 10.0, 0.125),
+    ("codex-mini-latest", 1.50, 6.0, 0.375),
+    ("o4-mini", 1.10, 4.40, 0.275),
+    ("o3", 2.0, 8.0, 0.50),
+    ("gemini-4-carbon", 4.0, 20.0, 0.20),
+    ("gemini-4-argon", 4.0, 20.0, 0.20),
+    ("gemini-4-neon", 3.0, 15.0, 0.15),
+    ("gemini-4-hydrogen", 1.50, 7.50, 0.075),
+    ("gemini-3.1-pro", 2.0, 12.0, 0.20),
+    ("gemini-3-pro", 2.0, 12.0, 0.20),
+    ("gemini-3-flash", 0.50, 3.0, 0.05),
+    ("gemini-2.5-pro", 1.25, 10.0, 0.125),
+    ("gemini-2.5-flash-lite", 0.10, 0.40, 0.01),
+    ("gemini-2.5-flash", 0.30, 2.50, 0.03),
+];
+
+/// Newer models of a listed family, priced like its newest listed model (an estimate,
+/// marked as such): (family prefix, listed model used).
+const ESTIMATE_FAMILIES: &[(&str, &str)] = &[
+    ("gpt-5", "gpt-5.3-codex"),
+    ("gpt-6", "gpt-6.2-sol"),
+    ("gemini", "gemini-4-neon"),
+];
+
+/// A user price (`prices` setting): the longest matching prefix wins.
+fn custom_price(model: &str, overrides: &[crate::settings::PriceOverride]) -> Option<[f64; 4]> {
+    overrides
+        .iter()
+        .filter(|o| model.starts_with(&o.model.trim().to_ascii_lowercase()))
+        .max_by_key(|o| o.model.trim().len())
+        .map(|o| {
+            [
+                o.input,
+                o.output,
+                o.cache_write.unwrap_or(o.input),
+                o.cache_read.unwrap_or(o.input),
+            ]
+        })
+}
+
+/// Price of a model and where it came from (`custom` | `list` | `estimate`).
+pub fn price_for(
+    model: &str,
+    overrides: &[crate::settings::PriceOverride],
+) -> Option<([f64; 4], &'static str)> {
+    let m = model.trim().to_ascii_lowercase();
+    let normalized = m
+        .trim_start_matches("openai/")
+        .trim_start_matches("google/")
+        .trim_start_matches("anthropic/");
+    if let Some(p) = custom_price(&m, overrides).or_else(|| custom_price(normalized, overrides)) {
+        return Some((p, "custom"));
+    }
+    if let Some(p) = price(normalized) {
+        return Some((p, "list"));
+    }
+    let m = normalized;
+    let listed = |prefix: &str| {
+        OTHER_TABLE
+            .iter()
+            .find(|(p, ..)| *p == prefix)
+            .map(|(_, i, o, r)| {
+                [
+                    *i,
+                    *o,
+                    if prefix.starts_with("gpt-6") {
+                        *i * 1.25
+                    } else {
+                        *i
+                    },
+                    *r,
+                ]
+            })
+    };
+    if let Some((prefix, ..)) = OTHER_TABLE.iter().find(|(p, ..)| family(m, p)) {
+        let suffix = m.strip_prefix(prefix).unwrap_or_default();
+        // Unknown variants may have different prices. Only known identifiers and
+        // versioned/date snapshots (including Gemini preview) count as list prices.
+        let known = suffix.is_empty()
+            || (prefix.starts_with("gemini-")
+                && matches!(suffix, "-low" | "-medium" | "-high" | "-xhigh"))
+            || suffix == "-preview"
+            || suffix
+                .strip_prefix('-')
+                .is_some_and(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
+        return listed(prefix).map(|p| (p, if known { "list" } else { "estimate" }));
+    }
+    ESTIMATE_FAMILIES
+        .iter()
+        .find(|(fam, _)| m.starts_with(fam))
+        .and_then(|(_, base)| listed(base))
+        .map(|p| (p, "estimate"))
+}
+
+fn cost_with(price: [f64; 4], t: [u64; 4]) -> f64 {
+    t.iter()
+        .zip(price)
+        .map(|(n, per)| *n as f64 * per / 1e6)
+        .sum()
+}
+
+#[cfg(test)]
 fn cost_of(model: &str, t: [u64; 4]) -> Option<f64> {
-    let p = price(model)?;
-    Some(t.iter().zip(p).map(|(n, per)| *n as f64 * per / 1e6).sum())
+    price(model).map(|p| cost_with(p, t))
 }
 
 fn local_day(ts: &str, fallback: SystemTime) -> String {
@@ -98,14 +234,28 @@ fn folder(cwd: &str) -> String {
 
 type Key = (String, &'static str, String, String);
 
+/// Which agent wrote a log file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Src {
+    Log(LogKind),
+    Antigravity,
+}
+
+/// Antigravity transcripts name no folder; their rows are grouped under this project.
+const AGY_PROJECT: &str = "(Antigravity)";
+
 fn add(acc: &mut HashMap<Key, [u64; 4]>, key: Key, t: [u64; 4]) {
     let slot = acc.entry(key).or_insert([0; 4]);
     for (a, b) in slot.iter_mut().zip(t) {
-        *a += b;
+        *a = a.saturating_add(b);
     }
 }
 
-fn scan(kind: LogKind, path: &Path, modified: SystemTime, acc: &mut HashMap<Key, [u64; 4]>) {
+fn scan(src: Src, path: &Path, modified: SystemTime, acc: &mut HashMap<Key, [u64; 4]>) {
+    let kind = match src {
+        Src::Log(kind) => kind,
+        Src::Antigravity => return scan_agy(path, modified, acc),
+    };
     let Ok(file) = File::open(path) else { return };
     let mut cwd = String::new();
     // Claude: (message id, request id) → (day, model, max per field).
@@ -212,11 +362,78 @@ fn scan(kind: LogKind, path: &Path, modified: SystemTime, acc: &mut HashMap<Key,
     }
 }
 
+/// Antigravity: every `PLANNER_RESPONSE` is one request with its own token counts.
+fn scan_agy(path: &Path, modified: SystemTime, acc: &mut HashMap<Key, [u64; 4]>) {
+    let Ok(file) = File::open(path) else { return };
+    for line in crate::library::transcript_lines(BufReader::new(file), LINE_CAP, || false) {
+        let Ok(v) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+            continue;
+        }
+        let f = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let t = [
+            f("input_tokens"),
+            f("output_tokens"),
+            0,
+            f("cache_read_tokens"),
+        ];
+        if t.iter().all(|n| *n == 0) {
+            continue;
+        }
+        let model = v
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("antigravity")
+            .to_owned();
+        let ts = v.get("created_at").and_then(Value::as_str).unwrap_or("");
+        add(
+            acc,
+            (
+                local_day(ts, modified),
+                "antigravity",
+                model,
+                AGY_PROJECT.to_owned(),
+            ),
+            t,
+        );
+    }
+}
+
+/// Antigravity transcripts (`<root>/brain/<id>/.system_generated/logs/transcript.jsonl`)
+/// written on or after `since`.
+fn agy_files(
+    roots: &Roots,
+    since: chrono::NaiveDate,
+) -> Vec<(Src, std::path::PathBuf, SystemTime)> {
+    let mut out = Vec::new();
+    for root in &roots.antigravity {
+        let Ok(entries) = std::fs::read_dir(root.join("brain")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let path = crate::board::antigravity::transcript_path(root, &id);
+            let Some(modified) = std::fs::metadata(&path).and_then(|m| m.modified()).ok() else {
+                continue;
+            };
+            if DateTime::<Local>::from(modified).date_naive() >= since {
+                out.push((Src::Antigravity, path, modified));
+            }
+        }
+    }
+    out
+}
+
 type FileUsage = Vec<(Key, [u64; 4])>;
 type UsageCache = std::sync::Mutex<HashMap<std::path::PathBuf, (u64, SystemTime, FileUsage)>>;
 
 /// One file's usage, cached by (size, mtime): only changed transcripts are read again.
-fn scan_cached(kind: LogKind, path: &Path, modified: SystemTime) -> FileUsage {
+fn scan_cached(kind: Src, path: &Path, modified: SystemTime) -> FileUsage {
     use std::sync::OnceLock;
     static CACHE: OnceLock<UsageCache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
@@ -242,16 +459,25 @@ fn scan_cached(kind: LogKind, path: &Path, modified: SystemTime) -> FileUsage {
 
 /// Usage over the last `days` days, newest day first.
 pub fn report_from(roots: &Roots, days: u64) -> Vec<UsageRow> {
+    report_priced(roots, days, &crate::settings::current().prices)
+}
+
+fn report_priced(
+    roots: &Roots,
+    days: u64,
+    overrides: &[crate::settings::PriceOverride],
+) -> Vec<UsageRow> {
     let days = days.clamp(1, 120);
     let today = Local::now().date_naive();
     let first_day = today - chrono::Days::new(days - 1);
     let first_day_label = first_day.to_string();
     let last_day_label = today.to_string();
     let mut acc: HashMap<Key, [u64; 4]> = HashMap::new();
-    for (kind, path, modified) in all_files(roots) {
-        if DateTime::<Local>::from(modified).date_naive() < first_day {
-            break;
-        }
+    let logs = all_files(roots)
+        .into_iter()
+        .take_while(|(_, _, modified)| DateTime::<Local>::from(*modified).date_naive() >= first_day)
+        .map(|(kind, path, modified)| (Src::Log(kind), path, modified));
+    for (kind, path, modified) in logs.chain(agy_files(roots, first_day)) {
         for (key, t) in scan_cached(kind, &path, modified) {
             if key.0 >= first_day_label && key.0 <= last_day_label {
                 add(&mut acc, key, t);
@@ -265,28 +491,32 @@ pub fn report_from(roots: &Roots, days: u64) -> Vec<UsageRow> {
     }
     let ambiguous: HashSet<_> = projects
         .into_iter()
-        .filter(|(_, paths)| paths.len() > 1)
+        .filter(|(name, paths)| paths.len() > 1 && name != AGY_PROJECT)
         .map(|(name, _)| name)
         .collect();
     let mut rows: Vec<UsageRow> = acc
         .into_iter()
-        .map(|((day, provider, model, project), t)| UsageRow {
-            cost: cost_of(&model, t),
-            day,
-            provider,
-            model,
-            project: {
-                let short = folder(&project);
-                if ambiguous.contains(&short) {
-                    project
-                } else {
-                    short
-                }
-            },
-            input: t[0],
-            output: t[1],
-            cache_write: t[2],
-            cache_read: t[3],
+        .map(|((day, provider, model, project), t)| {
+            let price = price_for(&model, overrides);
+            UsageRow {
+                cost: price.map(|(p, _)| cost_with(p, t)),
+                price_source: price.map(|(_, source)| source),
+                day,
+                provider,
+                model,
+                project: {
+                    let short = folder(&project);
+                    if ambiguous.contains(&short) {
+                        project
+                    } else {
+                        short
+                    }
+                },
+                input: t[0],
+                output: t[1],
+                cache_write: t[2],
+                cache_read: t[3],
+            }
         })
         .collect();
     rows.sort_by(|a, b| b.day.cmp(&a.day).then(b.input.cmp(&a.input)));
@@ -312,6 +542,104 @@ mod tests {
         assert_eq!(price("gpt-5.2-codex"), None, "not guessed");
         let c = cost_of("claude-opus-5-5", [1_000_000, 100_000, 0, 2_000_000]).unwrap();
         assert!((c - (4.0 + 2.0 + 0.4)).abs() < 1e-9, "{c}");
+    }
+
+    #[test]
+    fn openai_gemini_estimates_and_user_prices() {
+        use crate::settings::PriceOverride;
+        let none: &[PriceOverride] = &[];
+        assert_eq!(
+            price_for("gpt-5.2-codex", none),
+            Some(([1.75, 14.0, 1.75, 0.175], "list"))
+        );
+        assert_eq!(price_for("gpt-5-codex", none).map(|p| p.0[0]), Some(1.25));
+        // A newer model of a listed family: priced like its newest listed model.
+        assert_eq!(
+            price_for("gpt-5.3-codex-spark", none),
+            Some(([1.75, 14.0, 1.75, 0.175], "estimate"))
+        );
+        assert_eq!(
+            price_for("gemini-4-neon-high", none),
+            Some(([3.0, 15.0, 3.0, 0.15], "list"))
+        );
+        assert_eq!(
+            price_for("gemini-2.5-flash", none).map(|p| p.0[1]),
+            Some(2.5)
+        );
+        assert_eq!(
+            price_for("claude-opus-5-5", none).map(|p| p.1),
+            Some("list")
+        );
+        assert_eq!(
+            price_for("gpt-6.2-sol", none),
+            Some(([2.0, 10.0, 2.5, 0.1], "list"))
+        );
+        assert_eq!(
+            price_for("gemini-4-unknown", none).map(|p| p.1),
+            Some("estimate")
+        );
+        assert_eq!(price_for("llama-4", none), None, "not guessed");
+        let mine = [
+            PriceOverride {
+                model: "gpt-5".into(),
+                input: 1.0,
+                output: 2.0,
+                cache_write: None,
+                cache_read: Some(0.1),
+            },
+            PriceOverride {
+                model: "GPT-5.3".into(),
+                input: 3.0,
+                output: 4.0,
+                cache_write: None,
+                cache_read: None,
+            },
+        ];
+        assert_eq!(
+            price_for("gpt-5.3-codex", &mine),
+            Some(([3.0, 4.0, 3.0, 3.0], "custom")),
+            "the longest prefix wins"
+        );
+        assert_eq!(
+            price_for("gpt-5-codex", &mine),
+            Some(([1.0, 2.0, 1.0, 0.1], "custom"))
+        );
+    }
+
+    #[test]
+    fn antigravity_transcripts_are_counted() {
+        let dir =
+            std::env::temp_dir().join(format!("seeagents-usage-agy-{}", uuid::Uuid::new_v4()));
+        let path = crate::board::antigravity::transcript_path(&dir, "c1");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let resp = |input: u64| {
+            serde_json::json!({"type":"PLANNER_RESPONSE","created_at":now,"model":"gemini-3-pro-preview",
+                "input_tokens":input,"output_tokens":10,"cache_read_tokens":100})
+        };
+        let user = serde_json::json!({"type":"USER_INPUT","content":"hi"});
+        fs::write(&path, format!("{user}\n{}\n{}\n", resp(1000), resp(500))).unwrap();
+        let roots = Roots {
+            antigravity: vec![dir.clone()],
+            ..Roots::default()
+        };
+        let rows = report_priced(&roots, 7, &[]);
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!(
+            (
+                r.provider,
+                r.input,
+                r.output,
+                r.cache_read,
+                r.project.as_str()
+            ),
+            ("antigravity", 1500, 20, 200, AGY_PROJECT)
+        );
+        assert_eq!(r.price_source, Some("list"));
+        let expected = (1500.0 * 2.0 + 20.0 * 12.0 + 200.0 * 0.2) / 1e6;
+        assert!((r.cost.unwrap() - expected).abs() < 1e-12);
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -406,7 +734,7 @@ mod tests {
             (x.input, x.output, x.model.as_str(), x.project.as_str()),
             (1500, 300, "gpt-5.2-codex", "api")
         );
-        assert!(x.cost.is_none());
+        assert_eq!(x.price_source, Some("list"), "gpt-5.2-codex is listed");
         fs::remove_dir_all(&dir).ok();
     }
 }

@@ -312,7 +312,7 @@ pub(crate) fn lock_data_dir(dir: &std::path::Path) -> std::io::Result<std::fs::F
 
 /// [`lock_data_dir`], waiting a few seconds for a short-lived holder (an offline
 /// `seeagents cook --refresh` saving its results) before giving up.
-async fn lock_data_dir_waiting(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+pub(crate) async fn lock_data_dir_waiting(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match lock_data_dir(dir) {
@@ -353,6 +353,12 @@ async fn verify_server(
     url: String,
     token: &str,
 ) -> std::result::Result<String, LocalServerError> {
+    // Only a proof made for the port this client connects to counts: a process on
+    // another port that relays the challenge gets a proof for the real server's port.
+    let port = reqwest::Url::parse(&url)
+        .ok()
+        .and_then(|u| u.port_or_known_default())
+        .ok_or_else(|| LocalServerError::Unverified(format!("{url}: no port")))?;
     let challenge = security::new_challenge();
     let response = client
         .get(format!("{url}/api/health"))
@@ -372,7 +378,7 @@ async fn verify_server(
         .await
         .ok()
         .and_then(|v| v.get("proof").and_then(|p| p.as_str()).map(str::to_owned));
-    let expected = security::server_proof(token, &challenge);
+    let expected = security::server_proof(token, port, &challenge);
     match proof {
         Some(p) if crate::phone_crypto::same(p.as_bytes(), expected.as_bytes()) => Ok(url),
         _ => Err(LocalServerError::Unverified(format!(
@@ -463,9 +469,11 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         Some(dir) => std::path::absolute(dir)
             .ok()
             .filter(|d| d.join("index.html").is_file()),
-        None => std::env::current_exe()
-            .ok()
-            .and_then(|exe| resolve_web_dist(&exe)),
+        // Through a symlink on `PATH` (`~/.local/bin/seeagents`), `current_exe` is
+        // the link on macOS: the binary's own location is checked too.
+        None => std::env::current_exe().ok().and_then(|exe| {
+            resolve_web_dist(&exe).or_else(|| resolve_web_dist(&exe.canonicalize().ok()?))
+        }),
     };
     let serves_ui = static_dir.is_some();
     // Ends the live feeds on shutdown: graceful shutdown waits for open streams.
@@ -1092,15 +1100,42 @@ pub(crate) async fn save_account_refresh(
     before: &AccountRecord,
     refreshed: AccountRecord,
 ) -> std::result::Result<bool, String> {
-    let version = serde_json::to_vec(before).map_err(|e| e.to_string())?;
     Ok(store
         .update_account(&before.id, |current| {
-            if serde_json::to_vec(current).is_ok_and(|v| v == version) {
-                *current = refreshed;
+            if let Some(merged) = merge_refresh(before, current, &refreshed) {
+                *current = merged;
             }
         })
         .await?
         .is_some())
+}
+
+/// Three-way merge of a refresh: every field the refresh changed is taken unless the
+/// stored record changed that same field meanwhile (a label or billing edit keeps the
+/// rotated tokens and new quotas). Nothing is taken when the account was reconnected
+/// meanwhile (other credentials).
+fn merge_refresh(
+    before: &AccountRecord,
+    current: &AccountRecord,
+    refreshed: &AccountRecord,
+) -> Option<AccountRecord> {
+    let (Ok(serde_json::Value::Object(base)), Ok(serde_json::Value::Object(mut mine))) =
+        (serde_json::to_value(before), serde_json::to_value(current))
+    else {
+        return None;
+    };
+    let Ok(serde_json::Value::Object(theirs)) = serde_json::to_value(refreshed) else {
+        return None;
+    };
+    if base.get("credentials") != mine.get("credentials") {
+        return None;
+    }
+    for (key, value) in theirs {
+        if base.get(&key) == mine.get(&key) {
+            mine.insert(key, value);
+        }
+    }
+    serde_json::from_value(serde_json::Value::Object(mine)).ok()
 }
 
 // Phone access (src/remote.rs). These routes live on the loopback API, behind the
@@ -1266,7 +1301,7 @@ async fn health(
         .challenge
         .filter(|c| (16..=128).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_alphanumeric()))
     {
-        body["proof"] = security::server_proof(state.guard.token(), &challenge).into();
+        body["proof"] = security::server_proof(state.guard.token(), state.port, &challenge).into();
     }
     Json(body)
 }
@@ -3224,10 +3259,52 @@ mod tests {
         assert!(plain.get("proof").is_none());
         let port = server.port();
         server.shutdown().await;
+        // A new client: a pooled keep-alive connection to the stopped server fails
+        // as a broken request, not as a refused connection.
         assert!(matches!(
-            verify_server(&client, format!("http://127.0.0.1:{port}"), &token).await,
+            verify_server(&http(), format!("http://127.0.0.1:{port}"), &token).await,
             Err(LocalServerError::Unreachable)
         ));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A process on another port that passes the challenge on to the real server
+    /// gets a proof for the real server's port, which the client does not accept.
+    #[tokio::test]
+    async fn a_relayed_health_proof_is_not_trusted() {
+        let (server, dir) = start("proof-relay").await;
+        let token = server.api_token().to_owned();
+        let real = server.url();
+        let relay = Router::new().route(
+            "/api/health",
+            get(move |Query(q): Query<HealthQuery>| {
+                let real = real.clone();
+                async move {
+                    let body: Value = http()
+                        .get(format!("{real}/api/health"))
+                        .query(&[("challenge", q.challenge.unwrap_or_default())])
+                        .send()
+                        .await
+                        .unwrap()
+                        .json()
+                        .await
+                        .unwrap();
+                    assert!(body.get("proof").is_some());
+                    Json(body)
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("http://{}", listener.local_addr().unwrap());
+        let relay_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, relay).await;
+        });
+        assert!(matches!(
+            verify_server(&http(), relay_url, &token).await,
+            Err(LocalServerError::Unverified(_))
+        ));
+        relay_task.abort();
+        server.shutdown().await;
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -3330,6 +3407,50 @@ mod tests {
         store.delete_account(&before.id).await.unwrap();
         assert!(!save_account_refresh(&store, &before, result).await.unwrap());
         assert!(store.snapshot().await.accounts.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_label_edit_during_refresh_keeps_the_rotated_token() {
+        let dir = temp_dir("refresh-merge");
+        let store = Store::load_from(&dir);
+        let before: AccountRecord = serde_json::from_value(json!({
+            "id": "fixture", "provider": "codex", "source": "manual", "label": "original",
+            "enabled": true, "credentials": {"refresh_token": "old", "access_token": "a1"}
+        }))
+        .unwrap();
+        store.upsert_account(before.clone()).await.unwrap();
+        let mut result = before.clone();
+        let creds = result.credentials.as_mut().unwrap();
+        creds.refresh_token = Some("rotated".into());
+        creds.access_token = Some("a2".into());
+        result.plan = Some("plus".into());
+        store
+            .update_account(&before.id, |a| a.label = "edited".into())
+            .await
+            .unwrap();
+        save_account_refresh(&store, &before, result.clone())
+            .await
+            .unwrap();
+        let current = store.snapshot().await.accounts.remove(0);
+        assert_eq!(current.label, "edited");
+        assert_eq!(current.plan.as_deref(), Some("plus"));
+        let creds = current.credentials.unwrap();
+        assert_eq!(creds.refresh_token.as_deref(), Some("rotated"));
+
+        // Reconnected meanwhile (other credentials): the refresh is dropped.
+        let stored = store.snapshot().await.accounts.remove(0);
+        store
+            .update_account(&before.id, |a| {
+                a.credentials.as_mut().unwrap().refresh_token = Some("reconnected".into());
+            })
+            .await
+            .unwrap();
+        let mut late = stored.clone();
+        late.plan = Some("pro".into());
+        save_account_refresh(&store, &stored, late).await.unwrap();
+        let current = store.snapshot().await.accounts.remove(0);
+        assert_eq!(current.plan.as_deref(), Some("plus"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

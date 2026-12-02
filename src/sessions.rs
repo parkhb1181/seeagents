@@ -1804,14 +1804,22 @@ async fn send_to_live_session(
     let id = req
         .resume_id
         .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or(&req.session_id)
         .trim()
         .to_owned();
     match req.provider {
         ProviderKind::Codex => {
             let bin = find_cli_binary("codex").ok_or("codex is not installed")?;
-            try_codex_queue_fallback(&bin, &enriched_path(), req.cwd.as_deref(), &id, prompt)
-                .await?;
+            // The thread is named by id; a folder is only a hint, and never one that is
+            // redacted, empty or gone (the queue would fail to start there).
+            let cwd = req
+                .cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.contains(crate::board::redact::MASK) && Path::new(c).is_dir());
+            try_codex_queue_fallback(&bin, &enriched_path(), cwd, &id, prompt).await?;
             Ok(SendSessionPromptResp {
                 ok: true,
                 mode: "live_queued".into(),
@@ -1826,14 +1834,15 @@ async fn send_to_live_session(
     }
 }
 
+/// The clipboard's text. `None` when it holds no text (an image or files, which
+/// `pbpaste` cannot give back): nothing is restored over the message then.
 #[cfg(target_os = "macos")]
 async fn read_clipboard() -> Option<String> {
     let out = tokio::process::Command::new("/usr/bin/pbpaste")
         .output()
         .await
         .ok()?;
-    out.status
-        .success()
+    (out.status.success() && !out.stdout.is_empty())
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -1864,7 +1873,11 @@ async fn frontmost_app_id() -> Option<String> {
 /// stops the send, with the message left on the clipboard.
 #[cfg(target_os = "macos")]
 const LIVE_PASTE_SCRIPT: &str = r#"on claudeInFront()
-  return (id of application (path to frontmost application as text)) starts with "com.anthropic."
+  try
+    return (id of application (path to frontmost application as text)) starts with "com.anthropic."
+  on error
+    return false
+  end try
 end claudeInFront
 set ready to false
 repeat 40 times
@@ -1888,6 +1901,9 @@ async fn paste_into_session_window(
     id: &str,
     prompt: &str,
 ) -> Result<SendSessionPromptResp, String> {
+    // One live send at a time: two would share the clipboard and the front window.
+    static LIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _live = LIVE.lock().await;
     let previous = read_clipboard().await;
     if !crate::platform::copy_to_clipboard(prompt).await {
         return Err("Could not use the clipboard".into());
@@ -1901,6 +1917,15 @@ async fn paste_into_session_window(
         return Err(
             "Its window wasn't found · the message is copied, paste it there with ⌘V".into(),
         );
+    }
+    // Claude already in front (a send from the phone, say) passes the front check at
+    // once, before the link has switched its window to this conversation: give the
+    // switch time first.
+    if front
+        .as_deref()
+        .is_some_and(|f| f.starts_with("com.anthropic."))
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
     }
     let out = tokio::process::Command::new("/usr/bin/osascript")
         .args(["-e", LIVE_PASTE_SCRIPT])
@@ -2998,11 +3023,13 @@ pub async fn run_shell(req: ShellReq) -> Result<ShellResp, String> {
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let waited = tokio::time::timeout(std::time::Duration::from_secs(SHELL_TIMEOUT_SECS), async {
-        let (stdout, stderr, status) = tokio::try_join!(
+        let (stdout, stderr) = tokio::try_join!(
             read_capped(stdout, SHELL_OUTPUT_CAP),
             read_capped(stderr, SHELL_OUTPUT_CAP),
-            child.wait()
         )?;
+        // Reaped only after the pipes closed: while a background child still holds
+        // them the leader's pid stays ours, so a timeout kills the right tree.
+        let status = child.wait().await?;
         Ok::<_, std::io::Error>((stdout, stderr, status))
     })
     .await;

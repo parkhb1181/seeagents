@@ -9,7 +9,8 @@
 //! keeps the last list) and the command is given 15 seconds.
 
 use super::{ModelChoice, ProviderModels};
-use std::io::Read;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -117,14 +118,14 @@ pub fn slug(model: &str, level: Option<&str>, known: &[ModelChoice]) -> (String,
 }
 
 struct Cache {
-    at: Option<Instant>,
+    next_refresh: Option<Instant>,
     models: Vec<ModelChoice>,
     refreshing: bool,
 }
 
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(|| {
     Mutex::new(Cache {
-        at: None,
+        next_refresh: None,
         models: Vec::new(),
         refreshing: false,
     })
@@ -139,31 +140,60 @@ pub fn known() -> Vec<ModelChoice> {
     cache().models.clone()
 }
 
+/// Capture a snapshot when the command exits. A descendant inheriting stdout
+/// cannot keep the reader waiting for pipe EOF. Independent file positions let
+/// us read even if that descendant still writes.
+fn capture_files() -> io::Result<(File, File)> {
+    let path = std::env::temp_dir().join(format!("seeagents-models-{}", uuid::Uuid::new_v4()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let writer = options.open(&path)?;
+    let reader = File::open(&path);
+    std::fs::remove_file(path)?;
+    Ok((writer, reader?))
+}
+
 /// `agy models`, ended after `RUN_FOR`.
 fn run(bin: &Path) -> Option<String> {
+    let (writer, reader) = capture_files().ok()?;
     let mut child = std::process::Command::new(bin)
         .arg("models")
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
+        .stdout(writer)
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        s
-    });
-    let start = Instant::now();
+    let deadline = Instant::now() + RUN_FOR;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let out = reader.join().ok()?;
-                return status.success().then_some(out);
+                if !status.success() {
+                    return None;
+                }
+                let length = reader.metadata().ok()?.len();
+                let mut snapshot = reader.take(length);
+                let mut bytes = Vec::new();
+                let mut buf = [0; 8192];
+                while Instant::now() < deadline {
+                    let n = snapshot.read(&mut buf).ok()?;
+                    if n == 0 {
+                        return String::from_utf8(bytes).ok();
+                    }
+                    bytes.extend_from_slice(&buf[..n]);
+                }
+                return None;
             }
-            Ok(None) if start.elapsed() < RUN_FOR => {
-                std::thread::sleep(Duration::from_millis(50));
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(
+                    Duration::from_millis(50)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
             }
             _ => {
                 let _ = child.kill();
@@ -176,15 +206,19 @@ fn run(bin: &Path) -> Option<String> {
 
 fn refresh(bin: &Path) {
     let models = run(bin).map(|out| parse(&out)).unwrap_or_default();
-    let mut c = cache();
-    c.refreshing = false;
-    // A failed or empty refresh keeps the last list; it is asked again later.
-    if !models.is_empty() {
-        c.models = models;
-        c.at = Some(Instant::now());
-    } else if c.at.is_none() {
-        // First try failed: try again on a later request, not on every one at once.
-        c.at = Some(Instant::now() - FRESH_FOR + Duration::from_secs(60));
+    cache().finish_refresh(models, Instant::now());
+}
+
+impl Cache {
+    fn finish_refresh(&mut self, models: Vec<ModelChoice>, now: Instant) {
+        self.refreshing = false;
+        let delay = if models.is_empty() {
+            Duration::from_secs(60)
+        } else {
+            self.models = models;
+            FRESH_FOR
+        };
+        self.next_refresh = Some(now + delay);
     }
 }
 
@@ -203,8 +237,8 @@ pub fn provider_models(bin: Option<&Path>) -> ProviderModels {
     };
     let (first, stale) = {
         let mut c = cache();
-        let first = c.at.is_none() && !c.refreshing;
-        let stale = c.at.is_some_and(|at| at.elapsed() >= FRESH_FOR) && !c.refreshing;
+        let first = c.next_refresh.is_none() && !c.refreshing;
+        let stale = c.next_refresh.is_some_and(|at| Instant::now() >= at) && !c.refreshing;
         if first || stale {
             c.refreshing = true;
         }
@@ -234,6 +268,65 @@ gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n\
 gemini-pro-orchestrator\tOrchestrator (Carbon)\n\
 claude-opus-5-5-high\tClaude Opus 5.5 (High)\n\
 bad slug\tNope\n";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inherited_stdout_does_not_delay_a_completed_listing() {
+        use std::os::unix::fs::PermissionsExt;
+        let _slot = super::super::owned::test_gate::slot().await;
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let bin = dir.join("fake-models");
+        std::fs::write(
+            &bin,
+            r#"#!/usr/bin/env python3
+import os, signal, sys, time
+from pathlib import Path
+assert sys.argv[1:] == ["models"]
+if os.fork() == 0:
+    signal.alarm(60)
+    while not Path(__file__).with_name("release").exists():
+        time.sleep(0.01)
+    Path(__file__).with_name("done").touch()
+    os._exit(0)
+print("sample\tSample", flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let task = tokio::task::spawn_blocking(move || run(&bin));
+        let result = tokio::time::timeout(RUN_FOR * 2, task).await;
+        std::fs::write(dir.join("release"), []).unwrap();
+        tokio::time::timeout(RUN_FOR, async {
+            while !dir.join("done").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(
+            result.unwrap().unwrap().as_deref(),
+            Some("sample\tSample\n")
+        );
+    }
+
+    #[test]
+    fn failed_refresh_preserves_models_and_delays_the_next_attempt() {
+        let mut cache = Cache {
+            next_refresh: None,
+            models: Vec::new(),
+            refreshing: true,
+        };
+        let success = Instant::now();
+        cache.finish_refresh(parse(OUT), success);
+        assert_eq!(cache.next_refresh, Some(success + FRESH_FOR));
+        let failed = success + FRESH_FOR;
+        cache.finish_refresh(Vec::new(), failed);
+        assert!(!cache.models.is_empty());
+        assert!(!cache.refreshing);
+        assert_eq!(cache.next_refresh, Some(failed + Duration::from_secs(60)));
+    }
 
     #[test]
     fn levels_are_grouped_under_their_model() {

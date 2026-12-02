@@ -19,7 +19,7 @@ use crate::{
     updater,
 };
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{Path, Query, State},
     http::StatusCode,
@@ -2797,10 +2797,56 @@ const BOARD_FRESH: Duration = Duration::from_millis(800);
 /// How long a request without any cached board waits for the first build.
 const BOARD_FIRST_BUILD_WAIT: Duration = Duration::from_secs(120);
 
+/// Private access index built from exactly the sessions in the serialized board.
+/// The unredacted paths never go into the HTTP response.
+#[derive(Default)]
+pub(crate) struct BoardAccess {
+    pub(crate) sessions: HashMap<String, HashMap<String, String>>,
+    pub(crate) folders: std::collections::HashSet<String>,
+}
+
+impl BoardAccess {
+    fn from_snapshot(board: &board::BoardSnapshot) -> Self {
+        let mut access = Self::default();
+        let groups = &board.groups;
+        for session in groups
+            .running
+            .iter()
+            .chain(&groups.needs)
+            .chain(&groups.failed)
+            .chain(&groups.stopped)
+            .chain(&groups.done)
+        {
+            if let Some(cwd) = &session.actual_cwd {
+                access
+                    .sessions
+                    .entry(session.provider.to_owned())
+                    .or_default()
+                    .insert(session.id.clone(), cwd.clone());
+            }
+            // Folder-only requests are restricted to paths shown on the board.
+            if let Some(cwd) = &session.cwd {
+                access.folders.insert(cwd.clone());
+            }
+        }
+        access
+    }
+
+    pub(crate) fn cwd(&self, provider: &str, id: &str) -> Option<String> {
+        self.sessions.get(provider)?.get(id).cloned()
+    }
+}
+
+#[derive(Clone, Default)]
+struct CachedBoard {
+    body: Bytes,
+    access: Arc<BoardAccess>,
+}
+
 /// Last serialized board per `all` flag (index 0 = default, 1 = `all=1`).
 #[derive(Default)]
 struct BoardCache {
-    last: [Option<(Instant, Bytes)>; 2],
+    last: [Option<(Instant, CachedBoard)>; 2],
     building: [bool; 2],
     generation: u64,
 }
@@ -2846,7 +2892,13 @@ fn board_json(body: Bytes) -> axum::response::Response {
 async fn rebuild_board(index: usize) -> std::result::Result<Bytes, String> {
     let include_old_done = index == 1;
     rebuild_board_with(index, move || {
-        serde_json::to_vec(&board::build_board(include_old_done)).map_err(|e| e.to_string())
+        let board = board::build_board(include_old_done);
+        let access = Arc::new(BoardAccess::from_snapshot(&board));
+        let body = serde_json::to_vec(&board).map_err(|e| e.to_string())?;
+        Ok(CachedBoard {
+            body: Bytes::from(body),
+            access,
+        })
     })
     .await
 }
@@ -2854,7 +2906,7 @@ async fn rebuild_board(index: usize) -> std::result::Result<Bytes, String> {
 /// Run `build` on the blocking pool, then store its result and clear `building`.
 async fn rebuild_board_with<F>(index: usize, build: F) -> std::result::Result<Bytes, String>
 where
-    F: FnOnce() -> std::result::Result<Vec<u8>, String> + Send + 'static,
+    F: FnOnce() -> std::result::Result<CachedBoard, String> + Send + 'static,
 {
     let generation = BOARD_CACHE.lock().map_err(|e| e.to_string())?.generation;
     let built = tokio::task::spawn_blocking(build)
@@ -2866,37 +2918,71 @@ where
         if cache.generation != generation {
             return Err("board settings changed during build".into());
         }
-        if let Ok(bytes) = &built {
-            cache.last[index] = Some((Instant::now(), Bytes::from(bytes.clone())));
+        if let Ok(board) = &built {
+            cache.last[index] = Some((Instant::now(), board.clone()));
         }
     }
-    built.map(Bytes::from)
+    built.map(|board| board.body)
 }
 
-/// The default board for in-process callers (the desktop shell's tray): the cached
-/// body, refreshed in the background when it is older than [`BOARD_FRESH`]. Never
-/// waits for a build; `None` until the first board exists.
-pub(crate) async fn cached_board() -> Option<Bytes> {
+/// Return the existing snapshot immediately, starting at most one background
+/// rebuild per flag. The callback is also injectable for isolated cache tests.
+fn cached_board_with(
+    cache: &std::sync::Mutex<BoardCache>,
+    index: usize,
+    rebuild: impl FnOnce(),
+) -> Option<CachedBoard> {
     let (cached, start_rebuild) = {
-        let mut cache = BOARD_CACHE.lock().ok()?;
-        let cached = cache.last[0].clone();
+        let mut cache = cache.lock().ok()?;
+        let cached = cache.last[index].clone();
         let fresh = cached
             .as_ref()
             .is_some_and(|(built, _)| built.elapsed() < BOARD_FRESH);
-        let start = !fresh && !cache.building[0];
+        let start = !fresh && !cache.building[index];
         if start {
-            cache.building[0] = true;
+            cache.building[index] = true;
         }
         (cached, start)
     };
     if start_rebuild {
-        tokio::spawn(async {
-            if let Err(e) = rebuild_board(0).await {
+        rebuild();
+    }
+    cached.map(|(_, body)| body)
+}
+
+fn cached_board_for(index: usize) -> Option<CachedBoard> {
+    cached_board_with(&BOARD_CACHE, index, || {
+        tokio::spawn(async move {
+            if let Err(e) = rebuild_board(index).await {
                 tracing::warn!(error = %e, "background board rebuild failed");
             }
         });
-    }
-    cached.map(|(_, body)| body)
+    })
+}
+
+/// The default board for in-process callers: the cached body, refreshed in the
+/// background when it is older than BOARD_FRESH. Never waits for a build;
+/// None until the first board exists.
+pub(crate) async fn cached_board() -> Option<Bytes> {
+    cached_board_for(0).map(|board| board.body)
+}
+
+/// Phone authorization and session folder lookup use the same cached generation
+/// as the board response, with no log reads or process probes on the request path.
+pub(crate) fn cached_board_access() -> Option<Arc<BoardAccess>> {
+    cached_board_for(0).map(|board| board.access)
+}
+
+fn board_not_ready() -> axum::response::Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({ "error": "board is still being built" })),
+    )
+        .into_response()
+}
+
+fn phone_board_response(body: Option<Bytes>) -> axum::response::Response {
+    body.map(board_json).unwrap_or_else(board_not_ready)
 }
 
 /// Agent board: sessions grouped by status, each with subagent summaries and a
@@ -2905,9 +2991,17 @@ pub(crate) async fn cached_board() -> Option<Bytes> {
 /// Rebuilding can take seconds on a large log history, so once one board exists
 /// requests never wait for a rebuild: they get the last board and at most one
 /// background rebuild runs per flag.
-async fn get_board(Query(q): Query<BoardQuery>) -> impl IntoResponse {
+async fn get_board(
+    Query(q): Query<BoardQuery>,
+    phone: Option<Extension<security::InProcess>>,
+) -> impl IntoResponse {
     let include_old_done = matches!(q.all.as_deref(), Some("1") | Some("true") | Some("yes"));
     let index = usize::from(include_old_done);
+    // Phone RPCs must not wait for the initial scan of local histories.
+    // Return a retryable 503 until a snapshot exists, then serve even stale data.
+    if phone.is_some() {
+        return phone_board_response(cached_board_for(index).map(|board| board.body));
+    }
     let (cached, start_rebuild) = match BOARD_CACHE.lock() {
         Ok(mut cache) => {
             let cached = cache.last[index].clone();
@@ -2923,7 +3017,7 @@ async fn get_board(Query(q): Query<BoardQuery>) -> impl IntoResponse {
         Err(_) => (None, true),
     };
 
-    if let Some((_, body)) = cached {
+    if let Some((_, board)) = cached {
         if start_rebuild {
             tokio::spawn(async move {
                 if let Err(e) = rebuild_board(index).await {
@@ -2931,7 +3025,7 @@ async fn get_board(Query(q): Query<BoardQuery>) -> impl IntoResponse {
                 }
             });
         }
-        return board_json(body);
+        return board_json(board.body);
     }
 
     if start_rebuild {
@@ -2956,19 +3050,15 @@ async fn get_board(Query(q): Query<BoardQuery>) -> impl IntoResponse {
     while Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if let Ok(cache) = BOARD_CACHE.lock() {
-            if let Some((_, body)) = &cache.last[index] {
-                return board_json(body.clone());
+            if let Some((_, board)) = &cache.last[index] {
+                return board_json(board.body.clone());
             }
             if !cache.building[index] {
                 break;
             }
         }
     }
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({ "error": "board is still being built" })),
-    )
-        .into_response()
+    board_not_ready()
 }
 
 /// Redacted event list (newest 400) of one subagent transcript.
@@ -3906,11 +3996,100 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn board_access_keeps_private_cwd_out_of_the_response() {
+        let dir = temp_dir("board-access");
+        let projects = dir.join("projects");
+        let file = projects.join("rollout.jsonl");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::write(
+            &file,
+            json!({"type":"session_meta","payload":{"id":"fixture","cwd":"/fixture/private","timestamp":"2026-01-01T00:00:00Z"}}).to_string() + "\n",
+        ).unwrap();
+        let mut snapshot = board::build_board_from(
+            &board::Roots {
+                codex_sessions: Some(projects),
+                ..board::Roots::default()
+            },
+            std::time::SystemTime::now(),
+            &board::process::ProcessSnapshot::unreliable(),
+            false,
+        );
+        let groups = &mut snapshot.groups;
+        let session = groups
+            .running
+            .iter_mut()
+            .chain(&mut groups.needs)
+            .chain(&mut groups.failed)
+            .chain(&mut groups.stopped)
+            .chain(&mut groups.done)
+            .find(|s| s.id == "fixture")
+            .unwrap();
+        assert_eq!(session.actual_cwd.as_deref(), Some("/fixture/private"));
+        // Simulate redaction without changing the shared redaction settings.
+        session.cwd = Some("/fixture/[REDACTED]".into());
+        let access = BoardAccess::from_snapshot(&snapshot);
+        assert_eq!(
+            access.cwd("codex", "fixture").as_deref(),
+            Some("/fixture/private")
+        );
+        assert!(access.cwd("claude", "fixture").is_none());
+        assert!(access.folders.contains("/fixture/[REDACTED]"));
+        assert!(!access.folders.contains("/fixture/private"));
+        let body = serde_json::to_string(&snapshot).unwrap();
+        assert!(!body.contains("/fixture/private"));
+        assert!(!body.contains("actual_cwd"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn phone_board_returns_immediately_while_a_build_is_pending() {
+        let cache = std::sync::Mutex::new(BoardCache::default());
+        for index in 0..2 {
+            let first = cached_board_with(&cache, index, || {});
+            assert_eq!(
+                phone_board_response(first.map(|board| board.body)).status(),
+                503
+            );
+            assert!(cache.lock().unwrap().building[index]);
+            let pending = cached_board_with(&cache, index, || panic!("duplicate rebuild"));
+            assert_eq!(
+                phone_board_response(pending.map(|board| board.body)).status(),
+                503
+            );
+
+            let stale = Bytes::from_static(b"{}");
+            {
+                let mut cache = cache.lock().unwrap();
+                cache.last[index] = Some((
+                    Instant::now() - BOARD_FRESH,
+                    CachedBoard {
+                        body: stale.clone(),
+                        ..CachedBoard::default()
+                    },
+                ));
+                cache.building[index] = false;
+            }
+            let stale_result = cached_board_with(&cache, index, || {});
+            assert_eq!(stale_result.as_ref().map(|board| &board.body), Some(&stale));
+            assert_eq!(
+                phone_board_response(stale_result.map(|board| board.body)).status(),
+                200
+            );
+            assert!(cache.lock().unwrap().building[index]);
+            let pending = cached_board_with(&cache, index, || panic!("duplicate rebuild"));
+            assert_eq!(pending.map(|board| board.body), Some(stale));
+        }
+    }
+
     #[tokio::test]
     async fn an_invalidated_build_cannot_return_or_publish_its_old_board() {
         let result = rebuild_board_with(0, || {
             invalidate_board_cache();
-            Ok(b"before the settings change".to_vec())
+            Ok(CachedBoard {
+                body: Bytes::from_static(b"before the settings change"),
+                ..CachedBoard::default()
+            })
         })
         .await;
         assert!(result.is_err());
@@ -3935,7 +4114,10 @@ mod tests {
             let _ = tokio::spawn(rebuild_board_with(INDEX, move || {
                 let _ = wait.recv_timeout(Duration::from_secs(5));
                 done.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok(b"{}".to_vec())
+                Ok(CachedBoard {
+                    body: Bytes::from_static(b"{}"),
+                    ..CachedBoard::default()
+                })
             }))
             .await;
         });

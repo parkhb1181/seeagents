@@ -1,0 +1,258 @@
+import SwiftUI
+
+@main
+struct SeeAgentsApp: App {
+    @StateObject private var store = HostStore()
+
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environmentObject(store)
+                .preferredColorScheme(.dark)
+        }
+    }
+}
+
+private let appBackground = Color(red: 0.06, green: 0.075, blue: 0.067)
+
+struct RootView: View {
+    @EnvironmentObject var store: HostStore
+    /// The link to open next: a fresh pairing link once, otherwise the host's page.
+    @State private var opening: URL?
+    @State private var scanning = false
+    @State private var managing = false
+    @State private var state: PhoneWebView.LoadState = .loading
+    @State private var reload = 0
+
+    var body: some View {
+        ZStack {
+            appBackground.ignoresSafeArea()
+            if let url = opening ?? store.current.flatMap({ URL(string: $0.url) }) {
+                PhoneWebView(url: url, reloadToken: reload) { state = $0 }
+                    .ignoresSafeArea(edges: .bottom)
+                    .opacity(isFailed ? 0 : 1)
+                if isFailed { failedView }
+                if state == .loading { ProgressView().tint(.secondary) }
+                hostButton
+            } else {
+                WelcomeView(scan: { scanning = true })
+            }
+        }
+        .sheet(isPresented: $scanning) {
+            ScanSheet { link in
+                scanning = false
+                _ = store.add(link)
+                opening = link.pairURL
+            }
+        }
+        .sheet(isPresented: $managing) {
+            HostsSheet(scan: {
+                managing = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { scanning = true }
+            }, choose: { host in
+                managing = false
+                opening = nil
+                store.use(host)
+                reload += 1
+            })
+        }
+        .onChange(of: state) { _, new in
+            // After the one pairing load, later reloads go to the plain page.
+            if new == .loaded, opening != nil {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { opening = nil }
+            }
+        }
+    }
+
+    private var isFailed: Bool {
+        if case .failed = state { return true }
+        return false
+    }
+
+    private var failedView: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.system(size: 34))
+                .foregroundStyle(.secondary)
+            Text("PC에 연결할 수 없습니다")
+                .font(.headline)
+            if case let .failed(message) = state {
+                Text(message).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            Text("PC에서 SeeAgents가 켜져 있는지, 같은 네트워크(또는 중계)에 연결돼 있는지 확인하세요.")
+                .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            HStack(spacing: 10) {
+                Button("다시 시도") { reload += 1 }.buttonStyle(.borderedProminent)
+                Button("다른 PC") { managing = true }.buttonStyle(.bordered)
+            }
+        }
+        .padding(28)
+    }
+
+    /// Small, out-of-the-way entry to switch PCs or scan a new code.
+    private var hostButton: some View {
+        VStack {
+            HStack {
+                Spacer()
+                Button { managing = true } label: {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("연결한 PC")
+                .opacity(0.55)
+            }
+            Spacer()
+        }
+        .padding(.top, -6)
+    }
+}
+
+struct WelcomeView: View {
+    var scan: () -> Void
+
+    var body: some View {
+        VStack(spacing: 18) {
+            Spacer()
+            Image(systemName: "qrcode.viewfinder")
+                .font(.system(size: 56, weight: .light))
+                .foregroundStyle(Color.accentColor)
+            Text("SeeAgents")
+                .font(.largeTitle.bold())
+            Text("PC의 SeeAgents에서 설정 → 모바일 연결을 열고\n화면의 QR 코드를 스캔하세요.")
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button(action: scan) {
+                Label("QR 코드로 연결", systemImage: "camera.viewfinder")
+                    .frame(maxWidth: .infinity, minHeight: 50)
+            }
+            .buttonStyle(.borderedProminent)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 24)
+        }
+        .padding()
+    }
+}
+
+struct ScanSheet: View {
+    var onLink: (PairingLink) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var allowed: Bool?
+    @State private var problem: String?
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                switch allowed {
+                case .some(true):
+                    QRScanner { code in
+                        if let link = PairingLink(scanned: code) {
+                            onLink(link)
+                        } else {
+                            problem = "SeeAgents 연결 QR 코드가 아닙니다. PC의 모바일 연결 화면에 있는 코드를 스캔하세요."
+                        }
+                    }
+                    .ignoresSafeArea()
+                    .id(problem ?? "")
+                    RoundedRectangle(cornerRadius: 18)
+                        .strokeBorder(.white.opacity(0.7), lineWidth: 2)
+                        .frame(width: 240, height: 240)
+                case .some(false):
+                    VStack(spacing: 12) {
+                        Text("카메라 권한이 필요합니다").font(.headline)
+                        Text("설정 → SeeAgents → 카메라를 켜 주세요.").foregroundStyle(.secondary)
+                        Button("설정 열기") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .padding()
+                case .none:
+                    ProgressView()
+                }
+                if let problem {
+                    VStack {
+                        Spacer()
+                        Text(problem)
+                            .font(.footnote)
+                            .padding(12)
+                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                            .padding()
+                    }
+                }
+            }
+            .navigationTitle("QR 코드 스캔")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("닫기") { dismiss() } }
+            }
+            .task { allowed = await CameraAccess.request() }
+        }
+    }
+}
+
+struct HostsSheet: View {
+    @EnvironmentObject var store: HostStore
+    var scan: () -> Void
+    var choose: (Host) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var renaming: Host?
+    @State private var newName = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(store.hosts) { host in
+                        Button { choose(host) } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(host.name).foregroundStyle(.primary)
+                                    Text(host.url).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if store.current?.url == host.url {
+                                    Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                                }
+                            }
+                        }
+                        .swipeActions {
+                            Button(role: .destructive) { store.remove(host) } label: {
+                                Label("삭제", systemImage: "trash")
+                            }
+                            Button {
+                                newName = host.name
+                                renaming = host
+                            } label: {
+                                Label("이름 바꾸기", systemImage: "pencil")
+                            }
+                        }
+                    }
+                } footer: {
+                    Text("목록에서 지워도 PC 쪽 연결은 남아 있습니다. 완전히 해제하려면 PC의 모바일 연결 화면에서 이 기기를 삭제하세요.")
+                }
+                Section {
+                    Button(action: scan) { Label("새 PC 연결(QR 스캔)", systemImage: "qrcode.viewfinder") }
+                }
+            }
+            .navigationTitle("연결한 PC")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("완료") { dismiss() } }
+            }
+            .alert("이름 바꾸기", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+                TextField("이름", text: $newName)
+                Button("취소", role: .cancel) { renaming = nil }
+                Button("저장") {
+                    if let host = renaming { store.rename(host, to: newName) }
+                    renaming = nil
+                }
+            }
+        }
+    }
+}

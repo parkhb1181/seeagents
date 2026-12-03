@@ -61,7 +61,7 @@ function SessionLimitBanner({ session, onSwitch }: LimitBannerProps) {
         resume: { session_id: session.id },
       })
       .then(
-        () => setDone(at.toISOString()),
+        (saved) => setDone(saved.next_run ?? at.toISOString()),
         (e: unknown) => setError(scheduleError(t, e)),
       ).finally(() => { scheduleLock.current = false; setScheduling(false); });
   };

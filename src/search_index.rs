@@ -30,7 +30,7 @@ use rusqlite::{
 };
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::{BufReader, Read},
     path::{Path, PathBuf},
@@ -291,9 +291,12 @@ struct Candidate {
 }
 
 fn candidates(roots: &Roots, stop: &dyn Fn() -> bool) -> Vec<Candidate> {
-    let mut out: Vec<Candidate> = files_in_root_order(roots, stop)
-        .into_iter()
-        .map(|(kind, path, modified)| Candidate {
+    let mut out = Vec::new();
+    for (kind, path, modified) in files_in_root_order(roots, stop) {
+        if stop() {
+            return Vec::new();
+        }
+        out.push(Candidate {
             source: match kind {
                 LogKind::Claude => Source::Claude,
                 LogKind::Codex => Source::Codex,
@@ -301,13 +304,16 @@ fn candidates(roots: &Roots, stop: &dyn Fn() -> bool) -> Vec<Candidate> {
             path,
             modified,
             agy: None,
-        })
-        .collect();
+        });
+    }
     for root in &roots.antigravity {
         if stop() {
             return Vec::new();
         }
         for entry in antigravity::index_entries(root, stop) {
+            if stop() {
+                return Vec::new();
+            }
             out.push(Candidate {
                 source: Source::Antigravity,
                 path: entry.transcript.clone(),
@@ -316,18 +322,30 @@ fn candidates(roots: &Roots, stop: &dyn Fn() -> bool) -> Vec<Candidate> {
             });
         }
     }
-    // Most recent first: what people look for most becomes searchable first.
-    if stop() {
-        return Vec::new();
+    // Most recent first, preserving root order for ties. Incremental ordering
+    // allows cancellation between entries instead of waiting on one large sort.
+    let mut ordered = BTreeMap::new();
+    for (index, candidate) in out.into_iter().enumerate() {
+        if stop() {
+            return Vec::new();
+        }
+        ordered.insert((std::cmp::Reverse(candidate.modified), index), candidate);
     }
-    out.sort_by_key(|c| std::cmp::Reverse(c.modified));
     let mut ids = HashSet::new();
-    out.retain(|c| {
-        c.agy
+    let mut result = Vec::with_capacity(ordered.len());
+    for candidate in ordered.into_values() {
+        if stop() {
+            return Vec::new();
+        }
+        if candidate
+            .agy
             .as_ref()
             .is_none_or(|entry| ids.insert(entry.id.clone()))
-    });
-    out
+        {
+            result.push(candidate);
+        }
+    }
+    result
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1225,6 +1243,27 @@ mod tests {
         search_in(&f.conn, &f.roots, q, 20, Local::now())
             .unwrap()
             .hits
+    }
+
+    #[test]
+    fn cancelled_candidate_scan_does_not_return_partial_candidates() {
+        let f = fixture("cancel-candidates");
+        let checks = std::cell::Cell::new(0);
+        let stop = || {
+            checks.set(checks.get() + 1);
+            false
+        };
+        assert_eq!(candidates(&f.roots, &stop).len(), 3);
+        let total = checks.get();
+        checks.set(0);
+        assert!(
+            candidates(&f.roots, &|| {
+                checks.set(checks.get() + 1);
+                checks.get() >= total - 1
+            })
+            .is_empty()
+        );
+        fs::remove_dir_all(&f.dir).ok();
     }
 
     #[test]

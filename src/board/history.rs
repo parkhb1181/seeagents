@@ -165,6 +165,9 @@ pub(crate) fn files_in_root_order(
         // `<projects>/<proj>/<sessionId>.jsonl` only; subagent files live deeper.
         jsonl_files_until(root, 2, &mut files, stop);
         for (path, modified) in files {
+            if stop() {
+                return Vec::new();
+            }
             if seen.insert(path.clone()) {
                 out.push((LogKind::Claude, path, modified));
             }
@@ -174,6 +177,9 @@ pub(crate) fn files_in_root_order(
         let mut files = Vec::new();
         jsonl_files_until(root, 5, &mut files, stop);
         for (path, modified) in files {
+            if stop() {
+                return Vec::new();
+            }
             if seen.insert(path.clone()) {
                 out.push((LogKind::Codex, path, modified));
             }

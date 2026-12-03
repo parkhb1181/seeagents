@@ -1086,14 +1086,16 @@ async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings)
             );
         }
     }
-    if old.updates.auto != new.updates.auto {
-        state
+    if old.updates.auto != new.updates.auto
+        && let Err(error) = state
             .updater
             .set_prefs(updater::UpdatePrefsReq {
                 auto_check: Some(new.updates.auto),
                 auto_install_releases: Some(new.updates.auto),
             })
-            .await;
+            .await
+    {
+        tracing::warn!(%error, "update preferences could not be saved");
     }
 }
 
@@ -1554,32 +1556,14 @@ struct DiscoverReq {
 /// Add newly found local logins and refresh the credentials of known ones, keeping
 /// what the user set by hand (label, billing, notes, banked resets).
 async fn merge_discovered(state: &AppState, discovered: Vec<AccountRecord>) -> (usize, usize) {
-    let existing = state.store.snapshot().await;
     let mut added = 0usize;
     let mut updated = 0usize;
-
-    for mut acc in discovered {
-        if let Some(prev) = existing.accounts.iter().find(|a| a.id == acc.id) {
-            // Preserve user billing, label, native note, manual banked resets
-            acc.billing = prev.billing.clone();
-            acc.manual_banked_resets = prev.manual_banked_resets.clone();
-            // Keep a label the user chose; the placeholder ones (old Korean, new English) may be replaced.
-            if !prev.label.is_empty() && !providers::is_placeholder_label(&prev.label) {
-                acc.label = prev.label.clone();
-            }
-            if prev.native_app_note.is_some() {
-                acc.native_app_note = prev.native_app_note.clone();
-            }
-            // A disabled account stays disabled.
-            acc.enabled = prev.enabled;
-            let _ = state.store.upsert_account(acc).await;
-            updated += 1;
-        } else if crate::models::is_duplicate_login(&acc, &existing.accounts) {
-            // Already connected another way (OAuth, manual): not a second account.
-            continue;
-        } else {
-            let _ = state.store.upsert_account(acc).await;
-            added += 1;
+    for acc in discovered {
+        match state.store.merge_discovered_account(acc).await {
+            Ok(Some(true)) => added += 1,
+            Ok(Some(false)) => updated += 1,
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "discovered account could not be saved"),
         }
     }
     (added, updated)
@@ -2902,7 +2886,10 @@ async fn patch_update_prefs(
     State(state): State<Arc<AppState>>,
     Json(req): Json<updater::UpdatePrefsReq>,
 ) -> impl IntoResponse {
-    Json(state.updater.set_prefs(req).await)
+    match state.updater.set_prefs(req).await {
+        Ok(status) => Json(status).into_response(),
+        Err(error) => error_json(StatusCode::INTERNAL_SERVER_ERROR, "storage_failed", &error),
+    }
 }
 
 #[derive(Deserialize, Default)]

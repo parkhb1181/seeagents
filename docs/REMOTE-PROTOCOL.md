@@ -151,9 +151,11 @@ Session transcript, subagent and diff reads accept `claude`, `codex` and `antigr
 
 `POST`: `/api/sessions/send` (no `cwd` from the phone: the desktop uses the board's),
 `/api/sessions/stop`, `/api/approvals/{id}`, `/api/sessions/{provider}/{id}/permission-mode`
-(a session on the board only), `/api/phone/approve` (single-use ticket only).
+(a session on the board only), `/api/phone/approve` (single-use ticket only),
+`/api/sessions/new` (only an existing board folder, no shell prompts or worktrees),
+and `/api/attachments` (message images only, server-chosen names).
 
-Never: shell commands, Trash, new sessions, settings changes, accounts, OAuth, updates, quit,
+Never: shell commands, Trash, settings changes, accounts, OAuth, updates, quit,
 windows, phone management.
 
 ## Phone live replies, notification rules and multiple computers

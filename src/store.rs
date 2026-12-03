@@ -12,6 +12,18 @@ pub struct Store {
     server_lease: Option<Arc<crate::server::DataDirLease>>,
 }
 
+fn preserve_discovered_fields(account: &mut AccountRecord, previous: &AccountRecord) {
+    account.enabled = previous.enabled;
+    account.billing = previous.billing.clone();
+    account.manual_banked_resets = previous.manual_banked_resets.clone();
+    if !previous.label.is_empty() && !crate::providers::is_placeholder_label(&previous.label) {
+        account.label = previous.label.clone();
+    }
+    if previous.native_app_note.is_some() {
+        account.native_app_note = previous.native_app_note.clone();
+    }
+}
+
 fn legacy_local_login(old: &AccountRecord, new: &AccountRecord) -> bool {
     use crate::models::{AccountSource, ProviderKind};
     if old.source != AccountSource::LocalAuto
@@ -296,13 +308,35 @@ impl Store {
         self.data.read().await.clone()
     }
 
-    pub async fn upsert_account(
+    pub async fn upsert_account(&self, account: AccountRecord) -> Result<AccountRecord, String> {
+        self.merge_account(account, false)
+            .await
+            .map(|result| result.expect("ordinary upsert cannot skip an account").0)
+    }
+
+    /// Return whether a discovered account was inserted, or None for a duplicate login.
+    pub async fn merge_discovered_account(
+        &self,
+        account: AccountRecord,
+    ) -> Result<Option<bool>, String> {
+        self.merge_account(account, true)
+            .await
+            .map(|result| result.map(|(_, added)| added))
+    }
+
+    async fn merge_account(
         &self,
         mut account: AccountRecord,
-    ) -> Result<AccountRecord, String> {
+        discovery: bool,
+    ) -> Result<Option<(AccountRecord, bool)>, String> {
         let guard = self.data.clone().write_owned().await;
         let mut staged = guard.clone();
+        let added;
         if let Some(existing) = staged.accounts.iter_mut().find(|a| a.id == account.id) {
+            added = false;
+            if discovery {
+                preserve_discovered_fields(&mut account, existing);
+            }
             // Discovery syncs a fresh record, so its parser has no cached quota to retain.
             if account.provider == crate::models::ProviderKind::Codex
                 && account.source == crate::models::AccountSource::LocalAuto
@@ -312,6 +346,8 @@ impl Store {
                 account.extra_credits_balance = existing.extra_credits_balance;
             }
             *existing = account.clone();
+        } else if discovery && crate::models::is_duplicate_login(&account, &staged.accounts) {
+            return Ok(None);
         } else if let Some(previous) = staged
             .accounts
             .iter_mut()
@@ -319,23 +355,15 @@ impl Store {
         {
             // Retain the legacy id: profiles and existing sessions reference it.
             account.id = previous.id.clone();
-            account.enabled = previous.enabled;
-            account.billing = previous.billing.clone();
-            account.manual_banked_resets = previous.manual_banked_resets.clone();
-            if !previous.label.is_empty()
-                && !crate::providers::is_placeholder_label(&previous.label)
-            {
-                account.label = previous.label.clone();
-            }
-            if previous.native_app_note.is_some() {
-                account.native_app_note = previous.native_app_note.clone();
-            }
+            added = false;
+            preserve_discovered_fields(&mut account, previous);
             *previous = account.clone();
         } else {
+            added = true;
             staged.accounts.push(account.clone());
         }
         self.commit(guard, staged).await?;
-        Ok(account)
+        Ok(Some((account, added)))
     }
 
     pub async fn update_account<F>(&self, id: &str, f: F) -> Result<Option<AccountRecord>, String>
@@ -463,15 +491,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(separate.label, "B");
+        assert_eq!(
+            store
+                .merge_discovered_account(make("claude-local-account-a", "a", "A"))
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            store
+                .merge_discovered_account(make("claude-local-account-c", "c", "C"))
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            store
+                .merge_discovered_account(make("claude-local-account-c", "c", "C"))
+                .await
+                .unwrap(),
+            Some(false)
+        );
         let same = store
-            .upsert_account(make("claude-local-account-a", "a", "A"))
+            .snapshot()
             .await
+            .accounts
+            .into_iter()
+            .find(|a| a.id == "claude-local-default")
             .unwrap();
         assert_eq!(
             (same.id.as_str(), same.label.as_str()),
             ("claude-local-default", "Custom A")
         );
-        assert_eq!(store.snapshot().await.accounts.len(), 2);
+        assert_eq!(store.snapshot().await.accounts.len(), 3);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

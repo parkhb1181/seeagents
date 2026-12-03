@@ -311,10 +311,18 @@ impl UpdateManager {
         self.inner.read().await.clone()
     }
 
-    pub async fn set_prefs(&self, req: UpdatePrefsReq) -> UpdateStatus {
+    pub async fn set_prefs(&self, req: UpdatePrefsReq) -> Result<UpdateStatus, String> {
+        self.set_prefs_at(req, prefs_path()).await
+    }
+
+    async fn set_prefs_at(
+        &self,
+        req: UpdatePrefsReq,
+        path: Option<PathBuf>,
+    ) -> Result<UpdateStatus, String> {
         let mut g = Arc::clone(&self.inner).write_owned().await;
         // Retain ordering even if the HTTP caller disconnects during the write.
-        match tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let mut next = g.prefs.clone();
             if let Some(v) = req.auto_check {
                 next.auto_check = v;
@@ -322,26 +330,14 @@ impl UpdateManager {
             if let Some(v) = req.auto_install_releases {
                 next.auto_install_releases = v;
             }
-            let result = prefs_path()
-                .ok_or_else(|| std::io::Error::other("No preferences directory"))
-                .and_then(|path| save_prefs(&path, &next));
-            if let Err(error) = result {
-                let mut status = g.clone();
-                status.last_error = Some(format!("Could not save update preferences: {error}"));
-                return status;
-            }
+            path.ok_or_else(|| std::io::Error::other("No preferences directory"))
+                .and_then(|path| save_prefs(&path, &next))
+                .map_err(|error| format!("Could not save update preferences: {error}"))?;
             g.prefs = next;
-            g.clone()
+            Ok(g.clone())
         })
         .await
-        {
-            Ok(status) => status,
-            Err(error) => {
-                let mut status = self.status().await;
-                status.last_error = Some(format!("Could not save update preferences: {error}"));
-                status
-            }
-        }
+        .map_err(|error| format!("Could not save update preferences: {error}"))?
     }
 
     /// Check GitHub Releases (and latest `main` commit for git-cloned installs).
@@ -835,6 +831,24 @@ mod tests {
             super::save_prefs(&file.join("prefs.json"), &super::UpdaterPrefs::default()).is_err()
         );
         std::fs::remove_file(file).unwrap();
+    }
+
+    #[tokio::test]
+    async fn saving_prefs_failure_keeps_the_previous_preferences() {
+        let manager = super::UpdateManager::new();
+        let previous = manager.status().await.prefs;
+        let error = manager
+            .set_prefs_at(
+                super::UpdatePrefsReq {
+                    auto_check: Some(!previous.auto_check),
+                    auto_install_releases: None,
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("No preferences directory"));
+        assert_eq!(manager.status().await.prefs.auto_check, previous.auto_check);
     }
 
     use super::tag_from_release_redirect;

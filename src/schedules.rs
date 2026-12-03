@@ -16,6 +16,7 @@ use std::{
 const FILE: &str = "schedules.json";
 const MAX_SCHEDULES: usize = 50;
 const MAX_PROMPT: usize = 20_000;
+const LIMIT_CONTINUE: &str = "Continue where you left off before the usage limit stopped you.";
 pub const TICK: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -286,6 +287,23 @@ fn validate(input: &ScheduleInput) -> Result<(), String> {
 pub fn create(input: ScheduleInput) -> Result<ScheduleView, String> {
     validate(&input)?;
     with(|list| {
+        // The limit banner can be open in several windows. Return the pending
+        // continuation rather than enqueueing the same session twice.
+        if input.enabled
+            && input.resume.is_some()
+            && matches!(input.when, When::Once { .. })
+            && input.prompt.trim() == LIMIT_CONTINUE
+            && let Some(existing) = list.iter().find(|s| {
+                s.enabled
+                    && s.provider == input.provider
+                    && s.resume == input.resume
+                    && s.prompt == LIMIT_CONTINUE
+                    && matches!(s.when, When::Once { .. })
+                    && next_run(s).is_some()
+            })
+        {
+            return Ok(view(existing));
+        }
         if list.len() >= MAX_SCHEDULES {
             return Err("too_many".into());
         }
@@ -699,6 +717,41 @@ mod tests {
             })
             .is_ok()
         );
+    }
+
+    #[test]
+    fn duplicate_limit_continuation_returns_the_existing_schedule() {
+        let dir = std::env::temp_dir().join(format!("seeagents-sched-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
+        let input = ScheduleInput {
+            name: "Resume".into(),
+            provider: ProviderKind::Claude,
+            cwd: dir.display().to_string(),
+            prompt: LIMIT_CONTINUE.into(),
+            model: None,
+            effort: None,
+            when: When::Once {
+                at: Utc::now() + chrono::Duration::hours(1),
+            },
+            enabled: true,
+            resume: Some(Resume {
+                session_id: uuid::Uuid::new_v4().to_string(),
+            }),
+        };
+        let first = create(input.clone()).unwrap();
+        let second = create(ScheduleInput {
+            when: When::Once {
+                at: Utc::now() + chrono::Duration::hours(2),
+            },
+            ..input
+        })
+        .unwrap();
+        assert_eq!(first.schedule.id, second.schedule.id);
+        assert_eq!(first.next_run, second.next_run);
+        assert_eq!(list().len(), 1);
+        TEST_STORE.with(|c| c.set(None));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

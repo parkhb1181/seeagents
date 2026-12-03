@@ -9,7 +9,8 @@ struct Host: Codable, Identifiable, Equatable {
     var lastUsed: Date
 }
 
-/// What a scanned QR code holds: `<origin>/m/#p=<pair secret>&d=<desktop id>[&r=<relay>]`.
+/// What a scanned QR code holds: `<origin>/m/#p=…&d=…` on the local network, or
+/// `<relay origin>/#p=…&d=…&r=<relay>` through the relay.
 struct PairingLink {
     /// The whole link, opened once so the page can pair (the secret stays in the fragment
     /// and is never stored).
@@ -22,7 +23,7 @@ struct PairingLink {
         guard let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               let host = url.host, !host.isEmpty,
-              url.path.hasPrefix("/m"),
+              url.path.isEmpty || url.path == "/" || url.path.hasPrefix("/m"),
               let fragment = url.fragment else { return nil }
         let fields = Dictionary(
             fragment.split(separator: "&").compactMap { part -> (String, String)? in
@@ -38,12 +39,12 @@ struct PairingLink {
         home.scheme = scheme
         home.host = host
         home.port = url.port
-        home.path = "/m/"
+        home.path = url.path.hasPrefix("/m") ? "/m/" : "/"
         guard let homeURL = home.url else { return nil }
         self.pairURL = url
         self.homeURL = homeURL
-        let relay = fields["r"].flatMap { URL(string: $0.removingPercentEncoding ?? $0)?.host }
-        self.name = relay.map { "\(host) · \($0)" } ?? host
+        let viaRelay = fields["r"] != nil && !url.path.hasPrefix("/m")
+        self.name = viaRelay ? "\(desktop.prefix(8)) · 중계 \(host)" : "\(desktop.prefix(8)) · \(host)"
     }
 }
 

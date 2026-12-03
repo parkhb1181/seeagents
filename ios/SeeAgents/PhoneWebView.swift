@@ -22,7 +22,22 @@ struct PhoneWebView: UIViewRepresentable {
         config.websiteDataStore = .default()
         config.allowsInlineMediaPlayback = true
         config.defaultWebpagePreferences.allowsContentJavaScript = true
+        #if DEBUG
+        // Page errors and failed requests go to the device log (`SeeAgentsWeb:`).
+        let hook = """
+        (function(){const post=(k,a)=>{try{webkit.messageHandlers.log.postMessage(k+' '+Array.from(a).map(x=>{try{return typeof x==='string'?x:JSON.stringify(x)}catch(e){return String(x)}}).join(' ').slice(0,800))}catch(e){}};
+        ['error','warn'].forEach(k=>{const o=console[k];console[k]=function(){post(k,arguments);o.apply(console,arguments)}});
+        addEventListener('error',e=>post('onerror',[e.message,e.filename,e.lineno]));
+        addEventListener('unhandledrejection',e=>post('rejection',[String(e.reason&&e.reason.stack||e.reason)]));
+        const f=window.fetch;window.fetch=function(i,o){return f.apply(this,arguments).then(r=>{if(!r.ok)post('fetch',[r.status,String(i&&i.url||i)]);return r},e=>{post('fetchfail',[String(i&&i.url||i),String(e)]);throw e})};})();
+        """
+        config.userContentController.addUserScript(WKUserScript(source: hook, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        config.userContentController.add(LogSink(), name: "log")
+        #endif
         let web = WKWebView(frame: .zero, configuration: config)
+        #if DEBUG
+        web.isInspectable = true
+        #endif
         web.isOpaque = false
         web.backgroundColor = UIColor(red: 0.06, green: 0.075, blue: 0.067, alpha: 1)
         web.scrollView.backgroundColor = web.backgroundColor
@@ -60,7 +75,7 @@ struct PhoneWebView: UIViewRepresentable {
         func load(_ url: URL) {
             loadedURL = url
             parent.onState(.loading)
-            web?.load(URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 15))
+            web?.load(URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 30))
         }
 
         @objc func pulled(_ sender: UIRefreshControl) {
@@ -146,3 +161,11 @@ struct PhoneWebView: UIViewRepresentable {
         }
     }
 }
+
+#if DEBUG
+final class LogSink: NSObject, WKScriptMessageHandler {
+    func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
+        NSLog("SeeAgentsWeb: %@", String(describing: message.body))
+    }
+}
+#endif

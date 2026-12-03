@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct SeeAgentsApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store = HostStore()
 
     var body: some Scene {
@@ -14,6 +15,8 @@ struct SeeAgentsApp: App {
 }
 
 private let appBackground = Color(red: 0.06, green: 0.075, blue: 0.067)
+/// Text on the lime accent: dark, for contrast.
+private let onAccent = Color(red: 0.07, green: 0.07, blue: 0.07)
 
 struct RootView: View {
     @EnvironmentObject var store: HostStore
@@ -23,6 +26,7 @@ struct RootView: View {
     @State private var managing = false
     @State private var state: PhoneWebView.LoadState = .loading
     @State private var reload = 0
+    @State private var retried = false
 
     var body: some View {
         ZStack {
@@ -33,7 +37,9 @@ struct RootView: View {
                     .opacity(isFailed ? 0 : 1)
                 if isFailed { failedView }
                 if state == .loading { ProgressView().tint(.secondary) }
-                hostButton
+                // Once the page is up it owns the screen; switching PCs is in the app
+                // icon's quick actions (and on the failure screen).
+                if state != .loaded { hostButton }
             } else {
                 WelcomeView(scan: { scanning = true })
             }
@@ -56,7 +62,29 @@ struct RootView: View {
                 reload += 1
             })
         }
+        .onAppear {
+            #if DEBUG
+            let args = ProcessInfo.processInfo.arguments
+            if let i = args.firstIndex(of: "-SeeAgentsPair"), i + 1 < args.count,
+               let link = PairingLink(scanned: args[i + 1]) {
+                _ = store.add(link)
+                opening = link.pairURL
+            }
+            #endif
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .seeAgentsShortcut)) { note in
+            switch note.object as? String {
+            case ShortcutKind.scan: scanning = true
+            default: managing = true
+            }
+        }
         .onChange(of: state) { _, new in
+            // One quiet retry: the first request after launch can be slow through the relay.
+            if case .failed = new, !retried {
+                retried = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { reload += 1 }
+            }
+            if new == .loaded { retried = false }
             // After the one pairing load, later reloads go to the plain page.
             if new == .loaded, opening != nil {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3) { opening = nil }
@@ -82,7 +110,7 @@ struct RootView: View {
             Text("PC에서 SeeAgents가 켜져 있는지, 같은 네트워크(또는 중계)에 연결돼 있는지 확인하세요.")
                 .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
             HStack(spacing: 10) {
-                Button("다시 시도") { reload += 1 }.buttonStyle(.borderedProminent)
+                Button { reload += 1 } label: { Text("다시 시도").foregroundStyle(onAccent) }.buttonStyle(.borderedProminent)
                 Button("다른 PC") { managing = true }.buttonStyle(.bordered)
             }
         }
@@ -126,6 +154,8 @@ struct WelcomeView: View {
             Spacer()
             Button(action: scan) {
                 Label("QR 코드로 연결", systemImage: "camera.viewfinder")
+                    .font(.headline)
+                    .foregroundStyle(onAccent)
                     .frame(maxWidth: .infinity, minHeight: 50)
             }
             .buttonStyle(.borderedProminent)
@@ -164,10 +194,12 @@ struct ScanSheet: View {
                     VStack(spacing: 12) {
                         Text("카메라 권한이 필요합니다").font(.headline)
                         Text("설정 → SeeAgents → 카메라를 켜 주세요.").foregroundStyle(.secondary)
-                        Button("설정 열기") {
+                        Button {
                             if let url = URL(string: UIApplication.openSettingsURLString) {
                                 UIApplication.shared.open(url)
                             }
+                        } label: {
+                            Text("설정 열기").foregroundStyle(onAccent)
                         }
                         .buttonStyle(.borderedProminent)
                     }
@@ -254,5 +286,55 @@ struct HostsSheet: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Home Screen quick actions
+
+enum ShortcutKind {
+    static let hosts = "app.seeagents.phone.hosts"
+    static let scan = "app.seeagents.phone.scan"
+}
+
+extension Notification.Name {
+    static let seeAgentsShortcut = Notification.Name("SeeAgentsShortcut")
+}
+
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication,
+                     configurationForConnecting session: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: nil, sessionRole: session.role)
+        config.delegateClass = SceneDelegate.self
+        if let item = options.shortcutItem { SceneDelegate.post(item) }
+        return config
+    }
+
+    func application(_ application: UIApplication,
+                     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        application.shortcutItems = [
+            UIApplicationShortcutItem(type: ShortcutKind.hosts, localizedTitle: "연결한 PC",
+                                      localizedSubtitle: nil,
+                                      icon: UIApplicationShortcutIcon(systemImageName: "desktopcomputer")),
+            UIApplicationShortcutItem(type: ShortcutKind.scan, localizedTitle: "새 PC 연결",
+                                      localizedSubtitle: nil,
+                                      icon: UIApplicationShortcutIcon(systemImageName: "qrcode.viewfinder")),
+        ]
+        return true
+    }
+}
+
+final class SceneDelegate: NSObject, UIWindowSceneDelegate {
+    static func post(_ item: UIApplicationShortcutItem) {
+        // Give the SwiftUI view a moment to subscribe on a cold start.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            NotificationCenter.default.post(name: .seeAgentsShortcut, object: item.type)
+        }
+    }
+
+    func windowScene(_ windowScene: UIWindowScene, performActionFor shortcutItem: UIApplicationShortcutItem,
+                     completionHandler: @escaping (Bool) -> Void) {
+        SceneDelegate.post(shortcutItem)
+        completionHandler(true)
     }
 }

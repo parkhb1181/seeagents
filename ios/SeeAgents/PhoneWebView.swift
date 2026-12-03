@@ -1,0 +1,148 @@
+import SafariServices
+import SwiftUI
+import WebKit
+
+/// The desktop's phone page in a web view. Pairing keys live in the page's own storage
+/// (IndexedDB of the host's origin), kept by the default persistent data store.
+struct PhoneWebView: UIViewRepresentable {
+    let url: URL
+    let reloadToken: Int
+    var onState: (LoadState) -> Void
+
+    enum LoadState: Equatable {
+        case loading
+        case loaded
+        case failed(String)
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        config.allowsInlineMediaPlayback = true
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
+        let web = WKWebView(frame: .zero, configuration: config)
+        web.isOpaque = false
+        web.backgroundColor = UIColor(red: 0.06, green: 0.075, blue: 0.067, alpha: 1)
+        web.scrollView.backgroundColor = web.backgroundColor
+        web.allowsBackForwardNavigationGestures = false
+        web.navigationDelegate = context.coordinator
+        web.uiDelegate = context.coordinator
+        let refresh = UIRefreshControl()
+        refresh.addTarget(context.coordinator, action: #selector(Coordinator.pulled(_:)), for: .valueChanged)
+        web.scrollView.refreshControl = refresh
+        context.coordinator.web = web
+        context.coordinator.load(url)
+        return web
+    }
+
+    func updateUIView(_ web: WKWebView, context: Context) {
+        let c = context.coordinator
+        c.parent = self
+        if c.loadedURL != url || c.reloadToken != reloadToken {
+            c.reloadToken = reloadToken
+            c.load(url)
+        }
+    }
+
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        var parent: PhoneWebView
+        weak var web: WKWebView?
+        var loadedURL: URL?
+        var reloadToken: Int
+
+        init(_ parent: PhoneWebView) {
+            self.parent = parent
+            self.reloadToken = parent.reloadToken
+        }
+
+        func load(_ url: URL) {
+            loadedURL = url
+            parent.onState(.loading)
+            web?.load(URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 15))
+        }
+
+        @objc func pulled(_ sender: UIRefreshControl) {
+            web?.reload()
+            sender.endRefreshing()
+        }
+
+        private func sameOrigin(_ url: URL?) -> Bool {
+            guard let url, let home = loadedURL else { return false }
+            return url.scheme == home.scheme && url.host == home.host && url.port == home.port
+        }
+
+        // Links that leave the desktop's page open in Safari, never inside the app.
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            let url = action.request.url
+            if url?.scheme == "about" || sameOrigin(url) {
+                decisionHandler(.allow)
+                return
+            }
+            decisionHandler(.cancel)
+            if let url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+                openOutside(url)
+            }
+        }
+
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                     for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            if let url = action.request.url { openOutside(url) }
+            return nil
+        }
+
+        private func openOutside(_ url: URL) {
+            guard let root = topController() else { UIApplication.shared.open(url); return }
+            root.present(SFSafariViewController(url: url), animated: true)
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            parent.onState(.loaded)
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            report(error)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
+                     withError error: Error) {
+            report(error)
+        }
+
+        private func report(_ error: Error) {
+            let ns = error as NSError
+            if ns.code == NSURLErrorCancelled { return }
+            parent.onState(.failed(ns.localizedDescription))
+        }
+
+        // The page may ask for confirmation (deleting, rewinding); show native dialogs.
+        func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+            let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "확인", style: .default) { _ in completionHandler() })
+            present(alert, orElse: completionHandler)
+        }
+
+        func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
+                     initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping (Bool) -> Void) {
+            let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "취소", style: .cancel) { _ in completionHandler(false) })
+            alert.addAction(UIAlertAction(title: "확인", style: .default) { _ in completionHandler(true) })
+            present(alert, orElse: { completionHandler(false) })
+        }
+
+        private func present(_ alert: UIAlertController, orElse fallback: @escaping () -> Void) {
+            guard let root = topController() else { fallback(); return }
+            root.present(alert, animated: true)
+        }
+
+        private func topController() -> UIViewController? {
+            let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
+            var top = scene?.windows.first(where: \.isKeyWindow)?.rootViewController
+            while let next = top?.presentedViewController { top = next }
+            return top
+        }
+    }
+}

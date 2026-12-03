@@ -365,13 +365,33 @@ pub fn first_sentence(line: &str) -> String {
         .unwrap_or_else(|| line.to_owned())
 }
 
+/// `text` without `<tag>...</tag>` blocks. `replace_all` panics when the backtracking
+/// engine gives up (a very long prompt with a stray tag), which took the whole board
+/// down; here a match error keeps the text as it is.
+fn strip_tag_blocks(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut out = String::new();
+    let mut last = 0;
+    for m in TAG_BLOCK.find_iter(text) {
+        let Ok(m) = m else {
+            return std::borrow::Cow::Borrowed(text);
+        };
+        out.push_str(&text[last..m.start()]);
+        last = m.end();
+    }
+    if last == 0 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(&text[last..]);
+    std::borrow::Cow::Owned(out)
+}
+
 /// First line a human actually typed, skipping injected instruction wrappers
 /// and `<tag>...</tag>` blocks. Ported from agent-board `plain_request`.
 pub fn plain_request(text: &str) -> String {
     if AGENTS_WRAPPER.is_match(text).unwrap_or(false) {
         return String::new();
     }
-    let stripped = TAG_BLOCK.replace_all(text, "");
+    let stripped = strip_tag_blocks(text);
     stripped
         .lines()
         .map(str::trim)
@@ -578,7 +598,7 @@ fn apply_record(parsed: &mut Parsed, kind: LogKind, record: &Value) {
 /// Lines of a prompt worth showing: tag blocks and markup removed, at most 60 lines
 /// of at most 160 characters.
 fn request_lines(text: &str) -> Vec<String> {
-    let stripped = TAG_BLOCK.replace_all(text, "");
+    let stripped = strip_tag_blocks(text);
     stripped
         .lines()
         .map(|l| l.trim().trim_start_matches(['#', '-', '*', '>']).trim())
@@ -2249,6 +2269,16 @@ pub fn subagent_events(provider: &str, session_id: &str, agent_id: &str) -> Opti
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_prompt_too_long_for_the_tag_regex_does_not_panic() {
+        // An unclosed tag followed by a very long body makes the backtracking engine give
+        // up; the board must keep building (it used to panic in `replace_all`).
+        let text = format!("<a>{}</b>{}", "x <a> ".repeat(200_000), "tail");
+        let _ = plain_request(&text);
+        let _ = request_lines(&text);
+        assert_eq!(strip_tag_blocks("keep <t>gone</t> this"), "keep  this");
+    }
     use super::transcript::tests::{claude_rows, codex_rows};
     use super::*;
     use serde_json::json;

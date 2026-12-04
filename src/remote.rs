@@ -460,6 +460,8 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
                 | "commands" | "approvals" | "notices" | "permission-modes",
             ],
         ) => true,
+        // A fixed read-only snapshot; no caller-supplied subroutes.
+        ("GET", ["api", "phone", "board"]) => query.is_none(),
         // The worktree list of a board folder (checked in `dispatch`); no changes.
         ("GET", ["api", "worktrees"]) => true,
         // The reply as it is written, on the phone's event channel (`phone_live`).
@@ -1192,6 +1194,20 @@ impl Remote {
     ) -> (u16, Value) {
         let (route, query) = split_query(path);
         let parts: Vec<&str> = route.split('/').collect();
+        if method == "GET" && route == "/api/phone/board" {
+            let ((status, board), (approval_status, approvals)) = tokio::join!(
+                self.dispatch("GET", "/api/board", Value::Null),
+                self.dispatch("GET", "/api/approvals", Value::Null)
+            );
+            return (
+                200,
+                json!({
+                    "board": board,
+                    "board_status": status,
+                    "approvals": if approval_status == 200 { approvals } else { Value::Null }
+                }),
+            );
+        }
         if method == "GET"
             && let ["", "api", "sessions", provider, id, "live"] = parts.as_slice()
         {
@@ -1739,7 +1755,9 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
                 }
                 Some(reply) = rpc.next(), if !rpc.is_empty() => reply,
                 event = events.recv() => {
-                    let Ok(event) = event else { continue };
+                    // A lagged channel can lose a final live frame. Reconnect to
+                    // the relay, whose SSE clients will renew their full snapshot.
+                    let Ok(event) = event else { break };
                     let Some(me) = remote.upgrade() else { return };
                     let devices = me.devices_on(Via::Relay);
                     drop(me);
@@ -2215,8 +2233,10 @@ async fn lan_events(
                             (rx, closed),
                         ));
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return None,
+                    // A gap may have swallowed the final live frame. Reopen the
+                    // stream so the phone renews its watch with a fresh snapshot.
+                    Err(broadcast::error::RecvError::Lagged(_))
+                    | Err(broadcast::error::RecvError::Closed) => return None,
                 }
             }
         }
@@ -2291,6 +2311,7 @@ mod tests {
     fn allow_list() {
         for (m, p) in [
             ("GET", "/api/board"),
+            ("GET", "/api/phone/board"),
             ("GET", "/api/dashboard"),
             ("GET", "/api/sessions/claude/abc-1/events"),
             ("GET", "/api/sessions/codex/abc/subagents/a_1"),
@@ -2319,6 +2340,8 @@ mod tests {
             assert!(phone_may_call(m, p), "{m} {p}");
         }
         for (m, p) in [
+            ("POST", "/api/phone/board"),
+            ("GET", "/api/phone/board?path=/api/settings"),
             ("POST", "/api/sessions/shell"),
             ("POST", "/api/sessions/trash"),
             ("PATCH", "/api/settings"),
@@ -2525,6 +2548,46 @@ mod tests {
             key,
             &json!({ "ts": ts, "rid": rid, "method": method, "path": path, "body": null }),
         )
+    }
+
+    #[tokio::test]
+    async fn phone_board_bundle_returns_approvals_even_while_the_board_is_building() {
+        let remote = Remote::in_memory();
+        let router = Router::new()
+            .route(
+                "/api/board",
+                axum::routing::get(|| async {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(json!({"error": "building"})),
+                    )
+                }),
+            )
+            .route(
+                "/api/approvals",
+                axum::routing::get(|| async { Json(json!([{"id": "fixture"}])) }),
+            );
+        remote.lock().dispatch = Some((router, "127.0.0.1:4747".parse().unwrap()));
+        let secret = offer_secret(&remote);
+        let (id, key) = pair(&remote, &secret);
+        let result = remote
+            .handle_rpc(
+                &id,
+                &rpc(
+                    &key,
+                    "GET",
+                    "/api/phone/board",
+                    Utc::now().timestamp_millis(),
+                    "board-bundle",
+                ),
+                Via::Relay,
+            )
+            .await
+            .unwrap();
+        let reply: Value = pc::open_json(&key, &result).unwrap();
+        assert_eq!(reply["status"], 200);
+        assert_eq!(reply["body"]["board_status"], 503);
+        assert_eq!(reply["body"]["approvals"], json!([{"id": "fixture"}]));
     }
 
     #[tokio::test]

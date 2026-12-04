@@ -116,6 +116,8 @@ export const SessionComposer = memo(function SessionComposer({
   getHistory,
   feed,
   refreshBoard,
+  phoneActive = true,
+  phoneReady = true,
 }: {
   session: BoardSession;
   account: PaneAccount | null;
@@ -131,6 +133,8 @@ export const SessionComposer = memo(function SessionComposer({
   /** The owned session's live feed: approvals and questions answered right here, summary state. */
   feed: LiveStore;
   refreshBoard: () => void;
+  phoneActive?: boolean;
+  phoneReady?: boolean;
 }) {
   const { t } = useT();
   const approvals = useLiveSelect(feed, selApprovals, jsonEqual);
@@ -182,7 +186,7 @@ export const SessionComposer = memo(function SessionComposer({
   const input = useRef<HTMLTextAreaElement>(null);
   const key = sessionKey(session);
   const goWindow = useFocusWindow(session, setNotice);
-  const models = useModelCatalog('shared');
+  const models = useModelCatalog('shared', phoneActive && phoneReady);
   const { meta, update } = useSessionMeta();
   const m = meta[key] ?? {};
 
@@ -200,7 +204,7 @@ export const SessionComposer = memo(function SessionComposer({
   const takeOver = external && session.provider === 'claude' && !toApp;
   const live = external && !takeOver;
   // Only a permission prompt blocks typing: it can only be answered in its own window.
-  const locked = needs;
+  const locked = needs || !phoneReady;
   const appKey = writerLabelKey(session.writer_app);
   const app = appKey ? t(appKey) : (session.writer_app as string);
 
@@ -238,14 +242,14 @@ export const SessionComposer = memo(function SessionComposer({
   const wantCommands = slashQuery !== null;
   useEffect(() => {
     setCommands(null);
-    if (!wantCommands) return;
+    if (!wantCommands || !phoneActive || !phoneReady) return;
     let active = true;
     api.getCommands(session.provider, session.cwd, session.id).then(
       (list) => { if (active) setCommands(list); },
       () => { if (active) setCommands([]); },
     );
     return () => { active = false; };
-  }, [wantCommands, session.provider, session.cwd, session.id]);
+  }, [wantCommands, phoneActive, phoneReady, session.provider, session.cwd, session.id]);
   const appNames = ['model', 'effort', 'new', 'stop'];
   if (session.provider === 'claude') appNames.push('fork');
   const localCommands: SlashCommand[] = appNames.map(name => ({ name, kind: 'app', scope: 'app', description: '', insert: '' }));
@@ -532,7 +536,7 @@ export const SessionComposer = memo(function SessionComposer({
     }
   };
 
-  const canStop = running || (managed && needs);
+  const canStop = phoneReady && (running || (managed && needs));
   const prefill = (prefix: string) => {
     menuDraft.current ??= { text, start: input.current?.selectionStart ?? text.length, end: input.current?.selectionEnd ?? text.length };
     setText(prefix);
@@ -569,7 +573,7 @@ export const SessionComposer = memo(function SessionComposer({
     ...(canCompact
       ? [{ key: 'compact', label: t('ctx.compactNow'), shortcut: 'c', disabled: compacting || requestCompact || running || needs, onSelect: compactNow }]
       : []),
-    { key: 'new', separator: true, label: t('composer.new'), shortcut: 'n', disabled: busy || shellBusy || attaching > 0, onSelect: startNew },
+    { key: 'new', separator: true, label: t('composer.new'), shortcut: 'n', disabled: !phoneReady || busy || shellBusy || attaching > 0, onSelect: startNew },
     ...(resume && !onPhone
       ? [{ key: 'resume', label: <span className="menu-text">{t('act.copyResume')}</span>, onSelect: () => void copyText(resume).then(() => setNotice({ tone: 'ok', text: t('act.copiedResume') }), () => setNotice({ tone: 'error', text: t('act.copyFailed') })) }]
       : []),
@@ -727,7 +731,7 @@ export const SessionComposer = memo(function SessionComposer({
           disabled={locked}
           aria-label={t('composer.label', { title })}
           placeholder={
-            bash ? t('composer.phBash') : locked ? t('composer.phLocked') : session.status === 'running' ? t('composer.phQueue') : t('composer.phIdle')
+            !phoneReady ? t('phoneApp.connectToSend') : bash ? t('composer.phBash') : locked ? t('composer.phLocked') : session.status === 'running' ? t('composer.phQueue') : t('composer.phIdle')
           }
           onChange={(e) => { recall.current = -1; setText(bash ? `!${e.target.value}` : e.target.value); }}
           onKeyDown={onKeyDown}
@@ -778,7 +782,7 @@ export const SessionComposer = memo(function SessionComposer({
             <CornerDownLeft size={18} aria-hidden="true" />
           </IconButton>
         )}
-        {!bash && <VoiceInput key={key} disabled={locked || busy} onText={(words) => setText((cur) => cur.trim() ? `${cur.trimEnd()} ${words}` : words)} />}
+        {!bash && <VoiceInput key={key} disabled={locked || busy || !phoneActive} onText={(words) => setText((cur) => cur.trim() ? `${cur.trimEnd()} ${words}` : words)} />}
       </div>
       <div className="composer-foot">
         {account && <QuotaRing account={account} />}
@@ -792,7 +796,7 @@ export const SessionComposer = memo(function SessionComposer({
             openSignal={cardOpen}
           />
         )}
-        {!live && <PermissionBar provider={session.provider} sessionId={session.id} />}
+        {!live && phoneActive && phoneReady && <PermissionBar provider={session.provider} sessionId={session.id} />}
         {session.context && session.context.window > 0 && (
           <ContextRing
             used={session.context.used}

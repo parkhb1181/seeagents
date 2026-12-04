@@ -57,6 +57,7 @@ function useApprovalAnswer(source: AnswerSource) {
         await new Promise(resolve => setTimeout(resolve, 800));
         await sendAnswer(id, decision, answers);
       });
+      if (isPhoneOrigin()) window.dispatchEvent(new Event(CHANGED));
       // A live pane keeps its button locked until its feed drops the answered request.
       if ('paneRequests' in source) return;
       source.answered.add(id);
@@ -128,7 +129,7 @@ export function PaneAsks({ asks, onFailure }: { asks: Approval[]; onFailure: () 
  * Permission requests waiting for an answer, with Allow / Deny (desktop and phone).
  * `skip`: asks a pane already shows (owned sessions open on the desktop).
  */
-export function ApprovalsBar({ skip, initial }: { skip?: (a: Approval) => boolean; initial?: Approval[] } = {}) {
+export function ApprovalsBar({ skip, initial, remoteList }: { skip?: (a: Approval) => boolean; initial?: Approval[]; remoteList?: Approval[] } = {}) {
   const { t } = useT();
   const [list, setList] = useState<Approval[]>(initial ?? []);
   const answered = useRef(new Set<string>());
@@ -136,7 +137,9 @@ export function ApprovalsBar({ skip, initial }: { skip?: (a: Approval) => boolea
     answered: answered.current,
     onAnswered: id => setList(list => list.filter(a => a.id !== id)),
   });
+  const managed = remoteList !== undefined;
   useEffect(() => {
+    if (managed) return;
     let live = true;
     const load = () => api.getApprovals().then((a) => live && setList(a.filter(item => !answered.current.has(item.id))), () => {});
     if (initial === undefined) load();
@@ -147,8 +150,9 @@ export function ApprovalsBar({ skip, initial }: { skip?: (a: Approval) => boolea
       clearInterval(timer);
       window.removeEventListener(CHANGED, load);
     };
-  }, []);
-  const shown = skip ? list.filter((a) => !skip(a)) : list;
+  }, [managed]);
+  const available = remoteList?.filter(a => !answered.current.has(a.id)) ?? list;
+  const shown = skip ? available.filter((a) => !skip(a)) : available;
   const missingFailure = [...failed].some(id => !shown.some(a => a.id === id));
   if (shown.length === 0 && !missingFailure) return null;
   return (

@@ -570,6 +570,10 @@
     }
   },
   "phoneApp": {
+    "updating": "저장된 세션 업데이트 중…",
+    "connectToSend": "데스크톱에 연결되면 메시지를 보낼 수 있어요",
+    "sessions": "세션 목록",
+    "openConversation": "대화 열기",
     "host": "컴퓨터",
     "pairing": "폰 연결 중",
     "pairingBody": "컴퓨터와 연결하고 있습니다. 잠시만요.",

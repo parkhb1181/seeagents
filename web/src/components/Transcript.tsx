@@ -163,9 +163,10 @@ export const Transcript = memo(function Transcript({
         hidden = true;
         return;
       }
-      if (!hidden) return;
+      // Keyboard/viewport resize must keep the newest message above the composer.
+      if (!hidden && !phoneMode()) return;
+      if (hidden || stick.current) el.scrollTop = stick.current ? el.scrollHeight : lastTop.current;
       hidden = false;
-      el.scrollTop = stick.current ? el.scrollHeight : lastTop.current;
     });
     ro.observe(el);
     return () => ro.disconnect();

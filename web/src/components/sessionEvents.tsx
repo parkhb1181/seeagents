@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { phoneMode } from '../lib/phone';
+import { cachePhoneConversation, readPhoneConversation, clearPhoneSnapshots } from '../lib/phoneCache';
 import { api, ApiError, forgetRemembered } from '../api';
 import { earlierCursor, eventKey, fillEventGap, mergeEvents } from '../lib/blocks';
 import { eventsInterval, usePoll } from '../lib/poll';
@@ -76,7 +77,9 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
   const { settings, redactApplied } = useSettings();
   const redact = redactApplied ?? settings.privacy.redactSecrets;
   syncRedaction(redact);
-  const cached = useMemo(() => eventsCache.get(key), [key, redact]);
+  const phone = phoneMode();
+  const cached = useMemo(() => eventsCache.get(key) ?? (phone && redact ? readPhoneConversation(ref) : undefined), [key, redact, phone]);
+  const reading = enabled;
   const interval = eventsInterval(fast, running, phoneMode());
   const [events, setEvents] = useState<ChatEvent[]>(() => cached?.events ?? []);
   const [cursor, setCursor] = useState(() => cached?.cursor);
@@ -105,10 +108,15 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
     verify.current = false;
     const read = (before?: number) => api.getSessionEvents(provider, id, before, signal, fresh && before === undefined);
     const newest = await read();
-    return fillEventGap(newest, eventsRef.current.at(-1)?.offset, read);
+    // A stale phone cache must not hold the newest page behind up to four
+    // sequential relay reads. Older history remains available through the pager.
+    const page = phone ? newest : await fillEventGap(newest, eventsRef.current.at(-1)?.offset, read);
+    return { page, readUnder: redact };
   }, interval, {
     key: `${key}|${redact}`,
-    enabled: enabled && !(stopOnMissing && missing),
+    enabled: reading && !(stopOnMissing && missing),
+    pauseWhenHidden: phone,
+    share: (prev, next) => prev?.page === next.page && prev.readUnder === next.readUnder ? prev : next,
     // A hidden window only keeps a slow heartbeat.
     hiddenFloor: 60_000,
   });
@@ -117,25 +125,28 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
     if (!stopOnMissing) setMissing(false);
     else if (poll.error instanceof ApiError && poll.error.status === 404) setMissing(true);
   }, [poll.error, stopOnMissing]);
-  const newestApplied = useRef<typeof poll.data>(undefined);
+  const page = poll.data?.readUnder === redact ? poll.data.page : undefined;
+  const newestApplied = useRef<typeof page>(undefined);
   useEffect(() => {
-    const page = poll.data;
     if (!page || newestApplied.current === page) return;
+    const firstPage = newestApplied.current === undefined;
     newestApplied.current = page;
     const prior = eventsRef.current;
     const last = prior.at(-1);
     // An empty newest scan can still have older pages. Do not discard a
     // window obtained through that cursor on subsequent identical polls.
     if (page.events.length === 0 && page.has_older && (last || cursorRef.current !== undefined)) return;
-    if (!last || !page.has_older || page.events[0]?.offset > last.offset) {
-      // The start was reached, or a gap still remains. Page from the oldest
+    if ((phone && firstPage) || !last || !page.has_older || page.events[0]?.offset > last.offset ||
+        (phone && last.offset > (page.events.at(-1)?.offset ?? -1))) {
+      // A phone's disk cache may predate a rewind or file replacement; the
+      // first verified page wins. The start was reached, or a gap still remains. Page from the oldest
       // contiguous event so the user can always reach the intervening history.
       setEvents(prev => structuralShare(prev, page.events));
       setCursor(earlierCursor(page));
     } else {
       setEvents((prev) => mergeEvents(prev, page.events));
     }
-  }, [poll.data]);
+  }, [page, phone]);
 
   const loadEarlier = useCallback(() => {
     const before = cursorRef.current;
@@ -168,21 +179,25 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
     );
   }, [provider, id]);
 
-  const partial = poll.data ? Boolean(poll.data.partial) : Boolean(cached?.partial);
-  const activeRun = poll.data ? Boolean(poll.data.active_run) : Boolean(cached?.activeRun);
+  const partial = page ? Boolean(page.partial) : Boolean(cached?.partial);
+  const activeRun = page ? Boolean(page.active_run) : Boolean(cached?.activeRun);
   useEffect(() => {
     if (events.length > 0 || hasOlder) {
       // Reopening a very long chat starts with its latest pages, not thousands
       // of synchronously parsed Markdown blocks. Never split a source record.
       let start = partial ? 0 : Math.max(0, events.length - 800);
       while (start > 0 && events[start - 1].offset === events[start].offset) start--;
-      eventsCache.set(key, {
-        events: start ? events.slice(start) : events,
-        cursor: start ? events[start].offset : cursor,
-        activeRun, partial,
-      });
-    } else if (poll.data) eventsCache.delete(key);
-  }, [key, events, hasOlder, cursor, activeRun, partial, poll.data]);
+      const value = { events: start ? events.slice(start) : events, cursor: start ? events[start].offset : cursor, activeRun, partial };
+      eventsCache.set(key, value);
+      // Avoid rewriting the disk snapshot on background panes, cached reads or raw settings.
+      if (phone && reading && redactApplied === true && page && !poll.error) {
+        cachePhoneConversation({ ref, ...value });
+      }
+    } else if (page) eventsCache.delete(key);
+  }, [key, events, hasOlder, cursor, activeRun, partial, page, poll.error, phone, reading, redactApplied]);
+  useEffect(() => {
+    if (phone && poll.error instanceof ApiError && poll.error.status === 401) clearPhoneSnapshots();
+  }, [phone, poll.error]);
 
   // Expanded bodies belong to one session and privacy setting. The hash
   // from the clipped record also guards against a file rewritten in place.
@@ -217,11 +232,11 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
     for (let i = events.length - 1; i >= 0; i--) if (events[i].kind === 'assistant') return events[i];
   }, [events]);
   useEffect(() => {
-    if (!latest?.body_hash || !enabled || bodies.complete.has(latest.body_hash)) return;
+    if (phone || !latest?.body_hash || !enabled || bodies.complete.has(latest.body_hash)) return;
     expand(latest);
     const timer = setInterval(() => expand(latest), 15_000);
     return () => clearInterval(timer);
-  }, [latest, enabled, expand, bodies, revision]);
+  }, [latest, enabled, expand, bodies, revision, phone]);
   const displayed = useMemo(() => bodies.complete.size ? events.map(event => {
     const text = event.body_hash && bodies.complete.get(event.body_hash);
     return text ? { ...event, text, truncated: false } : event;
@@ -232,7 +247,7 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
     if (stopOnMissing) setMissing(false);
     poll.refresh();
   }, [poll.refresh, stopOnMissing]);
-  const synced = poll.data !== undefined;
+  const synced = page !== undefined;
   return useMemo(
     () => ({
       events: displayed,

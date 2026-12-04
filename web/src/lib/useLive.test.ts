@@ -174,3 +174,17 @@ it('confirms identical finished answers independently in successive turns', () =
     { key: '3:0', kind: 'user', text: 'Two' }, { key: '4:0', kind: 'say', text: 'OK' }];
   expect(findReplyRecord(store.replies()[0], blocks, false)).toBe('4:0');
 });
+
+it('retries a phone watch when the new session is not on the board yet', async () => {
+  const phone = await import('./phone');
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
+  vi.spyOn(phone, 'phoneWatchReady').mockReturnValue(true);
+  const renew = vi.spyOn(phone, 'renewPhoneWatch')
+    .mockRejectedValueOnce(new phone.PhoneError(404, 'live_watch_failed'))
+    .mockResolvedValue(undefined);
+  follow = startLiveFollow(createLiveStore(), 'claude', 'fixture', vi.fn());
+  await vi.advanceTimersByTimeAsync(0);
+  expect(renew).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(1100);
+  expect(renew).toHaveBeenCalledTimes(2);
+});

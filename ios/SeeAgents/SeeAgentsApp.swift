@@ -33,7 +33,7 @@ struct RootView: View {
             appBackground.ignoresSafeArea()
             if let url = opening ?? store.current.flatMap({ URL(string: $0.url) }) {
                 PhoneWebView(url: url, reloadToken: reload) { state = $0 }
-                    .ignoresSafeArea(edges: .bottom)
+                    .ignoresSafeArea(.container, edges: .bottom)
                     .opacity(isFailed ? 0 : 1)
                 if isFailed { failedView }
                 if state == .loading { ProgressView().tint(.secondary) }

@@ -9,11 +9,13 @@ import {
   type ReactNode,
 } from 'react';
 import { ApiError, api } from '../api';
-import { phoneMode, phoneStorageKey, workerLanguage } from '../lib/phone';
+import { isPhoneOrigin, phoneMode, phoneStorageKey, workerLanguage, pairingFromHash } from '../lib/phone';
+import { cachePhoneBoard, clearPhoneSnapshots, readPhoneBoard } from '../lib/phoneCache';
+import { parseHash } from '../lib/route';
 import { I18nContext, resolveLang, translate, type I18n } from '../i18n';
 import { deepMerge, usePoll, type PollState } from '../lib/poll';
 import { shareBoard, shareSnapshot, structuralShare } from '../lib/share';
-import type { BoardSnapshot, DashboardResponse, DeepPartial, Meta, SessionMeta, Settings } from '../types';
+import type { Approval, BoardSnapshot, DashboardResponse, DeepPartial, Meta, SessionMeta, Settings } from '../types';
 import { DEFAULT_SETTINGS } from './defaults';
 
 import { legacyPhonePreferences, recordUnconfirmed, replayUnconfirmed, withoutInvalidField } from './settings';
@@ -59,6 +61,8 @@ interface DataCtx {
 
 const BoardContext = createContext<PollState<BoardSnapshot> | null>(null);
 const DashboardContext = createContext<PollState<DashboardResponse> | null>(null);
+const PhoneApprovalsContext = createContext<{ approvals: Approval[]; verified: boolean }>({ approvals: [], verified: false });
+export const usePhoneApprovals = () => useContext(PhoneApprovalsContext);
 const ClockContext = createContext(DEFAULT_SETTINGS.clock);
 
 export function useBoard() {
@@ -94,33 +98,53 @@ function applyTheme(theme: Settings['theme']) {
 }
 
 export function AppProviders({ children }: { children: ReactNode }) {
-  const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
+  const phone = phoneMode();
+  // A gate that is waiting for pairing must not issue desktop API requests.
+  const canRead = !isPhoneOrigin() || (phone && !pairingFromHash(location.hash));
+  const [route, setRoute] = useState(() => parseHash(typeof location === 'undefined' ? '' : location.hash).name);
+  useEffect(() => {
+    const change = () => setRoute(parseHash(location.hash).name);
+    window.addEventListener('hashchange', change);
+    return () => window.removeEventListener('hashchange', change);
+  }, []);
+  const [initialOverrides] = useState<DeepPartial<Settings>>(() =>
+    phone ? readLocal(phoneStorageKey(PHONE_OVERRIDES_KEY)) ?? {} : {});
+  const [settings, setSettings] = useState<Settings>(() => phone
+    ? deepMerge(DEFAULT_SETTINGS, initialOverrides) : DEFAULT_SETTINGS);
   const [meta, setMeta] = useState<Meta | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [redactApplied, setRedactApplied] = useState<boolean | null>(null);
   const [pricesApplied, setPricesApplied] = useState(DEFAULT_SETTINGS.prices);
   /** 'remote' once /api/settings answered; 'local' when the route does not exist (older backend). */
-  const store = useRef<'remote' | 'local' | 'phone' | 'pending'>('pending');
+  const store = useRef<'remote' | 'local' | 'phone' | 'pending'>(phone ? 'phone' : 'pending');
   const pending = useRef<DeepPartial<Settings> | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const confirmed = useRef(DEFAULT_SETTINGS);
+  const confirmed = useRef(settings);
   const saving = useRef<DeepPartial<Settings> | null>(null);
   const journal = useRef<string | null>(null);
   const persist = (patch: DeepPartial<Settings> | null) => {
     try { journal.current = recordUnconfirmed(journal.current, patch); }
     catch (e) { setSaveError(e instanceof Error ? e.message : String(e)); }
   };
-  const phoneOverrides = useRef<DeepPartial<Settings>>({});
+  const phoneOverrides = useRef<DeepPartial<Settings>>(initialOverrides);
 
   useEffect(() => {
+    if (!canRead) return;
     let cancelled = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
+    let inFlight = false;
+    let controller: AbortController | undefined;
+    let resolved = false;
     const load = async () => {
+      if (cancelled || inFlight || resolved || phone && document.hidden) return;
+      inFlight = true;
+      controller = new AbortController();
+      const deadline = phone ? setTimeout(() => controller?.abort(), 15_000) : undefined;
       try {
         if (!phoneMode()) await replayUnconfirmed(api.patchSettings);
         if (cancelled) return;
-        const remote = await api.getSettings();
+        const remote = await api.getSettings(phone ? controller.signal : undefined);
         if (cancelled) return;
         // A phone reads the desktop's settings but keeps its own changes to itself.
         store.current = phoneMode() ? 'phone' : 'remote';
@@ -142,34 +166,56 @@ export function AppProviders({ children }: { children: ReactNode }) {
         // Keep anything the user changed while the request was in flight.
         setSettings(deepMerge(confirmed.current, pending.current ?? undefined));
         setLoaded(true);
+        resolved = true;
       } catch (e) {
         if (cancelled) return;
         if (e instanceof ApiError && (e.status === 404 || e.status === 405)) {
-          store.current = 'local';
-          confirmed.current = deepMerge(DEFAULT_SETTINGS, readLocal(LOCAL_KEY));
+          store.current = phone ? 'phone' : 'local';
+          confirmed.current = deepMerge(DEFAULT_SETTINGS, phone ? phoneOverrides.current : readLocal(LOCAL_KEY));
           setSettings(deepMerge(confirmed.current, pending.current ?? undefined));
           setLoaded(true);
+          resolved = true;
         } else {
           // Backend not reachable yet: stay usable with defaults and try again.
-          retry = setTimeout(() => void load(), 5000);
+          if (!phone || !document.hidden) retry = setTimeout(() => void load(), 5000);
         }
+      } finally {
+        inFlight = false;
+        clearTimeout(deadline);
       }
-      api.getMeta().then(
+      if (!phone) api.getMeta().then(
         (m) => !cancelled && setMeta(m),
         () => {},
       );
     };
+    const wake = () => {
+      clearTimeout(retry);
+      if (!document.hidden) void load();
+      else controller?.abort();
+    };
     void load();
+    if (phone) document.addEventListener('visibilitychange', wake);
     return () => {
       cancelled = true;
       clearTimeout(retry);
+      controller?.abort();
+      document.removeEventListener('visibilitychange', wake);
     };
-  }, []);
+  }, [canRead, phone]);
+
+  // Phone UI language follows the phone, not the desktop OS. Metadata is only
+  // necessary on the other screens; do not make it a workspace startup RPC.
+  useEffect(() => {
+    if (!canRead || !phone || route === 'workspace' || meta) return;
+    let active = true;
+    api.getMeta().then(m => { if (active) setMeta(m); }, () => {});
+    return () => { active = false; };
+  }, [canRead, phone, route, meta]);
 
   const { data: observedRedaction, set: confirmRedaction, refresh: refreshRedaction } = usePoll(
     async signal => (await api.getSettings(signal)).privacy?.redactSecrets ?? DEFAULT_SETTINGS.privacy.redactSecrets,
     15_000,
-    { enabled: loaded && store.current !== 'local' },
+    { enabled: loaded && store.current !== 'local', pauseWhenHidden: phone, deferFirst: phone },
   );
   useEffect(() => {
     if (observedRedaction === undefined) return;
@@ -280,7 +326,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
     return () => mq.removeEventListener('change', onChange);
   }, [settings.theme]);
 
-  const lang = resolveLang(settings.language, meta?.locale);
+  const lang = resolveLang(settings.language, phone ? undefined : meta?.locale);
   useEffect(() => {
     document.documentElement.lang = lang;
     if (loaded && phoneMode()) void workerLanguage(lang).catch(() => {});
@@ -296,9 +342,43 @@ export function AppProviders({ children }: { children: ReactNode }) {
   // A phone is told about changes (live events), so it polls slowly.
   // Polls keep unchanged parts (and the whole snapshot when only its timestamp moved),
   // so the workspace re-renders only what changed.
-  const board = usePoll(api.getBoard, phoneMode() ? 15_000 : 1500, { share: shareBoard });
-  const dashboard = usePoll((signal) => api.getDashboard(lang, signal), dashboardMs, { key: lang, share: shareSnapshot });
+  const [phoneApprovals, setPhoneApprovals] = useState<Approval[]>([]);
+  const [phoneBoardVerified, setPhoneBoardVerified] = useState(false);
+  const board = usePoll(async signal => {
+    if (!phone) return api.getBoard(signal);
+    const result = await api.getPhoneBoard(signal);
+    if (!signal.aborted) {
+      if (result.approvals !== null) setPhoneApprovals(prev => structuralShare(prev, result.approvals!));
+      if (result.board) setPhoneBoardVerified(true);
+    }
+    if (result.error) throw result.error;
+    if (!result.board) throw new ApiError(503, 'board_unavailable');
+    return result.board;
+  }, phone ? 30_000 : 1500, {
+    enabled: canRead, share: shareBoard, initial: phone && canRead ? readPhoneBoard : undefined, pauseWhenHidden: phone, retryMs: phone ? 2000 : undefined,
+  });
+  const cachePrivacy = useRef<{ previous: boolean | null; blocked?: BoardSnapshot }>({ previous: null });
+  useEffect(() => {
+    if (!phone || !canRead) return;
+    const guard = cachePrivacy.current;
+    if (guard.previous === false && redactApplied === true) {
+      // Do not persist the old raw board under the newly enabled redaction policy.
+      guard.blocked = board.data;
+      board.refresh();
+    }
+    guard.previous = redactApplied;
+    if ((board.error instanceof ApiError && [401, 404].includes(board.error.status)) || redactApplied === false) clearPhoneSnapshots();
+    else if (redactApplied === true && phoneBoardVerified && board.data && !board.error && board.data !== guard.blocked) {
+      guard.blocked = undefined;
+      cachePhoneBoard(board.data);
+    }
+  }, [phone, canRead, board.data, board.error, board.refresh, redactApplied, phoneBoardVerified]);
+  const dashboard = usePoll((signal) => api.getDashboard(lang, signal), dashboardMs, {
+    key: lang, share: shareSnapshot, pauseWhenHidden: phone,
+    enabled: canRead && (!phone || (loaded && (!board.loading || route !== 'workspace'))),
+  });
 
+  const phoneState = useMemo(() => ({ approvals: phoneApprovals, verified: phoneBoardVerified }), [phoneApprovals, phoneBoardVerified]);
   const settingsValue = useMemo(
     () => ({ settings, meta, loaded, saveError, patch, redactApplied, pricesApplied }),
     [settings, meta, loaded, saveError, patch, redactApplied, pricesApplied],
@@ -309,7 +389,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
       <I18nContext.Provider value={i18n}>
         <ClockContext.Provider value={settings.clock}>
           <BoardContext.Provider value={board}>
-            <DashboardContext.Provider value={dashboard}>{children}</DashboardContext.Provider>
+            <DashboardContext.Provider value={dashboard}><PhoneApprovalsContext.Provider value={phoneState}>{children}</PhoneApprovalsContext.Provider></DashboardContext.Provider>
           </BoardContext.Provider>
         </ClockContext.Provider>
       </I18nContext.Provider>

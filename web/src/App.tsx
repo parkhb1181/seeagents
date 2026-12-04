@@ -5,9 +5,16 @@ import { parseHash, type Route, type RouteName } from './lib/route';
 import { Skeleton } from './components/ui';
 import { PhoneGate } from './components/Phone';
 import { AppProviders, useSettings } from './state/app';
+import { isPhoneOrigin, phoneMode } from './lib/phone';
+import { useNarrowScreen, usePhoneViewport } from './lib/phoneViewport';
 
 // Screens not on the first paint load when opened.
 const Tray = lazy(() => import('./screens/Tray').then(m => ({ default: m.Tray })));
+const PhoneWorkspace = lazy(() => {
+  const route = parseHash(location.hash);
+  if (route.open || route.solo) void import('./components/Pane').catch(() => {});
+  return import('./screens/PhoneWorkspace').then(m => ({ default: m.PhoneWorkspace }));
+});
 const Workspace = lazy(() => import('./screens/Workspace').then(m => ({ default: m.Workspace })));
 const Accounts = lazy(() => import('./screens/Accounts').then((m) => ({ default: m.Accounts })));
 const Settings = lazy(() => import('./screens/Settings').then((m) => ({ default: m.Settings })));
@@ -49,16 +56,21 @@ function Shell() {
   const { t } = useT();
   const { settings, loaded } = useSettings();
   const route = useRoute();
+  const narrow = useNarrowScreen();
+  const phone = phoneMode();
+  // The mock screen also supports narrow viewport QA without pairing a real phone.
+  const stack = phone || (MOCK && narrow);
+  usePhoneViewport(isPhoneOrigin() || stack);
   const started = useRef(false);
 
   // "Open on" preference: only applies to a plain launch, never to a deep link.
   useEffect(() => {
     if (!loaded || started.current) return;
     started.current = true;
-    if (settings.defaultView === 'accounts' && (location.hash === '' || location.hash === '#/')) {
+    if (!phone && settings.defaultView === 'accounts' && (location.hash === '' || location.hash === '#/')) {
       location.hash = '#/accounts';
     }
-  }, [loaded, settings.defaultView]);
+  }, [loaded, settings.defaultView, phone]);
 
   useEffect(() => {
     document.body.classList.toggle('is-tray', route.name === 'tray');
@@ -79,7 +91,7 @@ function Shell() {
         e.preventDefault();
         const main = document.getElementById('main');
         if (main?.inert) {
-          document.querySelector<HTMLButtonElement>('.sidebar-head button')?.focus();
+          document.querySelector<HTMLButtonElement>('.sidebar-head button, .sidebar .search input')?.focus();
           return;
         }
         if (main) {
@@ -102,7 +114,7 @@ function Shell() {
           {route.name === 'settings' && <Settings />}
           {route.name === 'tray' && <Tray />}
           {route.name === 'mobile' && <Mobile />}
-          {route.name === 'workspace' && <Workspace key={route.solo ?? 'main'} openParam={route.open} solo={route.solo} />}
+          {route.name === 'workspace' && (stack ? <PhoneWorkspace openParam={route.open} solo={route.solo} /> : <Workspace key={route.solo ?? 'main'} openParam={route.open} solo={route.solo} />)}
         </Suspense>
       </PhoneGate>
     </ErrorBoundary>

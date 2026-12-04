@@ -33,23 +33,51 @@ export function NoticesBar({ onOpen, initial }: { onOpen: (ref: PaneRef) => void
   const [open, setOpen] = useState(false);
   const requestId = useRef(0);
   useEffect(() => {
+    let pending = false;
+    let again = false;
+    let stopped = false;
+    let lastLoaded = 0;
+    let controller: AbortController | undefined;
     const load = () => {
+      if (stopped || document.hidden) return;
+      if (pending) { again = true; return; }
+      pending = true;
+      controller = new AbortController();
+      const current = controller;
+      const signal = current.signal;
+      const deadline = setTimeout(() => current.abort(), 15_000);
       const request = ++requestId.current;
       const seen = Number(localStorage.getItem(seenKey()) ?? '0') || 0;
-      unreadNotices(seen).then(({ page, reset }) => {
-        if (request !== requestId.current) return;
+      unreadNotices(seen, cursor => api.getNotices(cursor, signal)).then(({ page, reset }) => {
+        if (request !== requestId.current || signal.aborted) return;
+        lastLoaded = Date.now();
         if (reset) localStorage.setItem(seenKey(), '0');
         setList(page.notices.slice(-10).reverse());
         setLast(page.last);
-      }, () => {});
+      }, () => {}).finally(() => {
+        clearTimeout(deadline);
+        pending = false;
+        if (again) { again = false; load(); }
+      });
+    };
+    // One startup read; a ready event during that read need not fetch it again.
+    const ready = () => { if (!pending && Date.now() - lastLoaded > 1500) load(); };
+    const onVisibility = () => {
+      if (document.hidden) { again = false; controller?.abort(); }
+      else if (!pending) ready();
+      else again = true;
     };
     load();
+    document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener(NOTICES, load);
-    window.addEventListener('seeagents:phone-live-ready', load);
+    window.addEventListener('seeagents:phone-live-ready', ready);
     return () => {
+      stopped = true;
+      controller?.abort();
       requestId.current++;
+      document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener(NOTICES, load);
-      window.removeEventListener('seeagents:phone-live-ready', load);
+      window.removeEventListener('seeagents:phone-live-ready', ready);
     };
   }, []);
   if (list.length === 0) return null;

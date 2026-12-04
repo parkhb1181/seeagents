@@ -2,7 +2,7 @@ import { MaskedContent } from './MaskedContent';
 import { memo, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useT } from '../i18n';
 import { streamBlocks, type StreamBlocks, type Block } from '../lib/blocks';
-import { replyRecord, sameMessage, segmentKey, sinceIndex, type Pending } from '../lib/live';
+import { normalize, PENDING_TTL_MS, replyRecord, sameMessage, segmentKey, sinceIndex, type Pending } from '../lib/live';
 import { NO_STORE, useTypewriter, type LiveReply, type LiveStore } from '../lib/useLive';
 import { RichText } from './ui';
 import { Markdown } from './Markdown';
@@ -58,7 +58,7 @@ function LiveReplyView({ reply }: { reply: LiveReply }) {
 function PendingBubble({ p, onRetry, onDiscard }: { p: Pending; onRetry: (id: number) => void; onDiscard: (id: number) => void }) {
   const { t } = useT();
   return (
-    <MaskedContent><div className={`tx-user tx-pending tx-pending-${p.state}`}>
+    <MaskedContent><div className={`tx-user tx-pending tx-pending-${p.state}`} data-pending-id={p.id}>
       <span className="sr-only">{t('ev.user')}: </span>
       <RichText text={p.text} />
       {p.state === 'failed' ? (
@@ -78,6 +78,18 @@ function PendingBubble({ p, onRetry, onDiscard }: { p: Pending; onRetry: (id: nu
   );
 }
 
+/** Resolve the prompt within the cursor captured for this reply, not the newest turn. */
+function replyPromptIndex(reply: LiveReply, blocks: Block[], sentAfter: number) {
+  const { snap, boundary } = reply;
+  const prompt = blocks.findIndex(b => b.key === boundary.prompt);
+  if (prompt >= 0 || !snap.user) return prompt;
+  for (let i = blocks.length - 1; i >= Math.max(0, sentAfter); i--) {
+    const b = blocks[i];
+    if (b.kind === 'user' && sameMessage(b.text, snap.user.text)) return i;
+  }
+  return -1;
+}
+
 /** Keep the file cursor for this particular turn even after a newer prompt arrives. */
 export function findReplyRecord(reply: LiveReply, blocks: Block[], pending: boolean) {
   const { snap, boundary } = reply;
@@ -87,13 +99,7 @@ export function findReplyRecord(reply: LiveReply, blocks: Block[], pending: bool
     if (!saved || replyRecord(snap.text, [saved], false, snap)) return reply.recorded;
   }
   const sentAfter = sinceIndex(blocks, boundary.sentAfter);
-  let prompt = blocks.findIndex(b => b.key === boundary.prompt);
-  if (prompt < 0 && snap.user) {
-    for (let i = blocks.length - 1; i >= Math.max(0, sentAfter); i--) {
-      const block = blocks[i];
-      if (block.kind === 'user' && sameMessage(block.text, snap.user.text)) { prompt = i; break; }
-    }
-  }
+  const prompt = replyPromptIndex(reply, blocks, sentAfter);
   let until = blocks.length;
   if (prompt >= 0) {
     const nextPrompt = blocks.findIndex((b, i) => i > prompt && b.kind === 'user');
@@ -101,8 +107,50 @@ export function findReplyRecord(reply: LiveReply, blocks: Block[], pending: bool
   }
   // A snapshot already carrying text can arrive just after its record.
   const tail = blocks.findIndex(b => b.key === boundary.tail);
-  const since = Math.max(sentAfter, tail >= 0 && boundary.exclusive ? tail + 1 : tail);
-  return replyRecord(snap.text, blocks, pending, { ...snap, since, until, previous: reply.previous })?.key;
+  // The file can already have advanced to the next user message when we
+  // first see this reply. That newer tail cannot be this reply's start.
+  const since = Math.max(sentAfter, prompt >= 0 ? prompt + 1 : -1,
+    tail < until ? (tail >= 0 && boundary.exclusive ? tail + 1 : tail) : -1);
+  // A prompt found after its captured send cursor is already on disk, even
+  // if the asynchronous send has not yet left the optimistic outbox.
+  return replyRecord(snap.text, blocks, pending && !(prompt >= 0 && sentAfter >= 0),
+    { ...snap, since, until, previous: reply.previous })?.key;
+}
+
+/**
+ * An older provider message can be replayed as a new live segment. Match its
+ * identity across prompt boundaries; without comparable IDs, only an exact
+ * copy of the preceding turn's recorded answer is safe to hide provisionally.
+ * A genuine new answer with identical text still appears in its own file record.
+ */
+export function findReplayRecord(reply: LiveReply, blocks: Block[]): string | undefined {
+  const { snap, boundary } = reply;
+  const want = normalize(snap.text);
+  if (!want) return;
+  if (snap.message_id) {
+    for (const block of blocks) {
+      if (block.kind !== 'say') continue;
+      const id: string | undefined = snap.message_id.startsWith('step:') && block.step_index !== undefined
+        ? `step:${block.step_index}` : block.message_id;
+      if (id === snap.message_id && replyRecord(snap.text, [block], false, snap)) return block.key;
+    }
+  }
+  if (!snap.user) return;
+  const sentAfter = sinceIndex(blocks, boundary.sentAfter);
+  const prompt = replyPromptIndex(reply, blocks, sentAfter);
+  // Only consider the previous turn (or the latest recorded turn if the
+  // new prompt has not reached the transcript yet).
+  const end = prompt >= 0 ? prompt : sentAfter >= 0 ? sentAfter : blocks.length;
+  for (let i = end - 1; i >= 0; i--) {
+    const b = blocks[i];
+    if (b.kind === 'user') break;
+    if (b.kind !== 'say' || b.truncated) continue;
+    if (snap.turn_id && b.turn_id && snap.turn_id !== b.turn_id) continue;
+    const id: string | undefined = snap.message_id?.startsWith('step:') && b.step_index !== undefined
+      ? `step:${b.step_index}` : b.message_id;
+    if (snap.message_id && id && snap.message_id !== id) continue;
+    if (normalize(b.text) === want) return b.key;
+  }
 }
 
 /**
@@ -135,27 +183,33 @@ export const LiveTail = memo(function LiveTail({
 }) {
   const store = feed ?? NO_STORE;
   const replies = useSyncExternalStore(store.subscribe, store.replies, store.replies);
-  const matches = useMemo(() => replies.map(reply => (ready
-    ? findReplyRecord(reply, blocks, pending.some(p => p.state !== 'failed' && p.at <= reply.startedAt))
-    : reply.recorded)), [replies, ready, blocks, pending]);
+  // Cached blocks are already visible too. Suppress their duplicate live copy,
+  // but only confirm/prune a reply once the transcript has actually synced.
+  const matches = useMemo(() => replies.map(reply =>
+    findReplyRecord(reply, blocks, pending.some(p => p.state !== 'failed' && p.at <= reply.startedAt &&
+      (!reply.snap.user || sameMessage(reply.snap.user.text, p.text) &&
+        Math.abs(reply.snap.user.at - p.at) < PENDING_TTL_MS)))
+      ?? findReplayRecord(reply, blocks)), [replies, blocks, pending]);
   useLayoutEffect(() => {
+    if (!ready) return;
     for (const [i, record] of matches.entries()) {
       if (record !== replies[i].recorded) store.confirm(replies[i], record);
     }
-  }, [store, matches, replies]);
+  }, [store, matches, replies, ready]);
   const visible = replies.filter((_, i) => !matches[i]);
-  const started = visible.at(-1)?.startedAt ?? Infinity;
-  const before = pending.filter(p => p.at <= started);
-  const after = pending.filter(p => p.at > started);
+  // Merge each pending prompt at its own time, rather than moving all of
+  // them in front of all older, not-yet-recorded live replies.
+  const tail = [
+    ...pending.map(p => ({ at: p.at, node: <PendingBubble key={`pending:${p.id}`} p={p} onRetry={onRetry} onDiscard={onDiscard} /> })),
+    ...visible.map(reply => ({ at: reply.startedAt, node: <LiveReplyView key={segmentKey(reply.snap)} reply={reply} /> })),
+  ].sort((a, b) => a.at - b.at);
   const showing = !changesOnly && visible.length > 0;
   const waiting = visible.some(reply => (reply.snap.done || reply.snap.awaiting_record) && reply.snap.end_reason !== 'interrupted');
   useLayoutEffect(() => onWaiting(waiting), [waiting, onWaiting]);
   useLayoutEffect(() => onShowing(showing), [showing, onShowing]);
   return (
     <>
-      {!changesOnly && before.map((p) => <PendingBubble key={p.id} p={p} onRetry={onRetry} onDiscard={onDiscard} />)}
-      {!changesOnly && visible.map(reply => <LiveReplyView key={segmentKey(reply.snap)} reply={reply} />)}
-      {!changesOnly && after.map((p) => <PendingBubble key={p.id} p={p} onRetry={onRetry} onDiscard={onDiscard} />)}
+      {!changesOnly && tail.map(item => item.node)}
     </>
   );
 });

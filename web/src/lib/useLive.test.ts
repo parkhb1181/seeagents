@@ -174,3 +174,34 @@ it('confirms identical finished answers independently in successive turns', () =
     { key: '3:0', kind: 'user', text: 'Two' }, { key: '4:0', kind: 'say', text: 'OK' }];
   expect(findReplyRecord(store.replies()[0], blocks, false)).toBe('4:0');
 });
+
+it('matches a late previous reply even after the transcript moved into the next prompt', () => {
+  const key = 'antigravity:late-record';
+  const events = [
+    { offset: 1, kind: 'user', text: 'First prompt' },
+    { offset: 2, kind: 'assistant', text: 'Earlier completed answer' },
+    { offset: 3, kind: 'user', text: 'New prompt' },
+    { offset: 4, kind: 'tool', text: 'read_file' },
+  ].map(event => ({ ...event, index: 0, failed: false, file: '', timestamp: '' }));
+  observeNewestPage(key, events);
+  const store = createLiveStore(key);
+  store.set({ ...partial, user: { at: 1000, text: 'First prompt' }, text: 'Earlier completed answer' });
+  const blocks: Block[] = [
+    { key: '1:0', kind: 'user', text: 'First prompt' },
+    { key: '2:0', kind: 'say', text: 'Earlier completed answer' },
+    { key: '3:0', kind: 'user', text: 'New prompt' },
+  ];
+  expect(findReplyRecord(store.replies()[0], blocks, false)).toBe('2:0');
+});
+
+it('does not resurrect an earlier snapshot delivered after the next turn starts', () => {
+  const store = createLiveStore('antigravity:stale');
+  store.set(final);
+  store.confirm(store.replies()[0], '2:0');
+  const next = { ...partial, version: 10, segment: 2, text: '', user: { at: 2000, text: 'Next prompt' } };
+  store.set(next, 'first:10');
+  store.set({ ...final, version: 8 }, 'first:8');
+  expect(store.get()).toEqual(next);
+  expect(store.replies()).toEqual([]);
+  expect(store.cursor()).toBe('first:10');
+});

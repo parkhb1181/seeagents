@@ -42,6 +42,9 @@ export function createLiveStore(session = '') {
       notify();
     },
     set(next: LiveSnapshot, eventId = '') {
+      // A reconnect may deliver an older full snapshot. Do not rewind the
+      // current segment (especially after the next prompt has started).
+      if (snap && snap.generation === next.generation && next.version < snap.version) return;
       const last = replies.at(-1);
       const changed = snap && segmentKey(next) !== segmentKey(snap);
       if (!snap || changed || (!snap.text && !snap.user && next.user)) {

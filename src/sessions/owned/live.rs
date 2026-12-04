@@ -10,7 +10,7 @@ use super::key;
 use crate::models::ProviderKind;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
 use tokio::sync::watch;
 
@@ -31,6 +31,11 @@ pub struct Snapshot {
     pub end_reason: Option<&'static str>,
     #[serde(skip)]
     claude_message: Option<String>,
+    #[serde(skip)]
+    ignore_claude_block: bool,
+    /// Recently replaced, provider-addressable messages (not local ACP counters).
+    #[serde(skip)]
+    retired_segments: VecDeque<String>,
     /// Bumped on every change.
     pub version: u64,
     /// A turn is running.
@@ -123,26 +128,40 @@ impl Snapshot {
                     .as_ref()
                     .zip(index)
                     .map(|(m, i)| format!("{m}:{i}"));
-                self.new_segment(id);
+                self.ignore_claude_block = self.stale_segment(&id);
+                if !self.ignore_claude_block {
+                    self.new_segment(id);
+                }
             }
             Ev::ClaudeMessage(id) => self.claude_message = Some(id),
             Ev::Turn(id) => {
-                if self.done {
+                if self.done || self.turn_id.as_ref().is_some_and(|turn| turn != &id) {
                     self.new_segment(None);
                 }
                 self.turn_id = Some(id);
                 self.running = true;
             }
             Ev::Append { seg, text } => {
+                if self.stale_segment(&seg) || (seg.is_none() && self.ignore_claude_block) {
+                    return;
+                }
                 self.enter(seg);
                 self.text.push_str(&text);
             }
             Ev::Replace { seg, text } => {
+                if self.stale_segment(&seg) {
+                    return;
+                }
                 self.enter(seg);
                 self.text = text;
             }
             Ev::CheckRecord => self.awaiting_record = true,
             Ev::FinalText { seg, text } => {
+                // A final frame may repair its own completed message, but never
+                // resurrect a message replaced by a later segment or prompt.
+                if self.retired(&seg) {
+                    return;
+                }
                 if !self.done {
                     self.enter(seg);
                     self.text = text;
@@ -193,13 +212,62 @@ impl Snapshot {
         self.done = false;
     }
 
+    fn retired(&self, seg: &Option<String>) -> bool {
+        !local_segment(seg)
+            && seg
+                .as_ref()
+                .is_some_and(|id| self.retired_segments.contains(id))
+    }
+
+    fn stale_segment(&self, seg: &Option<String>) -> bool {
+        self.retired(seg) || (self.done && !local_segment(seg) && *seg == self.seg_id)
+    }
+
     fn new_segment(&mut self, seg: Option<String>) {
+        if seg != self.seg_id
+            && !local_segment(&self.seg_id)
+            && let Some(id) = self.seg_id.take()
+        {
+            if self.retired_segments.len() >= 128 {
+                self.retired_segments.pop_front();
+            }
+            self.retired_segments.push_back(id);
+        }
+        self.ignore_claude_block = false;
         self.awaiting_record = false;
         self.end_reason = None;
         self.text.clear();
         self.segment += 1;
         self.seg_id = seg;
         self.done = false;
+    }
+
+    /// ACP dispatches one prompt at a time. Unlike a steer/queued send, the
+    /// actual RPC start is a hard reply boundary, even if the session stayed busy.
+    fn begin_prompt(&mut self, prompt: &str, at: i64) {
+        let already_announced = self
+            .user
+            .as_ref()
+            .is_some_and(|user| user.at == at && user.text == prompt);
+        if !already_announced {
+            self.sent_generation += 1;
+        }
+        self.user = Some(UserMsg {
+            text: prompt.to_owned(),
+            at,
+        });
+        // The first prompt may have been announced as soon as it was queued.
+        if !already_announced
+            || !self.running
+            || self.done
+            || !self.text.is_empty()
+            || self.seg_id.is_some()
+        {
+            self.new_segment(None);
+        }
+        self.turn_id = None;
+        self.running = true;
+        self.version += 1;
     }
 
     fn sent(&mut self, prompt: &str, at: i64) {
@@ -211,6 +279,8 @@ impl Snapshot {
         // A message queued behind a running turn leaves the streaming reply alone.
         if !self.running {
             self.new_segment(None);
+            self.turn_id = None;
+            self.claude_message = None;
         }
         self.running = true;
         self.version += 1;
@@ -288,6 +358,13 @@ pub(super) fn sent_at(provider: ProviderKind, id: &str, prompt: &str, at: i64) {
     with(provider, id, |s| {
         super::compact::forget(&key(provider, id));
         s.sent(prompt, at);
+    });
+}
+
+pub(super) fn begin_prompt(provider: ProviderKind, id: &str, prompt: &str, at: i64) {
+    with(provider, id, |s| {
+        super::compact::forget(&key(provider, id));
+        s.begin_prompt(prompt, at);
     });
 }
 
@@ -668,6 +745,78 @@ mod tests {
         });
         assert_eq!(s.text, "new");
         assert!(s.running && !s.done);
+    }
+
+    #[test]
+    fn late_claude_frames_do_not_resurrect_the_previous_reply() {
+        let mut s = Snapshot::default();
+        let begin = |id: &str| Ev::ClaudeMessage(id.into());
+        let delta = |text: &str| Ev::Append {
+            seg: None,
+            text: text.into(),
+        };
+        let final_text = |id: &str, text: &str| Ev::FinalText {
+            seg: Some(format!("{id}:0")),
+            text: text.into(),
+        };
+        s.sent("first", 1);
+        s.apply(begin("msg1"));
+        s.apply(Ev::Segment(Some(0)));
+        s.apply(delta("Old answer"));
+        s.apply(Ev::End);
+        s.sent("second", 2);
+        let segment = s.segment;
+        s.apply(final_text("msg1", "Old answer"));
+        s.apply(begin("msg1"));
+        s.apply(Ev::Segment(Some(0)));
+        s.apply(delta("Old answer"));
+        assert!(s.text.is_empty() && s.running && !s.done);
+        assert_eq!(s.segment, segment);
+        s.apply(begin("msg2"));
+        s.apply(Ev::Segment(Some(0)));
+        // Identical text from a *new* message is valid.
+        s.apply(delta("Old answer"));
+        s.apply(final_text("msg2", "Old answer plus new text"));
+        assert_eq!(s.text, "Old answer plus new text");
+    }
+
+    #[test]
+    fn legacy_agy_old_step_snapshot_does_not_reopen_the_next_turn() {
+        let step = |index: u64, text: &str| {
+            agy_event(&json!({"event":"step_update",
+            "step_update":{"step_type":"agent_response","step_index":index,"text":text}}))
+            .unwrap()
+        };
+        let mut s = Snapshot::default();
+        s.sent("first", 1);
+        s.apply(step(10, "Old answer"));
+        s.apply(Ev::End);
+        s.sent("second", 2);
+        s.apply(step(10, "Old answer"));
+        assert!(s.running && s.text.is_empty());
+        s.apply(step(12, "New answer"));
+        assert_eq!(s.text, "New answer");
+    }
+
+    #[test]
+    fn codex_new_turn_resets_and_rejects_late_old_items() {
+        let mut s = Snapshot::default();
+        let delta = |id: &str, text: &str| Ev::Append {
+            seg: Some(id.into()),
+            text: text.into(),
+        };
+        s.apply(Ev::Turn("turn1".into()));
+        s.apply(delta("item1", "Old answer"));
+        // Even if the previous completion has not arrived, a new turn is a boundary.
+        s.apply(Ev::Turn("turn2".into()));
+        s.apply(delta("item1", "Old answer"));
+        s.apply(Ev::FinalText {
+            seg: Some("item1".into()),
+            text: "Old answer".into(),
+        });
+        assert!(s.running && s.text.is_empty());
+        s.apply(delta("item2", "New answer"));
+        assert_eq!(s.text, "New answer");
     }
 
     #[test]

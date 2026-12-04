@@ -145,6 +145,33 @@ export const Transcript = memo(function Transcript({
   useLayoutEffect(toBottom, [sendRevision, toBottom]);
   useLayoutEffect(pin, [pending.length, showing, working, pin]);
 
+  // Usually the new prompt is already visible at the bottom. If a long live
+  // reply follows it, ensure the prompt itself is visible once per send/retry.
+  // Subsequent streamed deltas must not repeatedly scroll back to this prompt.
+  const lastSend = useRef<{ id: number; at: number } | null>(null);
+  useLayoutEffect(() => {
+    if (changesOnly) return;
+    const newest = pending.reduce<Pending | undefined>((last, p) =>
+      !last || p.at > last.at || p.at === last.at && p.id > last.id ? p : last, undefined);
+    const previous = lastSend.current;
+    if (!newest || previous && (newest.at < previous.at || newest.at === previous.at && newest.id <= previous.id)) return;
+    const el = box.current;
+    const target = inner.current?.querySelector<HTMLElement>(`[data-pending-id="${newest.id}"]`);
+    if (!el || !target || !el.clientHeight) return;
+    lastSend.current = { id: newest.id, at: newest.at };
+    anchor.current = null;
+    const viewport = el.getBoundingClientRect();
+    const prompt = target.getBoundingClientRect();
+    if (prompt.bottom <= viewport.top || prompt.top >= viewport.bottom) {
+      target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      const geometry = readScrollGeometry(el);
+      lastScroll.current = geometry;
+      stick.current = nearBottom(geometry);
+      setFollowing(stick.current);
+      setUnseen(0);
+    }
+  }, [pending, changesOnly]);
+
   // Streaming and lazy history layout change the content size. Composer, split
   // panes and the phone keyboard can also change the viewport without changing
   // the content. Follow both, once per frame after layout.

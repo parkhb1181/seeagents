@@ -225,6 +225,7 @@ function PaneView({
       discard,
       add: (text) => {
         const id = ++seq.current;
+        setChangesOnly(false);
         setSendRevision(n => n + 1);
         setPending((l) => addPending(l, { id, key: here, text, at: Date.now(), state: 'sending' }, userTextsRef.current));
         return id;
@@ -244,6 +245,7 @@ function PaneView({
   const retry = useCallback((id: number) => {
     const again = retries.current.get(id);
     if (!again) return;
+    setChangesOnly(false);
     setSendRevision(n => n + 1);
     setPending((l) => l.map((p) => (p.id === id ? { ...p, state: 'sending', at: Date.now(), error: undefined } : p)));
     again();

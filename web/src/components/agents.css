@@ -4,23 +4,32 @@
   min-width: 32px;
   gap: var(--space-1);
   padding-inline: var(--space-2);
+  user-select: none;
 }
 .icon-btn.agents-button[aria-expanded='true'] { background: var(--chrome-hover); }
 .agents-count {
-  min-width: 1.5ch;
-  padding: 1px var(--space-1);
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  height: 16px;
+  min-width: 16px;
+  padding-inline: var(--space-2);
   border-radius: var(--r-pill);
-  background: var(--border);
+  background: transparent;
   color: var(--text-2);
   text-align: center;
   font-size: var(--font-size-meta);
+  font-weight: 600;
+  line-height: 1;
   font-variant-numeric: tabular-nums;
+  user-select: none;
 }
 .rail-foot .agents-button { padding-inline: var(--space-1); }
-.rail-foot .agents-count { font-size: var(--font-size-micro); }
-.agents-button[data-running='true'] svg,
-.agents-button[data-running='true'] .agents-count { color: var(--accent-fg); }
-.agents-button[data-running='true'] .agents-count { background: var(--accent-tint); }
+.agents-button[data-running='true'] svg { color: var(--accent-fg); }
+.agents-button[data-running='true'] .agents-count {
+  background: var(--accent);
+  color: var(--on-accent);
+}
 .agents-popover {
   position: absolute;
   inset: auto auto calc(100% + var(--space-2)) 0;

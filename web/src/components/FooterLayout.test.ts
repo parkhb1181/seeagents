@@ -23,6 +23,22 @@ it('sizes the footer by its controls rather than reserved grid columns, includin
 
 it('opens the bottom control upward and accents only the running state', () => {
   expect(agents).toMatch(/\.agents-popover\s*\{[^}]*inset:\s*auto auto calc\(100% \+ var\(--space-2\)\) 0;/);
-  expect(agents).toMatch(/\.agents-button\[data-running='true'\] svg,[\s\S]*?color: var\(--accent-fg\);/);
-  expect(agents).toMatch(/\.agents-count\s*\{[^}]*color: var\(--text-2\);/);
+  expect(agents).toMatch(/\.agents-button\[data-running='true'\] svg\s*\{[^}]*color: var\(--accent-fg\);/);
+  expect(agents).toMatch(/\.agents-count\s*\{[^}]*background: transparent;[^}]*color: var\(--text-2\);/);
+  expect(agents).toMatch(/\.agents-button\[data-running='true'\] \.agents-count\s*\{[^}]*background: var\(--accent\);[^}]*color: var\(--on-accent\);/);
+  expect(agents).toMatch(/\.icon-btn\.agents-button\s*\{[^}]*user-select: none;/);
+  expect(agents).toMatch(/\.agents-count\s*\{[^}]*height: 16px;[^}]*min-width: 16px;[^}]*user-select: none;/);
+});
+
+it('reserves the action row plus 16px at the scroll end, including on phones and short desktop panes', () => {
+  const tx = css.match(/\.tx\s*\{([^}]+)\}/)?.[1];
+  expect(tx).toContain('--tx-end-space: calc(26px + var(--space-6));');
+  expect(tx).toContain('padding-block: var(--space-6) var(--tx-end-space);');
+  expect(tx).toContain('scroll-padding-block-end: var(--tx-end-space);');
+  expect(css).toMatch(/\.tx-inner > \.tx-msg:not\(\.tx-msg-user\):not\(:has\(~ \.tx-msg:not\(\.tx-msg-user\)\)\) > \.tx-acts\s*\{\s*opacity: 1;/);
+  const phoneTx = phone.match(/\.phone-stack \.tx\s*\{([^}]+)\}/g)?.at(-1);
+  expect(phoneTx).toContain('--tx-end-space: calc(44px + var(--space-6));');
+  expect(phoneTx).not.toMatch(/\bpadding:/);
+  expect(css).toContain('.pane:has(> .composer) > .tx-with-chapters { min-height: 160px; }');
+  expect(css).toMatch(/\.composer-context\s*\{[^}]*min-height: 0;[^}]*overflow-y: auto;/);
 });

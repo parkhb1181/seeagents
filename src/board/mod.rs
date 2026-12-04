@@ -28,7 +28,7 @@ use serde::Serialize;
 use serde_json::Value;
 use status::{
     DONE_VISIBLE_SECONDS, EXPIRE_SECONDS, NeedsSource, Probe, Reported, STALE_SECONDS, Status,
-    TailState, Writer, classify, needs_input, tail_state,
+    TailState, Writer, actively_running, classify, needs_input, tail_state,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -265,6 +265,8 @@ pub struct BoardSession {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub status: Status,
+    /// Strict running-agent counter, independent of the board's recency grace period.
+    pub actively_running: bool,
     /// Result of writer detection for this session.
     pub writer: Writer,
     /// Status Claude Code reports about itself in `~/.claude/sessions/<pid>.json` (unverified pass-through).
@@ -1082,9 +1084,10 @@ fn renamed_title(roots: &Roots, provider: &str, id: &str) -> Option<String> {
 
 fn codex_subagent_summary(
     candidate: &Candidate,
-    status: Status,
+    probe: &Probe,
     now: SystemTime,
 ) -> SubagentSummary {
+    let status = classify(probe);
     let stats = scan_file_cached(LogKind::Codex, &candidate.path);
     let parsed = &candidate.parsed;
     let started = parse_timestamp(&parsed.timestamp)
@@ -1110,6 +1113,7 @@ fn codex_subagent_summary(
             160,
         ),
         status,
+        actively_running: actively_running(status, probe),
         finished: status == Status::Done,
         depth: 1,
         parent_agent_id: None,
@@ -1244,11 +1248,11 @@ fn build_board_recording(
                 for (index, depth) in codex_children.get(&parsed.id).into_iter().flatten() {
                     let child = &candidates[*index];
                     let age = seconds_between(now, child.activity);
-                    let child_status = classify(&Probe {
+                    let child_probe = Probe {
                         stale_seconds,
                         ..Probe::new(age, writers[*index], &child.parsed.tail)
-                    });
-                    let mut row = codex_subagent_summary(child, child_status, now);
+                    };
+                    let mut row = codex_subagent_summary(child, &child_probe, now);
                     row.depth = (*depth).try_into().unwrap_or(u32::MAX);
                     if *depth > 1 {
                         row.parent_agent_id = Some(child.parsed.codex_parent.clone());
@@ -1285,9 +1289,11 @@ fn build_board_recording(
             LogKind::Claude => crate::models::ProviderKind::Claude,
             LogKind::Codex => crate::models::ProviderKind::Codex,
         };
+        let managed = crate::sessions::owns_session(provider_kind, &parsed.id);
+        let owned_idle = managed && crate::sessions::owned::owned_idle(provider_kind, &parsed.id);
         if status == Status::Running
             && (age > 5.0 || parsed.tail.ended_with_error)
-            && crate::sessions::owned::owned_idle(provider_kind, &parsed.id)
+            && owned_idle
         {
             status = if parsed.tail.ended_with_error {
                 Status::Failed
@@ -1355,6 +1361,12 @@ fn build_board_recording(
             model: Some(parsed.model.clone()).filter(|m| !m.is_empty()),
             effort: Some(parsed.effort.clone()).filter(|e| !e.is_empty()),
             status,
+            actively_running: status == Status::Running
+                && if managed {
+                    !owned_idle
+                } else {
+                    actively_running(status, &probe)
+                },
             writer,
             reported_status,
             needs,
@@ -1372,13 +1384,7 @@ fn build_board_recording(
             subagents: children,
             subagent_counts,
             orphan_subagent: candidate.parsed.codex_subagent,
-            managed: crate::sessions::owns_session(
-                match candidate.kind {
-                    LogKind::Claude => crate::models::ProviderKind::Claude,
-                    LogKind::Codex => crate::models::ProviderKind::Codex,
-                },
-                &parsed.id,
-            ),
+            managed,
             limit: (status == Status::Failed)
                 .then(|| {
                     parsed.tail.limit.map(|r| LimitInfo {
@@ -1553,6 +1559,7 @@ fn apply_owned_asks(board: &mut BoardSnapshot, asks: &[crate::approvals::Approva
                 Status::Done => board.counts.done -= 1,
             }
             s.status = Status::Needs;
+            s.actively_running = false;
             s.needs = Some(NeedsInfo {
                 source: NeedsSource::Owned,
                 kind: if ask.questions.is_some() {
@@ -2353,15 +2360,15 @@ pub fn subagent_events_from(
                     candidates.len() - 1
                 });
             let candidate = &candidates[index];
-            let status = classify(&Probe {
+            let probe = Probe {
                 stale_seconds: roots.thresholds.stale_seconds,
                 ..Probe::new(
                     seconds_between(now, candidate.activity),
                     candidate_writers(&candidates, snapshot)[index],
                     &candidate.parsed.tail,
                 )
-            });
-            let mut summary = codex_subagent_summary(candidate, status, now);
+            };
+            let mut summary = codex_subagent_summary(candidate, &probe, now);
             summary.depth = depth;
             if depth > 1 {
                 summary.parent_agent_id = Some(candidate.parsed.codex_parent.clone());
@@ -2482,6 +2489,7 @@ mod tests {
         apply_owned_asks(&mut board, &[ask]);
         let own = board.groups.needs.iter().find(|s| s.id == "t-own").unwrap();
         assert_eq!(own.status, Status::Needs);
+        assert!(!own.actively_running);
         let needs = own.needs.as_ref().unwrap();
         assert_eq!(needs.source, NeedsSource::Owned);
         assert_eq!(needs.kind, "permission");
@@ -2668,6 +2676,7 @@ mod tests {
             .find(|s| s.provider == "codex")
             .unwrap();
         assert_eq!(codex_session.id, "codex-one");
+        assert!(!codex_session.actively_running);
         assert_eq!(codex_session.model.as_deref(), Some("gpt-6-astra"));
         assert_eq!(codex_session.effort.as_deref(), Some("high"));
         assert_eq!(codex_session.project.as_deref(), Some("project"));
@@ -3105,6 +3114,7 @@ mod tests {
             }
         );
         assert_eq!(unknown.groups.running[0].writer, Writer::Unknown);
+        assert!(!unknown.groups.running[0].actively_running);
         assert!(!unknown.writer_detection.claude_reliable);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -3319,6 +3329,8 @@ mod tests {
             .unwrap();
         assert_eq!(parent.subagents.len(), 1);
         let child = &parent.subagents[0];
+        assert!(!parent.actively_running);
+        assert!(!child.actively_running);
         assert_eq!(
             (child.agent_id.as_str(), child.agent_type.as_str()),
             ("child-1", "other")

@@ -8,6 +8,17 @@ export function nearBottom({ scrollTop, scrollHeight, clientHeight }: ScrollGeom
   return scrollHeight - scrollTop - clientHeight < 48;
 }
 
+export function scrollToEnd(el: ScrollGeometry): ScrollGeometry {
+  // Let the browser clamp to the actual maximum, including end padding.
+  el.scrollTop = el.scrollHeight;
+  return readScrollGeometry(el);
+}
+
+export function scrollLayoutChanged(current: ScrollGeometry, previous: ScrollGeometry | null) {
+  return !previous || current.scrollHeight !== previous.scrollHeight ||
+    current.clientHeight !== previous.clientHeight || current.clientWidth !== previous.clientWidth;
+}
+
 /**
  * Content growth or a smaller viewport can put the bottom farther away without
  * the reader having scrolled up. A viewport resize can even reset scrollTop

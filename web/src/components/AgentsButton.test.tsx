@@ -2,6 +2,7 @@ import { renderToStaticMarkup as render } from 'react-dom/server';
 import { expect, it, vi } from 'vitest';
 import { allSessions } from '../lib/status';
 import { buildBoard } from '../mock/fixtures';
+import type { BoardSession } from '../types';
 import { AgentList, AgentsButton, runningAgents } from './AgentsButton';
 import { AgentPanel } from './AgentPanel';
 
@@ -31,6 +32,32 @@ it('counts running sessions and children independently, including under a finish
   expect(trigger).not.toContain('<span>Agents</span>');
   expect(trigger).toContain('data-running="true"');
   expect(trigger).toContain('class="agents-count">3</b>');
+  expect(trigger).toContain('aria-label="Agents · 3 running"');
+});
+
+it('uses strict activity rather than tentative board status, excluding finished, stale and waiting agents across polls', () => {
+  const stale = { ...idle, status: 'running' as const, actively_running: false, subagents: [
+    { ...child, actively_running: false },
+    { ...sibling, finished: true, status: 'running' as const },
+  ] };
+  const current = { ...active, actively_running: true, subagents: [
+    { ...sibling, actively_running: true },
+    { ...child, status: 'needs' as const, actively_running: true },
+    { ...sibling, actively_running: true },
+  ] };
+  const waiting = { ...current, id: 'waiting', status: 'needs' as const, subagents: [] };
+  const check = (rows: BoardSession[], n: number) => {
+    const agents = runningAgents(rows);
+    expect(agents.count).toBe(n);
+    expect(render(<AgentList agents={agents} onSelect={vi.fn()} />).match(/class="agent-entry"/g) ?? []).toHaveLength(n);
+    const trigger = render(<AgentsButton sessions={rows} onOpen={vi.fn()} />);
+    expect(trigger).toContain(`aria-label="Agents · ${n} running"`);
+    expect(trigger).toContain(`class="agents-count">${n}</b>`);
+  };
+  check([stale, current, waiting, current], 2);
+  check([waiting, current, stale], 2);
+  check([{ ...current, actively_running: false }, stale, waiting], 1);
+  check([{ ...current, actively_running: false, subagents: [] }, stale, waiting], 0);
 });
 
 it('shows a neutral zero and the empty list after the final agent stops', () => {
@@ -40,6 +67,7 @@ it('shows a neutral zero and the empty list after the final agent stops', () => 
   const trigger = render(<AgentsButton sessions={[stopped]} onOpen={vi.fn()} />);
   expect(trigger).toContain('data-running="false"');
   expect(trigger).toContain('class="agents-count">0</b>');
+  expect(trigger).toContain('aria-label="Agents · 0 running"');
   expect(render(<AgentList agents={agents} onSelect={vi.fn()} />)).toContain('No running agents');
 });
 

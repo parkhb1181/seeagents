@@ -29,6 +29,8 @@ pub struct SubagentSummary {
     pub agent_type: String,
     pub description: String,
     pub status: Status,
+    /// Unlike the board status, excludes completed or stale tentative runs.
+    pub actively_running: bool,
     /// `finished` flag from the meta file (absent in older logs = false).
     pub finished: bool,
     pub depth: u32,
@@ -319,6 +321,18 @@ fn summarize_at(
             .unwrap_or_else(|| "subagent".to_owned()),
         description: summary(meta.description.as_deref().unwrap_or(""), 160),
         status,
+        actively_running: !meta.finished
+            && age <= parent.stale_seconds
+            && super::status::actively_running(
+                status,
+                &Probe {
+                    age_seconds: age,
+                    writer: parent.writer,
+                    tail,
+                    reported: None,
+                    stale_seconds: parent.stale_seconds,
+                },
+            ),
         finished: meta.finished,
         depth: meta.depth,
         parent_agent_id: meta.parent_agent_id.clone(),
@@ -680,6 +694,7 @@ mod tests {
         assert_eq!((first.depth, first.finished), (1, false));
         // 400s old, no final answer, parent gone but not yet stale: still running.
         assert_eq!(first.status, Status::Running);
+        assert!(!first.actively_running);
         assert_eq!(first.tool_calls, 2);
         // One response logged twice: max per field, counted once.
         assert_eq!(
@@ -703,6 +718,7 @@ mod tests {
             ("Explore", 2, true)
         );
         assert_eq!(second.status, Status::Done);
+        assert!(!second.actively_running);
         assert_eq!(second.parent_agent_id.as_deref(), Some("aaa"));
         assert_eq!(second.now_doing, "조사 완료: 문제 없음");
         assert_eq!(second.tokens.requests, 2);
@@ -711,6 +727,7 @@ mod tests {
         let (third, _) = &listed[2];
         assert_eq!(third.agent_type, "subagent");
         assert_eq!(third.status, Status::Done); // end_turn without a meta file
+        assert!(!third.actively_running);
 
         // With a live parent the unfinished one is waiting on its pending tool call.
         let live = list_claude_subagents(&session, now, Writer::Alive);

@@ -13,7 +13,7 @@ import { Skeleton } from './ui';
 import { BlockView, type PromptActions } from './TranscriptBlocks';
 import type { SessionEventsState } from './sessionEvents';
 import { LiveTail } from './LiveTail';
-import { followsScroll, nearBottom, readScrollGeometry } from '../lib/transcriptScroll';
+import { followsScroll, nearBottom, readScrollGeometry, scrollLayoutChanged, scrollToEnd } from '../lib/transcriptScroll';
 import { EarlierScrollAnchor, shouldLoadEarlier } from './transcriptScroll';
 
 const noop = () => {};
@@ -115,8 +115,7 @@ export const Transcript = memo(function Transcript({
   const pin = useCallback(() => {
     const el = box.current;
     if (!el || !el.clientHeight || !stick.current) return;
-    el.scrollTop = el.scrollHeight;
-    lastScroll.current = readScrollGeometry(el);
+    lastScroll.current = scrollToEnd(el);
   }, []);
 
   const recordScroll = useCallback(() => {
@@ -209,14 +208,17 @@ export const Transcript = memo(function Transcript({
     // Hidden: not a scroll by the user.
     if (!el || el.clientHeight === 0) return;
     const current = readScrollGeometry(el);
-    const follow = followsScroll(current, lastScroll.current, stick.current);
+    const previous = lastScroll.current;
+    const follow = followsScroll(current, previous, stick.current);
     lastScroll.current = current;
     stick.current = follow;
     setFollowing(follow);
     if (follow) {
       setUnseen(0);
       // Layout can dispatch a scroll event before the ResizeObserver runs.
-      if (!nearBottom(current)) pin();
+      // The 48px tolerance is for deciding whether to follow, not how far
+      // to scroll: even a single new action row must be brought fully into view.
+      if (scrollLayoutChanged(current, previous) || !nearBottom(current)) pin();
     }
     checkEarlierRef.current();
   };

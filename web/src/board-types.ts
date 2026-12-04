@@ -52,6 +52,7 @@ export interface SubagentSummary {
   agent_type: string;
   description: string;
   status: AgentStatus;
+  actively_running?: boolean;
   finished: boolean;
   depth: number;
   parent_agent_id: string | null;
@@ -81,6 +82,8 @@ export interface BoardSession {
   model: string | null;
   effort: string | null;
   status: AgentStatus;
+  /** Strict activity signal (excludes the server's running-status grace period). */
+  actively_running?: boolean;
   needs?: NeedsInfo | null;
   writer: WriterState;
   reported_status: string | null;

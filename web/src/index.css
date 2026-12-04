@@ -1280,12 +1280,14 @@
   min-height: 0;
 }
 .tx {
+  --tx-end-space: calc(26px + var(--space-6));
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   min-width: 0;
   overflow: auto;
-  padding-block: var(--space-6);
+  padding-block: var(--space-6) var(--tx-end-space);
+  scroll-padding-block-end: var(--tx-end-space);
   overflow-wrap: anywhere;
   padding-inline: max(var(--space-6), calc((100% - var(--read-width)) / 2));
   gap: var(--space-6);
@@ -1794,6 +1796,27 @@ html.mask .needs-ask:hover {
   padding: var(--space-4) var(--space-5) var(--space-3);
   border-top: 1px solid var(--border);
 }
+/* Long approvals, shell results and attachments must not crowd the transcript
+   out of a short pane. Keep the input and its menus outside this scroller. */
+.composer-context {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: min(35dvh, 260px);
+  gap: var(--space-3);
+  overflow-y: auto;
+}
+.composer-context:empty { display: none; }
+.composer-context > * { flex-shrink: 0; }
+@media (max-height: 650px) {
+  /* If approval cards, a tall draft or other chrome need more room than a
+     short desktop pane has, let the pane scroll rather than clip the log. */
+  :root:not(.phone-viewport) .pane:has(> .tx-with-chapters) { overflow-y: auto; }
+  :root:not(.phone-viewport) .pane:has(> .composer) > .tx-with-chapters { min-height: 160px; }
+  .pane > .composer { max-height: max(180px, 60%); }
+  .panes-wrap > .approvals { max-height: 30dvh; overflow-y: auto; }
+}
 .needs-card,
 .external-card {
   display: flex;
@@ -1837,6 +1860,7 @@ html.mask .needs-ask:hover {
 }
 .composer-box {
   display: flex;
+  flex-shrink: 0;
   align-items: flex-end;
   border: 1px solid var(--border-strong);
   background: var(--surface);
@@ -1881,6 +1905,7 @@ html.mask .needs-ask:hover {
   align-self: flex-end;
 }
 .composer-foot {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   padding: 0 var(--space-2);
@@ -4893,7 +4918,8 @@ body.is-tray {
   justify-content: flex-end;
 }
 .tx-msg:hover > .tx-acts,
-.tx-msg:focus-within > .tx-acts {
+.tx-msg:focus-within > .tx-acts,
+.tx-inner > .tx-msg:not(.tx-msg-user):not(:has(~ .tx-msg:not(.tx-msg-user))) > .tx-acts {
   opacity: 1;
 }
 @media (hover: none) {

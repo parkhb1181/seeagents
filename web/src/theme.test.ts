@@ -8,19 +8,22 @@ type RGB = [number, number, number];
 const dark = css.match(/:root\s*\{([^}]+)\}/)?.[1] ?? '';
 const tokens = new Map(Array.from(dark.matchAll(/(--[\w-]+):\s*([^;]+);/g), m => [m[1], m[2]]));
 
-function token(name: string): string {
-  const value = tokens.get('--' + name);
-  if (!value) throw new Error(`Missing dark theme token: ${name}`);
+const light = css.match(/:root\[data-theme='light'\]\s*\{([^}]+)\}/)?.[1] ?? '';
+const lightTokens = new Map([...tokens, ...Array.from(light.matchAll(/(--[\w-]+):\s*([^;]+);/g), m => [m[1], m[2]] as const)]);
+
+function token(name: string, palette = tokens): string {
+  const value = palette.get('--' + name);
+  if (!value) throw new Error(`Missing theme token: ${name}`);
   return value;
 }
 
-function color(name: string): RGB {
-  const value = token(name);
+function color(name: string, palette = tokens): RGB {
+  const value = token(name, palette);
   const hex = value.match(/^#([\da-f]{6})$/i)?.[1];
   if (hex) return [0, 2, 4].map(i => parseInt(hex.slice(i, i + 2), 16)) as RGB;
   const mix = value.match(/^color-mix\(in srgb, var\(--([\w-]+)\) (\d+)%, var\(--([\w-]+)\)\)$/);
   if (mix) {
-    const [a, b] = [color(mix[1]), color(mix[3])];
+    const [a, b] = [color(mix[1], palette), color(mix[3], palette)];
     const p = Number(mix[2]) / 100;
     return a.map((v, i) => v * p + b[i] * (1 - p)) as RGB;
   }
@@ -35,8 +38,8 @@ function luminance(rgb: RGB): number {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
-function contrast(fg: string, bg: string): number {
-  const [a, b] = [luminance(color(fg)), luminance(color(bg))];
+function contrast(fg: string, bg: string, palette = tokens): number {
+  const [a, b] = [luminance(color(fg, palette)), luminance(color(bg, palette))];
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
 
@@ -80,5 +83,20 @@ describe('warm dark theme', () => {
         expect(contrast(fg, bg), `${fg} on ${bg}`).toBeGreaterThanOrEqual(3);
       }
     }
+  });
+});
+
+describe('usage quota cards in both themes', () => {
+  it.each([['dark', tokens], ['light', lightTokens]] as const)('keeps text, warning badges and remaining bars legible in %s mode', (_theme, palette) => {
+    for (const fg of ['text', 'text-2', 'failed', 'needs']) {
+      expect(contrast(fg, 'surface', palette), fg).toBeGreaterThanOrEqual(4.5);
+    }
+    expect(contrast('bar', 'border', palette)).toBeGreaterThanOrEqual(3);
+    const usageWarning = /\.quota-pace-warning\s*\{([^}]+)\}/.exec(readFileSync(new URL('./components/quota.css', import.meta.url), 'utf8'))?.[1] ?? '';
+    const tint = usageWarning.match(/background:\s*([^;]+);/)?.[1];
+    if (!tint) throw new Error('Missing quota warning background');
+    const tintedPalette = new Map(palette);
+    tintedPalette.set('--usage-warning-test', tint);
+    expect(contrast('needs', 'usage-warning-test', tintedPalette)).toBeGreaterThanOrEqual(4.5);
   });
 });

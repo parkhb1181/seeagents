@@ -505,7 +505,6 @@ export function Settings() {
       rows: [
         { kind: 'info', label: t('set.version'), value: `SeeAgents ${version}` },
         { kind: 'info', label: t('set.license'), value: 'MIT' },
-        { kind: 'info', label: t('set.credits'), desc: t('set.creditsDesc'), value: 'nocap · agent-board' },
         { kind: 'button', label: t('set.diagnostics'), desc: t('set.diagnosticsDesc'), action: t('set.export'), onClick: exportDiagnostics },
       ],
     },

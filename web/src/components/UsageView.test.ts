@@ -1,5 +1,26 @@
-import { expect, it } from 'vitest';
-import { csvText } from './UsageView';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { expect, it, vi } from 'vitest';
+import { csvText, dailyTokens, projectFolderName, UsageTables, UsageView } from './UsageView';
+import type { PublicAccount, UsageRow } from '../types';
+
+const accounts = [{
+  id: 'active', provider: 'codex', provider_name: 'Codex', label: 'Work account', plan: 'Plus',
+  email: 'demo@example.com', enabled: true, last_synced_at: null, last_error: null,
+  windows: [{ id: 'weekly', label: 'Weekly', remaining_percent: 74, resets_at: null }], window_paces: [],
+}, {
+  id: 'paused', enabled: false, label: 'Paused account', windows: [],
+}] as PublicAccount[];
+
+vi.mock('../state/app', async importOriginal => ({
+  ...await importOriginal<typeof import('../state/app')>(),
+  useDashboard: () => ({ data: { accounts }, error: null, loading: false, refresh: () => {} }),
+}));
+
+const row: UsageRow = {
+  day: '2026-12-04', provider: 'codex', model: 'gpt-demo', project: '/Users/demo/work/repo',
+  input: 10, output: 20, cache_read: 30, cache_write: 40, cost: 0.5, price_source: 'list',
+};
 
 it('keeps formula-looking model and project names as text', () => {
   for (const name of ['=1+1', '  +1', '-1', '@project', '\tname', '\rname']) {
@@ -10,4 +31,46 @@ it('keeps formula-looking model and project names as text', () => {
 it('preserves plain text and escapes CSV delimiters, quotes and line breaks', () => {
   expect(csvText('my-project')).toBe('my-project');
   expect(csvText('a,"b"\rc')).toBe('"a,""b""\rc"');
+});
+
+it('keeps current quota and range controls in separate sections even during loading', () => {
+  const html = renderToStaticMarkup(createElement(UsageView));
+  const quota = html.slice(html.indexOf('id="usage-quota-title"'), html.indexOf('id="usage-statistics-title"'));
+  const stats = html.slice(html.indexOf('id="usage-statistics-title"'));
+  expect(quota).toContain('Current quota');
+  expect(quota).toContain('Work account');
+  expect(quota).toContain('Plus');
+  expect(quota).toContain('prov-codex');
+  expect(quota).toContain('74% left');
+  expect(quota).not.toContain('Paused account');
+  expect(quota).not.toContain('30 days');
+  expect(quota).not.toContain('CSV');
+  expect(stats).toContain('Token &amp; cost statistics');
+  expect(stats).toContain('7 days');
+  expect(stats).toContain('30 days');
+  expect(stats).toContain('90 days');
+  expect(stats).toContain('CSV');
+});
+
+it('shortens project labels for both path separators without merging same-named projects', () => {
+  expect(projectFolderName('/Users/demo/work/repo/')).toBe('repo');
+  expect(projectFolderName('C:\\dev\\repo\\')).toBe('repo');
+  expect(projectFolderName('repo')).toBe('repo');
+  expect(projectFolderName('/')).toBe('/');
+  const html = renderToStaticMarkup(createElement(UsageTables, {
+    rows: [row, { ...row, project: '/other/repo', input: 110, cost: 1.5 }],
+    money: new Intl.NumberFormat('en', { style: 'currency', currency: 'USD' }),
+    mask: false,
+  }));
+  expect(html).toContain('title="/Users/demo/work/repo">repo</td><td>100</td><td>$0.50</td>');
+  expect(html).toContain('title="/other/repo">repo</td><td>200</td><td>$1.50</td>');
+  expect(html).not.toContain('>/Users/demo/work/repo<');
+});
+
+it('preserves empty calendar days and all token categories in daily totals', () => {
+  expect(dailyTokens([row, { ...row, day: '2026-12-02' }], 3, new Date(2026, 11, 4))).toEqual([
+    { day: '2026-12-02', tokens: 100 },
+    { day: '2026-12-03', tokens: 0 },
+    { day: '2026-12-04', tokens: 100 },
+  ]);
 });

@@ -27,7 +27,7 @@ describe('quota details', () => {
     expect(html).toContain('<polyline');
     expect(headlineWindow(acct.windows)).toEqual({ win: week, weekly: true });
   });
-  it('renders only timed paces in usage and plots observed coordinates', () => {
+  it('supports timed-only filtering and plots observed coordinates', () => {
     expect(pacePoints(pace)).toEqual([[0, 0], [50, 40]]);
     const html = renderToStaticMarkup(createElement(QuotaDetails, { account: acct, clock: '24h', pacesOnly: true }));
     expect(html).not.toContain('Codex Spark');
@@ -41,5 +41,40 @@ describe('quota details', () => {
     const html = renderToStaticMarkup(createElement(PriceEditor, { prices: [{ model: 'gpt-5', input: 1, output: 2 }], save: () => {} }));
     expect(html).toContain('gpt-5');
     expect(html).toContain('Cache read');
+  });
+});
+
+describe('current quota summary', () => {
+  it('shows every window with explicit remaining quota and folds the pace details', () => {
+    const html = renderToStaticMarkup(createElement(QuotaDetails, { account: acct, clock: '24h', compact: true }));
+    expect(html).toContain('Codex Spark Session');
+    expect(html).toContain('12% left');
+    expect(html).toContain('aria-valuetext="12% left"');
+    expect(html).toContain('Expected to run out before reset');
+    expect(html).toContain('<details class="quota-pace-disclosure">');
+    expect(html).toContain('Actual readings');
+    expect(html).toContain('Uniform use');
+    expect(html).toContain('Quota used (%)');
+  });
+
+  it('shows quota even without pace data and never describes missing data as zero', () => {
+    const html = renderToStaticMarkup(createElement(QuotaDetails, {
+      account: { ...acct, window_paces: undefined, windows: [week, { ...spark, remaining_percent: null, resets_at: null }] },
+      clock: '24h', compact: true,
+    }));
+    expect(html).toContain('12% left');
+    expect(html).toContain('No data');
+    expect(html).toContain('Reset time unknown');
+    expect(html).not.toContain('0% left');
+    expect(html).not.toContain('quota-pace-disclosure');
+    expect(html).not.toContain('quota-pace-warning');
+  });
+
+  it.each([null, pace.resets_at, '2026-12-03T00:00:00Z', 'invalid'])('keeps non-early forecasts quiet (%s)', empty_at => {
+    const html = renderToStaticMarkup(createElement(QuotaDetails, {
+      account: { ...acct, window_paces: [{ ...pace, empty_at }] },
+      clock: '24h', compact: true,
+    }));
+    expect(html).not.toContain('quota-pace-warning');
   });
 });

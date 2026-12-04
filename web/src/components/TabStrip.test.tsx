@@ -29,6 +29,9 @@ describe('workspace tab components', () => {
     const html = renderToStaticMarkup(<TabStrip {...props} />);
     expect(html).toContain('role="tablist"');
     expect(html.match(/role="tab"/g)).toHaveLength(2);
+    // Only session tabs, not terminal tabs, advertise a session context menu.
+    expect(html.match(/aria-haspopup="menu"/g)).toHaveLength(1);
+    expect(html).toContain('aria-keyshortcuts="Shift+F10"');
     expect(html).toContain('aria-selected="true" tabindex="0" title="/tmp/project"');
     expect(html).toContain('aria-label="Close project"');
     expect(html).toContain('aria-label="Add tab"');

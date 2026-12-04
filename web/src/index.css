@@ -2991,7 +2991,7 @@ body.is-tray {
 .row:has(.row-acts [aria-expanded='true']) .row-end {
   opacity: 0;
 }
-.row.is-hidden .row-main {
+.row.is-archived .row-main {
   color: var(--text-2);
 }
 .row.is-dragging {
@@ -3041,7 +3041,6 @@ body.is-tray {
 .sidebar-scroll.is-dragging {
   user-select: none;
 }
-.hidden-toggle,
 .search-all {
   display: flex;
   align-items: center;
@@ -3057,7 +3056,6 @@ body.is-tray {
   font-size: var(--font-size-control);
   text-align: left;
 }
-.hidden-toggle:hover,
 .search-all:hover {
   background: var(--chrome-hover);
   color: var(--text);
@@ -5532,3 +5530,41 @@ body.is-tray {
 .terminal-drawer .terminal-bar { gap: var(--space-2); padding-inline: var(--space-2); }
 .terminal-drawer .terminal-bar .icon-btn { width: 26px; height: 26px; flex: 0 0 26px; }
 .terminal-drawer .terminal-bar .btn-small { padding-inline: var(--space-2); font-size: var(--font-size-meta); }
+
+/* Session context presses must not select the button text or trigger iOS callouts. */
+.row-main[aria-haspopup='menu'], .tab-main[aria-haspopup='menu'] {
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* Multi-selection and archive controls reuse the sidebar's neutral selection tone. */
+.row.row-selected {
+  background: var(--border);
+  outline: 1px solid var(--selected-outline);
+  outline-offset: -1px;
+}
+.row.row-selected .row-text { color: var(--text); }
+.group-archived .archive-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-bottom: var(--space-1);
+}
+.group-archived .archive-toggle {
+  flex: 1 1 auto;
+  min-width: 0;
+  border-radius: var(--r-sm);
+}
+.archive-toggle .group-title { flex: 1 1 auto; text-align: left; }
+.archive-toggle:hover { color: var(--text); }
+.group-archived .archive-head .archive-menu-trigger {
+  flex: 0 0 26px;
+  width: 26px;
+  height: 26px;
+  justify-content: center;
+  padding: 0;
+}
+.archive-menu-trigger:hover, .archive-menu-trigger[aria-expanded='true'] {
+  background: var(--chrome-hover);
+  color: var(--text);
+}

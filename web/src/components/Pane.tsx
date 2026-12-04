@@ -10,8 +10,7 @@ import { LimitBanner } from './LimitBanner';
 import { useT } from '../i18n';
 import { folderOf, sessionKey } from '../lib/status';
 import { useSettings, useSessionMeta } from '../state/app';
-import type { BoardSession, QuotaWindow, PaneRef } from '../types';
-import { SubagentDock } from './Subagents';
+import type { BoardSession, PaneRef } from '../types';
 import { Transcript } from './Transcript';
 import { useSessionEvents } from './sessionEvents';
 import { pendingOutbox } from '../lib/live';
@@ -23,15 +22,6 @@ import { SessionComposer, type Outbox, type ComposerInsert, selRunning } from '.
 import { PaneHeader } from './PaneHeader';
 
 const ReviewPanel = lazy(() => import('./Review').then((m) => ({ default: m.ReviewPanel })));
-
-export interface PaneAccount {
-  name: string;
-  five: number | null;
-  /** Plan name (e.g. "Max") for the quota card header. */
-  plan?: string | null;
-  /** 5-hour and weekly windows, for the quota card. */
-  windows?: QuotaWindow[];
-}
 
 /** Where a dragged session lands: over the whole pane, or as a new pane on its left/right. */
 export type DropZone = 'replace' | 'left' | 'right' | 'top' | 'bottom';
@@ -90,10 +80,7 @@ export interface PaneProps {
   index: number;
   count: number;
   focused: boolean;
-  /** Subagents are shown in the one-line dock above the composer. */
-  showDock: boolean;
   showClose: boolean;
-  account: PaneAccount | null;
   boardReady: boolean;
   refreshBoard: () => void;
   drag: { canSplit: boolean; hover: DropZone | null; onHover: (zone: DropZone | null) => void } | null;
@@ -128,9 +115,7 @@ function PaneView({
   index,
   count,
   focused,
-  showDock,
   showClose,
-  account,
   boardReady,
   refreshBoard,
   drag,
@@ -300,10 +285,7 @@ function PaneView({
           {rewindTarget !== undefined && <RewindDialog session={session} target={rewindTarget} messages={rewindMessages}
             onClose={() => setRewindTarget(undefined)}
             onBranch={(id) => { setRewindTarget(undefined); if (rewindTarget?.after) onOpenBranch({ provider: session.provider, id }); else onSwitch({ provider: session.provider, id }); }} />}
-          {phoneActive && hasTranscript && showDock && session.subagents.length > 0 && (
-            <SubagentDock provider={session.provider} sessionId={session.id} subs={session.subagents} />
-          )}
-          <SessionComposer phoneActive={phoneActive} phoneReady={phoneReady} session={session} account={account} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} refreshBoard={refreshBoard} />
+          <SessionComposer phoneActive={phoneActive} phoneReady={phoneReady} session={session} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} refreshBoard={refreshBoard} />
           {terminal && !phoneMode() && (
             <TerminalDrawer pane={paneRef} onCollapse={() => setTerminal(false)} />
           )}

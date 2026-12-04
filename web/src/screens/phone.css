@@ -97,10 +97,9 @@ html.phone-viewport.phone-keyboard #root { padding-bottom: 0; }
 .phone-stack .composer-box { gap: var(--space-1); padding: var(--space-1); }
 .phone-stack .composer-box textarea { min-height: 44px; max-height: 112px; font-size: 16px; }
 .phone-stack .composer-box .icon-btn { width: 44px; height: 44px; min-width: 44px; }
-.phone-stack .composer-foot { gap: 0 var(--space-2); flex-wrap: wrap; padding: 0; }
+.phone-stack .composer-foot { gap: 0 var(--space-2); padding: 0; }
 .phone-stack .composer-foot .foot-pick, .phone-stack .composer-foot .ctx-ring { min-height: 44px; }
-.phone-stack .composer-foot .model-card-wrap { flex: 1 1 96px; }
-.phone-stack .composer-foot .model-card, .phone-stack .composer-foot .quota-card,
+.phone-stack .composer-foot .model-card,
 .phone-stack .composer-foot .perm-compact .menu { max-height: min(380px, calc(var(--phone-height, 100dvh) * .55)); }
 .phone-stack .icon-btn, .phone-stack .btn, .phone-stack .notices-fold { min-height: 44px; }
 .phone-stack .icon-btn { min-width: 44px; }
@@ -115,7 +114,6 @@ html.phone-viewport.phone-keyboard #root { padding-bottom: 0; }
 .phone-keyboard .phone-stack .composer { max-height: none; }
 .phone-keyboard .phone-stack .composer-box textarea { max-height: 88px; }
 .phone-keyboard .phone-stack .phone-conversation-nav { padding-block: 0; }
-.phone-keyboard .phone-stack .dock { display: none; }
 .phone-keyboard .phone-stack .approvals { max-height: 22%; }
 
 .phone-stack .needs-card, .phone-stack .external-card {

@@ -50,11 +50,11 @@ export function TerminalDrawer({ pane, onCollapse }: { pane: PaneRef; onCollapse
     }
   }, [height]);
 
-  // Account for the actual chrome (including a wrapping composer/dock). A fixed
+  // Account for the actual chrome (including a wrapping composer). A fixed
   // percentage alone can leave zero transcript space in a stacked pane.
   const availableHeight = (paneEl: Element) => {
     const chrome = Array.from(paneEl.children).filter((child) =>
-      child.matches('.pane-head, .pane-notice, .composer, .dock, .limit-banner, .pane-ask'));
+      child.matches('.pane-head, .pane-notice, .composer, .limit-banner, .pane-ask'));
     const used = chrome.reduce((sum, child) => sum + child.getBoundingClientRect().height, 0);
     return Math.max(0, Math.min(drawerMax(paneEl.getBoundingClientRect().height), paneEl.getBoundingClientRect().height - used - 48));
   };

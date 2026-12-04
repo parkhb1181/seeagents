@@ -10,8 +10,8 @@ import { imageForUpload, imageLines, PHONE_MAX_BYTES } from '../lib/attach';
 import { useT, type TKey } from '../i18n';
 import { sessionKey } from '../lib/status';
 import { useSessionMeta } from '../state/app';
-import { QuotaRing } from './QuotaRing';
-import { ContextRing, fmtTokens } from './ContextRing';
+import { fmtTokens } from './ContextRing';
+import { ComposerFooter } from './ComposerFooter';
 import { fromSlug, ModelCard } from './ModelCard';
 import { PermissionBar, PermissionLoad, PermissionMenu, useDraftPermissions } from './PermissionModes';
 import type { BoardSession, PaneRef, ShellResp, SlashCommand } from '../types';
@@ -23,7 +23,6 @@ import { RichText, StatusDot } from './ui';
 import { copyText, recallStep, resumeCommand } from '../lib/actions';
 import { canStopTurn, deliveredTo } from '../lib/pane';
 import { PaneAsks } from './Approvals';
-import type { PaneAccount } from './Pane';
 import { useModelCatalog } from './useModelCatalog';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 
@@ -107,7 +106,6 @@ const COMPOSER_MAX = 132;
 
 export const SessionComposer = memo(function SessionComposer({
   session,
-  account,
   activeRun,
   title,
   outbox,
@@ -120,7 +118,6 @@ export const SessionComposer = memo(function SessionComposer({
   phoneReady = true,
 }: {
   session: BoardSession;
-  account: PaneAccount | null;
   activeRun: boolean;
   title: string;
   outbox: Outbox;
@@ -785,34 +782,22 @@ export const SessionComposer = memo(function SessionComposer({
         )}
         {!bash && <VoiceInput key={key} disabled={locked || busy || !phoneActive} onText={(words) => setText((cur) => cur.trim() ? `${cur.trimEnd()} ${words}` : words)} />}
       </div>
-      <div className="composer-foot">
-        {account && <QuotaRing account={account} />}
-        {list && (
-          <ModelCard
-            list={list}
-            current={{ model, effort, fast: m.fast ?? '' }}
-            chosen={{ model: m.model ?? '', effort: m.effort ?? '', fast: m.fast ?? '' }}
-            onChange={(next) => update(key, next)}
-            onReset={() => update(key, { model: '', effort: '', fast: '' })}
-            openSignal={cardOpen}
-          />
-        )}
-        {phoneActive && phoneReady && (newNext
+      <ComposerFooter session={session} compacting={compacting || requestCompact}
+        model={list && <ModelCard
+          list={list}
+          current={{ model, effort, fast: m.fast ?? '' }}
+          chosen={{ model: m.model ?? '', effort: m.effort ?? '', fast: m.fast ?? '' }}
+          onChange={(next) => update(key, next)}
+          onReset={() => update(key, { model: '', effort: '', fast: '' })}
+          openSignal={cardOpen}
+        />}
+        permissions={phoneActive && phoneReady && (newNext
           ? draftPermission.axes
             ? <PermissionMenu key="draft" provider={session.provider} axes={draftPermission.axes} picks={draftPermission.picks}
                 disabled={busy} onPick={draftPermission.pick} />
             : <PermissionLoad failed={draftPermission.failed} retry={draftPermission.retry} />
           : !live && <PermissionBar provider={session.provider} sessionId={session.id} />)}
-        {session.context && session.context.window > 0 && (
-          <ContextRing
-            used={session.context.used}
-            window={session.context.window}
-            compacting={compacting || requestCompact}
-            disabled={running || needs}
-            onCompact={canCompact ? compactNow : undefined}
-          />
-        )}
-      </div>
+      />
       {(compacting || (compacted && compacted.at > 0)) && (
         <p className="compact-note muted small" role="status">
           {compacting

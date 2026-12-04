@@ -1,6 +1,6 @@
 import { IconButton } from './common';
 import { memo, type MouseEvent as ReactMouseEvent } from 'react';
-import { ChevronRight, Eye, EyeOff, MoreHorizontal, Rows2 } from 'lucide-react';
+import { Archive, ArchiveRestore, ChevronRight, MoreHorizontal, Rows2 } from 'lucide-react';
 import { useT } from '../i18n';
 import { fmtDuration, maskEmails } from '../lib/format';
 import { displayTitle, sameTitle } from '../lib/title';
@@ -12,6 +12,9 @@ import type { BoardSession, PaneRef, SessionMeta, SubagentSummary } from '../typ
 import { SubagentTally } from './SubagentTally';
 import type { SplitSide } from '../lib/layout';
 import { Menu } from './Menu';
+import { sessionMenuItems, openSessionFolder } from './SessionMenu';
+import { useSessionContextMenu, type MenuAnchor } from './useSessionContextMenu';
+import { archiveChange, restoreArchive } from '../lib/archive';
 import { AgentMark, ProviderMark, StatusDot } from './ui';
 
 /** Subagents listed under their session, minus the ones that only repeat its title
@@ -28,7 +31,10 @@ export interface RowActions {
   openWindow: (ref: PaneRef) => void;
   dragStart: (session: BoardSession, e: ReactMouseEvent) => void;
   rename: (key: string | null) => void;
-  menu: (key: string | null) => void;
+  menu: (key: string | null, anchor?: MenuAnchor) => void;
+  select: (key: string, e: ReactMouseEvent) => boolean;
+  archiveSelected: () => void;
+  folderError: (message: string) => void;
   update: (key: string, change: SessionMeta) => void;
   trash: (s: BoardSession) => void;
   /** The pointer rests on a row (null: it left): read its events ahead. */
@@ -79,7 +85,9 @@ export const SessionRow = memo(function SessionRow({
   current,
   paneNo,
   renaming,
-  menuOpen,
+  menuAnchor,
+  selected,
+  selectedCount,
   focusNo,
   canSplit,
   splitBelow,
@@ -99,7 +107,9 @@ export const SessionRow = memo(function SessionRow({
   /** Pane number badge (only when more than one pane is open). */
   paneNo: number | undefined;
   renaming: boolean;
-  menuOpen: boolean;
+  menuAnchor?: MenuAnchor;
+  selected: boolean;
+  selectedCount: number;
   /** Only read while the menu is open. */
   focusNo: number;
   canSplit: boolean;
@@ -129,6 +139,13 @@ export const SessionRow = memo(function SessionRow({
   const name = maskEmails(custom || (s.title ? displayTitle(s.title) : t('sidebar.untitled')), hideEmails);
   const label = maskEmails(`${folderOf(s)} · ${fullName}`, hideEmails);
   const hidden = Boolean(m.archived);
+  const menuOpen = Boolean(menuAnchor);
+  const context = useSessionContextMenu(actions.menu);
+  const metadataItems = menuOpen ? sessionMenuItems(t, s, m, {
+    update: change => actions.update(key, change),
+    rename: () => actions.rename(key),
+    openFolder: onPhone ? undefined : () => openSessionFolder(s, actions.folderError),
+  }) : [];
   const openRef = (r: PaneRef) => actions.open(r);
   if (renaming) {
     return (
@@ -165,9 +182,10 @@ export const SessionRow = memo(function SessionRow({
   const classes = [
     'row',
     current && 'current',
+    selected && 'row-selected',
     unseen && 'unread',
     s.status === 'done' && !unseen && 'is-done',
-    hidden && 'is-hidden',
+    hidden && 'is-archived',
     dropBefore && 'drop-before',
     dragging && 'is-dragging',
   ]
@@ -182,20 +200,17 @@ export const SessionRow = memo(function SessionRow({
           data-session-key={key}
           aria-current={current ? 'true' : undefined}
           title={label}
-          onMouseDown={(e) => actions.dragStart(s, e)}
+          {...context.bindings(key)}
+          aria-expanded={menuOpen}
+          aria-pressed={hidden ? undefined : selected}
+          onMouseDown={(e) => { if (!e.shiftKey && !e.metaKey && !e.ctrlKey) actions.dragStart(s, e); }}
           onMouseEnter={() => actions.hover(ref)}
           onMouseLeave={() => actions.hover(null)}
-          onClick={() => openRef(ref)}
-          onDoubleClick={() => actions.rename(key)}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            actions.menu(key);
-          }}
+          onClick={(e) => { if (menuOpen) actions.menu(null); if (!actions.select(key, e)) openRef(ref); }}
+          onDoubleClick={(e) => { if (!e.shiftKey && !e.metaKey && !e.ctrlKey) actions.rename(key); }}
           onKeyDown={(e) => {
-            if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) {
-              e.preventDefault();
-              actions.menu(key);
-            } else if (e.key === 'F2') {
+            if (context.onKeyDown(key, e)) return;
+            if (e.key === 'F2') {
               e.preventDefault();
               actions.rename(key);
             }
@@ -237,12 +252,12 @@ export const SessionRow = memo(function SessionRow({
         <span className="row-acts">
           {!onPhone && (
             <IconButton
-              className="row-hide"
+              className="row-archive"
               label={`${hidden ? t('sidebar.unarchive') : t('sidebar.archive')} · ${label}`}
               title={hidden ? t('sidebar.unarchive') : t('sidebar.archive')}
-              onClick={() => actions.update(key, { archived: !hidden, pinned: hidden ? m.pinned : false })}
+              onClick={() => actions.update(key, hidden ? restoreArchive() : archiveChange(s))}
             >
-              {hidden ? <Eye size={14} aria-hidden="true" /> : <EyeOff size={14} aria-hidden="true" />}
+              {hidden ? <ArchiveRestore size={14} aria-hidden="true" /> : <Archive size={14} aria-hidden="true" />}
             </IconButton>
           )}
           <IconButton
@@ -250,7 +265,7 @@ export const SessionRow = memo(function SessionRow({
             label={t('sidebar.rowMenu', { title: label })} tooltip="none"
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            onClick={() => actions.menu(menuOpen ? null : key)}
+            onClick={e => menuOpen ? actions.menu(null) : context.open(key, { element: e.currentTarget })}
           >
             <MoreHorizontal size={14} aria-hidden="true" />
           </IconButton>
@@ -258,7 +273,8 @@ export const SessionRow = memo(function SessionRow({
         {menuOpen && (
           <Menu
             label={t('sidebar.rowMenu', { title: label })}
-            align="right"
+            align={menuAnchor?.point ? "left" : "right"}
+            anchor={menuAnchor}
             onClose={() => actions.menu(null)}
             items={[
               { key: 'here', label: t('sidebar.openHere', { n: focusNo }), onSelect: () => openRef(ref) },
@@ -287,13 +303,7 @@ export const SessionRow = memo(function SessionRow({
                       onSelect: () => void api.focusWindow(s.provider, s.id).catch(() => {}),
                     },
                   ]),
-              {
-                key: 'pin',
-                separator: true,
-                label: m.pinned ? t('sidebar.unpin') : t('sidebar.pin'),
-                shortcut: 'p',
-                onSelect: () => actions.update(key, m.pinned ? { pinned: false } : { pinned: true, archived: false, pinOrder: Date.now() }),
-              },
+              { ...metadataItems[0], separator: true },
               ...(pinZone ? [
                 { key: 'move-up', label: t('a11y.movePinUp'), disabled: !canMoveUp, onSelect: () => actions.movePin(key, -1) },
                 { key: 'move-down', label: t('a11y.movePinDown'), disabled: !canMoveDown, onSelect: () => actions.movePin(key, 1) },
@@ -305,14 +315,10 @@ export const SessionRow = memo(function SessionRow({
                 onSelect: () =>
                   actions.update(key, unseen ? { unread: false, seenAt: new Date().toISOString() } : { unread: true }),
               },
-              { key: 'rename', label: t('sidebar.rename'), shortcut: 'r', onSelect: () => actions.rename(key) },
-              {
-                key: 'archive',
-                separator: true,
-                label: hidden ? t('sidebar.unarchive') : t('sidebar.archive'),
-                shortcut: 'h',
-                onSelect: () => actions.update(key, { archived: !hidden, pinned: hidden ? m.pinned : false }),
-              },
+              ...metadataItems.slice(1),
+              ...(selected && selectedCount > 1 ? [{
+                key: 'archive-selected', label: t('sidebar.archiveSelected', { n: selectedCount }), onSelect: actions.archiveSelected,
+              }] : []),
               ...(onPhone
                 ? []
                 : [{ key: 'trash', danger: true, label: t('sidebar.trash'), shortcut: 'd', onSelect: () => actions.trash(s) }]),

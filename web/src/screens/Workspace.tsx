@@ -155,6 +155,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       }),
     [board.data, meta],
   );
+  const activeSessions = useMemo(() => sessions.filter(s => !meta[sessionKey(s)]?.archived), [sessions, meta]);
   const phone = phoneMode();
   const needsLogin = !phone && board.error instanceof ApiError && board.error.status === 401;
   useEffect(() => phone ? undefined : onNewCredentials(board.refresh), [phone, board.refresh]);
@@ -268,13 +269,13 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
 
   // Nothing open yet: start with the most urgent session before painting a placeholder.
   useLayoutEffect(() => {
-    if (!restored || autoOpened.current || sessions.length === 0) return;
+    if (!restored || autoOpened.current || activeSessions.length === 0) return;
     autoOpened.current = true;
     if (layout.panes.length === 0 && !openParam) {
-      const first = byUrgency(sessions)[0];
+      const first = byUrgency(activeSessions)[0];
       dispatch({ type: 'open', ref: { provider: first.provider, id: first.id } });
     }
-  }, [restored, sessions, layout.panes.length, openParam]);
+  }, [restored, activeSessions, layout.panes.length, openParam]);
 
   // Politely announce status changes for screen readers.
   useEffect(() => {
@@ -528,7 +529,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         e.preventDefault();
         const active = document.activeElement as HTMLElement | null;
         const fromRow = active?.dataset?.sessionKey ? byKey.get(active.dataset.sessionKey) : undefined;
-        const candidate = fromRow ?? byUrgency(sessions).find((s) => !paneNumbers.has(sessionKey(s)));
+        const candidate = fromRow ?? byUrgency(activeSessions).find((s) => !paneNumbers.has(sessionKey(s)));
         if (candidate) openNew({ provider: candidate.provider, id: candidate.id });
       } else if (/^[1-4]$/.test(e.key) && !e.shiftKey) {
         const index = Number(e.key) - 1;
@@ -548,14 +549,14 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         }
       } else if (key === 'u' && e.shiftKey) {
         e.preventDefault();
-        const next = nextNeeds(sessions, focusedKey);
+        const next = nextNeeds(activeSessions, focusedKey);
         if (next) open({ provider: next.provider, id: next.id });
         else setAnnounce(t('state.noNeeds'));
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [byKey, sessions, paneNumbers, layout.panes.length, focus, focusedKey, open, openNew, endDrag, openInWindow, t, palette, showPalette, libraryView]);
+  }, [byKey, activeSessions, paneNumbers, layout.panes.length, focus, focusedKey, open, openNew, endDrag, openInWindow, t, palette, showPalette, libraryView]);
 
   // One quota summary per agent, built once per dashboard answer (stable for memoized panes).
   const accounts = useMemo(() => {

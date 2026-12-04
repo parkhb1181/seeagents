@@ -85,8 +85,8 @@ pub struct Roots {
     /// More folders laid out like `~/.codex/sessions` (`sessions.extraCodexRoots`).
     pub extra_codex_sessions: Vec<PathBuf>,
     pub thresholds: Thresholds,
-    /// Sessions open in a pane (`provider:id`): listed whatever their age, never hidden
-    /// as old "done", so a past conversation can be read and continued.
+    /// Sessions open in a pane, pinned, archived or recently restored
+    /// (`provider:id`): bypass age cutoffs so they can be read and continued.
     pub keep: HashSet<String>,
 }
 
@@ -171,12 +171,33 @@ impl Roots {
             .iter()
             .map(|p| format!("{}:{}", p.provider, p.id))
             .collect();
+        roots.keep_session_meta(settings, chrono::Utc::now());
         roots.thresholds = Thresholds {
             stale_seconds: f64::from(sessions.stale_minutes) * 60.0,
             done_visible_seconds: f64::from(sessions.done_hide_minutes) * 60.0,
             expire_seconds: f64::from(sessions.board_hours) * 3600.0,
         };
         roots
+    }
+
+    fn keep_session_meta(&mut self, settings: &crate::settings::Settings, now: chrono::DateTime<chrono::Utc>) {
+        // Archive is a presentation choice in sessionMeta, not deletion of a
+        // transcript. Keep those sessions discoverable beyond both age limits,
+        // along with explicit pins and recently restored sessions.
+        if let Some(meta) = settings.extra.get("sessionMeta").and_then(Value::as_object) {
+            let grace = chrono::Duration::minutes(i64::from(settings.sessions.done_hide_minutes.max(1)));
+            self.keep.extend(meta.iter().filter_map(|(key, value)| {
+                let archived = value.get("archived").and_then(Value::as_bool) == Some(true);
+                let pinned = value.get("pinned").and_then(Value::as_bool) == Some(true);
+                let restored = value.get("archiveRestoredAt").and_then(Value::as_str)
+                    .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+                    .is_some_and(|time| {
+                        let age = now.signed_duration_since(time);
+                        age >= chrono::Duration::zero() && age <= grace
+                    });
+                (archived || pinned || restored).then(|| key.clone())
+            }));
+        }
     }
 
     fn kept(&self, kind: LogKind, id: &str) -> bool {
@@ -2632,6 +2653,35 @@ mod tests {
         assert!(trash_session_from(&roots, "claude", "gone", &trash).is_err());
         assert!(trash_session_from(&roots, "claude", "../x", &trash).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn archived_sessions_survive_age_limits_and_settings_roundtrip() {
+        let (base, mut roots) = temp_roots("archive");
+        let claude = roots.claude_projects.clone().unwrap();
+        let now = chrono::Utc::now();
+        for id in ["archived", "pinned", "restored", "expired-restore", "normal"] {
+            write(&claude.join(format!("p/{id}.jsonl")), &claude_rows(id, ""), 2 * 86400);
+        }
+        roots.thresholds.expire_seconds = 3600.0;
+        roots.thresholds.done_visible_seconds = 60.0;
+        let saved = crate::settings::apply_patch(&crate::settings::Settings::default(), &json!({
+            "sessionMeta": {
+                "claude:archived": { "archived": true, "archiveUpdatedAt": "2026-01-01T00:00:00Z", "title": "Saved" },
+                "claude:pinned": { "pinned": true },
+                "claude:restored": { "archived": false, "archiveRestoredAt": now.to_rfc3339() },
+                "claude:expired-restore": { "archived": false, "archiveRestoredAt": (now - chrono::Duration::days(1)).to_rfc3339() },
+                "claude:normal": { "archived": false }
+            }
+        })).unwrap();
+        let restored = crate::settings::from_stored(&saved.to_value());
+        roots.keep_session_meta(&restored, now);
+        let board = build_board_from(&roots, SystemTime::now(), &ProcessSnapshot::reliable_empty(), false);
+        let mut ids: Vec<&str> = all(&board).iter().map(|s| s.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["archived", "pinned", "restored"]);
+        assert_eq!(restored.to_value()["sessionMeta"]["claude:archived"]["title"], "Saved");
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

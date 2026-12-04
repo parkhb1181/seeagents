@@ -337,6 +337,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
   }
   if (seg[0] === 'app') return { ok: true };
   if (seg[0] === 'sessions') {
+    if (seg[3] === 'open-folder' && method === 'POST') return { ok: true };
     if (seg[1] === 'focus') {
       const m = findSession(String(data.provider), String(data.id));
       return { ok: Boolean(m && m.session.writer === 'alive'), method: 'mock' };
@@ -346,6 +347,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
       if (!m) throw notFound();
       const running = m.session.status === 'running';
       m.session.managed = true;
+      m.lastActivityAt = Date.now();
       turns.set(`${m.session.provider}:${m.session.id}`, { prompt: String(data.prompt), at: Date.now() });
       return { ok: true, mode: running ? 'native_cli_queued' : 'native_cli', target: 'mock', auto_sent: true, hint: null };
     }

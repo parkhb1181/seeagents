@@ -866,6 +866,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
             get(get_subagent_events),
         )
         .route("/sessions/{provider}/{id}/events", get(get_session_events))
+        .route("/sessions/{provider}/{id}/open-folder", post(post_open_session_folder))
         .route("/sessions/{provider}/{id}/live", get(get_session_live))
         .route(
             "/sessions/{provider}/{id}/compact",
@@ -3358,6 +3359,25 @@ async fn get_git_pr_comments(
     git_result(crate::git_ops::pr_comments(&provider.to_ascii_lowercase(), &id).await)
 }
 
+/// Open only the recorded directory of a local desktop session, never a
+/// caller-supplied path (or a redacted path from the public board).
+async fn post_open_session_folder(
+    Path((provider, id)): Path<(String, String)>,
+    phone: Option<Extension<security::InProcess>>,
+) -> axum::response::Response {
+    if phone.is_some() {
+        return error_json(StatusCode::FORBIDDEN, "forbidden", "desktop only");
+    }
+    let cwd = crate::remote::board_cwd(&provider.to_ascii_lowercase(), &id).await;
+    let Some(path) = cwd.as_deref().and_then(crate::terminal::checked_dir) else {
+        return error_json(StatusCode::NOT_FOUND, "not_found", "session folder not found");
+    };
+    match tokio::task::spawn_blocking(move || open::that_detached(path)).await {
+        Ok(Ok(())) => Json(serde_json::json!({"ok": true})).into_response(),
+        _ => error_json(StatusCode::INTERNAL_SERVER_ERROR, "open_failed", "could not open folder"),
+    }
+}
+
 /// A single-use ticket for a terminal in the session's folder.
 async fn post_terminal_ticket(
     Path((provider, id)): Path<(String, String)>,
@@ -4272,6 +4292,13 @@ mod tests {
         assert!(!body.contains("/fixture/private"));
         assert!(!body.contains("actual_cwd"));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_session_folder_is_local_only_and_requires_a_recorded_directory() {
+        let missing = || Path(("claude".to_owned(), "missing-archive-fixture".to_owned()));
+        assert_eq!(post_open_session_folder(missing(), Some(Extension(security::InProcess))).await.status(), StatusCode::FORBIDDEN);
+        assert_eq!(post_open_session_folder(missing(), None).await.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]

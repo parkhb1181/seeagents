@@ -81,6 +81,7 @@ function sub(
 interface MockSession {
   session: Omit<BoardSession, 'subagent_counts' | 'events' | 'age_seconds' | 'updated_at' | 'started_at'>;
   ageSeconds: number;
+  lastActivityAt?: number;
   base: ChatEvent[];
   /** Appended one by one while the mock runs, to exercise live follow. */
   live?: Ev[];
@@ -391,6 +392,8 @@ export function findSession(provider: string, id: string): MockSession | undefin
   return SESSIONS.find((m) => m.session.provider === provider && m.session.id === id);
 }
 
+const boardStartedAt = Date.now();
+
 export function buildBoard(): BoardSnapshot {
   const groups: BoardSnapshot['groups'] = { running: [], needs: [], failed: [], stopped: [], done: [] };
   let totalSubs = 0;
@@ -404,7 +407,7 @@ export function buildBoard(): BoardSnapshot {
         file: e.file,
       })),
       started_at: iso(-m.session.elapsed_seconds * 1000),
-      updated_at: iso(-m.ageSeconds * 1000),
+      updated_at: new Date(m.lastActivityAt ?? boardStartedAt - m.ageSeconds * 1000).toISOString(),
       age_seconds: m.ageSeconds,
       subagent_counts: countStatuses(m.session.subagents),
     };

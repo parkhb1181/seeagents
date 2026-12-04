@@ -25,6 +25,10 @@ it('counts running sessions and children independently, including under a finish
   expect(html).toContain('prov-claude');
   expect(html).toContain('class="agent-entry-meta"');
   const trigger = render(<AgentsButton sessions={[idle, active]} onOpen={vi.fn()} />);
+  expect(trigger).toContain('class="icon-btn agents-button"');
+  expect(trigger).toContain('aria-haspopup="dialog"');
+  expect(trigger).toContain('lucide-bot');
+  expect(trigger).not.toContain('<span>Agents</span>');
   expect(trigger).toContain('data-running="true"');
   expect(trigger).toContain('class="agents-count">3</b>');
 });
@@ -33,7 +37,9 @@ it('shows a neutral zero and the empty list after the final agent stops', () => 
   const stopped = { ...idle, subagents: [{ ...child, status: 'stopped' as const }] };
   const agents = runningAgents([stopped]);
   expect(agents).toEqual({ count: 0, groups: [] });
-  expect(render(<AgentsButton sessions={[stopped]} onOpen={vi.fn()} />)).toContain('data-running="false"');
+  const trigger = render(<AgentsButton sessions={[stopped]} onOpen={vi.fn()} />);
+  expect(trigger).toContain('data-running="false"');
+  expect(trigger).toContain('class="agents-count">0</b>');
   expect(render(<AgentList agents={agents} onSelect={vi.fn()} />)).toContain('No running agents');
 });
 

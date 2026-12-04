@@ -40,8 +40,8 @@ html.phone-viewport.phone-keyboard #root { padding-bottom: 0; }
   padding-top: var(--space-3);
 }
 .phone-stack .sidebar-scroll, .phone-stack .tx { overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
-.phone-stack .row { min-height: 52px; }
-.phone-stack .row-main { min-height: 52px; padding-right: var(--space-2); }
+.phone-stack .row { min-height: 44px; }
+.phone-stack .row-main { min-height: 44px; padding-right: var(--space-2); }
 .phone-stack .row-acts {
   position: static;
   opacity: 1;
@@ -54,7 +54,7 @@ html.phone-viewport.phone-keyboard #root { padding-bottom: 0; }
 .phone-stack .search { min-height: 44px; }
 .phone-stack .search input { min-height: 44px; font-size: 16px; }
 .phone-stack .group h2 button, .phone-stack .hidden-toggle,
-.phone-stack .sb-sub-main, .phone-stack .sb-sub-sum { min-height: 44px; }
+.phone-stack .sb-sub-main, .phone-stack .subagent-summary { min-height: 44px; }
 .phone-stack .wt-folder-button { min-width: 44px; }
 .phone-stack .foot-row a { min-height: 44px; }
 .phone-stack .phone-list-status { flex: 0 0 auto; padding: var(--space-4); }
@@ -74,7 +74,7 @@ html.phone-viewport.phone-keyboard #root { padding-bottom: 0; }
 .phone-stack .panes { flex: 1 1 0; }
 .phone-stack .pane { flex: 1 1 0; box-shadow: none; animation: none; }
 .phone-stack .pane-head {
-  min-height: 52px;
+  min-height: 48px;
   flex-wrap: nowrap;
   padding: 0 var(--space-2) var(--space-1);
   gap: 0;
@@ -118,13 +118,6 @@ html.phone-viewport.phone-keyboard #root { padding-bottom: 0; }
 .phone-keyboard .phone-stack .dock { display: none; }
 .phone-keyboard .phone-stack .approvals { max-height: 22%; }
 
-.phone-stack .row-text {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
 .phone-stack .needs-card, .phone-stack .external-card {
   max-height: 120px;
   overflow: auto;

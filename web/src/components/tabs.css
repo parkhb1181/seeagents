@@ -23,7 +23,7 @@
   flex: 0 1 208px;
   min-width: 84px;
   max-width: 208px;
-  height: 44px;
+  height: 36px;
   border: 1px solid transparent;
   border-radius: var(--r-ctl) var(--r-ctl) 0 0;
   color: var(--text-2);

@@ -1015,7 +1015,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* Session rows, tabs and switchers share a title-first two-line label. */
+/* Session rows and tabs have one title line; ungrouped pickers can add context. */
 .session-label {
   display: flex;
   flex: 1 1 auto;
@@ -1039,7 +1039,7 @@
   font-size: var(--font-size-meta);
   font-weight: 400;
 }
-.row-main:has(.session-label) {
+.row-main:has(.session-label-project) {
   min-height: 44px;
   padding-block: var(--space-2);
 }
@@ -1150,7 +1150,7 @@
   display: flex;
   align-items: center;
   gap: var(--space-1);
-  min-height: 44px;
+  min-height: 40px;
   padding: var(--space-2) var(--space-3) 0;
   border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
@@ -1165,7 +1165,7 @@
   align-items: center;
   gap: var(--space-3);
   max-width: 100%;
-  min-height: 36px;
+  min-height: 32px;
   padding: 0 var(--space-3);
   border: 0;
   border-radius: var(--r-sm);
@@ -1717,23 +1717,46 @@ html.mask .needs-ask:hover {
   overflow: auto;
   border-bottom: 1px solid var(--border);
 }
-.dock-bar {
+/* The visual summary occupies 20px, inside a full-width, non-overlapping
+   24px pointer target (44px for touch, via a11y.css / phone.css). */
+.subagent-summary {
   display: flex;
   align-items: center;
   width: 100%;
-  min-height: 36px;
-  padding: 0 var(--space-5);
+  min-height: 24px;
+  padding: 0;
   border: 0;
-  background: var(--surface-2);
-  color: var(--text);
-  font-size: var(--font-size-control);
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--font-size-meta);
+  line-height: 14px;
   text-align: left;
+}
+.subagent-summary-line {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  min-height: 20px;
+  gap: var(--space-2);
+  border-radius: var(--r-sm);
+}
+.subagent-summary:hover:not(:disabled) {
+  color: var(--text);
+}
+.subagent-summary:focus-visible {
+  outline-offset: -2px;
+}
+.dock-bar .subagent-summary-line {
+  padding-inline: var(--space-4);
   flex-wrap: wrap;
-  gap: var(--space-2) var(--space-4);
-  padding-block: var(--space-2);
+  gap: 0 var(--space-4);
+  background: var(--surface-2);
 }
 .dock-count {
-  font-weight: 700;
+  font-weight: 400;
   flex: 0 1 auto;
   min-width: 0;
 }
@@ -3104,25 +3127,13 @@ body.is-tray {
 /* Subagents under a session: one quiet summary line, opened into a list. */
 .sb-subs {
   list-style: none;
-  margin: calc(-1 * var(--space-1)) 0 var(--space-1);
+  margin: 0;
 }
-.sb-sub-sum {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  width: 100%;
-  min-height: 22px;
-  padding: 0 var(--space-4) 0 calc(var(--tree-indent-step) + var(--space-4));
-  border: 0;
-  border-radius: var(--r-sm);
-  background: none;
-  color: var(--text-2);
-  font: inherit;
-  font-size: var(--font-size-meta);
-  text-align: left;
+.sb-sub-sum .subagent-summary-line {
+  padding-inline: calc(var(--tree-indent-step) + var(--space-4)) var(--space-4);
 }
-.sb-sub-sum:hover {
-  color: var(--text);
+.sb-sub-sum:hover .subagent-summary-line {
+  background: var(--chrome-hover);
 }
 .sb-sub-chev {
   flex: 0 0 auto;

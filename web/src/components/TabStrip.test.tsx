@@ -36,13 +36,15 @@ describe('workspace tab components', () => {
     expect(html).toContain('aria-label="Close project"');
     expect(html).toContain('aria-label="Add tab"');
   });
-  it('puts the session title before the smaller project line on desktop and phone', () => {
+  it('shows one session title line and exposes the full folder path on desktop and phone', () => {
     const session = { id: 'session-1', provider: 'claude', title: 'Fix title cache', project: 'seeagents', cwd: '/work/seeagents', status: 'running' } as BoardSession;
     for (const phone of [false, true]) {
       remote.phone = phone;
       const html = renderToStaticMarkup(<TabStrip {...props} byKey={new Map([['claude:session-1', session]])} />);
-      expect(html).toContain('title="Fix title cache · seeagents"');
-      expect(html).toContain('class="session-label-title tab-title">Fix title cache</span><span class="session-label-project">seeagents</span>');
+      expect(html).toContain('title="Fix title cache · /work/seeagents"');
+      expect(html).toContain('aria-description="/work/seeagents"');
+      expect(html).toContain('class="session-label-title tab-title">Fix title cache</span>');
+      expect(html).not.toContain('session-label-project');
     }
     remote.phone = false;
   });

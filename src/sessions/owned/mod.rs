@@ -90,7 +90,7 @@ fn writer(mut stdin: tokio::process::ChildStdin) -> Wire {
 
 /// Cap each wire frame before parsing. The partially read bytes stay in `buf`
 /// if the child-exit select cancels a read, just as with read_until.
-async fn read_frame(
+pub(super) async fn read_frame(
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
     buf: &mut Vec<u8>,
 ) -> std::io::Result<usize> {

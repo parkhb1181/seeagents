@@ -1880,6 +1880,7 @@ pub async fn start(
     cwd: &Path,
     prompt: &str,
     choice: &Choice,
+    picks: &crate::sessions::perm::Picks,
 ) -> Result<String, String> {
     let _ops = OPS.read().await;
     ensure(bin).await?;
@@ -1891,6 +1892,7 @@ pub async fn start(
     let id = str_at(&r, "/thread/id")
         .ok_or("codex app-server did not name the thread it started")?
         .to_owned();
+    crate::sessions::perm::initialize(CODEX, &id, picks).await?;
     hold_with_cwd(&id, Some(cwd));
     turn(&id, prompt, choice).await?;
     Ok(id)

@@ -10,6 +10,9 @@ import {
   currentOption,
   optionLabel,
   optionTitle,
+  newSessionPicks,
+  readPermissionPreference,
+  rememberPermissionPick,
   withPick,
   type PermAxis,
   type PermCatalog,
@@ -44,8 +47,30 @@ function useCatalog() {
   return { catalog, failed, retry: () => setAttempt(n => n + 1) };
 }
 
-export function usePermissionModes(): PermCatalog | null {
-  return useCatalog().catalog;
+/** A new conversation has no session id yet. Keep its picks in the draft, not
+ * in the existing session's permission endpoint. Both creation UIs use this. */
+export function useDraftPermissions(provider: BoardProvider) {
+  const { catalog, failed, retry } = useCatalog();
+  const [remembered, setRemembered] = useState(() => readPermissionPreference(provider));
+  const axes = catalog?.[provider];
+  const picks = axes ? newSessionPicks(axes, remembered) : {};
+  return {
+    axes, picks, ready: axes !== undefined, failed, retry,
+    reset: (nextProvider: BoardProvider) => setRemembered(readPermissionPreference(nextProvider)),
+    pick: (axis: string, option: string) => {
+      if (!axes?.some(a => a.id === axis && a.options.some(o => o.id === option))) return;
+      setRemembered(p => withPick(p, axis, option));
+      rememberPermissionPick(provider, axis, option);
+    },
+  };
+}
+
+export function PermissionLoad({ failed, retry }: { failed: boolean; retry: () => void }) {
+  const { t } = useT();
+  return <div className="perm-compact">
+    <span className="small" role="status">{t(failed ? 'perm.title' : 'common.loading')}</span>
+    {failed && <button type="button" className="link-btn small" onClick={retry}>{t('common.retry')}</button>}
+  </div>;
 }
 
 /**
@@ -97,7 +122,6 @@ export function PermissionBar({ provider, sessionId }: { provider: BoardProvider
   const { t } = useT();
   const catalogState = useCatalog();
   const [attempt, setAttempt] = useState(0);
-  const [open, setOpen] = useState(false);
   const [ready, setReady] = useState(false);
   const [saving, setSaving] = useState(false);
   const [picks, setPicks] = useState<PermPicks>({});
@@ -106,7 +130,6 @@ export function PermissionBar({ provider, sessionId }: { provider: BoardProvider
   const seq = useRef(0);
 
   useEffect(() => {
-    setOpen(false);
     setReady(false);
     setSaving(false);
     setPicks({});
@@ -157,6 +180,7 @@ export function PermissionBar({ provider, sessionId }: { provider: BoardProvider
         if (mine !== seq.current) return;
         setSaving(false);
         setPicks(s.picks);
+        rememberPermissionPick(provider, axis, option);
         setNote({ error: false, text: t(s.applies === 'now' ? 'perm.appliedNow' : 'perm.appliedNext') });
       },
       (e: unknown) => {
@@ -168,6 +192,23 @@ export function PermissionBar({ provider, sessionId }: { provider: BoardProvider
     );
   };
 
+  return <PermissionMenu key={`${provider}:${sessionId}`} provider={provider} axes={axes} picks={picks}
+    disabled={!ready || saving} ready={ready} onPick={pick} note={note} />;
+}
+
+/** Shared compact menu; the caller decides whether a pick edits a draft or a
+ * running session. No session API is called by this component. */
+export function PermissionMenu({ provider, axes, picks, onPick, disabled, ready = true, note }: {
+  provider: BoardProvider;
+  axes: PermAxis[];
+  picks: PermPicks;
+  onPick: (axis: string, option: string) => void;
+  disabled?: boolean;
+  ready?: boolean;
+  note?: { error: boolean; text: string } | null;
+}) {
+  const { t } = useT();
+  const [open, setOpen] = useState(false);
   const summary = axes.map(axis => {
     const option = axis.options.find(o => o.id === currentOption(axis, picks));
     return option ? optionLabel(t, provider, option) : t('perm.fromConfig');
@@ -176,8 +217,8 @@ export function PermissionBar({ provider, sessionId }: { provider: BoardProvider
   return (
     <div className="perm-compact">
       <button type="button" className={`foot-pick${danger ? ' perm-danger-text' : ''}`} title={t('perm.title')} aria-label={`${t('perm.title')}: ${summary}`}
-        disabled={!ready || saving} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(v => !v)}>{ready ? summary : t('perm.title')}</button>
-      {open && <Menu label={t('perm.title')} up align="right" onClose={() => setOpen(false)}
+        disabled={disabled} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(v => !v)}>{ready ? summary : t('perm.title')}</button>
+      {open && !disabled && <Menu label={t('perm.title')} up align="right" onClose={() => setOpen(false)}
         items={axes.flatMap((axis, i) => axis.options.map((o, j) => {
           const current = currentOption(axis, picks) === o.id;
           return { key: `${axis.id}:${o.id}`, separator: i > 0 && j === 0, heading: axes.length > 1 && j === 0 ? axisLabel(t, provider, axis) : undefined, current, danger: o.level === 'danger',
@@ -185,7 +226,7 @@ export function PermissionBar({ provider, sessionId }: { provider: BoardProvider
               <span>{optionLabel(t, provider, o)}</span>
               {o.level === 'danger' && <small>{optionTitle(t, provider, o)}</small>}
             </span>{current && <Check size={14} aria-hidden="true" />}</>,
-            onSelect: () => { if (!current) pick(axis.id, o.id); } };
+            onSelect: () => { if (picks[axis.id] !== o.id) onPick(axis.id, o.id); } };
         }))} />}
       {note && (
         <span className={`perm-note small${note.error ? ' inline-error' : ' muted'}`} role="status">

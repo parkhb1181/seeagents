@@ -146,7 +146,7 @@ pub fn axes(provider: ProviderKind) -> Vec<ModeAxis> {
                     opt(
                         "never",
                         "Never",
-                        "Immediately allows pending tool requests in this session. Codex then runs commands under the selected sandbox policy without asking.",
+                        "Runs commands under the selected sandbox policy without asking for escalation. Pending requests are not automatically allowed.",
                         Danger,
                     ),
                 ],
@@ -355,17 +355,28 @@ fn provider_slug(provider: ProviderKind) -> &'static str {
     }
 }
 
-/// Store choices after a new conversation has already been sent. A metadata
-/// write failure cannot undo the delivered message, so report it in the log.
-pub async fn remember(provider: ProviderKind, id: &str, p: Picks) {
+/// Seed the session's permission metadata before publishing it or sending its
+/// first prompt. The existing approval handler can then see the explicit picks
+/// from the very first request. No choices means leaving the CLI defaults alone.
+pub async fn initialize(provider: ProviderKind, id: &str, p: &Picks) -> Result<(), String> {
     if p.is_empty() {
-        return;
+        return Ok(());
     }
+    if !super::is_session_id(id) {
+        return Err("Invalid session id".into());
+    }
+    let p = clean(provider, p)?;
     let id = id.to_owned();
-    match tokio::task::spawn_blocking(move || set(provider, &id, p)).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => tracing::warn!(error = %e, "could not save session permission metadata"),
-        Err(e) => tracing::warn!(error = %e, "could not save session permission metadata"),
+    tokio::task::spawn_blocking(move || set(provider, &id, p).map(|_| ()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// When the CLI names a conversation only after its first message, a metadata
+/// write failure cannot undo that message. Report the failure in the log.
+pub async fn remember(provider: ProviderKind, id: &str, p: Picks) {
+    if let Err(e) = initialize(provider, id, &p).await {
+        tracing::warn!(error = %e, "could not save session permission metadata");
     }
 }
 
@@ -581,6 +592,25 @@ mod tests {
         std::fs::write(&path, b"invalid").unwrap();
         assert!(load(&path, ProviderKind::Codex).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn initialized_picks_enable_only_existing_skip_policy() {
+        for (provider, picks, skips) in [
+            (ProviderKind::Claude, p(&[("mode", CLAUDE_BYPASS)]), true),
+            (ProviderKind::Antigravity, p(&[("mode", AGY_BYPASS)]), true),
+            (
+                ProviderKind::Codex,
+                p(&[("approval", "never"), ("sandbox", "read-only")]),
+                false,
+            ),
+        ] {
+            let id = uuid::Uuid::new_v4().to_string();
+            assert!(with_auto_allow(provider, &id, |_| ()).is_none());
+            initialize(provider, &id, &picks).await.unwrap();
+            assert_eq!(get(provider, &id), picks);
+            assert_eq!(with_auto_allow(provider, &id, |_| ()).is_some(), skips);
+        }
     }
 
     #[test]

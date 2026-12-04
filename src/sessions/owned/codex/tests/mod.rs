@@ -135,3 +135,42 @@ impl Drop for FakeServer {
         let _ = fs::remove_dir_all(self.bin.parent().unwrap());
     }
 }
+
+#[tokio::test]
+async fn new_thread_has_both_permission_axes_before_first_turn() {
+    with_server(async |server| {
+        let id = uuid::Uuid::new_v4().to_string();
+        let picks = [
+            ("approval".into(), "untrusted".into()),
+            ("sandbox".into(), "read-only".into()),
+        ]
+        .into();
+        let choice = crate::sessions::codex_choice(&None, &None, &None, &picks);
+        let bin = server.bin.clone();
+        let cwd = bin.parent().unwrap();
+        let create = start(&bin, cwd, "inspect", &choice, &picks);
+        let protocol = async {
+            let thread = server.recv().await;
+            assert_eq!(thread["method"], "thread/start");
+            assert_eq!(thread["params"]["approvalPolicy"], "untrusted");
+            assert_eq!(thread["params"]["sandbox"], "read-only");
+            server
+                .emit(json!({"id": thread["id"], "result": {"thread": {"id": id}}}))
+                .await;
+            let turn = server.recv().await;
+            assert_eq!(turn["method"], "turn/start");
+            assert_eq!(turn["params"]["approvalPolicy"], "untrusted");
+            assert_eq!(
+                turn["params"]["sandboxPolicy"],
+                sandbox_policy("read-only").unwrap()
+            );
+            assert_eq!(crate::sessions::perm::get(CODEX, &id), picks);
+            server
+                .emit(json!({"id": turn["id"], "result": {"turn": {"id": "first"}}}))
+                .await;
+        };
+        let (created, ()) = tokio::join!(create, protocol);
+        assert_eq!(created.unwrap(), id);
+    })
+    .await;
+}

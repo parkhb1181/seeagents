@@ -360,7 +360,7 @@ export const api = {
     post<RewindResult>(`/api/sessions/${enc(provider)}/${enc(id)}/rewind`, input),
   stopRun: (provider: BoardProvider, sessionId: string) =>
     post<{ ok: boolean; stopped: boolean }>('/api/sessions/stop', { provider, session_id: sessionId }),
-  newSession: (payload: { provider: BoardProvider; cwd?: string | null; prompt: string; model?: string; effort?: string; fast?: string; worktree?: string; worktree_base?: string; permission?: PermPicks; account?: string }) =>
+  newSession: (payload: { provider: BoardProvider; cwd?: string | null; prompt: string; model?: string; effort?: string; fast?: string; worktree?: string; worktree_base?: string; permission: PermPicks; account?: string }) =>
     post<{ ok: boolean; provider: ProviderKind; cwd: string; hint: string | null; session_id?: string }>(
       '/api/sessions/new',
       payload,

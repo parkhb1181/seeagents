@@ -10,6 +10,7 @@ const actions: RowActions = {
   open: vi.fn(), openNew: vi.fn(), movePin: vi.fn(), openWindow: vi.fn(),
   dragStart: vi.fn(), rename: vi.fn(), menu: vi.fn(), update: vi.fn(),
   trash: vi.fn(), hover: vi.fn(), toggleSubs: vi.fn(),
+  select: vi.fn(() => false), archiveSelected: vi.fn(), folderError: vi.fn(),
 };
 const tokens = { input: 0, output: 0, cache_creation: 0, cache_read: 0, total: 0, requests: 0, estimated: false };
 const session: BoardSession = {
@@ -23,7 +24,7 @@ const session: BoardSession = {
 };
 const props = {
   s: session, m: {}, unseen: false, current: true, paneNo: undefined,
-  renaming: false, menuOpen: false, focusNo: 0, canSplit: true,
+  renaming: false, selected: false, selectedCount: 0, focusNo: 0, canSplit: true,
   splitBelow: false, pinZone: false, canMoveUp: false, canMoveDown: false,
   directionalSplit: false, dropBefore: false, dragging: false, subsOpen: false,
   actions,

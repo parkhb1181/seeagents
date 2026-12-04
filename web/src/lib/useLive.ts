@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { api, ApiError } from '../api';
 import type { BoardProvider } from '../types';
 import { cutAt, replyBoundary, revealStep, segmentKey, type LiveSnapshot } from './live';
-import { phoneWatchReady, phoneMode, renewPhoneWatch, resetPhoneWatch } from './phone';
+import { phoneWatchReady, phoneMode, phoneRequest, renewPhoneWatch, resetPhoneWatch } from './phone';
 import { onNewCredentials } from './auth';
 
 /**
@@ -153,11 +153,14 @@ export function useLiveStore(session: string, redact: boolean) {
 
 // One server-side watch per phone, including when the focused pane changes.
 let phoneRenewal = Promise.resolve();
+let phoneOwner = 0;
 
 /** Own one connection attempt and its retries until the pane sleeps or switches. */
 export function startLiveFollow(store: LiveStore, provider: BoardProvider, id: string, refresh: () => void) {
   const life = new AbortController();
   const phone = phoneMode();
+  const owner = phone ? ++phoneOwner : 0;
+  const path = `/api/sessions/${provider}/${encodeURIComponent(id)}/live`;
   let attempt = new AbortController();
   let fails = 0;
   let lastTick = Date.now();
@@ -185,7 +188,7 @@ export function startLiveFollow(store: LiveStore, provider: BoardProvider, id: s
   const wake = () => {
     first = true;
     attempt.abort();
-    refresh();
+    if (!phone) refresh();
   };
   const reconnect = () => {
     if (phone) window.dispatchEvent(new Event('seeagents:phone-reconnect'));
@@ -226,12 +229,12 @@ export function startLiveFollow(store: LiveStore, provider: BoardProvider, id: s
             if (!signal.aborted) {
               // Let a dispatched RPC settle before another pane replaces its
               // server watch. The old pane already stopped listening locally.
-              await renewPhoneWatch(`/api/sessions/${provider}/${encodeURIComponent(id)}/live`, AbortSignal.timeout(10_000));
+              await renewPhoneWatch(path, AbortSignal.timeout(10_000));
             }
           });
           phoneRenewal = run.catch(() => {});
           await run;
-          delay = 15_000;
+          delay = phoneWatchReady() ? 25_000 : 5000;
         } else {
           await api.followLive(provider, id, (s, cursor) => {
             if (!signal.aborted) receive(s, cursor);
@@ -243,7 +246,7 @@ export function startLiveFollow(store: LiveStore, provider: BoardProvider, id: s
           first = true;
           const status = e instanceof Error && 'status' in e ? e.status : 0;
           store.setConnection(status === 401 ? 'auth' : 'disconnected');
-          if (status === 401 || e instanceof ApiError && (status === 404 || status === 405)) {
+          if (status === 401 || !phone && e instanceof ApiError && (status === 404 || status === 405)) {
             if (status !== 401) store.setConnection('idle');
             // Wake on a new ticket, foreground, or explicit reconnect.
             await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
@@ -259,6 +262,16 @@ export function startLiveFollow(store: LiveStore, provider: BoardProvider, id: s
     attempt.abort();
     removeAuth();
     clearInterval(clock);
+    if (phone && typeof document !== 'undefined' && !document.hidden) {
+      const stop = phoneRenewal.then(async () => {
+        // A new visible pane can replace the watch itself. Do not let a late
+        // stop from the previous pane cancel the next pane's subscription.
+        if (phoneOwner !== owner) return;
+        resetPhoneWatch();
+        await phoneRequest('GET', path + '?stop=1', undefined, AbortSignal.timeout(5000));
+      });
+      phoneRenewal = stop.then(() => {}, () => {});
+    }
     store.setConnection('idle');
   } };
 }
@@ -299,7 +312,7 @@ const FRAME_MS = 1000 / 60;
  * component mounts is shown at once. Reduced motion: no animation.
  */
 export function useTypewriter(target: string, finished: boolean, reset: unknown): string {
-  const reduce = useReducedMotion();
+  const reduce = useReducedMotion() || phoneMode();
   const initial = finished ? target : '';
   const [shown, setShown] = useState(initial);
   const st = useRef({ text: initial, target, reset, deadline: 0, raf: 0 });
@@ -350,5 +363,5 @@ export function useTypewriter(target: string, finished: boolean, reset: unknown)
       s.raf = 0;
     };
   }, []);
-  return shown;
+  return reduce ? target : shown;
 }

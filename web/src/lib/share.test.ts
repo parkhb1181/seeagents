@@ -63,7 +63,8 @@ describe('polling', () => {
     expect(eventsInterval(true, false, false)).toBe(1000);
     expect(eventsInterval(false, true, false)).toBe(1500);
     expect(eventsInterval(false, false, false)).toBe(10_000);
-    expect(eventsInterval(true, true, true)).toBe(4000);
+    expect(eventsInterval(true, true, true)).toBe(6000);
+    expect(eventsInterval(true, false, true)).toBe(20_000);
     const ctx = { hidden: true, offline: false, fails: 0 };
     expect(nextDelay(1000, ctx)).toBe(10_000);
     expect(nextDelay(1000, { ...ctx, hiddenFloor: 60_000 })).toBe(60_000);

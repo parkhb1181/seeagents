@@ -99,12 +99,13 @@ export interface HistoryWindow {
 
 /** A poll can extend either end of the window, or replace it if the file was
  * shortened or a gap couldn't be bridged. Never leave an unpageable hole. */
-export function applyNewestPage(prior: HistoryWindow, page: SessionEvents): HistoryWindow {
+export function applyNewestPage(prior: HistoryWindow, page: SessionEvents, replaceCached = false): HistoryWindow {
   const cursor = earlierCursor(page);
   const last = prior.events.at(-1);
   const end = page.events.at(-1);
   if (!end && page.has_older && (last || prior.cursor !== undefined)) return prior;
-  if (!last || cursor === undefined || cursor > last.offset || (end && end.offset < last.offset)) {
+  // A phone's first verified page supersedes its possibly rewound disk cache.
+  if (replaceCached || !last || cursor === undefined || cursor > last.offset || (end && end.offset < last.offset)) {
     const events = structuralShare(prior.events, page.events);
     return events === prior.events && cursor === prior.cursor ? prior : { events, cursor };
   }

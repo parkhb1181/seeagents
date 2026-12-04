@@ -1,7 +1,7 @@
 import { SessionLabel } from './SessionLabel';
 import { IconButton } from './common';
 import { useEffect, useState } from 'react';
-import { AppWindow, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Terminal as TerminalSquare, X } from 'lucide-react';
+import { AppWindow, ArrowLeft, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Terminal as TerminalSquare, X } from 'lucide-react';
 import { phoneMode } from '../lib/phone';
 import { PortLinks } from './PortLinks';
 import { useT } from '../i18n';
@@ -67,13 +67,15 @@ interface PaneHeaderProps {
   onToggleReview: () => void;
   onToggleTerminal: () => void;
   onClose?: () => void;
+  onBack?: () => void;
 }
 
 export function PaneHeader({
   paneRef, session, getSessions, onSwitch, title, n, hasTranscript, archive,
-  changesOnly, review, terminal, onToggleChanges, onToggleReview, onToggleTerminal, onClose,
+  changesOnly, review, terminal, onToggleChanges, onToggleReview, onToggleTerminal, onClose, onBack,
 }: PaneHeaderProps) {
   const { t } = useT();
+  const mobile = phoneMode() || Boolean(onBack);
   const [menu, setMenu] = useState(false);
   const [more, setMore] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
@@ -87,6 +89,7 @@ export function PaneHeader({
   return (
     <>
       <header className="pane-head">
+        {onBack && <IconButton className="phone-back" label={t('phoneApp.sessions')} onClick={onBack}><ArrowLeft size={20} aria-hidden="true" /></IconButton>}
         <div className="pane-title-wrap">
           <button
             type="button"
@@ -121,7 +124,7 @@ export function PaneHeader({
             />
           )}
         </div>
-        {session && !phoneMode() && <PortLinks cwd={session.cwd} />}
+        {session && !mobile && <PortLinks cwd={session.cwd} />}
         {session && (
           <span className={`pane-status st-${session.status}`}>
             {t(`status.${session.status}`)}
@@ -144,7 +147,7 @@ export function PaneHeader({
         >
           <GitCompare size={16} aria-hidden="true" />
         </IconButton>
-        {!phoneMode() && (
+        {!mobile && (
           <IconButton
             label={t('terminal.toggle')}
             aria-pressed={terminal}
@@ -155,7 +158,7 @@ export function PaneHeader({
             <TerminalSquare size={16} aria-hidden="true" />
           </IconButton>
         )}
-        {!phoneMode() && (
+        {!mobile && (
           <IconButton label={t('pane.goWindow')} disabled={!session} onClick={focusWindow}>
             <AppWindow size={16} aria-hidden="true" />
           </IconButton>

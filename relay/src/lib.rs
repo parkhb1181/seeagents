@@ -188,6 +188,16 @@ impl Relay {
         self.store.push(desktop, device)
     }
 
+    /// A replacement/disconnected desktop may have lost its live subscriptions.
+    /// End that desktop's SSE streams so clients reconnect and request full snapshots.
+    fn close_desktop_events(&self, desktop: &str) {
+        let prefix = format!("{desktop}/");
+        self.events
+            .lock()
+            .unwrap()
+            .retain(|key, _| !key.starts_with(&prefix));
+    }
+
     /// Whether a desktop holds a WebSocket right now.
     pub fn is_online(&self, desktop: &str) -> bool {
         self.desktops.lock().unwrap().contains_key(desktop)
@@ -732,14 +742,19 @@ async fn run_desktop(relay: Arc<Relay>, desktop: String, mut socket: WebSocket) 
     let conn = relay.next_conn.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = mpsc::channel::<String>(DESKTOP_QUEUE);
     let kill = Arc::new(Notify::new());
-    let old = relay.desktops.lock().unwrap().insert(
-        desktop.clone(),
-        DesktopConn {
-            conn,
-            tx,
-            kill: kill.clone(),
-        },
-    );
+    let old = {
+        let mut desktops = relay.desktops.lock().unwrap();
+        let old = desktops.insert(
+            desktop.clone(),
+            DesktopConn {
+                conn,
+                tx,
+                kill: kill.clone(),
+            },
+        );
+        relay.close_desktop_events(&desktop);
+        old
+    };
     if let Some(old) = old {
         tracing::info!(
             desktop = short(&desktop),
@@ -795,6 +810,7 @@ async fn run_desktop(relay: Arc<Relay>, desktop: String, mut socket: WebSocket) 
         let mut desktops = relay.desktops.lock().unwrap();
         if desktops.get(&desktop).is_some_and(|d| d.conn == conn) {
             desktops.remove(&desktop);
+            relay.close_desktop_events(&desktop);
             tracing::info!(desktop = short(&desktop), "desktop disconnected");
         }
     }
@@ -1004,8 +1020,9 @@ async fn events(
                         (rx, guard),
                     ));
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return None,
+                // Reconnect after a gap: the lost frame could be the final reply.
+                Err(broadcast::error::RecvError::Lagged(_))
+                | Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
     });
@@ -1080,4 +1097,42 @@ async fn push_subscribe(
         "push subscription stored"
     );
     StatusCode::NO_CONTENT.into_response()
+}
+
+#[cfg(test)]
+mod desktop_event_tests {
+    use super::*;
+
+    struct NoPush;
+    impl PushSender for NoPush {
+        fn send(&self, _: web_push::SubscriptionInfo, _: Option<Vec<u8>>) -> push::PushFuture {
+            Box::pin(async { PushOutcome::Sent })
+        }
+    }
+
+    #[test]
+    fn connection_changes_close_only_that_desktops_event_streams() {
+        let relay = Relay::new(
+            Settings::default(),
+            Store::open(None).unwrap(),
+            String::new(),
+            Arc::new(NoPush),
+        );
+        let (a, mut rx_a) = broadcast::channel(2);
+        let (b, mut rx_b) = broadcast::channel(2);
+        relay
+            .events
+            .lock()
+            .unwrap()
+            .extend([("desktop-a/phone".into(), a), ("desktop-b/phone".into(), b)]);
+        relay.close_desktop_events("desktop-a");
+        assert!(matches!(
+            rx_a.try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
+        assert!(matches!(
+            rx_b.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
 }

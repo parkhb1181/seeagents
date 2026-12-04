@@ -211,12 +211,34 @@ const post = <T>(path: string, body?: unknown) => request<T>(path, { method: 'PO
 
 /** Set once the paged events route is known to be missing (older backend). */
 let eventsRouteMissing = false;
+let phoneBoardMissing = false;
 
 export const api = {
   // ── workspace ──
   openSessionFolder: (provider: string, id: string) =>
     post<{ ok: boolean }>(`/api/sessions/${enc(provider)}/${enc(id)}/open-folder`),
   getBoard: (signal?: AbortSignal) => request<BoardSnapshot>('/api/board', { signal }),
+  /** One encrypted round-trip on current desktops, independently useful on older ones. */
+  async getPhoneBoard(signal?: AbortSignal): Promise<{ board: BoardSnapshot | null; error: ApiError | null; approvals: Approval[] | null }> {
+    if (!phoneBoardMissing) {
+      try {
+        const bundle = await request<{ board: unknown; board_status: number; approvals: Approval[] | null }>('/api/phone/board', { signal });
+        if (bundle && typeof bundle.board_status === 'number') {
+          return { board: bundle.board_status === 200 ? bundle.board as BoardSnapshot : null,
+            error: bundle.board_status === 200 ? null : responseError(bundle.board_status, bundle.board), approvals: bundle.approvals };
+        }
+        phoneBoardMissing = true;
+      } catch (e) {
+        if (!(e instanceof ApiError) || ![403, 404, 405].includes(e.status)) throw e;
+        phoneBoardMissing = true;
+      }
+    }
+    const [result, approvals] = await Promise.all([
+      api.getBoard(signal).then(board => ({ board, error: null }), error => ({ board: null, error })),
+      request<Approval[]>('/api/approvals', { signal }).catch(() => null),
+    ]);
+    return { ...result, approvals };
+  },
   /** Past sessions of any age, newest first, matching every word of `q`. */
   getHistory: (q: string, limit = 60) => request<HistoryPage>(`/api/history?q=${enc(q)}&limit=${limit}`),
   // ── library: search, artifacts, skills and plugins, schedules ──
@@ -247,7 +269,7 @@ export const api = {
   getUsage: (days: number) => request<UsageRow[]>(`/api/usage?days=${days}`),
   getPorts: (signal = AbortSignal.timeout(30_000)) => request<Listening[]>('/api/ports', { signal }),
   attachImage: (data: string) => post<{ path: string }>('/api/attachments', { data }),
-  getNotices: (since: number) => request<NoticesPage>(`/api/notices?since=${since}`),
+  getNotices: (since: number, signal?: AbortSignal) => request<NoticesPage>(`/api/notices?since=${since}`, { signal }),
   openUrl: (url: string) => post<{ ok: boolean }>('/api/open-url', { url }),
   openFile: (path: string, reveal = false) => post<{ ok: boolean }>('/api/files/open', { path, reveal }),
   getSchedules: () => request<Schedule[]>('/api/schedules'),

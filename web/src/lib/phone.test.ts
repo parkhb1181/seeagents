@@ -251,3 +251,34 @@ it('delivers done at 11s, keeps the old watch through a failed renewal, and prom
     vi.unstubAllGlobals();
   }
 });
+
+it('pauses relay events in the background and reconnects once on foreground', async () => {
+  const { vi } = await import('vitest');
+  const key = b64(new Uint8Array(32).fill(7));
+  const host = { desktop: 'fixture', device: 'phone', key, via: 'https://relay.example' };
+  vi.stubGlobal('localStorage', { getItem: () => JSON.stringify({ active: host.desktop, hosts: [host] }) });
+  vi.stubGlobal('window', new EventTarget());
+  const doc = Object.assign(new EventTarget(), { hidden: false });
+  vi.stubGlobal('document', doc);
+  const streams: { close: ReturnType<typeof vi.fn> }[] = [];
+  vi.stubGlobal('EventSource', class {
+    close = vi.fn();
+    constructor() { streams.push(this); }
+  });
+  let stop: (() => void) | undefined;
+  try {
+    vi.resetModules();
+    const { subscribe } = await import('./phone');
+    stop = subscribe(() => {});
+    expect(streams).toHaveLength(1);
+    doc.hidden = true;
+    doc.dispatchEvent(new Event('visibilitychange'));
+    expect(streams[0].close).toHaveBeenCalledOnce();
+    doc.hidden = false;
+    doc.dispatchEvent(new Event('visibilitychange'));
+    expect(streams).toHaveLength(2);
+  } finally {
+    stop?.();
+    vi.unstubAllGlobals();
+  }
+});

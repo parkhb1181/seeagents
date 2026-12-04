@@ -92,6 +92,7 @@ export const SessionRow = memo(function SessionRow({
   focusNo,
   canSplit,
   splitBelow,
+  stack = false,
   pinZone,
   canMoveUp,
   canMoveDown,
@@ -116,6 +117,7 @@ export const SessionRow = memo(function SessionRow({
   canSplit: boolean;
   /** Phone: the "show below" button. */
   splitBelow: boolean;
+  stack?: boolean;
   /** Drawn in the pinned section: a drop here puts the dragged session before this one. */
   pinZone: boolean;
   canMoveUp: boolean;
@@ -129,7 +131,7 @@ export const SessionRow = memo(function SessionRow({
   actions: RowActions;
 }) {
   const { t } = useT();
-  const onPhone = phoneMode();
+  const onPhone = phoneMode() || stack;
   const key = sessionKey(s);
   const ref: PaneRef = { provider: s.provider, id: s.id };
   const { settings: { privacy } } = useSettings();
@@ -205,7 +207,7 @@ export const SessionRow = memo(function SessionRow({
           {...context.bindings(key)}
           aria-expanded={menuOpen}
           aria-pressed={hidden ? undefined : selected}
-          onMouseDown={(e) => { if (!e.shiftKey && !e.metaKey && !e.ctrlKey) actions.dragStart(s, e); }}
+          onMouseDown={stack ? undefined : (e) => { if (!e.shiftKey && !e.metaKey && !e.ctrlKey) actions.dragStart(s, e); }}
           onMouseEnter={() => actions.hover(ref)}
           onMouseLeave={() => actions.hover(null)}
           onClick={(e) => { if (menuOpen) actions.menu(null); if (!actions.select(key, e)) openRef(ref); }}
@@ -279,8 +281,8 @@ export const SessionRow = memo(function SessionRow({
             anchor={menuAnchor}
             onClose={() => actions.menu(null)}
             items={[
-              { key: 'here', label: t('sidebar.openHere', { n: focusNo }), onSelect: () => openRef(ref) },
-              {
+              { key: 'here', label: stack ? t('phoneApp.openConversation') : t('sidebar.openHere', { n: focusNo }), onSelect: () => openRef(ref) },
+              ...(!stack ? [{
                 key: 'new',
                 label: (
                   <>
@@ -290,12 +292,12 @@ export const SessionRow = memo(function SessionRow({
                 ),
                 disabled: !canSplit,
                 onSelect: () => actions.openNew(ref),
-              },
+              }] : []),
               ...(directionalSplit ? (['left', 'top', 'bottom'] as const).map(side => ({
                 key: side, label: t(`a11y.${side}`), disabled: !canSplit, onSelect: () => actions.openNew(ref, side),
               })) : []),
               // A phone has no windows to open or bring forward.
-              ...(onPhone
+              ...(onPhone || stack
                 ? []
                 : [
                     { key: 'own', label: t('sidebar.openWindow'), onSelect: () => actions.openWindow(ref) },

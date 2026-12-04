@@ -21,12 +21,14 @@ const DEBOUNCE_MS = 250;
 /** "Past sessions": every session on this computer, not only the board's last day. */
 export function PastSessions({
   query,
+  active = true,
   hide,
   paneNumbers,
   onOpen,
   onOpenNew,
 }: {
   query: string;
+  active?: boolean;
   /** Session keys already listed above (on the board). */
   hide: Set<string>;
   paneNumbers: Map<string, number>;
@@ -45,7 +47,7 @@ export function PastSessions({
 
   const limit = Math.min(PAGE_SIZE + hide.size, HISTORY_LIMIT);
   useEffect(() => {
-    if (!show) return;
+    if (!show || !active) return;
     let live = true;
     const id = setTimeout(
       () => {
@@ -65,7 +67,7 @@ export function PastSessions({
       live = false;
       clearTimeout(id);
     };
-  }, [show, query, searching, limit]);
+  }, [show, active, query, searching, limit]);
 
   const visible = (items ?? []).filter(i => !hide.has(`${i.provider}:${i.id}`));
   const rows = visible.slice(0, PAGE_SIZE);

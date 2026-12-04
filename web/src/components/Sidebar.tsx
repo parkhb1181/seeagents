@@ -7,7 +7,6 @@ import { useBoard, useSessionMeta } from '../state/app';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
 import type { BoardSession, BoardProvider, PaneRef, SessionMeta } from '../types';
-import { prefetchSessionEvents } from './sessionEvents';
 import { HistorySessionRow, PastSessions } from './History';
 import { Menu } from './Menu';
 import { useSessionContextMenu, type MenuAnchor } from './useSessionContextMenu';
@@ -34,7 +33,7 @@ function readSubsOpen(): Set<string> {
 const NO_META: SessionMeta = {};
 
 export const Sidebar = memo(function Sidebar({
-  open, narrow,
+  open, narrow, stack = false, active = true, canCreate = true,
   onToggle,
   sessions,
   loading,
@@ -55,6 +54,9 @@ export const Sidebar = memo(function Sidebar({
 }: {
   open: boolean;
   narrow: boolean;
+  stack?: boolean;
+  active?: boolean;
+  canCreate?: boolean;
   onToggle: () => void;
   sessions: BoardSession[];
   loading: boolean;
@@ -84,7 +86,7 @@ export const Sidebar = memo(function Sidebar({
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const selectionAnchor = useRef<string | null>(null);
   const [folderError, setFolderError] = useState<string | null>(null);
-  const onPhone = phoneMode();
+  const onPhone = phoneMode() || stack;
   const board = useBoard();
   const deferredQuery = useDeferredValue(query);
   const { groups, archived } = useMemo(() => groupByProject(sessions, meta, deferredQuery), [sessions, meta, deferredQuery]);
@@ -181,9 +183,9 @@ export const Sidebar = memo(function Sidebar({
   const lastOpen = useRef(open);
   useLayoutEffect(() => {
     const covered = narrow && open && (document.activeElement === document.body || document.activeElement?.closest('main[inert]'));
-    if (covered || open !== lastOpen.current) toggleRef.current?.focus({ preventScroll: true });
+    if (!stack && (covered || open !== lastOpen.current)) toggleRef.current?.focus({ preventScroll: true });
     lastOpen.current = open;
-  }, [open, narrow]);
+  }, [open, narrow, stack]);
 
   const toggle = (
     <IconButton
@@ -224,7 +226,7 @@ export const Sidebar = memo(function Sidebar({
       trash: setTrashing,
       hover: (ref) => {
         clearTimeout(hoverTimer.current);
-        if (ref) hoverTimer.current = setTimeout(() => prefetchSessionEvents(ref), 150);
+        if (ref && !onPhone && !stack) hoverTimer.current = setTimeout(() => { void import('./sessionEvents').then(m => m.prefetchSessionEvents(ref)); }, 150);
       },
       toggleSubs: (key) =>
         setSubsOpen((prev) => {
@@ -239,7 +241,7 @@ export const Sidebar = memo(function Sidebar({
           return next;
         }),
     }),
-    [update, updateRow, onOpen, onOpenNew, onOpenWindow, onDragStart, start, movePin, setMenuFor, select, archiveSelected],
+    [update, updateRow, onOpen, onOpenNew, onOpenWindow, onDragStart, start, movePin, setMenuFor, select, archiveSelected, onPhone, stack],
   );
 
   const renderRow = (s: BoardSession, pinZone = false) => {
@@ -260,10 +262,11 @@ export const Sidebar = memo(function Sidebar({
         selected={selectedKeys.includes(key)}
         selectedCount={selectedKeys.includes(key) ? selectedKeys.length : 0}
         focusNo={menuOpen ? focusNo : 0}
-        canSplit={menuOpen ? canSplit || paneNo !== undefined : false}
-        splitBelow={onPhone && Boolean(focusedKey) && key !== focusedKey}
+        canSplit={!stack && menuOpen ? canSplit || paneNo !== undefined : false}
+        stack={stack}
+        splitBelow={!stack && onPhone && Boolean(focusedKey) && key !== focusedKey}
         pinZone={pinZone}
-        directionalSplit={menuOpen && !onPhone && Boolean(focusedKey) && key !== focusedKey}
+        directionalSplit={!stack && menuOpen && !onPhone && Boolean(focusedKey) && key !== focusedKey}
         canMoveUp={pinZone && menuOpen && pinned[0] !== s}
         canMoveDown={pinZone && menuOpen && pinned.at(-1) !== s}
         dropBefore={pinZone && drop?.kind === 'pin' && drop.before === key && dragKey !== key}
@@ -291,17 +294,17 @@ export const Sidebar = memo(function Sidebar({
 
   const showPinZone = pinned.length > 0 || (dragKey !== null && !meta[dragKey]?.pinned);
   return (
-    <nav className="sidebar" aria-label={t('sidebar.label')}>
+    <nav className="sidebar" aria-label={t('sidebar.label')} hidden={!active} inert={!active}>
       <div className="sidebar-head">
         <a href="#/" className="brand" aria-label={t('nav.workspace')}>
           <Mark size={22} expression={expression} />
           <Wordmark />
         </a>
         <span className="grow" />
-        {toggle}
+        {!stack && toggle}
       </div>
-      {onPhone && <Button type="button" small onClick={onNewSession}>{t('library.newSession')}</Button>}
-      {!onPhone && <SidebarNav active={libraryView} onNew={onNewSession} onView={onLibrary} onPalette={onPalette} />}
+      {(onPhone || stack) && <Button type="button" small disabled={!canCreate} onClick={onNewSession}>{t('library.newSession')}</Button>}
+      {!onPhone && !stack && <SidebarNav active={libraryView} onNew={onNewSession} onView={onLibrary} onPalette={onPalette} />}
       <div className="search">
         <Search size={14} aria-hidden="true" />
         <input
@@ -317,15 +320,15 @@ export const Sidebar = memo(function Sidebar({
             if (e.key === 'Escape' && query) {
               e.stopPropagation();
               setQuery('');
-            } else if (e.key === 'Enter' && !onPhone) {
+            } else if (e.key === 'Enter' && !onPhone && !stack) {
               e.preventDefault();
               searchConversations();
             }
           }}
         />
-        <kbd aria-hidden="true">Ctrl K</kbd>
+        {!stack && <kbd aria-hidden="true">Ctrl K</kbd>}
       </div>
-      {!onPhone && trimmed.length >= 2 && (
+      {!onPhone && !stack && trimmed.length >= 2 && (
         <button type="button" className="search-all" onClick={searchConversations}>
           <Search size={13} aria-hidden="true" />
           <span className="search-all-text">{t('sidebar.searchAll', { q: trimmed })}</span>
@@ -375,7 +378,7 @@ export const Sidebar = memo(function Sidebar({
           })}
         </div>
         {hiddenDone > 0 && <p className="muted small sidebar-empty">{t('sidebar.hiddenDone', { n: hiddenDone })}</p>}
-        <PastSessions query={query} hide={historyHide} paneNumbers={paneNumbers} onOpen={onOpen} onOpenNew={onOpenNew} />
+        <PastSessions active={active} query={query} hide={historyHide} paneNumbers={paneNumbers} onOpen={onOpen} onOpenNew={onOpenNew} />
         <section className="group group-archived">
           <h2 className="archive-head">
             <button type="button" className="archive-toggle" ref={archiveToggleRef}

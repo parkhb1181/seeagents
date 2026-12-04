@@ -281,7 +281,8 @@ export const Sidebar = memo(function Sidebar({
     );
   };
 
-  const foot = <SidebarFoot compact={!open} usageOn={libraryView === 'usage'} onUsage={() => onLibrary('usage')} />;
+  const foot = <SidebarFoot compact={!open} usageOn={libraryView === 'usage'} onUsage={() => onLibrary('usage')}
+    agents={onAgent && <AgentsButton sessions={sessions} onOpen={onAgent} />} />;
 
   if (!open) {
     return (
@@ -308,8 +309,7 @@ export const Sidebar = memo(function Sidebar({
         {!stack && toggle}
       </div>
       {(onPhone || stack) && <Button type="button" small disabled={!canCreate} onClick={onNewSession}>{t('library.newSession')}</Button>}
-      {!onPhone && !stack && <SidebarNav active={libraryView} onNew={onNewSession} onView={onLibrary} onPalette={onPalette}
-        agents={onAgent && <AgentsButton sessions={sessions} onOpen={onAgent} />} />}
+      {!onPhone && !stack && <SidebarNav active={libraryView} onNew={onNewSession} onView={onLibrary} onPalette={onPalette} />}
       <div className="search">
         <Search size={14} aria-hidden="true" />
         <input

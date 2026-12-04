@@ -1881,8 +1881,7 @@ html.mask .needs-ask:hover {
   align-self: flex-end;
 }
 .composer-foot {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, min(34%, 9rem)) auto;
+  display: flex;
   align-items: center;
   padding: 0 var(--space-2);
   color: var(--text-2);
@@ -1891,9 +1890,10 @@ html.mask .needs-ask:hover {
   gap: var(--space-2) var(--space-4);
   font-size: var(--font-size-control);
 }
-.composer-model, .composer-permissions { min-width: 0; }
+.composer-model, .composer-permissions { flex: 0 1 auto; min-width: 0; }
 .composer-permissions { text-align: end; }
-.ctx-wrap { display: flex; }
+.composer-permissions:empty { display: none; }
+.ctx-wrap { display: flex; flex: 0 0 auto; }
 .ctx-ring.lv-unknown svg { opacity: .55; }
 /* Permission modes: one segmented row per axis, every mode the CLI offers. */
 .perm-bar {
@@ -2666,6 +2666,7 @@ body.is-tray {
 .rail-foot {
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: var(--space-2);
 }
 .sidebar-foot {
@@ -2767,15 +2768,18 @@ body.is-tray {
   flex: 1 1 auto;
   display: flex;
   align-items: center;
-  gap: var(--space-4);
+  gap: var(--space-2);
+  min-width: 0;
   min-height: 32px;
-  padding: 0 var(--space-4);
+  padding: 0 var(--space-2);
   border-radius: var(--r-sm);
   color: var(--text);
   font-size: var(--font-size-control);
   font-weight: 600;
   text-decoration: none;
 }
+.foot-link > svg, .foot-more { flex: 0 0 auto; }
+.foot-link > span:first-of-type { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .foot-link:hover {
   background: var(--chrome-3);
 }

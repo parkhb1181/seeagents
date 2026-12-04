@@ -5,6 +5,7 @@ import { buildBoard } from '../mock/fixtures';
 import { allSessions, sessionKey } from '../lib/status';
 import type { SessionMeta } from '../types';
 import { LANGS, I18nContext, translate } from '../i18n';
+import { runningAgents } from './AgentsButton';
 
 const mock = vi.hoisted(() => ({ meta: {} as Record<string, SessionMeta> }));
 vi.mock('../state/app', async importOriginal => {
@@ -12,10 +13,10 @@ vi.mock('../state/app', async importOriginal => {
   return {
     ...actual,
     useBoard: () => ({ refresh: vi.fn() }),
+    useDashboard: () => ({ data: undefined }),
     useSessionMeta: () => ({ meta: mock.meta, update: vi.fn(), updateMany: vi.fn(), baseline: undefined }),
   };
 });
-vi.mock('./SidebarFoot', () => ({ SidebarFoot: () => null }));
 vi.mock('../lib/phone', () => ({ phoneMode: () => false }));
 
 describe('sidebar archive section', () => {
@@ -37,5 +38,28 @@ describe('sidebar archive section', () => {
       expect(html).not.toContain('data-session-key="codex:old"');
     }
     mock.meta = {};
+  });
+});
+
+describe('sidebar footer agent control', () => {
+  it.each([true, false])('renders the agent badge alongside accounts, usage and settings (open=%s)', open => {
+    const sessions = allSessions(buildBoard());
+    const count = runningAgents(sessions).count;
+    const html = renderToStaticMarkup(<Sidebar open={open} narrow={false} onToggle={vi.fn()} sessions={sessions} loading={false}
+      paneNumbers={new Map()} focusedKey={null} focusNo={1} canSplit hiddenDone={0}
+      searchRef={{ current: null }} onOpen={vi.fn()} onOpenNew={vi.fn()} onOpenWindow={vi.fn()}
+      onDragStart={vi.fn()} libraryView={null} onNewSession={vi.fn()} onPalette={vi.fn()} onAgent={vi.fn()} onLibrary={vi.fn()} />);
+    expect(html.match(/class="icon-btn agents-button"/g)).toHaveLength(1);
+    const foot = html.slice(html.indexOf(open ? 'class="foot-row"' : 'class="rail-foot"'));
+    expect(foot).toContain('class="icon-btn agents-button"');
+    expect(foot).toContain(`class="agents-count">${count}</b>`);
+    expect(foot).toContain('href="#/accounts"');
+    expect(foot).toContain(`aria-label="${translate('en', 'usage.title')}"`);
+    expect(foot).toContain('href="#/settings"');
+    if (open) {
+      const nav = html.match(/<ul class="sidebar-nav">[\s\S]*?<\/ul>/)?.[0];
+      expect(nav).toBeDefined();
+      expect(nav).not.toContain('agents-button');
+    }
   });
 });

@@ -5,7 +5,7 @@ import { fmtDuration, maskEmails } from '../lib/format';
 import { orderSubagents, providerOfModel, sessionKey } from '../lib/status';
 import { useSettings } from '../state/app';
 import type { AgentStatus, BoardSession, PaneRef, SubagentSummary } from '../types';
-import { AnchoredPopover, EmptyState } from './common';
+import { AnchoredPopover, EmptyState, IconButton } from './common';
 import { ProviderMark, StatusDot } from './ui';
 import './agents.css';
 
@@ -72,11 +72,11 @@ export function AgentsButton({ sessions, onOpen }: { sessions: BoardSession[]; o
   const trigger = useRef<HTMLButtonElement>(null);
   const id = useId();
   return <AnchoredPopover className="agents-nav" open={open} onClose={() => setOpen(false)}>
-    <button type="button" ref={trigger} className="nav-item agents-button" data-running={agents.count > 0}
+    <IconButton ref={trigger} className="agents-button" data-running={agents.count > 0}
       aria-expanded={open} aria-controls={open ? id : undefined} aria-haspopup="dialog"
-      aria-label={t('agents.count', { n: agents.count })} onClick={() => setOpen(v => !v)}>
-      <Bot size={16} aria-hidden="true" /><span>{t('agents.title')}</span><b className="agents-count">{agents.count}</b>
-    </button>
+      label={t('agents.count', { n: agents.count })} onClick={() => setOpen(v => !v)}>
+      <Bot size={16} aria-hidden="true" /><b className="agents-count">{agents.count}</b>
+    </IconButton>
     {open && <div id={id} className="agents-popover" role="dialog" tabIndex={-1} aria-label={t('agents.title')}>
       <AgentList agents={agents} onSelect={target => {
         setOpen(false);

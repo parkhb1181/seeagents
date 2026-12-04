@@ -3,11 +3,11 @@ import { IconButton, InlineError } from './common';
 import { RewindAction } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
 import { memo, useMemo, useState, type ReactNode } from 'react';
-import { Bookmark, GitFork, ChevronDown, ChevronRight, ExternalLink, Globe, Monitor, Pencil, RotateCcw } from 'lucide-react';
+import { Bookmark, Check, GitFork, ChevronDown, ChevronRight, ExternalLink, Globe, LoaderCircle, Monitor, Pencil, RotateCcw, TriangleAlert } from 'lucide-react';
 import { phoneMode } from '../lib/phone';
 import { api } from '../api';
 import { useT } from '../i18n';
-import { firstLine, sameBlock, type Block, type CommandItem } from '../lib/blocks';
+import { firstLine, sameBlock, type Block, type CommandItem, type WebItem } from '../lib/blocks';
 import { findLinks } from '../lib/links';
 import { dateFormat } from '../lib/format';
 import { useClock } from '../state/app';
@@ -87,6 +87,47 @@ const CommandGroup = memo(function CommandGroup({ block }: { block: Extract<Bloc
       )}
     </div>
   );
+});
+
+function WebStatus({ status }: { status: WebItem['status'] }) {
+  const { t } = useT();
+  const label = t(status === 'running' ? 'tx.cmdRunning' : status === 'failed' ? 'status.failed' : 'tx.cmdOk');
+  return <span className={`tx-web-status${status === 'failed' ? ' st-failed' : ''}`} title={label}>
+    {status === 'running' ? <LoaderCircle size={13} className="spin" aria-hidden="true" /> :
+      status === 'failed' ? <TriangleAlert size={13} aria-hidden="true" /> : <Check size={13} aria-hidden="true" />}
+    <span className="sr-only">{label}</span>
+  </span>;
+}
+
+const WebGroup = memo(function WebGroup({ block, active }: { block: Extract<Block, { kind: 'web' }>; active: boolean }) {
+  const { t } = useT();
+  const [open, setOpen] = useState(false);
+  const searches = block.items.filter(item => item.kind === 'search').length;
+  const pages = block.items.length - searches;
+  const label = [
+    searches > 0 && t('tx.webSearchCount', { n: searches }),
+    pages > 0 && t('tx.webPageCount', { n: pages }),
+  ].filter(Boolean).join(' · ');
+  const statusOf = (item: WebItem) => !active && item.status === 'running' ? 'done' : item.status;
+  const status = block.items.some(item => statusOf(item) === 'running') ? 'running' :
+    block.items.some(item => item.status === 'failed') ? 'failed' : 'done';
+  return <div className="tx-cmds tx-web">
+    <button type="button" className="tx-cmds-toggle tx-web-toggle" aria-expanded={open} onClick={() => setOpen(v => !v)}>
+      {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+      <Globe size={14} aria-hidden="true" />
+      <span className="tx-web-label">{label}</span>
+      <WebStatus status={status} />
+    </button>
+    {open && <MaskedContent><ul className="tx-cmd-list tx-web-list">
+      {block.items.map(item => <li key={item.key}>
+        <WebStatus status={statusOf(item)} />
+        <div className="tx-web-detail">
+          <span className="muted">{t(item.kind === 'search' ? 'tx.webSearch' : 'tx.webPage')}</span>
+          {item.text && <span className="tx-web-text"><RichText text={item.text} /></span>}
+        </div>
+      </li>)}
+    </ul></MaskedContent>}
+  </div>;
 });
 
 const FULL_DATE: Intl.DateTimeFormatOptions = { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' };
@@ -197,7 +238,7 @@ function LinkButtons({ text }: { text: string }) {
   );
 }
 
-export const BlockView = memo(function BlockView({ block, readMore, actions, rewind, fork, chapterName, onChapter }: { block: Block; readMore?: (key: string) => void; actions?: PromptActions; rewind?: (target: RewindTarget) => void; fork?: (target: RewindTarget) => void; chapterName?: string | null; onChapter?: (key: string, name: string | null) => void }) {
+export const BlockView = memo(function BlockView({ block, readMore, actions, rewind, fork, chapterName, onChapter, webActive = false }: { block: Block; readMore?: (key: string) => void; actions?: PromptActions; rewind?: (target: RewindTarget) => void; fork?: (target: RewindTarget) => void; chapterName?: string | null; onChapter?: (key: string, name: string | null) => void; webActive?: boolean }) {
   const { t } = useT();
   const chapterLabel = t(chapterName ? 'chapter.remove' : 'chapter.pin');
   const chapter = onChapter && (block.kind === 'user' || block.kind === 'say') && (
@@ -234,6 +275,8 @@ export const BlockView = memo(function BlockView({ block, readMore, actions, rew
       return <p className="muted small tx-tool"><span className="sr-only">{t('ev.tool')}: </span><RichText text={block.text} /></p>;
     case 'commands':
       return <CommandGroup block={block} />;
+    case 'web':
+      return <WebGroup block={block} active={webActive} />;
     case 'files':
       return (
         <div className="tx-files">
@@ -262,4 +305,4 @@ export const BlockView = memo(function BlockView({ block, readMore, actions, rew
       );
   }
   // A transcript re-read builds new block objects: unchanged ones skip rendering.
-}, (a, b) => sameBlock(a.block, b.block) && a.actions === b.actions && a.rewind === b.rewind && a.fork === b.fork && a.chapterName === b.chapterName && a.onChapter === b.onChapter);
+}, (a, b) => sameBlock(a.block, b.block) && a.actions === b.actions && a.rewind === b.rewind && a.fork === b.fork && a.chapterName === b.chapterName && a.onChapter === b.onChapter && a.webActive === b.webActive);

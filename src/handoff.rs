@@ -514,6 +514,7 @@ mod tests {
             timestamp: String::new(),
             tool: String::new(),
             tool_use_id: String::new(),
+            web: None,
             truncated: false,
             message_id: None,
             step_index: None,

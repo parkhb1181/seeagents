@@ -103,3 +103,28 @@ it('keeps the status row across disconnect and recovery and renders the confirme
   expect(restored).toContain('data-message-key="42:0"');
   expect(restored).not.toContain('class="md tx-stream');
 });
+
+it('shows web searches and page reads in one collapsed row with stable status', async () => {
+  const { I18nContext, translate } = await import('../i18n');
+  const events = [
+    { offset: 1, index: 0, kind: 'tool', text: 'query', file: '', failed: false, timestamp: '', tool_use_id: 's', web: { kind: 'search', status: 'running' } as const },
+    { offset: 2, index: 0, kind: 'tool', text: 'query', file: '', failed: false, timestamp: '', tool_use_id: 's', web: { kind: 'search', status: 'done' } as const },
+    { offset: 3, index: 0, kind: 'tool', text: 'https://example.com/path', file: '', failed: false, timestamp: '', tool_use_id: 'p', web: { kind: 'fetch', status: 'running' } as const },
+  ];
+  const render = (live: boolean) => renderToStaticMarkup(
+    <I18nContext.Provider value={{ lang: 'ko', t: (key, args) => translate('ko', key, args) }}>
+      <Transcript state={{ ...state, events }} live={live} changesOnly={false} />
+    </I18nContext.Provider>,
+  );
+  const running = render(true);
+  expect(running.match(/class="tx-cmds tx-web"/g)).toHaveLength(1);
+  expect(running).toContain('웹 검색 1회 · 페이지 1개');
+  expect(running).toContain('aria-expanded="false"');
+  expect(running).toContain('title="실행 중"');
+  expect(running).not.toContain('example.com');
+  expect(running).not.toContain('tx-web-list');
+  const done = render(false);
+  expect(done).toContain('웹 검색 1회 · 페이지 1개');
+  expect(done).toContain('title="완료"');
+  expect(done).not.toContain('title="실행 중"');
+});

@@ -6,8 +6,8 @@ import { useT } from '../i18n';
 import type { UsageRow } from '../types';
 import { QuotaDetails } from './QuotaDetails';
 import { useDashboard, useSettings } from '../state/app';
-import { maskEmails, accountName, fmtCompact as compact } from '../lib/format';
-import { Skeleton, StateCard } from './ui';
+import { maskEmail, maskEmails, accountName, fmtRelative, fmtCompact as compact } from '../lib/format';
+import { ProviderMark, Skeleton, StateCard } from './ui';
 
 const tokensOf = (r: UsageRow) => r.input + r.output + r.cache_write + r.cache_read;
 
@@ -48,16 +48,97 @@ export function csvText(value: string): string {
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 
-/** Tokens and API-equivalent cost from local logs, per day, model and project. */
-export function UsageView() {
+/** Only the display label is shortened; grouping, CSV and tooltips keep the original key. */
+export function projectFolderName(project: string): string {
+  return project.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || project;
+}
+
+function CurrentQuotaSection() {
   const { t, lang } = useT();
   const dashboard = useDashboard();
+  const { settings } = useSettings();
+  const accounts = (dashboard.data?.accounts ?? []).filter(a => a.enabled);
+  const mask = settings.privacy.mask;
+  return (
+    <section className="usage-section quota-usage" aria-labelledby="usage-quota-title">
+      <header className="usage-section-head">
+        <div>
+          <h2 id="usage-quota-title">{t('usage.currentQuota')}</h2>
+          <p className="muted small">{t('usage.currentQuotaNote')}</p>
+        </div>
+      </header>
+      {dashboard.error && <InlineError>{t('common.failed', { msg: dashboard.error.message })} <button type="button" className="link-btn" onClick={dashboard.refresh}>{t('common.retry')}</button></InlineError>}
+      {!dashboard.data ? !dashboard.error && <Skeleton lines={3} /> : accounts.length === 0 ? (
+        <p className="muted small">{t('usage.noActiveAccounts')}</p>
+      ) : (
+        <div className="quota-account-grid">
+          {accounts.map(a => {
+            const name = maskEmails(accountName(a), mask);
+            const plan = a.plan && !name.toLowerCase().includes(a.plan.toLowerCase()) ? a.plan : '';
+            const email = maskEmail(a.email, mask);
+            return <article key={a.id} className="quota-account">
+              <header className="quota-account-head">
+                <div className="acct-id">
+                  <ProviderMark provider={a.provider} size={16} title={a.provider_name} />
+                  <div className="quota-account-identity">
+                    <h3 className="acct-name" title={email && email !== name ? `${name} · ${email}` : name}>{name}</h3>
+                    {plan && <span className="acct-plan">{plan}</span>}
+                  </div>
+                </div>
+                <span className="muted small">
+                  {a.last_error && <span className="quota-sync-warning" title={maskEmails(a.last_error, mask)}>{t('usage.syncFailed')} · </span>}
+                  {t('acct.synced', { when: fmtRelative(a.last_synced_at, lang) })}
+                </span>
+              </header>
+              <QuotaDetails account={a} clock={settings.clock} compact />
+            </article>;
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function UsageTables({ rows, money, mask }: { rows: UsageRow[]; money: Intl.NumberFormat; mask: boolean }) {
+  const { t, lang } = useT();
+  const models = useMemo(() => group(rows, r => r.model), [rows]);
+  const projects = useMemo(() => group(rows, r => r.project), [rows]);
+  return (
+    <div className="usage-tables">
+      {[
+        { title: t('usage.byModel'), list: models, project: false },
+        { title: t('usage.byProject'), list: projects, project: true },
+      ].map(({ title, list, project }) => (
+        <div key={title} className="usage-table-card">
+          <table className="usage-table">
+            <caption>{title}</caption>
+            <thead>
+              <tr>
+                <th scope="col">{title}</th>
+                <th scope="col">{t('usage.tokens')}</th>
+                <th scope="col">{t('usage.cost')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {list.slice(0, 12).map(([name, e]) => (
+                <tr key={name}>
+                  <td title={project ? maskEmails(name, mask) : undefined}>{project ? maskEmails(projectFolderName(name), mask) : name}</td>
+                  <td>{compact(e.tokens, lang)}</td>
+                  <td title={e.estimated ? t("quota.estimated") : e.custom ? t("quota.custom") : undefined}>{e.estimated ? "≈ " : ""}{e.priced ? money.format(e.cost) : e.cost > 0 ? `${money.format(e.cost)}+` : '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Tokens and API-equivalent cost from local logs, per day, model and project. */
+function UsageStatistics() {
+  const { t, lang } = useT();
   const { settings, pricesApplied } = useSettings();
-  const paceAccounts = (dashboard.data?.accounts ?? []).filter((a) => a.enabled && a.window_paces?.length);
-  const paces = paceAccounts.length > 0 && <section className="quota-usage" aria-label={t("quota.paces")}>
-    <h3>{t("quota.paces")}</h3>
-    {paceAccounts.map((a) => <details key={a.id} open><summary>{maskEmails(accountName(a), settings.privacy.mask)}</summary><QuotaDetails account={a} clock={settings.clock} pacesOnly /></details>)}
-  </section>;
   const [days, setDays] = useState(30);
   const [attempt, retry] = useState(0);
   const [rows, setRows] = useState<UsageRow[] | null>(null);
@@ -76,29 +157,24 @@ export function UsageView() {
   const money = useMemo(() => new Intl.NumberFormat(lang, { style: 'currency', currency: 'USD', maximumFractionDigits: 2 }), [lang]);
   const byDay = useMemo(() => dailyTokens(rows, days), [rows, days]);
 
-  const { total, cost, unpriced, models, projects } = useMemo(() => {
+  const { total, cost, unpriced } = useMemo(() => {
     const list = rows ?? [];
     return { total: list.reduce((a, r) => a + tokensOf(r), 0), cost: list.reduce((a, r) => a + (r.cost ?? 0), 0),
-      unpriced: list.some(r => r.cost == null), models: group(list, r => r.model), projects: group(list, r => r.project) };
+      unpriced: list.some(r => r.cost == null) };
   }, [rows]);
 
   const range = (
-    <SegmentedControl label={t('usage.range')} group="group" value={days} onChange={setDays}
-      options={[7, 30, 90].map(n => ({ value: n, label: t('usage.days', { n }) }))} />
+    <SegmentedControl label={t('usage.range')} group="group" value={days} onChange={n => {
+      if (n === days) return;
+      setDays(n);
+      setRows(null);
+      setError(null);
+      setSelectedDay(null);
+    }} options={[7, 30, 90].map(n => ({ value: n, label: t('usage.days', { n }) }))} />
   );
-  if (error || !rows?.length) {
-    return (
-      <>
-        <div className="library-toolbar">{range}</div>
-        {paces}
-        {error ? <InlineError>{t('common.failed', { msg: error })} <button type="button" className="link-btn" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></InlineError>
-          : rows ? <StateCard title={t('usage.empty')} body={t('usage.emptyBody')} /> : <Skeleton lines={6} />}
-      </>
-    );
-  }
-
   const max = Math.max(1, ...byDay.map((d) => d.tokens));
   const csv = () => {
+    if (!rows?.length) return;
     const head = 'day,provider,model,project,input,output,cache_write,cache_read,cost_usd,price_source';
     const body = rows.map((r) =>
       [csvText(r.day), csvText(r.provider), csvText(r.model), csvText(r.project), r.input, r.output, r.cache_write, r.cache_read, r.cost?.toFixed(4) ?? '', r.price_source ?? ''].join(','),
@@ -114,94 +190,85 @@ export function UsageView() {
   const selected = byDay[Math.max(0, selectedIndex)];
 
   return (
-    <>
-      <div className="library-toolbar">
-        {range}
-        <span className="grow" />
-        <Button type="button" onClick={csv}>
-          <Download size={14} aria-hidden="true" /> CSV
-        </Button>
-      </div>
-      {paces}
-      <div className="usage-tiles">
-        <div className="usage-tile">
-          <span className="muted small">{t('usage.tokens')}</span>
-          <strong>{compact(total, lang)}</strong>
+    <section className="usage-section usage-statistics" aria-labelledby="usage-statistics-title">
+      <header className="usage-section-head">
+        <h2 id="usage-statistics-title">{t('usage.statistics')}</h2>
+        <div className="library-toolbar">
+          {range}
+          <Button type="button" onClick={csv} disabled={!rows?.length}>
+            <Download size={14} aria-hidden="true" /> CSV
+          </Button>
         </div>
-        <div className="usage-tile">
-          <span className="muted small">{t('usage.cost')}</span>
-          <strong>{rows.some((r) => r.cost != null) ? money.format(cost) : "—"}</strong>
-          {rows.some((r) => r.price_source === 'estimate') && <span className="muted small">{t('quota.estimated')}</span>}
-          {rows.some((r) => r.price_source === 'custom') && <span className="muted small">{t('quota.custom')}</span>}
-          {unpriced && <span className="muted small">{t('usage.unpriced')}</span>}
+      </header>
+      {error ? <InlineError>{t('common.failed', { msg: error })} <button type="button" className="link-btn" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></InlineError>
+        : !rows ? <Skeleton lines={6} /> : !rows.length ? <StateCard title={t('usage.empty')} body={t('usage.emptyBody')} /> : <>
+        <div className="usage-tiles">
+          <div className="usage-tile">
+            <span className="muted small">{t('usage.tokens')}</span>
+            <strong>{compact(total, lang)}</strong>
+          </div>
+          <div className="usage-tile">
+            <span className="muted small">{t('usage.cost')}</span>
+            <strong>{rows.some((r) => r.cost != null) ? money.format(cost) : "—"}</strong>
+            {rows.some((r) => r.price_source === 'estimate') && <span className="muted small">{t('quota.estimated')}</span>}
+            {rows.some((r) => r.price_source === 'custom') && <span className="muted small">{t('quota.custom')}</span>}
+            {unpriced && <span className="muted small">{t('usage.unpriced')}</span>}
+          </div>
         </div>
-      </div>
-      <p className="muted small">{t('usage.costNote')}</p>
-      <figure className="usage-chart" aria-label={t('usage.perDay')}>
-        <figcaption className="small">
-          {t('usage.perDay')}
-          <span className="muted">
-            {selectedIndex >= 0 ? ` · ${selected.day}: ${compact(selected.tokens, lang)}` : ''}
-          </span>
-        </figcaption>
-        <div className="usage-bars">
-          <input type="range" className="usage-day-picker" aria-label={t('usage.perDay')}
-            min={0} max={byDay.length - 1} value={Math.max(0, selectedIndex)}
-            aria-valuetext={`${selected.day} · ${selected.tokens.toLocaleString(lang)} ${t('usage.tokens')}`}
-            onFocus={() => setSelectedDay(selected.day)} onBlur={() => setSelectedDay(null)}
-            onChange={event => setSelectedDay(byDay[event.currentTarget.valueAsNumber].day)}
-            onPointerMove={event => {
-              if (event.pointerType !== 'mouse' || event.buttons) return;
-              const rect = event.currentTarget.getBoundingClientRect();
-              const index = Math.floor((event.clientX - rect.left) / rect.width * byDay.length);
-              setSelectedDay(byDay[Math.max(0, Math.min(index, byDay.length - 1))].day);
-            }}
-            onPointerLeave={event => { if (document.activeElement !== event.currentTarget) setSelectedDay(null); }}
-          />
-          {byDay.map((d) => (
-            <div key={d.day} className="usage-slot" aria-hidden="true">
-              <div className={`usage-bar${selectedDay === d.day ? ' on' : ''}`} style={{ height: `${(d.tokens / max) * 100}%` }} />
-            </div>
-          ))}
-        </div>
-        <div className="usage-axis muted small">
-          <span>{byDay[0]?.day.slice(5)}</span>
-          <span>{byDay[byDay.length - 1]?.day.slice(5)}</span>
-        </div>
-        <details className="daily-values">
-          <summary>{t('a11y.dailyValues')}</summary>
-          <table className="usage-table">
-            <thead><tr><th scope="col">{t('a11y.date')}</th><th scope="col">{t('usage.tokens')}</th></tr></thead>
-            <tbody>{byDay.map(d => <tr key={d.day}><th scope="row">{d.day}</th><td>{d.tokens.toLocaleString(lang)}</td></tr>)}</tbody>
-          </table>
-        </details>
-      </figure>
-      <div className="usage-tables">
-        {[
-          { title: t('usage.byModel'), list: models },
-          { title: t('usage.byProject'), list: projects },
-        ].map(({ title, list }) => (
-          <table key={title} className="usage-table">
-            <caption>{title}</caption>
-            <thead>
-              <tr>
-                <th scope="col">{title}</th>
-                <th scope="col">{t('usage.tokens')}</th>
-                <th scope="col">{t('usage.cost')}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {list.slice(0, 12).map(([name, e]) => (
-                <tr key={name}>
-                  <td>{name}</td>
-                  <td>{compact(e.tokens, lang)}</td>
-                  <td title={e.estimated ? t("quota.estimated") : e.custom ? t("quota.custom") : undefined}>{e.estimated ? "≈ " : ""}{e.priced ? money.format(e.cost) : e.cost > 0 ? `${money.format(e.cost)}+` : '—'}</td>
-                </tr>
+        <p className="usage-cost-note muted small">{t('usage.costNote')}</p>
+        <figure className="usage-chart" aria-label={t('usage.perDay')}>
+          <figcaption>
+            {t('usage.perDay')}
+            <span className="muted">
+              {selectedIndex >= 0 ? ` · ${selected.day}: ${compact(selected.tokens, lang)}` : ''}
+            </span>
+          </figcaption>
+          <div className="usage-plot">
+            <div className="usage-y-axis muted small" aria-hidden="true"><span>{compact(max, lang)}</span><span>0</span></div>
+            <div className="usage-bars">
+              <input type="range" className="usage-day-picker" aria-label={t('usage.perDay')}
+                min={0} max={byDay.length - 1} value={Math.max(0, selectedIndex)}
+                aria-valuetext={`${selected.day} · ${selected.tokens.toLocaleString(lang)} ${t('usage.tokens')}`}
+                onFocus={() => setSelectedDay(selected.day)} onBlur={() => setSelectedDay(null)}
+                onChange={event => setSelectedDay(byDay[event.currentTarget.valueAsNumber].day)}
+                onPointerMove={event => {
+                  if (event.pointerType !== 'mouse' || event.buttons) return;
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  const index = Math.floor((event.clientX - rect.left) / rect.width * byDay.length);
+                  setSelectedDay(byDay[Math.max(0, Math.min(index, byDay.length - 1))].day);
+                }}
+                onPointerLeave={event => { if (document.activeElement !== event.currentTarget) setSelectedDay(null); }}
+              />
+              {byDay.map((d) => (
+                <div key={d.day} className="usage-slot" aria-hidden="true">
+                  <div className={`usage-bar${selectedDay === d.day ? ' on' : ''}`} style={{ height: `${(d.tokens / max) * 100}%` }} />
+                </div>
               ))}
-            </tbody>
-          </table>
-        ))}
-      </div>
-    </>
+            </div>
+            <div className="usage-axis muted small">
+              <span>{byDay[0]?.day.slice(5)}</span>
+              <span>{byDay[byDay.length - 1]?.day.slice(5)}</span>
+            </div>
+          </div>
+          <details className="daily-values">
+            <summary>{t('a11y.dailyValues')}</summary>
+            <table className="usage-table">
+              <thead><tr><th scope="col">{t('a11y.date')}</th><th scope="col">{t('usage.tokens')}</th></tr></thead>
+              <tbody>{byDay.map(d => <tr key={d.day}><th scope="row">{d.day}</th><td>{d.tokens.toLocaleString(lang)}</td></tr>)}</tbody>
+            </table>
+          </details>
+        </figure>
+        <UsageTables rows={rows} money={money} mask={settings.privacy.mask} />
+      </>}
+    </section>
+  );
+}
+
+export function UsageView() {
+  return (
+    <div className="usage-page">
+      <CurrentQuotaSection />
+      <UsageStatistics />
+    </div>
   );
 }

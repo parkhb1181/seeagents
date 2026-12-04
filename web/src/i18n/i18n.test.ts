@@ -46,6 +46,12 @@ describe('i18n dictionaries', () => {
     expect(same).toEqual([]);
   });
 
+  it.each(LANGS)('%s removes Settings credits without removing quota credits', (lang) => {
+    expect(DICTIONARIES[lang]['set.credits']).toBeUndefined();
+    expect(DICTIONARIES[lang]['set.creditsDesc']).toBeUndefined();
+    expect(DICTIONARIES[lang]['quota.credits']).toBeTruthy();
+  });
+
   it('every singular key has a plural base', () => {
     const orphans = enKeys.filter((k) => k.endsWith('_one') && !(k.slice(0, -4) in en));
     expect(orphans).toEqual([]);

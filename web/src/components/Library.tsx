@@ -42,7 +42,7 @@ export function LibraryPanel({
           <X size={16} aria-hidden="true" />
         </IconButton>
       </header>
-      <div className="library-body">
+      <div className={`library-body${view === 'usage' ? ' usage-body' : ''}`}>
         {view === 'search' && <SearchView onOpenSession={onOpenSession} />}
         {view === 'artifacts' && <ArtifactsView onOpenSession={onOpenSession} />}
         {view === 'scheduled' && <ScheduledView folders={folders} />}

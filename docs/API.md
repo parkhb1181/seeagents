@@ -85,9 +85,15 @@ Statuses, event kinds and reasons are codes; the UI translates them.
 | `writer` | `alive` `absent` `unknown` |
 | card line `events[].kind` (board) | `message` `command` `result` `file` `add` `remove` `tool` |
 | transcript `events[].kind` (subagent detail) | `user` `assistant` `command` `result` `diff` `tool` |
+| transcript `events[].web.kind` (optional web tool metadata) | `search` `fetch` |
+| transcript `events[].web.status` | `running` `done` `failed` |
 | `needs.source` | `registry` `approval_event` `heuristic` `question_event` `owned` |
 | `needs.kind` | `permission` `question` `unknown` |
 | redaction marker inside any text | the literal `[REDACTED]` (render as a "hidden" chip) |
+
+Web tool events carry the redacted search query or page URL in `text` (possibly
+empty until the call progresses). Lifecycle updates share `tool_use_id`; the
+optional `web.part` ordinal separates actions inside the same tool wrapper call.
 
 Server-built sentences remain only in the quota advisor (`recommendations[].headline`,
 `action_tip`, `reasons[]`, `accounts[].burn_reasons[]`, `timeline[].title` / `detail`) and the

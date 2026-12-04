@@ -1,6 +1,6 @@
 //! What the desktop shell (`src-tauri`) needs from the backend beyond [`crate::run`]:
 //! a compact view of the agent board for the tray icon and notifications, the UI
-//! language, and two hand-overs (launch at login, quit).
+//! language, and hand-overs (launch at login, theme changes, quit).
 //!
 //! Nothing here carries transcript text: a [`SessionBrief`] is ids, a status and the
 //! project folder name.
@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 
 static SHELL_ATTACHED: AtomicBool = AtomicBool::new(false);
 static QUIT: Notify = Notify::const_new();
+static THEME_CHANGED: Notify = Notify::const_new();
 
 /// Tell the backend a desktop shell is hosting it. From then on the shell owns
 /// "launch at login" (the backend stops writing its own login item) and
@@ -36,6 +37,19 @@ pub(crate) fn request_quit() -> bool {
 /// Resolves when the web UI asked to quit the app (`POST /api/app/quit`).
 pub async fn quit_requested() {
     QUIT.notified().await;
+}
+
+/// Wake the shell after a new theme preference has been published. There is no
+/// native appearance to update when the backend runs on its own.
+pub(crate) fn notify_theme_changed() {
+    if shell_attached() {
+        THEME_CHANGED.notify_one();
+    }
+}
+
+/// The shell reads the latest preference after waking, so changes can coalesce.
+pub async fn theme_changed() {
+    THEME_CHANGED.notified().await;
 }
 
 /// A session the web UI wants in a window of its own (dragged out, or "Open in new window").

@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { phoneMode } from '../lib/phone';
 import { api, ApiError, forgetRemembered } from '../api';
-import { earlierCursor, eventKey, fillEventGap, mergeEvents } from '../lib/blocks';
+import { applyNewestPage, earlierCursor, eventKey, fillEventGap, prependEarlierPage, type HistoryWindow } from '../lib/blocks';
 import { eventsInterval, usePoll } from '../lib/poll';
 import type { ChatEvent, PaneRef } from '../types';
-import { Lru, structuralShare } from '../lib/share';
+import { Lru } from '../lib/share';
 import { useSettings } from '../state/app';
 
 type OlderState = 'idle' | 'loading' | 'error';
@@ -12,6 +12,10 @@ type OlderState = 'idle' | 'loading' | 'error';
 export interface SessionEventsState {
   events: ChatEvent[];
   hasOlder: boolean;
+  /** Changes even when an earlier page had no visible events. */
+  nextBefore?: number;
+  /** Successful earlier-page commits, for scroll anchoring. */
+  earlierRevision?: number;
   older: OlderState;
   loading: boolean;
   error: Error | null;
@@ -78,26 +82,33 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
   syncRedaction(redact);
   const cached = useMemo(() => eventsCache.get(key), [key, redact]);
   const interval = eventsInterval(fast, running, phoneMode());
-  const [events, setEvents] = useState<ChatEvent[]>(() => cached?.events ?? []);
-  const [cursor, setCursor] = useState(() => cached?.cursor);
+  const [history, setHistory] = useState<HistoryWindow>(() => ({ events: cached?.events ?? [], cursor: cached?.cursor }));
+  const { events, cursor } = history;
   const hasOlder = cursor !== undefined;
-  const cursorRef = useRef(cursor);
-  cursorRef.current = cursor;
-  const paging = useRef(false);
+  const historyRef = useRef(history);
+  const commitHistory = useCallback((next: HistoryWindow) => {
+    if (historyRef.current === next) return;
+    historyRef.current = next;
+    setHistory(next);
+  }, []);
+  const paging = useRef<AbortController | null>(null);
+  const [earlierRevision, setEarlierRevision] = useState(0);
   const readGeneration = useRef(0);
   const [older, setOlder] = useState<OlderState>('idle');
   // Turning redaction on (or off) drops what was read under the old rule, older pages too.
   const [readUnder, setReadUnder] = useState(redact);
   if (readUnder !== redact) {
     setReadUnder(redact);
-    setEvents([]);
-    setCursor(undefined);
+    commitHistory({ events: [] });
     readGeneration.current++;
-    paging.current = false;
+    paging.current?.abort();
+    paging.current = null;
     setOlder('idle');
   }
-  const eventsRef = useRef(events);
-  eventsRef.current = events;
+  useEffect(() => () => {
+    paging.current?.abort();
+    paging.current = null;
+  }, []);
   const [missing, setMissing] = useState(false);
   const verify = useRef(false);
   const poll = usePoll(async (signal) => {
@@ -105,7 +116,7 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
     verify.current = false;
     const read = (before?: number) => api.getSessionEvents(provider, id, before, signal, fresh && before === undefined);
     const newest = await read();
-    return fillEventGap(newest, eventsRef.current.at(-1)?.offset, read);
+    return fillEventGap(newest, historyRef.current.events.at(-1)?.offset, read);
   }, interval, {
     key: `${key}|${redact}`,
     enabled: enabled && !(stopOnMissing && missing),
@@ -122,51 +133,43 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
     const page = poll.data;
     if (!page || newestApplied.current === page) return;
     newestApplied.current = page;
-    const prior = eventsRef.current;
-    const last = prior.at(-1);
-    // An empty newest scan can still have older pages. Do not discard a
-    // window obtained through that cursor on subsequent identical polls.
-    if (page.events.length === 0 && page.has_older && (last || cursorRef.current !== undefined)) return;
-    if (!last || !page.has_older || page.events[0]?.offset > last.offset) {
-      // The start was reached, or a gap still remains. Page from the oldest
-      // contiguous event so the user can always reach the intervening history.
-      setEvents(prev => structuralShare(prev, page.events));
-      setCursor(earlierCursor(page));
-    } else {
-      setEvents((prev) => mergeEvents(prev, page.events));
+    const prior = historyRef.current;
+    const next = applyNewestPage(prior, page);
+    commitHistory(next);
+    if (prior.events[0] && next.events[0] && next.events[0].offset < prior.events[0].offset) {
+      setEarlierRevision(n => n + 1);
     }
-  }, [poll.data]);
+  }, [poll.data, commitHistory]);
 
   const loadEarlier = useCallback(() => {
-    const before = cursorRef.current;
+    const before = historyRef.current.cursor;
     if (before === undefined || paging.current) return;
     const generation = readGeneration.current;
-    paging.current = true;
+    const ctl = new AbortController();
+    paging.current = ctl;
     setOlder('loading');
-    api.getSessionEvents(provider, id, before).then(
+    api.getSessionEvents(provider, id, before, AbortSignal.any([ctl.signal, AbortSignal.timeout(30_000)])).then(
       (page) => {
-        if (generation !== readGeneration.current) return;
-        paging.current = false;
-        if (cursorRef.current !== before) {
+        if (ctl.signal.aborted || generation !== readGeneration.current) return;
+        try {
+          const prior = historyRef.current;
+          const next = prependEarlierPage(prior, before, page);
+          if (next !== prior) {
+            commitHistory(next);
+            setEarlierRevision(n => n + 1);
+          }
           setOlder('idle');
-          return;
-        }
-        const next = earlierCursor(page);
-        if (next !== undefined && next >= before) {
+        } catch {
           setOlder('error');
-          return;
         }
-        setEvents((prev) => mergeEvents(page.events, prev));
-        setCursor(next);
-        setOlder('idle');
       },
       () => {
-        if (generation !== readGeneration.current) return;
-        paging.current = false;
-        setOlder('error');
+        if (!ctl.signal.aborted && generation === readGeneration.current) setOlder('error');
       },
-    );
-  }, [provider, id]);
+    ).finally(() => {
+      if (paging.current === ctl) paging.current = null;
+    });
+  }, [provider, id, commitHistory]);
 
   const partial = poll.data ? Boolean(poll.data.partial) : Boolean(cached?.partial);
   const activeRun = poll.data ? Boolean(poll.data.active_run) : Boolean(cached?.activeRun);
@@ -210,7 +213,7 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
       });
   }, [bodies, provider, id]);
   const readMore = useCallback((key: string) => {
-    const event = eventsRef.current.find(e => eventKey(e) === key);
+    const event = historyRef.current.events.find(e => eventKey(e) === key);
     if (event) expand(event);
   }, [expand]);
   const latest = useMemo(() => {
@@ -238,6 +241,8 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
       events: displayed,
       readMore,
       hasOlder,
+      nextBefore: cursor,
+      earlierRevision,
       older,
       loading: poll.loading,
       error: poll.error,
@@ -247,6 +252,6 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
       loadEarlier,
       refresh,
     }),
-    [displayed, readMore, hasOlder, older, poll.loading, poll.error, partial, activeRun, synced, loadEarlier, refresh],
+    [displayed, readMore, hasOlder, cursor, earlierRevision, older, poll.loading, poll.error, partial, activeRun, synced, loadEarlier, refresh],
   );
 }

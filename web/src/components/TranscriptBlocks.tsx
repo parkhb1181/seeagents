@@ -73,7 +73,7 @@ const CommandGroup = memo(function CommandGroup({ block }: { block: Extract<Bloc
   const [open, setOpen] = useState(false);
   const failed = block.items.some((i) => i.failed);
   return (
-    <div className="tx-cmds">
+    <div className="tx-cmds" data-block-key={block.key}>
       <button type="button" className="tx-cmds-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         {t('tx.ranCommands', { n: block.items.length })}
         {failed && <span className="st-failed"> ▲ {t('status.failed')}</span>} <span aria-hidden="true">{open ? '⌄' : '›'}</span>
@@ -111,7 +111,7 @@ const WebGroup = memo(function WebGroup({ block, active }: { block: Extract<Bloc
   const statusOf = (item: WebItem) => !active && item.status === 'running' ? 'done' : item.status;
   const status = block.items.some(item => statusOf(item) === 'running') ? 'running' :
     block.items.some(item => item.status === 'failed') ? 'failed' : 'done';
-  return <div className="tx-cmds tx-web">
+  return <div className="tx-cmds tx-web" data-block-key={block.key}>
     <button type="button" className="tx-cmds-toggle tx-web-toggle" aria-expanded={open} onClick={() => setOpen(v => !v)}>
       {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
       <Globe size={14} aria-hidden="true" />
@@ -166,7 +166,7 @@ function UserBubble({ text, at, actions, editOnly, rewind, chapter, messageKey }
   const [open, setOpen] = useState(false);
   const clipped = long && !open;
   return (
-    <div className="tx-msg tx-msg-user" tabIndex={-1} data-message-key={messageKey}>
+    <div className="tx-msg tx-msg-user" tabIndex={-1} data-message-key={messageKey} data-block-key={messageKey}>
       <MaskedContent><div className={clipped ? 'tx-user tx-user-clipped' : 'tx-user'}>
         <span className="sr-only">{t('ev.user')}: </span>
         <RichText text={text} />
@@ -252,7 +252,7 @@ export const BlockView = memo(function BlockView({ block, readMore, actions, rew
       return <UserBubble chapter={chapter} messageKey={block.key} text={block.text} at={block.at} actions={actions} editOnly={block.editOnly} rewind={rewind && (() => rewind({ offset: Number(block.key.split(':')[0]), text: block.text, at: block.at, editOnly: block.editOnly }))} />;
     case 'say':
       return (
-        <div className="tx-msg" tabIndex={-1} data-message-key={block.key}>
+        <div className="tx-msg" tabIndex={-1} data-message-key={block.key} data-block-key={block.key}>
           <MaskedContent><Markdown text={block.text} /></MaskedContent>
           {block.truncated && block.body_hash && readMore && <button type="button" className="link-btn small" onClick={() => readMore(block.key)}>{t('tx.readMore')}</button>}
           <LinkButtons text={block.text} />
@@ -265,21 +265,21 @@ export const BlockView = memo(function BlockView({ block, readMore, actions, rew
       );
     case 'error':
       return (
-        <p className="tx-error">
+        <p className="tx-error" data-block-key={block.key}>
           <span aria-hidden="true">▲ </span>
           <span className="sr-only">{t('ev.error')}: </span>
           <RichText text={block.text} />
         </p>
       );
     case 'tool':
-      return <p className="muted small tx-tool"><span className="sr-only">{t('ev.tool')}: </span><RichText text={block.text} /></p>;
+      return <p className="muted small tx-tool" data-block-key={block.key}><span className="sr-only">{t('ev.tool')}: </span><RichText text={block.text} /></p>;
     case 'commands':
       return <CommandGroup block={block} />;
     case 'web':
       return <WebGroup block={block} active={webActive} />;
     case 'files':
       return (
-        <div className="tx-files">
+        <div className="tx-files" data-block-key={block.key}>
           <span className="tx-files-head">{t('tx.filesChanged', { n: block.items.length })}</span>
           <ul>
             {block.items.map((f) => (
@@ -298,7 +298,7 @@ export const BlockView = memo(function BlockView({ block, readMore, actions, rew
       );
     case 'delegated':
       return (
-        <p className="tx-note">
+        <p className="tx-note" data-block-key={block.key}>
           <span aria-hidden="true">⑂ </span>
           {t('tx.delegated', { n: block.count })}
         </p>

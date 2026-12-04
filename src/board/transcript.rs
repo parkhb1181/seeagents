@@ -48,6 +48,10 @@ pub(super) fn read_large_metadata<T: serde::de::DeserializeOwned>(
 /// Widest window one page of events reads backwards. A page that finds no event
 /// in it still moves its cursor back (see [`read_events_page`]).
 pub const MAX_PAGE_WINDOW: u64 = 16 * 1024 * 1024;
+/// Budget the serialized events, not the input file or character count. A phone
+/// wraps the response in encrypted base64 JSON (relay WebSocket limit: 16 MiB).
+/// Leave ample room for that envelope, even for multi-byte/escaped text.
+const PAGE_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 /// One page of events, whether older ones exist, and the `before` cursor of the
 /// page above it.
@@ -670,6 +674,32 @@ fn read_reply(mut file: File, offset: u64, index: usize, hash: &str) -> Option<S
     Some(event.text)
 }
 
+/// Codex writes the same message in two record shapes. Keep the raw text for
+/// matching: two distinct secrets may redact to the same visible string.
+fn mirror_of(record: &Value) -> Option<(&'static str, String)> {
+    let payload = record.get("payload").filter(|p| p.is_object())?;
+    match record["type"].as_str()? {
+        "response_item" if matches!(payload["role"].as_str(), Some("user" | "assistant")) => {
+            Some((
+                "response_item",
+                payload.get("content").map(text_content).unwrap_or_default(),
+            ))
+        }
+        "event_msg"
+            if matches!(
+                payload["type"].as_str(),
+                Some("user_message" | "agent_message")
+            ) =>
+        {
+            Some((
+                "event_msg",
+                payload.get("message").map(display).unwrap_or_default(),
+            ))
+        }
+        _ => None,
+    }
+}
+
 fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> {
     let mut events: Vec<ChatEvent> = Vec::new();
     let mut turn_id = None;
@@ -843,25 +873,7 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
             }
             _ => {}
         }
-        let mirror = match (record_type, payload) {
-            ("response_item", Some(p))
-                if matches!(p["role"].as_str(), Some("user" | "assistant")) =>
-            {
-                Some((
-                    record_type,
-                    p.get("content").map(text_content).unwrap_or_default(),
-                ))
-            }
-            ("event_msg", Some(p))
-                if matches!(p["type"].as_str(), Some("user_message" | "agent_message")) =>
-            {
-                Some((
-                    record_type,
-                    p.get("message").map(display).unwrap_or_default(),
-                ))
-            }
-            _ => None,
-        };
+        let mirror = mirror_of(record);
         let duplicate = match (&previous_mirror, &mirror) {
             (Some((before, raw)), Some((after, next))) => before != after && raw == next,
             _ => false,
@@ -1331,6 +1343,69 @@ fn read_window<'a>(
     Ok((read_from + skip as u64, &buf[skip..]))
 }
 
+/// If a byte window starts on the second copy of a Codex mirrored message,
+/// parsing it without its predecessor assigns it a different offset. Find
+/// that predecessor, skipping metadata just as parse_events does. An alternating
+/// chain of identical mirrors is paired from its start, hence the parity check.
+/// Read backwards in bounded chunks (including a whole record when possible).
+fn mirror_at_window_start(
+    file: &mut File,
+    offset: u64,
+    items: &[(u64, Value)],
+) -> std::io::Result<Option<(u64, Value)>> {
+    if offset == 0 {
+        return Ok(None);
+    }
+    let mut first = None;
+    for item in items {
+        if let Some(mirror) = mirror_of(&item.1) {
+            first = Some(mirror);
+            break;
+        }
+        if !json_events(std::slice::from_ref(item)).is_empty() {
+            return Ok(None);
+        }
+    }
+    let Some((mut shape, text)) = first else {
+        return Ok(None);
+    };
+    let mut end = offset;
+    let mut window = HEAD_BYTES;
+    let mut buf = Vec::new();
+    let mut seed = None;
+    let mut odd = false;
+    while end > 0 {
+        let (start, slice) = read_window(file, 0, end, window, &mut buf)?;
+        if start == end {
+            if window < MAX_PAGE_WINDOW && end > window {
+                window = (window * 2).min(MAX_PAGE_WINDOW);
+                continue;
+            }
+            // A single oversized line is intentionally skipped by the reader.
+            end = end.saturating_sub(window);
+            window = HEAD_BYTES;
+            continue;
+        }
+        for item in records(complete_json_lines(slice), start).into_iter().rev() {
+            if let Some((previous_shape, previous_text)) = mirror_of(&item.1) {
+                if previous_shape == shape || previous_text != text {
+                    return Ok(if odd { seed } else { None });
+                }
+                if seed.is_none() {
+                    seed = Some(item);
+                }
+                odd = !odd;
+                shape = previous_shape;
+            } else if !json_events(std::slice::from_ref(&item)).is_empty() {
+                return Ok(if odd { seed } else { None });
+            }
+        }
+        end = start;
+        window = HEAD_BYTES;
+    }
+    Ok(if odd { seed } else { None })
+}
+
 /// Newest `limit` events of a transcript, reading backwards in growing windows
 /// (2 MiB .. 16 MiB) instead of loading the whole file. Returns the events and
 /// whether older ones exist.
@@ -1355,6 +1430,35 @@ pub fn read_events_before(
     read_events_page(path, jsonl, limit, before).map(|(events, older, _)| (events, older))
 }
 
+/// Select a suffix of whole records using both count and serialized byte budgets.
+fn page_start(events: &[ChatEvent], limit: usize) -> std::io::Result<(usize, usize)> {
+    // Select whole records backwards until this page reaches either budget.
+    // Even if one record alone exceeds a budget, return it whole so its
+    // byte-offset cursor can never lose the remaining events of that record.
+    let mut skip = events.len();
+    let mut bytes = 0usize;
+    while skip > 0 && limit > 0 {
+        let mut start = skip - 1;
+        while start > 0 && events[start - 1].offset == events[skip - 1].offset {
+            start -= 1;
+        }
+        let group_bytes = events[start..skip].iter().try_fold(0usize, |sum, event| {
+            serde_json::to_vec(event)
+                .map(|json| sum.saturating_add(json.len() + 1))
+                .map_err(std::io::Error::other)
+        })?;
+        if skip < events.len() && bytes.saturating_add(group_bytes) > PAGE_JSON_BYTES {
+            break;
+        }
+        skip = start;
+        bytes = bytes.saturating_add(group_bytes);
+        if events.len() - skip >= limit || bytes >= PAGE_JSON_BYTES {
+            break;
+        }
+    }
+    Ok((skip, bytes))
+}
+
 /// [`read_events_before`] plus the cursor for the page above, from the same read.
 /// It is the first event's record; on a page without events (its window held only
 /// records that show nothing), the first line boundary the window reached, so a
@@ -1374,17 +1478,21 @@ pub fn read_events_page(
     loop {
         let (offset, slice) = read_window(&mut file, 0, size, window, &mut buf)?;
         let mut events = if jsonl {
-            json_events(&records(complete_json_lines(slice), offset))
+            let mut items = records(complete_json_lines(slice), offset);
+            if let Some(previous) = mirror_at_window_start(&mut file, offset, &items)? {
+                items.insert(0, previous);
+            }
+            json_events(&items)
         } else {
             plain_events(slice, offset)
         };
-        if events.len() > limit || size <= window || window >= MAX_PAGE_WINDOW {
-            let mut skip = events.len().saturating_sub(limit);
-            // Do not cut inside the events of one record.
-            while skip > 0 && skip < events.len() && events[skip - 1].offset == events[skip].offset
-            {
-                skip -= 1;
-            }
+        let (skip, bytes) = page_start(&events, limit)?;
+        if skip > 0
+            || events.len() >= limit && limit > 0
+            || bytes >= PAGE_JSON_BYTES
+            || size <= window
+            || window >= MAX_PAGE_WINDOW
+        {
             let has_older = size > window || skip > 0;
             let events = events.split_off(skip);
             let cursor = has_older.then(|| match events.first() {
@@ -1480,6 +1588,128 @@ pub(crate) mod tests {
                 over: false
             })
         );
+    }
+
+    #[test]
+    fn pages_round_trip_long_multibyte_history_with_compaction_and_record_groups() {
+        let path = temp_transcript();
+        let mut rows = Vec::new();
+        let metadata = "x".repeat(150 * 1024);
+        for i in 0..1200 {
+            if i % 71 == 0 {
+                rows.push(json!({"type":"system","subtype":"compact_boundary"}));
+                rows.push(json!({"type":"compacted","payload":{"message":metadata}}));
+            }
+            rows.push(json!({"type":"assistant","message":{"content":[
+                {"type":"text","text":format!("가짜 기록 {i} 🌱")},
+                {"type":"text","text":format!("続き {i}")}
+            ]}}));
+        }
+        let mut data = jsonl(&rows);
+        assert!(data.len() > 2 * 1024 * 1024);
+        let expected = json_events(&records(&data, 0));
+        // An unfinished multi-byte record at EOF must not corrupt earlier cursors.
+        data.extend_from_slice(b"{\"type\":\"assistant\",\"message\":\"");
+        data.extend_from_slice(&"끝".as_bytes()[..2]);
+        std::fs::write(&path, &data).unwrap();
+        let mut cursor = None;
+        let mut collected = Vec::new();
+        let mut count = 0;
+        loop {
+            let (page, has_older, next) = read_events_page(&path, true, 399, cursor).unwrap();
+            assert_eq!(has_older, next.is_some());
+            if let Some(before) = cursor {
+                assert!(page.iter().all(|e| e.offset < before));
+                assert!(next.is_none_or(|n| n < before));
+            }
+            assert_eq!(page.len() % 2, 0, "one record must stay together");
+            collected.splice(0..0, page);
+            count += 1;
+            assert!(count < 12);
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(count > 5);
+        assert_eq!(collected, expected);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn response_byte_budget_keeps_large_multibyte_pages_relay_sized_and_lossless() {
+        // Test the post-redaction page selector with large bodies rather than
+        // spending most of this regression test running the redaction regexes.
+        let mut expected = Vec::new();
+        let text = "가짜 🌱 \n".repeat(3400);
+        let template =
+            json_events(&[(0, json!({"type":"assistant","message":{"content":"fake"}}))])
+                .pop()
+                .unwrap();
+        for i in 0..150 {
+            for (index, body) in [format!("{i}: {text}"), format!("end {i}")]
+                .into_iter()
+                .enumerate()
+            {
+                expected.push(ChatEvent {
+                    offset: i * 40000,
+                    index,
+                    text: body,
+                    ..template.clone()
+                });
+            }
+        }
+        assert!(serde_json::to_vec(&expected).unwrap().len() > PAGE_JSON_BYTES);
+        let mut all = Vec::new();
+        let mut end = expected.len();
+        let mut count = 0;
+        while end > 0 {
+            let (skip, _bytes) = page_start(&expected[..end], EVENT_LIMIT).unwrap();
+            let events = &expected[skip..end];
+            // Room for the surrounding JSON and its base64 encrypted wrapper.
+            assert!(serde_json::to_vec(events).unwrap().len() <= PAGE_JSON_BYTES + 2);
+            assert_eq!(events.len() % 2, 0);
+            assert!(skip < end);
+            if skip > 0 {
+                assert!(expected[skip - 1].offset < expected[skip].offset);
+            }
+            all.splice(0..0, events.iter().cloned());
+            end = skip;
+            count += 1;
+            assert!(count < 10);
+        }
+        assert!(count > 1);
+        assert_eq!(all, expected);
+    }
+
+    #[test]
+    fn mirrored_codex_records_at_window_start_keep_the_original_offset() {
+        let path = temp_transcript();
+        let first =
+            json!({"type":"event_msg","payload":{"type":"agent_message","message":"가짜 답"}});
+        let second = json!({"type":"response_item","payload":{"type":"message","role":"assistant","id":"fake",
+            "content":[{"type":"output_text","text":"가짜 답"}]}});
+        // Two identical real messages, each represented twice. Put the fourth
+        // record exactly on the 2 MiB backwards window seam, behind metadata.
+        let mut data = jsonl(&[first.clone(), second.clone(), first]);
+        data.extend(jsonl(&[
+            json!({"type":"event_msg","payload":{"type":"token_count"}}),
+        ]));
+        let last = jsonl(&[second]);
+        let padding = 2 * 1024 * 1024 - last.len();
+        data.extend(last);
+        data.extend(std::iter::repeat_n(b' ', padding - 1));
+        data.push(b'\n');
+        std::fs::write(&path, &data).unwrap();
+        let expected = json_events(&records(&data, 0));
+        assert_eq!(expected.len(), 2);
+        let (last, older, before) = read_events_page(&path, true, 1, None).unwrap();
+        assert!(older);
+        assert_eq!(last, expected[1..]);
+        let (earlier, older, next) = read_events_page(&path, true, 1, before).unwrap();
+        assert!(!older && next.is_none());
+        assert_eq!(earlier, expected[..1]);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

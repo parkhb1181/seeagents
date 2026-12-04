@@ -1253,6 +1253,11 @@
 .tx-earlier {
   align-self: center;
 }
+.tx-earlier[aria-busy="true"] {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+}
 .tx-user {
   position: relative;
   align-self: flex-end;

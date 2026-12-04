@@ -224,6 +224,15 @@ impl Thread {
         true
     }
 
+    /// Notifications can trail an interrupted/settled turn. Its final item can
+    /// still repair the last reply while idle, but never the next running turn.
+    fn accepts_live(&self, turn: &str, final_item: bool) -> bool {
+        if self.ended.iter().any(|id| id == turn) {
+            return final_item && !self.active() && self.ended.back().is_some_and(|id| id == turn);
+        }
+        self.turn.as_deref().is_none_or(|id| id == turn)
+    }
+
     /// The next queued message, its start counted at once: between leaving the
     /// queue and its `turn/start` the thread is never idle (nothing lets go of it).
     fn take_next(&mut self) -> Option<(String, Choice)> {
@@ -1257,7 +1266,15 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                 if let Some(ev) = live::codex_event(&method, &params)
                     && let Some(thread) = thread_of(&params)
                 {
-                    live::apply(CODEX, &thread, ev);
+                    let current = str_at(&params, "/turnId").is_none_or(|turn| {
+                        state()
+                            .threads
+                            .get(&thread)
+                            .is_none_or(|t| t.accepts_live(turn, method == "item/completed"))
+                    });
+                    if current {
+                        live::apply(CODEX, &thread, ev);
+                    }
                 }
             }
             Some(TurnEvent::Started { thread, turn }) => {
@@ -2520,6 +2537,24 @@ mod tests {
             "turn/completed follows with its error"
         );
         assert!(stopped_ends(&t, true));
+    }
+
+    #[test]
+    fn old_turn_notifications_do_not_touch_a_new_turn() {
+        let mut t = Thread::new();
+        t.running("old");
+        assert!(t.settle(Some("old")));
+        assert!(
+            t.accepts_live("old", true),
+            "idle final item may repair its record"
+        );
+        assert!(!t.accepts_live("old", false));
+        t.starting = 1;
+        assert!(!t.accepts_live("old", true));
+        t.running("new");
+        assert!(!t.accepts_live("old", true));
+        assert!(!t.accepts_live("old", false));
+        assert!(t.accepts_live("new", false));
     }
 
     #[test]

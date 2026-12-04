@@ -182,4 +182,62 @@ mod tests {
         stop("p_live_test");
         assert!(!watches().lock().unwrap().contains_key("p_live_test"));
     }
+
+    #[tokio::test]
+    async fn phone_watch_does_not_replay_an_old_reply_in_the_new_turn() {
+        use crate::sessions::owned::live::{self, Ev};
+        let (tx, mut rx) = broadcast::channel(8);
+        let p = ProviderKind::Antigravity;
+        let id = "phone-live-next-turn-fixture";
+        live::sent(p, id, "first");
+        live::apply(
+            p,
+            id,
+            Ev::Append {
+                seg: Some("old".into()),
+                text: "Previous answer".into(),
+            },
+        );
+        live::apply(p, id, Ev::End);
+        let first = watch(
+            tx,
+            "p_live_turn_test",
+            p,
+            "antigravity",
+            id,
+            "watch-turn".into(),
+        );
+        assert_eq!(first["snap"]["text"], "Previous answer");
+        rx.recv().await.unwrap();
+        live::sent(p, id, "second");
+        live::apply(
+            p,
+            id,
+            Ev::Append {
+                seg: Some("old".into()),
+                text: "Previous answer".into(),
+            },
+        );
+        let next = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.data["snap"]["user"]["text"], "second");
+        assert_eq!(next.data["snap"]["text"], "");
+        assert_eq!(next.data["snap"]["running"], true);
+        live::apply(
+            p,
+            id,
+            Ev::Append {
+                seg: Some("new".into()),
+                text: "New answer ".into(),
+            },
+        );
+        let next = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.data["snap"]["text"], "New answer ");
+        stop("p_live_turn_test");
+    }
 }

@@ -41,7 +41,7 @@ export const segmentKey = (s: LiveSnapshot) => `${s.generation ?? ''}:${s.segmen
 export type PendingState = 'sending' | 'sent' | 'failed';
 
 type EventCursor = Pick<ChatEvent, 'offset' | 'index'>;
-const sentFrom = new Lru<string, { at: number; cursor: EventCursor }>(64);
+const sentFrom = new Lru<string, { at: number; text: string; cursor: EventCursor }[]>(64);
 const newestPages = new Lru<string, { cursor: EventCursor; events: WeakRef<ChatEvent[]> }>(64);
 
 /** Remember only newest reads. An earlier-page read cannot acknowledge a send. */
@@ -54,16 +54,23 @@ export function observeNewestPage(key: string, events: ChatEvent[]) {
 /** Capture file positions once, before later pages or queued prompts move the tail. */
 export function replyBoundary(session: string, snap: LiveSnapshot) {
   const events = newestPages.get(session)?.events.deref() ?? [];
-  let user: ChatEvent | undefined;
-  for (let i = events.length - 1; i >= 0; i--) {
-    if (events[i].kind === 'user') { user = events[i]; break; }
-  }
   const last = events.at(-1);
   const key = (e: EventCursor) => `${e.offset}:${e.index}`;
-  const sent = sentFrom.get(session);
-  const cursor = sent && snap.user && Math.abs(snap.user.at - sent.at) < PENDING_TTL_MS ? sent.cursor : undefined;
-  const prompt = user && (!cursor || after(user, cursor)) && (!snap.user || sameMessage(user.text, snap.user.text))
-    ? key(user) : undefined;
+  // A newer queued send must not take over the cursor of the reply in flight.
+  const user = snap.user;
+  const sent = user && (sentFrom.get(session) ?? []).filter(p =>
+    sameMessage(user.text, p.text) && Math.abs(user.at - p.at) < PENDING_TTL_MS
+  ).sort((a, b) => Math.abs(user.at - a.at) - Math.abs(user.at - b.at))[0];
+  const cursor = sent ? sent.cursor : undefined;
+  let prompt: string | undefined;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    if (event.kind === 'user' && (!cursor || after(event, cursor)) &&
+        (!snap.user || sameMessage(event.text, snap.user.text))) {
+      prompt = key(event);
+      break;
+    }
+  }
   return { prompt, sentAfter: cursor && key(cursor), tail: !snap.done && last ? key(last) : undefined, exclusive: !snap.text };
 }
 
@@ -178,7 +185,7 @@ function maskedRest(parts: string[], typed: string, start: number, sharedBefore:
 /** Capture the newest event before sending, independently of older pages in the pane. */
 export function addPending(list: Pending[], p: Pending, _userTexts: string[]): Pending[] {
   const cursor = newestPages.get(p.key)?.cursor;
-  if (cursor) sentFrom.set(p.key, { at: p.at, cursor });
+  if (cursor) sentFrom.set(p.key, [...(sentFrom.get(p.key) ?? []).slice(-15), { at: p.at, text: p.text, cursor }]);
   return [...list, { ...p, cursor }];
 }
 

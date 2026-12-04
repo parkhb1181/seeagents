@@ -97,6 +97,16 @@ export interface HistoryWindow {
   cursor?: number;
 }
 
+/** agy can rewrite records before the newest page. If an overlapping provider
+ * step moved to another byte offset, the two sets of file cursors are from
+ * different layouts. Merging by byte key would duplicate or overwrite messages. */
+function movedAgyStep(prior: ChatEvent[], next: ChatEvent[]): boolean {
+  const offsets = new Map<number, number>();
+  for (const e of next) if (e.step_index !== undefined) offsets.set(e.step_index, e.offset);
+  return offsets.size > 0 && prior.some(e => e.step_index !== undefined &&
+    offsets.has(e.step_index) && offsets.get(e.step_index) !== e.offset);
+}
+
 /** A poll can extend either end of the window, or replace it if the file was
  * shortened or a gap couldn't be bridged. Never leave an unpageable hole. */
 export function applyNewestPage(prior: HistoryWindow, page: SessionEvents, replaceCached = false): HistoryWindow {
@@ -105,7 +115,7 @@ export function applyNewestPage(prior: HistoryWindow, page: SessionEvents, repla
   const end = page.events.at(-1);
   if (!end && page.has_older && (last || prior.cursor !== undefined)) return prior;
   // A phone's first verified page supersedes its possibly rewound disk cache.
-  if (replaceCached || !last || cursor === undefined || cursor > last.offset || (end && end.offset < last.offset)) {
+  if (replaceCached || !last || cursor === undefined || cursor > last.offset || (end && end.offset < last.offset) || movedAgyStep(prior.events, page.events)) {
     const events = structuralShare(prior.events, page.events);
     return events === prior.events && cursor === prior.cursor ? prior : { events, cursor };
   }
@@ -119,7 +129,7 @@ export function prependEarlierPage(prior: HistoryWindow, before: number, page: S
   if (prior.cursor !== before) return prior;
   const cursor = earlierCursor(page);
   if ((page.has_older && cursor === undefined) || (cursor !== undefined && cursor >= before) ||
-      page.events.some(e => e.offset >= before)) throw new Error('Invalid earlier page cursor');
+      page.events.some(e => e.offset >= before) || movedAgyStep(prior.events, page.events)) throw new Error('Invalid earlier page cursor');
   return { events: mergeEvents(page.events, prior.events), cursor };
 }
 
@@ -142,7 +152,8 @@ export async function fillEventGap(
       break;
     }
     const cursor = earlierCursor(older);
-    if ((cursor !== undefined && cursor >= before) || (older.events.at(-1)?.offset ?? -1) >= before) break;
+    if ((cursor !== undefined && cursor >= before) || (older.events.at(-1)?.offset ?? -1) >= before ||
+        pages.some(events => movedAgyStep(events, older.events))) break;
     pages.push(older.events);
     page = older;
     before = cursor;
@@ -203,7 +214,8 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
 
   for (const e of events) {
     const key = eventKey(e);
-    if (e.step_index !== undefined) {
+    if (e.step_index !== undefined && e.kind !== 'result') {
+      // A GENERIC result can belong to one call in a still-running batch.
       // Agy can omit result ids. Once the next planner step is recorded,
       // the earlier step's tool batch has returned to the planner.
       for (const [item, step] of pendingWeb) {

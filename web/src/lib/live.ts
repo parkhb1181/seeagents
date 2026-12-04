@@ -40,15 +40,18 @@ export const segmentKey = (s: LiveSnapshot) => `${s.generation ?? ''}:${s.segmen
 
 export type PendingState = 'sending' | 'sent' | 'failed';
 
-type EventCursor = Pick<ChatEvent, 'offset' | 'index'>;
+type EventCursor = Pick<ChatEvent, 'offset' | 'index' | 'step_index'>;
+
+function eventCursor(event: ChatEvent): EventCursor {
+  return { offset: event.offset, index: event.index, ...(event.step_index === undefined ? {} : { step_index: event.step_index }) };
+}
 const sentFrom = new Lru<string, { at: number; text: string; cursor: EventCursor }[]>(64);
-const newestPages = new Lru<string, { cursor: EventCursor; events: WeakRef<ChatEvent[]> }>(64);
+const newestPages = new Lru<string, { cursor?: EventCursor; hasOlder: boolean; events: WeakRef<ChatEvent[]> }>(64);
 
 /** Remember only newest reads. An earlier-page read cannot acknowledge a send. */
-export function observeNewestPage(key: string, events: ChatEvent[]) {
+export function observeNewestPage(key: string, events: ChatEvent[], hasOlder = false) {
   const last = events.at(-1);
-  const cursor = { offset: last?.offset ?? -1, index: last?.index ?? -1 };
-  newestPages.set(key, { cursor, events: new WeakRef(events) });
+  newestPages.set(key, { cursor: last && eventCursor(last), hasOlder, events: new WeakRef(events) });
 }
 
 /** Capture file positions once, before later pages or queued prompts move the tail. */
@@ -59,7 +62,7 @@ export function replyBoundary(session: string, snap: LiveSnapshot) {
   // A newer queued send must not take over the cursor of the reply in flight.
   const user = snap.user;
   const sent = user && (sentFrom.get(session) ?? []).filter(p =>
-    sameMessage(user.text, p.text) && Math.abs(user.at - p.at) < PENDING_TTL_MS
+    sameMessage(user.text, p.text) && Math.abs(user.at - p.at) < REPLY_CORRELATION_MS
   ).sort((a, b) => Math.abs(user.at - a.at) - Math.abs(user.at - b.at))[0];
   const cursor = sent ? sent.cursor : undefined;
   let prompt: string | undefined;
@@ -80,6 +83,12 @@ export function forgetNewestPages() {
 }
 
 function after(event: EventCursor, cursor: EventCursor): boolean {
+  // agy's JSONL can be rewritten as earlier steps grow. A shifted byte offset
+  // is not a new provider step (and cannot acknowledge a repeated prompt).
+  if (event.step_index !== undefined && cursor.step_index !== undefined) {
+    return event.step_index > cursor.step_index ||
+      (event.step_index === cursor.step_index && event.index > cursor.index);
+  }
   return event.offset > cursor.offset || (event.offset === cursor.offset && event.index > cursor.index);
 }
 
@@ -88,6 +97,8 @@ export interface Pending {
   /** Session key (`provider:id`) the message went to. */
   key: string;
   text: string;
+  /** Actual submitted text, including composer context and attachment notes. */
+  recordText?: string;
   at: number;
   state: PendingState;
   /** Last event observed before this send. */
@@ -95,8 +106,8 @@ export interface Pending {
   error?: string;
 }
 
-/** A sent message the transcript never shows (redacted, rewritten) stops waiting after this. */
-export const PENDING_TTL_MS = 2 * 60_000;
+/** Timestamp tolerance for associating a reply with its send, not an outbox expiry. */
+export const REPLY_CORRELATION_MS = 2 * 60_000;
 /** Compared from the start: transcripts clip long events, and context may be prepended. */
 const PREFIX = 160;
 
@@ -149,12 +160,12 @@ function maskedFrom(parts: string[], typed: string): boolean {
   return false;
 }
 
-function maskedRest(parts: string[], typed: string, start: number, sharedBefore: number): boolean {
+function maskedRest(parts: string[], typed: string, start: number, sharedBefore: number, exact = false, allowClipping = true): boolean {
   let at = start;
   let shared = sharedBefore;
   for (let i = 1; i < parts.length; i++) {
     const last = i === parts.length - 1;
-    const clipped = last && parts[i].endsWith('…');
+    const clipped = allowClipping && last && parts[i].endsWith('…');
     const part = clipped ? parts[i].slice(0, -1).trimEnd() : parts[i];
     if (!part) {
       // Two masked spots in a row: the next span covers both. At the end: the typed text ends masked.
@@ -168,7 +179,7 @@ function maskedRest(parts: string[], typed: string, start: number, sharedBefore:
       shared += literal(part);
       continue;
     }
-    if (!last) return false;
+    if (!last || exact) return false;
     // The typed text ends inside the last part: what follows it there is clipped
     // away or an attachment note the agent added (` [Image: …]`).
     for (let j = at + 1; j <= typed.length; j++) {
@@ -179,63 +190,163 @@ function maskedRest(parts: string[], typed: string, start: number, sharedBefore:
     }
     return false;
   }
-  return shared > 0;
+  return shared > 0 && (!exact || at === typed.length || allowClipping && parts.at(-1)?.endsWith('…') === true);
 }
 
-/** Capture the newest event before sending, independently of older pages in the pane. */
-export function addPending(list: Pending[], p: Pending, _userTexts: string[]): Pending[] {
-  const cursor = newestPages.get(p.key)?.cursor;
+/** Capture the newest event synchronously, before dispatching the send. */
+export function addPending(list: Pending[], p: Pending, displayed: ChatEvent[]): Pending[] {
+  const last = displayed.at(-1);
+  const newest = newestPages.get(p.key);
+  // An empty scan with older history is not an empty transcript. Keep the
+  // visible boundary, or use timestamps if no visible boundary is known.
+  let cursor = newest?.cursor;
+  if (cursor) {
+    // A delayed/304 observation must not move the boundary behind what the
+    // pane already displayed when the user pressed Send.
+    if (last && after(last, cursor)) cursor = eventCursor(last);
+  } else if (newest && !newest.hasOlder) {
+    // A genuinely empty newest page can also mean a shortened transcript.
+    // Do not acknowledge old displayed records with a reset byte cursor.
+    if (!last) cursor = { offset: -1, index: -1 };
+  } else if (last) {
+    cursor = eventCursor(last);
+  }
   if (cursor) sentFrom.set(p.key, [...(sentFrom.get(p.key) ?? []).slice(-15), { at: p.at, text: p.text, cursor }]);
   return [...list, { ...p, cursor }];
 }
 
-/**
- * Drop the messages of session `key` that the transcript now shows (more matches than
- * when sent) or that waited past the TTL. Failed ones stay until dismissed or retried.
- * Returns `list` itself when nothing changed.
- */
-export function reconcilePending(list: Pending[], key: string, _userTexts: string[], now: number): Pending[] {
-  if (!list.length) return list;
-  const page = newestPages.get(key)?.events.deref();
-  const consumed = new Set<ChatEvent>();
-  const reserved = new Set<ChatEvent>();
-  let changed = false;
-  const out: Pending[] = [];
-  for (const p of list) {
-    if (p.key !== key || p.state === 'failed') {
-      out.push(p);
-      continue;
+/** A loose substring/prefix match is fine for locating a live reply's turn,
+ * but not for permanently acknowledging a user send. Compare the full body,
+ * allowing only actual clipping/redaction and known composer context. */
+function pendingMatches(event: ChatEvent, p: Pending): boolean {
+  const have = normalize(event.text);
+  if (!have) return false;
+  const clipped = event.truncated && have.endsWith('…');
+  for (const text of [p.recordText ?? p.text, p.text]) {
+    const want = normalize(text);
+    if (!want) continue;
+    if (have === want || clipped && want.startsWith(have.slice(0, -1).trimEnd())) return true;
+    if (have.includes(MASK)) {
+      const parts = have.split(MASK);
+      if (want.startsWith(parts[0]) &&
+          maskedRest(parts, want, parts[0].length, literal(parts[0]), true, Boolean(event.truncated))) return true;
     }
-    if (p.state === 'sent' && now - p.at > PENDING_TTL_MS) {
-      changed = true;
+  }
+  return false;
+}
+
+/**
+ * Match one displayed user record to at most one local send, in send order.
+ * A fetched (but not committed) page, elapsed time, or a live turn boundary is
+ * never evidence that a prompt is visible. Reserve records for in-flight sends
+ * too, so a second identical send cannot consume the first one's record.
+ */
+function matchPending(list: Pending[], events: ChatEvent[], key?: string) {
+  const users = events.filter(e => e.kind === 'user' && e.text.trim());
+  const consumed = new Set<ChatEvent>();
+  const matched = new Map<number, string>();
+  let changed = false;
+  const remaining: Pending[] = [];
+  for (const p of list) {
+    if ((key !== undefined && p.key !== key) || p.state === 'failed') {
+      remaining.push(p);
       continue;
     }
     let cursor = p.cursor;
-    let acknowledged = false;
-    for (const event of page ?? []) {
-      if (event.kind !== 'user') continue;
-      // A new session can receive its first send before its first page arrives.
+    for (const event of users) {
+      // A newly created/forked session may receive a send before its first page.
       const newer = cursor ? after(event, cursor) : Date.parse(event.timestamp) >= p.at;
-      if (!newer || !sameMessage(event.text, p.text)) continue;
+      if (!newer || !pendingMatches(event, p)) continue;
       if (consumed.has(event)) {
-        cursor = { offset: event.offset, index: event.index };
+        // Persist this reservation even after the earlier send is removed,
+        // or a later poll could use the same event to acknowledge this send.
+        cursor = eventCursor(event);
         continue;
       }
-      // Keep an in-flight send until its outcome (and possible retry) is known.
-      if (reserved.has(event)) break;
-      if (p.state === 'sending') {
-        reserved.add(event);
-        break;
-      }
       consumed.add(event);
-      acknowledged = true;
+      matched.set(p.id, `${event.offset}:${event.index}`);
       break;
     }
-    if (!acknowledged) out.push(cursor === p.cursor ? p : { ...p, cursor });
-    changed ||= acknowledged || cursor !== p.cursor;
+    if (p.state === 'sent' && matched.has(p.id)) {
+      changed = true;
+      continue;
+    }
+    remaining.push(cursor === p.cursor ? p : { ...p, cursor });
+    changed ||= cursor !== p.cursor;
   }
-  return changed ? out : list;
+  return { matched, remaining: changed ? remaining : list };
 }
+
+/** Replace a pending bubble with its recorded bubble in the same render,
+ * even if the send's HTTP response has not arrived yet. */
+export function projectPending(list: Pending[], events: ChatEvent[]) {
+  const records = list.length ? matchPending(list, events).matched : new Map<number, string>();
+  const visible = records.size ? list.filter(p => !records.has(p.id)) : list;
+  return { visible, records };
+}
+
+/** Forget only accepted sends whose record is actually in the displayed history. */
+export function reconcilePending(list: Pending[], key: string, events: ChatEvent[]): Pending[] {
+  return list.length ? matchPending(list, events, key).remaining : list;
+}
+
+/**
+ * An in-memory session outbox, independent of a pane's React lifetime. A board
+ * refresh, closing/reopening a tab, or a branch delivery must not drop sends.
+ * Nothing is written to disk (prompts can contain unredacted secrets).
+ */
+export function createPendingOutbox() {
+  let list: Pending[] = [];
+  let seq = 0;
+  const retries = new Map<number, () => void>();
+  const subs = new Set<() => void>();
+  const commit = (next: Pending[]) => {
+    if (next === list) return;
+    list = next;
+    for (const fn of subs) fn();
+  };
+  const update = (id: number, fn: (p: Pending) => Pending) => {
+    if (list.some(p => p.id === id)) commit(list.map(p => p.id === id ? fn(p) : p));
+  };
+  return {
+    get: () => list,
+    subscribe(fn: () => void) {
+      subs.add(fn);
+      return () => { subs.delete(fn); };
+    },
+    add(key: string, text: string, recordText: string, displayed: ChatEvent[]) {
+      const id = ++seq;
+      commit(addPending(list, { id, key, text, recordText, at: Date.now(), state: 'sending' }, displayed));
+      return id;
+    },
+    sent(id: number, key: string) {
+      retries.delete(id);
+      update(id, p => ({ ...p, key, state: 'sent', error: undefined,
+        // A fork has its own transcript positions, not the source's cursor.
+        cursor: p.key === key ? p.cursor : undefined }));
+    },
+    failed(id: number, error: string, retry: () => void) {
+      if (!list.some(p => p.id === id)) return;
+      retries.set(id, retry);
+      update(id, p => ({ ...p, state: 'failed', error }));
+    },
+    retry(id: number, displayed: ChatEvent[]) {
+      const again = retries.get(id);
+      if (!again) return;
+      update(id, p => addPending([], { ...p, state: 'sending', at: Date.now(), error: undefined }, displayed)[0]);
+      again();
+    },
+    discard(id: number) {
+      retries.delete(id);
+      commit(list.filter(p => p.id !== id));
+    },
+    reconcile(key: string, events: ChatEvent[]) {
+      commit(reconcilePending(list, key, events));
+    },
+  };
+}
+
+export const pendingOutbox = createPendingOutbox();
 
 type ReplyBlock = { kind: string; key?: string; text?: string; message_id?: string; step_index?: number; turn_id?: string; truncated?: boolean };
 interface MatchOptions {

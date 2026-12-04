@@ -96,6 +96,7 @@ export function ModelCard({
   const tiers: FastTier[] = model?.fast.length ? model.fast : list.fast;
   const slider = effortSliderState(efforts, current.effort, list.default_effort);
   const selectedEffort = efforts[slider.index] ?? current.effort;
+  const showEffort = Boolean(selectedEffort) || efforts.length > 0;
   const selectEffort = (index: number) => {
     const next = efforts[index];
     if (next && next !== current.effort) onChange({ effort: next });
@@ -126,25 +127,25 @@ export function ModelCard({
         className="foot-pick"
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={`${modelName} · ${effortName(selectedEffort)}`}
+        title={showEffort ? `${modelName} · ${effortName(selectedEffort)}` : modelName}
         onClick={() => {
           setOpen((v) => !v);
           setView('main');
         }}
       >
-        <Zap size={12} className={tier ? 'fast-on' : 'fast-off'} aria-hidden="true" />
+        {tiers.length > 0 && <Zap size={12} className={tier ? 'fast-on' : 'fast-off'} aria-hidden="true" />}
         {tier && <span className="sr-only">{fastName(t, tier)}</span>}
-        <span className="model-label">{modelName}</span> <span className="model-effort-label">{effortName(selectedEffort)}</span>
+        <span className="model-label">{modelName}</span>
+        {showEffort && <span className="model-effort-label">{effortName(selectedEffort)}</span>}
       </button>
       {open && (
         <div ref={card} className="model-card" role="dialog" tabIndex={-1} aria-label={`${t('composer.model')} · ${t('composer.effort')}`}>
           {view === 'main' ? (
             <>
               <div className="mc-top">
-                <IconButton
+                {tiers.length > 0 && <IconButton
                   className={`mc-fast${tier ? ' on' : ''}`}
                   aria-pressed={Boolean(tier)}
-                  disabled={tiers.length === 0}
                   tooltip="tip"
                   label={fastName(t, tier)}
                   onClick={cycleFast}
@@ -157,9 +158,9 @@ export function ModelCard({
                       ))}
                     </span>
                   )}
-                </IconButton>
+                </IconButton>}
                 <div className="mc-center">
-                  <div className="mc-effort" title={effortName(selectedEffort)}>{effortName(selectedEffort)}</div>
+                  {showEffort && <div className="mc-effort">{effortName(selectedEffort)}</div>}
                   <button type="button" className="mc-model" onClick={() => setView('models')}>
                     {modelName} <ChevronRight size={13} aria-hidden="true" />
                   </button>

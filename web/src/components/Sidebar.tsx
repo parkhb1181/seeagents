@@ -14,6 +14,7 @@ import { archiveMany, finishedToArchive, selectSession } from '../lib/archive';
 import { SidebarNav, seedSearch, type LibraryView } from './LibraryNav';
 import { WorktreesDialog } from './Worktrees';
 import { Mark, Skeleton, StatusDot, Wordmark, ConfirmDialog, Dialog } from './ui';
+import { AgentsButton, type OpenAgent } from './AgentsButton';
 import { SidebarFoot } from './SidebarFoot';
 import type { SplitSide } from '../lib/layout';
 import { SessionRow, type RowActions } from './SessionRow';
@@ -50,6 +51,7 @@ export const Sidebar = memo(function Sidebar({
   libraryView,
   onNewSession,
   onPalette,
+  onAgent,
   onLibrary,
 }: {
   open: boolean;
@@ -75,6 +77,7 @@ export const Sidebar = memo(function Sidebar({
   libraryView: LibraryView | null;
   onNewSession: () => void;
   onPalette: () => void;
+  onAgent?: OpenAgent;
   onLibrary: (view: LibraryView) => void;
 }) {
   const { t } = useT();
@@ -211,6 +214,7 @@ export const Sidebar = memo(function Sidebar({
         onOpen(ref);
       },
       openNew: onOpenNew,
+      openAgent: onAgent,
       movePin,
       openWindow: onOpenWindow,
       dragStart: (session, e) => {
@@ -241,7 +245,7 @@ export const Sidebar = memo(function Sidebar({
           return next;
         }),
     }),
-    [update, updateRow, onOpen, onOpenNew, onOpenWindow, onDragStart, start, movePin, setMenuFor, select, archiveSelected, onPhone, stack],
+    [update, updateRow, onOpen, onAgent, onOpenNew, onOpenWindow, onDragStart, start, movePin, setMenuFor, select, archiveSelected, onPhone, stack],
   );
 
   const renderRow = (s: BoardSession, pinZone = false) => {
@@ -304,7 +308,8 @@ export const Sidebar = memo(function Sidebar({
         {!stack && toggle}
       </div>
       {(onPhone || stack) && <Button type="button" small disabled={!canCreate} onClick={onNewSession}>{t('library.newSession')}</Button>}
-      {!onPhone && !stack && <SidebarNav active={libraryView} onNew={onNewSession} onView={onLibrary} onPalette={onPalette} />}
+      {!onPhone && !stack && <SidebarNav active={libraryView} onNew={onNewSession} onView={onLibrary} onPalette={onPalette}
+        agents={onAgent && <AgentsButton sessions={sessions} onOpen={onAgent} />} />}
       <div className="search">
         <Search size={14} aria-hidden="true" />
         <input

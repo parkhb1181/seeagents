@@ -31,7 +31,7 @@ data for structure, copy and behaviour. Brand SVGs: `..\seeagents-brand\*.svg` n
 |---|---|---|---|
 | `--bg` (60%) | `#F3F4F1` | `#262624` | app background (including dark reading panes) |
 | `--surface` (60%) | `#FBFBF9` | `#30302E` | cards, raised controls, light panes |
-| `--surface-2` | `#F6F7F3` | `#3A3936` | code/feed blocks, dock |
+| `--surface-2` | `#F6F7F3` | `#3A3936` | code/feed blocks, subagent details |
 | `--chrome` (30%) | `#E8EDE4` | `#1F1E1D` | sidebar, settings menu, tray pick card |
 | `--chrome-ink` | `#1D3A32` | `#C2C0B6` | drop-target pill, quota bars on chrome |
 | `--border` | `#E2E5DE` | `#3E3E38` | 1px dividers |
@@ -71,11 +71,13 @@ the wordmark. Radius 8 (controls) / 12 (cards). Touch targets ≥ 32px desktop, 
      user bubble (right), assistant text (Markdown, GFM), collapsed "Ran N commands ›" groups (expand to list
      `$ cmd → result`), "N files changed" card (+/− counts), error lines, a one-line "⑂ delegated to N subagents"
      note where a Task/subagent was spawned, "Load earlier" at top (400 events per page, from the backend).
-   - **Subagent dock** (one line, pinned directly above the composer, only if the session has subagents):
-     `● N running · M done · <first running: type · desc · now doing>   Expand ˄`. Expanded: list (max 360px, scroll)
-     of rows: status, `type · desc`, elapsed, tool calls, token estimate, "now: …", "Details ›" expands its events
-     (read-only, from `/api/sessions/{p}/{id}/subagents/{aid}`). Nested subagents indented with `└`.
-   - **Composer**: `+` button, input "Enter to queue / type / for commands", footer: model · effort · account · 5h %.
+   - **Agents** in the sidebar shows a robot and a count of running sessions and subagents. Select a session
+     or an indented child from its popover to open a resizable right panel alongside the current pane. On narrow
+     screens the panel overlays the workspace. Sessions show their transcript. Children show the task, progress,
+     tool count, token estimate and read-only events from `/api/sessions/{p}/{id}/subagents/{aid}`.
+   - **Composer** uses the same input and control row for Claude, Antigravity and Codex. The footer contains
+     the model and effort, permission mode and one context ring. Hover or click the ring for context usage,
+     input and output tokens, and cache reads and writes.
      Sending uses the existing resume endpoint. **If the session is being written by an external process (terminal
      / desktop app), do not send** — show "Running in <terminal/app> — sending here would fork the conversation"
      + "Go to window" button.

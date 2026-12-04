@@ -14,7 +14,7 @@ struct SeeAgentsApp: App {
     }
 }
 
-private let appBackground = Color(red: 0.06, green: 0.075, blue: 0.067)
+private let appBackground = Color(red: 38.0 / 255.0, green: 38.0 / 255.0, blue: 36.0 / 255.0)
 /// Text on the lime accent: dark, for contrast.
 private let onAccent = Color(red: 0.07, green: 0.07, blue: 0.07)
 

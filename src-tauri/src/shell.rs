@@ -13,6 +13,7 @@ use std::{
 use tauri::{
     AppHandle, Manager, PhysicalPosition, PhysicalSize, Url, WebviewUrl, WebviewWindow,
     webview::{NewWindowResponse, WebviewWindowBuilder},
+    window::Color,
 };
 
 pub const MAIN: &str = "main";
@@ -130,6 +131,8 @@ fn guard_navigation<'a>(
 ) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
     let for_new_window = app.clone();
     builder
+        // Match the web app's initial dark palette before its theme preference loads.
+        .background_color(Color(0x26, 0x26, 0x24, 0xff))
         // Let the page see dropped files as HTML drop events (image attachments):
         // on Windows the native handler would swallow them. No Tauri drop events are used.
         .disable_drag_drop_handler()

@@ -3,37 +3,37 @@
 /* Dark is the initial palette. The app sets data-theme when it resolves the preference. */
 :root {
   color-scheme: dark;
-  --bg: #0f1311;
-  --surface: #161b18;
-  --surface-2: #1c221f;
-  --border: #29302c;
-  --border-strong: #3a433e;
-  --chrome: #151c18;
-  --chrome-2: #1b231f;
-  --chrome-3: #233029;
-  --chrome-line: #2e3d35;
-  --chrome-ink: #cfe3d6;
-  --text: #eef2ef;
-  --text-2: #a3ada7;
-  --text-reading: #d9dfdb;
+  --bg: #262624;
+  --surface: #30302e;
+  --surface-2: #3a3936;
+  --border: #3e3e38;
+  --border-strong: #4d4c46;
+  --chrome: #1f1e1d;
+  --chrome-2: #30302e;
+  --chrome-3: #3a3936;
+  --chrome-line: #4d4c46;
+  --chrome-ink: #c2c0b6;
+  --text: #f5f4ef;
+  --text-2: #c2c0b6;
+  --text-reading: #e8e6de;
   --accent: #adce7d;
   --accent-fg: #b7d693;
-  --on-accent: #111711;
+  --on-accent: #1f1e1d;
   --running: #92caa6;
   --needs: #edbb78;
   --failed: #ee9693;
-  --status-inactive-mark: #84918a;
+  --status-inactive-mark: #9c9a92;
   --done-new: #91b7e8;
   --bash: #c5ace7;
-  --bar: #94a199;
+  --bar: #9c9a92;
   --syntax-keyword: #c5ace7;
   --syntax-string: #a4ceae;
   --syntax-number: #e5ba86;
   --provider-claude: #e69b82;
   --provider-antigravity: #91b7e8;
-  --switch-track: #353e38;
-  --switch-knob: #aab5ad;
-  --switch-checked-track: #394832;
+  --switch-track: #3a3936;
+  --switch-knob: #c2c0b6;
+  --switch-checked-track: #3e3e38;
   --shadow-switch-knob: 0 0 3px rgb(173 206 125 / 22%);
   --shadow-popover: 0 8px 28px rgb(0 0 0 / 38%);
 
@@ -45,8 +45,8 @@
   --terminal-cursor: var(--text);
   --accent-tint: color-mix(in srgb, var(--accent) 12%, transparent);
   --bash-tint: color-mix(in srgb, var(--bash) 12%, transparent);
-  --diff-added-bg: color-mix(in srgb, var(--running) 23%, var(--surface));
-  --diff-deleted-bg: color-mix(in srgb, var(--failed) 17%, var(--surface));
+  --diff-added-bg: color-mix(in srgb, var(--running) 12%, var(--surface));
+  --diff-deleted-bg: color-mix(in srgb, var(--failed) 12%, var(--surface));
   --chrome-hover: color-mix(in srgb, var(--chrome-3) 60%, transparent);
   --dialog-scrim: rgb(0 0 0 / 45%);
   --image-control-bg: rgb(0 0 0 / 72%);
@@ -113,6 +113,7 @@
   --text-reading: var(--text);
   --accent: #739342;
   --accent-fg: #426321;
+  --on-accent: #111711;
   --running: #306447;
   --needs: #884a14;
   --failed: #a32e32;
@@ -130,6 +131,28 @@
   --switch-checked-track: #273324;
   --shadow-switch-knob: none;
   --shadow-popover: 0 8px 28px rgb(22 32 28 / 14%);
+  --diff-added-bg: color-mix(in srgb, var(--running) 23%, var(--surface));
+  --diff-deleted-bg: color-mix(in srgb, var(--failed) 17%, var(--surface));
+}
+
+/* Dark reading areas use the app background; raised controls retain --surface. */
+:root:not([data-theme='light']) :is(.panes, .pane, .phone-stack .phone-conversation-nav, .phone-stack .composer) {
+  background: var(--bg);
+}
+:root:not([data-theme='light']) .tx-user {
+  background: var(--surface);
+}
+:root:not([data-theme='light']) .tx-user-clipped::after {
+  background: linear-gradient(to bottom, transparent, var(--surface) 70%);
+}
+:root:not([data-theme='light']) .tab.active {
+  background: var(--bg);
+  border-bottom-color: var(--bg);
+}
+/* Placeholder text must stay legible even on the brighter raised surfaces. */
+:root:not([data-theme='light']) :is(input, textarea)::placeholder {
+  color: var(--text-2);
+  opacity: 1;
 }
 
 /* Sidebar controls inherit the chrome surfaces and borders. */

@@ -1,7 +1,7 @@
 import { PALETTE_KEY, type PaneCommand } from './CommandPalette';
 import { RewindDialog } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
-import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react';
 import { ApiError } from '../api';
 import { phoneMode } from '../lib/phone';
 import { drawerOpen, setDrawerOpen } from '../lib/terminals';
@@ -14,7 +14,7 @@ import type { BoardSession, QuotaWindow, PaneRef } from '../types';
 import { SubagentDock } from './Subagents';
 import { Transcript } from './Transcript';
 import { useSessionEvents } from './sessionEvents';
-import { addPending, reconcilePending, type Pending } from '../lib/live';
+import { pendingOutbox } from '../lib/live';
 import { useDocumentVisible, useFollowLive, useLiveSelect, useLiveStore } from '../lib/useLive';
 import { shallowEqualProps } from '../lib/share';
 import { Skeleton, StateCard } from './ui';
@@ -175,9 +175,8 @@ function PaneView({
   const chapters = meta[here]?.chapters;
   const saveChapter = useCallback((key: string, name: string | null) => update(here, { chapters: { [key]: name } }), [here, update]);
   useEffect(() => setRewindTarget(undefined), [here]);
-  const [pending, setPending] = useState<Pending[]>([]);
+  const pending = useSyncExternalStore(pendingOutbox.subscribe, pendingOutbox.get, pendingOutbox.get);
   const [sendRevision, setSendRevision] = useState(0);
-  const retries = useRef(new Map<number, () => void>());
   const pendingHere = useMemo(() => pending.filter((p) => p.key === here), [pending, here]);
   useLayoutEffect(() => {
     const locations = paneLocations.get(switchAt) ?? new Map();
@@ -215,47 +214,34 @@ function PaneView({
   const userTextsRef = useRef(userTexts);
   userTextsRef.current = userTexts;
   const getHistory = useCallback(() => userTextsRef.current, []);
-  useEffect(() => setPending((l) => reconcilePending(l, here, userTexts, Date.now())), [userTexts, here]);
-  const waiting = pendingHere.some((p) => p.state === 'sent');
-  useEffect(() => {
-    if (!waiting) return;
-    const timer = setInterval(() => setPending((l) => reconcilePending(l, here, userTextsRef.current, Date.now())), 10_000);
-    return () => clearInterval(timer);
-  }, [waiting, here]);
-  const seq = useRef(0);
-  const discard = useCallback((id: number) => {
-    retries.current.delete(id);
-    setPending((l) => l.filter((p) => p.id !== id));
-  }, []);
+  const eventsRef = useRef(state.events);
+  eventsRef.current = state.events;
+  // The API can have a fresh page while gap filling or React is still showing
+  // the old one. Only acknowledge sends against committed, visible history.
+  useLayoutEffect(() => {
+    if (state.synced) pendingOutbox.reconcile(here, state.events);
+  }, [here, pendingHere, state.events, state.synced]);
+  const discard = pendingOutbox.discard;
   const outbox = useMemo<Outbox>(
     () => ({
       discard,
-      add: (text) => {
-        const id = ++seq.current;
+      add: (text, recordText) => {
         setChangesOnly(false);
         setSendRevision(n => n + 1);
-        setPending((l) => addPending(l, { id, key: here, text, at: Date.now(), state: 'sending' }, userTextsRef.current));
-        return id;
+        return pendingOutbox.add(here, text, recordText, eventsRef.current);
       },
       sent: (id, key) => {
-        retries.current.delete(id);
-        setPending((l) => l.map((p) => (p.id === id ? { ...p, key, state: 'sent', error: undefined } : p)));
+        pendingOutbox.sent(id, key);
         state.refresh();
       },
-      failed: (id, msg, retry) => {
-        retries.current.set(id, retry);
-        setPending((l) => l.map((p) => (p.id === id ? { ...p, state: 'failed', error: msg } : p)));
-      },
+      failed: pendingOutbox.failed,
     }),
     [here, state.refresh, discard],
   );
   const retry = useCallback((id: number) => {
-    const again = retries.current.get(id);
-    if (!again) return;
     setChangesOnly(false);
     setSendRevision(n => n + 1);
-    setPending((l) => l.map((p) => (p.id === id ? { ...p, state: 'sending', at: Date.now(), error: undefined } : p)));
-    again();
+    pendingOutbox.retry(id, eventsRef.current);
   }, []);
   const n = index + 1;
   const title = session ? `${session.title || t('sidebar.untitled')} · ${folderOf(session)}` : paneRef.id;
@@ -323,7 +309,8 @@ function PaneView({
           )}
         </>
       ) : archive && (recovering || !(state.error instanceof ApiError && state.error.status === 404)) ? (
-        <Transcript state={state} feed={feed} reconnect={reconnect} live={false} changesOnly={changesOnly} chapters={chapters} onChapter={saveChapter} />
+        <Transcript state={state} feed={feed} reconnect={reconnect} live={liveRunning} changesOnly={changesOnly}
+          pending={pendingHere} sendRevision={sendRevision} onRetry={retry} onDiscard={discard} chapters={chapters} onChapter={saveChapter} />
       ) : (
         <div className="pane-missing">
           {boardReady || (archive && state.error instanceof ApiError && state.error.status === 404) ? (

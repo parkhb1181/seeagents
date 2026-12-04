@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { addPending, observeNewestPage, caughtUp, cutAt, PENDING_TTL_MS, reconcilePending, revealStep, sameMessage, sinceIndex, splitStable, extendStable, sseFrames, type Pending } from './live';
+import { describe, expect, it, vi } from 'vitest';
+import { addPending, observeNewestPage, caughtUp, cutAt, REPLY_CORRELATION_MS, reconcilePending, revealStep, sameMessage, sinceIndex, splitStable, extendStable, sseFrames, type Pending } from './live';
 
 const K = 'claude:s1';
 const base = { key: K, at: 1000, state: 'sent' as const };
@@ -41,29 +41,124 @@ describe('pending messages', () => {
     ({ kind: 'user', offset, index, text, file: '', failed: false, timestamp: '' });
 
   it('ignores prepended copies and acknowledges one send per new event', () => {
-    observeNewestPage(K, [event(10, 'go')]);
-    let list = addPending([], { ...base, id: 1, text: 'go' }, ['go']);
-    list = addPending(list, { ...base, id: 2, text: 'go' }, ['go']);
-    expect(reconcilePending(list, K, ['go', 'go'], 2000)).toBe(list);
-    observeNewestPage(K, [event(10, 'go'), event(10, 'go', 1)]);
-    list = reconcilePending(list, K, ['go', 'go', 'go'], 2000);
+    const old = [event(10, 'go')];
+    observeNewestPage(K, old);
+    let list = addPending([], { ...base, id: 1, text: 'go' }, old);
+    list = addPending(list, { ...base, id: 2, text: 'go' }, old);
+    expect(reconcilePending(list, K, [event(5, 'go'), ...old])).toBe(list);
+    const first = [...old, event(10, 'go', 1)];
+    observeNewestPage(K, first);
+    list = reconcilePending(list, K, first);
     expect(list.map(p => p.id)).toEqual([2]);
-    expect(reconcilePending(list, K, [], 2000)).toBe(list);
-    observeNewestPage(K, [event(11, 'go')]);
-    expect(reconcilePending(list, K, [], 2000)).toEqual([]);
+    expect(reconcilePending(list, K, first)).toBe(list);
+    expect(reconcilePending(list, K, [...first, event(11, 'go')])).toEqual([]);
   });
 
-  it('leave other sessions and failed sends alone, and expire stale ones', () => {
-    observeNewestPage(K, [event(2, 'a'), event(3, 'b'), event(4, 'c')]);
+  it('does not acknowledge a fetched page before the pane actually displays it', () => {
+    const key = 'antigravity:fetch-before-commit';
+    const previous = [event(10, 'old')];
+    observeNewestPage(key, previous);
+    const list = addPending([], { ...base, key, id: 1, text: '전부 맞음 승인' }, previous);
+    const recorded = [...previous, event(11, '전부 맞음 승인')];
+    // getSessionEvents updates its observation before fillEventGap and React commit.
+    observeNewestPage(key, recorded);
+    expect(reconcilePending(list, key, previous)).toBe(list);
+    expect(reconcilePending(list, key, recorded)).toEqual([]);
+  });
+
+  it('keeps a confirmed delivery indefinitely when the provider is late, even across more turns', () => {
+    const key = 'antigravity:late-input';
+    const previous = [event(10, 'old')];
+    observeNewestPage(key, previous);
+    const list = addPending([], { ...base, key, id: 1, text: '전부 맞음 승인' }, previous);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(base.at + REPLY_CORRELATION_MS + 1);
+    try {
+      expect(reconcilePending(list, key, previous)).toBe(list);
+      const tool = { ...event(11, 'tool result'), kind: 'tool' };
+      now.mockReturnValue(base.at + 2 * REPLY_CORRELATION_MS);
+      expect(reconcilePending(list, key, [...previous, tool])).toBe(list);
+      expect(reconcilePending(list, key, [...previous, tool, event(12, '전부 맞음 승인')])).toEqual([]);
+    } finally { now.mockRestore(); }
+  });
+
+  it('does not confuse a different prompt containing the same short text or sharing a long prefix', () => {
+    const key = 'antigravity:similar-input';
+    const previous = [event(10, 'old')];
+    observeNewestPage(key, previous);
+    const long = 'common prefix '.repeat(20);
+    const list = [
+      ...addPending([], { ...base, key, id: 1, text: '승인' }, previous),
+      ...addPending([], { ...base, key, id: 2, text: long + 'first' }, previous),
+    ];
+    const other = [...previous, event(11, '승인하지 마세요'), event(12, long + 'second')];
+    observeNewestPage(key, other);
+    expect(reconcilePending(list, key, other)).toBe(list);
+    expect(reconcilePending(list, key, [...other, event(13, '승인'), event(14, long + 'first')])).toEqual([]);
+  });
+
+  it('does not confuse a prior agy step whose byte offset moved with a new prompt', () => {
+    const key = 'antigravity:step-index';
+    const previous = [{ ...event(10, 'go'), step_index: 5 }];
+    observeNewestPage(key, previous);
+    const list = addPending([], { ...base, key, id: 1, text: 'go' }, previous);
+    const rewritten = [{ ...event(20, 'go'), step_index: 5 }];
+    observeNewestPage(key, rewritten);
+    expect(reconcilePending(list, key, rewritten)).toBe(list);
+    expect(reconcilePending(list, key, [...rewritten, { ...event(21, 'go'), step_index: 6 }])).toEqual([]);
+  });
+
+  it('does not acknowledge an old repeated prompt after a newest scan contains only hidden records', () => {
+    const key = 'antigravity:empty-newest';
+    const displayed = [event(10, 'go')];
+    observeNewestPage(key, displayed);
+    // applyNewestPage deliberately retains the current window for an empty scan.
+    observeNewestPage(key, [], true);
+    const list = addPending([], { ...base, key, id: 1, text: 'go' }, displayed);
+    expect(reconcilePending(list, key, displayed)).toBe(list);
+    expect(reconcilePending(list, key, [...displayed, event(11, 'go')])).toEqual([]);
+  });
+
+  it('does not move the send cursor backwards on a stale newest observation', () => {
+    const key = 'antigravity:stale-page';
+    const displayed = [event(10, 'go'), event(20, 'go')];
+    // A cached/304 response can be behind an already loaded window.
+    observeNewestPage(key, displayed.slice(0, 1));
+    const list = addPending([], { ...base, key, id: 1, text: 'go' }, displayed);
+    expect(reconcilePending(list, key, displayed)).toBe(list);
+    expect(reconcilePending(list, key, [...displayed, event(21, 'go')])).toEqual([]);
+  });
+
+  it('acknowledges the submitted context, a redacted body and a truly clipped body', () => {
+    const key = 'codex:context-input';
+    const previous = [event(1, 'old')];
+    observeNewestPage(key, previous);
+    const context = '<bash-stdout>test result</bash-stdout>\n\nfix it';
+    const secret = 'use token: abc123 now';
+    const long = 'long body '.repeat(100);
+    const list = [
+      ...addPending([], { ...base, key, id: 1, text: 'fix it', recordText: context }, previous),
+      ...addPending([], { ...base, key, id: 2, text: secret }, previous),
+      ...addPending([], { ...base, key, id: 3, text: long }, previous),
+    ];
+    const partial = [...previous, event(2, context), event(3, 'use token: [REDACTED] now'), event(4, long.slice(0, 190) + '…')];
+    const unconfirmed = reconcilePending(list, key, partial);
+    expect(unconfirmed.map(p => p.id)).toEqual([3]);
+    expect(reconcilePending(unconfirmed, key, [...partial.slice(0, -1), { ...partial.at(-1)!, truncated: true }])).toEqual([]);
+  });
+
+  it('leaves other sessions, failed and still-sending messages alone, without expiring sent ones', () => {
+    const events = [event(2, 'a'), event(3, 'b'), event(4, 'c')];
+    observeNewestPage(K, events);
     const list: Pending[] = [
       { ...base, id: 1, text: 'a', cursor: { offset: 1, index: 0 } },
       { ...base, id: 2, key: 'codex:t', text: 'a', cursor: { offset: 1, index: 0 } },
       { ...base, id: 3, text: 'b', cursor: { offset: 1, index: 0 }, state: 'failed' },
       { ...base, id: 4, text: 'c', cursor: { offset: 1, index: 0 }, state: 'sending' },
     ];
-    expect(reconcilePending(list, K, ['a', 'b'], 2000).map((p) => p.id)).toEqual([2, 3, 4]);
-    expect(reconcilePending(list, K, [], 1000 + PENDING_TTL_MS + 1).map((p) => p.id)).toEqual([2, 3, 4]);
+    expect(reconcilePending(list, K, events).map((p) => p.id)).toEqual([2, 3, 4]);
+    expect(reconcilePending(list, K, [])).toBe(list);
   });
+
 });
 
 describe('live reply', () => {
@@ -198,4 +293,36 @@ it('uses body evidence when an ACP message and a transcript step have different 
   const blocks = [{ kind: 'say', text: 'Full answer on disk', step_index: 14 }];
   expect(caughtUp('Full answer', blocks, false, { message_id: 'provider-message' })).toBe(true);
   expect(caughtUp('Full answer', blocks, false, { message_id: 'step:13' })).toBe(false);
+});
+
+it('keeps the session outbox across pane unsubscription, board disappearance and a delivery to a new branch', async () => {
+  const { createPendingOutbox } = await import('./live');
+  const outbox = createPendingOutbox();
+  const source = 'antigravity:source';
+  const target = 'antigravity:branch';
+  const previous = [{ kind: 'user', offset: 200, index: 0, text: 'old', file: '', failed: false, timestamp: '' }];
+  observeNewestPage(source, previous);
+  const unsubscribe = outbox.subscribe(() => {});
+  const id = outbox.add(source, 'new prompt', 'new prompt', previous);
+  unsubscribe();
+  outbox.sent(id, target);
+  const reopened = outbox.get().filter(p => p.key === target);
+  expect(reopened).toHaveLength(1);
+  expect(reopened[0]).toMatchObject({ id, key: target, text: 'new prompt', state: 'sent' });
+  expect(reopened[0].cursor).toBeUndefined(); // Source file offsets cannot acknowledge a branch.
+  outbox.reconcile(target, []);
+  expect(outbox.get()).toEqual(reopened);
+  outbox.reconcile(target, [{ ...previous[0], offset: 1, text: 'new prompt', timestamp: new Date(reopened[0].at + 1).toISOString() }]);
+  expect(outbox.get()).toEqual([]);
+});
+
+it('retains the record key for the send-scroll target when the file is ahead of the first render', async () => {
+  const { projectPending } = await import('./live');
+  const key = 'antigravity:fast-record';
+  const previous = [{ kind: 'user', offset: 10, index: 0, text: 'old', file: '', failed: false, timestamp: '' }];
+  observeNewestPage(key, previous);
+  const pending = addPending([], { ...base, key, id: 12, text: 'new', state: 'sending' }, previous);
+  const projection = projectPending(pending, [...previous, { ...previous[0], offset: 20, text: 'new' }]);
+  expect(projection.visible).toEqual([]);
+  expect(projection.records.get(12)).toBe('20:0');
 });

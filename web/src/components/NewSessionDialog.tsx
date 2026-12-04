@@ -3,8 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { WorktreeSetup } from './Worktrees';
 import type { WorktreeCreated, WorktreeListing } from '../types';
-import { PermissionPicker, usePermissionModes } from './PermissionModes';
-import { withPick, type PermPicks } from '../lib/perm';
+import { PermissionLoad, PermissionPicker, useDraftPermissions } from './PermissionModes';
 import { phoneMode } from '../lib/phone';
 import { useT, type TKey } from '../i18n';
 import type { BoardProvider, PaneRef } from '../types';
@@ -56,9 +55,7 @@ export function NewSessionDialog({
     api.getWorktrees(cwd).then(r => { if (live) setRepo(r); }, e => { if (live) setBaseError(errText(e)); });
     return () => { live = false; };
   }, [cwd, useWorktree, created]);
-  // Nothing picked: the agent runs as it does today (Claude asks here, Codex on-request).
-  const permCatalog = usePermissionModes();
-  const [perm, setPerm] = useState<PermPicks>({});
+  const permission = useDraftPermissions(provider);
   // A ready account profile (the best one by default); empty = the CLI's default login.
   const [pickedAccount, setAccount] = useState<string | null>(null);
   const readyList = useReadyAccounts(provider);
@@ -68,7 +65,7 @@ export function NewSessionDialog({
   const suggested = useMemo(() => slugBranch(prompt), [prompt]);
   const startLock = useRef(false);
   const start = async () => {
-    if (startLock.current || busy || readyList === undefined || !prompt.trim() || (phoneMode() && !folders.includes(cwd)) || setupRunning || (useWorktree && !created && !repo)) return;
+    if (startLock.current || busy || !permission.ready || readyList === undefined || !prompt.trim() || (phoneMode() && !folders.includes(cwd)) || setupRunning || (useWorktree && !created && !repo)) return;
     startLock.current = true;
     setBusy(true);
     setError(null);
@@ -87,7 +84,7 @@ export function NewSessionDialog({
         provider, cwd: target || null, prompt,
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
-        ...(Object.keys(perm).length > 0 ? { permission: perm } : {}),
+        permission: permission.picks,
         ...(account ? { account } : {}),
       });
       if (r.session_id && onOpen) {
@@ -110,7 +107,7 @@ export function NewSessionDialog({
         </>
       ) : (
         <div className="form-stack">
-          <ProviderField options={['claude', 'codex', 'antigravity'] as const} value={provider} onChange={(p) => { setProvider(p); setAccount(null); setModel(''); setEffort(''); setPerm({}); }} />
+          <ProviderField options={['claude', 'codex', 'antigravity'] as const} value={provider} onChange={(p) => { if (busy || p === provider) return; setProvider(p); setAccount(null); setModel(''); setEffort(''); permission.reset(p); }} />
           {readyList === undefined && <p className="muted small">{t('common.loading')}</p>}
           {!phoneMode() && provider === 'claude' && readyList?.length === 0 && <p className="muted small">{t('profile.newSessionHint')}</p>}
           {!phoneMode() && <AccountField ready={readyAccounts} value={account} onChange={setAccount} />}
@@ -130,19 +127,20 @@ export function NewSessionDialog({
             />
           </label>
           <ModelFields models={models} provider={provider} model={model} effort={effort} onChange={(n) => { if (n.model !== undefined) setModel(n.model); if (n.effort !== undefined) setEffort(n.effort); }} />
-          {permCatalog && permCatalog[provider].length > 0 && (
-            <div className="field">
-              <span>{t('perm.title')}</span>
+          <div className="field">
+            <span>{t('perm.title')}</span>
+            {permission.axes ? (
               <div className="perm-bar perm-bar-form">
                 <PermissionPicker
                   provider={provider}
-                  axes={permCatalog[provider]}
-                  picks={perm}
-                  onPick={(axis, option) => setPerm((p) => withPick(p, axis, option))}
+                  axes={permission.axes}
+                  picks={permission.picks}
+                  disabled={busy}
+                  onPick={permission.pick}
                 />
               </div>
-            </div>
-          )}
+            ) : <PermissionLoad failed={permission.failed} retry={permission.retry} />}
+          </div>
           {!phoneMode() && !created && <label className="check-row">
             <input type="checkbox" checked={useWorktree} onChange={(e) => setUseWorktree(e.target.checked)} />
             <span>
@@ -169,7 +167,7 @@ export function NewSessionDialog({
           {created && <WorktreeSetup cwd={created.path} created={created} onRunning={setSetupRunning} />}
           {error && <InlineError>{t('common.failed', { msg: WT_ERR[error] ? t(WT_ERR[error]) : error })}</InlineError>}
           <div className="btn-row">
-            <Button type="button" variant="primary" disabled={busy || readyList === undefined || (phoneMode() && !folders.includes(cwd)) || setupRunning || !prompt.trim() || (useWorktree && !created && !repo)} onClick={start}>
+            <Button type="button" variant="primary" disabled={busy || !permission.ready || readyList === undefined || (phoneMode() && !folders.includes(cwd)) || setupRunning || !prompt.trim() || (useWorktree && !created && !repo)} onClick={start}>
               {t(useWorktree && !created && repo?.setup.sources.length ? 'worktrees.create' : 'library.start')}
             </Button>
             <Button type="button" onClick={onClose}>

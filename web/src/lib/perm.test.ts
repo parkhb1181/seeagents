@@ -1,9 +1,10 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { translate, type TKey } from '../i18n';
-import { PermissionPicker } from '../components/PermissionModes';
-import { currentOption, optionLabel, optionTitle, withPick, type PermAxis } from './perm';
+import { PermissionMenu, PermissionPicker } from '../components/PermissionModes';
+import { api } from '../api';
+import { currentOption, newSessionPicks, optionLabel, optionTitle, readPermissionPreference, rememberPermissionPick, withPick, type PermAxis } from './perm';
 
 const opt = (id: string, level: 'safe' | 'caution' | 'danger') => ({ id, label: `L-${id}`, description: `D-${id}`, level });
 const claude: PermAxis[] = [
@@ -67,5 +68,66 @@ describe('PermissionPicker', () => {
     expect(html.match(/checked=""/g)).toHaveLength(1);
     expect(html).toContain('perm-config');
     expect(render(claude, {})).not.toContain('perm-axis-name');
+  });
+});
+
+describe('new session permission draft', () => {
+  const agy: PermAxis[] = [
+    { id: 'mode', label: 'Mode', default: 'default', options: [opt('default', 'safe'), opt('plan', 'safe'), opt('accept-edits', 'caution')] },
+  ];
+  it('does not override untouched CLI defaults, but preserves explicitly chosen defaults', () => {
+    expect(newSessionPicks(claude, {})).toEqual({});
+    expect(newSessionPicks(claude, { mode: 'manual' })).toEqual({ mode: 'manual' });
+    expect(newSessionPicks(agy, { mode: 'default' })).toEqual({ mode: 'default' });
+    expect(newSessionPicks(codex, { approval: 'on-request' })).toEqual({ approval: 'on-request' });
+    expect(newSessionPicks(codex, { approval: 'auto-review', sandbox: 'workspace-write', mode: 'plan' }))
+      .toEqual({ approval: 'auto-review', sandbox: 'workspace-write' });
+    expect(newSessionPicks(codex, { approval: 'removed', sandbox: 'removed' })).toEqual({});
+  });
+
+  it('remembers choices separately by provider and axis, including after a provider switch', () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    });
+    try {
+      rememberPermissionPick('claude', 'mode', 'plan');
+      rememberPermissionPick('codex', 'approval', 'untrusted');
+      rememberPermissionPick('codex', 'sandbox', 'read-only');
+      rememberPermissionPick('antigravity', 'mode', 'accept-edits');
+      expect(readPermissionPreference('claude')).toEqual({ mode: 'plan' });
+      expect(readPermissionPreference('codex')).toEqual({ approval: 'untrusted', sandbox: 'read-only' });
+      expect(readPermissionPreference('antigravity')).toEqual({ mode: 'accept-edits' });
+      rememberPermissionPick('claude', 'mode', 'manual');
+      expect(readPermissionPreference('claude')).toEqual({ mode: 'manual' });
+      expect(readPermissionPreference('codex')).toEqual({ approval: 'untrusted', sandbox: 'read-only' });
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('sends the draft picks with the creation request and no existing session id', async () => {
+    const fetcher = vi.fn(async () => new Response(JSON.stringify({ ok: true, session_id: 'new-id' })));
+    vi.stubGlobal('fetch', fetcher);
+    try {
+      for (const [provider, axes, remembered] of [
+        ['claude', claude, { mode: 'plan' }],
+        ['codex', codex, { approval: 'untrusted', sandbox: 'read-only' }],
+        ['antigravity', agy, { mode: 'accept-edits' }],
+      ] as const) {
+        const permission = newSessionPicks(axes, remembered);
+        await api.newSession({ provider, prompt: 'first', permission });
+        expect(fetcher).toHaveBeenLastCalledWith('/api/sessions/new', expect.objectContaining({
+          method: 'POST', body: JSON.stringify({ provider, prompt: 'first', permission: remembered }),
+        }));
+      }
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('the compact draft menu displays the same two picks as the creation form', () => {
+    const picks = newSessionPicks(codex, { approval: 'untrusted', sandbox: 'read-only' });
+    const html = renderToStaticMarkup(createElement(PermissionMenu, { provider: 'codex', axes: codex, picks, onPick() {} }));
+    expect(html).toContain('Untrusted · Read only');
+    expect(html).not.toContain('from config');
   });
 });

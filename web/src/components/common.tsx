@@ -69,7 +69,10 @@ export function SegmentedControl<T extends string | number>({
       {options.map(option => (
         <label key={option.value} className={`${option.className ?? 'seg'}${value === option.value ? ' on' : ''}`} title={option.title}>
           <input type="radio" className="sr-only" name={name} checked={value === option.value}
-            disabled={disabled} onChange={() => onChange(option.value)} />
+            disabled={disabled} onChange={() => onChange(option.value)}
+            // A shown default may not have been explicitly picked yet; allow
+            // selecting the checked radio as well.
+            onClick={() => { if (value === option.value) onChange(option.value); }} />
           {option.label}
         </label>
       ))}

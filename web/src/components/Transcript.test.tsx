@@ -128,6 +128,7 @@ it('shows web searches and page reads in one collapsed row with stable status', 
   const running = render(true);
   expect(running.match(/class="tx-cmds tx-web"/g)).toHaveLength(1);
   expect(running).toContain('웹 검색 1회 · 페이지 1개');
+  expect(running).toContain('class="tx-cmds tx-web" data-block-key="1:0"');
   expect(running).toContain('aria-expanded="false"');
   expect(running).toContain('title="실행 중"');
   expect(running).not.toContain('example.com');

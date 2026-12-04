@@ -61,6 +61,18 @@ describe('contiguous history paging', () => {
     expect(() => prependEarlierPage(prior, 100, { events: [], has_older: true, next_before: null })).toThrow();
   });
 
+  it('replaces a stale phone cache on the first verified page, then preserves prepended history', () => {
+    const cached = { events: [event(10), event(20), event(30)], cursor: 10 };
+    const verified = page([event(20), event(30), event(40)], 20);
+    const first = applyNewestPage(cached, verified, true);
+    expect(first.events.map(eventKey)).toEqual(['20:0', '30:0', '40:0']);
+    expect(first.cursor).toBe(20);
+    const earlier = prependEarlierPage(first, 20, page([event(10)], 10));
+    const next = applyNewestPage(earlier, page([event(30), event(40), event(50)], 30));
+    expect(next.events.map(eventKey)).toEqual(['10:0', '20:0', '30:0', '40:0', '50:0']);
+    expect(next.cursor).toBe(10);
+  });
+
   it('resets a disconnected window to a recoverable cursor, then allows the gap to be paged', () => {
     const prior = { events: [event(0), event(10)] };
     let window = applyNewestPage(prior, page([event(100)], 100));

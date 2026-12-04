@@ -378,7 +378,7 @@ export const Sidebar = memo(function Sidebar({
           })}
         </div>
         {hiddenDone > 0 && <p className="muted small sidebar-empty">{t('sidebar.hiddenDone', { n: hiddenDone })}</p>}
-        <PastSessions active={active} query={query} hide={historyHide} paneNumbers={paneNumbers} onOpen={onOpen} onOpenNew={onOpenNew} />
+        <PastSessions active={active} stack={stack} query={query} hide={historyHide} paneNumbers={paneNumbers} onOpen={onOpen} onOpenNew={onOpenNew} />
         <section className="group group-archived">
           <h2 className="archive-head">
             <button type="button" className="archive-toggle" ref={archiveToggleRef}
@@ -410,7 +410,7 @@ export const Sidebar = memo(function Sidebar({
                   const id = key.slice(colon + 1);
                   if (!['claude', 'codex', 'antigravity'].includes(provider) || !id) return null;
                   const m = meta[key];
-                  return <HistorySessionRow key={key} item={{ provider, id, title: m.archiveTitle || id, folder: null, cwd: '', updated_at: m.archiveUpdatedAt || '' }}
+                  return <HistorySessionRow key={key} stack={stack} item={{ provider, id, title: m.archiveTitle || id, folder: null, cwd: '', updated_at: m.archiveUpdatedAt || '' }}
                     paneNo={paneNumbers.get(key)} onOpen={onOpen} onOpenNew={onOpenNew} />;
                 })}
               </ul>

@@ -923,19 +923,79 @@ impl<T> DesktopIndex<T> {
     }
 }
 
-fn load_codex_desktop_titles() -> Arc<HashMap<String, String>> {
-    static CACHE: DesktopIndex<HashMap<String, String>> = DesktopIndex::new();
-    CACHE.snapshot(std::time::Duration::from_secs(15), || {
-        let Some(home) = dirs::home_dir() else {
-            return HashMap::new();
+/// The session index is updated independently of the rollout. Prefer its most
+/// recent nonempty name for each id; fall back to the read-only SQLite name.
+fn read_codex_index_titles(path: &Path) -> HashMap<String, String> {
+    let Ok(file) = File::open(path) else {
+        return HashMap::new();
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut titles = HashMap::<String, (Option<DateTime<Utc>>, String)>::new();
+    use crate::board::transcript::{read_line_capped, CappedLine};
+    while let Ok(Some(record)) = read_line_capped(&mut reader, &mut line, 1024 * 1024) {
+        match record {
+            CappedLine::Complete(_) => {}
+            CappedLine::Oversized(_) => continue,
+            CappedLine::Partial { .. } => break,
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(&line) else {
+            continue;
         };
-        read_codex_thread_titles(&home.join(".codex/state_5.sqlite"))
+        let Some(id) = value.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(name) = value
+            .get("thread_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        else {
+            continue;
+        };
+        let updated = value
+            .get("updated_at")
+            .and_then(Value::as_str)
+            .and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok())
+            .map(|stamp| stamp.with_timezone(&Utc));
+        if titles.get(id).is_none_or(|(previous, _)| updated >= *previous) {
+            let title = crate::board::format_title(name);
+            if !title.is_empty() {
+                titles.insert(id.to_owned(), (updated, title));
+            }
+        }
+    }
+    titles.into_iter().map(|(id, (_, title))| (id, title)).collect()
+}
+
+type CodexTitleIndex = DesktopIndex<HashMap<String, String>>;
+fn codex_title_cache() -> &'static Mutex<HashMap<PathBuf, Arc<CodexTitleIndex>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<CodexTitleIndex>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_codex_desktop_titles(root: &Path) -> Arc<HashMap<String, String>> {
+    let cache = codex_title_cache();
+    let index = {
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 64 && !map.contains_key(root) {
+            map.clear();
+        }
+        Arc::clone(
+            map.entry(root.to_owned())
+                .or_insert_with(|| Arc::new(CodexTitleIndex::new())),
+        )
+    };
+    index.snapshot(std::time::Duration::from_secs(15), || {
+        let mut titles: HashMap<_, _> = read_codex_thread_titles(&root.join("state_5.sqlite"))
             .into_iter()
             .filter_map(|(id, name)| {
-                let clean = clean_snippet(&name, 72);
+                let clean = crate::board::format_title(&name);
                 (!clean.is_empty()).then(|| (id.trim().to_owned(), clean))
             })
-            .collect()
+            .collect();
+        titles.extend(read_codex_index_titles(&root.join("session_index.jsonl")));
+        titles
     })
 }
 
@@ -970,9 +1030,21 @@ pub(crate) fn read_codex_thread_titles(db: &Path) -> Vec<(String, String)> {
     }
 }
 
-/// Official Codex Desktop thread title for a session id, when the index has one.
-pub(crate) fn codex_desktop_title(session_id: &str) -> Option<String> {
-    load_codex_desktop_titles().get(session_id).cloned()
+/// Resolve titles from the same Codex home that contains the rollout, including
+/// CODEX_HOME and additional session roots.
+pub(crate) fn codex_title_for_path(path: &Path, session_id: &str) -> Option<String> {
+    let root = path
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|name| name == "sessions"))
+        .and_then(Path::parent)
+        .map(Path::to_owned)
+        .or_else(|| {
+            std::env::var_os("CODEX_HOME")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| dirs::home_dir().map(|h| h.join(".codex")))?;
+    load_codex_desktop_titles(&root).get(session_id).cloned()
 }
 
 /// Official Claude Desktop title for a CLI session id, when the index has one.
@@ -1098,10 +1170,14 @@ fn parse_codex_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Option
     let project = project_basename(cwd.as_deref());
     let desktop_title = resume_id
         .as_deref()
-        .and_then(|rid| load_codex_desktop_titles().get(rid).cloned());
+        .and_then(|rid| codex_title_for_path(path, rid));
     let title = desktop_title
-        .or_else(|| first_user.map(|s| clean_snippet(s, 72)))
-        .or_else(|| project.clone())
+        .or_else(|| {
+            first_user
+                .map(crate::board::plain_request)
+                .map(|s| crate::board::prompt_title(&s))
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| "Codex Session".into());
 
     let updated_at = last_message_timestamp(&messages, mtime);
@@ -1169,9 +1245,19 @@ struct ClaudeDesktopMeta {
 
 /// Fast read-only index of Claude Desktop's `claude-code-sessions/*/*/local_*.json`
 /// mapping `cliSessionId` -> (`local_<id>`, official clean title, archive state), cached for 10s.
+static CLAUDE_DESKTOP_INDEX: DesktopIndex<HashMap<String, ClaudeDesktopMeta>> = DesktopIndex::new();
+
+pub(crate) fn clear_desktop_title_caches() {
+    if let Ok(mut cache) = codex_title_cache().lock() {
+        cache.clear();
+    }
+    if let Ok(mut cache) = CLAUDE_DESKTOP_INDEX.0.lock() {
+        *cache = None;
+    }
+}
+
 fn load_claude_desktop_index() -> Arc<HashMap<String, ClaudeDesktopMeta>> {
-    static CACHE: DesktopIndex<HashMap<String, ClaudeDesktopMeta>> = DesktopIndex::new();
-    CACHE.snapshot(
+    CLAUDE_DESKTOP_INDEX.snapshot(
         std::time::Duration::from_secs(10),
         read_claude_desktop_index,
     )
@@ -1217,7 +1303,7 @@ fn read_claude_desktop_index() -> HashMap<String, ClaudeDesktopMeta> {
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(|s| clean_snippet(s, 72));
+                    .map(crate::board::format_title);
                 let is_archived = obj
                     .get("isArchived")
                     .and_then(|v| v.as_bool())
@@ -1368,12 +1454,19 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
         .unwrap_or("unknown")
         .to_owned();
 
-    let desktop_title = load_claude_desktop_index()
-        .get(&id)
-        .and_then(|m| m.title.clone());
+    let desktop_title = crate::board::provider_title(
+        &crate::board::Roots::from_home(),
+        crate::board::tokens::LogKind::Claude,
+        path,
+        &id,
+    );
     let title = desktop_title
-        .or_else(|| first_user.map(|s| clean_snippet(s, 72)))
-        .or_else(|| project.clone())
+        .or_else(|| {
+            first_user
+                .map(crate::board::plain_request)
+                .map(|s| crate::board::prompt_title(&s))
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| "Claude Session".into());
 
     let msg_count = messages.len();
@@ -1525,9 +1618,14 @@ fn parse_antigravity_file(
         .find(|m| m.role == "assistant")
         .map(|m| clean_snippet(&m.text, 160));
 
-    let title = first_user
-        .map(|s| clean_snippet(s, 72))
-        .unwrap_or_else(|| format!("Antigravity {}", &id[..id.len().min(8)]));
+    let title = crate::board::antigravity::native_title(path, id)
+        .or_else(|| {
+            first_user
+                .map(crate::board::plain_request)
+                .map(|s| crate::board::prompt_title(&s))
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "Antigravity".into());
 
     let updated_at = last_message_timestamp(&messages, mtime);
     let tracker_key = format!("antigravity:{id}");
@@ -1581,6 +1679,26 @@ fn parse_antigravity_file(
 // Public APIs
 // ============================================================
 
+fn apply_user_session_title(summary: &mut SessionSummary, settings: &crate::settings::Settings) {
+    let provider = match summary.provider {
+        ProviderKind::Claude => "claude",
+        ProviderKind::Codex => "codex",
+        ProviderKind::Antigravity => "antigravity",
+    };
+    let id = summary.resume_id.as_deref().unwrap_or(&summary.id);
+    if let Some(title) = settings
+        .extra
+        .get("sessionMeta")
+        .and_then(|meta| meta.get(format!("{provider}:{id}")))
+        .and_then(|meta| meta.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        summary.title = crate::board::redact::redact(title);
+    }
+}
+
 pub fn list_unified_sessions(limit: usize) -> Vec<SessionSummary> {
     if limit == 0 {
         return Vec::new();
@@ -1621,6 +1739,9 @@ pub fn list_unified_sessions(limit: usize) -> Vec<SessionSummary> {
 
     all.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
     all.truncate(limit);
+    for summary in &mut all {
+        apply_user_session_title(summary, &settings);
+    }
     all
 }
 
@@ -1631,7 +1752,7 @@ pub fn get_session_detail(provider: ProviderKind, id: &str) -> Option<SessionDet
     {
         return None;
     }
-    match provider {
+    let mut detail = match provider {
         ProviderKind::Codex => {
             let (path, mtime) = collect_codex_files(Some(id)).next()?;
             parse_codex_file(&path, mtime, true)
@@ -1649,7 +1770,9 @@ pub fn get_session_detail(provider: ProviderKind, id: &str) -> Option<SessionDet
             let mtime = fs::metadata(&path).ok()?.modified().ok()?;
             parse_antigravity_file(id, &path, mtime, true)
         }
-    }
+    }?;
+    apply_user_session_title(&mut detail.summary, &crate::settings::current());
+    Some(detail)
 }
 
 fn resolve_native_app_candidates(
@@ -2908,6 +3031,31 @@ mod tests {
         assert_eq!(names.len(), 1, "unexpected side files: {names:?}");
         assert!(read_codex_thread_titles(&dir.join("missing.sqlite")).is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_session_index_names_are_preferred_and_scoped_to_the_rollout_root() {
+        let dir = std::env::temp_dir().join(format!("seeagents-codex-index-{}", uuid::Uuid::new_v4()));
+        let rollout = dir.join("sessions/2026/12/04/rollout.jsonl");
+        fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+        let db = dir.join("state_5.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT); INSERT INTO threads VALUES ('thread','SQLite name'), ('other','SQLite fallback');").unwrap();
+        }
+        fs::write(dir.join("session_index.jsonl"), concat!(
+            "{\"id\":\"thread\",\"thread_name\":\"Latest name\",\"updated_at\":\"2026-12-04T04:00:00Z\"}\n",
+            "{\"id\":\"thread\",\"thread_name\":\"Old name\",\"updated_at\":\"2026-12-03T04:00:00Z\"}\n",
+            "{\"id\":\"thread\",\"thread_name\":\"  \",\"updated_at\":\"2026-12-05T04:00:00Z\"}\n",
+            "malformed line\n",
+            "{\"id\":\"index-only\",\"thread_name\":\"Index only\",\"updated_at\":\"2026-12-04T04:00:00Z\"}\n",
+            "{\"id\":\"thread\",\"thread_name\":\"unfinished\""
+        )).unwrap();
+        assert_eq!(codex_title_for_path(&rollout, "thread").as_deref(), Some("Latest name"));
+        assert_eq!(codex_title_for_path(&rollout, "other").as_deref(), Some("SQLite fallback"));
+        assert_eq!(codex_title_for_path(&rollout, "index-only").as_deref(), Some("Index only"));
+        assert_eq!(codex_title_for_path(&rollout, "missing"), None);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

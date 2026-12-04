@@ -97,7 +97,7 @@ fn db_time(raw: &str) -> Option<SystemTime> {
 /// Every summary row, or `None` when the database cannot be read. The app writes the
 /// database concurrently in WAL mode: a plain read-only open sees the newest rows;
 /// `immutable` (never touches the WAL) is the fallback when that open fails.
-fn read_summaries(db: &Path, stop: &dyn Fn() -> bool) -> Option<Vec<Summary>> {
+fn read_summaries(db: &Path, stop: &dyn Fn() -> bool, id: Option<&str>) -> Option<Vec<Summary>> {
     use rusqlite::{Connection, OpenFlags};
     if stop() || !db.is_file() {
         return None;
@@ -116,11 +116,12 @@ fn read_summaries(db: &Path, stop: &dyn Fn() -> bool) -> Option<Vec<Summary>> {
         let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
         let Ok(mut stmt) = conn.prepare(
             "SELECT conversation_id, title, status, not_fully_idle, killed, workspace_uris, \
-             parent_conversation_id, last_modified_time FROM conversation_summaries",
+             parent_conversation_id, last_modified_time FROM conversation_summaries \
+             WHERE (?1 IS NULL OR conversation_id = ?1)",
         ) else {
             continue;
         };
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map([id], |row| {
             let text = |i: usize| -> String {
                 row.get::<_, Option<String>>(i)
                     .ok()
@@ -273,7 +274,7 @@ impl Scan {
                     // Redact the whole prompt first: split into lines, a multi-line
                     // secret loses the field name that marks it.
                     let visible = redact(&visible);
-                    self.request = plain_request(&visible);
+                    self.request = summary(&plain_request(&visible), 160);
                     self.request_lines = request_lines(&visible);
                 }
                 self.question = None;
@@ -635,7 +636,7 @@ fn conversations(
     let mut top = Vec::new();
     let mut children: HashMap<String, Vec<Conversation>> = HashMap::new();
     let summaries =
-        read_summaries(&root.join("conversation_summaries.db"), stop).unwrap_or_default();
+        read_summaries(&root.join("conversation_summaries.db"), stop, None).unwrap_or_default();
     let mut listed: HashSet<String> = HashSet::new();
     for summary in summaries {
         let Some((path, written)) = by_id.get(&summary.id).cloned() else {
@@ -869,12 +870,12 @@ pub(super) fn board_sessions(
             .or_else(|| owned_cwd(&conversation.id))
             .or_else(|| infer_cwd(&scan.paths))
             .unwrap_or_default();
-        let title = conversation
-            .summary
-            .as_ref()
-            .map(|s| s.title.trim().to_owned())
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| scan.request.clone());
+        let named = super::renamed_title(roots, PROVIDER, &conversation.id)
+            .or_else(|| conversation.summary.as_ref()
+                .map(|s| super::format_title(&s.title))
+                .filter(|s| !s.is_empty()));
+        let prompt_lines = if named.is_some() { Vec::new() } else { scan.request_lines.clone() };
+        let title = named.unwrap_or_else(|| super::prompt_title(&scan.request));
         let started = parse_timestamp(&scan.first_ts);
         let end = if status.is_live() { now } else { last };
         let needs = (status == Status::Needs).then(|| NeedsInfo {
@@ -894,7 +895,7 @@ pub(super) fn board_sessions(
         let session = BoardSession {
             id: conversation.id.clone(),
             provider: PROVIDER,
-            title: summary(title.trim_start_matches('#').trim_start(), 120),
+            title,
             project: folder_name(&cwd).map(|f| redact(&f)),
             cwd: Some(redact(&cwd)).filter(|c| !c.is_empty()),
             actual_cwd: Some(cwd.clone()).filter(|c| !c.is_empty()),
@@ -931,7 +932,7 @@ pub(super) fn board_sessions(
             ),
             limit,
         };
-        out.push((session, scan.request_lines.clone()));
+        out.push((session, prompt_lines));
     }
     (out, hidden_done, total_children)
 }
@@ -944,6 +945,18 @@ pub(crate) fn owned_cwd(id: &str) -> Option<String> {
         .filter(|cwd| !cwd.is_empty())
 }
 
+/// Native title for the legacy session summary/detail API.
+pub(crate) fn native_title(path: &Path, id: &str) -> Option<String> {
+    let root = path
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "brain"))?
+        .parent()?;
+    read_summaries(&root.join("conversation_summaries.db"), &|| false, Some(id))?
+        .into_iter()
+        .map(|s| super::format_title(&s.title))
+        .find(|s| !s.is_empty())
+}
+
 /// Working folder of a conversation (`Some("")` = known conversation, folder unknown).
 pub(super) fn conversation_cwd(roots: &Roots, id: &str) -> Option<String> {
     let path = transcript_of(roots, id)?;
@@ -951,10 +964,10 @@ pub(super) fn conversation_cwd(roots: &Roots, id: &str) -> Option<String> {
         .antigravity
         .iter()
         .find(|root| transcript_path(root, id) == path)?;
-    let from_db = read_summaries(&root.join("conversation_summaries.db"), &|| false)
+    let from_db = read_summaries(&root.join("conversation_summaries.db"), &|| false, Some(id))
         .unwrap_or_default()
         .into_iter()
-        .find(|s| s.id == id)
+        .next()
         .and_then(|s| workspace_dir(&s.workspace_uris));
     Some(
         from_db
@@ -1010,6 +1023,41 @@ pub(crate) fn index_entries(root: &Path, stop: &dyn Fn() -> bool) -> Vec<IndexEn
         .collect()
 }
 
+/// History uses the same database title and fallback as the board. A database
+/// row with a known workspace/title needs no additional transcript read.
+pub(super) fn history_items(roots: &Roots) -> Vec<super::history::HistoryItem> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for root in &roots.antigravity {
+        for entry in index_entries(root, &|| false) {
+            if !seen.insert(entry.id.clone()) {
+                continue;
+            }
+            let Some(cwd) = index_cwd(&entry) else {
+                continue;
+            };
+            let title = super::renamed_title(roots, PROVIDER, &entry.id)
+                .or_else(|| {
+                    let title = super::format_title(&entry.title);
+                    (!title.is_empty()).then_some(title)
+                })
+                .unwrap_or_else(|| {
+                    scan(&entry.transcript)
+                        .map_or_else(String::new, |s| super::prompt_title(&s.request))
+                });
+            out.push(super::history::HistoryItem {
+                provider: PROVIDER,
+                id: entry.id,
+                title,
+                folder: folder_name(&cwd),
+                cwd,
+                updated_at: iso(entry.updated),
+            });
+        }
+    }
+    out
+}
+
 /// For new or changed transcripts only, match the board's rule for orphaned
 /// folders and infer the workspace from tool paths when no database row names it.
 pub(crate) fn index_cwd(entry: &IndexEntry) -> Option<String> {
@@ -1043,7 +1091,7 @@ pub(crate) fn transcripts_since(
             continue;
         }
         let folders: HashMap<String, String> =
-            read_summaries(&root.join("conversation_summaries.db"), &|| false)
+            read_summaries(&root.join("conversation_summaries.db"), &|| false, None)
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(|s| Some((s.id.clone(), workspace_dir(&s.workspace_uris)?)))
@@ -1387,6 +1435,10 @@ mod tests {
         let run = find("conv-run");
         assert_eq!(run.status, Status::Running);
         assert_eq!(run.title, "Running task");
+        let history = super::super::history::history_from(&roots, "Running task", Some(PROVIDER), 10);
+        assert_eq!(history.total, 1);
+        assert_eq!(history.items[0].title, run.title);
+
         assert_eq!(run.cwd.as_deref(), Some(repo_s.as_ref()));
         assert_eq!(run.project.as_deref(), Some("repo"));
         assert_eq!(run.model.as_deref(), Some("gemini-test-model"));

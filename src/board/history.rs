@@ -1,11 +1,12 @@
-//! Every past Claude Code / Codex session on this computer, not only the ones the
+//! Every past Claude Code / Codex / Antigravity session on this computer, not only the ones the
 //! board shows (`sessions.boardHours`). Read lightly: only the first records of a
 //! transcript (id, folder, first request), memoized on (size, mtime), so the full
-//! history can be listed and searched without parsing whole transcripts.
+//! history can be listed and searched without parsing whole transcripts. Claude
+//! title metadata is scanned once and then incrementally as the file grows.
 
 use super::redact::{redact, summary};
 use super::{
-    LogKind, Parsed, Roots, apply_record, desktop_title, folder_name, jsonl_files_until,
+    LogKind, Parsed, Roots, apply_record, provider_title, renamed_title, folder_name, jsonl_files_until,
     transcript_title,
 };
 use serde::Serialize;
@@ -52,7 +53,7 @@ pub(crate) struct Light {
     pub(crate) subagent: bool,
 }
 
-type LightCache = HashMap<PathBuf, (u64, Option<SystemTime>, Option<Light>)>;
+type LightCache = HashMap<PathBuf, (u64, Option<SystemTime>, Option<(u64, u64)>, Option<Light>)>;
 
 fn light_cache() -> &'static Mutex<LightCache> {
     static CACHE: OnceLock<Mutex<LightCache>> = OnceLock::new();
@@ -113,9 +114,15 @@ fn read_light(kind: LogKind, path: &Path) -> Option<Light> {
     if parsed.id.is_empty() {
         return None;
     }
-    // Claude sidechain-only files (no user request at all) are not resumable sessions.
-    if kind == LogKind::Claude && parsed.request.is_empty() && parsed.custom_title.is_empty() {
-        return None;
+    if parsed.request.is_empty() {
+        (parsed.request, parsed.request_lines) = super::first_request(path, kind);
+    }
+    // Claude sidechain-only files (no user request or title at all) aren't resumable.
+    if kind == LogKind::Claude && parsed.request.is_empty() {
+        let titles = super::titles::claude_titles(path);
+        if titles.custom.is_empty() && titles.ai.is_empty() && titles.summary.is_empty() {
+            return None;
+        }
     }
     let title = transcript_title(&parsed);
     Some(Light {
@@ -128,7 +135,7 @@ fn read_light(kind: LogKind, path: &Path) -> Option<Light> {
 
 pub(crate) fn light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> {
     let mut light = cached_light(kind, path)?;
-    if let Some(title) = desktop_title(roots, kind, &light.id) {
+    if let Some(title) = provider_title(roots, kind, path, &light.id) {
         light.title = title;
     }
     Some(light)
@@ -136,10 +143,10 @@ pub(crate) fn light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> 
 
 fn cached_light(kind: LogKind, path: &Path) -> Option<Light> {
     let meta = std::fs::metadata(path).ok()?;
-    let signature = (meta.len(), meta.modified().ok());
-    if let Some((len, modified, cached)) =
+    let signature = (meta.len(), meta.modified().ok(), super::tokens::file_identity(&meta));
+    if let Some((len, modified, identity, cached)) =
         light_cache().lock().ok().and_then(|g| g.get(path).cloned())
-        && (len, modified) == signature
+        && (len, modified, identity) == signature
     {
         return cached;
     }
@@ -148,7 +155,7 @@ fn cached_light(kind: LogKind, path: &Path) -> Option<Light> {
         if guard.len() > 20_000 {
             guard.clear();
         }
-        guard.insert(path.to_path_buf(), (signature.0, signature.1, read.clone()));
+        guard.insert(path.to_path_buf(), (signature.0, signature.1, signature.2, read.clone()));
     }
     read
 }
@@ -212,7 +219,7 @@ fn matches(item: &HistoryItem, words: &[String]) -> bool {
 }
 
 /// Past sessions matching every word of `query` (title, folder, path, id, provider),
-/// newest first. `provider` narrows to `claude` or `codex`.
+/// newest first. `provider` narrows to one provider.
 pub fn history_from(
     roots: &Roots,
     query: &str,
@@ -228,6 +235,22 @@ pub fn history_from(
     let mut items = Vec::new();
     let mut total = 0usize;
     let mut ids = HashSet::new();
+    let mut consider = |mut item: HistoryItem| {
+        item.cwd = redact(&item.cwd);
+        item.folder = item.folder.map(|f| redact(&f));
+        if !matches(&item, &words) {
+            return;
+        }
+        total += 1;
+        let insert =
+            items.partition_point(|existing: &HistoryItem| existing.updated_at >= item.updated_at);
+        if insert < limit {
+            items.insert(insert, item);
+            if items.len() > limit {
+                items.pop();
+            }
+        }
+    };
     for (kind, path, modified) in files_in_root_order(roots, &|| false) {
         let name = match kind {
             LogKind::Claude => "claude",
@@ -242,27 +265,18 @@ pub fn history_from(
         if light.subagent || !ids.insert((name, light.id.clone())) {
             continue;
         }
-        let mut item = HistoryItem {
+        consider(HistoryItem {
             provider: name,
             folder: folder_name(&light.cwd),
-            title: summary(&light.title, 120),
+            title: renamed_title(roots, name, &light.id).unwrap_or_else(|| summary(&light.title, 120)),
             cwd: light.cwd,
             id: light.id,
             updated_at: chrono::DateTime::<chrono::Utc>::from(modified).to_rfc3339(),
-        };
-        item.cwd = redact(&item.cwd);
-        item.folder = item.folder.map(|f| redact(&f));
-        if !matches(&item, &words) {
-            continue;
-        }
-        total += 1;
-        let insert =
-            items.partition_point(|existing: &HistoryItem| existing.updated_at >= item.updated_at);
-        if insert < limit {
-            items.insert(insert, item);
-            if items.len() > limit {
-                items.pop();
-            }
+        });
+    }
+    if provider.is_none_or(|p| p == super::antigravity::PROVIDER) {
+        for item in super::antigravity::history_items(roots) {
+            consider(item);
         }
     }
     HistoryPage { items, total }

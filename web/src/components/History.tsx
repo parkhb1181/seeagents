@@ -1,6 +1,8 @@
+import { SessionLabel } from './SessionLabel';
+import { ProviderMark } from './ui';
 import { InlineError, EmptyState } from './common';
 import { useEffect, useState } from 'react';
-import { ChevronRight, History as HistoryIcon } from 'lucide-react';
+import { ChevronRight, Folder, History as HistoryIcon } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
 import { dateFormat, maskEmails } from '../lib/format';
@@ -63,6 +65,13 @@ export function PastSessions({
 
   const visible = (items ?? []).filter(i => !hide.has(`${i.provider}:${i.id}`));
   const rows = visible.slice(0, PAGE_SIZE);
+  const projects = new Map<string, HistoryItem[]>();
+  for (const item of rows) {
+    const key = item.cwd || item.folder || item.provider;
+    const group = projects.get(key) ?? [];
+    group.push(item);
+    projects.set(key, group);
+  }
   const fetched = items?.length ?? 0;
   const excluded = fetched - visible.length;
   const countKnown = fetched === total || excluded === hide.size;
@@ -83,35 +92,42 @@ export function PastSessions({
         <>
           {error && <InlineError className="small sidebar-empty" announce={false}>{t('sidebar.historyError')}</InlineError>}
           {!error && items && countKnown && rows.length === 0 && <EmptyState className="muted small sidebar-empty">{t('sidebar.historyEmpty')}</EmptyState>}
-          <ul>
-            {rows.map((item) => {
-              const key = `${item.provider}:${item.id}`;
-              const ref: PaneRef = { provider: item.provider, id: item.id };
-              const name = meta[key]?.title?.trim() || item.title || t('sidebar.untitled');
-              const label = maskEmails(`${item.folder ?? item.provider} · ${name}`, hideEmails);
-              const paneNo = paneNumbers.get(key);
-              return (
-                <li key={key} className="row">
-                  <button
-                    type="button"
-                    className="row-main"
-                    title={`${label}\n${maskEmails(item.cwd, hideEmails)}`}
-                    onClick={(e) => (e.metaKey || e.ctrlKey ? onOpenNew(ref) : onOpen(ref))}
-                  >
-                    <span className={`prov-tag prov-${item.provider}`} aria-hidden="true">
-                      {item.provider === 'claude' ? 'C' : 'X'}
-                    </span>
-                    <span className="row-text">{label}</span>
-                    {paneNo !== undefined ? (
-                      <span className="pane-badge">{t('sidebar.paneBadge', { n: paneNo })}</span>
-                    ) : (
-                      <span className="row-date muted small">{dateFmt.format(new Date(item.updated_at))}</span>
-                    )}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
+          {[...projects].map(([key, group]) => (
+            <section key={key} className="history-project">
+              <h3 title={maskEmails(key, hideEmails)}>
+                <Folder size={12} aria-hidden="true" />
+                <span className="group-title">{maskEmails(group[0].folder ?? group[0].provider, hideEmails)}</span>
+              </h3>
+              <ul>
+                {group.map((item) => {
+                  const key = `${item.provider}:${item.id}`;
+                  const ref: PaneRef = { provider: item.provider, id: item.id };
+                  const name = meta[key]?.title?.trim() || item.title || t('sidebar.untitled');
+                  const project = maskEmails(item.folder ?? item.provider, hideEmails);
+                  const label = maskEmails(`${name} · ${project}`, hideEmails);
+                  const paneNo = paneNumbers.get(key);
+                  return (
+                    <li key={key} className="row">
+                      <button
+                        type="button"
+                        className="row-main"
+                        title={`${label}\n${maskEmails(item.cwd, hideEmails)}`}
+                        onClick={(e) => (e.metaKey || e.ctrlKey ? onOpenNew(ref) : onOpen(ref))}
+                      >
+                        <ProviderMark provider={item.provider} size={12} />
+                        <SessionLabel title={maskEmails(name, hideEmails)} project={project} titleClassName="row-text" />
+                        {paneNo !== undefined ? (
+                          <span className="pane-badge">{t('sidebar.paneBadge', { n: paneNo })}</span>
+                        ) : (
+                          <span className="row-date muted small">{dateFmt.format(new Date(item.updated_at))}</span>
+                        )}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          ))}
           {items && !error && (countKnown ? count > rows.length && <p className="muted small sidebar-empty">{t('sidebar.historyMore', { n: count - rows.length })}</p>
             : <p className="muted small sidebar-empty">{t('sidebar.historyLimited')}</p>)}
         </>

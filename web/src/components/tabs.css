@@ -23,7 +23,7 @@
   flex: 0 1 208px;
   min-width: 84px;
   max-width: 208px;
-  height: 34px;
+  height: 44px;
   border: 1px solid transparent;
   border-radius: var(--r-ctl) var(--r-ctl) 0 0;
   color: var(--text-2);
@@ -105,7 +105,7 @@
 .terminal-grip:hover, .terminal-grip:focus-visible { background: var(--selected-outline); }
 @media (max-width: 760px) {
   .tab-list { flex: 1 1 auto; }
-  .tab { flex: 0 0 112px; }
+  .tab { flex: 0 0 160px; }
   .terminal-pane-path { display: none; }
 }
 

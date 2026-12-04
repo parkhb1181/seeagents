@@ -1,3 +1,4 @@
+import { SessionLabel } from './SessionLabel';
 import { IconButton } from './common';
 import { useEffect, useState } from 'react';
 import { AppWindow, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Terminal as TerminalSquare, X } from 'lucide-react';
@@ -96,7 +97,7 @@ export function PaneHeader({
             onClick={() => setMenu((v) => !v)}
           >
             {session && <StatusDot status={session.status} researching={session.researching} />}
-            <span className="pane-title-text">{title}</span>
+            <SessionLabel title={session ? session.title || t('sidebar.untitled') : title} project={session ? folderOf(session) : undefined} className="pane-title-text" />
             {session && <span className="sr-only">{t(`status.${session.status}`)}</span>}
             <ChevronDown size={14} aria-hidden="true" />
             <span className="sr-only">{t('pane.switch')}</span>
@@ -112,9 +113,7 @@ export function PaneHeader({
                 label: (
                   <>
                     <StatusDot status={s.status} />
-                    <span className="menu-text">
-                      {folderOf(s)} · {s.title || t('sidebar.untitled')}
-                    </span>
+                    <SessionLabel title={s.title || t('sidebar.untitled')} project={folderOf(s)} />
                     <span className="muted small">{t(`status.${s.status}`)}</span>
                   </>
                 ),

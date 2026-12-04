@@ -1223,6 +1223,11 @@
   gap: var(--space-6);
   min-height: 0;
 }
+/* Follow the real bottom instead of the browser anchoring an older message
+   while the streaming tail changes size. Keep native anchoring when reading history. */
+.tx[data-following='true'] {
+  overflow-anchor: none;
+}
 /* The transcript's content: one column; its height changes re-pin the view (see Transcript). */
 .tx-inner {
   flex: 0 0 auto;

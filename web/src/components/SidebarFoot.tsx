@@ -1,4 +1,5 @@
 import { IconButton } from './common';
+import type { ReactNode } from 'react';
 import { BarChart3, Gauge, Settings as Gear, Zap } from 'lucide-react';
 import { useT } from '../i18n';
 import { dateFormat, fmtPercent, fmtTime, maskEmails, quotaLevel, rankedAccounts, headlineWindow, secondsUntil, type Lang } from '../lib/format';
@@ -23,8 +24,8 @@ function footName(a: PublicAccount, all: PublicAccount[]): string {
   return twins.length > 1 && a.label?.trim() ? a.label.trim() : base;
 }
 
-/** Bottom of the sidebar: the headline limit per account, then Accounts and Settings (like Claude's profile row). */
-export function SidebarFoot({ compact, usageOn, onUsage }: { compact: boolean; usageOn: boolean; onUsage: () => void }) {
+/** Bottom of the sidebar: the headline limit per account, then the agent, account, usage and settings controls. */
+export function SidebarFoot({ compact, usageOn, onUsage, agents }: { compact: boolean; usageOn: boolean; onUsage: () => void; agents?: ReactNode }) {
   const { t, lang } = useT();
   const dashboard = useDashboard();
   const { settings } = useSettings();
@@ -53,6 +54,7 @@ export function SidebarFoot({ compact, usageOn, onUsage }: { compact: boolean; u
   if (compact) {
     return (
       <div className="rail-foot">
+        {agents}
         <a href="#/accounts" className={`icon-btn rail-gauge lv-${railLevel}`} aria-label={t('nav.accounts')} title={t('nav.accounts')}>
           <Gauge size={16} aria-hidden="true" />
         </a>
@@ -105,7 +107,8 @@ export function SidebarFoot({ compact, usageOn, onUsage }: { compact: boolean; u
         </ul>
       )}
       <div className="foot-row">
-        <a href="#/accounts" className="foot-link">
+        {agents}
+        <a href="#/accounts" className="foot-link" title={t('nav.accounts')}>
           <Gauge size={15} aria-hidden="true" />
           <span>{t('nav.accounts')}</span>
           {more > 0 && <span className="foot-more">+{more}</span>}

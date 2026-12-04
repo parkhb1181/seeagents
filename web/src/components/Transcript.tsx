@@ -13,6 +13,7 @@ import { Skeleton } from './ui';
 import { BlockView, type PromptActions } from './TranscriptBlocks';
 import type { SessionEventsState } from './sessionEvents';
 import { LiveTail } from './LiveTail';
+import { followsScroll, nearBottom, readScrollGeometry } from '../lib/transcriptScroll';
 
 const noop = () => {};
 const NO_PENDING: Pending[] = [];
@@ -50,6 +51,7 @@ export const Transcript = memo(function Transcript({
   live,
   changesOnly,
   pending = NO_PENDING,
+  sendRevision = 0,
   feed = null,
   reconnect,
   onRetry = noop,
@@ -67,6 +69,8 @@ export const Transcript = memo(function Transcript({
   changesOnly: boolean;
   /** This session's sent messages the transcript does not show yet. */
   pending?: Pending[];
+  /** A local send or retry explicitly returns the reader to the latest message. */
+  sendRevision?: number;
   /** The session's live feed (owned sessions): the reply streaming in. */
   feed?: LiveStore | null;
   reconnect?: () => void;
@@ -84,12 +88,15 @@ export const Transcript = memo(function Transcript({
   const box = useRef<HTMLDivElement>(null);
   const inner = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const lastScroll = useRef<ReturnType<typeof readScrollGeometry> | null>(null);
   const anchor = useRef<{ height: number; top: number } | null>(null);
   const [unseen, setUnseen] = useState(0);
   const seenCount = useRef(0);
   const [following, setFollowing] = useState(true);
   const [showing, setShowing] = useState(false);
   const [waiting, setWaiting] = useState(false);
+  // The outbox covers the gap before the live feed or board reports a running turn.
+  const working = live || pending.some(p => p.state !== 'failed');
 
   const previousBlocks = useRef<{ events: ChatEvent[]; blocks: Block[] }>({ events: [], blocks: [] });
   const allBlocks = useMemo(() => {
@@ -102,19 +109,20 @@ export const Transcript = memo(function Transcript({
     [allBlocks, changesOnly],
   );
 
-  const toBottom = useCallback(() => {
-    const el = box.current;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-    stick.current = true;
-    setUnseen(0);
-    setFollowing(true);
-  }, []);
-
   const pin = useCallback(() => {
     const el = box.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
+    if (!el || !el.clientHeight || !stick.current) return;
+    el.scrollTop = el.scrollHeight;
+    lastScroll.current = readScrollGeometry(el);
   }, []);
+
+  const toBottom = useCallback(() => {
+    anchor.current = null;
+    stick.current = true;
+    pin();
+    setUnseen(0);
+    setFollowing(true);
+  }, [pin]);
 
   // Keep the view pinned to the newest event unless the user scrolled up;
   // after "Load earlier" keep the same content under the cursor.
@@ -123,69 +131,65 @@ export const Transcript = memo(function Transcript({
     if (!el) return;
     if (anchor.current) {
       el.scrollTop = el.scrollHeight - anchor.current.height + anchor.current.top;
+      if (el.clientHeight) lastScroll.current = readScrollGeometry(el);
       anchor.current = null;
     } else if (stick.current) {
-      el.scrollTop = el.scrollHeight;
+      pin();
     } else if (blocks.length > seenCount.current) {
       // Count the blocks that arrived while scrolled up.
       const added = blocks.length - seenCount.current;
       setUnseen((n) => n + added);
     }
     seenCount.current = blocks.length;
-  }, [blocks]);
-  useLayoutEffect(pin, [pending.length, showing, pin]);
+  }, [blocks, pin]);
+  useLayoutEffect(toBottom, [sendRevision, toBottom]);
+  useLayoutEffect(pin, [pending.length, showing, working, pin]);
 
-  // Growth of the content (a streaming reply, blocks drawn as they scroll into view)
-  // re-pins once per frame, after layout, instead of measuring on every reveal step.
-  useEffect(() => {
-    const el = inner.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    let height = -1;
-    const ro = new ResizeObserver((entries) => {
-      const h = entries[entries.length - 1]?.contentRect.height ?? 0;
-      if (h === height) return;
-      height = h;
-      if (!anchor.current) pin();
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [pin]);
-
-  // The panes are hidden (display: none) while a library view is open, which drops
-  // the scroll position: put it back when they are shown again.
-  const lastTop = useRef(0);
-  useEffect(() => {
+  // Streaming and lazy history layout change the content size. Composer, split
+  // panes and the phone keyboard can also change the viewport without changing
+  // the content. Follow both, once per frame after layout.
+  useLayoutEffect(() => {
     const el = box.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
+    const content = inner.current;
+    if (!el || !content || typeof ResizeObserver === 'undefined') return;
     let hidden = false;
     const ro = new ResizeObserver(() => {
       if (el.clientHeight === 0) {
         hidden = true;
         return;
       }
-      if (!hidden) return;
+      // A library view or another pane can temporarily hide the transcript.
+      // Restore the reader's position on return, unless following the tail.
+      if (hidden && !stick.current) el.scrollTop = lastScroll.current?.scrollTop ?? 0;
       hidden = false;
-      el.scrollTop = stick.current ? el.scrollHeight : lastTop.current;
+      if (!anchor.current) pin();
     });
     ro.observe(el);
+    ro.observe(content);
     return () => ro.disconnect();
-  }, []);
+  }, [pin]);
 
   const onScroll = () => {
     const el = box.current;
     // Hidden: not a scroll by the user.
     if (!el || el.clientHeight === 0) return;
-    lastTop.current = el.scrollTop;
-    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-    stick.current = near;
-    setFollowing(near);
-    if (near) setUnseen(0);
+    const current = readScrollGeometry(el);
+    const follow = followsScroll(current, lastScroll.current, stick.current);
+    lastScroll.current = current;
+    stick.current = follow;
+    setFollowing(follow);
+    if (follow) {
+      setUnseen(0);
+      // Layout can dispatch a scroll event before the ResizeObserver runs.
+      if (!nearBottom(current) && !anchor.current) pin();
+    }
   };
 
   const loadEarlier = () => {
     const el = box.current;
     if (el) anchor.current = { height: el.scrollHeight, top: el.scrollTop };
     stick.current = false;
+    setFollowing(false);
     state.loadEarlier();
   };
 
@@ -242,7 +246,7 @@ export const Transcript = memo(function Transcript({
       </div>}
       {jump && !changesOnly && <LoadingMessage className="small muted chapter-status" />}
       {jumpFailed && !changesOnly && <p className="small inline-error chapter-status" role="alert">{t('chapter.missing')}</p>}
-      <div ref={box} className="tx" onScroll={onScroll} tabIndex={0} role="log" aria-label={t('tx.label')} aria-live="off">
+      <div ref={box} className="tx" data-following={following} onScroll={onScroll} tabIndex={0} role="log" aria-label={t('tx.label')} aria-live="off">
         <div ref={inner} className="tx-inner">
           {onUndoRewind && !changesOnly && <button className="link-btn small rewind-undo" onClick={onUndoRewind}>{t('rewind.undo')}</button>}
           {state.hasOlder && (
@@ -280,7 +284,7 @@ export const Transcript = memo(function Transcript({
             onDiscard={onDiscard}
             onShowing={setShowing}
           />
-          {live && following && blocks.length > 0 && !changesOnly && (
+          {working && !changesOnly && (
             <span className="tx-live" role="status">
               <span className="typing" aria-hidden="true">
                 <span />
@@ -292,7 +296,7 @@ export const Transcript = memo(function Transcript({
           )}
         </div>
       </div>
-      {!following && blocks.length > 0 && (
+      {!following && (blocks.length > 0 || pending.length > 0 || showing || working) && (
         <button type="button" className="tx-new" onClick={toBottom}>
           <ArrowDown size={14} aria-hidden="true" />
           {unseen > 0 ? t('tx.newCount', { n: unseen }) : t('tx.toBottom')}

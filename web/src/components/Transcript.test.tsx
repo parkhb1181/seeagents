@@ -50,6 +50,25 @@ it('offers earlier pages when loaded events contain no file changes', () => {
   expect(html).toContain('No file changes in the loaded history');
 });
 
+it('shows typing dots in the transcript immediately on send, even before the first recorded message', () => {
+  const pending = [{ id: 1, key: 'codex:test', text: 'First prompt', at: 1, state: 'sending' as const }];
+  const html = renderToStaticMarkup(<Transcript state={state} pending={pending} live={false} changesOnly={false} />);
+  expect(html).toMatch(/class="tx-inner".*First prompt.*class="tx-live"/);
+});
+
+it('keeps typing dots while awaiting the record after delivery or while running', () => {
+  const pending = [{ id: 1, key: 'codex:test', text: 'Prompt', at: 1, state: 'sent' as const }];
+  expect(renderToStaticMarkup(<Transcript state={state} pending={pending} live={false} changesOnly={false} />)).toContain('class="tx-live"');
+  expect(renderToStaticMarkup(<Transcript state={state} live changesOnly={false} />)).toContain('class="tx-live"');
+});
+
+it('does not show typing dots for failed sends, idle history or the changes-only view', () => {
+  const pending = [{ id: 1, key: 'codex:test', text: 'Prompt', at: 1, state: 'failed' as const }];
+  expect(renderToStaticMarkup(<Transcript state={state} pending={pending} live={false} changesOnly={false} />)).not.toContain('class="tx-live"');
+  expect(renderToStaticMarkup(<Transcript state={state} live={false} changesOnly={false} />)).not.toContain('class="tx-live"');
+  expect(renderToStaticMarkup(<Transcript state={state} live changesOnly />)).not.toContain('class="tx-live"');
+});
+
 it('keeps the status row across disconnect and recovery and renders the confirmed final answer once', async () => {
   const { createLiveStore } = await import('../lib/useLive');
   const { I18nContext, translate } = await import('../i18n');

@@ -126,20 +126,22 @@ export function SubagentDock({ provider, sessionId, subs }: { provider: BoardPro
           <SubagentList provider={provider} sessionId={sessionId} subs={ordered} />
         </div>
       )}
-      <button type="button" className="dock-bar" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <span className="dock-count">
-          <SubagentTally subs={stopped ? ordered.filter(s => s.status !== 'stopped') : ordered} />
-          {stopped > 0 && <span className="tally-part"><StatusDot status="stopped" size={6} />{t('status.stopped')} · {stopped}</span>}
-        </span>
-        <span className="dock-now">
-          {first ? (
-            <RichText text={[t(`status.${first.status}`), first.agent_type, first.description, first.now_doing].filter(Boolean).join(' · ')} />
-          ) : (
-            t('dock.allDone')
-          )}
-        </span>
-        <span className="dock-toggle">
-          {open ? t('dock.collapse') : t('dock.expand')} <span aria-hidden="true">{open ? '⌄' : '˄'}</span>
+      <button type="button" className="dock-bar subagent-summary" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <span className="subagent-summary-line">
+          <span className="dock-count">
+            <SubagentTally subs={stopped ? ordered.filter(s => s.status !== 'stopped') : ordered} />
+            {stopped > 0 && <span className="tally-part"><StatusDot status="stopped" size={6} />{t('status.stopped')} · {stopped}</span>}
+          </span>
+          <span className="dock-now">
+            {first ? (
+              <RichText text={[t(`status.${first.status}`), first.agent_type, first.description, first.now_doing].filter(Boolean).join(' · ')} />
+            ) : (
+              t('dock.allDone')
+            )}
+          </span>
+          <span className="dock-toggle">
+            {open ? t('dock.collapse') : t('dock.expand')} <span aria-hidden="true">{open ? '⌄' : '˄'}</span>
+          </span>
         </span>
       </button>
     </div>

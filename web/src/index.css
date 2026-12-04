@@ -3336,6 +3336,10 @@ body.is-tray {
   font-weight: 600;
   color: var(--text);
   min-height: 24px;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .mc-model {
   display: inline-flex;
@@ -3358,54 +3362,70 @@ body.is-tray {
 .mc-fast.on {
   color: var(--accent-fg);
 }
-/* The range fill ends at the thumb in both rendering engines. */
-.mc-slider {
+/* Equal label cells put their centers half a cell from either edge. Give the
+   native range an extra half-thumb on each end so its travel matches them. */
+.mc-effort-picker {
   --slider-track-size: 3px;
   --slider-thumb-size: 13px;
-  --fill: 50%;
-  width: 100%;
+}
+.mc-slider {
+  display: block;
+  box-sizing: border-box;
+  width: calc(100% - 2 * var(--step-inset) + var(--slider-thumb-size));
+  max-width: 100%;
   height: 18px;
-  margin: var(--space-5) 0 var(--space-1);
-  background: transparent;
+  margin: var(--space-5) auto var(--space-1);
+  padding: 0;
+  border: 0;
+  /* Paint only between the thumb centers, so the fill uses the same travel. */
+  background: linear-gradient(to right, var(--accent) var(--fill), var(--border-strong) var(--fill))
+    center / calc(100% - var(--slider-thumb-size)) var(--slider-track-size) no-repeat;
   appearance: none;
   -webkit-appearance: none;
   cursor: pointer;
 }
 .mc-slider::-webkit-slider-runnable-track {
   height: var(--slider-track-size);
-  border-radius: var(--r-pill);
-  background: linear-gradient(to right, var(--accent) var(--fill), var(--border-strong) var(--fill));
+  background: transparent;
 }
 .mc-slider::-moz-range-track {
   height: var(--slider-track-size);
-  border-radius: var(--r-pill);
-  background: linear-gradient(to right, var(--accent) var(--fill), var(--border-strong) var(--fill));
+  background: transparent;
+}
+.mc-slider::-moz-range-progress {
+  background: transparent;
 }
 .mc-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
+  box-sizing: border-box;
   width: var(--slider-thumb-size);
   height: var(--slider-thumb-size);
   margin-top: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
   border-radius: var(--r-circle);
   background: var(--accent);
   border: 2px solid var(--surface);
-  transition: transform var(--motion-fast) ease;
 }
 .mc-slider::-moz-range-thumb {
   box-sizing: border-box;
-  width: 13px;
-  height: 13px;
+  width: var(--slider-thumb-size);
+  height: var(--slider-thumb-size);
   border: 2px solid var(--surface);
   border-radius: var(--r-circle);
   background: var(--accent);
 }
+.mc-slider.unselected::-webkit-slider-thumb {
+  opacity: 0;
+}
+.mc-slider.unselected::-moz-range-thumb {
+  opacity: 0;
+}
 .mc-ticks {
-  display: flex;
-  justify-content: space-between;
-  gap: var(--space-2);
+  display: grid;
+  grid-template-columns: repeat(var(--effort-steps), minmax(0, 1fr));
+  text-align: center;
   font-size: var(--font-size-micro);
   color: var(--text-2);
-  flex-wrap: wrap;
+  overflow-wrap: anywhere;
 }
 .mc-ticks .on {
   color: var(--accent-fg);
@@ -3499,10 +3519,6 @@ body.is-tray {
   white-space: nowrap;
   pointer-events: none;
 }
-.mc-slider:active::-webkit-slider-thumb {
-  transform: scale(1.15);
-}
-
 /* Composer foot: 5-hour quota as a ring; click for the plan card */
 .quota-ring-wrap {
   position: relative;

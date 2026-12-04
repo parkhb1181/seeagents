@@ -39,6 +39,26 @@ export interface ModelPick {
   fast: string;
 }
 
+/** Empty model-specific lists inherit the provider's levels. */
+export function modelEfforts(list: ProviderModels, modelId: string): string[] {
+  const levels = list.models.find((m) => m.id === modelId)?.efforts;
+  return levels?.length ? levels : list.efforts;
+}
+
+/** The first and last label centers bound the thumb's travel, not the card edges.
+ * An unavailable effort uses a supported CLI default, or has no selected stop. */
+export function effortSliderState(efforts: readonly string[], effort: string, defaultEffort: string | null) {
+  const currentIndex = efforts.indexOf(effort);
+  const index = currentIndex >= 0 ? currentIndex : defaultEffort ? efforts.indexOf(defaultEffort) : -1;
+  const count = efforts.length;
+  return {
+    index,
+    value: Math.max(0, index),
+    inset: count > 0 ? 50 / count : 0,
+    fill: count > 1 && index >= 0 ? 100 * index / (count - 1) : 0,
+  };
+}
+
 /**
  * Model, effort and fast mode on one card. The effort is a thin bar you drag (or move
  * with the arrow keys); the model opens a list; the bolt cycles off → fast tiers.
@@ -72,9 +92,14 @@ export function ModelCard({
   }, [openSignal]);
 
   const model = list.models.find((m) => m.id === current.model);
-  const efforts = model?.efforts.length ? model.efforts : list.efforts;
+  const efforts = modelEfforts(list, current.model);
   const tiers: FastTier[] = model?.fast.length ? model.fast : list.fast;
-  const at = Math.max(0, efforts.indexOf(current.effort));
+  const slider = effortSliderState(efforts, current.effort, list.default_effort);
+  const selectedEffort = efforts[slider.index] ?? current.effort;
+  const selectEffort = (index: number) => {
+    const next = efforts[index];
+    if (next && next !== current.effort) onChange({ effort: next });
+  };
   const tier = tiers.find((x) => x.id === current.fast);
   const effortName = (e: string) => (e ? effortLabel(t, e) : t('composer.modelDefault'));
   const modelName = model?.label ?? (current.model || t('composer.modelDefault'));
@@ -84,11 +109,6 @@ export function ModelCard({
     const next = i + 1 < tiers.length ? tiers[i + 1].id : '';
     onChange({ fast: next });
   };
-  // Follow the pointer while dragging and snap to the chosen effort on release.
-  const last = Math.max(1, efforts.length - 1);
-  const [pos, setPos] = useState<number | null>(null);
-  const shown = pos ?? at;
-  const fill = efforts.length > 1 ? (shown / last) * 100 : 100;
   const card = useRef<HTMLDivElement>(null);
   const previousView = useRef(view);
   useEffect(() => {
@@ -106,7 +126,7 @@ export function ModelCard({
         className="foot-pick"
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={`${modelName} · ${effortName(current.effort)}`}
+        title={`${modelName} · ${effortName(selectedEffort)}`}
         onClick={() => {
           setOpen((v) => !v);
           setView('main');
@@ -114,7 +134,7 @@ export function ModelCard({
       >
         <Zap size={12} className={tier ? 'fast-on' : 'fast-off'} aria-hidden="true" />
         {tier && <span className="sr-only">{fastName(t, tier)}</span>}
-        <span className="model-label">{modelName}</span> <span className="model-effort-label">{effortName(current.effort)}</span>
+        <span className="model-label">{modelName}</span> <span className="model-effort-label">{effortName(selectedEffort)}</span>
       </button>
       {open && (
         <div ref={card} className="model-card" role="dialog" tabIndex={-1} aria-label={`${t('composer.model')} · ${t('composer.effort')}`}>
@@ -139,7 +159,7 @@ export function ModelCard({
                   )}
                 </IconButton>
                 <div className="mc-center">
-                  <div className="mc-effort">{effortName(efforts[Math.round(shown)] ?? current.effort)}</div>
+                  <div className="mc-effort" title={effortName(selectedEffort)}>{effortName(selectedEffort)}</div>
                   <button type="button" className="mc-model" onClick={() => setView('models')}>
                     {modelName} <ChevronRight size={13} aria-hidden="true" />
                   </button>
@@ -149,43 +169,39 @@ export function ModelCard({
                 </IconButton>
               </div>
               {efforts.length > 0 && (
-                <>
+                <div className="mc-effort-picker" style={{
+                  '--effort-steps': efforts.length,
+                  '--step-inset': `${slider.inset}%`,
+                  '--fill': `${slider.fill}%`,
+                } as CSSProperties}>
                   <input
                     type="range"
-                    className="mc-slider"
+                    className={`mc-slider${slider.index < 0 ? ' unselected' : ''}`}
                     min={0}
                     max={efforts.length - 1}
-                    step={0.01}
-                    value={shown}
+                    step={1}
+                    value={slider.value}
                     aria-label={t('composer.effort')}
-                    aria-valuetext={effortName(efforts[Math.round(shown)])}
-                    style={{ '--fill': `${fill}%` } as CSSProperties}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      setPos(v);
-                      const snapped = efforts[Math.round(v)];
-                      if (snapped && snapped !== current.effort) onChange({ effort: snapped });
-                    }}
-                    onPointerUp={() => setPos(null)}
-                    onPointerCancel={() => setPos(null)}
+                    aria-valuetext={effortName(selectedEffort)}
+                    onChange={(e) => selectEffort(Number(e.currentTarget.value))}
+                    // Clicking the first (or only) stop may not fire a change event
+                    // when there was no supported current effort.
+                    onClick={(e) => selectEffort(Number(e.currentTarget.value))}
                     onKeyDown={(e) => {
-                      const step = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }[e.key];
-                      if (!step) return;
+                      if (slider.index >= 0) return; // native integer steps, including Home/End
+                      if (!['ArrowLeft', 'ArrowDown', 'ArrowRight', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
                       e.preventDefault();
-                      setPos(null);
-                      const next = efforts[Math.max(0, Math.min(efforts.length - 1, at + step))];
-                      if (next !== current.effort) onChange({ effort: next });
+                      selectEffort(e.key === 'End' ? efforts.length - 1 : 0);
                     }}
-                    onBlur={() => setPos(null)}
                   />
                   <div className="mc-ticks" aria-hidden="true">
                     {efforts.map((e, i) => (
-                      <span key={e} className={i === Math.round(shown) ? 'on' : undefined}>
+                      <span key={e} className={i === slider.index ? 'on' : undefined}>
                         {effortName(e)}
                       </span>
                     ))}
                   </div>
-                </>
+                </div>
               )}
             </>
           ) : (
@@ -200,7 +216,8 @@ export function ModelCard({
                       type="button"
                       className={m.id === current.model ? 'on' : undefined}
                       onClick={() => {
-                        const keepEffort = m.efforts.length === 0 || m.efforts.includes(current.effort);
+                        const nextEfforts = modelEfforts(list, m.id);
+                        const keepEffort = nextEfforts.length === 0 || nextEfforts.includes(current.effort);
                         onChange({ model: m.id, ...(keepEffort ? {} : { effort: '' }) });
                         setView('main');
                       }}

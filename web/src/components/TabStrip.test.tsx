@@ -7,6 +7,7 @@ import { discardLayoutTerminals, drawerOpen, sessionTermId, setDrawerOpen } from
 
 import { DEFAULT_SETTINGS } from '../state/defaults';
 import { drawerMax } from './TerminalDrawer';
+import type { BoardSession } from '../types';
 
 const remote = vi.hoisted(() => ({ phone: false, codexEnabled: true }));
 vi.mock('../state/app', async (importOriginal) => {
@@ -31,6 +32,16 @@ describe('workspace tab components', () => {
     expect(html).toContain('aria-selected="true" tabindex="0" title="/tmp/project"');
     expect(html).toContain('aria-label="Close project"');
     expect(html).toContain('aria-label="Add tab"');
+  });
+  it('puts the session title before the smaller project line on desktop and phone', () => {
+    const session = { id: 'session-1', provider: 'claude', title: 'Fix title cache', project: 'seeagents', cwd: '/work/seeagents', status: 'running' } as BoardSession;
+    for (const phone of [false, true]) {
+      remote.phone = phone;
+      const html = renderToStaticMarkup(<TabStrip {...props} byKey={new Map([['claude:session-1', session]])} />);
+      expect(html).toContain('title="Fix title cache · seeagents"');
+      expect(html).toContain('class="session-label-title tab-title">Fix title cache</span><span class="session-label-project">seeagents</span>');
+    }
+    remote.phone = false;
   });
   it('renders all provider choices and the terminal option in all languages', () => {
     remote.phone = false;

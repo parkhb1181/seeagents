@@ -251,7 +251,7 @@ function PaneView({
     again();
   }, []);
   const n = index + 1;
-  const title = session ? `${folderOf(session)} · ${session.title || t('sidebar.untitled')}` : paneRef.id;
+  const title = session ? `${session.title || t('sidebar.untitled')} · ${folderOf(session)}` : paneRef.id;
   const onReviewInsert = useCallback((text: string) => toComposer(text, 'append'), [toComposer]);
   const focusHere = () => onFocus(index);
 

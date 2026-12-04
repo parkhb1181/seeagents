@@ -1,3 +1,4 @@
+import { SessionLabel } from './SessionLabel';
 import { IconButton } from './common';
 import { memo, type MouseEvent as ReactMouseEvent } from 'react';
 import { ChevronRight, Eye, EyeOff, MoreHorizontal, Rows2 } from 'lucide-react';
@@ -125,9 +126,10 @@ export const SessionRow = memo(function SessionRow({
   const hideEmails = privacy.mask || privacy.redactSecrets;
   const custom = m.title?.trim();
   const fullName = custom || s.title || t('sidebar.untitled');
-  // A name the user gave is shown as typed; a first request is tidied for the list.
-  const name = maskEmails(custom || (s.title ? displayTitle(s.title) : t('sidebar.untitled')), hideEmails);
-  const label = maskEmails(`${folderOf(s)} · ${fullName}`, hideEmails);
+  // The backend already tidies prompt-derived names; provider/user names stay intact.
+  const name = maskEmails(fullName, hideEmails);
+  const project = maskEmails(folderOf(s), hideEmails);
+  const label = maskEmails(`${fullName} · ${folderOf(s)}`, hideEmails);
   const hidden = Boolean(m.archived);
   const openRef = (r: PaneRef) => actions.open(r);
   if (renaming) {
@@ -204,7 +206,7 @@ export const SessionRow = memo(function SessionRow({
           <span className="status-slot">
             <StatusDot status={s.status} size={7} unseen={unseen} researching={s.researching} />
           </span>
-          <span className="row-text">{name}</span>
+          <SessionLabel title={name} project={project} titleClassName="row-text" />
           <span className="sr-only">{t(`status.${s.status}`)}</span>
           {unseen && <span className="sr-only">{t('sidebar.unread')}</span>}
           <span className="row-end">

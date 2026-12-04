@@ -992,6 +992,51 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* Session rows, tabs and switchers share a title-first two-line label. */
+.session-label {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0;
+  overflow: hidden;
+  gap: var(--space-1);
+  line-height: 1.2;
+}
+.session-label-title,
+.session-label-project {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-label-project {
+  color: var(--text-2);
+  font-size: var(--font-size-meta);
+  font-weight: 400;
+}
+.row-main:has(.session-label) {
+  min-height: 44px;
+  padding-block: var(--space-2);
+}
+.project-group h2 .group-title {
+  color: var(--text);
+}
+.history-project h3 {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin: var(--space-3) 0 var(--space-1);
+  padding-inline: var(--space-4);
+  color: var(--text);
+  font-size: var(--font-size-control);
+  font-weight: 600;
+}
+.history-project h3 svg {
+  flex: 0 0 auto;
+  color: var(--text-2);
+}
 .pane-badge {
   flex: 0 0 auto;
   min-width: 14px;
@@ -2957,7 +3002,7 @@ body.is-tray {
   box-shadow: var(--shadow-drop-target);
 }
 
-/* Group heads: folder name small and grey, the sessions under it larger and dark. */
+/* Group heads: project names stay distinct from the quieter secondary labels. */
 .project-group h2 svg,
 .group-pinned h2 svg {
   flex: 0 0 auto;

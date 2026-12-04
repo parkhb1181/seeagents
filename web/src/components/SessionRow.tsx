@@ -140,7 +140,7 @@ export const SessionRow = memo(function SessionRow({
   const fullName = custom || s.title || t('sidebar.untitled');
   // The backend already tidies prompt-derived names; provider/user names stay intact.
   const name = maskEmails(fullName, hideEmails);
-  const project = maskEmails(folderOf(s), hideEmails);
+  const path = maskEmails(s.cwd || folderOf(s), hideEmails);
   const label = maskEmails(`${fullName} · ${folderOf(s)}`, hideEmails);
   const hidden = Boolean(m.archived);
   const menuOpen = Boolean(menuAnchor);
@@ -203,7 +203,8 @@ export const SessionRow = memo(function SessionRow({
           className="row-main"
           data-session-key={key}
           aria-current={current ? 'true' : undefined}
-          title={label}
+          title={`${name} · ${path}`}
+          aria-description={path}
           {...context.bindings(key)}
           aria-expanded={menuOpen}
           aria-pressed={hidden ? undefined : selected}
@@ -223,7 +224,7 @@ export const SessionRow = memo(function SessionRow({
           <span className="status-slot">
             <StatusDot status={s.status} size={7} unseen={unseen} researching={s.researching} />
           </span>
-          <SessionLabel title={name} project={project} titleClassName="row-text" />
+          <SessionLabel title={name} titleClassName="row-text" />
           <span className="sr-only">{t(`status.${s.status}`)}</span>
           {unseen && <span className="sr-only">{t('sidebar.unread')}</span>}
           <span className="row-end">
@@ -334,13 +335,15 @@ export const SessionRow = memo(function SessionRow({
         <li className={`sb-subs${subsOpen ? ' open' : ''}`}>
           <button
             type="button"
-            className="sb-sub-sum"
+            className="sb-sub-sum subagent-summary"
             aria-expanded={subsOpen}
             aria-label={`${t('sidebar.subToggle', { title: name })}`}
             onClick={() => actions.toggleSubs(key)}
           >
-            <ChevronRight size={12} className="sb-sub-chev" aria-hidden="true" />
-            <SubagentTally subs={subs} />
+            <span className="subagent-summary-line">
+              <ChevronRight size={10} className="sb-sub-chev" aria-hidden="true" />
+              <SubagentTally subs={subs} />
+            </span>
           </button>
           {subsOpen && (
             <ul className="sb-sub-list" aria-label={t('dock.label')}>

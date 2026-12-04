@@ -1,4 +1,4 @@
-/** Session titles are the primary line; the project provides quieter context. */
+/** A single title line; flat pickers can include the project for context. */
 export function SessionLabel({ title, project, className = '', titleClassName = '' }: {
   title: string;
   project?: string | null;

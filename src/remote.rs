@@ -95,6 +95,9 @@ impl DeviceReplay {
 
 /// Largest phone request accepted (envelope included).
 const MAX_BODY: usize = 256 * 1024;
+// The relay accepts 16 MiB WebSocket messages. Leave room for the response's
+// base64 secretbox envelope, as well as the RPC and relay framing.
+const MAX_RESPONSE_BODY: usize = 11 * 1024 * 1024;
 /// Open LAN event streams: per phone, per peer address, and in total.
 const MAX_LAN_STREAMS_PER_DEVICE: usize = 3;
 const MAX_LAN_STREAMS_PER_PEER: usize = 4;
@@ -1409,9 +1412,11 @@ impl Remote {
         };
         let Ok(response) = router.oneshot(request).await;
         let status = response.status().as_u16();
-        let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
-            .await
-            .unwrap_or_default();
+        let bytes = match axum::body::to_bytes(response.into_body(), MAX_RESPONSE_BODY).await {
+            Ok(bytes) => bytes,
+            // Don't send a successful empty body when a response couldn't be read.
+            Err(_) => return (502, json!({"error": "response_too_large"})),
+        };
         let value = serde_json::from_slice::<Value>(&bytes)
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
         if route == "/api/settings" && status == 200 {
@@ -2990,6 +2995,23 @@ mod tests {
         );
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_phone_response_is_an_error_not_an_empty_success() {
+        let remote = Remote::in_memory();
+        remote.lock().dispatch = Some((
+            Router::new().route(
+                "/api/sessions/codex/synthetic/events",
+                get(|| async { "x".repeat(MAX_RESPONSE_BODY + 1) }),
+            ),
+            "127.0.0.1:4747".parse().unwrap(),
+        ));
+        let (status, body) = remote
+            .dispatch("GET", "/api/sessions/codex/synthetic/events", Value::Null)
+            .await;
+        assert_eq!(status, 502);
+        assert_eq!(body["error"], "response_too_large");
     }
 
     #[tokio::test]

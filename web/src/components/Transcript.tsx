@@ -13,6 +13,7 @@ import { Skeleton } from './ui';
 import { BlockView, type PromptActions } from './TranscriptBlocks';
 import type { SessionEventsState } from './sessionEvents';
 import { LiveTail } from './LiveTail';
+import { EarlierScrollAnchor, shouldLoadEarlier } from './transcriptScroll';
 
 const noop = () => {};
 const NO_PENDING: Pending[] = [];
@@ -84,9 +85,8 @@ export const Transcript = memo(function Transcript({
   const box = useRef<HTMLDivElement>(null);
   const inner = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
-  const anchor = useRef<{ height: number; top: number } | null>(null);
   const [unseen, setUnseen] = useState(0);
-  const seenCount = useRef(0);
+  const seenLast = useRef<string | undefined>(undefined);
   const [following, setFollowing] = useState(true);
   const [showing, setShowing] = useState(false);
   const [waiting, setWaiting] = useState(false);
@@ -116,22 +116,23 @@ export const Transcript = memo(function Transcript({
     if (el && stick.current) el.scrollTop = el.scrollHeight;
   }, []);
 
-  // Keep the view pinned to the newest event unless the user scrolled up;
-  // after "Load earlier" keep the same content under the cursor.
+  // Keep the view pinned to the newest event unless the user scrolled up.
+  // EarlierScrollAnchor handles prepends independently from live updates.
   useLayoutEffect(() => {
     const el = box.current;
     if (!el) return;
-    if (anchor.current) {
-      el.scrollTop = el.scrollHeight - anchor.current.height + anchor.current.top;
-      anchor.current = null;
-    } else if (stick.current) {
+    if (stick.current) {
       el.scrollTop = el.scrollHeight;
-    } else if (blocks.length > seenCount.current) {
-      // Count the blocks that arrived while scrolled up.
-      const added = blocks.length - seenCount.current;
-      setUnseen((n) => n + added);
+    } else if (seenLast.current !== undefined) {
+      // Only count appended blocks, not older history inserted above the view.
+      const [offset, index] = seenLast.current.split(':').map(Number);
+      const added = blocks.filter(b => {
+        const [o, i] = b.key.split(':').map(Number);
+        return o > offset || o === offset && i > index;
+      }).length;
+      if (added) setUnseen(n => n + added);
     }
-    seenCount.current = blocks.length;
+    seenLast.current = blocks.at(-1)?.key;
   }, [blocks]);
   useLayoutEffect(pin, [pending.length, showing, pin]);
 
@@ -145,7 +146,8 @@ export const Transcript = memo(function Transcript({
       const h = entries[entries.length - 1]?.contentRect.height ?? 0;
       if (h === height) return;
       height = h;
-      if (!anchor.current) pin();
+      pin();
+      checkEarlierRef.current();
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -163,9 +165,11 @@ export const Transcript = memo(function Transcript({
         hidden = true;
         return;
       }
-      if (!hidden) return;
-      hidden = false;
-      el.scrollTop = stick.current ? el.scrollHeight : lastTop.current;
+      if (hidden) {
+        hidden = false;
+        el.scrollTop = stick.current ? el.scrollHeight : lastTop.current;
+      }
+      checkEarlierRef.current();
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -180,14 +184,21 @@ export const Transcript = memo(function Transcript({
     stick.current = near;
     setFollowing(near);
     if (near) setUnseen(0);
+    checkEarlierRef.current();
   };
 
-  const loadEarlier = () => {
-    const el = box.current;
-    if (el) anchor.current = { height: el.scrollHeight, top: el.scrollTop };
-    stick.current = false;
+  const lastEarlier = useRef(0);
+  const loadEarlier = useCallback(() => {
+    if (!state.hasOlder || state.older === 'loading') return;
+    lastEarlier.current = Date.now();
+    // If the initial scan contained no visible blocks, finding the first
+    // nonempty page is still opening the newest history. Keep its bottom pin.
+    if (blocks.length > 0) {
+      stick.current = false;
+      setFollowing(false);
+    }
     state.loadEarlier();
-  };
+  }, [state.hasOlder, state.older, state.loadEarlier, blocks.length]);
 
   const chapterToggle = useRef<HTMLButtonElement>(null);
   const [chapterOpen, setChapterOpen] = useState(false);
@@ -195,6 +206,29 @@ export const Transcript = memo(function Transcript({
   const [chapterDraft, setChapterDraft] = useState('');
   const [jump, setJump] = useState<string | null>(null);
   const [jumpFailed, setJumpFailed] = useState(false);
+  // Check on scroll, resize, and each committed cursor (including empty pages
+  // and a short transcript that doesn't have a scrollbar). On phones, pace
+  // automatic scans through sparse history to leave room for relay polling.
+  const autoTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const checkEarlier = useCallback(() => {
+    const el = box.current;
+    if (!el || !shouldLoadEarlier(el, state, Boolean(jump && !changesOnly))) return;
+    if (autoTimer.current !== undefined) return;
+    const delay = phoneMode() ? Math.max(0, 2000 - (Date.now() - lastEarlier.current)) : 0;
+    autoTimer.current = setTimeout(() => {
+      autoTimer.current = undefined;
+      if (box.current && shouldLoadEarlier(box.current, state, Boolean(jump && !changesOnly))) loadEarlier();
+    }, delay);
+  }, [state, jump, changesOnly, loadEarlier]);
+  const checkEarlierRef = useRef(checkEarlier);
+  checkEarlierRef.current = checkEarlier;
+  useEffect(() => {
+    checkEarlier();
+    return () => {
+      clearTimeout(autoTimer.current);
+      autoTimer.current = undefined;
+    };
+  }, [checkEarlier, blocks, state.nextBefore]);
   const chapterEntries = Object.entries(chapters ?? {}).filter((entry): entry is [string, string] => Boolean(entry[1]))
     .sort(([a], [b]) => Number(a.split(':')[0]) - Number(b.split(':')[0]) || Number(a.split(':')[1]) - Number(b.split(':')[1]));
   useLayoutEffect(() => {
@@ -242,11 +276,12 @@ export const Transcript = memo(function Transcript({
       </div>}
       {jump && !changesOnly && <LoadingMessage className="small muted chapter-status" />}
       {jumpFailed && !changesOnly && <p className="small inline-error chapter-status" role="alert">{t('chapter.missing')}</p>}
+      <EarlierScrollAnchor box={box} inner={inner} stick={stick} revision={state.earlierRevision}>
       <div ref={box} className="tx" onScroll={onScroll} tabIndex={0} role="log" aria-label={t('tx.label')} aria-live="off">
         <div ref={inner} className="tx-inner">
           {onUndoRewind && !changesOnly && <button className="link-btn small rewind-undo" onClick={onUndoRewind}>{t('rewind.undo')}</button>}
           {state.hasOlder && (
-            <Button type="button" small className="tx-earlier" disabled={state.older === 'loading'} onClick={loadEarlier}>
+            <Button type="button" small className="tx-earlier" disabled={state.older === 'loading'} aria-busy={state.older === 'loading'} aria-live="polite" onClick={loadEarlier}>
               {state.older === 'loading' ? t('common.loading') : t('tx.loadEarlier')}
             </Button>
           )}
@@ -265,7 +300,7 @@ export const Transcript = memo(function Transcript({
               </button>
             </InlineError>
           )}
-          {empty && !state.error && <p className="muted">{changesOnly ? t(state.hasOlder ? 'tx.noLoadedChanges' : 'tx.noChanges') : t(onChapter ? 'tx.emptyBookmark' : 'tx.empty')}</p>}
+          {empty && !state.error && (changesOnly || !state.hasOlder) && <p className="muted">{changesOnly ? t(state.hasOlder ? 'tx.noLoadedChanges' : 'tx.noChanges') : t(onChapter ? 'tx.emptyBookmark' : 'tx.empty')}</p>}
           {blocks.map((b, i) => (
             <BlockView key={b.key} block={b} readMore={state.readMore} actions={i === lastUser ? prompt : undefined} rewind={rewind} fork={fork} chapterName={chapters?.[b.key]} onChapter={onChapter} />
           ))}
@@ -292,6 +327,7 @@ export const Transcript = memo(function Transcript({
           )}
         </div>
       </div>
+      </EarlierScrollAnchor>
       {!following && blocks.length > 0 && (
         <button type="button" className="tx-new" onClick={toBottom}>
           <ArrowDown size={14} aria-hidden="true" />

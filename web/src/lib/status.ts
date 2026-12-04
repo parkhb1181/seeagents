@@ -170,7 +170,8 @@ export function groupByProject(
       archived.push(s);
       continue;
     }
-    if (!matchesQuery(m?.title ? { ...s, title: m.title } : s, query)) continue;
+    const title = m?.title?.trim();
+    if (!matchesQuery(title ? { ...s, title } : s, query)) continue;
     if (m?.pinned) {
       pinned.push(s);
       continue;

@@ -2434,7 +2434,7 @@ struct HistoryQuery {
 /// Every past session on this computer (not only the board's window), newest first.
 async fn get_history(Query(q): Query<HistoryQuery>) -> impl IntoResponse {
     let query = q.q.unwrap_or_default();
-    let provider = q.provider.filter(|p| p == "claude" || p == "codex");
+    let provider = q.provider.filter(|p| matches!(p.as_str(), "claude" | "codex" | "antigravity"));
     let limit = q.limit.unwrap_or(60);
     let page = tokio::task::spawn_blocking(move || {
         crate::board::history::history(&query, provider.as_deref(), limit)

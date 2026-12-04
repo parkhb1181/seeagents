@@ -18,10 +18,10 @@ pub mod redact;
 pub mod status;
 pub mod subagents;
 pub mod tokens;
+mod titles;
 pub mod tool_summary;
 pub mod transcript;
 
-use fancy_regex::Regex as FancyRegex;
 use process::{ProcessSnapshot, SessionProbe, attribute_writers};
 use redact::{redact, summary};
 use serde::Serialize;
@@ -80,6 +80,8 @@ pub struct Roots {
     pub antigravity: Vec<PathBuf>,
     /// Look up official titles in the Claude/Codex desktop indexes.
     pub desktop_titles: bool,
+    /// Explicit names from SeeAgents settings, keyed by provider:id.
+    pub renamed_titles: HashMap<String, String>,
     /// More folders laid out like `~/.claude/projects` (`sessions.extraClaudeRoots`).
     pub extra_claude_projects: Vec<PathBuf>,
     /// More folders laid out like `~/.codex/sessions` (`sessions.extraCodexRoots`).
@@ -165,6 +167,17 @@ impl Roots {
         if !settings.providers.antigravity {
             roots.antigravity.clear();
         }
+        roots.renamed_titles = settings
+            .extra
+            .get("sessionMeta")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, meta)| {
+                let title = str_field(meta, "title").trim();
+                (!title.is_empty()).then(|| (key.clone(), redact(title)))
+            })
+            .collect();
         roots.keep = settings
             .layout
             .panes
@@ -347,54 +360,107 @@ pub struct SubagentDetail {
 // Titles
 // ------------------------------------------------------------
 
-static AGENTS_WRAPPER: LazyLock<FancyRegex> =
-    LazyLock::new(|| FancyRegex::new(r"\A\s*#\s+AGENTS\.md\s+instructions(?:\s|$)").unwrap());
-static TAG_BLOCK: LazyLock<FancyRegex> =
-    LazyLock::new(|| FancyRegex::new(r"(?s)<([a-zA-Z_-]+)[^>]*>.*?</\1>").unwrap());
-static FIRST_SENTENCE: LazyLock<FancyRegex> =
-    LazyLock::new(|| FancyRegex::new(r"^(.+?[.!?。])(?=\s|$)").unwrap());
-
 /// Card title: first sentence only. A period must be followed by whitespace or
 /// the end, so names like AGENTS.md are not cut.
 pub fn first_sentence(line: &str) -> String {
-    FIRST_SENTENCE
-        .captures(line)
-        .ok()
-        .flatten()
-        .and_then(|c| c.get(1).map(|m| m.as_str().to_owned()))
-        .unwrap_or_else(|| line.to_owned())
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        if matches!(ch, '.' | '!' | '?' | '。' | '！' | '？')
+            && chars.peek().is_none_or(|(_, next)| next.is_whitespace())
+        {
+            return line[..i + ch.len_utf8()].to_owned();
+        }
+    }
+    line.to_owned()
 }
 
-/// `text` without `<tag>...</tag>` blocks. `replace_all` panics when the backtracking
-/// engine gives up (a very long prompt with a stray tag), which took the whole board
-/// down; here a match error keeps the text as it is.
-fn strip_tag_blocks(text: &str) -> std::borrow::Cow<'_, str> {
+/// Strip injected XML-style blocks in linear time. Unclosed wrappers are
+/// discarded rather than leaking their body or triggering regex backtracking.
+/// USER_REQUEST and pasted_content are wrappers around the actual user text.
+fn strip_tag_blocks(text: &str) -> String {
     let mut out = String::new();
-    let mut last = 0;
-    for m in TAG_BLOCK.find_iter(text) {
-        let Ok(m) = m else {
-            return std::borrow::Cow::Borrowed(text);
+    let mut rest = text;
+    let mut hidden: Option<&str> = None;
+    let mut depth = 0usize;
+    while let Some(start) = rest.find('<') {
+        if hidden.is_none() {
+            out.push_str(&rest[..start]);
+        }
+        rest = &rest[start + 1..];
+        let Some(end) = rest.find(['<', '>']) else {
+            // No complete tag; keep ordinary literal text outside a block.
+            if hidden.is_none() && !rest.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                out.push('<');
+                out.push_str(rest);
+            }
+            return out;
         };
-        out.push_str(&text[last..m.start()]);
-        last = m.end();
+        if rest.as_bytes()[end] != b'>' {
+            if hidden.is_none() {
+                out.push('<');
+            }
+            continue;
+        }
+        let raw = &rest[..end];
+        let closing = raw.starts_with('/');
+        let raw_name = raw.trim_start_matches('/');
+        let name_end = raw_name
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .unwrap_or(raw_name.len());
+        let name = &raw_name[..name_end];
+        if name.is_empty() || !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            if hidden.is_none() {
+                out.push('<');
+                out.push_str(raw);
+                out.push('>');
+            }
+        } else if let Some(block) = hidden {
+            if name == block {
+                if closing {
+                    depth -= 1;
+                    if depth == 0 {
+                        hidden = None;
+                    }
+                } else if !raw.ends_with('/') {
+                    depth += 1;
+                }
+            }
+        } else if !closing
+            && !raw.ends_with('/')
+            && !matches!(name, "USER_REQUEST" | "pasted_content")
+        {
+            hidden = Some(name);
+            depth = 1;
+        }
+        rest = &rest[end + 1..];
     }
-    if last == 0 {
-        return std::borrow::Cow::Borrowed(text);
+    if hidden.is_none() {
+        out.push_str(rest);
     }
-    out.push_str(&text[last..]);
-    std::borrow::Cow::Owned(out)
+    out
 }
 
-/// First line a human actually typed, skipping injected instruction wrappers
-/// and `<tag>...</tag>` blocks. Ported from agent-board `plain_request`.
+/// First line a human actually typed, skipping injected instruction wrappers.
 pub fn plain_request(text: &str) -> String {
-    if AGENTS_WRAPPER.is_match(text).unwrap_or(false) {
+    let text = text.trim_start();
+    let text = if text.starts_with("# AGENTS.md instructions") {
+        // A wrapper sometimes shares a record with the actual user request.
+        match text.split_once("</INSTRUCTIONS>") {
+            Some((_, after)) => after,
+            None => return String::new(),
+        }
+    } else {
+        text
+    };
+    if text.starts_with("Base directory for this skill:")
+        || text.starts_with("The following is a <SYSTEM_MESSAGE>")
+    {
         return String::new();
     }
     let stripped = strip_tag_blocks(text);
     stripped
         .lines()
-        .map(str::trim)
+        .map(|line| line.trim().trim_start_matches('#').trim())
         .find(|line| !line.is_empty() && !line.starts_with('<'))
         .map(first_sentence)
         .unwrap_or_default()
@@ -415,7 +481,6 @@ struct Parsed {
     /// whose prompts start with the same line.
     request_lines: Vec<String>,
     assistant: String,
-    custom_title: String,
     timestamp: String,
     /// Codex: this rollout belongs to a subagent thread.
     codex_subagent: bool,
@@ -560,9 +625,6 @@ fn apply_record(parsed: &mut Parsed, kind: LogKind, record: &Value) {
             if parsed.timestamp.is_empty() {
                 set_if_present(&mut parsed.timestamp, str_field(record, "timestamp"));
             }
-            if record_type == "custom-title" {
-                set_if_present(&mut parsed.custom_title, str_field(record, "customTitle"));
-            }
             let Some(message) = record.get("message").filter(|m| m.is_object()) else {
                 return;
             };
@@ -587,10 +649,11 @@ fn apply_record(parsed: &mut Parsed, kind: LogKind, record: &Value) {
         parsed.assistant = redact(&plain_request(&event.text));
     }
     if parsed.request.is_empty() && !request.is_empty() {
-        let line = plain_request(&redact(&request));
+        let visible = redact(&request);
+        let line = plain_request(&visible);
         if !line.is_empty() {
-            parsed.request = redact(&line);
-            parsed.request_lines = request_lines(&redact(&request));
+            parsed.request = summary(&line, 160);
+            parsed.request_lines = request_lines(&visible);
         }
     }
 }
@@ -613,7 +676,7 @@ fn request_lines(text: &str) -> Vec<String> {
 fn disambiguate_titles(sessions: &mut [&mut BoardSession], lines: &HashMap<String, Vec<String>>) {
     let mut same: HashMap<(Option<String>, String), Vec<usize>> = HashMap::new();
     for (i, s) in sessions.iter().enumerate() {
-        if !s.title.is_empty() {
+        if !s.title.is_empty() && lines.contains_key(&format!("{}:{}", s.provider, s.id)) {
             same.entry((s.cwd.clone(), s.title.clone()))
                 .or_default()
                 .push(i);
@@ -623,13 +686,13 @@ fn disambiguate_titles(sessions: &mut [&mut BoardSession], lines: &HashMap<Strin
         let hints: Vec<Option<String>> = members
             .iter()
             .map(|&i| {
-                let own = lines.get(&sessions[i].id)?;
+                let own = lines.get(&format!("{}:{}", sessions[i].provider, sessions[i].id))?;
                 own.iter()
                     .skip(1)
                     .find(|line| {
                         members.iter().filter(|&&j| j != i).all(|&j| {
                             lines
-                                .get(&sessions[j].id)
+                                .get(&format!("{}:{}", sessions[j].provider, sessions[j].id))
                                 .is_none_or(|other| !other.contains(line))
                         })
                     })
@@ -638,8 +701,9 @@ fn disambiguate_titles(sessions: &mut [&mut BoardSession], lines: &HashMap<Strin
             .collect();
         for (&i, hint) in members.iter().zip(hints) {
             if let Some(hint) = hint {
-                let title = format!("{} · {hint}", sessions[i].title);
-                sessions[i].title = summary(&title, 160);
+                let prefix = summary(&sessions[i].title, 32);
+                let title = format!("{prefix} · {hint}");
+                sessions[i].title = summary(&title, 60);
             }
         }
     }
@@ -665,7 +729,8 @@ fn first_request(path: &Path, kind: LogKind) -> FirstRequest {
     if let Some((len, modified, identity, hit)) =
         title_cache().lock().ok().and_then(|g| g.get(path).cloned())
         && signature.is_some_and(|(size, stamp, id)| {
-            id == identity && (size > len || (size, stamp) == (len, modified))
+            id == identity && ((size, stamp) == (len, modified)
+                || (size > len && (!hit.0.is_empty() || len >= 16 * 1024 * 1024)))
         })
     {
         return hit;
@@ -699,8 +764,7 @@ fn first_request(path: &Path, kind: LogKind) -> FirstRequest {
             }
         }
     }
-    if !found.0.is_empty()
-        && let Some((len, modified, identity)) = signature
+    if let Some((len, modified, identity)) = signature
         && let Ok(mut guard) = title_cache().lock()
     {
         if guard.len() > 4096 {
@@ -711,7 +775,7 @@ fn first_request(path: &Path, kind: LogKind) -> FirstRequest {
     found
 }
 
-type ParseCache = HashMap<PathBuf, (u64, Option<SystemTime>, Option<Parsed>)>;
+type ParseCache = HashMap<PathBuf, (u64, Option<SystemTime>, Option<(u64, u64)>, Option<Parsed>)>;
 
 fn parse_cache() -> &'static Mutex<ParseCache> {
     static CACHE: OnceLock<Mutex<ParseCache>> = OnceLock::new();
@@ -722,10 +786,10 @@ fn parse_cache() -> &'static Mutex<ParseCache> {
 /// values are held (events are masked when they are created).
 fn parse_session(kind: LogKind, path: &Path) -> Option<Parsed> {
     let meta = std::fs::metadata(path).ok()?;
-    let signature = (meta.len(), meta.modified().ok());
-    if let Some((len, modified, cached)) =
+    let signature = (meta.len(), meta.modified().ok(), tokens::file_identity(&meta));
+    if let Some((len, modified, identity, cached)) =
         parse_cache().lock().ok().and_then(|g| g.get(path).cloned())
-        && (len, modified) == signature
+        && (len, modified, identity) == signature
     {
         return cached;
     }
@@ -736,7 +800,7 @@ fn parse_session(kind: LogKind, path: &Path) -> Option<Parsed> {
         }
         guard.insert(
             path.to_path_buf(),
-            (signature.0, signature.1, parsed.clone()),
+            (signature.0, signature.1, signature.2, parsed.clone()),
         );
     }
     parsed
@@ -779,9 +843,7 @@ fn parse_session_uncached(kind: LogKind, path: &Path) -> Option<Parsed> {
     // The tail may contain a later prompt, not the title's first prompt.
     if !head_has_request {
         let first = first_request(path, kind);
-        if !first.0.is_empty() {
-            (parsed.request, parsed.request_lines) = first;
-        }
+        (parsed.request, parsed.request_lines) = first;
     }
     Some(parsed)
 }
@@ -931,30 +993,70 @@ fn doing_line(events: &[EventLine]) -> String {
     events.last().map(|l| l.text.clone()).unwrap_or_default()
 }
 
-fn desktop_title(roots: &Roots, kind: LogKind, id: &str) -> Option<String> {
+fn desktop_title(roots: &Roots, kind: LogKind, path: &Path, id: &str) -> Option<String> {
     if !roots.desktop_titles {
         return None;
     }
     let title = match kind {
         LogKind::Claude => crate::sessions::claude_desktop_title(id),
-        LogKind::Codex => crate::sessions::codex_desktop_title(id),
+        LogKind::Codex => crate::sessions::codex_title_for_path(path, id),
     }?;
-    (!title.trim().is_empty()).then(|| format_title(&title))
+    (!title.trim().is_empty()).then_some(title)
 }
 
-fn format_title(title: &str) -> String {
-    summary(title.trim_start_matches('#').trim_start(), 120)
+pub(crate) fn format_title(title: &str) -> String {
+    // Redact before shortening; collapse all whitespace to a single line.
+    let safe = redact(title);
+    summary(&safe.split_whitespace().collect::<Vec<_>>().join(" "), 120)
+}
+
+/// A provider title wins over the first prompt, and a CLI rename wins over
+/// generated metadata. Only the prompt-derived fallback is disambiguated.
+pub(crate) fn provider_title(roots: &Roots, kind: LogKind, path: &Path, id: &str) -> Option<String> {
+    let claude = if kind == LogKind::Claude {
+        titles::claude_titles(path)
+    } else {
+        titles::ClaudeTitles::default()
+    };
+    if !claude.custom.is_empty() {
+        return Some(claude.custom);
+    }
+    desktop_title(roots, kind, path, id)
+        .or_else(|| (!claude.ai.is_empty()).then_some(claude.ai))
+        .or_else(|| (!claude.summary.is_empty()).then_some(claude.summary))
+}
+
+/// Prompt-only cleanup: drop short leading [tags], but never the redaction
+/// marker, and preserve a prompt consisting solely of a tag.
+pub(crate) fn prompt_title(request: &str) -> String {
+    let safe = redact(request);
+    let original = safe.trim_start().trim_start_matches('#').trim_start();
+    let mut title = original;
+    while let Some(close) = match title.chars().next() {
+        Some('[') => Some(']'),
+        Some('［') => Some('］'),
+        Some('【') => Some('】'),
+        _ => None,
+    } {
+        let Some(end) = title.find(close) else { break };
+        if title[..end].chars().count() > 41 || title.starts_with(redact::MASK) {
+            break;
+        }
+        title = title[end + close.len_utf8()..].trim_start();
+    }
+    title = title.trim_start_matches([':', '：', '·', '-', '–', '—']).trim_start();
+    if title.is_empty() {
+        title = original;
+    }
+    summary(&title.split_whitespace().collect::<Vec<_>>().join(" "), 60)
 }
 
 fn transcript_title(parsed: &Parsed) -> String {
-    let title = if !parsed.custom_title.trim().is_empty() {
-        &parsed.custom_title
-    } else if !parsed.request.is_empty() {
-        &parsed.request
-    } else {
-        &parsed.assistant
-    };
-    format_title(title)
+    prompt_title(&parsed.request)
+}
+
+fn renamed_title(roots: &Roots, provider: &str, id: &str) -> Option<String> {
+    roots.renamed_titles.get(&format!("{provider}:{id}")).cloned()
 }
 
 fn codex_subagent_summary(
@@ -1205,8 +1307,14 @@ fn build_board_recording(
             candidate.activity
         };
         let lines = parsed.lines.clone();
-        if !parsed.request_lines.is_empty() {
-            prompt_lines.insert(parsed.id.clone(), parsed.request_lines.clone());
+        let provider = match candidate.kind {
+            LogKind::Claude => "claude",
+            LogKind::Codex => "codex",
+        };
+        let named = renamed_title(roots, provider, &parsed.id)
+            .or_else(|| provider_title(roots, candidate.kind, &candidate.path, &parsed.id));
+        if named.is_none() && !parsed.request_lines.is_empty() {
+            prompt_lines.insert(format!("{provider}:{}", parsed.id), parsed.request_lines.clone());
         }
 
         if candidate.kind == LogKind::Codex {
@@ -1219,8 +1327,7 @@ fn build_board_recording(
                 LogKind::Claude => "claude",
                 LogKind::Codex => "codex",
             },
-            title: desktop_title(roots, candidate.kind, &parsed.id)
-                .unwrap_or_else(|| transcript_title(parsed)),
+            title: named.unwrap_or_else(|| transcript_title(parsed)),
             project: folder_name(&parsed.cwd).map(|f| redact(&f)),
             cwd: Some(redact(&parsed.cwd)).filter(|c| !c.is_empty()),
             actual_cwd: Some(parsed.cwd.clone()).filter(|c| !c.is_empty()),
@@ -1274,7 +1381,7 @@ fn build_board_recording(
     total_subagents += agy_children;
     for (session, lines) in agy {
         if !lines.is_empty() {
-            prompt_lines.insert(session.id.clone(), lines);
+            prompt_lines.insert(format!("{}:{}", session.provider, session.id), lines);
         }
         counts.add(session.status);
         match session.status {
@@ -1464,6 +1571,8 @@ pub fn clear_caches() {
     }
     subagents::clear_cache();
     history::clear_cache();
+    titles::clear_cache();
+    crate::sessions::clear_desktop_title_caches();
     antigravity::clear_cache();
 }
 
@@ -2381,6 +2490,62 @@ mod tests {
     }
 
     #[test]
+    fn title_precedence_and_cached_claude_metadata_match_board_and_history() {
+        use std::io::Write;
+        let (base, mut roots) = temp_roots("native-titles");
+        let path = roots.claude_projects.as_ref().unwrap().join("project/session.jsonl");
+        write(&path, &[
+            json!({"type":"user","cwd":"/work/project","message":{"role":"user","content":"[TASK] <system-reminder>hidden</system-reminder> First real request"}}),
+            json!({"type":"summary","summary":"Provider summary","leafUuid":"leaf"}),
+            json!({"type":"ai-title","aiTitle":"Generated title","sessionId":"session"}),
+            // The title must survive after its record moves out of both windows.
+            json!({"type":"ignored","body":"a".repeat(512 * 1024)}),
+        ], 0);
+        let title = |roots: &Roots| {
+            let board = build_board_from(roots, SystemTime::now(), &ProcessSnapshot::reliable_empty(), true);
+            let board_title = all(&board).into_iter().find(|s| s.id == "session").unwrap().title.clone();
+            let past = history::history_from(roots, "", Some("claude"), 20);
+            assert_eq!(past.items[0].title, board_title);
+            board_title
+        };
+        assert_eq!(title(&roots), "Generated title");
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}", json!({"type":"custom-title","customTitle":"CLI rename","sessionId":"session"})).unwrap();
+        writeln!(file, "{}", json!({"type":"ignored","body":"b".repeat(512 * 1024)})).unwrap();
+        writeln!(file, "{}", json!({"type":"ai-title","aiTitle":"New generated title"})).unwrap();
+        assert_eq!(title(&roots), "CLI rename");
+        writeln!(file, "{}", json!({"type":"custom-title","customTitle":"Inherited name","sessionId":"parent-session"})).unwrap();
+        assert_eq!(title(&roots), "CLI rename", "a fork must not inherit a foreign rename");
+        roots.renamed_titles.insert("claude:session".into(), "My SeeAgents name".into());
+        assert_eq!(title(&roots), "My SeeAgents name");
+        let hit = history::history_from(&roots, "My SeeAgents name", None, 20);
+        assert_eq!(hit.total, 1);
+        roots.renamed_titles.clear();
+        drop(file);
+        write(&path, &[
+            json!({"type":"user","cwd":"/work/project","message":{"role":"user","content":"[TASK] <system-reminder>hidden</system-reminder> First real request"}}),
+            json!({"type":"summary","summary":"Provider summary"}),
+        ], 0);
+        assert_eq!(title(&roots), "Provider summary");
+        write(&path, &[
+            json!({"type":"user","cwd":"/work/project","message":{"role":"user","content":"[TASK] <system-reminder>hidden</system-reminder> First real request"}}),
+        ], 0);
+        assert_eq!(title(&roots), "First real request");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn title_fallback_removes_wrappers_and_bounds_unicode() {
+        let prompt = format!("# AGENTS.md instructions for /fixture\n<INSTRUCTIONS>injected</INSTRUCTIONS>\n<environment_context>hidden</environment_context>\n<USER_REQUEST>[TASK] {}\nsecond line</USER_REQUEST>", "작".repeat(90));
+        let name = prompt_title(&plain_request(&prompt));
+        assert_eq!(name, format!("{}…", "작".repeat(59)));
+        assert_eq!(name.chars().count(), 60);
+        assert_eq!(plain_request("<system-reminder>\nnever a title"), "");
+        assert_eq!(plain_request("Fix AGENTS.md. Next sentence"), "Fix AGENTS.md.");
+        assert_eq!(format_title("  Provider\n name  "), "Provider name");
+    }
+
+    #[test]
     fn same_prompt_header_sessions_get_their_own_line_in_the_title() {
         let (base, roots) = temp_roots("same-title");
         let codex = roots.codex_sessions.clone().unwrap();
@@ -2510,7 +2675,7 @@ mod tests {
             .unwrap();
         assert_eq!(parent.id, "session");
         assert_eq!(parent.model.as_deref(), Some("claude-sonnet-5-5"));
-        assert_eq!(parent.title, format!("첫 요청 {}", "길".repeat(60)));
+        assert_eq!(parent.title, format!("첫 요청 {}…", "길".repeat(54)));
         assert_eq!(parent.project.as_deref(), Some("claude-project"));
         assert_eq!(parent.subagents.len(), 1);
         assert_eq!(parent.subagents[0].agent_id, "child");

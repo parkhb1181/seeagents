@@ -1,3 +1,4 @@
+import { SessionLabel } from '../components/SessionLabel';
 import { useState } from 'react';
 import { ExternalLink, Power, RefreshCw, Settings as Gear } from 'lucide-react';
 import { api } from '../api';
@@ -106,9 +107,10 @@ export function Tray() {
                   <li key={sessionKey(s)}>
                     <a href={`#/?open=${encodeURIComponent(sessionKey(s))}`} target={MAIN_WINDOW}>
                       <StatusDot status={s.status} />
-                      <span className="row-text">
-                        {folderOf(s)} · {s.title || t('sidebar.untitled')}
-                      </span>
+                      <SessionLabel
+                        title={settings.sessionMeta?.[sessionKey(s)]?.title?.trim() || s.title || t('sidebar.untitled')}
+                        project={folderOf(s)}
+                      />
                       <span className={`small st-${s.status}`}>{t(`status.${s.status}`)}</span>
                     </a>
                   </li>

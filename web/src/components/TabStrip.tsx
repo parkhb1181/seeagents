@@ -1,3 +1,5 @@
+import { SessionLabel } from './SessionLabel';
+import { maskEmails } from '../lib/format';
 import { usePopoverFocus } from './usePopoverFocus';
 import { IconButton, InlineError, EmptyState, Button } from './common';
 import { useEffect, useMemo, useRef, useState, type RefObject, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
@@ -39,10 +41,10 @@ export interface TabStripProps {
   onOpenSession: (ref: PaneRef) => void;
 }
 
-/** Tab label for a pane: the session's folder and title, or the terminal's folder. */
+/** Primary tab label: the session title, or the terminal folder. */
 function tabTitle(p: LayoutPane, s: BoardSession | undefined, untitled: string): string {
   if (isTerminal(p)) return folderName(p.cwd);
-  return s ? `${folderOf(s)} · ${s.title || untitled}` : p.id;
+  return s ? s.title || untitled : p.id;
 }
 
 /**
@@ -148,6 +150,7 @@ export function TabStrip(props: TabStripProps) {
         {panes.map((p, i) => {
           const s = isTerminal(p) ? undefined : byKey.get(paneKey(p));
           const title = tabTitle(p, s, t('sidebar.untitled'));
+          const project = s ? folderOf(s) : undefined;
           const dragging = drag?.from === i;
           const terminalState = terminalStates?.[p.id] ?? 'connecting';
           const x = dragging ? drag.dx : shiftOf(i);
@@ -167,7 +170,7 @@ export function TabStrip(props: TabStripProps) {
                 className="tab-main"
                 aria-selected={i === focus}
                 tabIndex={i === focus ? 0 : -1}
-                title={isTerminal(p) ? p.cwd : title}
+                title={isTerminal(p) ? p.cwd : project ? `${title} · ${project}` : title}
                 onClick={() => !suppressClick.current && onFocus(i)}
                 onKeyDown={(e) => onTabKey(e, i)}
               >
@@ -183,7 +186,7 @@ export function TabStrip(props: TabStripProps) {
                     <ProviderMark provider={p.provider} size={11} />
                   </>
                 )}
-                <span className="tab-title">{title}</span>
+                <SessionLabel title={title} project={project} titleClassName="tab-title" />
                 {s && <span className="sr-only">{t(`status.${s.status}`)}</span>}
               </button>
               <button type="button" className="tab-close" tabIndex={-1} aria-label={t('tabs.close', { title })} title={isTerminal(p) ? t('tabs.closeTerminal', { name: title }) : t('tabs.close', { title })} onClick={() => onClose(i)}>
@@ -232,6 +235,8 @@ export function AddMenu({
   const box = useRef<HTMLDivElement>(null);
   const phone = phoneMode();
   const { meta, settings } = useSettings();
+  const sessionMeta = settings.sessionMeta;
+  const hideEmails = settings.privacy.mask || settings.privacy.redactSecrets;
   const [validating, setValidating] = useState(false);
   const validationLock = useRef(false);
   const mounted = useRef(false);
@@ -267,7 +272,10 @@ export function AddMenu({
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
     const items: (BoardSession | HistoryItem)[] = [...sessions];
     const seen = new Set(sessions.map(sessionKey));
-    for (const h of history) if (!seen.has(sessionKey(h))) items.push(h);
+    for (const h of history) if (!seen.has(sessionKey(h))) {
+      const custom = sessionMeta?.[sessionKey(h)]?.title?.trim();
+      items.push(custom ? { ...h, title: custom } : h);
+    }
     return items
       .sort((a, b) => (b.updated_at ?? '').localeCompare(a.updated_at ?? ''))
       .filter((s) => {
@@ -275,7 +283,7 @@ export function AddMenu({
         return words.every((w) => hay.includes(w));
       })
       .slice(0, 60);
-  }, [sessions, history, query]);
+  }, [sessions, history, query, sessionMeta]);
 
   const terminal = async (cwd: string) => {
     if (validationLock.current || !mounted.current) return;
@@ -410,9 +418,10 @@ export function AddMenu({
               >
                 {'status' in s && <StatusDot status={s.status} size={7} />}
                 <ProviderMark provider={s.provider} size={11} />
-                <span className="menu-text">
-                  {('status' in s ? folderOf(s) : s.folder || folderName(s.cwd || ''))} · {s.title || t('sidebar.untitled')}
-                </span>
+                <SessionLabel
+                  title={maskEmails(s.title || t('sidebar.untitled'), hideEmails)}
+                  project={maskEmails('status' in s ? folderOf(s) : s.folder || folderName(s.cwd || ''), hideEmails)}
+                />
                 {'status' in s && <span className="muted small">{t(`status.${s.status}`)}</span>}
               </MenuItemButton>
             );

@@ -82,6 +82,38 @@ export function earlierCursor(page: SessionEvents): number | undefined {
   return page.next_before === undefined ? page.events[0]?.offset : page.next_before ?? undefined;
 }
 
+/** One contiguous loaded window. The cursor is independent of visible events
+ * (empty scans through metadata/large records can still have older history). */
+export interface HistoryWindow {
+  events: ChatEvent[];
+  cursor?: number;
+}
+
+/** A poll can extend either end of the window, or replace it if the file was
+ * shortened or a gap couldn't be bridged. Never leave an unpageable hole. */
+export function applyNewestPage(prior: HistoryWindow, page: SessionEvents): HistoryWindow {
+  const cursor = earlierCursor(page);
+  const last = prior.events.at(-1);
+  const end = page.events.at(-1);
+  if (!end && page.has_older && (last || prior.cursor !== undefined)) return prior;
+  if (!last || cursor === undefined || cursor > last.offset || (end && end.offset < last.offset)) {
+    const events = structuralShare(prior.events, page.events);
+    return events === prior.events && cursor === prior.cursor ? prior : { events, cursor };
+  }
+  const events = mergeEvents(prior.events, page.events);
+  const next = prior.cursor === undefined ? undefined : Math.min(prior.cursor, cursor);
+  return events === prior.events && next === prior.cursor ? prior : { events, cursor: next };
+}
+
+/** An in-flight earlier read may have been overtaken by a poll/reset. */
+export function prependEarlierPage(prior: HistoryWindow, before: number, page: SessionEvents): HistoryWindow {
+  if (prior.cursor !== before) return prior;
+  const cursor = earlierCursor(page);
+  if ((page.has_older && cursor === undefined) || (cursor !== undefined && cursor >= before) ||
+      page.events.some(e => e.offset >= before)) throw new Error('Invalid earlier page cursor');
+  return { events: mergeEvents(page.events, prior.events), cursor };
+}
+
 /** Bridge pages missed between polls. After a long absence leave older history
  * to the pager instead of downloading the entire transcript in one request cycle. */
 export async function fillEventGap(

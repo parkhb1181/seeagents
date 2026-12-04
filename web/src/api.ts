@@ -50,6 +50,7 @@ import { phoneMode, phoneRequest } from './lib/phone';
 import { currentToken } from './lib/auth';
 import { forgetNewestPages, observeNewestPage, isLiveSnapshot, sseFrames, type LiveSnapshot } from './lib/live';
 import { Lru } from './lib/share';
+import { earlierCursor } from './lib/blocks';
 
 /** `VITE_MOCK=1` at build/dev time, or `?mock=1` in the URL, serves fixtures instead of the backend. */
 export const MOCK: boolean =
@@ -268,6 +269,14 @@ export const api = {
       try {
         const q = before !== undefined ? `&before=${before}` : verify ? '&verify=true' : '';
         const page = await request<SessionEvents>(`${base}/events?limit=${PAGE_SIZE}${q}`, { remember: before === undefined, signal });
+        // A failed/oversized transport response must not look like the end of history.
+        if (!page || !Array.isArray(page.events) || typeof page.has_older !== 'boolean') {
+          throw new ApiError(502, 'invalid_events_page');
+        }
+        const cursor = earlierCursor(page);
+        if (page.has_older && (cursor === undefined || !Number.isSafeInteger(cursor) || cursor < 0)) {
+          throw new ApiError(502, 'invalid_events_page');
+        }
         if (generation !== cacheGeneration) throw new DOMException('Settings changed', 'AbortError');
         if (before === undefined && !signal?.aborted) observeNewestPage(`${provider}:${id}`, page.events);
         return page;
@@ -277,7 +286,7 @@ export const api = {
         missing = e;
       }
     }
-    if (before !== undefined) return { events: [], has_older: false, partial: true };
+    if (before !== undefined) throw missing ?? new ApiError(404, 'events_route_missing');
     const detail = await request<SessionDetail>(base, { signal });
     // The session exists but the paged route answered 404: the route itself is missing.
     if (missing?.status === 405 || missing?.message === 'not_found') eventsRouteMissing = true;

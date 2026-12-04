@@ -40,6 +40,11 @@ impl FakeClaude {
     }
 
     async fn start(&self, prompt: &str) {
+        self.start_with_permissions(prompt, &perm::Picks::new())
+            .await;
+    }
+
+    async fn start_with_permissions(&self, prompt: &str, picks: &perm::Picks) {
         let slot = crate::sessions::owned::test_gate::slot().await;
         *self.slot.lock().unwrap() = Some(slot);
         start_claude(
@@ -48,6 +53,7 @@ impl FakeClaude {
             &self.id,
             prompt,
             vec![],
+            picks,
         )
         .await
         .unwrap();
@@ -121,4 +127,28 @@ async fn wait_for(description: &str, mut ready: impl FnMut() -> bool) {
     })
     .await
     .unwrap_or_else(|_| panic!("timed out waiting for {description}"));
+}
+
+#[tokio::test]
+async fn new_claude_has_initial_permissions_before_the_first_prompt() {
+    let fake = FakeClaude::new(
+        r#"
+printf '%s\n' "$@" > args
+IFS= read -r first
+printf '%s\n' "$first" > first.json
+echo '{"type":"result","is_error":false}'
+"#,
+    );
+    let picks = [("mode".into(), "plan".into())].into();
+    fake.start_with_permissions("make a plan", &picks).await;
+    let first = fake.read_json("first.json").await;
+    assert_eq!(first["message"]["content"][0]["text"], "make a plan");
+    assert!(
+        fs::read_to_string(fake.dir.join("args"))
+            .unwrap()
+            .lines()
+            .any(|arg| arg == "--permission-mode=plan")
+    );
+    assert_eq!(perm::get(ProviderKind::Claude, &fake.id), picks);
+    fake.wait_exit().await;
 }

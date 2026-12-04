@@ -2054,9 +2054,14 @@ pub async fn start(
     cwd: &Path,
     prompt: &str,
     choice: &Choice,
+    picks: &crate::sessions::perm::Picks,
 ) -> Result<String, String> {
     let reservation = super::make_room(None).await?;
     let (id, mut run) = open(bin, cwd, None, choice, reservation).await?;
+    if let Err(e) = crate::sessions::perm::initialize(AGY, &id, picks).await {
+        terminate(run.pid).await;
+        return Err(e);
+    }
     let mut owned = OWNED.lock().await;
     queue(&mut run, &id, prompt, 0, choice)?;
     register(&mut owned, &id, run);

@@ -828,6 +828,7 @@ pub async fn send(
         prompt,
         args,
         profile.flatten(),
+        perm::Picks::new(),
     )
     .await
     .inspect_err(|_| live::ended(provider, &target))?;
@@ -993,12 +994,14 @@ pub async fn start(
     bin: &Path,
     cwd: &Path,
     prompt: &str,
-    args: Vec<String>,
+    mut args: Vec<String>,
+    picks: perm::Picks,
 ) -> Result<(), String> {
     if cli != Cli::Agy {
         return Err("only Antigravity starts an owned conversation here".into());
     }
     let reservation = super::make_room(None).await?;
+    args.extend(perm::cli_args(cli.provider(), &picks));
     spawn(
         None,
         reservation,
@@ -1010,6 +1013,7 @@ pub async fn start(
         prompt,
         args,
         None,
+        picks,
     )
     .await?;
     Ok(())
@@ -1022,13 +1026,16 @@ pub async fn start_claude(
     cwd: &Path,
     id: &str,
     prompt: &str,
-    args: Vec<String>,
+    mut args: Vec<String>,
+    picks: &perm::Picks,
 ) -> Result<(), String> {
     let provider = ProviderKind::Claude;
     let profile = resolve_profile(provider, None, Some(id)).await?;
     let mut owned = OWNED.lock().await;
     let reservation = super::make_room(Some(&mut owned)).await?;
     let target = id.to_owned();
+    perm::initialize(provider, id, picks).await?;
+    args.extend(perm::cli_args(provider, picks));
     live::sent(provider, &target, prompt);
     spawn(
         Some(owned),
@@ -1041,6 +1048,7 @@ pub async fn start_claude(
         prompt,
         args,
         profile,
+        perm::Picks::new(),
     )
     .await
     .inspect_err(|_| live::ended(provider, &target))?;
@@ -1106,6 +1114,7 @@ async fn spawn(
     prompt: &str,
     args: Vec<String>,
     profile: ProfileEnv,
+    pending_picks: perm::Picks,
 ) -> Result<(), String> {
     let checkpoint = if cli == Cli::Agy && resume.is_none() {
         Some(crate::checkpoint::begin(cwd, prompt).await)
@@ -1287,6 +1296,7 @@ async fn spawn(
             at: chrono::Utc::now().timestamp_millis(),
         }),
         unnamed,
+        pending_picks,
         checkpoint,
         asks: HashMap::new(),
         in_turn,
@@ -1469,6 +1479,8 @@ struct Reader {
     watched: Option<String>,
     /// A new Antigravity conversation, held until it names itself.
     unnamed: Option<Owned>,
+    /// Initial permission picks, waiting for the CLI to name the session.
+    pending_picks: perm::Picks,
     first_message: Option<live::UserMsg>,
     checkpoint: Option<crate::checkpoint::Pending>,
     /// Claude control request id → approval id, while it waits.
@@ -1500,6 +1512,9 @@ impl Reader {
             && let Some(id) = seen.id
             && let Some(run) = self.unnamed.take()
         {
+            // Before publishing the newly named conversation, keep the picks
+            // that were used to start its process.
+            perm::remember(provider, &id, std::mem::take(&mut self.pending_picks)).await;
             {
                 let mut owned = OWNED.lock().await;
                 register(&mut owned, cli, &id, run);
@@ -2809,7 +2824,9 @@ mod tests {
 
         // 1. A message sent mid-turn: busy clears once Claude is idle.
         let id = new_uuid();
-        start_claude(&bin, &dir, &id, long, args()).await.unwrap();
+        start_claude(&bin, &dir, &id, long, args(), &perm::Picks::new())
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(1500)).await;
         send(
             Cli::Claude,

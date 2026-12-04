@@ -13,7 +13,7 @@ import { useSessionMeta } from '../state/app';
 import { QuotaRing } from './QuotaRing';
 import { ContextRing, fmtTokens } from './ContextRing';
 import { fromSlug, ModelCard } from './ModelCard';
-import { PermissionBar } from './PermissionModes';
+import { PermissionBar, PermissionLoad, PermissionMenu, useDraftPermissions } from './PermissionModes';
 import type { BoardSession, PaneRef, ShellResp, SlashCommand } from '../types';
 import { Menu, type MenuItem } from './Menu';
 import type { LiveSnapshot } from '../lib/live';
@@ -155,6 +155,7 @@ export const SessionComposer = memo(function SessionComposer({
   };
   const [forkNext, setForkNext] = useState(false);
   const [newNext, setNewNext] = useState(false);
+  const draftPermission = useDraftPermissions(session.provider);
   const attaching = images.filter(image => !image.path).length;
   const [plusOpen, setPlusOpen] = useState(false);
   const [dropping, setDropping] = useState(false);
@@ -416,20 +417,22 @@ export const SessionComposer = memo(function SessionComposer({
     deliver();
   };
 
+  const beginNew = () => {
+    if (!newNext) draftPermission.reset(session.provider);
+    setForkNext(false);
+    setNewNext(true);
+    setNotice({ tone: 'ok', text: t('composer.newHint') });
+    input.current?.focus();
+  };
+
   const startNew = () => {
     const prompt = text.trim();
-    if ((!prompt && images.length === 0) || bash) {
-      setForkNext(false);
-      setNewNext(true);
-      setNotice({ tone: 'ok', text: t('composer.newHint') });
-      input.current?.focus();
-      return;
-    }
+    if ((!prompt && images.length === 0) || bash || !draftPermission.ready) return;
     if (busy || sendLock.current || shellBusy || attaching > 0) return;
     sendLock.current = true;
     setBusy(true);
     api
-      .newSession({ provider: session.provider, cwd: session.cwd, prompt: withContext(prompt), ...choice })
+      .newSession({ provider: session.provider, cwd: session.cwd, prompt: withContext(prompt), ...choice, permission: draftPermission.picks })
       .then((r) => {
         setText((current) => current === text ? '' : current);
         setRuns((current) => current.filter((run) => !runs.includes(run)));
@@ -457,12 +460,7 @@ export const SessionComposer = memo(function SessionComposer({
     if (c.kind === 'app') {
       finishMenu();
       if (c.name === 'model' || c.name === 'effort') setCardOpen((n) => n + 1);
-      else if (c.name === 'new') {
-        setNewNext(true);
-        setForkNext(false);
-        setNotice({ tone: 'ok', text: t('composer.newHint') });
-        input.current?.focus();
-      }
+      else if (c.name === 'new') beginNew();
       else if (c.name === 'stop') stop();
       else if (c.name === 'fork') {
         setNewNext(false);
@@ -569,7 +567,7 @@ export const SessionComposer = memo(function SessionComposer({
     ...(canCompact
       ? [{ key: 'compact', label: t('ctx.compactNow'), shortcut: 'c', disabled: compacting || requestCompact || running || needs, onSelect: compactNow }]
       : []),
-    { key: 'new', separator: true, label: t('composer.new'), shortcut: 'n', disabled: busy || shellBusy || attaching > 0, onSelect: startNew },
+    { key: 'new', separator: true, label: t('composer.new'), shortcut: 'n', disabled: busy || shellBusy || attaching > 0, onSelect: beginNew },
     ...(resume && !onPhone
       ? [{ key: 'resume', label: <span className="menu-text">{t('act.copyResume')}</span>, onSelect: () => void copyText(resume).then(() => setNotice({ tone: 'ok', text: t('act.copiedResume') }), () => setNotice({ tone: 'error', text: t('act.copyFailed') })) }]
       : []),
@@ -772,7 +770,7 @@ export const SessionComposer = memo(function SessionComposer({
           <IconButton
             className="icon-act btn-send"
             label={session.status === 'running' ? t('composer.queueSend') : t('composer.send')}
-            disabled={locked || busy || attaching > 0 || (shellBusy && !bash) || ((!text.trim() || text.trim() === '!') && images.length === 0)}
+            disabled={locked || busy || (newNext && !draftPermission.ready) || attaching > 0 || (shellBusy && !bash) || ((!text.trim() || text.trim() === '!') && images.length === 0)}
             onClick={() => send()}
           >
             <CornerDownLeft size={18} aria-hidden="true" />
@@ -792,7 +790,12 @@ export const SessionComposer = memo(function SessionComposer({
             openSignal={cardOpen}
           />
         )}
-        {!live && <PermissionBar provider={session.provider} sessionId={session.id} />}
+        {newNext
+          ? draftPermission.axes
+            ? <PermissionMenu key="draft" provider={session.provider} axes={draftPermission.axes} picks={draftPermission.picks}
+                disabled={busy} onPick={draftPermission.pick} />
+            : <PermissionLoad failed={draftPermission.failed} retry={draftPermission.retry} />
+          : !live && <PermissionBar provider={session.provider} sessionId={session.id} />}
         {session.context && session.context.window > 0 && (
           <ContextRing
             used={session.context.used}

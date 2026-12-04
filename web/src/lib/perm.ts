@@ -1,4 +1,6 @@
 import type { TFn, TKey } from '../i18n';
+import type { BoardProvider } from '../types';
+import { phoneStorageKey } from './phone';
 
 /** How much an option lets the agent do without asking. */
 export type PermLevel = 'safe' | 'caution' | 'danger';
@@ -46,6 +48,38 @@ export function currentOption(axis: PermAxis, picks: PermPicks): string | null {
 /** Picks with `axis` set to `option`; the same object when nothing changes. */
 export function withPick(picks: PermPicks, axis: string, option: string): PermPicks {
   return picks[axis] === option ? picks : { ...picks, [axis]: option };
+}
+
+/** Keep only supported explicit picks. Untouched axes still defer to the CLI
+ * as before; a remembered choice takes precedence for that axis. */
+export function newSessionPicks(axes: PermAxis[], remembered: PermPicks): PermPicks {
+  return Object.fromEntries(axes.flatMap(axis => {
+    const value = remembered[axis.id];
+    return axis.options.some(o => o.id === value) ? [[axis.id, value]] : [];
+  }));
+}
+
+function preferenceKey(provider: BoardProvider): string {
+  return phoneStorageKey(`seeagents.newSession.permission.${provider}`);
+}
+
+/** Only the browser's own preferences, scoped to the provider and paired host.
+ * The server catalog filters stale or unknown options before they can be sent. */
+export function readPermissionPreference(provider: BoardProvider): PermPicks {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(preferenceKey(provider)) ?? '{}');
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    return Object.fromEntries(Object.entries(raw).filter(([, value]) => typeof value === 'string'));
+  } catch {
+    return {};
+  }
+}
+
+export function rememberPermissionPick(provider: BoardProvider, axis: string, option: string): void {
+  try {
+    const next = withPick(readPermissionPreference(provider), axis, option);
+    localStorage.setItem(preferenceKey(provider), JSON.stringify(next));
+  } catch { /* storage is optional; the current draft still has its choice */ }
 }
 
 function translated(t: TFn, key: string, fallback: string): string {

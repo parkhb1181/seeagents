@@ -76,3 +76,30 @@ result(barrier["id"], {})
     assert_eq!(fake.record("after-refusal").await, "session/set_mode");
     fake.close().await;
 }
+
+#[tokio::test]
+async fn new_conversation_applies_and_saves_mode_before_prompt() {
+    let fake = FakeAgy::new(
+        r#"
+mode = recv()
+assert mode["method"] == "session/set_mode"
+assert mode["params"]["modeId"] == "plan"
+result(mode["id"], {})
+prompt = recv()
+assert prompt["method"] == "session/prompt"
+record("first-prompt", prompt)
+result(prompt["id"], {"stopReason": "end_turn"})
+"#,
+    );
+    let picks = [("mode".into(), "plan".into())].into();
+    let id = fake
+        .start_with_permissions("make a plan", &picks)
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.record("first-prompt").await["params"],
+        prompt_params(&id, "make a plan")
+    );
+    assert_eq!(crate::sessions::perm::get(AGY, &id), picks);
+    fake.close().await;
+}

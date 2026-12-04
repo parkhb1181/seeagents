@@ -3635,6 +3635,26 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
+    #[test]
+    fn new_session_request_keeps_permission_picks() {
+        for (provider, picks) in [
+            ("claude", json!({"mode":"plan"})),
+            (
+                "codex",
+                json!({"approval":"untrusted","sandbox":"read-only"}),
+            ),
+            ("antigravity", json!({"mode":"accept-edits"})),
+        ] {
+            let req: NewSessionRequest = serde_json::from_value(json!({
+                "provider": provider, "prompt": "first", "permission": picks,
+            }))
+            .unwrap();
+            let permission = req.session.permission.unwrap();
+            assert_eq!(serde_json::to_value(&permission).unwrap(), picks);
+            assert!(sessions::perm::clean(req.session.provider, &permission).is_ok());
+        }
+    }
+
     fn temp_dir(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("seeagents-server-{tag}-{}", uuid::Uuid::new_v4()))
     }

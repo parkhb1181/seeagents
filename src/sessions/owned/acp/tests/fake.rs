@@ -45,13 +45,23 @@ impl FakeAgy {
     }
 
     pub(super) async fn start(&self, prompt: &str) -> Result<String, String> {
+        self.start_with_permissions(prompt, &Default::default())
+            .await
+    }
+
+    pub(super) async fn start_with_permissions(
+        &self,
+        prompt: &str,
+        picks: &crate::sessions::perm::Picks,
+    ) -> Result<String, String> {
         if self.slot.lock().unwrap().is_none() {
             let slot = test_gate::slot().await;
             *self.slot.lock().unwrap() = Some(slot);
         }
         // Unit-test processes have no previous ownership journal to reconcile.
         registry::mark_reconciled();
-        start(&self.bin, &self.dir, prompt, &Choice::default()).await
+        let choice = crate::sessions::acp_choice(&None, &None, picks);
+        start(&self.bin, &self.dir, prompt, &choice, picks).await
     }
 
     pub(super) async fn send(&self, prompt: &str) -> Result<(), String> {

@@ -984,7 +984,7 @@
         "untrusted": "Asks before any command not known to be safe",
         "on-request": "The model asks when it needs to",
         "auto-review": "A reviewer agent answers the approval requests",
-        "never": "Immediately allows pending tool requests in this session. Codex then follows the selected sandbox policy without asking.",
+        "never": "Codex follows the selected sandbox policy without asking for escalation. Pending requests are not automatically allowed.",
         "read-only": "Commands can read files but not change them",
         "workspace-write": "Commands can change files in the project folder",
         "danger-full-access": "No sandbox: commands can change anything and use the network"

@@ -2337,13 +2337,53 @@ async fn legacy_codex_resume(
         .unwrap_or_else(|| codex_delivery("native_cli")))
 }
 
-async fn monitor_new_codex(mut child: tokio::process::Child, dir: PathBuf) -> Result<(), String> {
+/// A legacy `codex exec` names the thread in its JSON output. Record the
+/// picks as soon as that id arrives, not after the process finishes its turn.
+async fn remember_new_codex(
+    stdout: impl tokio::io::AsyncRead + Unpin,
+    picks: perm::Picks,
+) -> Option<String> {
+    let mut stdout = tokio::io::BufReader::new(stdout);
+    let mut frame = Vec::new();
+    let mut id = None;
+    while let Ok(n) = owned::read_frame(&mut stdout, &mut frame).await {
+        if n == 0 {
+            break;
+        }
+        if let Ok(event) = serde_json::from_slice::<Value>(&frame)
+            && event["type"] == "thread.started"
+            && let Some(thread) = event["thread_id"].as_str().filter(|id| is_session_id(id))
+        {
+            perm::remember(ProviderKind::Codex, thread, picks).await;
+            id = Some(thread.to_owned());
+            break;
+        }
+        frame.clear();
+    }
+    // Keep draining even if a frame was too large; don't block the child on stdout.
+    let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
+    id
+}
+
+async fn monitor_new_codex(
+    mut child: tokio::process::Child,
+    dir: PathBuf,
+    picks: perm::Picks,
+) -> Result<(), String> {
     let stderr = child.stderr.take().expect("piped stderr");
     let stdout = child.stdout.take().expect("piped stdout");
     let errors = tokio::spawn(read_capped(stderr, 64 * 1024));
-    let events = tokio::spawn(read_capped(stdout, 64 * 1024));
+    let mut events = tokio::spawn(remember_new_codex(stdout, picks));
     let status = child.wait().await;
-    let (errors, events) = tokio::join!(finish_pipe(errors), finish_pipe(events));
+    let (errors, id) = tokio::join!(finish_pipe(errors), async {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), &mut events).await {
+            Ok(result) => result.ok().flatten(),
+            Err(_) => {
+                events.abort();
+                None
+            }
+        }
+    });
     let error = match status {
         Ok(s) if s.success() => return Ok(()),
         Ok(s) => format_cli_error(
@@ -2354,16 +2394,7 @@ async fn monitor_new_codex(mut child: tokio::process::Child, dir: PathBuf) -> Re
         ),
         Err(e) => e.to_string(),
     };
-    let key = events.ok().and_then(|(bytes, _)| {
-        bytes.split(|b| *b == b'\n').find_map(|line| {
-            let event: Value = serde_json::from_slice(line).ok()?;
-            if event["type"] != "thread.started" {
-                return None;
-            }
-            let id = event["thread_id"].as_str().filter(|id| is_session_id(id))?;
-            Some(format!("codex:{id}"))
-        })
-    });
+    let key = id.map(|id| format!("codex:{id}"));
     if let Some(key) = &key
         && let Ok(mut g) = run_tracker().lock()
     {
@@ -2773,7 +2804,6 @@ async fn start_session_in(
     let provider = req.provider;
     let picks = req.permission.clone().unwrap_or_default();
     let account = req.account.clone().filter(|a| !a.is_empty());
-    let perm_args = perm::cli_args(provider, &picks);
     let checkpoint = crate::checkpoint::begin(
         (provider != ProviderKind::Codex).then_some(dir.as_path()),
         prompt,
@@ -2785,7 +2815,7 @@ async fn start_session_in(
     let new_id: Option<String> = match provider {
         ProviderKind::Codex => {
             let choice = codex_choice(&req.model, &req.effort, &req.fast, &picks);
-            match owned::codex::start(bin, &dir, prompt, &choice).await {
+            match owned::codex::start(bin, &dir, prompt, &choice, &picks).await {
                 Ok(id) => Some(id),
                 Err(e) if owned::codex::unavailable(&e) => None,
                 Err(e) => return Err(e),
@@ -2793,14 +2823,14 @@ async fn start_session_in(
         }
         ProviderKind::Antigravity => {
             let choice = acp_choice(&req.model, &req.effort, &picks);
-            match owned::acp::start(bin, &dir, prompt, &choice).await {
+            match owned::acp::start(bin, &dir, prompt, &choice, &picks).await {
                 Ok(id) => Some(id),
                 Err(e) if owned::acp::unavailable(&e) => {
                     tracing::warn!(error = %e, "agy acp unavailable; using stream-json");
-                    let mut args =
+                    let args =
                         model_args(provider, req.model.as_deref(), req.effort.as_deref(), None);
-                    args.extend(perm_args);
-                    owned::stream::start(owned::stream::Cli::Agy, bin, &dir, prompt, args).await?;
+                    owned::stream::start(owned::stream::Cli::Agy, bin, &dir, prompt, args, picks)
+                        .await?;
                     // Named by agy once it answers: the board shows it then.
                     return Ok(StartNewSessionResp {
                         ok: true,
@@ -2819,14 +2849,14 @@ async fn start_session_in(
             if let Some(account) = &account {
                 crate::profiles::bind(provider, &id, account)?;
             }
-            let mut args = model_args(
+            let args = model_args(
                 provider,
                 req.model.as_deref(),
                 req.effort.as_deref(),
                 req.fast.as_deref(),
             );
-            args.extend(perm_args.iter().cloned());
-            if let Err(e) = owned::stream::start_claude(bin, &dir, &id, prompt, args).await {
+            if let Err(e) = owned::stream::start_claude(bin, &dir, &id, prompt, args, &picks).await
+            {
                 crate::profiles::unbind(provider, &id);
                 return Err(e);
             }
@@ -2835,11 +2865,6 @@ async fn start_session_in(
     };
     if let Some(id) = &new_id {
         checkpoint.finish(provider, id).await;
-    }
-    if let Some(id) = &new_id
-        && !picks.is_empty()
-    {
-        perm::remember(provider, id, picks.clone()).await;
     }
     if new_id.is_some() {
         return Ok(StartNewSessionResp {
@@ -2860,9 +2885,13 @@ async fn start_session_in(
             req.effort.as_deref(),
             req.fast.as_deref(),
         ))
-        .args(&perm_args)
+        .args(perm::cli_args(provider, &picks))
         .args(["--", prompt]);
-    let monitor = tokio::spawn(monitor_new_codex(spawn_legacy(&mut cmd)?, dir.clone()));
+    let monitor = tokio::spawn(monitor_new_codex(
+        spawn_legacy(&mut cmd)?,
+        dir.clone(),
+        picks,
+    ));
     early_result(monitor).await?;
     Ok(StartNewSessionResp {
         ok: true,
@@ -2876,6 +2905,40 @@ async fn start_session_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn legacy_codex_remembers_initial_picks_as_soon_as_thread_is_named() {
+        use tokio::io::AsyncWriteExt;
+        let id = uuid::Uuid::new_v4().to_string();
+        let picks: perm::Picks = [
+            ("approval".into(), "untrusted".into()),
+            ("sandbox".into(), "read-only".into()),
+        ]
+        .into();
+        let (reader, mut writer) = tokio::io::duplex(4096);
+        let task = tokio::spawn(remember_new_codex(reader, picks.clone()));
+        writer
+            .write_all(
+                format!(
+                    "{}\n",
+                    serde_json::json!({"type":"thread.started","thread_id":id})
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while perm::get(ProviderKind::Codex, &id) != picks {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // The CLI is still running; the selection is already visible.
+        assert!(!task.is_finished());
+        drop(writer);
+        assert_eq!(task.await.unwrap(), Some(id));
+    }
 
     #[test]
     fn reads_codex_titles_with_bundled_sqlite_without_creating_side_files() {

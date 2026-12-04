@@ -364,6 +364,7 @@ async fn agy_init_publishes_the_first_message_before_any_reply() {
     let id = new_uuid();
     let fake = FakeClaude::new(&format!(
         r#"
+printf '%s\n' "$@" > args
 IFS= read -r first
 echo '{{"event":"init","conversation_id":"{id}"}}'
 IFS= read -r finish
@@ -372,12 +373,14 @@ IFS= read -r finish
     let _slot = crate::sessions::owned::test_gate::slot().await;
     let p = ProviderKind::Antigravity;
     let rx = live::subscribe(p, &id);
+    let picks: perm::Picks = [("mode".into(), "accept-edits".into())].into();
     start(
         Cli::Agy,
         &fake.dir.join("claude"),
         &fake.dir,
         "hello",
         vec![],
+        picks.clone(),
     )
     .await
     .unwrap();
@@ -388,13 +391,20 @@ IFS= read -r finish
     .await;
     assert_eq!(rx.borrow().user.as_ref().unwrap().text, "hello");
     assert!(rx.borrow().running);
+    assert_eq!(perm::get(p, &id), picks);
+    assert!(
+        fs::read_to_string(fake.dir.join("args"))
+            .unwrap()
+            .lines()
+            .any(|arg| arg == "--mode=accept-edits")
+    );
     send(
         Cli::Agy,
         &fake.dir.join("claude"),
         Some(&fake.dir),
         &id,
         "finish",
-        vec![],
+        perm::cli_args(p, &picks),
         false,
     )
     .await

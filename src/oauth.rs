@@ -969,14 +969,14 @@ fn html_escape(text: &str) -> String {
 fn callback_html(addr: SocketAddr, ok: bool, msg: &str) -> String {
     let msg = html_escape(msg);
     let home = format!("http://{addr}");
-    let color = if ok { "#10b981" } else { "#ef4444" };
+    let color = if ok { "#92caa6" } else { "#ee9693" };
     let title = if ok { "Connected" } else { "Connection failed" };
     let body = format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>seeagents OAuth</title>
-<style>body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0b1020;color:#f1f5f9;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}}
-.card{{background:#131b31;border:1px solid #263253;border-radius:16px;padding:32px;max-width:440px;text-align:center}}
-h1{{color:{color};margin:0 0 12px;font-size:22px}}p{{color:#cbd5e1;line-height:1.5;font-size:14px}}
-a{{display:inline-block;margin-top:16px;padding:10px 18px;border-radius:10px;background:#3b82f6;color:#fff;text-decoration:none;font-weight:600}}</style></head>
+<style>body{{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#262624;color:#f5f4ef;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}}
+.card{{background:#30302e;border:1px solid #3e3e38;border-radius:16px;padding:32px;max-width:440px;text-align:center}}
+h1{{color:{color};margin:0 0 12px;font-size:22px}}p{{color:#c2c0b6;line-height:1.5;font-size:14px}}
+a{{display:inline-block;margin-top:16px;padding:10px 18px;border-radius:10px;background:#adce7d;color:#1f1e1d;text-decoration:none;font-weight:600}}</style></head>
 <body><div class="card"><h1>{title}</h1><p>{msg}</p><a href="{home}">Back to SeeAgents</a></div></body></html>"#
     );
     format!(

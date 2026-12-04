@@ -39,7 +39,7 @@ struct PhoneWebView: UIViewRepresentable {
         web.isInspectable = true
         #endif
         web.isOpaque = false
-        web.backgroundColor = UIColor(red: 0.06, green: 0.075, blue: 0.067, alpha: 1)
+        web.backgroundColor = UIColor(red: 38.0 / 255.0, green: 38.0 / 255.0, blue: 36.0 / 255.0, alpha: 1)
         web.scrollView.backgroundColor = web.backgroundColor
         // SwiftUI handles the container/keyboard; the phone page handles the
         // remaining visual viewport and CSS safe-area insets.

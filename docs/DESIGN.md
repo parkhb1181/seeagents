@@ -23,30 +23,31 @@ data for structure, copy and behaviour. Brand SVGs: `..\seeagents-brand\*.svg` n
 
 ## 2. Design tokens
 
-**60 : 30 : 10.** 60% base = warm neutrals for the reading area (panes, cards). 30% chrome = soft sage for the
-frame (sidebar, settings menu, tray "use next" card, quota tracks). 10% accent = lime, only on small things.
+**60 : 30 : 10.** 60% base = warm neutrals for the reading area (panes, cards). 30% chrome = soft sage
+(light) or warm neutral gray (dark) for the frame (sidebar, settings menu, tray "use next" card, quota tracks).
+10% accent = lime, only on small things.
 
 | token | light | dark | use |
 |---|---|---|---|
-| `--bg` (60%) | `#F3F4F1` | `#0F1311` | app background |
-| `--surface` (60%) | `#FBFBF9` | `#161B18` | panes, cards |
-| `--surface-2` | `#F6F7F3` | `#1C221F` | code/feed blocks, dock |
-| `--chrome` (30%) | `#E8EDE4` | `#151C18` | sidebar, settings menu, tray pick card |
-| `--chrome-ink` | `#1D3A32` | `#CFE3D6` | drop-target pill, quota bars on chrome |
-| `--border` | `#E2E5DE` | `#29302C` | 1px dividers |
-| `--text` | `#16201C` | `#EEF2EF` | |
-| `--text-2` | `#56605B` | `#A3ADA7` | secondary (≥4.5:1 on its surface) |
-| `--accent` (≤10%) | `#9BD33A` | `#A6E23A` | primary button, focused-pane top line, selected-row marker, #1 badge |
+| `--bg` (60%) | `#F3F4F1` | `#262624` | app background (including dark reading panes) |
+| `--surface` (60%) | `#FBFBF9` | `#30302E` | cards, raised controls, light panes |
+| `--surface-2` | `#F6F7F3` | `#3A3936` | code/feed blocks, dock |
+| `--chrome` (30%) | `#E8EDE4` | `#1F1E1D` | sidebar, settings menu, tray pick card |
+| `--chrome-ink` | `#1D3A32` | `#C2C0B6` | drop-target pill, quota bars on chrome |
+| `--border` | `#E2E5DE` | `#3E3E38` | 1px dividers |
+| `--text` | `#16201C` | `#F5F4EF` | |
+| `--text-2` | `#56605B` | `#C2C0B6` | secondary (≥4.5:1 on its surface) |
+| `--accent` (≤10%) | `#9BD33A` | `#A6E23A` | primary button, focused-pane top line, #1 badge |
 | `--accent-neon` | `#B6FF00` | `#B6FF00` | the logo only |
-| `--on-accent` | `#111111` | `#111111` | text/icons on accent — always ink |
+| `--on-accent` | `#111111` | `#1F1E1D` | text/icons on accent — always ink |
 | `--running` | `#2563EB` | `#60A5FA` | status running |
 | `--needs` | `#B45309` | `#F59E0B` | status needs-input (◆) |
 | `--failed` | `#B91C1C` | `#F87171` | status failed (▲) |
 | `--stopped` | `#B45309` | `#F59E0B` | status stopped (○ hollow) |
 | `--done` | `#71717A` | `#A1A1AA` | status done (✓) |
 
-Rules: the accent is never a large field (no lime cards, tabs or panels); selected things get a 3–4px lime rule
-or a lime badge instead. Neon is never text or a thin line on a light surface (1.2:1). Status is shown by **shape + label**, never
+Rules: the accent is never a large field (no lime cards, tabs or panels); selected sidebar rows use a quiet
+neutral fill without a lime side rule. Neon is never text or a thin line on a light surface (1.2:1). Status is shown by **shape + label**, never
 colour alone. Fonts: Noto Sans KR/system UI for text, JetBrains Mono (or system mono) for code, Space Grotesk 700 for
 the wordmark. Radius 8 (controls) / 12 (cards). Touch targets ≥ 32px desktop, ≥ 44px for primary actions.
 
@@ -56,7 +57,7 @@ the wordmark. Radius 8 (controls) / 12 (cards). Touch targets ≥ 32px desktop, 
    There is no Single/Split switch; one pane is simply a split of one.
    - **Sidebar (256px, collapsible to a 48px icon rail)**: head = logo + collapse button; search; groups *Needs input
      / Running / Needs attention (failed+stopped) / Done (collapsed, toggle)*; each row = status shape +
-     "folder · first request" + "pane N" badge if open; selected row = surface fill + 3px lime marker.
+     "folder · first request" + "pane N" badge if open; selected row = quiet neutral fill, no lime marker.
      **Foot** (pinned at the bottom): 5-hour quota for the top 3 accounts (thin bars, #1 in lime), then the
      "Accounts & limits" link and the settings gear.
      Click = open in focused pane. **Drag a row onto a pane** (Claude-desktop style): a name chip follows the

@@ -100,3 +100,10 @@ describe('usage quota cards in both themes', () => {
     expect(contrast('needs', 'usage-warning-test', tintedPalette)).toBeGreaterThanOrEqual(4.5);
   });
 });
+
+it.each([['dark', tokens], ['light', lightTokens]] as const)('keeps the running-agent badge and neutral zero legible in %s mode', (_theme, palette) => {
+  expect(contrast('on-accent', 'accent', palette)).toBeGreaterThanOrEqual(4.5);
+  for (const bg of ['chrome', 'surface', 'chrome-3']) {
+    expect(contrast('text-2', bg, palette)).toBeGreaterThanOrEqual(4.5);
+  }
+});

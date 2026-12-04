@@ -820,11 +820,8 @@ pub(super) fn board_sessions(
                 crate::models::ProviderKind::Antigravity,
                 &conversation.id,
             );
-        let busy = turn_busy(
-            is_busy(&conversation, now, thresholds.stale_seconds),
-            child_running,
-            owned_turn,
-        );
+        let own_busy = is_busy(&conversation, now, thresholds.stale_seconds);
+        let busy = turn_busy(own_busy, child_running, owned_turn);
         let limit = if !owned_turn && !child_running {
             let logged = scan.logged_limit.clone();
             logged.or_else(|| {
@@ -902,6 +899,8 @@ pub(super) fn board_sessions(
             model: Some(scan.model.clone()).filter(|m| !m.is_empty()),
             effort: None,
             status,
+            actively_running: status == Status::Running
+                && if owned { owned_turn } else { own_busy },
             writer: Writer::Unknown,
             reported_status: conversation
                 .summary
@@ -1143,6 +1142,7 @@ fn child_summary(
         agent_type: "subagent".to_owned(),
         description: summary(title.trim_start_matches('#').trim_start(), 160),
         status,
+        actively_running: status == Status::Running,
         finished: !status.is_live(),
         depth: 1,
         parent_agent_id: None,
@@ -1434,6 +1434,7 @@ mod tests {
 
         let run = find("conv-run");
         assert_eq!(run.status, Status::Running);
+        assert!(run.actively_running);
         assert_eq!(run.title, "Running task");
         let history = super::super::history::history_from(&roots, "Running task", Some(PROVIDER), 10);
         assert_eq!(history.total, 1);
@@ -1458,6 +1459,7 @@ mod tests {
 
         let ask = find("conv-ask");
         assert_eq!(ask.status, Status::Needs);
+        assert!(!ask.actively_running);
         assert_eq!(
             ask.title, "Pick a design",
             "falls back to the first request"
@@ -1473,6 +1475,7 @@ mod tests {
             "a working child agent keeps it running"
         );
         assert_eq!(done.subagent_counts.running, 1);
+        assert!(!done.actively_running);
         assert_eq!(done.doing, "All done.");
         assert_eq!(done.own_tokens.requests, 2);
         assert_eq!(done.tokens.requests, 3);
@@ -1480,6 +1483,7 @@ mod tests {
         assert_eq!(done.subagents.len(), 1);
         assert_eq!(done.subagents[0].agent_id, "conv-child");
         assert_eq!(done.subagents[0].status, Status::Running);
+        assert!(done.subagents[0].actively_running);
         let detail = crate::board::subagent_events_from(
             &roots,
             PROVIDER,

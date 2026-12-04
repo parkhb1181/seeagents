@@ -15,12 +15,16 @@ export type OpenAgent = (target: AgentTarget, trigger: HTMLButtonElement) => voi
 export function runningAgents(sessions: BoardSession[]) {
   const groups = [];
   let count = 0;
+  const seen = new Set<string>();
   for (const session of sessions) {
-    const children = orderSubagents(session.subagents.filter(sub => sub.status === 'running'));
-    const running = session.status === 'running';
+    const key = sessionKey(session);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const children = orderSubagents(session.subagents.filter(sub => sub.status === 'running' && !sub.finished && sub.actively_running !== false));
+    const running = session.status === 'running' && session.actively_running !== false;
     if (!running && !children.length) continue;
     count += Number(running) + children.length;
-    groups.push({ session, children });
+    groups.push({ session, running, children });
   }
   return { count, groups };
 }
@@ -49,11 +53,11 @@ export function AgentList({ agents, onSelect }: {
   const { settings: { privacy } } = useSettings();
   const mask = privacy.mask || privacy.redactSecrets;
   if (!agents.count) return <EmptyState>{t('agents.empty')}</EmptyState>;
-  return <ul className="agent-groups">{agents.groups.map(({ session, children }) => {
+  return <ul className="agent-groups">{agents.groups.map(({ session, running, children }) => {
     const { provider, id } = session;
     const title = maskEmails(session.title || t('sidebar.untitled'), mask);
     return <li key={sessionKey(session)}>
-      {session.status === 'running'
+      {running
         ? <AgentEntry provider={provider} title={title} status={session.status} elapsed={session.elapsed_seconds}
             onClick={() => onSelect({ provider, id })} />
         : <span className="agent-parent">{title}</span>}

@@ -581,88 +581,90 @@ export const SessionComposer = memo(function SessionComposer({
     c.scope === 'session' ? t('composer.scopeSession') : c.scope === 'project' ? t('composer.scopeProject') : c.scope === 'user' ? t('composer.scopeUser') : t('composer.scopeApp');
   return (
     <div className="composer">
-      {external && session.provider === 'claude' && !needs && (
-        <p className="takeover-note">
-          {toApp ? t('composer.toAppNote', { app }) : t('composer.takeoverNote', { app })}{' '}
-          <button type="button" className="link-btn" onClick={() => setToApp((v) => !v)}>
-            {toApp ? t('composer.takeoverBack') : t('composer.sendToApp', { app })}
-          </button>
-        </p>
-      )}
-      {asks.length > 0 && <PaneAsks asks={asks} onFailure={() => setNotice({ tone: 'error', text: t('approvals.failed') })} />}
-      {needs && asks.length === 0 && (
-        <div className="needs-card" role="group" aria-label={t('composer.needsTitle')}>
-          <span className="needs-title">
-            <StatusDot status="needs" /> {t('composer.needsTitle')}
-          </span>
-          {session.doing && (
-            <MaskedContent><code className="needs-ask">
-              <RichText text={session.doing} />
-            </code></MaskedContent>
-          )}
-          <div className="needs-foot">
-            <span>{session.managed ? t('composer.needsOwnedHelp') : t('composer.needsHelp')}</span>
-            {!onPhone && !session.managed && (
-              <IconButton className="icon-act" label={t('composer.goWindow')} onClick={goWindow}>
-                <SquareArrowOutUpRight size={18} aria-hidden="true" />
-              </IconButton>
+      <div className="composer-context">
+        {external && session.provider === 'claude' && !needs && (
+          <p className="takeover-note">
+            {toApp ? t('composer.toAppNote', { app }) : t('composer.takeoverNote', { app })}{' '}
+            <button type="button" className="link-btn" onClick={() => setToApp((v) => !v)}>
+              {toApp ? t('composer.takeoverBack') : t('composer.sendToApp', { app })}
+            </button>
+          </p>
+        )}
+        {asks.length > 0 && <PaneAsks asks={asks} onFailure={() => setNotice({ tone: 'error', text: t('approvals.failed') })} />}
+        {needs && asks.length === 0 && (
+          <div className="needs-card" role="group" aria-label={t('composer.needsTitle')}>
+            <span className="needs-title">
+              <StatusDot status="needs" /> {t('composer.needsTitle')}
+            </span>
+            {session.doing && (
+              <MaskedContent><code className="needs-ask">
+                <RichText text={session.doing} />
+              </code></MaskedContent>
             )}
-          </div>
-        </div>
-      )}
-      {runs.length > 0 && (
-        <div className="shell-runs" aria-label={t('composer.shellAttached')}>
-          {runs.map((r) => (
-            <div key={r.id} className="shell-run">
-              <div className="shell-run-head">
-                <code>$ {r.command}</code>
-                <span className="muted small">
-                  {r.error
-                    ? r.error
-                    : !r.result
-                      ? t('composer.shellRunning')
-                      : r.result.timed_out
-                        ? t('composer.shellTimeout')
-                        : r.result.exit_code !== 0
-                          ? t('composer.shellExit', { code: r.result.exit_code ?? '?' })
-                          : ''}
-                </span>
-                <IconButton
-                  label={t('composer.shellDiscard')}
-                  onClick={() => setRuns((x) => x.filter((y) => y.id !== r.id))}
-                >
-                  <X size={14} aria-hidden="true" />
+            <div className="needs-foot">
+              <span>{session.managed ? t('composer.needsOwnedHelp') : t('composer.needsHelp')}</span>
+              {!onPhone && !session.managed && (
+                <IconButton className="icon-act" label={t('composer.goWindow')} onClick={goWindow}>
+                  <SquareArrowOutUpRight size={18} aria-hidden="true" />
                 </IconButton>
-              </div>
-              {r.result && (r.result.stdout || r.result.stderr) && (
-                <pre className="shell-out">
-                  {r.result.stdout}
-                  {r.result.stderr && <span className="shell-err">{r.result.stderr}</span>}
-                </pre>
               )}
             </div>
-          ))}
-          <p className="muted small">{t('composer.shellAttached')}</p>
-        </div>
-      )}
-      {(images.length > 0 || attaching > 0) && (
-        <ul className="attach-strip" aria-label={t('composer.attach')}>
-          {images.map((img) => !img.path ? <li key={img.id} className="attach-pending" aria-busy="true" /> : (
-            <li key={img.id}>
-              <img src={img.preview} alt={t('composer.imageAlt')} />
-              <button
-                type="button"
-                className="attach-remove"
-                aria-label={t('composer.removeImage')}
-                title={t('composer.removeImage')}
-                onClick={() => setImages((l) => l.filter((x) => x.id !== img.id))}
-              >
-                <X size={12} aria-hidden="true" />
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
+          </div>
+        )}
+        {runs.length > 0 && (
+          <div className="shell-runs" aria-label={t('composer.shellAttached')}>
+            {runs.map((r) => (
+              <div key={r.id} className="shell-run">
+                <div className="shell-run-head">
+                  <code>$ {r.command}</code>
+                  <span className="muted small">
+                    {r.error
+                      ? r.error
+                      : !r.result
+                        ? t('composer.shellRunning')
+                        : r.result.timed_out
+                          ? t('composer.shellTimeout')
+                          : r.result.exit_code !== 0
+                            ? t('composer.shellExit', { code: r.result.exit_code ?? '?' })
+                            : ''}
+                  </span>
+                  <IconButton
+                    label={t('composer.shellDiscard')}
+                    onClick={() => setRuns((x) => x.filter((y) => y.id !== r.id))}
+                  >
+                    <X size={14} aria-hidden="true" />
+                  </IconButton>
+                </div>
+                {r.result && (r.result.stdout || r.result.stderr) && (
+                  <pre className="shell-out">
+                    {r.result.stdout}
+                    {r.result.stderr && <span className="shell-err">{r.result.stderr}</span>}
+                  </pre>
+                )}
+              </div>
+            ))}
+            <p className="muted small">{t('composer.shellAttached')}</p>
+          </div>
+        )}
+        {(images.length > 0 || attaching > 0) && (
+          <ul className="attach-strip" aria-label={t('composer.attach')}>
+            {images.map((img) => !img.path ? <li key={img.id} className="attach-pending" aria-busy="true" /> : (
+              <li key={img.id}>
+                <img src={img.preview} alt={t('composer.imageAlt')} />
+                <button
+                  type="button"
+                  className="attach-remove"
+                  aria-label={t('composer.removeImage')}
+                  title={t('composer.removeImage')}
+                  onClick={() => setImages((l) => l.filter((x) => x.id !== img.id))}
+                >
+                  <X size={12} aria-hidden="true" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
       <div
         className={`composer-box${locked ? ' locked' : ''}${bash ? ' bash' : ''}${dropping ? ' dropping' : ''}`}
         onDragOver={(e) => {

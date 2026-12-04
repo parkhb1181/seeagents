@@ -720,6 +720,22 @@ pub fn classify(probe: &Probe) -> Status {
     Status::Running
 }
 
+/// A stricter predicate for the running-agent counter. Board cards deliberately
+/// remain "running" during a recent-write grace period and when writer detection
+/// is unreliable; neither is evidence that a completed or stale turn is active.
+pub fn actively_running(status: Status, probe: &Probe) -> bool {
+    status == Status::Running
+        && !probe.tail.final_response
+        && !probe.tail.ended_with_error
+        && !probe.tail.aborted
+        && !probe.tail.approval_requested
+        && !matches!(probe.reported, Some(Reported::Idle | Reported::Waiting))
+        // Without a live writer, only recent activity is evidence of work,
+        // not the longer stopped-status grace period.
+        && (probe.writer == Writer::Alive
+            || probe.age_seconds <= probe.stale_seconds.min(ACTIVE_SECONDS))
+}
+
 /// [`classify`] with no registry data and the default stale threshold.
 pub fn classify_native(age_seconds: f64, writer: Writer, tail: &TailState) -> Status {
     classify(&Probe::new(age_seconds, writer, tail))
@@ -1019,6 +1035,50 @@ mod tests {
             classify_native(ACTIVE_SECONDS + 1.0, Writer::Unknown, &done),
             Status::Done
         );
+    }
+
+    #[test]
+    fn running_counter_excludes_grace_period_and_stale_unknown_writers() {
+        let done = TailState {
+            final_response: true,
+            ..Default::default()
+        };
+        let open = TailState::default();
+        let approval = TailState {
+            approval_requested: true,
+            ..Default::default()
+        };
+        let error = TailState {
+            ended_with_error: true,
+            ..Default::default()
+        };
+        for tail in [&done, &approval, &error] {
+            let probe = Probe::new(1.0, Writer::Unknown, tail);
+            assert_eq!(classify(&probe), Status::Running);
+            assert!(!actively_running(classify(&probe), &probe));
+        }
+        let old = Probe::new(STALE_SECONDS + 1.0, Writer::Unknown, &open);
+        assert_eq!(classify(&old), Status::Running);
+        assert!(!actively_running(classify(&old), &old));
+        let quiet = Probe::new(ACTIVE_SECONDS + 1.0, Writer::Absent, &open);
+        assert_eq!(classify(&quiet), Status::Running);
+        assert!(!actively_running(classify(&quiet), &quiet));
+        let long_running = Probe {
+            writer: Writer::Alive,
+            ..old
+        };
+        assert!(actively_running(classify(&long_running), &long_running));
+        let fresh = Probe::new(10.0, Writer::Unknown, &open);
+        assert!(actively_running(classify(&fresh), &fresh));
+        let idle = Probe {
+            reported: Some(Reported::Idle),
+            writer: Writer::Alive,
+            ..fresh
+        };
+        assert!(!actively_running(classify(&idle), &idle));
+        for status in [Status::Needs, Status::Done, Status::Failed, Status::Stopped] {
+            assert!(!actively_running(status, &fresh));
+        }
     }
 
     fn claude_pending(tool: &str, input: Value) -> TailState {

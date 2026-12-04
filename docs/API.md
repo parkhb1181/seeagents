@@ -235,7 +235,7 @@ BoardSnapshot {
 }
 BoardSession {
   id, provider: "claude" | "codex" | "antigravity", title, project, cwd, model, effort,
-  status, writer, reported_status,          // reported_status: Claude Code's own "busy" | "idle" | …, or null
+  status, actively_running, writer, reported_status, // reported_status: Claude Code's own "busy" | "idle" | …, or null
   needs: null | { source, kind, tool, command },   // only when status = "needs"
   doing, researching,                       // last card line, whether a lookup is in progress
   events: [ { text, kind, file } ],          // newest 6 card lines
@@ -247,7 +247,7 @@ BoardSession {
   limit?: { reset_at: string | null }       // session hit a usage limit
 }
 SubagentSummary {
-  agent_id, agent_type, description, status, finished, depth, parent_agent_id, model,
+  agent_id, agent_type, description, status, actively_running, finished, depth, parent_agent_id, model,
   started_at, updated_at, elapsed_seconds, tool_calls, tokens, now_doing, researching
 }
 TokenUsage { input, output, cache_creation, cache_read, total, requests, estimated }
@@ -256,6 +256,12 @@ TokenUsage { input, output, cache_creation, cache_read, total, requests, estimat
 Card lines: `file` lines carry the edited path in `text` (no prefix); `command` lines start with
 `$ `; `add` / `remove` lines start with `+` / `-`; `tool` lines carry a tool name. Groups are
 sorted newest first.
+
+`actively_running` is the stricter sidebar agent-counter signal. It excludes completed,
+waiting, failed and abandoned turns, even when the board retains a `running` status for
+its recent-write grace period. For native sessions without a confirmed writer,
+only recent, nonterminal transcript activity qualifies. A parent kept visible by
+an active child is not itself counted if its own turn is idle or finished.
 
 **When is a session `needs`?** (`needs.source` tells which rule fired)
 

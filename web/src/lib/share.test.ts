@@ -111,3 +111,12 @@ it('leaves a running pane stable when only its displayed elapsed time changes', 
   const realChange = { ...next, groups: { ...next.groups, running: [{ ...next.groups.running[0], doing: 'new activity' }] } };
   expect(shareBoard(board, realChange).groups.running[0].doing).toBe('new activity');
 });
+
+it('publishes strict activity changes even while the board remains in its running grace period', () => {
+  const row = { id: 'run', provider: 'codex', status: 'running', actively_running: true, subagents: [] };
+  const board = { generated_at: 'a', groups: { done: [], stopped: [], needs: [], running: [row], failed: [] } } as unknown as import('../types').BoardSnapshot;
+  const next = { ...board, generated_at: 'b', groups: { ...board.groups, running: [{ ...board.groups.running[0], actively_running: false }] } };
+  const shared = shareBoard(board, next);
+  expect(shared).not.toBe(board);
+  expect(shared.groups.running[0].actively_running).toBe(false);
+});

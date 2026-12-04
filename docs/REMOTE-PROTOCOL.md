@@ -147,7 +147,9 @@ last-seen time (registrations not seen for 90 days are forgotten), and one push 
 `/api/history`, `/api/commands`, `/api/approvals`, `/api/sessions/{provider}/{id}/events`,
 `/api/sessions/{provider}/{id}/subagents/{agent}`, `/api/sessions/{provider}/{id}/diff`, `/api/permission-modes`,
 `/api/sessions/{provider}/{id}/permission-mode`, `/api/sessions/{provider}/{id}/live`.
-Session transcript, subagent and diff reads accept `claude`, `codex` and `antigravity`.
+`GET /api/phone/board` bundles `/api/board` and `/api/approvals` into one read-only RPC
+(with independent board status and approvals results). It accepts no query or arbitrary subroutes.
+Older desktops fall back to the two individual reads. Session transcript, subagent and diff reads accept `claude`, `codex` and `antigravity`.
 
 `POST`: `/api/sessions/send` (no `cwd` from the phone: the desktop uses the board's),
 `/api/sessions/stop`, `/api/approvals/{id}`, `/api/sessions/{provider}/{id}/permission-mode`
@@ -162,15 +164,24 @@ windows, phone management.
 
 A paired phone starts or renews a live watch using the normal sealed RPC
 `GET /api/sessions/{provider}/{id}/live` (Claude, Codex or Antigravity; session
-must be on the board). The immediate reply is `{"ok":true,"ttl":45}`; live
+must be on the board). The immediate reply includes `ok`, `ttl:45`, and the initial
+`frame`; live
 snapshots follow over the existing encrypted SSE event channel as
 `{"type":"live","data":{"provider":"...","id":"...","snap":{...}},"ts":...}`.
 The snapshot uses desktop live-feed redaction, including holding back an
 unfinished word when masking is enabled. Long reply text is capped at 96 KiB
 (`data.cut=true`); the transcript remains the source for the full reply.
 Only the requesting device receives these frames. One watch per device is
-renewed every 15 seconds while its pane is focused and visible, replaced on
-session switch, or expires after 45 seconds (`?stop=1` also stops it).
+renewed every 25 seconds while its pane is focused and visible (5 seconds if the event
+channel is not ready), replaced on session switch, or expires after 45 seconds
+(`?stop=1` also stops it). A lagged event stream or a relay desktop connection change
+ends the stream so the phone reconnects and requests a current full snapshot.
+
+On a phone, the workspace is a session list and one conversation rather than a
+desktop grid. The list and latest transcript can paint from a size- and age-bounded,
+pairing-scoped encrypted device cache (not approval or account data), then refresh.
+The phone clears those snapshots when redaction is reported disabled, when the
+pairing is replaced/forgotten, or when access is revoked.
 
 Phone and external notifications apply the existing kind/away rules plus
 `phoneNotify.quietHours` (default true; desktop local quiet hours) and

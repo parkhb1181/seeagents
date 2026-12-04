@@ -21,7 +21,7 @@ export function nextDelay(base: number, ctx: DelayContext): number {
 /** How often a session's newest events are read: the focused pane closely, a running one often, the rest rarely. */
 export function eventsInterval(fast: boolean, running: boolean, phone: boolean): number {
   // A phone goes through the relay (60 requests a minute): slower, live events fill in.
-  if (phone) return fast ? 4000 : 20_000;
+  if (phone) return running && fast ? 6000 : 20_000;
   return fast ? 1000 : running ? 1500 : 10_000;
 }
 
@@ -58,6 +58,11 @@ export interface PollOptions<T> {
   hiddenFloor?: number;
   /** Shown before the first answer for this key (a cached copy), instead of nothing. */
   initial?: () => T | undefined;
+  /** Phones can suspend reads entirely while backgrounded. */
+  pauseWhenHidden?: boolean;
+  /** The caller has just obtained this value through another request. */
+  deferFirst?: boolean;
+  retryMs?: number;
 }
 
 /** Bound a poll through the last byte of its response body. */
@@ -71,7 +76,7 @@ export async function readPoll<T>(fetcher: (signal: AbortSignal) => Promise<T>, 
 }
 
 export function usePoll<T>(fetcher: (signal: AbortSignal) => Promise<T>, intervalMs: number, opts: PollOptions<T> = {}): PollState<T> {
-  const { enabled = true, key = '', hiddenFloor } = opts;
+  const { enabled = true, key = '', hiddenFloor, pauseWhenHidden = false, deferFirst = false, retryMs } = opts;
   const [data, setData] = useState<T | undefined>(() => opts.initial?.());
   const [error, setError] = useState<Error | null>(null);
   const [loading, setLoading] = useState(enabled);
@@ -100,7 +105,7 @@ export function usePoll<T>(fetcher: (signal: AbortSignal) => Promise<T>, interva
       setData(initialRef.current?.());
       setError(null);
     }
-    if (fresh) setLoading(enabled);
+    if (fresh && !deferFirst) setLoading(enabled);
     if (!enabled) {
       setLoading(false);
       return;
@@ -110,10 +115,11 @@ export function usePoll<T>(fetcher: (signal: AbortSignal) => Promise<T>, interva
     let fails = 0;
     let inFlight: AbortController | undefined;
     let again = false;
+    let paused: AbortController | undefined;
 
     const schedule = () => {
-      if (stopped) return;
-      const delay = nextDelay(intervalMs, {
+      if (stopped || (pauseWhenHidden && document.hidden)) return;
+      const delay = nextDelay(fails && retryMs ? retryMs : intervalMs, {
         hidden: document.hidden,
         offline: navigator.onLine === false,
         fails,
@@ -122,6 +128,7 @@ export function usePoll<T>(fetcher: (signal: AbortSignal) => Promise<T>, interva
       timer = setTimeout(() => void tick(), delay);
     };
     const tick = async () => {
+      if (stopped || (pauseWhenHidden && document.hidden)) return;
       if (inFlight) {
         again = true;
         return;
@@ -132,20 +139,20 @@ export function usePoll<T>(fetcher: (signal: AbortSignal) => Promise<T>, interva
       clearTimeout(timer);
       try {
         const value = await readPoll(fetcherRef.current, controller);
-        if (stopped || scope !== currentScope.current || revision !== scope.revision) return;
+        if (stopped || (controller === paused) || scope !== currentScope.current || revision !== scope.revision) return;
         fails = 0;
         answered.current = true;
         const share = shareRef.current;
         setData((cur) => (share ? share(cur, value) : value));
         setError((e) => (e === null ? e : null));
       } catch (e) {
-        if (stopped || scope !== currentScope.current || revision !== scope.revision) return;
+        if (stopped || (controller === paused) || scope !== currentScope.current || revision !== scope.revision) return;
         fails += 1;
         setError(e instanceof Error ? e : new Error(String(e)));
       } finally {
         inFlight = undefined;
         if (!stopped) {
-          setLoading(false);
+          if (controller !== paused) setLoading(false);
           if (again) {
             again = false;
             void tick();
@@ -157,10 +164,16 @@ export function usePoll<T>(fetcher: (signal: AbortSignal) => Promise<T>, interva
     };
     const wake = () => {
       if (!document.hidden) void tick();
+      else if (pauseWhenHidden) {
+        clearTimeout(timer);
+        again = false;
+        paused = inFlight;
+        inFlight?.abort();
+      }
     };
     kick.current = () => void tick();
     // A new key (or polling turned on) fetches now; a new interval only re-times.
-    if (fresh || turnedOn || !answered.current) void tick();
+    if (!deferFirst && (fresh || turnedOn || !answered.current)) void tick();
     else schedule();
     document.addEventListener('visibilitychange', wake);
     window.addEventListener('online', wake);
@@ -172,7 +185,7 @@ export function usePoll<T>(fetcher: (signal: AbortSignal) => Promise<T>, interva
       document.removeEventListener('visibilitychange', wake);
       window.removeEventListener('online', wake);
     };
-  }, [enabled, intervalMs, key, hiddenFloor, scope]);
+  }, [enabled, intervalMs, key, hiddenFloor, pauseWhenHidden, deferFirst, retryMs, scope]);
 
   const refresh = useCallback(() => kick.current(), []);
   const set = useCallback((value: T) => {

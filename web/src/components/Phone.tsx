@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useT } from '../i18n';
 import { APK_URL, enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerHosts, readHosts, switchHost, hostLabel } from '../lib/phone';
 import { useBoard } from '../state/app';
+import { clearPhoneSnapshots } from '../lib/phoneCache';
 import { Mark, StateCard } from './ui';
 import { CHANGED } from './Approvals';
 import { NOTICES } from './NoticesBar';
@@ -137,6 +138,8 @@ export function HostSwitcher() {
 function PhoneBridge() {
   const { t } = useT();
   const board = useBoard();
+  const translate = useRef(t);
+  translate.current = t;
   const refresh = useRef(board.refresh);
   refresh.current = board.refresh;
   const [push, setPush] = useState<'off' | 'on' | 'unsupported'>(() =>
@@ -163,13 +166,20 @@ function PhoneBridge() {
   }, []);
   useEffect(() => {
     const creds = loadCreds();
+    let pending: ReturnType<typeof setTimeout> | undefined;
+    const scheduleRefresh = () => {
+      if (pending || document.hidden) return;
+      pending = setTimeout(() => { pending = undefined; refresh.current(); }, 350);
+    };
+    // Approval mutations and remote board/notice bursts share one refresh.
+    window.addEventListener(CHANGED, scheduleRefresh);
+    let opened = false;
     const stop = subscribe((e) => {
       if (e.type === 'live') {
         window.dispatchEvent(new CustomEvent('seeagents:phone-live', { detail: e.data }));
         return;
       }
-      refresh.current();
-      window.dispatchEvent(new Event(CHANGED));
+      if (!document.hidden) scheduleRefresh();
       if (e.type === 'notice') {
         window.dispatchEvent(new Event(NOTICES));
         // Relay notifications arrive via Web Push. A LAN notification, where the
@@ -178,17 +188,25 @@ function PhoneBridge() {
         const wanted = (e.data as { push?: unknown[] } | null)?.push;
         if (creds?.via === 'lan' && wanted?.length && document.hidden &&
           typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-          try { new Notification('SeeAgents', { body: t('phoneApp.noticeBody'), tag: 'seeagents' }); } catch { /* unsupported */ }
+          try { new Notification('SeeAgents', { body: translate.current('phoneApp.noticeBody'), tag: 'seeagents' }); } catch { /* unsupported */ }
         }
       }
-    }, () => window.dispatchEvent(new Event('seeagents:phone-live-ready')),
+    }, () => {
+      if (opened) scheduleRefresh();
+      opened = true;
+      window.dispatchEvent(new Event('seeagents:phone-live-ready'));
+    },
     () => window.dispatchEvent(new Event('seeagents:phone-live-lost')));
-    return stop;
-  }, [t]);
+    return () => {
+      stop();
+      clearTimeout(pending);
+      window.removeEventListener(CHANGED, scheduleRefresh);
+    };
+  }, []);
 
   // A revoked phone gets 401s: forget the pairing so the next load asks for a QR.
   useEffect(() => {
-    if (board.error && [401, 404].includes((board.error as { status?: number }).status ?? 0)) setLost(true);
+    if (board.error && [401, 404].includes((board.error as { status?: number }).status ?? 0)) { clearPhoneSnapshots(); setLost(true); }
   }, [board.error]);
 
   if (lost) {
@@ -211,7 +229,7 @@ function PhoneBridge() {
     // Opened in the phone's browser (from the QR): offer the app. It runs in the same
     // browser and shares this page's storage, so it opens already paired.
     return (
-      <div className="phone-banner">
+      <div className="phone-banner phone-push-offer">
         {t('phoneApp.installApp')}{' '}
         <a className="link-btn" href={APK_URL} rel="noreferrer noopener">
           {t('phoneApp.installAction')}
@@ -232,7 +250,7 @@ function PhoneBridge() {
   }
   if (push !== 'off') return null;
   return (
-    <div className="phone-banner">
+    <div className="phone-banner phone-push-offer">
       {t('phoneApp.pushOffer')}{' '}
       <button type="button" className="link-btn" onClick={() => enablePush().then((ok) => setPush(ok ? 'on' : 'unsupported'), () => setPush('unsupported'))}>
         {t('phoneApp.pushOn')}

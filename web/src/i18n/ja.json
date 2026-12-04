@@ -570,6 +570,10 @@
     }
   },
   "phoneApp": {
+    "updating": "保存済みセッションを更新中…",
+    "connectToSend": "デスクトップに接続すると送信できます",
+    "sessions": "セッション一覧",
+    "openConversation": "会話を開く",
     "host": "コンピューター",
     "pairing": "スマホを接続中",
     "pairingBody": "コンピューターと接続しています。少々お待ちください。",

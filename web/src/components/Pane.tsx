@@ -103,6 +103,10 @@ export interface PaneProps {
   onOpenBranch: (ref: PaneRef) => void;
   /** Width weight set by the splitters. */
   style?: CSSProperties;
+  /** The phone stack retains the last pane for its draft, not its background requests. */
+  phoneActive?: boolean;
+  phoneReady?: boolean;
+  onBack?: () => void;
 }
 
 /**
@@ -135,6 +139,9 @@ function PaneView({
   onSwitch: switchAt,
   onOpenBranch,
   style,
+  phoneActive = true,
+  phoneReady = true,
+  onBack,
 }: PaneProps) {
   const { t } = useT();
   const [changesOnly, setChangesOnly] = useState(false);
@@ -199,9 +206,9 @@ function PaneView({
   // it to the desktop board, but its paged transcript is still available by id.
   const recovering = followed.current && !session;
   const archive = (phone || recovering) && hasTranscript && !session;
-  const state = useSessionEvents(paneRef, focused, hasTranscript && (Boolean(session) || archive), session?.status === 'running' || liveRunning, archive && !recovering);
+  const state = useSessionEvents(paneRef, focused, phoneActive && (!phone || visible) && hasTranscript && (Boolean(session) || archive), session?.status === 'running' || liveRunning, archive && !recovering);
   const reconnect = useFollowLive(feed, paneRef.provider, paneRef.id,
-    followed.current && visible && (!phone || focused && Boolean(session)), state.refresh);
+    followed.current && visible && phoneActive && phoneReady && (!phone || focused && Boolean(session)), state.refresh);
   const rewindMessages = useMemo(() => state.events.filter((e) => e.kind === 'user').map((e) => ({ offset: e.offset, text: e.text, at: e.timestamp })), [state.events]);
   const userTexts = useMemo(() => state.events.filter((e) => e.kind === 'user').map((e) => e.text), [state.events]);
   const userTextsRef = useRef(userTexts);
@@ -265,7 +272,7 @@ function PaneView({
 
       <PaneHeader
         paneRef={paneRef} session={session} getSessions={getSessions} onSwitch={onSwitch}
-        title={title} n={n} hasTranscript={hasTranscript} archive={archive}
+        title={title} n={n} hasTranscript={hasTranscript} archive={archive} onBack={onBack}
         changesOnly={changesOnly} review={review} terminal={terminal}
         onToggleChanges={() => setChangesOnly(v => !v)} onToggleReview={() => setReview(v => !v)}
         onToggleTerminal={() => setTerminal(!terminal)} onClose={showClose ? () => onClose(index) : undefined}
@@ -301,10 +308,10 @@ function PaneView({
           {rewindTarget !== undefined && <RewindDialog session={session} target={rewindTarget} messages={rewindMessages}
             onClose={() => setRewindTarget(undefined)}
             onBranch={(id) => { setRewindTarget(undefined); if (rewindTarget?.after) onOpenBranch({ provider: session.provider, id }); else onSwitch({ provider: session.provider, id }); }} />}
-          {hasTranscript && showDock && session.subagents.length > 0 && (
+          {phoneActive && hasTranscript && showDock && session.subagents.length > 0 && (
             <SubagentDock provider={session.provider} sessionId={session.id} subs={session.subagents} />
           )}
-          <SessionComposer session={session} account={account} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} refreshBoard={refreshBoard} />
+          <SessionComposer phoneActive={phoneActive} phoneReady={phoneReady} session={session} account={account} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} refreshBoard={refreshBoard} />
           {terminal && !phoneMode() && (
             <TerminalDrawer pane={paneRef} onCollapse={() => setTerminal(false)} />
           )}

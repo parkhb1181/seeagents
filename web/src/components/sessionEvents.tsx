@@ -112,6 +112,13 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
     paging.current?.abort();
     paging.current = null;
   }, []);
+  useEffect(() => {
+    if (!phone || reading) return;
+    // Leaving the phone conversation also stops an in-flight older-page scan.
+    paging.current?.abort();
+    paging.current = null;
+    setOlder('idle');
+  }, [phone, reading]);
   const [missing, setMissing] = useState(false);
   const verify = useRef(false);
   const poll = usePoll(async (signal) => {
@@ -152,7 +159,7 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
 
   const loadEarlier = useCallback(() => {
     const before = historyRef.current.cursor;
-    if (before === undefined || paging.current) return;
+    if (!reading || before === undefined || paging.current) return;
     const generation = readGeneration.current;
     const ctl = new AbortController();
     paging.current = ctl;
@@ -178,7 +185,7 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
     ).finally(() => {
       if (paging.current === ctl) paging.current = null;
     });
-  }, [provider, id, commitHistory]);
+  }, [provider, id, commitHistory, reading]);
 
   const partial = page ? Boolean(page.partial) : Boolean(cached?.partial);
   const activeRun = page ? Boolean(page.active_run) : Boolean(cached?.activeRun);

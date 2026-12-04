@@ -22,6 +22,7 @@ const DEBOUNCE_MS = 250;
 export function PastSessions({
   query,
   active = true,
+  stack = false,
   hide,
   paneNumbers,
   onOpen,
@@ -29,6 +30,7 @@ export function PastSessions({
 }: {
   query: string;
   active?: boolean;
+  stack?: boolean;
   /** Session keys already listed above (on the board). */
   hide: Set<string>;
   paneNumbers: Map<string, number>;
@@ -104,7 +106,7 @@ export function PastSessions({
                 <span className="group-title">{maskEmails(group[0].folder ?? group[0].provider, hideEmails)}</span>
               </h3>
               <ul>
-                {group.map(item => <HistorySessionRow key={sessionKey(item)} item={item} paneNo={paneNumbers.get(sessionKey(item))} onOpen={onOpen} onOpenNew={onOpenNew} />)}
+                {group.map(item => <HistorySessionRow key={sessionKey(item)} item={item} stack={stack} paneNo={paneNumbers.get(sessionKey(item))} onOpen={onOpen} onOpenNew={onOpenNew} />)}
               </ul>
             </section>
           ))}
@@ -117,8 +119,9 @@ export function PastSessions({
 }
 
 /** History and archive fallback rows use the same metadata actions as board rows. */
-export function HistorySessionRow({ item, paneNo, onOpen, onOpenNew }: {
+export function HistorySessionRow({ item, paneNo, onOpen, onOpenNew, stack = false }: {
   item: HistoryItem;
+  stack?: boolean;
   paneNo: number | undefined;
   onOpen: (ref: PaneRef) => void;
   onOpenNew: (ref: PaneRef) => void;
@@ -145,7 +148,7 @@ export function HistorySessionRow({ item, paneNo, onOpen, onOpenNew }: {
 ${maskEmails(item.cwd, hideEmails)}`}
         {...context.bindings(key)} aria-expanded={Boolean(anchor)}
         onKeyDown={e => { if (!context.onKeyDown(key, e) && e.key === 'F2') { e.preventDefault(); setRenaming(true); } }}
-        onClick={e => { setAnchor(undefined); if (e.metaKey || e.ctrlKey) onOpenNew(ref); else onOpen(ref); }}>
+        onClick={e => { setAnchor(undefined); if (!stack && (e.metaKey || e.ctrlKey)) onOpenNew(ref); else onOpen(ref); }}>
         <ProviderMark provider={item.provider} size={12} />
         <SessionLabel title={maskEmails(name, hideEmails)} project={project} titleClassName="row-text" />
         <span className="row-end">
@@ -160,12 +163,12 @@ ${maskEmails(item.cwd, hideEmails)}`}
         </IconButton>
       </span>
       {anchor && <Menu anchor={anchor} align={anchor.point ? 'left' : 'right'} label={t('sidebar.rowMenu', { title: label })} onClose={() => setAnchor(undefined)} items={[
-        { key: 'open', label: t('tabs.openSession'), onSelect: () => onOpen(ref) },
-        { key: 'new', label: t('sidebar.openNew'), onSelect: () => onOpenNew(ref) },
+        { key: 'open', label: t(stack ? 'phoneApp.openConversation' : 'tabs.openSession'), onSelect: () => onOpen(ref) },
+        ...(!stack ? [{ key: 'new', label: t('sidebar.openNew'), onSelect: () => onOpenNew(ref) }] : []),
         ...sessionMenuItems(t, item, m, {
           update: change => update(key, change),
           rename: () => setRenaming(true),
-          openFolder: phoneMode() ? undefined : () => openSessionFolder(item, setError),
+          openFolder: phoneMode() || stack ? undefined : () => openSessionFolder(item, setError),
         }),
       ]} />}
       {renaming && <SessionNameDialog name={name} onSave={title => update(key, { title })} onClose={() => setRenaming(false)} />}

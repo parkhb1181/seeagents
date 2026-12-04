@@ -1033,13 +1033,20 @@ pub fn current() -> Arc<Settings> {
     applied().unwrap_or_else(|| DEFAULT_SETTINGS.clone())
 }
 
+/// Replace the settings snapshot, reporting an actual theme preference change.
+fn replace_current(slot: &RwLock<Option<Arc<Settings>>>, settings: Settings) -> bool {
+    let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
+    let previous = guard.as_deref().unwrap_or(&DEFAULT_SETTINGS);
+    let theme_changed = previous.theme != settings.theme;
+    *guard = Some(Arc::new(settings));
+    theme_changed
+}
+
 /// Publish new settings to the whole process and apply the ones that are plain switches.
 pub fn set_current(settings: Settings) {
     crate::board::redact::set_enabled(settings.privacy.redact_secrets);
-    let next = Some(Arc::new(settings));
-    match CURRENT.write() {
-        Ok(mut guard) => *guard = next,
-        Err(poisoned) => *poisoned.into_inner() = next,
+    if replace_current(&CURRENT, settings) {
+        crate::desktop::notify_theme_changed();
     }
 }
 
@@ -1055,6 +1062,22 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn publishing_settings_detects_only_theme_preference_changes() {
+        let slot = RwLock::new(None);
+        let defaults = Settings::default();
+        assert!(!replace_current(&slot, defaults.clone()));
+        let dark = apply_patch(&defaults, &json!({"theme": "dark"})).unwrap();
+        assert!(replace_current(&slot, dark.clone()));
+        assert_eq!(slot.read().unwrap().as_ref().unwrap().theme, "dark");
+        let unrelated = apply_patch(&dark, &json!({"clock": "12h"})).unwrap();
+        assert!(!replace_current(&slot, unrelated));
+        let light = apply_patch(&dark, &json!({"theme": "light"})).unwrap();
+        assert!(replace_current(&slot, light));
+        assert!(replace_current(&slot, defaults.clone()));
+        assert!(!replace_current(&slot, defaults));
+    }
 
     #[test]
     fn quota_thresholds_and_price_overrides_are_validated() {

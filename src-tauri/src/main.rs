@@ -350,6 +350,18 @@ fn start(app: &mut tauri::App) -> Result<(), StartError> {
 
     tauri::async_runtime::spawn(follow(handle.clone()));
     tauri::async_runtime::spawn(updates::run(handle.clone()));
+    // Settings are published by the embedded server after a successful save.
+    // Do not wait for the slower board polling loop to update native chrome.
+    let appearance = handle.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            desktop::theme_changed().await;
+            if appearance.state::<Shell>().is_quitting() {
+                break;
+            }
+            shell::sync_theme(&appearance);
+        }
+    });
     // Sessions dragged out of the window (or "Open in new window") get their own window.
     let windows = handle.clone();
     tauri::async_runtime::spawn(async move {

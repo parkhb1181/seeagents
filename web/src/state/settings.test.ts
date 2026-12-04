@@ -1,7 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import { deepMerge } from '../lib/poll';
 import { DEFAULT_SETTINGS } from './defaults';
-import { compactMinuteOptions, diagnostics, legacyPhonePreferences, withoutInvalidField } from './settings';
+import { compactMinuteOptions, diagnostics, legacyPhonePreferences, observedThemeUpdate, withoutInvalidField } from './settings';
+
+describe('shared theme preference', () => {
+  it('follows explicit and system themes saved by another window', () => {
+    for (const theme of ['light', 'dark', 'system'] as const) {
+      expect(observedThemeUpdate(theme, { clock: '12h' }, null)).toBe(theme);
+    }
+  });
+
+  it('does not overwrite a pending or in-flight theme change', () => {
+    expect(observedThemeUpdate('light', { theme: 'dark' }, null)).toBeUndefined();
+    expect(observedThemeUpdate('dark', null, { theme: 'system' })).toBeUndefined();
+  });
+});
 
 describe('diagnostics export', () => {
   it('exports only the listed fields even when the server adds new ones', () => {

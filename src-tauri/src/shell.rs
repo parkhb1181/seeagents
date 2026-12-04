@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, PhysicalSize, Url, WebviewUrl, WebviewWindow,
+    AppHandle, Manager, PhysicalPosition, PhysicalSize, Theme, Url, WebviewUrl, WebviewWindow,
     webview::{NewWindowResponse, WebviewWindowBuilder},
     window::Color,
 };
@@ -123,6 +123,51 @@ fn hash_of(url: &Url) -> String {
     }
 }
 
+/// Keep "system" as an unset override so the native window follows OS changes.
+fn native_theme(preference: &str) -> Option<Theme> {
+    match preference {
+        "dark" => Some(Theme::Dark),
+        "light" => Some(Theme::Light),
+        _ => None,
+    }
+}
+
+fn current_theme() -> Option<Theme> {
+    native_theme(&seeagents::settings::current().theme)
+}
+
+/// Apply the saved preference to every window, including hidden ones. Read it
+/// on the main thread so a queued update cannot restore an older preference.
+pub fn sync_theme(app: &AppHandle) {
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        let theme = current_theme();
+        for window in handle.webview_windows().into_values() {
+            if let Err(error) = window.set_theme(theme) {
+                tracing::warn!(%error, window = window.label(), "could not update window theme");
+            }
+        }
+    }) {
+        tracing::warn!(%error, "could not schedule window theme update");
+    }
+}
+
+/// All desktop windows start with the saved theme before their first frame.
+fn build_window(
+    builder: WebviewWindowBuilder<'_, tauri::Wry, AppHandle>,
+    app: &AppHandle,
+    port: u16,
+) -> tauri::Result<WebviewWindow> {
+    let theme = current_theme();
+    let window = guard_navigation(builder.theme(theme), app, port).build()?;
+    // A settings change may have arrived while the window was being created,
+    // before it was registered for sync_theme's iteration.
+    if current_theme() != theme {
+        sync_theme(app);
+    }
+    Ok(window)
+}
+
 /// Windows only ever show our own server. Anything else opens in the default browser.
 fn guard_navigation<'a>(
     builder: WebviewWindowBuilder<'a, tauri::Wry, AppHandle>,
@@ -190,7 +235,7 @@ pub fn create_main(app: &AppHandle, show: bool) -> tauri::Result<WebviewWindow> 
         .visible(false);
     // The window-state plugin restores the saved size and position while the window is
     // still hidden, so it never jumps.
-    let window = guard_navigation(builder, app, shell.port).build()?;
+    let window = build_window(builder, app, shell.port)?;
     if show {
         window.show()?;
         let _ = window.set_focus();
@@ -275,7 +320,7 @@ pub fn open_session_window(app: &AppHandle, session: &str, at: Option<(f64, f64)
         }
         None => builder.center(),
     };
-    match guard_navigation(builder, app, shell.port).build() {
+    match build_window(builder, app, shell.port) {
         Ok(window) => {
             let _ = window.set_focus();
         }
@@ -412,7 +457,7 @@ fn create_popover(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .skip_taskbar(true)
         .shadow(true)
         .visible(false);
-    guard_navigation(builder, app, shell.port).build()
+    build_window(builder, app, shell.port)
 }
 
 pub fn hide_popover(app: &AppHandle) {
@@ -563,6 +608,15 @@ pub fn quit(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_theme_preserves_explicit_preferences_and_system_following() {
+        assert_eq!(native_theme("dark"), Some(Theme::Dark));
+        assert_eq!(native_theme("light"), Some(Theme::Light));
+        assert_eq!(native_theme("system"), None);
+        assert_eq!(native_theme("unknown"), None);
+        assert_eq!(native_theme(&seeagents::Settings::default().theme), None);
+    }
 
     #[test]
     fn small_work_area_caps_default_and_minimum() {

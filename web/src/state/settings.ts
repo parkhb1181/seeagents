@@ -2,6 +2,11 @@ import type { DeepPartial, Meta, Settings } from '../types';
 
 type Patch = DeepPartial<Settings>;
 
+/** Another window's saved theme must not override this window's unsaved edits. */
+export function observedThemeUpdate(theme: Settings['theme'], pending: Patch | null, saving: Patch | null): Settings['theme'] | undefined {
+  return pending?.theme === undefined && saving?.theme === undefined ? theme : undefined;
+}
+
 /** Servers may return a path to an element of an array. Arrays are patched as a unit. */
 export function withoutInvalidField(patch: Patch, field?: string): Patch {
   if (!field) return {};

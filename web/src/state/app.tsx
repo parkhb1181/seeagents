@@ -20,11 +20,12 @@ import { shareBoard, shareSnapshot, structuralShare } from '../lib/share';
 import type { Approval, BoardSnapshot, DashboardResponse, DeepPartial, Meta, SessionMeta, Settings } from '../types';
 import { DEFAULT_SETTINGS } from './defaults';
 
-import { legacyPhonePreferences, recordUnconfirmed, replayUnconfirmed, withoutInvalidField } from './settings';
+import { legacyPhonePreferences, observedThemeUpdate, recordUnconfirmed, replayUnconfirmed, withoutInvalidField } from './settings';
 
 const LOCAL_KEY = 'seeagents.settings';
 const PHONE_OVERRIDES_KEY = 'seeagents.phone.settings-overrides';
 const REDACTION_NOTICE = 'seeagents.settings.redaction';
+const THEME_NOTICE = 'seeagents.settings.theme';
 const SAVE_DEBOUNCE_MS = 400;
 
 interface SettingsCtx {
@@ -214,30 +215,48 @@ export function AppProviders({ children }: { children: ReactNode }) {
     return () => { active = false; };
   }, [canRead, phone, route, meta]);
 
-  const { data: observedRedaction, set: confirmRedaction, refresh: refreshRedaction } = usePoll(
-    async signal => (await api.getSettings(signal)).privacy?.redactSecrets ?? DEFAULT_SETTINGS.privacy.redactSecrets,
+  // Other desktop windows also need to follow a saved theme change; otherwise
+  // their native title bars and their web content could use different themes.
+  const { data: observedPreferences, set: confirmPreferences, refresh: refreshPreferences } = usePoll(
+    async signal => {
+      const saved = await api.getSettings(signal);
+      return {
+        theme: saved.theme ?? DEFAULT_SETTINGS.theme,
+        redactSecrets: saved.privacy?.redactSecrets ?? DEFAULT_SETTINGS.privacy.redactSecrets,
+      };
+    },
     15_000,
-    { enabled: loaded && store.current !== 'local', pauseWhenHidden: phone, deferFirst: phone },
+    { enabled: loaded && store.current !== 'local', pauseWhenHidden: phone, deferFirst: phone, share: (prev, next) => structuralShare(prev ?? next, next) },
   );
   useEffect(() => {
-    if (observedRedaction === undefined) return;
+    if (!observedPreferences) return;
+    const { redactSecrets: observedRedaction, theme } = observedPreferences;
     setRedactApplied(observedRedaction);
     if (store.current === 'remote' && pending.current?.privacy?.redactSecrets === undefined &&
         saving.current?.privacy?.redactSecrets === undefined) {
       setSettings(s => s.privacy.redactSecrets === observedRedaction ? s :
         deepMerge(s, { privacy: { redactSecrets: observedRedaction } }));
     }
-  }, [observedRedaction]);
+    const sharedTheme = store.current === 'remote' ? observedThemeUpdate(theme, pending.current, saving.current) : undefined;
+    if (sharedTheme !== undefined) {
+      confirmed.current = { ...confirmed.current, theme: sharedTheme };
+      setSettings(s => s.theme === sharedTheme ? s : { ...s, theme: sharedTheme });
+    }
+  }, [observedPreferences]);
   useEffect(() => {
     const notice = (event: StorageEvent) => {
-      if (event.key !== REDACTION_NOTICE || store.current !== 'remote') return;
-      const applied = event.newValue?.split('@')[0];
-      if (applied === 'true' || applied === 'false') confirmRedaction(applied === 'true');
-      refreshRedaction();
+      if (store.current !== 'remote') return;
+      if (event.key === REDACTION_NOTICE) {
+        const applied = event.newValue?.split('@')[0];
+        if (applied === 'true' || applied === 'false') {
+          confirmPreferences({ theme: confirmed.current.theme, redactSecrets: applied === 'true' });
+        }
+      } else if (event.key !== THEME_NOTICE) return;
+      refreshPreferences();
     };
     window.addEventListener('storage', notice);
     return () => window.removeEventListener('storage', notice);
-  }, [confirmRedaction, refreshRedaction]);
+  }, [confirmPreferences, refreshPreferences]);
 
   const flush = useCallback((keepalive = false) => {
     clearTimeout(timer.current);
@@ -274,9 +293,13 @@ export function AppProviders({ children }: { children: ReactNode }) {
       (saved) => {
         confirmed.current = deepMerge(DEFAULT_SETTINGS, saved);
         setSettings(deepMerge(confirmed.current, pending.current ?? undefined));
-        confirmRedaction(confirmed.current.privacy.redactSecrets);
+        confirmPreferences({ theme: confirmed.current.theme, redactSecrets: confirmed.current.privacy.redactSecrets });
         if (body.privacy?.redactSecrets !== undefined) {
           try { localStorage.setItem(REDACTION_NOTICE, `${confirmed.current.privacy.redactSecrets}@${Date.now()}`); }
+          catch { /* Other clients still poll the server. */ }
+        }
+        if (body.theme !== undefined) {
+          try { localStorage.setItem(THEME_NOTICE, `${confirmed.current.theme}@${Date.now()}`); }
           catch { /* Other clients still poll the server. */ }
         }
         setRedactApplied(confirmed.current.privacy.redactSecrets);
@@ -298,16 +321,20 @@ export function AppProviders({ children }: { children: ReactNode }) {
     ).finally(() => {
       saving.current = null;
       if (journal.current) persist(pending.current);
-      if (flushRemaining && pending.current) timer.current = setTimeout(flush, SAVE_DEBOUNCE_MS);
+      if (flushRemaining && pending.current) {
+        timer.current = setTimeout(flush, pending.current.theme === undefined ? SAVE_DEBOUNCE_MS : 0);
+      }
     });
-  }, [confirmRedaction]);
+  }, [confirmPreferences]);
 
   const patch = useCallback(
     (partial: DeepPartial<Settings>) => {
       setSettings((s) => deepMerge(s, partial));
       pending.current = deepMerge(pending.current ?? {}, partial);
       clearTimeout(timer.current);
-      timer.current = setTimeout(flush, SAVE_DEBOUNCE_MS);
+      // The shell follows the saved theme, so do not delay appearance changes.
+      if (partial.theme !== undefined && store.current === 'remote') flush();
+      else timer.current = setTimeout(flush, SAVE_DEBOUNCE_MS);
     },
     [flush],
   );

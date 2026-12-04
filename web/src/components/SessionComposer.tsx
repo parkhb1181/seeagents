@@ -38,7 +38,7 @@ export interface ComposerInsert {
 /** Messages shown in the transcript from the moment Enter is pressed. */
 export interface Outbox {
   /** Show `text` as being sent; returns its id. */
-  add: (text: string) => number;
+  add: (text: string, recordText: string) => number;
   /** It went through, to session `key` (a new branch has its own). */
   sent: (id: number, key: string) => void;
   discard: (id: number) => void;
@@ -350,7 +350,7 @@ export const SessionComposer = memo(function SessionComposer({
       ...((override === undefined && forkNext) || takeOver ? { fork: true } : live ? { route: 'live' as const } : {}),
     };
     // On screen at once; the composer is free for the next message.
-    const pendingId = outbox.add(raw || payload.prompt);
+    const pendingId = outbox.add(raw || payload.prompt, payload.prompt);
     if (raw) sentHere.current = [...sentHere.current, raw].slice(-50);
     recall.current = -1;
     // Antigravity can hand the prompt to the clipboard. Keep the original draft
@@ -392,11 +392,12 @@ export const SessionComposer = memo(function SessionComposer({
             return;
           }
           if (mayNeedPaste) clearSubmitted();
+          // Transfer the pending message before switching: the source pane
+          // can unmount and the target must show it from its very first render.
+          outbox.sent(pendingId, sessionKey(target));
           if (target.id !== session.id) {
-            // Brought over as a new branch: follow it in this pane.
             onSwitch(target);
           }
-          outbox.sent(pendingId, sessionKey(target));
           const done =
             r.session_id && r.session_id !== session.id
               ? t('composer.broughtOver')

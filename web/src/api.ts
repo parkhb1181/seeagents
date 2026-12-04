@@ -302,7 +302,7 @@ export const api = {
           throw new ApiError(502, 'invalid_events_page');
         }
         if (generation !== cacheGeneration) throw new DOMException('Settings changed', 'AbortError');
-        if (before === undefined && !signal?.aborted) observeNewestPage(`${provider}:${id}`, page.events);
+        if (before === undefined && !signal?.aborted) observeNewestPage(`${provider}:${id}`, page.events, page.has_older);
         return page;
       } catch (e) {
         // Phones are allowed to read the events route, but not legacy detail.
@@ -329,7 +329,7 @@ export const api = {
       partial: true,
     };
     if (generation !== cacheGeneration) throw new DOMException('Settings changed', 'AbortError');
-    if (!signal?.aborted) observeNewestPage(`${provider}:${id}`, page.events);
+    if (!signal?.aborted) observeNewestPage(`${provider}:${id}`, page.events, page.has_older);
     return page;
   },
   async readReply(provider: BoardProvider, id: string, event: ChatEvent, signal: AbortSignal): Promise<string> {

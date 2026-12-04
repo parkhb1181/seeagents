@@ -138,6 +138,17 @@ describe('web activity blocks', () => {
     expect(updated[1]).toMatchObject({ kind: 'web', items: [{ status: 'failed' }] });
   });
 
+  it('does not mark a whole agy web batch done on a GENERIC result step', () => {
+    const events = [
+      { ...web(1, 'agy:1:0', 'search', 'source'), step_index: 1 },
+      { ...web(1, 'agy:1:1', 'fetch', 'https://example.com'), index: 1, step_index: 1 },
+      { ...event(2, 'result', 'other tool result'), step_index: 2 },
+    ];
+    expect(buildBlocks(events)[0]).toMatchObject({ kind: 'web', items: [
+      { status: 'running' }, { status: 'running' },
+    ] });
+  });
+
   it('keeps a parallel call running through commentary and settles idless agy results at the next planner step', () => {
     const events = [
       web(1, 'a', 'search', 'docs'),

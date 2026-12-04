@@ -2,7 +2,7 @@ import { MaskedContent } from './MaskedContent';
 import { memo, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useT } from '../i18n';
 import { streamBlocks, type StreamBlocks, type Block } from '../lib/blocks';
-import { normalize, PENDING_TTL_MS, replyRecord, sameMessage, segmentKey, sinceIndex, type Pending } from '../lib/live';
+import { normalize, REPLY_CORRELATION_MS, replyRecord, sameMessage, segmentKey, sinceIndex, type Pending } from '../lib/live';
 import { NO_STORE, useTypewriter, type LiveReply, type LiveStore } from '../lib/useLive';
 import { RichText } from './ui';
 import { Markdown } from './Markdown';
@@ -163,6 +163,7 @@ export const LiveTail = memo(function LiveTail({
   blocks,
   ready,
   pending,
+  shownPending,
   changesOnly,
   onRetry,
   onDiscard,
@@ -174,7 +175,10 @@ export const LiveTail = memo(function LiveTail({
   blocks: Block[];
   /** The transcript has been read since this view opened. */
   ready: boolean;
+  /** All outstanding sends, including those already visible in the transcript. */
   pending: Pending[];
+  /** Only the user bubbles that do not already have their own visible record. */
+  shownPending: Pending[];
   changesOnly: boolean;
   onRetry: (id: number) => void;
   onDiscard: (id: number) => void;
@@ -188,7 +192,7 @@ export const LiveTail = memo(function LiveTail({
   const matches = useMemo(() => replies.map(reply =>
     findReplyRecord(reply, blocks, pending.some(p => p.state !== 'failed' && p.at <= reply.startedAt &&
       (!reply.snap.user || sameMessage(reply.snap.user.text, p.text) &&
-        Math.abs(reply.snap.user.at - p.at) < PENDING_TTL_MS)))
+        Math.abs(reply.snap.user.at - p.at) < REPLY_CORRELATION_MS)))
       ?? findReplayRecord(reply, blocks)), [replies, blocks, pending]);
   useLayoutEffect(() => {
     if (!ready) return;
@@ -200,7 +204,7 @@ export const LiveTail = memo(function LiveTail({
   // Merge each pending prompt at its own time, rather than moving all of
   // them in front of all older, not-yet-recorded live replies.
   const tail = [
-    ...pending.map(p => ({ at: p.at, node: <PendingBubble key={`pending:${p.id}`} p={p} onRetry={onRetry} onDiscard={onDiscard} /> })),
+    ...shownPending.map(p => ({ at: p.at, node: <PendingBubble key={`pending:${p.id}`} p={p} onRetry={onRetry} onDiscard={onDiscard} /> })),
     ...visible.map(reply => ({ at: reply.startedAt, node: <LiveReplyView key={segmentKey(reply.snap)} reply={reply} /> })),
   ].sort((a, b) => a.at - b.at);
   const showing = !changesOnly && visible.length > 0;

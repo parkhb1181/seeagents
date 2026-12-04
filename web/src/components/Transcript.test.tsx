@@ -10,7 +10,16 @@ const state: SessionEventsState = {
 it('keeps the earlier-page control available on a page with no visible events', () => {
   const html = renderToStaticMarkup(<Transcript state={state} live={false} changesOnly={false} />);
   expect(html).toContain('tx-earlier');
-  expect(html).not.toMatch(/class="btn btn-small tx-earlier" disabled/);
+  expect(html).not.toMatch(/class="btn btn-small tx-earlier"[^>]* disabled/);
+});
+
+it('keeps the localized earlier-loading indicator and the retry control', () => {
+  const loading = renderToStaticMarkup(<Transcript state={{ ...state, older: 'loading' }} live={false} changesOnly={false} />);
+  expect(loading).toMatch(/class="btn btn-small tx-earlier"[^>]* disabled="" aria-busy="true"/);
+  const failed = renderToStaticMarkup(<Transcript state={{ ...state, older: 'error' }} live={false} changesOnly={false} />);
+  expect(failed).toContain('tx-earlier');
+  expect(failed).not.toMatch(/class="btn btn-small tx-earlier"[^>]* disabled/);
+  expect(failed).toContain('role="alert"');
 });
 
 it('renders a non-shell tool event without claiming that its command ran successfully', () => {

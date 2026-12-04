@@ -60,6 +60,8 @@ export function TabStrip(props: TabStripProps) {
   const { t } = useT();
   const [adding, setAdding] = useState(false);
   const { meta, update } = useSessionMeta();
+  const { settings: { privacy } } = useSettings();
+  const hideEmails = privacy.mask || privacy.redactSecrets;
   const [menu, setMenu] = useState<{ key: string; anchor: MenuAnchor } | null>(null);
   const [renaming, setRenaming] = useState<ArchiveSession | null>(null);
   const [folderError, setFolderError] = useState<string | null>(null);
@@ -167,7 +169,7 @@ export function TabStrip(props: TabStripProps) {
           const session: ArchiveSession | null = isTerminal(p) ? null : (s ?? { provider: p.provider, id: p.id, title: m.title || m.archiveTitle });
           const title = !s && session ? m.title || m.archiveTitle || session.id : tabTitle(p, s, t('sidebar.untitled'));
           const menuAnchor = menu?.key === key ? menu.anchor : undefined;
-          const project = s ? folderOf(s) : undefined;
+          const path = s ? maskEmails(s.cwd || folderOf(s), hideEmails) : undefined;
           const dragging = drag?.from === i;
           const terminalState = terminalStates?.[p.id] ?? 'connecting';
           const x = dragging ? drag.dx : shiftOf(i);
@@ -187,7 +189,8 @@ export function TabStrip(props: TabStripProps) {
                 className="tab-main"
                 aria-selected={i === focus}
                 tabIndex={i === focus ? 0 : -1}
-                title={isTerminal(p) ? p.cwd : project ? `${title} · ${project}` : title}
+                title={isTerminal(p) ? p.cwd : path ? `${maskEmails(title, hideEmails)} · ${path}` : title}
+                aria-description={path}
                 onClick={() => { if (menuAnchor) setMenu(null); if (!suppressClick.current) onFocus(i); }}
                 {...(session ? context.bindings(key) : {})}
                 aria-expanded={session ? Boolean(menuAnchor) : undefined}
@@ -209,7 +212,7 @@ export function TabStrip(props: TabStripProps) {
                     <ProviderMark provider={p.provider} size={11} />
                   </>
                 )}
-                <SessionLabel title={title} project={project} titleClassName="tab-title" />
+                <SessionLabel title={title} titleClassName="tab-title" />
                 {s && <span className="sr-only">{t(`status.${s.status}`)}</span>}
               </button>
               <button type="button" className="tab-close" tabIndex={-1} aria-label={t('tabs.close', { title })} title={isTerminal(p) ? t('tabs.closeTerminal', { name: title }) : t('tabs.close', { title })} onClick={() => onClose(i)}>

@@ -5,8 +5,9 @@ import { AppWindow, ArrowLeft, ChevronDown, FileDiff, GitCompare, MoreHorizontal
 import { phoneMode } from '../lib/phone';
 import { PortLinks } from './PortLinks';
 import { useT } from '../i18n';
-import { fmtDuration } from '../lib/format';
+import { fmtDuration, maskEmails } from '../lib/format';
 import { folderOf, sessionKey } from '../lib/status';
+import { useSettings } from '../state/app';
 import type { BoardSession, PaneRef } from '../types';
 import { Menu, type MenuItem } from './Menu';
 import { StatusDot } from './ui';
@@ -75,6 +76,10 @@ export function PaneHeader({
   changesOnly, review, terminal, onToggleChanges, onToggleReview, onToggleTerminal, onClose, onBack,
 }: PaneHeaderProps) {
   const { t } = useT();
+  const { settings: { privacy } } = useSettings();
+  const hideEmails = privacy.mask || privacy.redactSecrets;
+  const name = session ? session.title || t('sidebar.untitled') : title;
+  const path = session ? maskEmails(session.cwd || folderOf(session), hideEmails) : undefined;
   const mobile = phoneMode() || Boolean(onBack);
   const [menu, setMenu] = useState(false);
   const [more, setMore] = useState(false);
@@ -96,11 +101,12 @@ export function PaneHeader({
             className="pane-title"
             aria-haspopup="menu"
             aria-expanded={menu}
-            title={title}
+            title={path ? `${maskEmails(name, hideEmails)} · ${path}` : name}
+            aria-description={path}
             onClick={() => setMenu((v) => !v)}
           >
             {session && <StatusDot status={session.status} researching={session.researching} />}
-            <SessionLabel title={session ? session.title || t('sidebar.untitled') : title} project={session ? folderOf(session) : undefined} className="pane-title-text" />
+            <SessionLabel title={name} className="pane-title-text" />
             {session && <span className="sr-only">{t(`status.${session.status}`)}</span>}
             <ChevronDown size={14} aria-hidden="true" />
             <span className="sr-only">{t('pane.switch')}</span>

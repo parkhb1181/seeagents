@@ -880,15 +880,14 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
         };
         let has_output = !emit.out.is_empty();
         for mut event in emit.out {
-            // A new planner step is also a completion boundary for old agy
-            // logs whose GENERIC results have no call id, even if the plan
-            // has only tool calls and no visible assistant message.
-            if antigravity && record_type == "PLANNER_RESPONSE" {
+            // Byte offsets can move when agy rewrites an earlier record.
+            // Preserve the provider step on every event, including USER_INPUT
+            // and results, so the send cursor has a stable identity.
+            if antigravity {
                 event.step_index = record["step_index"].as_u64();
             }
             if event.kind == "assistant" {
                 if antigravity {
-                    event.step_index = record["step_index"].as_u64();
                     event.message_id = record["messageId"]
                         .as_str()
                         .or(record["message_id"].as_str())
@@ -1967,6 +1966,23 @@ pub(crate) mod tests {
                 ("result", ""),
                 ("result", ""),
                 ("result", ""),
+            ]
+        );
+        // Every visible agy event needs its original step identity. In a
+        // rewritten trajectory byte offsets alone cannot identify a user send.
+        assert_eq!(
+            events.iter().map(|e| e.step_index).collect::<Vec<_>>(),
+            vec![
+                Some(0),
+                Some(2),
+                Some(2),
+                Some(2),
+                Some(2),
+                Some(2),
+                Some(2),
+                Some(4),
+                Some(5),
+                Some(6)
             ]
         );
         assert_eq!(events[0].text, "Fix the header");

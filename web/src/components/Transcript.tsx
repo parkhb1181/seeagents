@@ -4,7 +4,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { ArrowDown, Bookmark, X, ChevronDown, Pencil } from 'lucide-react';
 import { useT } from '../i18n';
 import { buildBlocksIncremental, type Block } from '../lib/blocks';
-import type { Pending } from '../lib/live';
+import { projectPending, type Pending } from '../lib/live';
 import { NO_STORE, type LiveStore } from '../lib/useLive';
 import { ApiError } from '../api';
 import { phoneMode } from '../lib/phone';
@@ -51,7 +51,7 @@ export const Transcript = memo(function Transcript({
   state,
   live,
   changesOnly,
-  pending = NO_PENDING,
+  pending: outbox = NO_PENDING,
   sendRevision = 0,
   feed = null,
   reconnect,
@@ -95,6 +95,9 @@ export const Transcript = memo(function Transcript({
   const [following, setFollowing] = useState(true);
   const [showing, setShowing] = useState(false);
   const [waiting, setWaiting] = useState(false);
+  // Replace the optimistic bubble atomically with its own recorded user
+  // block, not a page that was fetched but has not been rendered yet.
+  const { visible: pending, records } = useMemo(() => projectPending(outbox, state.events), [outbox, state.events]);
   // The outbox covers the gap before the live feed or board reports a running turn.
   const working = live || pending.some(p => p.state !== 'failed');
 
@@ -152,12 +155,16 @@ export const Transcript = memo(function Transcript({
   const lastSend = useRef<{ id: number; at: number } | null>(null);
   useLayoutEffect(() => {
     if (changesOnly) return;
-    const newest = pending.reduce<Pending | undefined>((last, p) =>
+    const newest = outbox.reduce<Pending | undefined>((last, p) =>
       !last || p.at > last.at || p.at === last.at && p.id > last.id ? p : last, undefined);
     const previous = lastSend.current;
     if (!newest || previous && (newest.at < previous.at || newest.at === previous.at && newest.id <= previous.id)) return;
     const el = box.current;
-    const target = inner.current?.querySelector<HTMLElement>(`[data-pending-id="${newest.id}"]`);
+    // A fast file write can replace the pending bubble before its first paint.
+    // Scroll to the matching recorded prompt in that case, not the live reply.
+    const record = records.get(newest.id);
+    const target = inner.current?.querySelector<HTMLElement>(
+      record ? `[data-message-key="${record}"]` : `[data-pending-id="${newest.id}"]`);
     if (!el || !target || !el.clientHeight) return;
     lastSend.current = { id: newest.id, at: newest.at };
     const viewport = el.getBoundingClientRect();
@@ -170,7 +177,7 @@ export const Transcript = memo(function Transcript({
       setFollowing(stick.current);
       setUnseen(0);
     }
-  }, [pending, changesOnly]);
+  }, [outbox, records, changesOnly]);
 
   // Streaming and lazy history layout change the content size. Composer, split
   // panes and the phone keyboard can also change the viewport without changing
@@ -283,7 +290,7 @@ export const Transcript = memo(function Transcript({
   const empty = !state.loading && blocks.length === 0 && pending.length === 0 && !showing;
   return (
     <div className="tx-wrap tx-with-chapters">
-      <ConnectionStatus feed={feed} state={state} waiting={waiting} reconnect={reconnect ?? state.refresh} />
+      <ConnectionStatus feed={feed} state={state} waiting={waiting || !live && pending.some(p => p.state === 'sent')} reconnect={reconnect ?? state.refresh} />
       {!changesOnly && chapterEntries.length > 0 && <div className="chapter-bar">
         <button type="button" className="foot-pick chapter-toggle" ref={chapterToggle} aria-expanded={chapterOpen} onClick={() => setChapterOpen(v => !v)}>
           <Bookmark size={14} aria-hidden="true" /> {t('chapter.title')} ({chapterEntries.length}) <ChevronDown size={12} aria-hidden="true" />
@@ -335,7 +342,8 @@ export const Transcript = memo(function Transcript({
             feed={feed}
             blocks={allBlocks}
             ready={state.synced}
-            pending={pending}
+            pending={outbox}
+            shownPending={pending}
             changesOnly={changesOnly}
             onWaiting={setWaiting}
             onRetry={onRetry}

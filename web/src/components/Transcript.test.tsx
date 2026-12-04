@@ -227,3 +227,91 @@ it('keeps an optimistic prompt between the older live reply and the new live rep
   expect(html.indexOf('Older reply not yet saved')).toBeLessThan(html.indexOf('Queued prompt'));
   expect(html.indexOf('Queued prompt')).toBeLessThan(html.indexOf('New answer'));
 });
+
+it('renders one bubble per sent prompt while the file catches up with identical consecutive sends', async () => {
+  const { addPending, observeNewestPage } = await import('../lib/live');
+  const key = 'antigravity:repeat-input';
+  const event = (offset: number, text: string) => ({
+    offset, index: 0, kind: 'user', text, file: '', failed: false, timestamp: '',
+  });
+  const same = '전부 맞음 승인';
+  const prior = [event(1, same)];
+  observeNewestPage(key, prior);
+  let pending = addPending([], { key, id: 1, text: same, at: 1000, state: 'sending' }, prior);
+  pending = addPending(pending, { key, id: 2, text: same, at: 2000, state: 'sent' }, prior);
+  const render = (events: typeof prior) => renderToStaticMarkup(
+    <Transcript state={{ ...state, events }} live changesOnly={false} pending={pending} />);
+  expect(render(prior).split(same)).toHaveLength(4);
+  const one = render([...prior, event(2, same)]);
+  expect(one.split(same)).toHaveLength(4);
+  expect(one).not.toContain('data-pending-id="1"');
+  expect(one).toContain('data-pending-id="2"');
+  const both = render([...prior, event(2, same), event(3, same)]);
+  expect(both.split(same)).toHaveLength(4);
+  expect(both).not.toContain('data-pending-id');
+});
+
+it.each(['antigravity', 'claude', 'codex'])('retains %s prompts through delayed records, live transitions and repeated newest pages', async provider => {
+  const { createPendingOutbox, observeNewestPage } = await import('../lib/live');
+  const { createLiveStore } = await import('../lib/useLive');
+  const { applyNewestPage, prependEarlierPage } = await import('../lib/blocks');
+  const key = `${provider}:late-records`;
+  const event = (offset: number, kind: string, text: string) => ({
+    offset, index: 0, kind, text, file: '', failed: false, timestamp: '',
+    ...(provider === 'antigravity' ? { step_index: offset } : {}),
+  });
+  const initial = [event(20, 'user', 'Earlier prompt'), event(30, 'assistant', 'Earlier answer')];
+  let window = { events: initial, cursor: 20 as number | undefined };
+  const page = (events: typeof initial, cursor: number) => ({events, has_older: true, next_before: cursor});
+  observeNewestPage(key, initial, true);
+  const outbox = createPendingOutbox();
+  const feed = createLiveStore(key);
+  const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+  try {
+    const text = '전부 맞음 승인';
+    const id1 = outbox.add(key, text, text, window.events);
+    outbox.sent(id1, key);
+    const first = { generation: 'test', version: 1, segment: 1, user: { text, at: 1000 }, text: '', running: true, done: false };
+    feed.set(first);
+    now.mockReturnValue(15_000);
+    const id2 = outbox.add(key, text, text, window.events);
+    outbox.sent(id2, key);
+    const render = () => renderToStaticMarkup(<Transcript state={{ ...state, events: window.events }}
+      live={Boolean(feed.get()?.running)} changesOnly={false} pending={outbox.get()} feed={feed} />);
+    const expectTwo = () => expect(render().split(text)).toHaveLength(3);
+    expectTwo();
+
+    // An earlier page, a replay of the previous AI answer, the next turn
+    // boundary and a long provider write delay must not remove either send.
+    window = prependEarlierPage(window, 20, page([event(10, 'user', 'Older prompt')], 10)) as typeof window;
+    feed.set({ ...first, version: 2, text: 'Earlier answer' });
+    expect(render().split('Earlier answer')).toHaveLength(2);
+    feed.set({ ...first, version: 3, running: false, done: true });
+    feed.set({ ...first, version: 4, segment: 2, user: { text, at: 15_000 } });
+    now.mockReturnValue(250_000);
+    outbox.reconcile(key, window.events);
+    expectTwo();
+
+    const one = [...initial, event(40, 'user', text)];
+    observeNewestPage(key, one, true);
+    // API has the record but its page has not yet been committed.
+    outbox.reconcile(key, window.events);
+    expect(outbox.get().map(p => p.id)).toEqual([id1, id2]);
+    expectTwo();
+    window = applyNewestPage(window, page(one, 20)) as typeof window;
+    expectTwo(); // no duplicate in the very first render of the new page
+    outbox.reconcile(key, window.events);
+    expect(outbox.get().map(p => p.id)).toEqual([id2]);
+    window = applyNewestPage(window, page(one, 20)) as typeof window; // unchanged/304
+    outbox.reconcile(key, window.events);
+    expectTwo();
+
+    const both = [...one, event(50, 'user', text)];
+    observeNewestPage(key, both, true);
+    window = applyNewestPage(window, page(both, 20)) as typeof window;
+    expectTwo();
+    outbox.reconcile(key, window.events);
+    expect(outbox.get()).toEqual([]);
+    expectTwo();
+  } finally { now.mockRestore(); }
+});

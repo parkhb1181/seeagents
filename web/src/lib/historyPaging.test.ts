@@ -82,3 +82,25 @@ describe('contiguous history paging', () => {
     expect(window.cursor).toBeUndefined();
   });
 });
+
+it('does not duplicate agy user steps when rewritten JSONL offsets move inside an overlapping page', () => {
+  const u = (offset: number, step_index: number) => ({ ...event(offset), kind: 'user', text: 'go', step_index });
+  const answer = (offset: number, step_index: number) => ({ ...event(offset), step_index });
+  const prior = { events: [u(100, 10), answer(200, 11)], cursor: 100 };
+  const newest = page([u(120, 10), answer(230, 11), u(270, 12)], 120);
+  const updated = applyNewestPage(prior, newest);
+  // Two genuinely distinct sends, not three (one step had a new file offset).
+  expect(updated.events.filter(e => e.kind === 'user').map(e => e.step_index)).toEqual([10, 12]);
+  expect(updated.events.map(eventKey)).toEqual(['120:0', '230:0', '270:0']);
+  expect(updated.cursor).toBe(120);
+});
+
+it('rejects older pages from a moved agy byte cursor and keeps the newest page during gap filling', async () => {
+  const current = { ...event(100), kind: 'user', text: 'go', step_index: 10 };
+  const stale = { ...current, offset: 80 };
+  const newest = page([current], 100);
+  const prior = { events: [current], cursor: 100 };
+  expect(() => prependEarlierPage(prior, 100, page([stale], 80))).toThrow();
+  const filled = await fillEventGap(newest, 20, async () => page([stale], 80));
+  expect(filled).toBe(newest);
+});

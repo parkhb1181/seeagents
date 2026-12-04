@@ -169,6 +169,7 @@ function PaneView({
   const saveChapter = useCallback((key: string, name: string | null) => update(here, { chapters: { [key]: name } }), [here, update]);
   useEffect(() => setRewindTarget(undefined), [here]);
   const [pending, setPending] = useState<Pending[]>([]);
+  const [sendRevision, setSendRevision] = useState(0);
   const retries = useRef(new Map<number, () => void>());
   const pendingHere = useMemo(() => pending.filter((p) => p.key === here), [pending, here]);
   useLayoutEffect(() => {
@@ -224,6 +225,7 @@ function PaneView({
       discard,
       add: (text) => {
         const id = ++seq.current;
+        setSendRevision(n => n + 1);
         setPending((l) => addPending(l, { id, key: here, text, at: Date.now(), state: 'sending' }, userTextsRef.current));
         return id;
       },
@@ -242,6 +244,7 @@ function PaneView({
   const retry = useCallback((id: number) => {
     const again = retries.current.get(id);
     if (!again) return;
+    setSendRevision(n => n + 1);
     setPending((l) => l.map((p) => (p.id === id ? { ...p, state: 'sending', at: Date.now(), error: undefined } : p)));
     again();
   }, []);
@@ -283,9 +286,10 @@ function PaneView({
           ) : (
             <Transcript
               state={state}
-              live={session.status === 'running'}
+              live={session.status === 'running' || liveRunning}
               changesOnly={changesOnly}
               pending={pendingHere}
+              sendRevision={sendRevision}
               feed={feed}
               reconnect={reconnect}
               onRetry={retry}

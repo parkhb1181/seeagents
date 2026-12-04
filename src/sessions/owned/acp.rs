@@ -28,7 +28,8 @@ use crate::approvals::{Decision, Question, QuestionOption, Reply};
 use crate::models::ProviderKind;
 use crate::sessions::{enriched_path, run_tracker};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -118,6 +119,7 @@ type CallResult = Result<Value, CallError>;
 struct PendingCall {
     reply: oneshot::Sender<CallResult>,
     opens_session: bool,
+    loads_session: bool,
 }
 
 type PendingCalls = HashMap<u64, PendingCall>;
@@ -371,6 +373,69 @@ fn config_options(result: &Value) -> Vec<Value> {
 struct Segments {
     count: u64,
     broken: bool,
+    prompt: u64,
+    /// Provider IDs are stable across replay. Keep their history separate from
+    /// the synthetic local segment counter, which is process-local.
+    current_ids: HashSet<String>,
+    retired_ids: VecDeque<String>,
+    /// For old ACP builds without messageId, remember only a fingerprint of
+    /// the last answer, not another copy of the conversation text.
+    answer: Option<(String, Sha256)>,
+    previous_answer: Option<[u8; 32]>,
+}
+
+impl Segments {
+    fn retire(&mut self, id: String) {
+        if self.retired_ids.contains(&id) {
+            return;
+        }
+        if self.retired_ids.len() >= 256 {
+            self.retired_ids.pop_front();
+        }
+        self.retired_ids.push_back(id);
+    }
+
+    fn end_turn(&mut self) {
+        if let Some((_, hash)) = self.answer.take() {
+            self.previous_answer = Some(hash.finalize().into());
+        }
+        for id in std::mem::take(&mut self.current_ids) {
+            self.retire(id);
+        }
+        self.broken = true;
+        self.prompt = 0;
+    }
+
+    fn replayed(&self, update: &Value) -> bool {
+        if update["sessionUpdate"] != "agent_message_chunk" {
+            return false;
+        }
+        if let Some(id) = s(update, "messageId") {
+            return self.retired_ids.iter().any(|old| old == id);
+        }
+        // An anonymous full copy at a segment boundary is indistinguishable
+        // from an intentional identical reply. Hide the copy in live only;
+        // the transcript still shows any newly recorded identical answer.
+        (self.broken || self.answer.is_none())
+            && update
+                .pointer("/content/text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| {
+                    self.previous_answer
+                        .is_some_and(|hash| hash == <[u8; 32]>::from(Sha256::digest(text)))
+                })
+    }
+
+    fn remember(&mut self, id: &str, text: &str) {
+        // A synthetic local segment changes after tools/thoughts. An explicit
+        // message ID may span them, so continue its fingerprint.
+        if self.answer.as_ref().is_none_or(|(old, _)| old != id) {
+            self.answer = Some((id.to_owned(), Sha256::new()));
+        }
+        if let Some((_, hash)) = &mut self.answer {
+            hash.update(text);
+        }
+    }
 }
 
 /// agy 1.5+ sends this each time it retries an empty model reply.
@@ -414,18 +479,24 @@ fn update_event(update: &Value, seg: &mut Segments) -> Option<live::Ev> {
                 return None;
             }
             let text = c.get("text").and_then(Value::as_str)?;
-            if text.is_empty() || is_retry_notice(text) || failure_notice(text).is_some() {
+            if text.is_empty()
+                || is_retry_notice(text)
+                || failure_notice(text).is_some()
+                || seg.replayed(update)
+            {
                 return None;
             }
             if seg.broken || seg.count == 0 {
                 seg.count += 1;
                 seg.broken = false;
             }
-            let id = update
-                .get("messageId")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("local-acp:{}", seg.count));
+            let id = if let Some(id) = s(update, "messageId") {
+                seg.current_ids.insert(id.to_owned());
+                id.to_owned()
+            } else {
+                format!("local-acp:{}", seg.count)
+            };
+            seg.remember(&id, text);
             Some(live::Ev::Append {
                 seg: Some(id),
                 text: text.to_owned(),
@@ -1080,6 +1151,7 @@ impl Peer {
                 PendingCall {
                     reply: wtx,
                     opens_session: method == "session/new",
+                    loads_session: method == "session/load",
                 },
             );
         if method == "session/prompt" {
@@ -1204,6 +1276,7 @@ async fn next_line<R: tokio::io::AsyncRead + Unpin>(
 
 struct Queued {
     text: String,
+    at: i64,
     choice: Choice,
     epoch: u64,
 }
@@ -1408,7 +1481,7 @@ async fn read(
                     .compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
                 {
-                    seg.broken = true;
+                    seg.end_turn();
                     // End only the asks that existed at this response, not those
                     // from autonomous work arriving immediately afterwards.
                     peer.cancel_asks();
@@ -1420,6 +1493,12 @@ async fn read(
                         && let Some(session) = opened_id(response)
                     {
                         *lock(&peer.session) = Some(session.to_owned());
+                    }
+                    if call.loads_session {
+                        // The load response is the replay boundary, not the
+                        // scheduling of the task awaiting the response.
+                        seg.end_turn();
+                        peer.replaying.store(false, Ordering::SeqCst);
                     }
                     let _ = call.reply.send(result);
                 }
@@ -1472,6 +1551,23 @@ async fn read(
                 }
                 lock(&peer.metadata).update(id, update);
                 if peer.replaying.load(Ordering::SeqCst) {
+                    // Collect identities/fingerprint without sending any
+                    // replayed history to the live snapshot.
+                    if update["sessionUpdate"] == "user_message_chunk" {
+                        seg.end_turn();
+                    } else {
+                        let _ = update_event(update, &mut seg);
+                    }
+                    continue;
+                }
+                let prompt = peer.prompt.load(Ordering::SeqCst);
+                if prompt != 0 && prompt != seg.prompt {
+                    seg.end_turn();
+                    seg.prompt = prompt;
+                }
+                // A replay of a known previous message is not new work, even
+                // when it arrives after the next prompt or with no prompt open.
+                if seg.replayed(update) {
                     continue;
                 }
                 if update.get("sessionUpdate").and_then(Value::as_str)
@@ -1841,6 +1937,7 @@ async fn drive(
                 *lock(&peer.wake) = Wake::default();
                 *lock(&peer.notice) = None;
                 current.store(q.epoch + 1, Ordering::SeqCst);
+                live::begin_prompt(AGY, &id, &q.text, q.at);
                 Some(peer.request("session/prompt", &prompt_params(&id, &q.text)))
             }
         };
@@ -1899,6 +1996,7 @@ async fn drive(
 
 /// A turn ended (or a queued message was dropped).
 fn finish_turn(peer: &Peer, id: &str, turns: &AtomicUsize, failure: Option<String>) {
+    let _gate = lock(&peer.gate);
     let left = turns
         .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
             Some(n.saturating_sub(1))
@@ -1915,7 +2013,7 @@ fn finish_turn(peer: &Peer, id: &str, turns: &AtomicUsize, failure: Option<Strin
     {
         set_error(AGY, id, &msg);
     }
-    if left == 0 && !peer.woke() && !crate::approvals::waiting("antigravity", id) {
+    if !peer.woke() && !crate::approvals::waiting("antigravity", id) {
         live::apply(
             AGY,
             id,
@@ -1925,6 +2023,9 @@ fn finish_turn(peer: &Peer, id: &str, turns: &AtomicUsize, failure: Option<Strin
                 live::Ev::End
             },
         );
+        if left != 0 {
+            return;
+        }
         set_busy(AGY, id, false);
         // The process is ending: its reader reads the stop's mark at the exit.
         if !peer.is_closed()
@@ -1970,13 +2071,18 @@ fn queue(
     if let Some(n) = run.note.take() {
         set_error(AGY, id, &n);
     }
-    live::sent(AGY, id, prompt);
-    run.turns.fetch_add(1, Ordering::SeqCst);
+    let _gate = lock(&run.peer.gate);
+    let at = chrono::Utc::now().timestamp_millis();
+    // Do not attribute the reply of the running RPC to a queued prompt.
+    if run.turns.fetch_add(1, Ordering::SeqCst) == 0 {
+        live::begin_prompt(AGY, id, prompt, at);
+    }
     run.last_used = Instant::now();
     set_busy(AGY, id, true);
     registry::touch(&key(AGY, id));
     slot.send(Queued {
         text: prompt.to_owned(),
+        at,
         epoch,
         choice: choice.clone(),
     });
@@ -2264,6 +2370,8 @@ mod tests {
     mod asks;
     #[cfg(unix)]
     mod errors;
+    #[cfg(unix)]
+    mod live_turns;
     #[cfg(unix)]
     mod metadata_updates;
     #[cfg(unix)]

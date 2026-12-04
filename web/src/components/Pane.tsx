@@ -224,6 +224,7 @@ function PaneView({
       discard,
       add: (text) => {
         const id = ++seq.current;
+        setChangesOnly(false);
         setPending((l) => addPending(l, { id, key: here, text, at: Date.now(), state: 'sending' }, userTextsRef.current));
         return id;
       },

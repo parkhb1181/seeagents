@@ -135,6 +135,28 @@ export const Transcript = memo(function Transcript({
   }, [blocks]);
   useLayoutEffect(pin, [pending.length, showing, pin]);
 
+  // Sending is an explicit request to return to the conversation, even if the
+  // user had scrolled up. Target the prompt itself, not a possibly long reply
+  // below it. Do this once per send/retry, not on each streamed delta.
+  const lastSend = useRef<{ id: number; at: number } | null>(null);
+  useLayoutEffect(() => {
+    if (changesOnly) return;
+    const newest = pending.reduce<Pending | undefined>((last, p) =>
+      !last || p.at > last.at || p.at === last.at && p.id > last.id ? p : last, undefined);
+    const previous = lastSend.current;
+    if (!newest || previous && (newest.at < previous.at || newest.at === previous.at && newest.id <= previous.id)) return;
+    const el = box.current;
+    const target = inner.current?.querySelector<HTMLElement>(`[data-pending-id="${newest.id}"]`);
+    if (!el || !target || !el.clientHeight) return;
+    lastSend.current = { id: newest.id, at: newest.at };
+    anchor.current = null;
+    target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+    stick.current = near;
+    setFollowing(near);
+    setUnseen(0);
+  }, [pending, changesOnly]);
+
   // Growth of the content (a streaming reply, blocks drawn as they scroll into view)
   // re-pins once per frame, after layout, instead of measuring on every reveal step.
   useEffect(() => {

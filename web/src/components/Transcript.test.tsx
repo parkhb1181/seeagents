@@ -84,3 +84,92 @@ it('keeps the status row across disconnect and recovery and renders the confirme
   expect(restored).toContain('data-message-key="42:0"');
   expect(restored).not.toContain('class="md tx-stream');
 });
+
+it('keeps the new prompt visible without a duplicate previous answer during ACP tool work', async () => {
+  const { createLiveStore } = await import('../lib/useLive');
+  const { addPending, observeNewestPage } = await import('../lib/live');
+  const { findReplayRecord } = await import('./LiveTail');
+  const key = 'antigravity:replayed-answer';
+  const oldAnswer = 'Previous complete answer. '.repeat(20).trim();
+  const prior = [
+    { offset: 1, index: 0, kind: 'user', text: 'First prompt', file: '', failed: false, timestamp: '' },
+    { offset: 2, index: 0, kind: 'assistant', text: oldAnswer, file: '', failed: false, timestamp: '' },
+  ];
+  const next = { offset: 3, index: 0, kind: 'user', text: 'New prompt', file: '', failed: false, timestamp: '' };
+  const tool = { offset: 4, index: 0, kind: 'tool', text: 'read_file', file: '', failed: false, timestamp: '' };
+  observeNewestPage(key, prior);
+  const pending = addPending([], { id: 1, key, text: next.text, state: 'sending', at: 2000 }, []);
+  const feed = createLiveStore(key);
+  const snap = { generation: 'test', version: 5, segment: 2, user: { text: next.text, at: 2010 },
+    text: '', running: true, done: false };
+  feed.set(snap);
+  // The provider replays the preceding full answer, even though we're in a new segment.
+  feed.set({ ...snap, segment: 3, text: oldAnswer, version: 6 });
+  const render = (events = prior, hasPending = true, synced = true) => renderToStaticMarkup(
+    <Transcript state={{ ...state, events, synced }} feed={feed} live changesOnly={false} pending={hasPending ? pending : []} />);
+  let html = render();
+  expect(html).toContain('data-pending-id="1"');
+  expect(html).toContain('New prompt');
+  expect(html).not.toContain('class="md tx-stream');
+  expect(html.split(oldAnswer)).toHaveLength(2);
+  expect(render(prior, true, false)).not.toContain('class="md tx-stream');
+  // The prompt and tool have now reached the transcript; the clone is still hidden.
+  observeNewestPage(key, [...prior, next, tool]);
+  html = render([...prior, next, tool], false);
+  expect(html).toContain('read_file');
+  expect(html).toContain('New prompt');
+  expect(html).not.toContain('class="md tx-stream');
+  expect(html.split(oldAnswer)).toHaveLength(2);
+  const blocks = [
+    { kind: 'user', key: '1:0', text: 'First prompt' },
+    { kind: 'say', key: '2:0', text: oldAnswer },
+    { kind: 'user', key: '3:0', text: next.text },
+  ] as const;
+  // Similar or growing text is not treated as an old full copy.
+  feed.set({ ...snap, segment: 4, version: 7, text: oldAnswer + ' New content.' });
+  expect(findReplayRecord(feed.replies().at(-1)!, [...blocks])).toBeUndefined();
+  // An actual new message ID overrides the content-only heuristic.
+  feed.set({ ...snap, segment: 5, version: 8, text: oldAnswer, message_id: 'new' });
+  expect(findReplayRecord(feed.replies().at(-1)!, [
+    blocks[0], { ...blocks[1], message_id: 'old' }, blocks[2],
+  ])).toBeUndefined();
+});
+
+it('a pending next prompt does not prevent reconciliation of a late previous reply', async () => {
+  const { createLiveStore } = await import('../lib/useLive');
+  const { observeNewestPage, addPending } = await import('../lib/live');
+  const key = 'antigravity:late-previous';
+  const prior = [
+    { offset: 1, index: 0, kind: 'user', text: 'First prompt', file: '', failed: false, timestamp: '' },
+    { offset: 2, index: 0, kind: 'assistant', text: 'Previous answer', file: '', failed: false, timestamp: '' },
+  ];
+  observeNewestPage(key, prior);
+  const pending = addPending([], { id: 1, key, text: 'Next prompt', state: 'sending', at: 2000 }, []);
+  const feed = createLiveStore(key);
+  const now = vi.spyOn(Date, 'now').mockReturnValue(2010);
+  try {
+    // This snapshot belongs to the first turn, although it arrived after the send.
+    feed.set({ generation: 'test', version: 4, segment: 1, text: 'Previous answer',
+      user: { text: 'First prompt', at: 1000 }, done: false, running: true });
+  } finally { now.mockRestore(); }
+  const html = renderToStaticMarkup(<Transcript state={{ ...state, events: prior }} feed={feed}
+    live changesOnly={false} pending={pending} />);
+  expect(html).toContain('Next prompt');
+  expect(html).not.toContain('class="md tx-stream');
+});
+
+it('keeps an optimistic prompt between the older live reply and the new live reply', async () => {
+  const { createLiveStore } = await import('../lib/useLive');
+  const feed = createLiveStore('antigravity:queued');
+  const first = { generation: 'test', version: 1, segment: 1, text: 'Older reply not yet saved', user: null, done: true, running: false };
+  feed.set(first);
+  const sentAt = feed.replies()[0].startedAt + 1;
+  const now = vi.spyOn(Date, 'now').mockReturnValue(sentAt + 1);
+  try {
+    feed.set({ ...first, version: 2, segment: 2, text: 'New answer', done: true, user: { at: sentAt, text: 'Queued prompt' } });
+  } finally { now.mockRestore(); }
+  const html = renderToStaticMarkup(<Transcript state={state} feed={feed} live changesOnly={false}
+    pending={[{ id: 1, key: 'antigravity:queued', text: 'Queued prompt', at: sentAt, state: 'sent' }]} />);
+  expect(html.indexOf('Older reply not yet saved')).toBeLessThan(html.indexOf('Queued prompt'));
+  expect(html.indexOf('Queued prompt')).toBeLessThan(html.indexOf('New answer'));
+});

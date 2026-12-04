@@ -17,6 +17,8 @@ export interface FileItem {
 export type CommandsBlock = { kind: 'commands'; key: string; items: CommandItem[] };
 export type FilesBlock = { kind: 'files'; key: string; items: FileItem[] };
 export type DelegatedBlock = { kind: 'delegated'; key: string; count: number };
+export type WebItem = { key: string; kind: 'search' | 'fetch'; text: string; status: 'running' | 'done' | 'failed' };
+export type WebBlock = { kind: 'web'; key: string; items: WebItem[] };
 
 export type Block =
   | { kind: 'user'; key: string; text: string; at?: string; editOnly?: boolean }
@@ -24,7 +26,8 @@ export type Block =
   | { kind: 'error' | 'tool'; key: string; text: string }
   | CommandsBlock
   | FilesBlock
-  | DelegatedBlock;
+  | DelegatedBlock
+  | WebBlock;
 
 export const eventKey = (e: Pick<ChatEvent, 'offset' | 'index'>) => `${e.offset}:${e.index}`;
 
@@ -36,6 +39,11 @@ export function sameBlock(a: Block, b: Block): boolean {
   if (a.kind === 'say' && b.kind === 'say') return a.text === b.text && a.at === b.at && a.message_id === b.message_id && a.step_index === b.step_index && a.turn_id === b.turn_id && a.truncated === b.truncated && a.body_hash === b.body_hash;
   if ((a.kind === 'error' || a.kind === 'tool') && b.kind === a.kind) return a.text === b.text;
   if (a.kind === 'delegated' && b.kind === 'delegated') return a.count === b.count;
+  if (a.kind === 'web' && b.kind === 'web') return a.items.length === b.items.length &&
+    a.items.every((x, i) => {
+      const y = b.items[i];
+      return x.key === y.key && x.kind === y.kind && x.text === y.text && x.status === y.status;
+    });
   if (a.kind === 'commands' && b.kind === 'commands') return a.items.length === b.items.length &&
     a.items.every((x, i) => {
       const y = b.items[i];
@@ -136,7 +144,13 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
   let cmds: CommandsBlock | null = null;
   let files: FilesBlock | null = null;
   let delegated: DelegatedBlock | null = null;
+  let web: WebBlock | null = null;
   const commandIds = new Map<string, CommandItem>();
+  // Keep web ids across interleaved commands and messages: the completion
+  // can arrive after another block has already been opened. A code-mode call
+  // can contain multiple web actions with the same result id.
+  const webIds = new Map<string, Map<number | undefined, WebItem>>();
+  const pendingWeb = new Map<WebItem, number | undefined>();
 
   const closeCommands = () => {
     if (!cmds) return;
@@ -151,14 +165,59 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
     closeCommands();
     files = null;
     delegated = null;
+    web = null;
   };
 
   for (const e of events) {
     const key = eventKey(e);
-    if (e.kind === 'user' || e.kind === 'assistant') {
+    if (e.step_index !== undefined) {
+      // Agy can omit result ids. Once the next planner step is recorded,
+      // the earlier step's tool batch has returned to the planner.
+      for (const [item, step] of pendingWeb) {
+        if (step !== undefined && step < e.step_index) {
+          item.status = 'done';
+          pendingWeb.delete(item);
+        }
+      }
+    }
+    if (e.web) {
+      let parts = e.tool_use_id ? webIds.get(e.tool_use_id) : undefined;
+      const existing = parts?.get(e.web.part);
+      if (existing) {
+        // A repeated start or progress snapshot must not undo a terminal result.
+        const terminal = existing.status !== 'running' && e.web.status === 'running';
+        if (!terminal || !existing.text) {
+          if (e.text.trim() || !existing.text) {
+            existing.text = e.text;
+            existing.kind = e.web.kind;
+          }
+        }
+        if (!terminal) existing.status = e.web.status;
+        if (existing.status !== 'running') pendingWeb.delete(existing);
+        continue;
+      }
+      if (!web) {
+        closeAll();
+        web = { kind: 'web', key, items: [] };
+        blocks.push(web);
+      }
+      const item: WebItem = { key, text: e.text, kind: e.web.kind, status: e.web.status };
+      web.items.push(item);
+      if (e.tool_use_id) {
+        if (!parts) webIds.set(e.tool_use_id, parts = new Map());
+        parts.set(e.web.part, item);
+      }
+      if (item.status === 'running') pendingWeb.set(item, e.step_index);
+    } else if (e.kind === 'user' || e.kind === 'assistant') {
       if (!e.text.trim()) continue;
       closeAll();
       commandIds.clear();
+      // A new prompt ends any unreported calls from the previous turn.
+      // Assistant commentary alone does not mean parallel calls finished.
+      if (e.kind === 'user') {
+        for (const item of pendingWeb.keys()) item.status = 'done';
+        pendingWeb.clear();
+      }
       const message = { key, text: e.text, at: e.timestamp || undefined };
       if (e.kind === 'user') {
         const editOnly = e.truncated || /\[REDACTED\]|\[가림\]/.test(e.text);
@@ -171,6 +230,7 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
       closeAll();
       if (e.text.trim()) blocks.push({ kind: 'tool', key, text: e.text });
     } else if (e.kind === 'command') {
+      web = null;
       files = null;
       if (isDelegation(e.text)) {
         closeCommands();
@@ -191,17 +251,25 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
       cmds.items.push(item);
       if (e.tool_use_id) commandIds.set(e.tool_use_id, item);
     } else if (e.kind === 'result') {
+      const webItems = e.tool_use_id ? webIds.get(e.tool_use_id) : undefined;
+      if (webItems) {
+        for (const item of webItems.values()) {
+          item.status = e.failed ? 'failed' : 'done';
+          pendingWeb.delete(item);
+        }
+      }
       // Results of a delegation or an edit are noise unless they failed.
       const open: CommandsBlock | null = cmds;
       const target = e.tool_use_id ? commandIds.get(e.tool_use_id) : open?.items.slice().reverse().find(item => item.result === null);
       if (target && target.result === null) {
         target.result = e.text;
         target.failed = e.failed;
-      } else if (e.failed) {
+      } else if (e.failed && !webItems && e.text.trim()) {
         closeAll();
         blocks.push({ kind: 'error', key, text: firstLine(e.text) });
       }
     } else if (e.kind === 'diff') {
+      web = null;
       closeCommands();
       delegated = null;
       if (!files) {
@@ -231,12 +299,31 @@ export function buildBlocksIncremental(previous: { events: ChatEvent[]; blocks: 
   let shared = 0;
   while (shared < previous.events.length && shared < events.length && previous.events[shared] === events[shared]) shared++;
   if (shared === previous.events.length && shared === events.length) return previous.blocks;
+  // Command/file blocks can resume at the last visible message. Web ids may
+  // cross assistant commentary, so rebuild from the prompt in such a turn.
+  let boundary = -1;
+  let webInTurn = false;
   for (let i = shared - 1; i >= 0; i--) {
     const event = events[i];
+    if (event.web) webInTurn = true;
     if ((event.kind !== 'user' && event.kind !== 'assistant') || !event.text.trim()) continue;
-    const key = eventKey(event);
-    const at = previous.blocks.findIndex(block => block.key === key);
-    if (at >= 0) return [...previous.blocks.slice(0, at), ...buildBlocks(events.slice(i))];
+    if (boundary < 0) boundary = i;
+    if (event.kind === 'user') {
+      if (webInTurn) boundary = i;
+      break;
+    }
+  }
+  if (webInTurn && boundary >= 0 && events[boundary].kind !== 'user') boundary = -1;
+  if (boundary >= 0) {
+    // A queued prompt can arrive before a prior call finishes. If a suffix
+    // update references a web call in the immutable prefix, rebuild from
+    // scratch rather than making a second row for the completion.
+    const ids = new Set(events.slice(boundary).filter(e => e.tool_use_id && (e.web || e.kind === 'result')).map(e => e.tool_use_id));
+    if (ids.size && events.slice(0, boundary).some(e => e.web && e.tool_use_id && ids.has(e.tool_use_id))) {
+      return buildBlocks(events);
+    }
+    const at = previous.blocks.findIndex(block => block.key === eventKey(events[boundary]));
+    if (at >= 0) return [...previous.blocks.slice(0, at), ...buildBlocks(events.slice(boundary))];
   }
   return buildBlocks(events);
 }

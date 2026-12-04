@@ -4,7 +4,7 @@
 
 use super::redact::{redact, redact_preserving_lines, summary};
 use super::tool_summary::{
-    CallKind, TOOL_RUN, patch_files, result_text, result_text_value, wrapped_calls,
+    CallKind, TOOL_RUN, patch_files, result_text, result_text_value, web_run_calls, wrapped_calls,
 };
 use regex::Regex;
 use serde::Serialize;
@@ -154,6 +154,9 @@ pub struct ChatEvent {
     /// Original tool call identifier (shared by call and result).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub tool_use_id: String,
+    /// Web activity has its own compact presentation, independent of shell commands.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web: Option<WebActivity>,
     /// The text was cut at 65,536 characters (it then ends with `…`).
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -165,6 +168,16 @@ pub struct ChatEvent {
     /// Digest of a clipped assistant message after applying the current privacy setting.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WebActivity {
+    pub kind: &'static str,
+    pub status: &'static str,
+    /// One wrapper call can contain several searches/opens. All share its
+    /// result id, but each action has a distinct ordinal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<usize>,
 }
 
 impl ChatEvent {
@@ -239,6 +252,39 @@ fn display(value: &Value) -> String {
     }
 }
 
+/// Only web tools, not local file/code search or arbitrary tools named "search".
+fn web_kind(name: &str) -> Option<&'static str> {
+    let name = name.to_ascii_lowercase();
+    let short = name.rsplit("__").next().unwrap_or(&name);
+    match short.rsplit('.').next().unwrap_or(short) {
+        "websearch" | "web_search" | "web_search_call" | "search_web" | "google_search"
+        | "google_web_search" => Some("search"),
+        "webfetch" | "web_fetch" | "fetch_web" | "fetch_url" | "read_url" | "read_url_content"
+        | "open_url" | "open_page" | "find_in_page" | "webview_browser" => Some("fetch"),
+        _ => None,
+    }
+}
+
+fn call_id(value: &Value) -> Option<&str> {
+    ["call_id", "tool_call_id", "toolCallId", "tool_use_id", "id"]
+        .iter()
+        .find_map(|key| value.get(key)?.as_str().filter(|id| !id.is_empty()))
+}
+
+fn web_status(value: &Value, default: &'static str) -> &'static str {
+    match value.get("status").and_then(Value::as_str) {
+        Some(
+            "pending" | "in_progress" | "searching" | "running" | "PENDING" | "RUNNING"
+            | "IN_PROGRESS",
+        ) => "running",
+        Some("completed" | "done" | "DONE") => "done",
+        Some(
+            "failed" | "error" | "cancelled" | "canceled" | "incomplete" | "ERROR" | "CANCELLED",
+        ) => "failed",
+        _ => default,
+    }
+}
+
 struct Emitter {
     full_assistant: bool,
     offset: u64,
@@ -251,7 +297,21 @@ struct Emitter {
 
 impl Emitter {
     fn add(&mut self, kind: &'static str, text: &str, file: &str, failed: bool) {
-        if text.trim().is_empty() {
+        self.add_event(kind, text, file, failed, None);
+    }
+
+    fn add_event(
+        &mut self,
+        kind: &'static str,
+        text: &str,
+        file: &str,
+        failed: bool,
+        web: Option<WebActivity>,
+    ) {
+        // An empty tool result can still complete a call; a web-search start
+        // notification may not have its query yet.
+        let allow_empty = web.is_some() || (kind == "result" && !self.tool_use_id.is_empty());
+        if !allow_empty && text.trim().is_empty() {
             return;
         }
         // Agents inject machine turns as "user" messages (task notifications, system
@@ -270,7 +330,7 @@ impl Emitter {
         };
         // Mask the COMPLETE value before any length clipping.
         let mut safe = redact(text);
-        if safe.trim().is_empty() {
+        if !allow_empty && safe.trim().is_empty() {
             return;
         }
         let truncated = !(self.full_assistant && kind == "assistant")
@@ -294,6 +354,7 @@ impl Emitter {
                 String::new()
             },
             tool_use_id: self.tool_use_id.clone(),
+            web,
             message_id: None,
             step_index: None,
             turn_id: None,
@@ -308,6 +369,93 @@ impl Emitter {
         self.tool.clear();
     }
 
+    fn web(&mut self, kind: &'static str, args: &Value, status: &'static str) {
+        let keys: &[&str] = if kind == "search" {
+            &[
+                "queries",
+                "query",
+                "search_query",
+                "search_queries",
+                "search_term",
+            ]
+        } else {
+            &["urls", "url", "uri"]
+        };
+        let detail = keys
+            .iter()
+            .find_map(|key| {
+                args.as_object()?.iter().find_map(|(k, v)| {
+                    if !k.eq_ignore_ascii_case(key) {
+                        return None;
+                    }
+                    let text = match v {
+                        Value::String(s) => s.clone(),
+                        Value::Array(items) => items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        _ => String::new(),
+                    };
+                    (!text.trim().is_empty()).then_some(text)
+                })
+            })
+            .unwrap_or_default();
+        self.add_event(
+            "tool",
+            &detail,
+            "",
+            status == "failed",
+            Some(WebActivity {
+                kind,
+                status,
+                part: None,
+            }),
+        );
+    }
+
+    /// Codex persists the begin/end events as well as the response item. They
+    /// share a call id, so retain it and let the transcript fold their updates.
+    fn codex_web(&mut self, payload: &Value, status: &'static str) {
+        self.tool_use_id = call_id(payload).unwrap_or("").to_owned();
+        self.tool = "web_search".to_owned();
+        let action = payload.get("action").filter(|v| v.is_object());
+        let kind = match action.and_then(|v| v["type"].as_str()) {
+            Some("open_page" | "find_in_page") => "fetch",
+            None if payload.get("url").and_then(Value::as_str).is_some() => "fetch",
+            _ => "search",
+        };
+        // Some event_msg forms carry the query outside the action object.
+        let mut args = payload.as_object().cloned().unwrap_or_default();
+        if let Some(map) = action.and_then(Value::as_object) {
+            args.extend(
+                map.iter()
+                    .filter(|(_, v)| !v.is_null())
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+        }
+        self.web(kind, &Value::Object(args), status);
+        self.tool.clear();
+    }
+
+    fn nested_web(&mut self, kind: CallKind, text: &str, part: usize) {
+        self.add_event(
+            "tool",
+            text,
+            "",
+            false,
+            Some(WebActivity {
+                kind: if kind == CallKind::WebSearch {
+                    "search"
+                } else {
+                    "fetch"
+                },
+                status: "running",
+                part: Some(part),
+            }),
+        );
+    }
+
     fn tool_inner(&mut self, name: &str, args: &Value) {
         let parsed;
         let args = match args {
@@ -318,6 +466,21 @@ impl Emitter {
             }
             other => other,
         };
+        if let Some(kind) = web_kind(name) {
+            self.web(kind, args, "running");
+            return;
+        }
+        if matches!(name, "web.run" | "web__run" | "web_run")
+            || (name.starts_with("mcp__") && name.ends_with("_web_run"))
+        {
+            let calls = web_run_calls(args);
+            if !calls.is_empty() {
+                for (part, (kind, text)) in calls.into_iter().enumerate() {
+                    self.nested_web(kind, &text, part);
+                }
+                return;
+            }
+        }
         let Some(map) = args.as_object() else {
             return;
         };
@@ -360,15 +523,21 @@ impl Emitter {
                     .find_map(|key| truthy(map.get(*key)))
                     .map(display)
                     .unwrap_or_default();
-                let nested = wrapped_calls(&command);
+                let mut nested = wrapped_calls(&command);
+                if short != "exec" {
+                    // Source code passed to an ordinary tool is not itself a
+                    // web invocation; only the code-mode wrapper runs it.
+                    nested.retain(|(kind, _)| matches!(kind, CallKind::Command | CallKind::Diff));
+                }
                 if !nested.is_empty() {
-                    for (kind, value) in nested {
-                        let kind = if kind == CallKind::Command {
-                            "command"
-                        } else {
-                            "diff"
-                        };
-                        self.add(kind, &value, "", false);
+                    for (part, (kind, value)) in nested.into_iter().enumerate() {
+                        match kind {
+                            CallKind::Command => self.add("command", &value, "", false),
+                            CallKind::Diff => self.add("diff", &value, "", false),
+                            CallKind::WebSearch | CallKind::WebFetch => {
+                                self.nested_web(kind, &value, part)
+                            }
+                        }
                     }
                     return;
                 }
@@ -539,6 +708,7 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
                     .unwrap_or("")
                     .to_owned();
                 match payload.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "web_search_call" => emit.codex_web(payload, web_status(payload, "done")),
                     "message" => {
                         let role = match payload.get("role").and_then(Value::as_str) {
                             Some("user") => Some("user"),
@@ -583,6 +753,14 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
             }
             ("event_msg", Some(payload)) => {
                 let role = match payload.get("type").and_then(Value::as_str) {
+                    Some("web_search_begin") => {
+                        emit.codex_web(payload, "running");
+                        None
+                    }
+                    Some("web_search_end") => {
+                        emit.codex_web(payload, web_status(payload, "done"));
+                        None
+                    }
                     Some("user_message") => Some("user"),
                     Some("agent_message") => Some("assistant"),
                     _ => None,
@@ -623,7 +801,7 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
                                             .map(|m| format!("{m}:{block_index}"));
                                     }
                                 }
-                                Some("tool_use") => {
+                                Some("tool_use" | "server_tool_use") => {
                                     emit.tool_use_id = block
                                         .get("id")
                                         .and_then(Value::as_str)
@@ -634,7 +812,11 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
                                     let empty = Value::Object(Default::default());
                                     emit.tool(name, block.get("input").unwrap_or(&empty));
                                 }
-                                Some("tool_result") => {
+                                Some(
+                                    "tool_result"
+                                    | "web_search_tool_result"
+                                    | "web_fetch_tool_result",
+                                ) => {
                                     emit.tool_use_id = block
                                         .get("tool_use_id")
                                         .and_then(Value::as_str)
@@ -642,7 +824,14 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
                                         .to_owned();
                                     let text =
                                         block.get("content").map(text_content).unwrap_or_default();
-                                    let failed = truthy(block.get("is_error")).is_some();
+                                    let failed = truthy(block.get("is_error")).is_some()
+                                        || matches!(
+                                            block.pointer("/content/type").and_then(Value::as_str),
+                                            Some(
+                                                "web_search_tool_result_error"
+                                                    | "web_fetch_tool_result_error"
+                                            )
+                                        );
                                     emit.add("result", &text, "", failed);
                                 }
                                 _ => {}
@@ -679,6 +868,12 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
         };
         let has_output = !emit.out.is_empty();
         for mut event in emit.out {
+            // A new planner step is also a completion boundary for old agy
+            // logs whose GENERIC results have no call id, even if the plan
+            // has only tool calls and no visible assistant message.
+            if antigravity && record_type == "PLANNER_RESPONSE" {
+                event.step_index = record["step_index"].as_u64();
+            }
             if event.kind == "assistant" {
                 if antigravity {
                     event.step_index = record["step_index"].as_u64();
@@ -780,11 +975,12 @@ fn antigravity_record(emit: &mut Emitter, record_type: &str, record: &Value) {
         "USER_INPUT" => emit.add("user", text("content"), "", false),
         "PLANNER_RESPONSE" => {
             emit.add("assistant", text("content"), "", false);
-            for call in record
+            for (index, call) in record
                 .get("tool_calls")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
+                .enumerate()
             {
                 let name = call.get("name").and_then(Value::as_str).unwrap_or("tool");
                 if AGY_NOISE_TOOLS.contains(&name) {
@@ -793,6 +989,18 @@ fn antigravity_record(emit: &mut Emitter, record_type: &str, record: &Value) {
                 let args = agy_args(call.get("args"));
                 let arg = |key: &str| args.get(key).map(display).unwrap_or_default();
                 emit.tool = name.to_owned();
+                emit.tool_use_id = call_id(call).unwrap_or("").to_owned();
+                if let Some(kind) = web_kind(name) {
+                    // Older agy trajectories omit call ids. The step and call
+                    // position identify re-logged snapshots of the same call.
+                    if emit.tool_use_id.is_empty() {
+                        emit.tool_use_id = format!("agy:{}:{index}", record["step_index"]);
+                    }
+                    emit.web(kind, &Value::Object(args), web_status(call, "running"));
+                    emit.tool.clear();
+                    emit.tool_use_id.clear();
+                    continue;
+                }
                 match name {
                     "run_command" => emit.add("command", &arg("CommandLine"), "", false),
                     "write_file" => {
@@ -817,19 +1025,25 @@ fn antigravity_record(emit: &mut Emitter, record_type: &str, record: &Value) {
                     _ => emit.add(TOOL_RUN, name, &arg("Path"), false),
                 }
                 emit.tool.clear();
+                emit.tool_use_id.clear();
             }
         }
         "GENERIC" => {
+            emit.tool_use_id = call_id(record).unwrap_or("").to_owned();
+            // A progress update with an explicit id is not a completed result.
+            if web_status(record, "done") == "running" {
+                return;
+            }
             let error = text("error");
             let mut body = agy_result_text(text("content"));
             if body.is_empty() {
                 body = error.to_owned();
             }
             // Progress-UI calls answer a bare "OK"; it says nothing on the card.
-            if body == "OK" {
+            if body == "OK" && emit.tool_use_id.is_empty() {
                 return;
             }
-            let failed = text("status") == "ERROR" || !error.is_empty();
+            let failed = web_status(record, "done") == "failed" || !error.is_empty();
             emit.add("result", &body, "", failed);
         }
         "ERROR_MESSAGE" => emit.add("result", text("error"), "", true),
@@ -881,6 +1095,7 @@ pub fn plain_events(data: &[u8], start: u64) -> Vec<ChatEvent> {
             timestamp: String::new(),
             tool: String::new(),
             tool_use_id: String::new(),
+            web: None,
             truncated: false,
             message_id: None,
             step_index: None,
@@ -991,7 +1206,14 @@ pub fn feed(events: &[ChatEvent], limit: usize) -> Vec<EventLine> {
                 }
             }
             "tool" => lines.push(EventLine {
-                text: summary(&event.text, 80),
+                text: summary(
+                    if event.text.is_empty() {
+                        &event.tool
+                    } else {
+                        &event.text
+                    },
+                    80,
+                ),
                 kind: "tool",
                 file: String::new(),
             }),
@@ -1822,5 +2044,137 @@ pub(crate) mod tests {
         assert!(events.last().unwrap().failed);
         let serialized = serde_json::to_value(&events[2]).unwrap();
         assert_eq!(serialized["tool_use_id"], "a");
+    }
+
+    #[test]
+    fn claude_web_tools_keep_details_and_ids_even_with_empty_results() {
+        let rows = vec![
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"s","name":"WebSearch","input":{"query":"Rust docs"}},
+                {"type":"tool_use","id":"p","name":"WebFetch","input":{"url":"https://example.com/docs"}},
+                {"type":"tool_use","id":"g","name":"Grep","input":{"pattern":"WebSearch"}}]}}),
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"p","content":[]},
+                {"type":"tool_result","tool_use_id":"s","is_error":true,"content":"failed"}]}}),
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"s","name":"WebSearch","input":{"query":"Rust docs"}}]}}),
+        ];
+        let events = json_events(&records(&jsonl(&rows), 0));
+        assert_eq!(events.len(), 6);
+        let search = events[0].web.as_ref().unwrap();
+        assert_eq!((search.kind, search.status), ("search", "running"));
+        assert_eq!(
+            (&*events[0].text, &*events[0].tool_use_id),
+            ("Rust docs", "s")
+        );
+        assert_eq!(events[1].web.as_ref().unwrap().kind, "fetch");
+        assert_eq!(events[1].text, "https://example.com/docs");
+        assert_eq!(events[2].kind, "command");
+        assert!(events[2].web.is_none());
+        assert_eq!((&*events[3].text, &*events[3].tool_use_id), ("", "p"));
+        assert!(events[4].failed);
+        assert_eq!(events[5].tool_use_id, events[0].tool_use_id);
+        assert_eq!(
+            serde_json::to_value(&events[0]).unwrap()["web"],
+            json!({"kind":"search","status":"running"})
+        );
+    }
+
+    #[test]
+    fn codex_web_lifecycle_and_function_calls_keep_matching_ids() {
+        let rows = vec![
+            json!({"type":"event_msg","payload":{"type":"web_search_begin","call_id":"s"}}),
+            json!({"type":"response_item","payload":{"type":"web_search_call","id":"s","status":"in_progress","action":{"type":"search","queries":["Rust docs","Cargo docs"]}}}),
+            json!({"type":"event_msg","payload":{"type":"web_search_end","call_id":"s","action":{"type":"search","queries":["Rust docs","Cargo docs"]}}}),
+            json!({"type":"response_item","payload":{"type":"web_search_call","id":"s","status":"completed","action":{"type":"search","queries":["Rust docs","Cargo docs"]}}}),
+            json!({"type":"response_item","payload":{"type":"web_search_call","id":"p","action":{"type":"open_page","url":"https://example.com/docs"}}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"mcp__browser__web_fetch","call_id":"f","arguments":"{\"url\":\"https://example.com/other\"}"}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"f","output":[]}}),
+        ];
+        let events = json_events(&records(&jsonl(&rows), 0));
+        assert_eq!(events.len(), 7);
+        assert!(events[..4].iter().all(|e| e.tool_use_id == "s"));
+        assert_eq!(events[0].text, "");
+        assert_eq!(events[1].text, "Rust docs\nCargo docs");
+        assert_eq!(events[1].web.as_ref().unwrap().status, "running");
+        assert_eq!(events[2].web.as_ref().unwrap().status, "done");
+        assert_eq!(events[3].web.as_ref().unwrap().status, "done");
+        assert_eq!(events[4].web.as_ref().unwrap().kind, "fetch");
+        assert_eq!(events[4].text, "https://example.com/docs");
+        assert_eq!(events[5].web.as_ref().unwrap().kind, "fetch");
+        assert_eq!(events[5].tool_use_id, events[6].tool_use_id);
+    }
+
+    #[test]
+    fn agy_web_queries_urls_and_results_survive_conversion() {
+        let planner = json!({"type":"PLANNER_RESPONSE","step_index":3,"tool_calls":[
+            {"name":"search_web","id":"call-1","args":{"Query":"\"Rust docs\""}},
+            {"name":"read_url_content","args":{"Url":"\"https://example.com/docs\""}},
+            {"name":"read_file","args":{"Path":"\"/tmp/code.rs\""}}
+        ]});
+        let rows = vec![
+            planner.clone(),
+            json!({"type":"GENERIC","step_index":4,"tool_call_id":"call-1","status":"RUNNING","content":"progress"}),
+            json!({"type":"GENERIC","step_index":4,"tool_call_id":"call-1","status":"DONE","content":"OK"}),
+            planner,
+            json!({"type":"PLANNER_RESPONSE","step_index":5,"tool_calls":[
+                {"name":"google_web_search","args":{"query":"cargo"}}
+            ]}),
+        ];
+        let events = json_events(&records(&jsonl(&rows), 0));
+        assert_eq!(events.len(), 8);
+        assert_eq!(events[0].text, "Rust docs");
+        assert_eq!(events[0].web.as_ref().unwrap().kind, "search");
+        assert_eq!(events[1].text, "https://example.com/docs");
+        assert_eq!(events[1].web.as_ref().unwrap().kind, "fetch");
+        assert!(events[2].web.is_none());
+        assert_eq!(events[3].kind, "result");
+        assert_eq!(events[3].tool_use_id, events[0].tool_use_id);
+        assert_eq!(events[4].tool_use_id, events[0].tool_use_id);
+        assert_eq!(events[5].tool_use_id, events[1].tool_use_id);
+        assert_ne!(events[7].tool_use_id, events[0].tool_use_id);
+    }
+
+    #[test]
+    fn web_details_are_redacted_before_display() {
+        let rows = vec![json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"s","name":"WebSearch","input":{"query":"password=hunter2 docs"}}
+        ]}})];
+        let events = json_events(&records(&jsonl(&rows), 0));
+        assert!(events[0].text.contains("[REDACTED]"));
+        assert!(!events[0].text.contains("hunter2"));
+    }
+
+    #[test]
+    fn codex_wrapped_web_operations_share_result_id_without_collapsing_distinct_actions() {
+        let code = r#"text(await tools.web__run({search_query:[{q:"Rust docs"},{q:'Cargo docs'}],open:[{ref_id:"https://example.com/docs"}]})); text(await tools.exec_command({cmd:"pwd"}));"#;
+        let rows = vec![
+            json!({"type":"response_item","payload":{"type":"custom_tool_call","name":"functions.exec","call_id":"batch","input":code}}),
+            json!({"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"batch","output":"finished"}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"mcp__codex_apps__search_service_web_run","call_id":"direct","arguments":json!({"search_query":[{"q":"a"},{"q":"b"}],"open":[{"ref_id":"https://example.com"}]}).to_string()}}),
+        ];
+        let events = json_events(&records(&jsonl(&rows), 0));
+        let details: Vec<_> = events
+            .iter()
+            .filter_map(|e| {
+                e.web
+                    .as_ref()
+                    .map(|w| (w.kind, w.part, e.text.as_str(), e.tool_use_id.as_str()))
+            })
+            .collect();
+        assert_eq!(
+            details,
+            [
+                ("search", Some(0), "Rust docs", "batch"),
+                ("search", Some(1), "Cargo docs", "batch"),
+                ("fetch", Some(2), "https://example.com/docs", "batch"),
+                ("search", Some(0), "a", "direct"),
+                ("search", Some(1), "b", "direct"),
+                ("fetch", Some(2), "https://example.com", "direct"),
+            ]
+        );
+        assert_eq!(events[3].kind, "command");
+        assert_eq!(events[4].kind, "result");
+        assert_eq!(events[4].tool_use_id, "batch");
     }
 }

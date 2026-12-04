@@ -35,6 +35,8 @@ export interface ChatEvent {
   message_id?: string;
   step_index?: number;
   tool_use_id?: string;
+  /** Structured web call/update; query or URL is carried in text. */
+  web?: { kind: 'search' | 'fetch'; status: 'running' | 'done' | 'failed'; part?: number };
 }
 
 export interface StatusCounts {

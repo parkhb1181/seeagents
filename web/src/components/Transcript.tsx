@@ -267,7 +267,7 @@ export const Transcript = memo(function Transcript({
           )}
           {empty && !state.error && <p className="muted">{changesOnly ? t(state.hasOlder ? 'tx.noLoadedChanges' : 'tx.noChanges') : t(onChapter ? 'tx.emptyBookmark' : 'tx.empty')}</p>}
           {blocks.map((b, i) => (
-            <BlockView key={b.key} block={b} readMore={state.readMore} actions={i === lastUser ? prompt : undefined} rewind={rewind} fork={fork} chapterName={chapters?.[b.key]} onChapter={onChapter} />
+            <BlockView key={b.key} block={b} readMore={state.readMore} actions={i === lastUser ? prompt : undefined} rewind={rewind} fork={fork} chapterName={chapters?.[b.key]} onChapter={onChapter} webActive={b.kind === 'web' && (live || state.activeRun)} />
           ))}
           <LiveTail
             feed={feed}

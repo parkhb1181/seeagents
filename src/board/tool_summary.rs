@@ -12,8 +12,17 @@ pub const TOOL_RUN: &str = "tool";
 /// A quoted JS/Python string literal: "..." | '...' | `...`
 const STRING: &str = r#"("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)"#;
 
-static CALL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\btools\.(exec_command|apply_patch)\s*\(").unwrap());
+static CALL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\btools\.(exec_command|apply_patch|web__run|(?:mcp__\w+_)?web_run)\s*\(").unwrap()
+});
+static WEB_ACTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"["']?(search_query|literature_search_query|open|click|find)["']?\s*:\s*\["#)
+        .unwrap()
+});
+static WEB_QUERY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r#"["']?q["']?\s*:\s*{STRING}"#)).unwrap());
+static WEB_URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r#"["']?(?:ref_id|url)["']?\s*:\s*{STRING}"#)).unwrap());
 static CMD_ARG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r#"(?s)["']?cmd["']?\s*:\s*{STRING}"#)).unwrap());
 static PATCH_POSITIONAL: LazyLock<Regex> =
@@ -28,6 +37,8 @@ static PATCH_FILE: LazyLock<Regex> =
 pub enum CallKind {
     Command,
     Diff,
+    WebSearch,
+    WebFetch,
 }
 
 /// Decode a quoted string literal by interpreting escape sequences only.
@@ -98,47 +109,89 @@ pub fn wrapped_calls(code: &str) -> Vec<(CallKind, String)> {
     for found in CALL.captures_iter(code) {
         let whole = found.get(0).expect("match");
         let tail = &code[whole.end()..];
-        // Stop at the matching closing parenthesis, ignoring quoted literals.
-        let mut depth = 1usize;
-        let mut quote = None;
-        let mut escaped = false;
-        let mut end = tail.len();
-        for (i, c) in tail.char_indices() {
-            if let Some(q) = quote {
-                if escaped {
-                    escaped = false;
-                } else if c == '\\' {
-                    escaped = true;
-                } else if c == q {
-                    quote = None;
-                }
-            } else {
-                match c {
-                    '"' | '\'' | '`' => quote = Some(c),
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = i;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let tail = &tail[..end];
+        let tail = delimited_body(tail, '(', ')');
         if &found[1] == "exec_command" {
             if let Some(command) = CMD_ARG.captures(tail) {
                 calls.push((CallKind::Command, literal(&command[1])));
             }
-        } else {
+        } else if &found[1] == "apply_patch" {
             let patch = PATCH_POSITIONAL
                 .captures(tail)
                 .or_else(|| PATCH_ARG.captures(tail));
             if let Some(patch) = patch {
                 calls.push((CallKind::Diff, literal(&patch[1])));
             }
+        } else {
+            // Code-mode web calls can batch searches and page reads in one
+            // invocation. Only extract literal arguments, never evaluate code.
+            for action in WEB_ACTION.captures_iter(tail) {
+                let body = delimited_body(&tail[action.get(0).unwrap().end()..], '[', ']');
+                let (kind, arg) = if action[1].ends_with("search_query") {
+                    (CallKind::WebSearch, &*WEB_QUERY)
+                } else {
+                    (CallKind::WebFetch, &*WEB_URL)
+                };
+                let start = calls.len();
+                calls.extend(arg.captures_iter(body).map(|m| (kind, literal(&m[1]))));
+                if calls.len() == start && !body.trim().is_empty() {
+                    calls.push((kind, String::new()));
+                }
+            }
+        }
+    }
+    calls
+}
+
+/// Stop at a matching closing delimiter, ignoring quoted literals.
+fn delimited_body(tail: &str, open: char, close: char) -> &str {
+    let mut depth = 1usize;
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, c) in tail.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+        } else if matches!(c, '"' | '\'' | '`') {
+            quote = Some(c);
+        } else if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return &tail[..i];
+            }
+        }
+    }
+    tail
+}
+
+/// The same batch tool can arrive as structured function arguments.
+pub fn web_run_calls(args: &Value) -> Vec<(CallKind, String)> {
+    let mut calls = Vec::new();
+    for (key, kind, field) in [
+        ("search_query", CallKind::WebSearch, "q"),
+        ("literature_search_query", CallKind::WebSearch, "q"),
+        ("open", CallKind::WebFetch, "ref_id"),
+        ("click", CallKind::WebFetch, "ref_id"),
+        ("find", CallKind::WebFetch, "ref_id"),
+    ] {
+        for item in args
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let text = item
+                .get(field)
+                .or_else(|| item.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            calls.push((kind, text.to_owned()));
         }
     }
     calls
@@ -211,6 +264,11 @@ pub fn activity_text(value: &str) -> String {
                 }
                 CallKind::Diff => {
                     descriptions.extend(patch_files(&text));
+                }
+                CallKind::WebSearch | CallKind::WebFetch => {
+                    if let Some(first) = text.lines().next().filter(|l| !l.is_empty()) {
+                        descriptions.push(first.to_owned());
+                    }
                 }
             }
         }

@@ -12,6 +12,8 @@ import { ApiError, api } from '../api';
 import { phoneMode, phoneStorageKey, workerLanguage } from '../lib/phone';
 import { I18nContext, resolveLang, translate, type I18n } from '../i18n';
 import { deepMerge, usePoll, type PollState } from '../lib/poll';
+import { archiveActivity } from '../lib/archive';
+import { allSessions } from '../lib/status';
 import { shareBoard, shareSnapshot, structuralShare } from '../lib/share';
 import type { BoardSnapshot, DashboardResponse, DeepPartial, Meta, SessionMeta, Settings } from '../types';
 import { DEFAULT_SETTINGS } from './defaults';
@@ -297,6 +299,13 @@ export function AppProviders({ children }: { children: ReactNode }) {
   // Polls keep unchanged parts (and the whole snapshot when only its timestamp moved),
   // so the workspace re-renders only what changed.
   const board = usePoll(api.getBoard, phoneMode() ? 15_000 : 1500, { share: shareBoard });
+  // Run once for the application, not once per row or pane. This also migrates
+  // existing hidden sessions when their first board snapshot arrives.
+  useEffect(() => {
+    if (!loaded || !board.data) return;
+    const changes = archiveActivity(allSessions(board.data), settings.sessionMeta ?? {});
+    if (Object.keys(changes).length) patch({ sessionMeta: changes });
+  }, [loaded, board.data, settings.sessionMeta, patch]);
   const dashboard = usePoll((signal) => api.getDashboard(lang, signal), dashboardMs, { key: lang, share: shareSnapshot });
 
   const settingsValue = useMemo(
@@ -332,5 +341,8 @@ export function useSessionMeta() {
   // Only the change is queued; the save merges it into the stored map (see `flush`),
   // so another window's choices are not overwritten with this window's old copy.
   const update = useCallback((key: string, change: SessionMeta) => patch({ sessionMeta: { [key]: change } }), [patch]);
-  return { meta, update, baseline };
+  const updateMany = useCallback((changes: Record<string, SessionMeta>) => {
+    if (Object.keys(changes).length) patch({ sessionMeta: changes });
+  }, [patch]);
+  return { meta, update, updateMany, baseline };
 }

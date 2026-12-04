@@ -6,14 +6,17 @@ import { useEffect, useMemo, useRef, useState, type RefObject, type KeyboardEven
 import { ArrowLeft, FolderOpen, History, Plus, Terminal as TerminalIcon, X } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
-import { useSettings } from '../state/app';
+import { useSessionMeta, useSettings } from '../state/app';
 import { phoneMode } from '../lib/phone';
 import { folderOf, sessionKey } from '../lib/status';
 import { folderName, isTerminal, newTerminalRef, type TerminalState } from '../lib/terminals';
 import { paneKey } from '../lib/layout';
 import type { BoardProvider, BoardSession, HistoryItem, LayoutPane, PaneRef, TerminalRef } from '../types';
-import { ProviderMark, StatusDot } from './ui';
-import { MenuItemButton, navigateMenu } from './Menu';
+import { Dialog, ProviderMark, StatusDot } from './ui';
+import { Menu, MenuItemButton, navigateMenu } from './Menu';
+import { SessionNameDialog, sessionMenuItems, openSessionFolder } from './SessionMenu';
+import { useSessionContextMenu, type MenuAnchor } from './useSessionContextMenu';
+import type { ArchiveSession } from '../lib/archive';
 import './tabs.css';
 
 const AGENTS: { provider: BoardProvider; name: string }[] = [
@@ -56,6 +59,11 @@ export function TabStrip(props: TabStripProps) {
   const { panes, focus, byKey, terminalStates, onFocus, onClose, onMove } = props;
   const { t } = useT();
   const [adding, setAdding] = useState(false);
+  const { meta, update } = useSessionMeta();
+  const [menu, setMenu] = useState<{ key: string; anchor: MenuAnchor } | null>(null);
+  const [renaming, setRenaming] = useState<ArchiveSession | null>(null);
+  const [folderError, setFolderError] = useState<string | null>(null);
+  const context = useSessionContextMenu((key, anchor) => { setAdding(false); setMenu({ key, anchor }); });
   const addTrigger = useRef<HTMLButtonElement>(null);
   const strip = useRef<HTMLDivElement>(null);
   // Reorder by dragging: which tab, how far, and where it would land.
@@ -65,17 +73,22 @@ export function TabStrip(props: TabStripProps) {
   const tabEls = () => Array.from(strip.current?.querySelectorAll<HTMLElement>('[data-tab]') ?? []);
 
   useEffect(() => {
+    if (menu && !panes.some(p => paneKey(p) === menu.key)) setMenu(null);
+  }, [menu, panes]);
+
+  useEffect(() => {
     strip.current?.querySelector('[data-tab].active')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }, [focus, panes.length]);
 
   const onPointerDown = (e: ReactPointerEvent<HTMLElement>, index: number) => {
-    if (e.button !== 0 || (e.target as HTMLElement).closest('.tab-close')) return;
+    if (e.button !== 0 || !e.currentTarget.contains(e.target as Node) || (e.target as HTMLElement).closest('.tab-close')) return;
     const startX = e.clientX;
     const el = e.currentTarget;
     let active = false;
     let destination = index;
     const rects = tabEls().map((t) => t.getBoundingClientRect());
     const move = (ev: PointerEvent) => {
+      if (context.wasHeld(paneKey(panes[index]))) return;
       const dx = ev.clientX - startX;
       if (!active && Math.abs(dx) < 6) return;
       if (!active) {
@@ -149,7 +162,11 @@ export function TabStrip(props: TabStripProps) {
       <div className="tab-list" role="tablist" aria-label={t('tabs.label')}>
         {panes.map((p, i) => {
           const s = isTerminal(p) ? undefined : byKey.get(paneKey(p));
-          const title = tabTitle(p, s, t('sidebar.untitled'));
+          const key = paneKey(p);
+          const m = meta[key] ?? {};
+          const session: ArchiveSession | null = isTerminal(p) ? null : (s ?? { provider: p.provider, id: p.id, title: m.title || m.archiveTitle });
+          const title = !s && session ? m.title || m.archiveTitle || session.id : tabTitle(p, s, t('sidebar.untitled'));
+          const menuAnchor = menu?.key === key ? menu.anchor : undefined;
           const project = s ? folderOf(s) : undefined;
           const dragging = drag?.from === i;
           const terminalState = terminalStates?.[p.id] ?? 'connecting';
@@ -171,8 +188,14 @@ export function TabStrip(props: TabStripProps) {
                 aria-selected={i === focus}
                 tabIndex={i === focus ? 0 : -1}
                 title={isTerminal(p) ? p.cwd : project ? `${title} · ${project}` : title}
-                onClick={() => !suppressClick.current && onFocus(i)}
-                onKeyDown={(e) => onTabKey(e, i)}
+                onClick={() => { if (menuAnchor) setMenu(null); if (!suppressClick.current) onFocus(i); }}
+                {...(session ? context.bindings(key) : {})}
+                aria-expanded={session ? Boolean(menuAnchor) : undefined}
+                onKeyDown={(e) => {
+                  if (session && context.onKeyDown(key, e)) return;
+                  if (session && e.key === 'F2') { e.preventDefault(); setRenaming(session); return; }
+                  onTabKey(e, i);
+                }}
               >
                 {isTerminal(p) ? (
                   <>
@@ -192,6 +215,14 @@ export function TabStrip(props: TabStripProps) {
               <button type="button" className="tab-close" tabIndex={-1} aria-label={t('tabs.close', { title })} title={isTerminal(p) ? t('tabs.closeTerminal', { name: title }) : t('tabs.close', { title })} onClick={() => onClose(i)}>
                 <X size={12} aria-hidden="true" />
               </button>
+              {session && menuAnchor && <Menu anchor={menuAnchor} align="left" label={t('sidebar.rowMenu', { title })} onClose={() => setMenu(null)} items={[
+                ...sessionMenuItems(t, session, m, {
+                  update: change => update(key, change),
+                  rename: () => setRenaming(session),
+                  openFolder: phoneMode() ? undefined : () => openSessionFolder(session, setFolderError),
+                }),
+                { key: 'close', label: t('tabs.close', { title }), separator: true, onSelect: () => onClose(i) },
+              ]} />}
             </div>
           );
         })}
@@ -211,6 +242,8 @@ export function TabStrip(props: TabStripProps) {
         </button>
         {adding && <AddMenu {...props} trigger={addTrigger} onDone={() => setAdding(false)} />}
       </div>
+      {renaming && <SessionNameDialog name={meta[sessionKey(renaming)]?.title || renaming.title || ''} onSave={title => update(sessionKey(renaming), { title })} onClose={() => setRenaming(null)} />}
+      {folderError && <Dialog title={t('sidebar.openFolder')} onClose={() => setFolderError(null)}><InlineError>{folderError}</InlineError></Dialog>}
     </div>
   );
 }
@@ -279,6 +312,7 @@ export function AddMenu({
     return items
       .sort((a, b) => (b.updated_at ?? '').localeCompare(a.updated_at ?? ''))
       .filter((s) => {
+        if (!query.trim() && sessionMeta?.[sessionKey(s)]?.archived) return false;
         const hay = `${('status' in s ? folderOf(s) : s.folder) ?? ''} ${s.title} ${s.cwd ?? ''} ${s.provider} ${s.id}`.toLowerCase();
         return words.every((w) => hay.includes(w));
       })

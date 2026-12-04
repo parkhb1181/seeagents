@@ -1,11 +1,16 @@
 import { SessionLabel } from './SessionLabel';
-import { ProviderMark } from './ui';
-import { InlineError, EmptyState } from './common';
+import { IconButton, InlineError, EmptyState } from './common';
 import { useEffect, useState } from 'react';
-import { ChevronRight, Folder, History as HistoryIcon } from 'lucide-react';
+import { ChevronRight, Folder, History as HistoryIcon, MoreHorizontal } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
 import { dateFormat, maskEmails } from '../lib/format';
+import { Menu } from './Menu';
+import { SessionNameDialog, sessionMenuItems, openSessionFolder } from './SessionMenu';
+import { useSessionContextMenu, type MenuAnchor } from './useSessionContextMenu';
+import { Dialog, ProviderMark } from './ui';
+import { sessionKey } from '../lib/status';
+import { phoneMode } from '../lib/phone';
 import { useSessionMeta, useSettings } from '../state/app';
 import type { HistoryItem, PaneRef } from '../types';
 
@@ -28,8 +33,7 @@ export function PastSessions({
   onOpen: (ref: PaneRef) => void;
   onOpenNew: (ref: PaneRef) => void;
 }) {
-  const { t, lang } = useT();
-  const { meta } = useSessionMeta();
+  const { t } = useT();
   const { settings: { privacy } } = useSettings();
   const hideEmails = privacy.mask || privacy.redactSecrets;
   const [open, setOpen] = useState(false);
@@ -76,7 +80,6 @@ export function PastSessions({
   const excluded = fetched - visible.length;
   const countKnown = fetched === total || excluded === hide.size;
   const count = countKnown ? total - excluded : visible.length;
-  const dateFmt = dateFormat(lang, { month: 'short', day: 'numeric' });
 
   return (
     <section className="group group-history">
@@ -99,32 +102,7 @@ export function PastSessions({
                 <span className="group-title">{maskEmails(group[0].folder ?? group[0].provider, hideEmails)}</span>
               </h3>
               <ul>
-                {group.map((item) => {
-                  const key = `${item.provider}:${item.id}`;
-                  const ref: PaneRef = { provider: item.provider, id: item.id };
-                  const name = meta[key]?.title?.trim() || item.title || t('sidebar.untitled');
-                  const project = maskEmails(item.folder ?? item.provider, hideEmails);
-                  const label = maskEmails(`${name} · ${project}`, hideEmails);
-                  const paneNo = paneNumbers.get(key);
-                  return (
-                    <li key={key} className="row">
-                      <button
-                        type="button"
-                        className="row-main"
-                        title={`${label}\n${maskEmails(item.cwd, hideEmails)}`}
-                        onClick={(e) => (e.metaKey || e.ctrlKey ? onOpenNew(ref) : onOpen(ref))}
-                      >
-                        <ProviderMark provider={item.provider} size={12} />
-                        <SessionLabel title={maskEmails(name, hideEmails)} project={project} titleClassName="row-text" />
-                        {paneNo !== undefined ? (
-                          <span className="pane-badge">{t('sidebar.paneBadge', { n: paneNo })}</span>
-                        ) : (
-                          <span className="row-date muted small">{dateFmt.format(new Date(item.updated_at))}</span>
-                        )}
-                      </button>
-                    </li>
-                  );
-                })}
+                {group.map(item => <HistorySessionRow key={sessionKey(item)} item={item} paneNo={paneNumbers.get(sessionKey(item))} onOpen={onOpen} onOpenNew={onOpenNew} />)}
               </ul>
             </section>
           ))}
@@ -133,5 +111,63 @@ export function PastSessions({
         </>
       )}
     </section>
+  );
+}
+
+/** History and archive fallback rows use the same metadata actions as board rows. */
+export function HistorySessionRow({ item, paneNo, onOpen, onOpenNew }: {
+  item: HistoryItem;
+  paneNo: number | undefined;
+  onOpen: (ref: PaneRef) => void;
+  onOpenNew: (ref: PaneRef) => void;
+}) {
+  const { t, lang } = useT();
+  const { meta, update } = useSessionMeta();
+  const { settings: { privacy } } = useSettings();
+  const [anchor, setAnchor] = useState<MenuAnchor>();
+  const [renaming, setRenaming] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const key = sessionKey(item);
+  const m = meta[key] ?? {};
+  const ref: PaneRef = { provider: item.provider, id: item.id };
+  const name = m.title?.trim() || item.title || t('sidebar.untitled');
+  const hideEmails = privacy.mask || privacy.redactSecrets;
+  const project = maskEmails(item.folder ?? item.provider, hideEmails);
+  const label = maskEmails(`${name} · ${item.folder ?? item.provider}`, hideEmails);
+  const context = useSessionContextMenu((_, next) => setAnchor(next));
+  const date = new Date(item.updated_at);
+  const dateLabel = Number.isFinite(date.getTime()) ? dateFormat(lang, { month: 'short', day: 'numeric' }).format(date) : '';
+  return (
+    <li className={`row${m.archived ? ' is-archived' : ''}`}>
+      <button type="button" className="row-main" data-session-key={key} title={`${label}
+${maskEmails(item.cwd, hideEmails)}`}
+        {...context.bindings(key)} aria-expanded={Boolean(anchor)}
+        onKeyDown={e => { if (!context.onKeyDown(key, e) && e.key === 'F2') { e.preventDefault(); setRenaming(true); } }}
+        onClick={e => { setAnchor(undefined); if (e.metaKey || e.ctrlKey) onOpenNew(ref); else onOpen(ref); }}>
+        <ProviderMark provider={item.provider} size={12} />
+        <SessionLabel title={maskEmails(name, hideEmails)} project={project} titleClassName="row-text" />
+        <span className="row-end">
+          {paneNo !== undefined ? <span className="pane-badge">{t('sidebar.paneBadge', { n: paneNo })}</span> :
+            <span className="row-date muted small">{dateLabel}</span>}
+        </span>
+      </button>
+      <span className="row-acts">
+        <IconButton label={t('sidebar.rowMenu', { title: label })} tooltip="none" aria-haspopup="menu" aria-expanded={Boolean(anchor)}
+          onClick={e => anchor ? setAnchor(undefined) : context.open(key, { element: e.currentTarget })}>
+          <MoreHorizontal size={14} aria-hidden="true" />
+        </IconButton>
+      </span>
+      {anchor && <Menu anchor={anchor} align={anchor.point ? 'left' : 'right'} label={t('sidebar.rowMenu', { title: label })} onClose={() => setAnchor(undefined)} items={[
+        { key: 'open', label: t('tabs.openSession'), onSelect: () => onOpen(ref) },
+        { key: 'new', label: t('sidebar.openNew'), onSelect: () => onOpenNew(ref) },
+        ...sessionMenuItems(t, item, m, {
+          update: change => update(key, change),
+          rename: () => setRenaming(true),
+          openFolder: phoneMode() ? undefined : () => openSessionFolder(item, setError),
+        }),
+      ]} />}
+      {renaming && <SessionNameDialog name={name} onSave={title => update(key, { title })} onClose={() => setRenaming(false)} />}
+      {error && <Dialog title={t('sidebar.openFolder')} onClose={() => setError(null)}><InlineError>{error}</InlineError></Dialog>}
+    </li>
   );
 }

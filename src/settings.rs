@@ -1423,6 +1423,28 @@ mod tests {
     }
 
     #[test]
+    fn archive_and_restore_patches_preserve_existing_session_metadata() {
+        let base = apply_patch(&Settings::default(), &json!({"sessionMeta": {
+            "claude:a": {"title":"A","pinned":true,"chapters":{"1:0":"First"}},
+            "codex:b": {"title":"B"}
+        }})).unwrap();
+        let archived = apply_patch(&base, &json!({"sessionMeta": {
+            "claude:a": {"archived":true,"pinned":false,"archiveUpdatedAt":"2026-12-04T00:00:00Z"},
+            "codex:b": {"archived":true,"pinned":false,"archiveUpdatedAt":"2026-12-04T00:00:01Z"}
+        }})).unwrap();
+        let loaded = from_stored(&archived.to_value());
+        let restored = apply_patch(&loaded, &json!({"sessionMeta": {
+            "claude:a": {"archived":false,"archiveRestoredAt":"2026-12-04T01:00:00Z"}
+        }})).unwrap();
+        let meta = restored.to_value()["sessionMeta"].clone();
+        assert_eq!(meta["claude:a"]["archived"], false);
+        assert_eq!(meta["claude:a"]["title"], "A");
+        assert_eq!(meta["claude:a"]["chapters"]["1:0"], "First");
+        assert_eq!(meta["codex:b"]["archived"], true);
+        assert_eq!(meta["codex:b"]["title"], "B");
+    }
+
+    #[test]
     fn chapter_changes_merge_independently_and_remove_by_key() {
         let base = apply_patch(&Settings::default(), &json!({"sessionMeta":{"claude:a":{"pinned":true,"chapters":{"1:0":"First","2:0":"Second"}}}})).unwrap();
         let saved = apply_patch(&base, &json!({"sessionMeta":{"claude:a":{"chapters":{"1:0":"Renamed","3:0":"Third"}},"codex:b":{"chapters":{"4:0":"Other"}}}})).unwrap();

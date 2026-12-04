@@ -18,4 +18,12 @@ describe('popover placement', () => {
     expect(p.maxHeight).toBe(648);
     expect(p.left).toBe(114);
   });
+  it('keeps a pointer-anchored context menu inside a small phone viewport', () => {
+    const viewport = { width: 320, height: 400 };
+    const p = popoverPosition({ left: 318, right: 318, top: 398, bottom: 398 }, { width: 360, height: 500 }, viewport, 'left', false);
+    expect(p.left).toBeGreaterThanOrEqual(8);
+    expect(p.left + p.width).toBeLessThanOrEqual(viewport.width - 8);
+    expect(p.top).toBeGreaterThanOrEqual(8);
+    expect(p.top + p.maxHeight).toBeLessThanOrEqual(viewport.height - 8);
+  });
 });

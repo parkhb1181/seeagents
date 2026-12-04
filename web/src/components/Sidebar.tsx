@@ -1,17 +1,20 @@
 import { IconButton, InlineError, EmptyState, Button } from './common';
-import { memo, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
-import { CornerDownLeft, Eye, EyeOff, Folder, GitBranch, PanelLeft, Pin, Search } from 'lucide-react';
+import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
+import { Archive, ChevronRight, CornerDownLeft, Folder, GitBranch, MoreHorizontal, PanelLeft, Pin, Search } from 'lucide-react';
 import { useT } from '../i18n';
 import { expressionFor, groupByProject, isUnseen, sessionKey } from '../lib/status';
 import { useBoard, useSessionMeta } from '../state/app';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
-import type { BoardSession, PaneRef, SessionMeta } from '../types';
+import type { BoardSession, BoardProvider, PaneRef, SessionMeta } from '../types';
 import { prefetchSessionEvents } from './sessionEvents';
-import { PastSessions } from './History';
+import { HistorySessionRow, PastSessions } from './History';
+import { Menu } from './Menu';
+import { useSessionContextMenu, type MenuAnchor } from './useSessionContextMenu';
+import { archiveMany, finishedToArchive, selectSession } from '../lib/archive';
 import { SidebarNav, seedSearch, type LibraryView } from './LibraryNav';
 import { WorktreesDialog } from './Worktrees';
-import { Mark, Skeleton, StatusDot, Wordmark, ConfirmDialog } from './ui';
+import { Mark, Skeleton, StatusDot, Wordmark, ConfirmDialog, Dialog } from './ui';
 import { SidebarFoot } from './SidebarFoot';
 import type { SplitSide } from '../lib/layout';
 import { SessionRow, type RowActions } from './SessionRow';
@@ -75,14 +78,19 @@ export const Sidebar = memo(function Sidebar({
   const { t } = useT();
   const [query, setQuery] = useState('');
   const [worktreeCwd, setWorktreeCwd] = useState<string | null>(null);
-  const [menuFor, setMenuFor] = useState<string | null>(null);
-  const { meta, update, baseline } = useSessionMeta();
+  const [menu, setMenu] = useState<{ key: string; anchor: MenuAnchor } | null>(null);
+  const setMenuFor = useCallback((key: string | null, anchor?: MenuAnchor) => setMenu(key && anchor ? { key, anchor } : null), []);
+  const { meta, update, updateMany, baseline } = useSessionMeta();
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const selectionAnchor = useRef<string | null>(null);
+  const [folderError, setFolderError] = useState<string | null>(null);
   const onPhone = phoneMode();
   const board = useBoard();
   const deferredQuery = useDeferredValue(query);
   const { groups, archived } = useMemo(() => groupByProject(sessions, meta, deferredQuery), [sessions, meta, deferredQuery]);
   const [closed, setClosed] = useState<Set<string>>(() => new Set());
   const [showArchived, setShowArchived] = useState(false);
+  const archiveToggleRef = useRef<HTMLButtonElement>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [trashing, setTrashing] = useState<BoardSession | null>(null);
   const [trashError, setTrashError] = useState<string | null>(null);
@@ -98,6 +106,7 @@ export const Sidebar = memo(function Sidebar({
     if (!trashing) return;
     api.trashSession(trashing.provider, trashing.id).then(
       () => {
+        update(sessionKey(trashing), { archived: false, pinned: false, archiveRestoredAt: '', archiveTitle: '' });
         setTrashing(null);
         setTrashError(null);
         board.refresh();
@@ -106,9 +115,59 @@ export const Sidebar = memo(function Sidebar({
     );
   };
   const boardKeys = useMemo(() => new Set(sessions.map(sessionKey)), [sessions]);
-  const archivedHistoryKeys = useMemo(() => Object.keys(meta).filter(key => meta[key]?.archived && !boardKeys.has(key)), [meta, boardKeys]);
-  const hiddenCount = archived.length + archivedHistoryKeys.length;
-  const historyHide = useMemo(() => showArchived ? boardKeys : new Set([...boardKeys, ...archivedHistoryKeys]), [boardKeys, archivedHistoryKeys, showArchived]);
+  const archivedHistoryKeys = useMemo(() => Object.keys(meta).filter(key => meta[key]?.archived && /^(claude|codex|antigravity):.+$/.test(key) && !boardKeys.has(key)), [meta, boardKeys]);
+  const archivedCount = archived.length + archivedHistoryKeys.length;
+  const historyHide = useMemo(() => new Set([...boardKeys, ...archivedHistoryKeys]), [boardKeys, archivedHistoryKeys]);
+  const finished = useMemo(() => finishedToArchive(sessions, meta), [sessions, meta]);
+  const visibleKeys = useMemo(() => groups.flatMap(g => closed.has(g.key) && deferredQuery.trim() === '' ? [] : g.sessions.map(sessionKey)), [groups, closed, deferredQuery]);
+  const selectedKeys = visibleKeys.filter(key => selected.has(key));
+  const selectionData = useRef({ visibleKeys, selected, selectedKeys, sessions, meta });
+  selectionData.current = { visibleKeys, selected, selectedKeys, sessions, meta };
+  useEffect(() => {
+    // Do not archive items that are no longer visible after filtering or a poll.
+    setSelected(prev => {
+      const next = new Set(visibleKeys.filter(key => prev.has(key)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [visibleKeys]);
+  useEffect(() => {
+    if (!open) { setMenu(null); setSelected(prev => prev.size ? new Set() : prev); }
+  }, [open]);
+  useEffect(() => {
+    if (menu && !menu.anchor.element.isConnected) setMenu(null);
+  }, [menu, groups, archived, showArchived, closed]);
+  const select = useCallback((key: string, e: ReactMouseEvent) => {
+    const { visibleKeys, selected } = selectionData.current;
+    const toggle = e.metaKey || e.ctrlKey;
+    if ((!toggle && !e.shiftKey) || !visibleKeys.includes(key)) {
+      if (selected.size) setSelected(new Set());
+      selectionAnchor.current = key;
+      return false;
+    }
+    setSelected(selectSession(visibleKeys, selected, selectionAnchor.current, key, e.shiftKey, toggle));
+    if (!e.shiftKey || !selectionAnchor.current || !visibleKeys.includes(selectionAnchor.current)) selectionAnchor.current = key;
+    return true;
+  }, []);
+  // Moving a focused row into or out of the archive remounts it in another
+  // group. Keep keyboard focus on that row (if visible) or on the archive toggle.
+  const focusAfterMove = useCallback((key?: string) => requestAnimationFrame(() => {
+    if (document.activeElement !== document.body) return;
+    const target = key && Array.from(document.querySelectorAll<HTMLButtonElement>('.sidebar [data-session-key]'))
+      .find(el => el.dataset.sessionKey === key);
+    (target || archiveToggleRef.current)?.focus({ preventScroll: true });
+  }), []);
+  const updateRow = useCallback((key: string, change: SessionMeta) => {
+    update(key, change);
+    if (change.archived !== undefined) focusAfterMove(key);
+  }, [update, focusAfterMove]);
+  const archiveSelected = useCallback(() => {
+    const { selectedKeys, sessions, meta } = selectionData.current;
+    const keys = new Set(selectedKeys);
+    updateMany(archiveMany(sessions.filter(s => keys.has(sessionKey(s)) && !meta[sessionKey(s)]?.archived)));
+    setSelected(new Set());
+    focusAfterMove();
+  }, [updateMany, focusAfterMove]);
+  const archiveMenu = useSessionContextMenu(setMenuFor);
   const expression = useMemo(() => expressionFor(sessions), [sessions]);
   const trimmed = query.trim();
   // The box filters the list; Enter searches inside the conversations (library search).
@@ -158,7 +217,10 @@ export const Sidebar = memo(function Sidebar({
       },
       rename: setRenaming,
       menu: setMenuFor,
-      update,
+      select,
+      archiveSelected,
+      folderError: setFolderError,
+      update: updateRow,
       trash: setTrashing,
       hover: (ref) => {
         clearTimeout(hoverTimer.current);
@@ -177,14 +239,14 @@ export const Sidebar = memo(function Sidebar({
           return next;
         }),
     }),
-    [update, onOpen, onOpenNew, onOpenWindow, onDragStart, start, movePin],
+    [update, updateRow, onOpen, onOpenNew, onOpenWindow, onDragStart, start, movePin, setMenuFor, select, archiveSelected],
   );
 
   const renderRow = (s: BoardSession, pinZone = false) => {
     const key = sessionKey(s);
     const m = meta[key] ?? NO_META;
     const paneNo = paneNumbers.get(key);
-    const menuOpen = menuFor === key;
+    const menuOpen = menu?.key === key;
     return (
       <SessionRow
         key={key}
@@ -194,7 +256,9 @@ export const Sidebar = memo(function Sidebar({
         current={key === focusedKey}
         paneNo={paneNumbers.size > 1 ? paneNo : undefined}
         renaming={renaming === key}
-        menuOpen={menuOpen}
+        menuAnchor={menuOpen ? menu.anchor : undefined}
+        selected={selectedKeys.includes(key)}
+        selectedCount={selectedKeys.includes(key) ? selectedKeys.length : 0}
         focusNo={menuOpen ? focusNo : 0}
         canSplit={menuOpen ? canSplit || paneNo !== undefined : false}
         splitBelow={onPhone && Boolean(focusedKey) && key !== focusedKey}
@@ -310,19 +374,48 @@ export const Sidebar = memo(function Sidebar({
             );
           })}
         </div>
-        {hiddenCount > 0 && (
-          <section className="group group-archived">
-            <button type="button" className="hidden-toggle" aria-expanded={showArchived} onClick={() => setShowArchived((v) => !v)}>
-              {showArchived ? <EyeOff size={13} aria-hidden="true" /> : <Eye size={13} aria-hidden="true" />}
-              <span>{showArchived ? t('sidebar.hideHidden') : t('sidebar.showHidden', { n: hiddenCount })}</span>
-            </button>
-            {showArchived && <ul>{archived.map((s) => renderRow(s))}</ul>}
-          </section>
-        )}
         {hiddenDone > 0 && <p className="muted small sidebar-empty">{t('sidebar.hiddenDone', { n: hiddenDone })}</p>}
         <PastSessions query={query} hide={historyHide} paneNumbers={paneNumbers} onOpen={onOpen} onOpenNew={onOpenNew} />
+        <section className="group group-archived">
+          <h2 className="archive-head">
+            <button type="button" className="archive-toggle" ref={archiveToggleRef}
+              {...archiveMenu.bindings('archive')} aria-haspopup={undefined} aria-expanded={showArchived}
+              onKeyDown={e => archiveMenu.onKeyDown('archive', e)}
+              onClick={() => { if (menu?.key === 'archive') setMenuFor(null); setShowArchived(v => !v); }}>
+              <Archive size={13} aria-hidden="true" />
+              <span className="group-title">{t('sidebar.archived')} ({archivedCount})</span>
+              <ChevronRight size={12} className="group-chev" aria-hidden="true" />
+            </button>
+            <IconButton className="archive-menu-trigger" label={selectedKeys.length ? t('sidebar.archiveSelected', { n: selectedKeys.length }) : t('sidebar.archiveMenu')} aria-haspopup="menu"
+              aria-expanded={menu?.key === 'archive'}
+              onClick={e => menu?.key === 'archive' ? setMenuFor(null) : archiveMenu.open('archive', { element: e.currentTarget })}>
+              <MoreHorizontal size={14} aria-hidden="true" />
+            </IconButton>
+            {menu?.key === 'archive' && <Menu label={t('sidebar.archiveMenu')} anchor={menu.anchor} align="right" onClose={() => setMenuFor(null)} items={[
+              { key: 'selected', label: t('sidebar.archiveSelected', { n: selectedKeys.length }), disabled: !selectedKeys.length, onSelect: archiveSelected },
+              { key: 'finished', label: t('sidebar.archiveFinished', { n: finished.length }), disabled: !finished.length, onSelect: () => { updateMany(archiveMany(finished)); setSelected(new Set()); } },
+              ...(selectedKeys.length ? [{ key: 'clear', label: t('sidebar.clearSelection'), onSelect: () => setSelected(new Set()) }] : []),
+            ]} />}
+          </h2>
+          {showArchived && (
+            archivedCount === 0 ? <EmptyState className="muted small sidebar-empty">{t('sidebar.archiveEmpty')}</EmptyState> :
+              <ul>
+                {archived.map(s => renderRow(s))}
+                {archivedHistoryKeys.map(key => {
+                  const colon = key.indexOf(':');
+                  const provider = key.slice(0, colon) as BoardProvider;
+                  const id = key.slice(colon + 1);
+                  if (!['claude', 'codex', 'antigravity'].includes(provider) || !id) return null;
+                  const m = meta[key];
+                  return <HistorySessionRow key={key} item={{ provider, id, title: m.archiveTitle || id, folder: null, cwd: '', updated_at: m.archiveUpdatedAt || '' }}
+                    paneNo={paneNumbers.get(key)} onOpen={onOpen} onOpenNew={onOpenNew} />;
+                })}
+              </ul>
+          )}
+        </section>
       </div>
       {foot}
+      {folderError && <Dialog title={t('sidebar.openFolder')} onClose={() => setFolderError(null)}><InlineError>{folderError}</InlineError></Dialog>}
       {worktreeCwd && <WorktreesDialog cwd={worktreeCwd} sessions={sessions} onOpen={onOpen} onClose={() => setWorktreeCwd(null)} />}
       {trashing && (
         <ConfirmDialog title={t('sidebar.trashTitle')} onClose={() => setTrashing(null)}

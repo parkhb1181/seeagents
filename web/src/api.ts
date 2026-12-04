@@ -213,6 +213,8 @@ let eventsRouteMissing = false;
 
 export const api = {
   // ── workspace ──
+  openSessionFolder: (provider: string, id: string) =>
+    post<{ ok: boolean }>(`/api/sessions/${enc(provider)}/${enc(id)}/open-folder`),
   getBoard: (signal?: AbortSignal) => request<BoardSnapshot>('/api/board', { signal }),
   /** Past sessions of any age, newest first, matching every word of `q`. */
   getHistory: (q: string, limit = 60) => request<HistoryPage>(`/api/history?q=${enc(q)}&limit=${limit}`),

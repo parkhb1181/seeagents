@@ -1,6 +1,7 @@
 import { usePopoverFocus } from './usePopoverFocus';
 import { useLayoutEffect, useRef, type KeyboardEvent, type ButtonHTMLAttributes, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import type { MenuAnchor } from './useSessionContextMenu';
 import { popoverPosition } from '../lib/popover';
 
 export { DISMISS_MENUS } from './usePopoverFocus';
@@ -50,6 +51,7 @@ export function Menu({
   onClose,
   align = 'left',
   up = false,
+  anchor: explicitAnchor,
 }: {
   label: string;
   items: MenuItem[];
@@ -57,6 +59,8 @@ export function Menu({
   align?: 'left' | 'right';
   /** Open above the anchor (composer controls near the bottom). */
   up?: boolean;
+  /** A context menu may be opened at a pointer coordinate or directly on a row. */
+  anchor?: MenuAnchor;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const marker = useRef<HTMLSpanElement>(null);
@@ -66,36 +70,42 @@ export function Menu({
     const menu = ref.current;
     const parent = marker.current?.parentElement;
     if (!menu || !parent) return;
-    trigger.current = parent.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"][aria-expanded="true"]');
+    trigger.current = explicitAnchor?.element ?? parent.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"][aria-expanded="true"]');
     const anchor = trigger.current ?? parent;
     let frame = 0;
     const place = () => {
-      const rect = anchor.getBoundingClientRect();
+      const bounds = anchor.getBoundingClientRect();
+      const point = explicitAnchor?.point;
+      const rect = point
+        ? { left: point.x, right: point.x, top: point.y, bottom: point.y }
+        : bounds;
       const size = { width: menu.offsetWidth, height: menu.scrollHeight + 2 };
       const position = popoverPosition(rect, size, { width: window.innerWidth, height: window.innerHeight }, align, up);
       Object.assign(menu.style, { left: position.left + 'px', top: position.top + 'px', maxHeight: Math.min(380, position.maxHeight) + 'px', visibility: 'visible' });
       // Above placement must use the actual capped height, not the full scroll height.
-      if (position.top < rect.top) menu.style.top = Math.max(8, rect.top - 4 - menu.offsetHeight) + 'px';
+      if (position.top < rect.top) {
+        menu.style.top = Math.max(8, Math.min(window.innerHeight - 8 - menu.offsetHeight, rect.top - 4 - menu.offsetHeight)) + 'px';
+      }
     };
     const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(place); };
     place();
-    const resize = new ResizeObserver(schedule);
-    resize.observe(anchor);
-    resize.observe(menu);
+    const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
+    resize?.observe(anchor);
+    resize?.observe(menu);
     window.addEventListener('resize', schedule);
     window.addEventListener('scroll', schedule, true);
     return () => {
       cancelAnimationFrame(frame);
-      resize.disconnect();
+      resize?.disconnect();
       window.removeEventListener('resize', schedule);
       window.removeEventListener('scroll', schedule, true);
     };
-  }, [align, up, items.length]);
+  }, [align, up, items.length, explicitAnchor]);
   useLayoutEffect(() => {
     const parent = marker.current?.parentElement;
     const active = document.activeElement;
     if (!opener.current) {
-      opener.current = active instanceof HTMLButtonElement && parent?.contains(active) ? active : trigger.current;
+      opener.current = explicitAnchor?.element ?? (active instanceof HTMLButtonElement && parent?.contains(active) ? active : trigger.current);
     }
     const current = ref.current?.querySelector<HTMLButtonElement>('button[aria-current="true"]:not(:disabled)');
     (current ?? ref.current?.querySelector<HTMLButtonElement>('button:not(:disabled)') ?? ref.current)?.focus({ preventScroll: true });

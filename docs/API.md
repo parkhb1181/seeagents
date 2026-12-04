@@ -167,8 +167,8 @@ Body: a partial `Settings` object. Returns the full object after the change.
 | `sessions.autoContinueOtherAccount` | Boolean (default false) | Automatically continue managed Claude sessions stopped at a usage limit on another ready account. |
 | `sessions.claudePath` / `codexPath` | absolute path or `null` | CLI used for send / new session; a path that no longer exists falls back to auto-discovery |
 | `sessions.staleMinutes` | 1–1440 | quiet longer than this with no owning process = `stopped` |
-| `sessions.doneHideMinutes` | 0–10080 | hides older done cards except open panes. `?all=1` includes hidden done cards within the board window. |
-| `sessions.boardHours` | 1–720 | age window for the board, with an exception for open panes |
+| `sessions.doneHideMinutes` | 0–10080 | hides older done cards except open, pinned, archived, and recently restored sessions. `?all=1` includes hidden done cards within the board window. |
+| `sessions.boardHours` | 1–720 | age window for the board, with the same exceptions |
 | `sessions.processProbe` | bool | disables process-table evidence when off. Recent writes can still mark a session running. Direct signals such as Codex approval events, pending owned approvals and Antigravity questions can still produce `needs`. |
 | `sessions.ownedIdleMinutes`, `sessions.ownedMax` | 5–240 min, 1–32 processes | releases idle agent processes and caps how many SeeAgents runs |
 | `sessions.autoCompact`, `sessions.compactIdleMinutes`, `sessions.compactMinTokens` | bool, 5–240 min, 100000–2000000 tokens | automatic compaction of supported owned sessions. With automatic compaction enabled, the idle threshold must be shorter than `ownedIdleMinutes`. |
@@ -209,7 +209,11 @@ Body: a partial `Settings` object. Returns the full object after the change.
 ### `GET /api/board[?all=1]`
 Sessions from enabled Claude Code, Codex and Antigravity providers, grouped by status.
 `boardHours` limits the time window. Within it, `all=1` includes completed sessions older
-than `doneHideMinutes`. A session in an open layout pane can outlast both thresholds.
+than `doneHideMinutes`. Sessions in open layout panes, pinned sessions and archived sessions
+can outlast both thresholds. The UI uses the persisted `sessionMeta[provider:id].archived`
+flag (formerly Hide); `archiveUpdatedAt` records the last observed transcript activity.
+New activity clears the flag. Recently restored sessions bypass the thresholds for the
+configured `doneHideMinutes` window (at least one minute).
 
 The server returns a cached board immediately and starts a background rebuild if the board
 is at least 0.8 seconds old. A request waits for a build when its `all` setting has no cached
@@ -459,6 +463,7 @@ These routes resolve the working directory from the session on the board.
 | `GET /api/sessions/{provider}/{id}/git/pr-comments` | — | PR review summaries, conversation comments, and inline comments from `gh`, with author, body, path/line where applicable, URL, timestamp and review state. |
 | `POST /api/sessions/{provider}/{id}/git/push` | — | Pushes the current HEAD to origin and sets the upstream. Returns `{ ok: true }`. |
 | `POST /api/sessions/{provider}/{id}/git/pr` | `{ title, body? }` | Creates a GitHub pull request with `gh` and returns `{ url }`. |
+| `POST /api/sessions/{provider}/{id}/open-folder` | — | Desktop only: opens the session’s recorded directory in the system file manager. Returns `{ ok: true }` or `404 not_found` if the directory is missing. |
 | `POST /api/sessions/{provider}/{id}/terminal` | — | Issues a single-use `{ ticket, term }`, valid for 30 seconds. A missing session folder returns `404 not_found`. |
 | `POST /api/terminal/ticket` | `{id,cwd}` | Issues `{ticket,term}` for a standalone terminal. ID must start with `term-`; cwd must be an existing absolute directory. |
 | `DELETE /api/terminal/{id}` | — | Ends the shell and cancels pending tickets for its terminal ID; returns `{closed}`. |

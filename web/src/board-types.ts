@@ -276,6 +276,13 @@ export interface SessionMeta {
   pinOrder?: number;
   unread?: boolean;
   archived?: boolean;
+  /** Last observed transcript activity at archive time; newer writes restore the session. */
+  archiveUpdatedAt?: string;
+  /** Fallback label when a session is outside the current board (e.g. on a phone). */
+  archiveTitle?: string;
+  archiveStatus?: AgentStatus | '';
+  /** Manual or activity-driven restore time, for the recent board's age cutoff. */
+  archiveRestoredAt?: string;
   /** When the user last looked at it (RFC 3339). A finish after this shows blue. */
   seenAt?: string;
   /** Model and effort chosen in the composer for the next messages. */

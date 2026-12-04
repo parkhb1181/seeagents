@@ -7,13 +7,11 @@ import { Button } from '../components/common';
 import { Skeleton, StateCard } from '../components/ui';
 import { useT } from '../i18n';
 import { allSessions, sessionKey } from '../lib/status';
-import { headlineWindow, modelName, rankedAccounts } from '../lib/format';
 import { openHash, parseOpenKey } from '../lib/route';
 import { phoneMode } from '../lib/phone';
 import { ApiError } from '../api';
 import { useData, usePhoneApprovals, useSessionMeta, useSettings } from '../state/app';
 import type { PaneRef } from '../types';
-import type { PaneAccount } from '../components/Pane';
 
 const Pane = lazy(() => import('../components/Pane').then(m => ({ default: m.Pane })));
 const NewSession = lazy(() => import('../components/NewSessionDialog').then(m => ({ default: m.NewSessionDialog })));
@@ -28,8 +26,8 @@ const NO_NUMBERS = new Map<string, number>();
  */
 export function PhoneWorkspace({ openParam, solo }: { openParam: string | null; solo?: string | null }) {
   const { t } = useT();
-  const { board, dashboard } = useData();
-  const { settings, loaded, saveError } = useSettings();
+  const { board } = useData();
+  const { loaded, saveError } = useSettings();
   const { approvals, verified } = usePhoneApprovals();
   const { meta } = useSessionMeta();
   const requested = useMemo(() => parseOpenKey(openParam ?? solo ?? null), [openParam, solo]);
@@ -50,13 +48,6 @@ export function PhoneWorkspace({ openParam, solo }: { openParam: string | null; 
   const folders = useMemo(() => [...new Set(sessions.slice().sort((a, b) =>
     (b.updated_at ?? '').localeCompare(a.updated_at ?? '')).flatMap(s => s.cwd ? [s.cwd] : []))], [sessions]);
   const session = sessions.find(s => sessionKey(s) === selectedKey);
-  const account = useMemo<PaneAccount | null>(() => {
-    const data = dashboard.data;
-    if (!session || !data) return null;
-    const found = rankedAccounts(data.accounts, data.recommendations).find(a => a.provider === session.provider);
-    return found ? { name: modelName(found, data.accounts, settings.privacy.mask),
-      five: headlineWindow(found.windows).win?.remaining_percent ?? null, plan: found.plan, windows: found.windows } : null;
-  }, [session, dashboard.data, settings.privacy.mask]);
   const [creating, setCreating] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const lastScreen = useRef(conversation);
@@ -122,7 +113,7 @@ export function PhoneWorkspace({ openParam, solo }: { openParam: string | null; 
         {selected && !revoked && <div className="panes">
           <Suspense fallback={<div className="phone-loading-chat">{backHeader}<div className="center-state"><Skeleton lines={5} /></div></div>}>
             <Pane key={selectedKey} paneRef={selected} session={session} getSessions={getSessions}
-              index={0} count={1} focused showDock showClose={false} account={account}
+              index={0} count={1} focused showClose={false}
               boardReady={Boolean(board.data) && !board.loading} refreshBoard={board.refresh}
               drag={null} onFocus={noop} onClose={back} onSwitch={switchPane} onOpenBranch={openFromList}
               phoneActive={conversation} phoneReady={ready} onBack={back} />

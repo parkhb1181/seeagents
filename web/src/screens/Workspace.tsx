@@ -2,10 +2,12 @@ import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo
 import { createPortal } from 'react-dom';
 import { DISMISS_MENUS } from '../components/Menu';
 import { AddAccountDialog, useDiscover } from '../components/AccountDialogs';
-import { DropTarget, Pane, type DropZone, type PaneAccount } from '../components/Pane';
+import { DropTarget, Pane, type DropZone } from '../components/Pane';
 import { TabStrip } from '../components/TabStrip';
 import { TerminalPane } from '../components/TerminalPane';
 import { discardLayoutTerminals, isTerminal, setDrawerOpen, type TerminalState } from '../lib/terminals';
+import type { AgentTarget, OpenAgent } from '../components/AgentsButton';
+import { AgentPanel } from '../components/AgentPanel';
 import { Sidebar } from '../components/Sidebar';
 import { CommandPalette, isPaletteKey, PALETTE_KEY } from '../components/CommandPalette';
 import { ShortcutsDialog, hasWorkspaceModifier, isHelpKey } from '../components/Shortcuts';
@@ -19,7 +21,6 @@ import { phoneMode } from '../lib/phone';
 import { Splitter, drawnSizes } from '../components/Splitter';
 import { Mark, Skeleton, StateCard } from '../components/ui';
 import { useT } from '../i18n';
-import { modelName, rankedAccounts, headlineWindow } from '../lib/format';
 import { EMPTY_LAYOUT, MAX_PANES, columnsOf, layoutReducer, paneKey, phoneLayout, type SplitSide } from '../lib/layout';
 import { parseOpenKey, soloHash } from '../lib/route';
 import { api, ApiError } from '../api';
@@ -119,6 +120,16 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     return () => { active = false; clearTimeout(timer); };
   }, []);
   const [drag, setDrag] = useState<DragState | null>(null);
+  const [agentTarget, setAgentTarget] = useState<AgentTarget | null>(null);
+  const agentTrigger = useRef<HTMLButtonElement | null>(null);
+  const openAgent = useCallback<OpenAgent>((target, trigger) => {
+    agentTrigger.current = trigger;
+    setAgentTarget(target);
+  }, []);
+  const closeAgent = useCallback(() => {
+    setAgentTarget(null);
+    agentTrigger.current?.focus({ preventScroll: true });
+  }, []);
   const [libraryView, setLibraryView] = useState<LibraryView | null>(null);
   const [newSession, setNewSession] = useState<{ provider: BoardProvider; tab: boolean } | null>(null);
   const [palette, setPalette] = useState(false);
@@ -558,25 +569,6 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     return () => window.removeEventListener('keydown', onKey);
   }, [byKey, activeSessions, paneNumbers, layout.panes.length, focus, focusedKey, open, openNew, endDrag, openInWindow, t, palette, showPalette, libraryView]);
 
-  // One quota summary per agent, built once per dashboard answer (stable for memoized panes).
-  const accounts = useMemo(() => {
-    const out = new Map<string, PaneAccount>();
-    const data = dashboard.data;
-    if (!data) return out;
-    for (const account of rankedAccounts(data.accounts, data.recommendations)) {
-      if (out.has(account.provider)) continue;
-      out.set(account.provider, {
-        name: modelName(account, data.accounts, settings.privacy.mask),
-        five: headlineWindow(account.windows).win?.remaining_percent ?? null,
-        plan: account.plan,
-        windows: account.windows,
-      });
-    }
-    return out;
-  }, [dashboard.data, settings.privacy.mask]);
-  const accountFor = (session: BoardSession | undefined): PaneAccount | null =>
-    (session && accounts.get(session.provider)) || null;
-
   const focusPane = useCallback((index: number) => dispatch({ type: 'focus', index }), []);
   const closePane = useCallback((index: number) => dispatch({ type: 'close', index }), []);
   const switchPane = useCallback((index: number, next: PaneRef) => { expectArrival(next); dispatch({ type: 'replace', index, ref: next }); }, [expectArrival]);
@@ -623,9 +615,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         index={index}
         count={count}
         focused={index === focus}
-        showDock
         showClose
-        account={accountFor(session)}
         refreshBoard={refreshBoard}
         boardReady={Boolean(board.data) && !(arriving.has(paneKey(ref)) && !session)}
         drag={
@@ -777,6 +767,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
             libraryView={libraryView}
             onNewSession={showNewSession}
             onPalette={showPalette}
+            onAgent={openAgent}
             onLibrary={toggleLibrary}
           />
         )}
@@ -807,6 +798,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
           )}
           <div ref={panesRef} className="panes" style={libraryView ? { display: 'none' } : undefined}>{main}</div>
         </main>
+        {agentTarget && <AgentPanel target={agentTarget} session={byKey.get(sessionKey(agentTarget))} onClose={closeAgent} />}
         {newSession && (
           <Suspense fallback={null}>
             <NewSessionDialog folders={folders} initialProvider={newSession.provider} onOpen={newSession.tab ? addTab : open} onClose={() => setNewSession(null)} />

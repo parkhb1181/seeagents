@@ -22,8 +22,8 @@ You run Claude Code in one terminal, Codex in another, and each of them quietly 
 their local session logs and shows you, live:
 
 - **Which sessions are running, waiting for you, failed, stalled or done** — sorted by urgency.
-- **What each subagent is doing right now** — tool calls, files touched, elapsed time and a de-duplicated token
-  estimate, folded into one line above the composer and expandable on demand.
+- **What each subagent is doing right now** — choose a running session or subagent from **Agents** in the sidebar.
+  Its conversation or tool activity opens in a resizable panel alongside your current session.
 - **A split workspace** — drag sessions from the sidebar into up to four gapless panes, side by side.
 - **Session search** — find user and assistant messages in top-level Claude Code and Codex conversations.
   Search skips subagent transcripts and log lines over 512 KiB. If the four-second search budget runs out,

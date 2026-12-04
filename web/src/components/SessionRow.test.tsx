@@ -3,7 +3,6 @@ import { describe, expect, it, vi } from 'vitest';
 import { SessionRow, type RowActions } from './SessionRow';
 import { HistorySessionRow } from './History';
 import { PaneHeader } from './PaneHeader';
-import { SubagentDock } from './Subagents';
 import type { BoardSession, SubagentSummary } from '../types';
 import { maskEmails } from '../lib/format';
 
@@ -106,14 +105,5 @@ describe('compact subagent summaries', () => {
       expect(html).toContain('2 done');
       expect(html.includes('class="sb-sub-list"')).toBe(subsOpen);
     }
-  });
-
-  it('uses the same compact summary in the pane dock without losing its actions or tally', () => {
-    const html = renderToStaticMarkup(<SubagentDock provider={session.provider} sessionId={session.id} subs={subs} />);
-    expect(html).toContain('class="dock-bar subagent-summary" aria-expanded="false"');
-    expect(html).toContain('class="subagent-summary-line"');
-    expect(html).toContain('2 done');
-    expect(html).toContain('All done');
-    expect(html).toContain('Expand');
   });
 });

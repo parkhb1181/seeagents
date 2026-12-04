@@ -31,11 +31,13 @@ export function SidebarNav({
   onNew,
   onView,
   onPalette,
+  agents,
 }: {
   active: LibraryView | null;
   onNew: () => void;
   onView: (view: LibraryView) => void;
   onPalette: () => void;
+  agents?: ReactNode;
 }) {
   const { t } = useT();
   const item = (view: LibraryView, icon: ReactNode, label: string) => (
@@ -65,6 +67,7 @@ export function SidebarNav({
           <span>{t('palette.title')}</span>
         </button>
       </li>
+      {agents && <li>{agents}</li>}
       {item('artifacts', <Copy size={16} aria-hidden="true" />, t('library.artifacts'))}
       {item('scheduled', <Clock size={16} aria-hidden="true" />, t('library.scheduled'))}
       {item('plugins', <Plug size={16} aria-hidden="true" />, t('library.plugins'))}

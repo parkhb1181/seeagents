@@ -210,6 +210,7 @@ export function PermissionMenu({ provider, axes, picks, onPick, disabled, ready 
 }) {
   const { t } = useT();
   const [open, setOpen] = useState(false);
+  if (!axes.length) return null;
   const summary = axes.map(axis => {
     const option = axis.options.find(o => o.id === currentOption(axis, picks));
     return option ? optionLabel(t, provider, option) : t('perm.fromConfig');

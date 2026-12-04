@@ -148,6 +148,17 @@ export function phoneStorageKey(base: string): string {
   return scoped;
 }
 
+export function phoneSnapshotKey(creds: PhoneCreds, slot: 'board' | 'chat') {
+  return `seeagents.phone.snapshot.v1.${creds.desktop}.${creds.device}.${slot}`;
+}
+
+export function clearPhoneSnapshots(creds = loadCreds()) {
+  if (!creds) return;
+  try {
+    for (const slot of ['board', 'chat'] as const) localStorage.removeItem(phoneSnapshotKey(creds, slot));
+  } catch { /* optional cache */ }
+}
+
 export function hostLabel(c: PhoneCreds): string {
   return c.desktopName || c.desktop.slice(-8);
 }
@@ -170,6 +181,7 @@ export async function forgetCreds() {
   const state = readHosts();
   const hosts = state.hosts.filter((h) => h.desktop !== loadCreds()?.desktop);
   await writeWorkerHosts(hosts);
+  clearPhoneSnapshots();
   const active = hosts.some((h) => h.desktop === state.active) ? state.active : hosts[0]?.desktop ?? null;
   localStorage.setItem(HOSTS, JSON.stringify({ active, hosts }));
   pageCreds = null;
@@ -271,7 +283,10 @@ export async function pair(secret: Uint8Array, desktop: string, relay: string | 
   const inner = open<{ device_key: string; desktop_name?: string }>(pairWrap(secret), body.box);
   if (!inner) throw new Error('bad_pairing_answer');
   const creds: PhoneCreds = { desktop, device: body.device_id, key: inner.device_key, via: relay ?? 'lan', name, desktopName: inner.desktop_name };
-  await saveHosts(withHost(readHosts(), creds));
+  const hosts = readHosts();
+  await saveHosts(withHost(hosts, creds));
+  const replaced = hosts.hosts.find(h => h.desktop === desktop);
+  if (replaced) clearPhoneSnapshots(replaced);
   return creds;
 }
 
@@ -405,50 +420,58 @@ export function subscribe(onEvent: (e: PhoneEvent) => void, onOpen?: () => void,
   const lan = creds.via === 'lan';
   let stopped = false;
   let retry: ReturnType<typeof setTimeout> | undefined;
-  let source: EventSource;
+  let source: EventSource | undefined;
+  const hidden = () => typeof document !== 'undefined' && document.hidden;
+  const disconnect = () => {
+    clearTimeout(retry);
+    if (source) {
+      source.onopen = source.onerror = source.onmessage = null;
+      source.close();
+      source = undefined;
+    }
+    eventsOpen = false;
+  };
   const connect = () => {
+    if (stopped || hidden()) return;
     const url = lan
       ? lanEventsUrl(creds.device, key)
       : `${creds.via}/v1/events/${creds.desktop}?device=${encodeURIComponent(creds.device)}&token=${relayToken(key)}`;
-    source = new EventSource(url);
-    source.onopen = () => { eventsEpoch++; eventsOpen = true; onOpen?.(); };
-    source.onmessage = (m) => {
+    const stream = source = new EventSource(url);
+    stream.onopen = () => { eventsEpoch++; eventsOpen = true; onOpen?.(); };
+    stream.onmessage = (m) => {
       try {
         const env = JSON.parse(m.data) as Envelope;
         const ev = open<PhoneEvent>(key, env);
         if (!stopped && ev && (ev.type !== 'live' || takeFrame(ev.data))) onEvent(ev);
-      } catch {
-        /* ignore malformed frames */
-      }
+      } catch { /* ignore malformed frames */ }
     };
-    source.onerror = () => {
+    stream.onerror = () => {
       eventsOpen = false;
       onLost?.();
       if (lan) {
-        source.close();
-        if (!stopped) retry = setTimeout(connect, 3000);
+        disconnect();
+        if (!stopped && !hidden()) retry = setTimeout(connect, 3000);
       }
     };
   };
   const reopen = () => {
-    clearTimeout(retry);
-    source.onopen = source.onerror = source.onmessage = null;
-    source.close();
-    eventsOpen = false;
+    disconnect();
     onLost?.();
     connect();
   };
-  const foreground = () => { if (!document.hidden) reopen(); };
+  const foreground = () => {
+    if (!hidden()) reopen();
+    else if (!lan) disconnect();
+    else clearTimeout(retry);
+  };
   connect();
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', foreground);
   window.addEventListener('seeagents:phone-reconnect', reopen);
   return () => {
     stopped = true;
-    eventsOpen = false;
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', foreground);
     window.removeEventListener('seeagents:phone-reconnect', reopen);
-    clearTimeout(retry);
-    source.close();
+    disconnect();
   };
 }
 

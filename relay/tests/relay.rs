@@ -503,6 +503,29 @@ async fn sse_events_reach_only_their_device() {
 }
 
 #[tokio::test]
+async fn sse_ends_when_its_desktop_disconnects() {
+    let t = start().await;
+    let mut d = desktop(&t).await;
+    let _other = desktop_as(&t, DESKTOP2, &[PHONE_A]).await;
+    let mut a = open_sse(&t, DESKTOP, PHONE_A).await;
+    let mut b = open_sse(&t, DESKTOP2, PHONE_A).await;
+    assert_eq!(a.status(), 200);
+    assert_eq!(b.status(), 200);
+    d.close(None).await.unwrap();
+    // A timeout here would mean the browser still believes its old watch is alive.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while a.chunk().await.unwrap().is_some() {}
+    })
+    .await
+    .expect("desktop disconnect closes the old stream");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), b.chunk())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn sse_needs_a_listed_device() {
     let t = start().await;
     assert_eq!(

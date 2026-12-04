@@ -21,11 +21,12 @@ import {
 
 let catalogCache: Promise<PermCatalog> | null = null;
 
-function useCatalog() {
+function useCatalog(enabled = true) {
   const [catalog, setCatalog] = useState<PermCatalog | null>(null);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
+    if (!enabled) return;
     const request = catalogCache ??= api.getPermissionModes();
     let live = true;
     setFailed(false);
@@ -37,20 +38,20 @@ function useCatalog() {
       },
     );
     return () => { live = false; };
-  }, [attempt]);
+  }, [attempt, enabled]);
   useEffect(() => {
-    if (!failed) return;
+    if (!enabled || !failed) return;
     const retry = () => setAttempt(n => n + 1);
     window.addEventListener('online', retry);
     return () => window.removeEventListener('online', retry);
-  }, [failed]);
+  }, [failed, enabled]);
   return { catalog, failed, retry: () => setAttempt(n => n + 1) };
 }
 
 /** A new conversation has no session id yet. Keep its picks in the draft, not
  * in the existing session's permission endpoint. Both creation UIs use this. */
-export function useDraftPermissions(provider: BoardProvider) {
-  const { catalog, failed, retry } = useCatalog();
+export function useDraftPermissions(provider: BoardProvider, enabled = true) {
+  const { catalog, failed, retry } = useCatalog(enabled);
   const [remembered, setRemembered] = useState(() => readPermissionPreference(provider));
   const axes = catalog?.[provider];
   const picks = axes ? newSessionPicks(axes, remembered) : {};

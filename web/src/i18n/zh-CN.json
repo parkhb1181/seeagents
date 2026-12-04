@@ -579,6 +579,10 @@
     }
   },
   "phoneApp": {
+    "updating": "正在更新已保存的会话…",
+    "connectToSend": "连接电脑后即可发送消息",
+    "sessions": "会话列表",
+    "openConversation": "打开会话",
     "host": "电脑",
     "pairing": "正在连接这部手机",
     "pairingBody": "正在与电脑通信，请稍候。",

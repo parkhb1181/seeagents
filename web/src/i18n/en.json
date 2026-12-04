@@ -579,6 +579,10 @@
     }
   },
   "phoneApp": {
+    "updating": "Updating saved sessions…",
+    "connectToSend": "Connect to desktop to send a message",
+    "sessions": "Sessions",
+    "openConversation": "Open conversation",
     "host": "Computer",
     "pairing": "Connecting this phone",
     "pairingBody": "Talking to your computer. One moment.",

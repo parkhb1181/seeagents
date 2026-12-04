@@ -134,8 +134,8 @@
     "noOutput": "出力なし",
     "filesChanged": "ファイル {n} 件変更",
     "filesChanged_one": "ファイル 1 件変更",
-    "delegated": "サブエージェント {n} 個に委任 · 下のバー参照",
-    "delegated_one": "サブエージェント 1 個に委任 · 下のバー参照",
+    "delegated": "サブエージェント {n} 個に委任",
+    "delegated_one": "サブエージェント 1 個に委任",
     "loadEarlier": "以前の記録を表示",
     "earlierError": "以前の履歴を読み込めませんでした。もう一度、以前の履歴を読み込んでください。",
     "partial": "メッセージのみ表示 · コマンド・ファイル変更の記録なし",
@@ -174,17 +174,12 @@
     "loadError": "記録の読み込み失敗",
     "olderOmitted": "以前の記録は省略",
     "readOnly": "読み取り専用 · トークンは親セッション合計に 1 回のみ計上",
-    "hide": "閉じる",
-    "details": "詳細",
     "tools": "ツール {n} 回",
     "tools_one": "ツール 1 回",
     "tokens": "約 {n} トークン",
     "now": "現在",
     "running": "実行中 {n}",
     "done": "完了 {n}",
-    "allDone": "すべて完了",
-    "collapse": "折りたたむ",
-    "expand": "展開",
     "waiting": "待機 {n}",
     "failed": "失敗 {n}"
   },
@@ -521,9 +516,7 @@
     "output": "出力",
     "cacheWrite": "キャッシュ書き込み",
     "cacheRead": "キャッシュ読み込み",
-    "all": "すべて",
     "resetsAt": "{when} にリセット",
-    "ringLabel": "{name} {label}上限の残り {pct}、詳細を表示",
     "weekShort": "週",
     "weeklyOnly": "5時間枠のないプラン · 週の残り"
   },
@@ -922,21 +915,19 @@
   "ctx": {
     "title": "コンテキスト",
     "ring": "コンテキスト {pct}% · {used} / {size}",
-    "used": "{used} / {size} トークン",
-    "help": "この会話がモデルのコンテキストウィンドウをどれだけ使っているかです。要約すると履歴が短くなり、次のメッセージのトークンを節約できます。",
-    "auto": "{minutes}分間何もなく {tokens} を超えると自動で要約します。",
-    "autoOff": "自動要約はオフです。",
     "compactNow": "今すぐ要約",
     "compacting": "会話を要約中…",
     "started": "要約を開始しました。",
     "done": "会話を要約しました{sizes}",
     "doneAuto": "待機中に自動で要約しました{sizes}",
-    "notOwned": "SeeAgents が直接実行するセッションのみ要約できます。",
     "setAuto": "待機中の会話を自動要約",
     "setAutoDesc": "直接実行する Claude・Codex セッションが長く待機しコンテキストが大きいとき · Antigravity は対象外",
     "setMinutes": "自動要約までの待機時間(分)",
     "setTokens": "自動要約する最小コンテキスト(トークン、100000以上)",
-    "notCompacted": "今は要約できません。進行中の処理が終わってから、もう一度お試しください。"
+    "notCompacted": "今は要約できません。進行中の処理が終わってから、もう一度お試しください。",
+    "unknown": "コンテキスト使用量不明",
+    "io": "入力 {input} · 出力 {output}",
+    "cache": "キャッシュ読み込み {read} · 書き込み {write}"
   },
   "perm": {
     "title": "権限",
@@ -1130,5 +1121,11 @@
       "mismatch": "アカウント不一致"
     },
     "newSessionHint": "別のアカウントを使うには、「アカウント・上限」で Claude アカウントの詳細を開き、CLI プロファイルを設定してください。"
+  },
+  "agents": {
+    "title": "エージェント",
+    "count": "エージェント · {n} 件実行中",
+    "empty": "実行中のエージェントはありません",
+    "resize": "エージェントパネルの幅を調整"
   }
 }

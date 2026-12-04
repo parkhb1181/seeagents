@@ -1,3 +1,4 @@
+import type { OpenAgent } from './AgentsButton';
 import { SessionLabel } from './SessionLabel';
 import { IconButton } from './common';
 import { memo, type MouseEvent as ReactMouseEvent } from 'react';
@@ -27,6 +28,7 @@ function listedSubagents(subs: SubagentSummary[] = [], ...titles: string[]): Sub
 /** What a sidebar row can do; one stable object for all rows, so rows skip rendering. */
 export interface RowActions {
   open: (ref: PaneRef) => void;
+  openAgent?: OpenAgent;
   openNew: (ref: PaneRef, side?: SplitSide) => void;
   movePin: (key: string, step: -1 | 1) => void;
   openWindow: (ref: PaneRef) => void;
@@ -45,7 +47,7 @@ export interface RowActions {
 }
 
 /** One subagent in the opened list: what it is, what it does now, how long it has run. */
-function SubagentLine({ a, parent, onOpen }: { a: SubagentSummary; parent: BoardSession; onOpen: () => void }) {
+function SubagentLine({ a, parent, onOpen }: { a: SubagentSummary; parent: BoardSession; onOpen: (button: HTMLButtonElement) => void }) {
   const { t, lang } = useT();
   const what = a.description || a.agent_type || t('sidebar.agent');
   const now = a.status === 'running' || a.status === 'needs' ? a.now_doing : '';
@@ -55,7 +57,7 @@ function SubagentLine({ a, parent, onOpen }: { a: SubagentSummary; parent: Board
         type="button"
         className="sb-sub-main"
         title={[a.agent_type, a.description, a.now_doing, a.model].filter(Boolean).join(' · ')}
-        onClick={onOpen}
+        onClick={e => onOpen(e.currentTarget)}
       >
         <span className="sb-sub-dot">
           {a.status === 'running' && a.researching ? (
@@ -345,7 +347,7 @@ export const SessionRow = memo(function SessionRow({
           {subsOpen && (
             <ul className="sb-sub-list" aria-label={t('dock.label')}>
               {subs.map((a) => (
-                <SubagentLine key={a.agent_id} a={a} parent={s} onOpen={() => openRef(ref)} />
+                <SubagentLine key={a.agent_id} a={a} parent={s} onOpen={button => actions.openAgent ? actions.openAgent({ ...ref, agentId: a.agent_id }, button) : openRef(ref)} />
               ))}
             </ul>
           )}

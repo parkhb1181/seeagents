@@ -134,8 +134,8 @@
     "noOutput": "no output",
     "filesChanged": "{n} files changed",
     "filesChanged_one": "1 file changed",
-    "delegated": "{n} subagents delegated · see bar below",
-    "delegated_one": "1 subagent delegated · see bar below",
+    "delegated": "{n} subagents delegated",
+    "delegated_one": "1 subagent delegated",
     "loadEarlier": "Load earlier",
     "earlierError": "Couldn’t load earlier messages. Try loading the earlier history again.",
     "partial": "Messages only · no command or file-change records",
@@ -174,17 +174,12 @@
     "loadError": "Couldn't load history",
     "olderOmitted": "Older history omitted",
     "readOnly": "Read-only · tokens counted once in parent total",
-    "hide": "Hide",
-    "details": "Details",
     "tools": "{n} tool calls",
     "tools_one": "1 tool call",
     "tokens": "~{n} tokens",
     "now": "Now",
     "running": "{n} running",
     "done": "{n} done",
-    "allDone": "All done",
-    "collapse": "Collapse",
-    "expand": "Expand",
     "waiting": "{n} waiting",
     "failed": "{n} failed"
   },
@@ -521,9 +516,7 @@
     "output": "Output",
     "cacheWrite": "Cache write",
     "cacheRead": "Cache read",
-    "all": "All",
     "resetsAt": "Resets {when}",
-    "ringLabel": "{name}: {pct} of the {label} limit left, show details",
     "weekShort": "wk",
     "weeklyOnly": "No 5-hour limit on this plan · weekly left"
   },
@@ -922,21 +915,19 @@
   "ctx": {
     "title": "Context",
     "ring": "Context {pct}% · {used} / {size}",
-    "used": "{used} / {size} tokens",
-    "help": "How full the model's context window is for this conversation. Summarising shortens the history so the next message costs fewer tokens.",
-    "auto": "Summarised automatically after {minutes} idle minutes once it is over {tokens}.",
-    "autoOff": "Automatic summaries are off.",
     "compactNow": "Summarise now",
     "compacting": "Summarising the conversation…",
     "started": "Summary started.",
     "done": "Conversation summarised{sizes}",
     "doneAuto": "Summarised automatically while idle{sizes}",
-    "notOwned": "Only sessions SeeAgents runs itself can be summarised.",
     "setAuto": "Summarise idle conversations",
     "setAutoDesc": "Claude and Codex sessions SeeAgents runs, once idle a while with a big context · not Antigravity",
     "setMinutes": "Idle minutes before summarising",
     "setTokens": "Smallest context to summarise (tokens, at least 100000)",
-    "notCompacted": "Can’t summarise right now. Try again once the current turn ends."
+    "notCompacted": "Can’t summarise right now. Try again once the current turn ends.",
+    "unknown": "Context unavailable",
+    "io": "Input {input} · Output {output}",
+    "cache": "Cache read {read} · Write {write}"
   },
   "perm": {
     "title": "Permissions",
@@ -1130,5 +1121,11 @@
       "mismatch": "Wrong account"
     },
     "newSessionHint": "To use another account, open a Claude account’s details in Accounts · limits and set up its CLI profile."
+  },
+  "agents": {
+    "title": "Agents",
+    "count": "Agents · {n} running",
+    "empty": "No running agents",
+    "resize": "Resize agent panel"
   }
 }

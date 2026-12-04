@@ -134,8 +134,8 @@
     "noOutput": "无输出",
     "filesChanged": "改动文件 {n} 个",
     "filesChanged_one": "改动文件 1 个",
-    "delegated": "已分派 {n} 个子代理 · 见下方栏",
-    "delegated_one": "已分派 1 个子代理 · 见下方栏",
+    "delegated": "已分派 {n} 个子代理",
+    "delegated_one": "已分派 1 个子代理",
     "loadEarlier": "查看更早记录",
     "earlierError": "未能加载之前的记录。请重试加载更早的记录。",
     "partial": "仅显示消息 · 无命令和文件改动记录",
@@ -174,17 +174,12 @@
     "loadError": "记录加载失败",
     "olderOmitted": "更早记录已省略",
     "readOnly": "只读。词元用量仅在父会话的总量中计入一次。",
-    "hide": "收起",
-    "details": "详情",
     "tools": "工具调用 {n} 次",
     "tools_one": "工具调用 1 次",
     "tokens": "约 {n} 个词元",
     "now": "当前",
     "running": "运行中 {n}",
     "done": "已完成 {n}",
-    "allDone": "全部完成",
-    "collapse": "收起",
-    "expand": "展开",
     "waiting": "等待 {n}",
     "failed": "失败 {n}"
   },
@@ -521,9 +516,7 @@
     "output": "输出",
     "cacheWrite": "缓存写入",
     "cacheRead": "缓存读取",
-    "all": "全部",
     "resetsAt": "{when} 重置",
-    "ringLabel": "{name} {label}额度剩余 {pct}，查看详情",
     "weekShort": "周",
     "weeklyOnly": "此套餐无 5 小时限额 · 显示每周剩余"
   },
@@ -922,21 +915,19 @@
   "ctx": {
     "title": "上下文",
     "ring": "上下文 {pct}% · {used} / {size}",
-    "used": "{used} / {size} 词元",
-    "help": "当前对话占用模型上下文窗口的比例。压缩会缩短历史，让下一条消息消耗更少词元。",
-    "auto": "空闲 {minutes} 分钟且超过 {tokens} 时自动压缩。",
-    "autoOff": "自动压缩已关闭。",
     "compactNow": "立即压缩",
     "compacting": "正在压缩对话…",
     "started": "已开始压缩。",
     "done": "已压缩对话{sizes}",
     "doneAuto": "空闲时已自动压缩{sizes}",
-    "notOwned": "只有 SeeAgents 自己运行的会话可以压缩。",
     "setAuto": "自动压缩空闲对话",
     "setAutoDesc": "SeeAgents 运行的 Claude、Codex 会话空闲较久且上下文较大时 · 不含 Antigravity",
     "setMinutes": "空闲多少分钟后压缩",
     "setTokens": "压缩的最小上下文(词元，至少 100000)",
-    "notCompacted": "现在无法摘要。请在当前一轮结束后重试。"
+    "notCompacted": "现在无法摘要。请在当前一轮结束后重试。",
+    "unknown": "上下文用量未知",
+    "io": "输入 {input} · 输出 {output}",
+    "cache": "缓存读取 {read} · 写入 {write}"
   },
   "perm": {
     "title": "权限",
@@ -1130,5 +1121,11 @@
       "mismatch": "账号不匹配"
     },
     "newSessionHint": "要使用其他账号，请前往“账号 · 额度”，打开 Claude 账号详情并设置 CLI 账号配置。"
+  },
+  "agents": {
+    "title": "代理",
+    "count": "代理 · {n} 个运行中",
+    "empty": "没有正在运行的代理",
+    "resize": "调整代理面板宽度"
   }
 }

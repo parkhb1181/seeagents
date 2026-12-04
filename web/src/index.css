@@ -1705,120 +1705,11 @@ html.mask .needs-ask:hover {
   border-bottom: 0;
 }
 
-/* subagent dock */
-.dock {
-  flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  border-top: 1px solid var(--border);
-}
-.dock-list {
-  max-height: 360px;
-  overflow: auto;
-  border-bottom: 1px solid var(--border);
-}
-.dock-bar {
-  display: flex;
-  align-items: center;
-  width: 100%;
-  min-height: 36px;
-  padding: 0 var(--space-5);
-  border: 0;
-  background: var(--surface-2);
-  color: var(--text);
-  font-size: var(--font-size-control);
-  text-align: left;
-  flex-wrap: wrap;
-  gap: var(--space-2) var(--space-4);
-  padding-block: var(--space-2);
-}
-.dock-count {
-  font-weight: 700;
-  flex: 0 1 auto;
-  min-width: 0;
-}
-.dock-bar .muted,
-.dock-toggle {
-  flex: 0 0 auto;
-}
-.dock-now {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--mono);
-  font-size: var(--font-size-meta);
-  color: var(--text-2);
-  flex: 1 1 0;
-}
-.sub-list {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.sub-row + .sub-row {
-  border-top: 1px solid var(--border);
-}
-.sub-row > button {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: var(--space-2);
-  width: 100%;
-  min-height: 44px;
-  padding: var(--space-4) var(--space-5);
-  border: 0;
-  background: var(--surface);
-  color: var(--text);
-  text-align: left;
-}
-.sub-row.open > button,
-.sub-row > button:hover {
-  background: var(--surface-2);
-}
-.sub-line {
-  display: flex;
-  align-items: center;
-  gap: var(--space-4);
-}
-.sub-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 500;
-}
-.sub-toggle {
-  flex: 0 0 auto;
-  font-size: var(--font-size-meta);
-  color: var(--text-2);
-}
-.sub-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-1) var(--space-4);
-  padding-left: var(--space-6);
-  font-size: var(--font-size-meta);
-  color: var(--text-2);
-}
-.sub-meta > span:first-child {
-  font-weight: 700;
-}
-.sub-now {
-  padding-left: var(--space-6);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: var(--mono);
-  font-size: var(--font-size-meta);
-  color: var(--text-2);
-}
 .sub-details {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
-  padding: var(--space-2) var(--space-5) var(--space-5) calc(var(--tree-indent-step) + var(--space-6));
+  padding: var(--space-5);
   background: var(--surface-2);
   font-size: var(--font-size-control);
 }
@@ -1870,9 +1761,6 @@ html.mask .needs-ask:hover {
   contain: layout;
   padding: var(--space-4) var(--space-5) var(--space-3);
   border-top: 1px solid var(--border);
-}
-.dock + .composer {
-  border-top: 0;
 }
 .needs-card,
 .external-card {
@@ -1961,8 +1849,8 @@ html.mask .needs-ask:hover {
   align-self: flex-end;
 }
 .composer-foot {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, min(34%, 9rem)) auto;
   align-items: center;
   padding: 0 var(--space-2);
   color: var(--text-2);
@@ -1971,6 +1859,10 @@ html.mask .needs-ask:hover {
   gap: var(--space-2) var(--space-4);
   font-size: var(--font-size-control);
 }
+.composer-model, .composer-permissions { min-width: 0; }
+.composer-permissions { text-align: end; }
+.ctx-wrap { display: flex; }
+.ctx-ring.lv-unknown svg { opacity: .55; }
 /* Permission modes: one segmented row per axis, every mode the CLI offers. */
 .perm-bar {
   display: flex;
@@ -3643,124 +3535,6 @@ body.is-tray {
   white-space: nowrap;
   pointer-events: none;
 }
-/* Composer foot: 5-hour quota as a ring; click for the plan card */
-.quota-ring-wrap {
-  position: relative;
-}
-.quota-ring {
-  display: inline-grid;
-  place-items: center;
-  width: 24px;
-  height: 22px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--bar);
-}
-.quota-ring:hover,
-.quota-ring[aria-expanded='true'] {
-  background: var(--surface-2);
-}
-.quota-ring.lv-low {
-  color: var(--needs);
-}
-.quota-ring.lv-critical {
-  color: var(--failed);
-}
-.quota-ring.lv-unknown {
-  color: var(--text-2);
-}
-.quota-ring[data-tip]:hover::after {
-  left: auto;
-  right: 0;
-  top: auto;
-  bottom: calc(100% + var(--space-3));
-}
-.quota-card {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + var(--space-4));
-  z-index: 30;
-  width: 340px;
-  padding: var(--space-5) var(--space-6) var(--space-6);
-  border: 1px solid var(--border);
-  border-radius: var(--r-card);
-  background: var(--surface);
-  box-shadow: var(--shadow-popover);
-}
-.qr-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: var(--space-4);
-  margin-bottom: var(--space-5);
-  font-size: var(--font-size-control);
-}
-.qr-head a {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  color: var(--text);
-  text-decoration: none;
-  flex: 0 0 auto;
-}
-.qr-name {
-  min-width: 0;
-  overflow: hidden;
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.qr-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-4);
-}
-.qr-reset {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  color: var(--text-2);
-  font-size: var(--font-size-control);
-  font-variant-numeric: tabular-nums;
-}
-.qr-row + .qr-row {
-  margin-top: var(--space-5);
-}
-.qr-line {
-  display: flex;
-  justify-content: space-between;
-  gap: var(--space-4);
-  font-size: var(--font-size-ui);
-}
-.qr-line b {
-  min-width: 34px;
-  text-align: right;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  color: var(--text);
-}
-.qr-bar {
-  height: 4px;
-  margin-top: var(--space-3);
-  overflow: hidden;
-  border-radius: var(--r-pill);
-  background: var(--border);
-}
-.qr-bar > span {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: var(--bar);
-}
-.qr-bar.lv-low > span {
-  background: var(--needs);
-}
-.qr-bar.lv-critical > span {
-  background: var(--failed);
-}
-
 /* Columns of stacked panes */
 .pane-col {
   flex: 1 1 0;
@@ -4022,8 +3796,7 @@ body.is-tray {
     flex: 1 1 auto !important;
   }
   /* In a split only the session being typed to keeps its message box. */
-  .pane-col:has(> .splitter-y) .pane:not(.focused) .composer,
-  .pane-col:has(> .splitter-y) .pane:not(.focused) .dock {
+  .pane-col:has(> .splitter-y) .pane:not(.focused) .composer {
     display: none;
   }
   .splitter-y {
@@ -4042,8 +3815,7 @@ body.is-tray {
   .composer-box textarea {
     font-size: var(--font-size-heading); /* no zoom-on-focus in iOS Safari */
   }
-  .model-card,
-  .quota-card {
+  .model-card {
     width: min(340px, calc(100vw - 72px));
   }
   /* Permission details must remain readable at phone widths. */
@@ -4976,9 +4748,7 @@ body.is-tray {
   flex-wrap: wrap;
 }
 
-/* A wide pane reads like a document: messages, the subagent dock and the message
-   box keep to one centred column (as in the Claude app). Narrow panes fill. */
-.dock,
+/* The composer follows the same centred reading column as the transcript. */
 .composer {
   padding-inline: max(var(--space-5), calc((100% - var(--read-width)) / 2));
 }
@@ -5230,7 +5000,7 @@ body.is-tray {
   padding: var(--space-1) var(--space-3);
 }
 
-/* Composer foot: how full the context window is (next to the quota ring). */
+/* Shared context and token usage. */
 .ctx-ring {
   display: inline-flex;
   align-items: center;
@@ -5257,35 +5027,26 @@ body.is-tray {
 .ctx-ring.busy svg {
   animation: spin var(--motion-cycle) linear infinite;
 }
-.ctx-ring[data-tip]:hover::after {
-  left: auto;
-  right: 0;
-  top: auto;
-  bottom: calc(100% + var(--space-3));
-}
 .ctx-card {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-  width: min(300px, calc(100vw - 72px));
+  position: absolute;
+  bottom: 100%;
+  right: 0;
+  z-index: 30;
+  display: grid;
+  gap: var(--space-2);
+  width: max-content;
+  max-width: 100%;
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--surface);
+  box-shadow: var(--shadow-popover);
+  font-variant-numeric: tabular-nums;
 }
-.ctx-card .qr-head,
-.ctx-card .qr-line {
-  margin: 0;
-}
-.ctx-card .btn {
-  align-self: flex-start;
-}
-.ctx-help {
-  margin: 0;
-  line-height: 1.5;
-}
+.ctx-card strong { color: var(--text); }
 .compact-note {
   margin: 0 0 var(--space-3);
   padding: 0 var(--space-2);
-}
-.ctx-ring[aria-expanded='true']::after {
-  display: none;
 }
 
 /* A single line break in an answer stays a line break (as in the Claude app), so
@@ -5378,7 +5139,7 @@ body.is-tray {
   .row .row-end { opacity: 0; }
 }
 
-/* Compact composer controls: one neutral input and an end-aligned, wrapping row. */
+/* Shared controls align to the end of each composer slot. */
 .composer-box .icon-btn { flex: 0 0 auto; }
 .composer-box .icon-act { color: var(--text); }
 .composer-box .icon-act:disabled { color: var(--text-2); opacity: .45; }
@@ -5389,10 +5150,8 @@ body.is-tray {
 }
 .composer-foot .model-effort-label { color: var(--text-2); }
 .composer-foot .model-card-wrap,
-.composer-foot .quota-ring-wrap,
 .composer-foot .perm-compact { position: static; min-width: 0; max-width: 100%; }
 .composer-foot .model-card,
-.composer-foot .quota-card,
 .composer-foot .perm-compact .menu {
   left: auto;
   right: 0;
@@ -5409,7 +5168,6 @@ body.is-tray {
 .perm-compact .perm-note { display: block; max-width: 240px; text-align: right; overflow-wrap: anywhere; }
 .composer-foot .ctx-ring { height: 27px; }
 .composer-foot .ctx-ring svg { width: 17px; height: 17px; }
-.composer-foot .ctx-pct { display: none; }
 .tx-connection {
   flex: 0 0 26px;
   display: flex;
@@ -5491,7 +5249,6 @@ body.is-tray {
 }
 .pane-title > svg { flex: 0 0 auto; }
 .pane-head > .icon-btn { flex: 0 0 auto; }
-.composer-foot .model-card-wrap { flex: 1 1 100px; }
 .composer-foot .model-card-wrap > .foot-pick {
   display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2);
   width: 100%; max-width: 100%; white-space: nowrap; min-width: 0;
@@ -5501,8 +5258,6 @@ body.is-tray {
 .model-card-wrap .model-effort-label { flex: 0 0 auto; }
 .mc-model svg { flex: 0 0 auto; }
 .perm-compact .foot-pick { max-width: 100%; overflow-wrap: anywhere; }
-.dock-count .tally { flex-wrap: wrap; }
-.dock-toggle { margin-inline-start: auto; }
 .tx-acts .icon-btn { flex: 0 0 26px; }
 .tx-msg, .tx-wrap, .code-wrap, .table-wrap { min-width: 0; max-width: 100%; }
 .md th, .md td { min-width: 10ch; overflow-wrap: anywhere; }

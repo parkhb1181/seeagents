@@ -134,8 +134,8 @@
     "noOutput": "출력 없음",
     "filesChanged": "파일 {n}개 변경됨",
     "filesChanged_one": "파일 1개 변경됨",
-    "delegated": "하위 에이전트 {n}개 위임 · 아래 막대 참고",
-    "delegated_one": "하위 에이전트 1개 위임 · 아래 막대 참고",
+    "delegated": "하위 에이전트 {n}개 위임",
+    "delegated_one": "하위 에이전트 1개 위임",
     "loadEarlier": "이전 기록 더 보기",
     "earlierError": "이전 기록을 불러오지 못했습니다. ‘이전 기록 더 보기’를 다시 누르세요.",
     "partial": "메시지만 표시 · 명령·파일 변경 기록 없음",
@@ -174,17 +174,12 @@
     "loadError": "기록 불러오기 실패",
     "olderOmitted": "이전 기록 생략",
     "readOnly": "읽기 전용 · 토큰은 부모 세션 합계에 1회만 반영",
-    "hide": "접기",
-    "details": "상세",
     "tools": "도구 {n}회",
     "tools_one": "도구 1회",
     "tokens": "토큰 약 {n}",
     "now": "지금",
     "running": "작업 중 {n}",
     "done": "완료 {n}",
-    "allDone": "모두 완료",
-    "collapse": "접기",
-    "expand": "펼치기",
     "waiting": "대기 {n}",
     "failed": "실패 {n}"
   },
@@ -521,9 +516,7 @@
     "output": "출력",
     "cacheWrite": "캐시 쓰기",
     "cacheRead": "캐시 읽기",
-    "all": "전체",
     "resetsAt": "{when}에 초기화",
-    "ringLabel": "{name} {label} 한도 {pct} 남음, 자세히 보기",
     "weekShort": "주간",
     "weeklyOnly": "5시간 한도가 없는 요금제 · 주간 남은 양"
   },
@@ -920,23 +913,21 @@
     "rename": "이름 바꾸기"
   },
   "ctx": {
-    "title": "문맥 사용량",
-    "ring": "문맥 {pct}% · {used} / {size}",
-    "used": "{used} / {size} 토큰",
-    "help": "지금 대화가 모델의 문맥 창을 얼마나 채웠는지입니다. 요약하면 이전 대화를 짧게 줄여 다음 메시지의 토큰을 아낍니다.",
-    "auto": "{minutes}분 동안 쉬고 {tokens} 이상이면 자동으로 요약합니다.",
-    "autoOff": "자동 요약은 꺼져 있습니다.",
+    "title": "컨텍스트",
+    "ring": "컨텍스트 {pct}% · {used} / {size}",
     "compactNow": "지금 요약",
     "compacting": "대화 요약 중…",
     "started": "요약을 시작했습니다.",
     "done": "대화를 요약함{sizes}",
     "doneAuto": "쉬는 동안 자동 요약함{sizes}",
-    "notOwned": "SeeAgents가 직접 실행하는 세션에서만 요약할 수 있습니다.",
     "setAuto": "쉬는 대화 자동 요약",
     "setAutoDesc": "직접 실행하는 Claude·Codex 세션이 오래 쉬고 문맥이 크면 요약 · Antigravity 제외",
     "setMinutes": "자동 요약까지 쉬는 시간(분)",
     "setTokens": "자동 요약 최소 문맥(토큰, 최소 100000)",
-    "notCompacted": "지금은 요약할 수 없습니다. 진행 중인 작업이 끝난 뒤 다시 시도하세요."
+    "notCompacted": "지금은 요약할 수 없습니다. 진행 중인 작업이 끝난 뒤 다시 시도하세요.",
+    "unknown": "컨텍스트 사용량 미제공",
+    "io": "입력 {input} · 출력 {output}",
+    "cache": "캐시 읽기 {read} · 쓰기 {write}"
   },
   "perm": {
     "title": "권한",
@@ -1130,5 +1121,11 @@
       "mismatch": "계정 불일치"
     },
     "newSessionHint": "다른 계정으로 시작하려면 ‘계정 · 한도’에서 Claude 계정의 상세를 열고 CLI 계정 프로필을 설정하세요."
+  },
+  "agents": {
+    "title": "에이전트",
+    "count": "에이전트 · {n}개 실행 중",
+    "empty": "실행 중 에이전트 없음",
+    "resize": "에이전트 패널 너비 조절"
   }
 }

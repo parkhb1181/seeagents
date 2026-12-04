@@ -18,7 +18,7 @@ html.mask .mask-reveal[data-revealed='true'] + .tx-stream .md { filter: none; }
   /* Expand the actual controls so nearby actions never share a hit area. */
   :is(button, select, .input, .search input, .grid-form input:not([type='checkbox'], [type='radio']), summary,
       [role='option'], .perm-opt, label:has(> input[type='checkbox']),
-      a.icon-btn, a.btn, a.link-btn, .qr-head a, .foot-link, .nav-item, .rail-mark, .brand, .back-link) {
+      a.icon-btn, a.btn, a.link-btn, .foot-link, .nav-item, .rail-mark, .brand, .back-link) {
     min-height: 44px !important;
     min-width: 44px !important;
   }
@@ -45,7 +45,7 @@ html.mask .mask-reveal[data-revealed='true'] + .tx-stream .md { filter: none; }
     background-clip: padding-box;
   }
   :root[data-theme='dark'] .switch { background-clip: padding-box; box-shadow: none; }
-  .wt-select, .qr-head a, a.link-btn { display: inline-flex; align-items: center; justify-content: center; }
+  .wt-select, a.link-btn { display: inline-flex; align-items: center; justify-content: center; }
   .search { min-height: 44px; }
   .mc-slider { min-height: 44px; }
   .workspace .splitter, .terminal-drawer .terminal-grip {

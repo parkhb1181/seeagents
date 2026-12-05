@@ -12,7 +12,7 @@
 //! exits, the page closes it ([`close`]) or the server stops ([`close_all`]).
 //! Never on the phone allow-list.
 
-use axum::extract::ws::{Message, WebSocket};
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use portable_pty::{
     Child, CommandBuilder, MasterPty, NativePtySystem, PtySize, PtySystem, SlavePty,
 };
@@ -120,14 +120,17 @@ fn attach(ticket: &str) -> Result<Arc<Term>, String> {
 }
 
 /// A folder the page may open a terminal in: an existing directory, given as an
-/// absolute path. Returned canonical (symlinks resolved).
+/// absolute path. Returned canonical (symlinks resolved), without the Windows
+/// `\\?\` prefix: the shell and Explorer do not take it as a working folder
+/// and fall back to `C:\Windows` / the default folder.
 pub fn checked_dir(cwd: &str) -> Option<PathBuf> {
     let p = Path::new(cwd);
     if cwd.len() > 4096 || !p.is_absolute() || cwd.chars().any(char::is_control) {
         return None;
     }
     let real = std::fs::canonicalize(p).ok()?;
-    real.is_dir().then_some(real)
+    real.is_dir()
+        .then(|| crate::sessions::workdirs::without_verbatim_prefix(real))
 }
 
 /// Keystrokes and size changes from the page.
@@ -595,6 +598,10 @@ async fn run(
     term.finished.send_replace(true);
 }
 
+/// Close code for a page too slow to keep up: it attaches again and gets the
+/// scrollback (`TerminalPanel.tsx` reconnects on it instead of showing "closed").
+pub const LAGGED_CLOSE: u16 = 4000;
+
 /// Attach `socket` to terminal `id` (starting it in `cwd` when it is not running):
 /// replay its scrollback, then stream until the page or the shell goes away. The
 /// shell keeps running when only the page goes away.
@@ -639,7 +646,15 @@ pub async fn serve(mut socket: WebSocket, ticket: String) {
                     }
                     Ok(Out::End) | Err(broadcast::error::RecvError::Closed) => return true,
                     // Too slow to keep up: the page attaches again and gets the scrollback.
-                    Err(broadcast::error::RecvError::Lagged(_)) => return false,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let _ = sink
+                            .send(Message::Close(Some(CloseFrame {
+                                code: LAGGED_CLOSE,
+                                reason: "lagged".into(),
+                            })))
+                            .await;
+                        return false;
+                    }
                 }
             }
         } => {
@@ -838,7 +853,12 @@ mod tests {
         );
         assert!(valid_id(&session_term_id("codex", &"x".repeat(300))));
         let tmp = std::env::temp_dir();
-        assert!(checked_dir(tmp.to_str().unwrap()).is_some());
+        let dir = checked_dir(tmp.to_str().unwrap()).unwrap();
+        assert!(
+            !dir.to_string_lossy().starts_with(r"\\?\"),
+            "no verbatim prefix for the shell: {}",
+            dir.display()
+        );
         assert!(checked_dir("relative/path").is_none());
         assert!(checked_dir("/definitely/not/here/seeagents").is_none());
         let file = tmp.join(format!("seeagents-term-{}", uuid::Uuid::new_v4()));

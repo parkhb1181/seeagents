@@ -509,7 +509,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         http: providers::build_http_client(),
         news: RwLock::new(NewsSnapshot::default()),
         oauth: Arc::new(OAuthManager::for_server(addr)),
-        notifier: Arc::new(Notifier::new()),
+        notifier: Arc::new(Notifier::persistent(data_dir.join("alerts-sent.json"))),
         updater: Arc::new(updater::UpdateManager::new()),
         guard: security::Guard::for_addr(addr, api_token.as_str()),
         remote: remote::Remote::new(&data_dir),

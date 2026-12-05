@@ -829,6 +829,7 @@ pub async fn send(
         args,
         profile.flatten(),
         perm::Picks::new(),
+        None,
     )
     .await
     .inspect_err(|_| live::ended(provider, &target))?;
@@ -1002,6 +1003,7 @@ pub async fn start(
     }
     let reservation = super::make_room(None).await?;
     args.extend(perm::cli_args(cli.provider(), &picks));
+    let (named, naming) = tokio::sync::oneshot::channel();
     spawn(
         None,
         reservation,
@@ -1014,10 +1016,19 @@ pub async fn start(
         args,
         None,
         picks,
+        Some(named),
     )
     .await?;
-    Ok(())
+    // Until it names the conversation nothing on the board stands for it: a process
+    // that ends first fails the start (one still unnamed after a while is let be).
+    match tokio::time::timeout(NAMING_WAIT, naming).await {
+        Ok(Ok(Err(e))) => Err(e),
+        _ => Ok(()),
+    }
 }
+
+/// How long a new Antigravity conversation's start waits for `agy` to name it.
+const NAMING_WAIT: Duration = Duration::from_secs(15);
 
 /// Start a new Claude conversation held by SeeAgents under id `id` (so the caller
 /// can open it at once): streaming, approvals and stop work from the first message.
@@ -1049,6 +1060,7 @@ pub async fn start_claude(
         args,
         profile,
         perm::Picks::new(),
+        None,
     )
     .await
     .inspect_err(|_| live::ended(provider, &target))?;
@@ -1115,6 +1127,7 @@ async fn spawn(
     args: Vec<String>,
     profile: ProfileEnv,
     pending_picks: perm::Picks,
+    named: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
 ) -> Result<(), String> {
     let checkpoint = if cli == Cli::Agy && resume.is_none() {
         Some(crate::checkpoint::begin(cwd, prompt).await)
@@ -1301,6 +1314,8 @@ async fn spawn(
         asks: HashMap::new(),
         in_turn,
         auth_stopped: false,
+        turn_failed: false,
+        named,
     };
     tokio::spawn(async move {
         // The process's exit is watched apart from its output: once it exited, what is
@@ -1388,6 +1403,21 @@ async fn spawn(
             .unwrap_or_default();
         let Some(id) = reader.watched else {
             registry::remove(&pending_key(&token));
+            // Nothing names the conversation, so its failure can reach only the start.
+            if let Some(named) = reader.named.take() {
+                let _ = named.send(Err(match (&status, err.is_empty()) {
+                    (_, false) => format!(
+                        "{} exited: {}",
+                        cli_name(cli),
+                        err.chars().take(400).collect::<String>()
+                    ),
+                    (Ok(s), true) => format!(
+                        "{} exited before naming the conversation ({s})",
+                        cli_name(cli)
+                    ),
+                    (Err(e), true) => format!("{} exited: {e}", cli_name(cli)),
+                }));
+            }
             return;
         };
         // A process replaced by a newer one (another model, a restart) says nothing
@@ -1488,6 +1518,11 @@ struct Reader {
     in_turn: Arc<Turns>,
     /// This turn was already stopped for a rejected login.
     auth_stopped: bool,
+    /// Claude's last `result` failed (or followed a stop) while it still ran: its
+    /// coming idle ends the turn as interrupted.
+    turn_failed: bool,
+    /// Told when a new conversation names itself, or why it never did.
+    named: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
 }
 
 impl Reader {
@@ -1526,11 +1561,19 @@ impl Reader {
                 checkpoint.finish(provider, &id).await;
             }
             self.watched = Some(id);
+            if let Some(named) = self.named.take() {
+                let _ = named.send(Ok(()));
+            }
         }
         let Some(id) = self.watched.clone() else {
             return;
         };
-        if let Some(ev) = live_event(cli, line) {
+        if let Some(mut ev) = live_event(cli, line) {
+            // Claude's idle after a failed or stopped turn's `result` ends it as such,
+            // not as completed.
+            if ev == live::Ev::End && std::mem::take(&mut self.turn_failed) {
+                ev = live::Ev::Interrupted;
+            }
             live::apply(provider, &id, ev);
         }
         if let Some(state) = &seen.state {
@@ -1568,6 +1611,9 @@ impl Reader {
             if (cancelled || end.is_some()) && !busy {
                 live::apply(provider, &id, live::Ev::Interrupted);
             }
+            // Still busy: Claude's idle ends the turn in a moment (a later result
+            // that succeeded, a message folded into the turn, says otherwise).
+            self.turn_failed = cli == Cli::Claude && busy && (cancelled || end.is_some());
             if let Some(msg) = end
                 && !cancelled
             {
@@ -1649,6 +1695,9 @@ impl Reader {
                 });
             self.in_turn.with(|t| t.cancel_queued = can);
         }
+        if let Some(mode) = reported_mode(v) {
+            self.claude_mode_changed(id, mode).await;
+        }
         // A rejected login retries forever: stop the turn once and say so.
         // Follows Orca (stablyai/orca, MIT): src/main/claude/structured/lifecycle/claude-structured-event-delivery.ts
         if let Some(status) = auth_retry_status(v)
@@ -1662,6 +1711,43 @@ impl Reader {
         }
         false
     }
+
+    /// Claude switched its permission mode itself (an approved plan leaves `plan`):
+    /// the process and the session's pick follow, so a restart keeps the new mode.
+    async fn claude_mode_changed(&self, id: &str, mode: String) {
+        let provider = self.provider;
+        let picks: perm::Picks = [("mode".to_owned(), mode.clone())].into();
+        if perm::clean(provider, &picks).is_err() {
+            return;
+        }
+        {
+            let mut owned = OWNED.lock().await;
+            match owned
+                .get_mut(&key(provider, id))
+                .filter(|r| Arc::ptr_eq(&r.in_turn, &self.in_turn))
+            {
+                Some(run) => run.mode = Some(mode.clone()),
+                None => return,
+            }
+        }
+        let stored = perm::get(provider, id);
+        if perm::claude_mode(&stored).unwrap_or("manual") != mode {
+            perm::remember(provider, id, picks).await;
+        }
+    }
+}
+
+/// The permission mode a root Claude `status` frame reports after a change, in the
+/// names SeeAgents picks (`default` is `manual`). `init` only repeats the launch mode.
+fn reported_mode(v: &Value) -> Option<String> {
+    if v.get("type").and_then(Value::as_str) != Some("system")
+        || v.get("subtype").and_then(Value::as_str) != Some("status")
+        || !live::claude_root(v)
+    {
+        return None;
+    }
+    let mode = v.get("permissionMode").and_then(Value::as_str)?;
+    Some(if mode == "default" { "manual" } else { mode }.to_owned())
 }
 
 fn cli_name(cli: Cli) -> &'static str {
@@ -2934,6 +3020,76 @@ mod tests {
 
         for pid in close_all().await {
             terminate(pid).await;
+        }
+    }
+
+    fn claude_reader(id: &str) -> Reader {
+        Reader {
+            cli: Cli::Claude,
+            provider: ProviderKind::Claude,
+            pid: 0,
+            cwd: None,
+            watched: Some(id.to_owned()),
+            unnamed: None,
+            pending_picks: perm::Picks::new(),
+            first_message: None,
+            checkpoint: None,
+            asks: HashMap::new(),
+            in_turn: Arc::new(Turns::started(new_uuid())),
+            auth_stopped: false,
+            turn_failed: false,
+            named: None,
+        }
+    }
+
+    #[test]
+    fn claude_reports_its_own_permission_mode_changes() {
+        let status = |mode: &str| {
+            json!({"type":"system","subtype":"status","status":null,"permissionMode":mode})
+        };
+        assert_eq!(reported_mode(&status("default")).as_deref(), Some("manual"));
+        assert_eq!(
+            reported_mode(&status("acceptEdits")).as_deref(),
+            Some("acceptEdits")
+        );
+        // The launch mode in `init` and a subagent's frames say nothing new.
+        assert_eq!(
+            reported_mode(&json!({"type":"system","subtype":"init","permissionMode":"plan"})),
+            None
+        );
+        let mut sub = status("default");
+        sub["parent_tool_use_id"] = json!("toolu_1");
+        assert_eq!(reported_mode(&sub), None);
+        assert_eq!(
+            reported_mode(&json!({"type":"system","subtype":"status","status":"compacting"})),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_claude_turn_ends_interrupted_not_completed() {
+        let state = |s: &str| {
+            json!({"type":"system","subtype":"session_state_changed","state":s}).to_string()
+        };
+        let p = ProviderKind::Claude;
+        for (result, reason) in [
+            (r#"{"type":"result","is_error":true,"result":"boom"}"#, "interrupted"),
+            (r#"{"type":"result","is_error":false,"result":"ok"}"#, "completed"),
+        ] {
+            let id = new_uuid();
+            let mut reader = claude_reader(&id);
+            live::sent(p, &id, "hi");
+            reader.line(&state("running")).await;
+            reader.line(result).await;
+            reader.line(&state("idle")).await;
+            let view = live::subscribe(p, &id).borrow().clone();
+            assert!(view.done && !view.running);
+            assert_eq!(view.end_reason, Some(reason), "{result}");
+            if let Ok(mut g) = run_tracker().lock() {
+                g.last_error.remove(&key(p, &id));
+                g.error_at.remove(&key(p, &id));
+                g.running.remove(&key(p, &id));
+            }
         }
     }
 }

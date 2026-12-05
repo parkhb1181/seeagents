@@ -592,6 +592,8 @@ struct Field {
     choices: Vec<(String, String)>,
     multi: bool,
     boolean: bool,
+    /// A number field: `Some(true)` for an integer.
+    number: Option<bool>,
     /// The question text the answers are keyed by.
     question: String,
 }
@@ -857,7 +859,14 @@ fn form_ask(params: &Value) -> Option<AgyAsk> {
                 false,
                 false,
             ),
+            // Typed in the text box, sent back as a number.
+            "number" | "integer" => (Vec::new(), false, false),
             _ => return None,
+        };
+        let number = match ty {
+            "integer" => Some(true),
+            "number" => Some(false),
+            _ => None,
         };
         let (other_key, other_choice) = match pairs.get(k.as_str()) {
             Some((o, c)) if !choices.is_empty() => (Some(o.clone()), *c),
@@ -932,6 +941,7 @@ fn form_ask(params: &Value) -> Option<AgyAsk> {
             choices,
             multi,
             boolean,
+            number,
             question: text,
         });
     }
@@ -1017,7 +1027,20 @@ fn reply_for(kind: &AskKind, reply: &Reply) -> Value {
                     }
                 }
                 if f.choices.is_empty() && f.other_key.is_none() {
-                    content.insert(f.key.clone(), json!(picked));
+                    let typed = picked.trim();
+                    let value = match f.number {
+                        None => Some(json!(picked)),
+                        Some(true) => typed.parse::<i64>().ok().map(|n| json!(n)),
+                        Some(false) => typed
+                            .parse::<f64>()
+                            .ok()
+                            .and_then(serde_json::Number::from_f64)
+                            .map(Value::Number),
+                    };
+                    // Text that is no number is left out rather than sent mistyped.
+                    if let Some(v) = value {
+                        content.insert(f.key.clone(), v);
+                    }
                     continue;
                 }
                 if let (Some(o), false) = (&f.other_key, typed.is_empty()) {
@@ -1345,6 +1368,27 @@ fn acp_args(skip_permissions: bool) -> Vec<&'static str> {
 }
 
 /// Start `agy acp` in `cwd` and initialize it.
+/// Ends an `agy acp` process whose opener gave up on it (its future dropped while
+/// it opened): unnamed and unregistered, nothing else would end it, and it would
+/// keep a slot of the cap. `keep` once the process is handed on or ended.
+struct Abandoned(Option<u32>);
+
+impl Abandoned {
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take()
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            rt.spawn(terminate(pid));
+        }
+    }
+}
+
 async fn spawn(
     bin: &Path,
     cwd: &Path,
@@ -1370,6 +1414,7 @@ async fn spawn(
     let pid = child
         .id()
         .ok_or_else(|| format!("{UNAVAILABLE}exited at once"))?;
+    let abandoned = Abandoned(Some(pid));
     let stdin = child
         .stdin
         .take()
@@ -1430,12 +1475,14 @@ async fn spawn(
         .call("initialize", initialize_params(), Some(INIT_TIMEOUT))
         .await
     {
+        abandoned.keep();
         terminate(pid).await;
         return Err(match e {
             CallError::AuthRequired(_) => e.message(),
             other => format!("{UNAVAILABLE}did not start: {}", other.message()),
         });
     }
+    abandoned.keep();
     Ok((peer, pid, token))
 }
 
@@ -1760,6 +1807,7 @@ async fn open(
     reservation: registry::Reservation,
 ) -> Result<(String, Session), String> {
     let (peer, pid, token) = spawn(bin, cwd, choice.skip_permissions, reservation).await?;
+    let abandoned = Abandoned(Some(pid));
     let opened = match resume {
         Some(id) => {
             peer.replaying.store(true, Ordering::SeqCst);
@@ -1793,6 +1841,7 @@ async fn open(
             id
         }
         Err(e) => {
+            abandoned.keep();
             terminate(pid).await;
             return Err(if poisoned(&e) {
                 POISONED.to_owned()
@@ -1804,6 +1853,7 @@ async fn open(
     let note = match apply_choice(&peer, &id, choice).await {
         Ok(note) => note,
         Err(reason) => {
+            abandoned.keep();
             terminate(pid).await;
             return Err(reason);
         }
@@ -1819,6 +1869,8 @@ async fn open(
     };
 
     peer.applied.lock().await.choice = applied;
+    // Handed on: the caller keeps its own guard until the session is registered.
+    abandoned.keep();
     let turns = peer.turns.clone();
     let epoch = Arc::new(AtomicU64::new(0));
     let current = Arc::new(AtomicU64::new(0));
@@ -2160,6 +2212,7 @@ pub async fn send(
     // Room first, without our lock: letting go of another session never waits on it.
     let reservation = super::make_room(None).await?;
     let (opened, mut run) = open(bin, &dir_of(cwd), Some(id), choice, reservation).await?;
+    let abandoned = Abandoned(Some(run.pid));
     let mut owned = OWNED.lock().await;
     if let Some(other) = owned.get_mut(&key(AGY, &opened)).filter(|r| alive(r)) {
         let pid = run.pid;
@@ -2171,11 +2224,13 @@ pub async fn send(
             Err("Concurrent conversation opened with different permissions".into())
         };
         drop(owned);
+        abandoned.keep();
         terminate(pid).await;
         return result;
     }
     queue(&mut run, &opened, prompt, 0, choice)?;
     register(&mut owned, &opened, run);
+    abandoned.keep();
     Ok(())
 }
 
@@ -2189,13 +2244,16 @@ pub async fn start(
 ) -> Result<String, String> {
     let reservation = super::make_room(None).await?;
     let (id, mut run) = open(bin, cwd, None, choice, reservation).await?;
+    let abandoned = Abandoned(Some(run.pid));
     if let Err(e) = crate::sessions::perm::initialize(AGY, &id, picks).await {
+        abandoned.keep();
         terminate(run.pid).await;
         return Err(e);
     }
     let mut owned = OWNED.lock().await;
     queue(&mut run, &id, prompt, 0, choice)?;
     register(&mut owned, &id, run);
+    abandoned.keep();
     Ok(id)
 }
 
@@ -2858,6 +2916,36 @@ mod tests {
     }
 
     #[test]
+    fn number_fields_are_asked_and_answered_as_numbers() {
+        let params = json!({
+            "sessionId": "s", "mode": "form",
+            "requestedSchema": { "type": "object", "properties": {
+                "count": { "type": "integer", "title": "How many?" },
+                "ratio": { "type": "number", "title": "Which ratio?" },
+                "note": { "type": "string", "title": "Note?" }
+            }}
+        });
+        let ask = form_ask(&params).expect("a number field no longer declines the form");
+        let qs = ask.questions.clone().unwrap();
+        assert_eq!(qs.len(), 3);
+        assert!(qs.iter().all(|q| q.options.is_empty() && q.other));
+        let reply = answers(&[
+            ("How many?", " 3 "),
+            ("Which ratio?", "0.5"),
+            ("Note?", "x"),
+        ]);
+        assert_eq!(
+            reply_for(&ask.kind, &reply),
+            json!({ "action": "accept", "content": { "count": 3, "ratio": 0.5, "note": "x" } })
+        );
+        let bad = answers(&[("How many?", "many"), ("Which ratio?", "1")]);
+        assert_eq!(
+            reply_for(&ask.kind, &bad),
+            json!({ "action": "accept", "content": { "ratio": 1.0 } })
+        );
+    }
+
+    #[test]
     fn formless_questions_pick_an_offered_option() {
         let params = json!({
             "sessionId": "s",
@@ -2946,5 +3034,55 @@ mod tests {
         assert!(!unavailable(
             "SeeAgents is already running 8 agent sessions"
         ));
+    }
+
+    #[tokio::test]
+    async fn an_open_given_up_on_ends_its_process() {
+        let long_running = || {
+            #[cfg(windows)]
+            let cmd = {
+                let mut c = tokio::process::Command::new("ping");
+                c.args(["-n", "30", "127.0.0.1"]);
+                c
+            };
+            #[cfg(unix)]
+            let cmd = {
+                let mut c = tokio::process::Command::new("sleep");
+                c.arg("30").process_group(0);
+                c
+            };
+            let mut cmd = cmd;
+            cmd.stdout(std::process::Stdio::null());
+            cmd.spawn().unwrap()
+        };
+        let mut abandoned = long_running();
+        let guard = Abandoned(abandoned.id());
+        // The caller's future is dropped while the process opens.
+        let opening = async move {
+            let _guard = guard;
+            std::future::pending::<()>().await
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), opening)
+                .await
+                .is_err()
+        );
+        // `taskkill` can take seconds under a loaded test run.
+        let status = tokio::time::timeout(Duration::from_secs(60), abandoned.wait())
+            .await
+            .expect("the abandoned process was left running")
+            .unwrap();
+        assert!(!status.success());
+
+        // One handed on is left alone.
+        let mut kept = long_running();
+        Abandoned(kept.id()).keep();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), kept.wait())
+                .await
+                .is_err()
+        );
+        kept.start_kill().unwrap();
+        let _ = kept.wait().await;
     }
 }

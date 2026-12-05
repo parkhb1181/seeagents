@@ -282,3 +282,37 @@ it('pauses relay events in the background and reconnects once on foreground', as
     vi.unstubAllGlobals();
   }
 });
+
+it('reopens a relay stream the browser gave up on, but leaves a retrying one alone', async () => {
+  const { vi } = await import('vitest');
+  vi.useFakeTimers();
+  const key = b64(new Uint8Array(32).fill(7));
+  const host = { desktop: 'fixture', device: 'phone', key, via: 'https://relay.example' };
+  vi.stubGlobal('localStorage', { getItem: () => JSON.stringify({ active: host.desktop, hosts: [host] }) });
+  vi.stubGlobal('window', new EventTarget());
+  vi.stubGlobal('document', Object.assign(new EventTarget(), { hidden: false }));
+  const streams: { readyState: number; onerror: (() => void) | null }[] = [];
+  vi.stubGlobal('EventSource', class {
+    readyState = 0;
+    onerror: (() => void) | null = null;
+    close() {}
+    constructor() { streams.push(this); }
+  });
+  let stop: (() => void) | undefined;
+  try {
+    vi.resetModules();
+    const { subscribe } = await import('./phone');
+    stop = subscribe(() => {});
+    streams[0].onerror!(); // CONNECTING: the browser is retrying
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(streams).toHaveLength(1);
+    streams[0].readyState = 2;
+    streams[0].onerror!();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(streams).toHaveLength(2);
+  } finally {
+    stop?.();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});

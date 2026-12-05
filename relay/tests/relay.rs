@@ -387,6 +387,36 @@ async fn rpc_timeout_is_504() {
 }
 
 #[tokio::test]
+async fn rpc_error_status_from_the_desktop_reaches_the_phone() {
+    let t = start().await;
+    let mut d = desktop(&t).await;
+    for (reply, want) in [
+        (json!({ "status": 401 }), 401),
+        (json!({ "status": 429 }), 429),
+        (json!({ "status": 200 }), 502),
+        (json!({}), 502),
+    ] {
+        let path = format!("/v1/rpc/{DESKTOP}");
+        let phone = post(
+            &t,
+            &path,
+            json!({ "device": PHONE_A, "env": { "n": "a", "c": "b" } }),
+        );
+        let answer = async {
+            let f = next_json(&mut d).await;
+            let mut frame = json!({ "type": "rpc_reply", "rid": f["rid"] });
+            frame
+                .as_object_mut()
+                .unwrap()
+                .extend(reply.as_object().unwrap().clone());
+            send_json(&mut d, frame).await;
+        };
+        let (res, ()) = tokio::join!(phone, answer);
+        assert_eq!(res.status(), want, "{reply}");
+    }
+}
+
+#[tokio::test]
 async fn pair_round_trip() {
     let t = start().await;
     let _d = echo_desktop(desktop(&t).await);
@@ -925,6 +955,37 @@ async fn pushes_are_coalesced_and_rate_limited_per_desktop() {
     sync(&mut d).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(t.pushes.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_coalesced_push_sends_the_latest_payload_when_its_window_ends() {
+    let t = start_with(
+        Settings {
+            push_coalesce: Duration::from_millis(300),
+            ..Settings::default()
+        },
+        PushOutcome::Sent,
+    )
+    .await;
+    let mut d = desktop(&t).await;
+    assert_eq!(subscribe(&t, DESKTOP, PHONE_A, sub(FCM)).await, 204);
+    for c in ["first", "second", "third"] {
+        let env = json!({ "n": "x", "c": c });
+        send_json(
+            &mut d,
+            json!({ "type": "push", "device": PHONE_A, "env": env }),
+        )
+        .await;
+    }
+    sync(&mut d).await;
+    assert!(wait_until(|| t.payloads.lock().unwrap().len() == 2).await);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let got = t.payloads.lock().unwrap().clone();
+    assert_eq!(got.len(), 2, "one trailing push, not one per frame");
+    let c = |p: &Option<Vec<u8>>| {
+        serde_json::from_slice::<Value>(p.as_ref().unwrap()).unwrap()["c"].clone()
+    };
+    assert_eq!((c(&got[0]), c(&got[1])), (json!("first"), json!("third")));
 }
 
 #[tokio::test]

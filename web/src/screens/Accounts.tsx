@@ -1,5 +1,5 @@
 import { useState, type MouseEvent, type ReactNode } from 'react';
-import { ChevronDown, ChevronLeft, ChevronRight, Pencil, Plus, Power, Radio, RefreshCw, RotateCcw, Zap } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, Pencil, Plus, Pointer, Power, Radio, RefreshCw, RotateCcw, Zap } from 'lucide-react';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
 import { AddAccountDialog, EditAccountDialog } from '../components/AccountDialogs';
@@ -38,6 +38,8 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
     .sort()[0];
   const bankedText = banked > 0 ? t('acct.banked', { n: banked, when: earliest ? fmtDate(earliest, lang) : '—' }) : '';
   const top = rec?.rank === 1 && account.enabled;
+  const rank = account.enabled ? rec?.rank : undefined;
+  const rankText = rank ? t('acct.rank', { n: rank }) : '';
   const syncError = error ?? account.last_error;
   const detailsLabel = t(!phoneMode() && account.provider === 'claude' ? 'acct.profileDetails' : 'acct.details');
   const detailsId = `acct-more-${account.id}`;
@@ -59,10 +61,21 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
   };
 
   return (
-    <li className={`acct-row prov-tone-${account.provider}${account.enabled ? '' : ' disabled'}${open ? ' open' : ''}`}>
+    <li className={`acct-row prov-tone-${account.provider}${account.enabled ? '' : ' disabled'}${open ? ' open' : ''}${rank ? ' ranked' : ''}`}>
+      {rank && (
+        <span
+          className={`acct-sticker rank-${Math.min(rank, 4)}`}
+          role="img"
+          aria-label={rec?.headline ? `${rankText} · ${rec.headline}` : rankText}
+          title={top ? (rec?.headline ? `${t('acct.topPick')} · ${rec.headline}` : t('acct.topPick')) : rec?.headline || rankText}
+        >
+          {rank === 1 && <Pointer size={18} strokeWidth={2.4} aria-hidden="true" />}
+          <b aria-hidden="true"><i>#</i>{rank}</b>
+        </span>
+      )}
       <div className="acct-line" onClick={onRowClick}>
         <div className="acct-id">
-          <ProviderMark provider={account.provider} size={15} title={account.provider_name} />
+          <span className="acct-mark"><ProviderMark provider={account.provider} size={16} title={account.provider_name} /></span>
           <span className="acct-name" title={email || undefined}>
             {name}
           </span>
@@ -95,14 +108,8 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
         </div>
       </div>
       <QuotaDetails account={account} clock={settings.clock} compact />
-      {(top || banked > 0) && (
+      {banked > 0 && (
         <p className="quota-chips">
-          {top && (
-            <span className="quota-chip acct-top" title={rec?.headline ? `${t('acct.topPick')} · ${rec.headline}` : t('acct.topPick')}>
-              <Zap size={12} aria-hidden="true" />
-              {t('acct.topPick')}
-            </span>
-          )}
           {banked > 0 && (
             <span className="quota-chip acct-banked" title={bankedText}>
               <RotateCcw size={12} aria-hidden="true" />

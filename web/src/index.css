@@ -2148,24 +2148,110 @@ html.mask .needs-ask:hover {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 460px), 1fr));
   align-items: start;
-  gap: var(--space-6);
+  gap: var(--space-8) var(--space-6);
   margin: 0;
-  padding: 0;
+  /* Room for the rank stickers that stick out over each card's corner. */
+  padding: var(--space-4) 0 0 var(--space-3);
   list-style: none;
 }
+/* The provider shows as a soft wash from the top right, a tinted border and the logo tile. */
 .acct-row {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: var(--space-5);
   min-width: 0;
   padding: var(--space-6) var(--space-7);
-  border: 1px solid var(--border);
+  border: 1px solid color-mix(in srgb, var(--prov-fill, var(--border)) 22%, var(--border));
   border-radius: var(--r-card);
-  background: var(--surface);
+  background:
+    radial-gradient(130% 100% at 100% 0%, color-mix(in srgb, var(--prov-fill, transparent) var(--prov-wash, 0%), transparent) 0%, transparent 60%),
+    var(--surface);
+  box-shadow: 0 1px 0 color-mix(in srgb, #fff 5%, transparent) inset, 0 8px 24px -18px rgba(0, 0, 0, 0.6);
+}
+.acct-mark {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--prov-fill, var(--bar)) 18%, transparent);
+  color: var(--prov-fg, var(--text-2));
 }
 /* A paused account keeps its numbers but loses its colour. */
 .acct-row.disabled {
   --prov-fill: var(--bar);
+  --prov-fg: var(--text-2);
+}
+/* Rank sticker: a die-cut label slapped on the card's top-left corner. #1 is gold with a
+   pointing finger, #2 silver, #3 bronze, the rest plain. */
+.acct-row.ranked .acct-line {
+  padding-left: var(--space-8);
+}
+.acct-sticker {
+  position: absolute;
+  top: -16px;
+  left: -12px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 5px 11px 5px 9px;
+  border: 2.5px solid #fff;
+  border-radius: 12px;
+  background: var(--sticker-bg);
+  color: var(--sticker-fg);
+  box-shadow: 0 8px 16px -6px rgba(0, 0, 0, 0.55), 0 1px 0 rgba(255, 255, 255, 0.55) inset;
+  font-size: 18px;
+  font-style: italic;
+  font-weight: 900;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+  transform: rotate(-8deg);
+  transition: transform var(--motion-control) ease;
+  user-select: none;
+}
+.acct-sticker b i {
+  margin-right: 1px;
+  font-size: 0.72em;
+  opacity: 0.7;
+}
+.acct-sticker svg {
+  transform: rotate(-12deg);
+}
+.acct-row:hover .acct-sticker {
+  transform: rotate(-3deg) scale(1.06);
+}
+.acct-sticker.rank-1 {
+  --sticker-bg: linear-gradient(140deg, #fff0a3 0%, #ffd43b 45%, #f59f00 100%);
+  --sticker-fg: #3d2600;
+  top: -20px;
+  left: -16px;
+  padding: 6px 13px 6px 10px;
+  font-size: 24px;
+}
+.acct-sticker.rank-2 {
+  font-size: 20px;
+  --sticker-bg: linear-gradient(140deg, #ffffff 0%, #dee2e6 50%, #a5acb3 100%);
+  --sticker-fg: #212529;
+}
+.acct-sticker.rank-3 {
+  font-size: 20px;
+  --sticker-bg: linear-gradient(140deg, #ffe0c2 0%, #e8a46c 50%, #b8682f 100%);
+  --sticker-fg: #3b1c06;
+}
+.acct-sticker.rank-4 {
+  --sticker-bg: var(--surface-2);
+  --sticker-fg: var(--text);
+  border-color: var(--border-strong);
+  font-size: 15px;
+  transform: rotate(-5deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .acct-sticker { transition: none; }
+  .acct-row:hover .acct-sticker { transform: rotate(-8deg); }
 }
 .acct-line {
   display: flex;

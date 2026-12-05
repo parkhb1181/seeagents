@@ -2261,6 +2261,18 @@ async fn stop_of(provider: ProviderKind, id: &str, only: Option<u32>) -> bool {
     true
 }
 
+/// End the process holding session `id`, in a turn or not (its transcript is going
+/// to the trash). The reader ends the process tree and lets go of the session.
+/// Returns the pid to wait for, `None` when it is not ours.
+pub(super) async fn close(provider: ProviderKind, id: &str) -> Option<u32> {
+    let k = key(provider, id);
+    let owned = OWNED.lock().await;
+    let run = owned.get(&k)?;
+    crate::approvals::clear_owned(provider_name(provider), Some(id));
+    end_process(run);
+    Some(run.pid)
+}
+
 /// App shutdown: interrupt running Claude turns and close every stdin, so each CLI
 /// ends on its own. Returns the pids to wait for.
 pub(super) async fn close_all() -> Vec<u32> {

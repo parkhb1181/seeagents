@@ -2618,6 +2618,13 @@ async fn post_trash_session(Json(req): Json<TrashSessionReq>) -> impl IntoRespon
         Some(p) => crate::checkpoint::cleanup_location(p, &id).await,
         None => None,
     };
+    // A session SeeAgents runs itself goes with its process (tree): a stop only
+    // ends the turn and keeps the process for the next message.
+    if let Some(p) = kind
+        && !owned::close(p, &id).await
+    {
+        tracing::warn!(provider = %provider, "owned session process still running after trash request");
+    }
     let result = tokio::task::spawn_blocking(move || board::trash_session(&req.provider, &req.id))
         .await
         .unwrap_or_else(|e| Err(e.to_string()));

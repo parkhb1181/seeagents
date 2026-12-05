@@ -1264,6 +1264,18 @@ pub(super) fn bounded_records_at_size(
     file: &mut File,
     size: u64,
 ) -> std::io::Result<Vec<(u64, Value)>> {
+    bounded_records_with_gap(file, size).map(|(records, _)| records)
+}
+
+/// Records with their byte offsets.
+type Records = Vec<(u64, Value)>;
+
+/// Head plus tail records, and the offset of the first tail record when the
+/// middle of the file was skipped (records before it may have settled there).
+pub(super) fn bounded_records_with_gap(
+    file: &mut File,
+    size: u64,
+) -> std::io::Result<(Records, Option<u64>)> {
     let mut head = vec![0u8; HEAD_BYTES.min(size) as usize];
     file.rewind()?;
     file.read_exact(&mut head)?;
@@ -1271,7 +1283,7 @@ pub(super) fn bounded_records_at_size(
     let head_end = head.len() as u64;
     let mut out = records(head, 0);
     if size <= HEAD_BYTES {
-        return Ok(out);
+        return Ok((out, None));
     }
     // The tail must hold some of the conversation itself: one huge record (an
     // attachment, a long tool result) followed by metadata lines can fill the
@@ -1287,7 +1299,7 @@ pub(super) fn bounded_records_at_size(
             || tail.iter().any(|(_, r)| is_conversation(r));
         if done {
             out.extend(tail);
-            return Ok(out);
+            return Ok((out, (start > head_end).then_some(start)));
         }
         window = (window * 4).min(MAX_TAIL_BYTES);
     }
@@ -2263,6 +2275,22 @@ pub(crate) mod tests {
         assert_eq!(newest.len(), 2);
         assert!(has_older);
         assert!(newest[1].text.contains("최신 답"));
+        // The skipped middle is reported at the first tail record.
+        let size = data.len() as u64;
+        let (with_gap, gap) =
+            bounded_records_with_gap(&mut File::open(&path).unwrap(), size).unwrap();
+        assert_eq!(with_gap, entries);
+        let gap = gap.unwrap();
+        assert!(gap > HEAD_BYTES && entries.iter().any(|(offset, _)| *offset == gap));
+        let small = dir.join("small.jsonl");
+        std::fs::write(&small, jsonl(&codex_rows("codex-two"))).unwrap();
+        let len = std::fs::metadata(&small).unwrap().len();
+        assert_eq!(
+            bounded_records_with_gap(&mut File::open(&small).unwrap(), len)
+                .unwrap()
+                .1,
+            None
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

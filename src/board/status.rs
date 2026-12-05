@@ -254,6 +254,13 @@ fn codex_user_prompt(content: Option<&Value>) -> bool {
 
 /// Single pass over the tail records: final answer, outstanding tool calls, runtime errors.
 pub fn tail_state(items: &[(u64, Value)]) -> TailState {
+    tail_state_after_gap(items, None)
+}
+
+/// `tail_state` over head and tail records split at `gap` (the first tail
+/// offset, when the middle was skipped). Calls issued before the gap may have
+/// been answered inside it, so they are not left outstanding.
+pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailState {
     let mut final_response = false;
     let mut ended_with_error = false;
     let mut limit: Option<Option<chrono::DateTime<chrono::Utc>>> = None;
@@ -268,7 +275,13 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
         outstanding.retain(|call| call.id != id);
     }
 
-    for (_, record) in items {
+    let mut gap = gap;
+    for (offset, record) in items {
+        if gap.is_some_and(|start| *offset >= start) {
+            gap = None;
+            outstanding.clear();
+            approvals.clear();
+        }
         let record_type = str_of(record, "type");
         match (record_type, payload_of(record)) {
             ("turn_context", Some(payload)) => {
@@ -443,9 +456,21 @@ pub fn tail_state(items: &[(u64, Value)]) -> TailState {
                     // no turn: the session is as finished as it was.
                     continue;
                 }
+                aborted = false;
                 if record_type == "user" {
                     final_response = false;
                     ended_with_error = false;
+                    // Esc in Claude Code ends the turn with this marker and nothing else.
+                    let interrupted = |text: &str| text.starts_with("[Request interrupted by user");
+                    if message.get("content").and_then(Value::as_str).is_some_and(interrupted)
+                        || blocks.iter().any(|block| {
+                            str_of(block, "type") == "text" && interrupted(str_of(block, "text"))
+                        })
+                    {
+                        aborted = true;
+                        outstanding.clear();
+                        continue;
+                    }
                     let mut had_result = false;
                     for block in blocks {
                         if str_of(block, "type") == "tool_result" {
@@ -674,6 +699,8 @@ pub fn needs_input(probe: &Probe) -> Option<NeedsSource> {
 /// - waiting for the user (see [`needs_input`]): needs
 /// - the registry says busy: running
 /// - the registry says idle and the turn has a final answer: done
+/// - the turn ended in an error and the registry says idle, the error is a usage
+///   limit, or no process owns the session: failed
 /// - written within 180s: running
 /// - live writer and the turn is not finished: running
 /// - final response: done
@@ -697,7 +724,12 @@ pub fn classify(probe: &Probe) -> Status {
     match probe.reported {
         Some(Reported::Busy) => return Status::Running,
         Some(Reported::Idle) if tail.final_response => return Status::Done,
+        Some(Reported::Idle) if tail.ended_with_error => return Status::Failed,
         _ => {}
+    }
+    // Nothing will retry a turn stopped by a usage limit or whose process is gone.
+    if tail.ended_with_error && (tail.limit.is_some() || writer == Writer::Absent) {
+        return Status::Failed;
     }
     if age_seconds <= ACTIVE_SECONDS {
         return Status::Running;
@@ -1347,6 +1379,38 @@ mod tests {
     }
 
     #[test]
+    fn calls_before_a_skipped_middle_are_not_left_waiting() {
+        let ask = json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"q","name":"AskUserQuestion","input":{}}]}});
+        let other = json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"r","name":"Read","input":{}}]}});
+        let result = json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"r","content":"ok"}]}});
+        let rows = vec![(0, ask), (900_000, other), (901_000, result)];
+        assert!(tail_state(&rows).pending_question);
+        let tail = tail_state_after_gap(&rows, Some(900_000));
+        assert!(!tail.pending_tool_call && !tail.pending_question);
+    }
+
+    #[test]
+    fn claude_esc_interrupt_stops_the_turn() {
+        let call = json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"b","name":"Bash","input":{"command":"sleep 99"}}]}});
+        let interrupted = json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"b","is_error":true,"content":"The user doesn't want to proceed with this tool use."},
+            {"type":"text","text":"[Request interrupted by user for tool use]"}]}});
+        let tail = tail_state(&items(vec![call.clone(), interrupted.clone()]));
+        assert!(tail.aborted && !tail.pending_tool_call);
+        assert_eq!(classify_native(600.0, Writer::Alive, &tail), Status::Stopped);
+        let streaming = json!({"type":"user","message":{"content":[
+            {"type":"text","text":"[Request interrupted by user]"}]}});
+        assert!(tail_state(&items(vec![streaming])).aborted);
+        // A new prompt starts a new turn.
+        let prompt = json!({"type":"user","message":{"content":"다시 해줘"}});
+        assert!(!tail_state(&items(vec![call, interrupted, prompt])).aborted);
+    }
+
+    #[test]
     fn runtime_errors_mark_failed() {
         let api_error = json!({"type":"assistant","isApiErrorMessage":true,"message":{"content":[{"type":"text","text":"API Error: 529"}]}});
         let tail = tail_state(&items(vec![
@@ -1354,9 +1418,26 @@ mod tests {
             api_error.clone(),
         ]));
         assert!(tail.ended_with_error && !tail.final_response);
+        // A live process may still retry; a gone one never will.
+        assert_eq!(
+            classify_native(60.0, Writer::Unknown, &tail),
+            Status::Running
+        );
         assert_eq!(
             classify_native(60.0, Writer::Absent, &tail),
-            Status::Running
+            Status::Failed
+        );
+        let idle = Probe {
+            reported: Some(Reported::Idle),
+            ..Probe::new(60.0, Writer::Alive, &tail)
+        };
+        assert_eq!(classify(&idle), Status::Failed);
+        // A usage limit is not retried within the grace period.
+        let limited = tail_state(&items(vec![json!({"type":"event_msg","timestamp":"2026-01-02T10:00:00Z","payload":{"type":"error","message":"You've hit your usage limit. Try again in 2 hours."}})]));
+        assert!(limited.limit.is_some());
+        assert_eq!(
+            classify_native(10.0, Writer::Alive, &limited),
+            Status::Failed
         );
         assert_eq!(
             classify_native(600.0, Writer::Absent, &tail),

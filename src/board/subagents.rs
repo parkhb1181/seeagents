@@ -7,10 +7,10 @@
 use super::redact::summary;
 use super::status::{
     NEEDS_QUIET_REGISTRY_SECONDS, Probe, Reported, STALE_SECONDS, Status, TailState, Writer,
-    classify, tail_state,
+    classify, tail_state_after_gap,
 };
 use super::tokens::{ClaudeUsage, LogKind, TokenUsage, scan_file_cached_at};
-use super::transcript::{bounded_records_at_size, feed, json_events};
+use super::transcript::{bounded_records_with_gap, feed, json_events};
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::Value;
@@ -250,10 +250,10 @@ fn tail_view_cached(transcript: &Path, file: &mut File, meta: &Metadata) -> Opti
     {
         return Some(view);
     }
-    let items = bounded_records_at_size(file, meta.len()).ok()?;
+    let (items, gap) = bounded_records_with_gap(file, meta.len()).ok()?;
     let events = json_events(&items);
     let view = TailView {
-        tail: tail_state(&items),
+        tail: tail_state_after_gap(&items, gap),
         model: items.iter().rev().find_map(|(_, r)| {
             r.get("message")
                 .and_then(|m| m.get("model"))

@@ -18,6 +18,11 @@ const MAX_SCHEDULES: usize = 50;
 const MAX_PROMPT: usize = 20_000;
 const LIMIT_CONTINUE: &str = "Continue where you left off before the usage limit stopped you.";
 pub const TICK: std::time::Duration = std::time::Duration::from_secs(30);
+/// A one-time schedule whose automatic run failed tries again this much later…
+const ONCE_RETRY_MINUTES: i64 = 10;
+/// …up to this many runs in all (a "continue when the limit resets" must not be lost
+/// to one busy moment, nor retried forever).
+const ONCE_MAX_RUNS: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -399,16 +404,33 @@ fn claim(id: &str, now: DateTime<Utc>, only_if_due: bool) -> Result<Schedule, St
     })
 }
 
-fn record_error(id: &str, error: String) {
+/// Note a failed start. `retry` is the claim time of an automatic run: a one-time
+/// schedule still in that claimed state is armed again a little later.
+fn record_error(id: &str, error: String, retry: Option<DateTime<Utc>>) {
     let _ = with(|list| {
         if let Some(s) = list.iter_mut().find(|s| s.id == id) {
             s.last_error = Some(error.chars().take(300).collect());
+            if let Some(claimed) = retry
+                && matches!(s.when, When::Once { .. })
+                && !s.enabled
+                && s.last_run == Some(claimed)
+                && s.runs < ONCE_MAX_RUNS
+            {
+                s.when = When::Once {
+                    at: claimed + ChronoDuration::minutes(ONCE_RETRY_MINUTES),
+                };
+                s.last_run = None;
+                s.enabled = true;
+            }
         }
         Ok(())
     });
 }
 
-async fn start(s: Schedule) {
+/// Start a claimed schedule. `automatic`: started by the ticker, so a failed
+/// one-time run is retried.
+async fn start(s: Schedule, automatic: bool) {
+    let retry = s.last_run.filter(|_| automatic);
     if let Some(r) = &s.resume {
         let req = crate::sessions::SendSessionPromptReq {
             provider: s.provider,
@@ -436,7 +458,7 @@ async fn start(s: Schedule) {
             Ok(()) => tracing::info!(schedule = %s.id, "scheduled continue sent"),
             Err(e) => {
                 tracing::warn!(schedule = %s.id, error = %e, "scheduled continue failed");
-                let _ = tokio::task::spawn_blocking(move || record_error(&s.id, e)).await;
+                let _ = tokio::task::spawn_blocking(move || record_error(&s.id, e, retry)).await;
             }
         }
         return;
@@ -457,7 +479,7 @@ async fn start(s: Schedule) {
         Ok(_) => tracing::info!(schedule = %s.id, "scheduled session started"),
         Err(e) => {
             tracing::warn!(schedule = %s.id, error = %e, "scheduled session failed");
-            let _ = tokio::task::spawn_blocking(move || record_error(&s.id, e)).await;
+            let _ = tokio::task::spawn_blocking(move || record_error(&s.id, e, retry)).await;
         }
     }
 }
@@ -468,7 +490,7 @@ pub async fn run_now(id: &str) -> Result<ScheduleView, String> {
     let s = tokio::task::spawn_blocking(move || claim(&id, Utc::now(), false))
         .await
         .map_err(|e| e.to_string())??;
-    start(s.clone()).await;
+    start(s.clone(), false).await;
     Ok(tokio::task::spawn_blocking(list)
         .await
         .unwrap_or_default()
@@ -507,7 +529,7 @@ pub async fn tick() {
         .for_each_concurrent(4, |id| async move {
             let claimed = tokio::task::spawn_blocking(move || claim(&id, Utc::now(), true)).await;
             if let Ok(Ok(s)) = claimed {
-                start(s).await;
+                start(s, true).await;
             }
         })
         .await;
@@ -667,6 +689,36 @@ mod tests {
         std::fs::remove_dir(dir.join(FILE)).unwrap();
         assert_eq!(claim("s", later, false).unwrap().runs, 1);
         assert!(claim("s", later, true).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_one_time_run_is_retried_a_few_times() {
+        let dir = std::env::temp_dir().join(format!("seeagents-retry-{}", uuid::Uuid::new_v4()));
+        let mut now = utc("2026-03-01T00:00:00Z");
+        persist(&dir.join(FILE), &[sched(When::Once { at: now }, now)]).unwrap();
+        TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
+        for _ in 0..ONCE_MAX_RUNS {
+            let s = claim("s", now, true).unwrap();
+            record_error("s", "busy".into(), s.last_run);
+            now += ChronoDuration::minutes(ONCE_RETRY_MINUTES);
+        }
+        let s = &list()[0];
+        assert_eq!(s.schedule.runs, ONCE_MAX_RUNS);
+        assert!(!s.schedule.enabled, "gives up after the last try");
+        assert_eq!(s.schedule.last_error.as_deref(), Some("busy"));
+        // A manual "run now" that fails is not retried behind the user's back.
+        set_enabled("s", true).unwrap();
+        with(|l| {
+            l[0].runs = 0;
+            l[0].last_run = None;
+            Ok(())
+        })
+        .unwrap();
+        claim("s", now, false).unwrap();
+        record_error("s", "busy".into(), None);
+        assert!(next_run(&list()[0].schedule).is_none());
+        TEST_STORE.with(|c| c.set(None));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -663,7 +663,9 @@ pub fn signal(pid: u32, group: bool, sig: &str) -> bool {
     {
         // No process groups to speak of: the tree, forcefully (there is no TERM).
         let _ = (group, sig);
+        use crate::platform::Hidden;
         std::process::Command::new("taskkill")
+            .hidden()
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

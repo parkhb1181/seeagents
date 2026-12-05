@@ -4,6 +4,7 @@ import { useT } from '../i18n';
 import { streamBlocks, type StreamBlocks, type Block } from '../lib/blocks';
 import { after, normalize, REPLY_CORRELATION_MS, replyRecord, sameMessage, segmentKey, type EventCursor, type Pending } from '../lib/live';
 import { NO_STORE, useTypewriter, type LiveReply, type LiveStore } from '../lib/useLive';
+import { phoneMode } from '../lib/phone';
 import { RichText } from './ui';
 import { Markdown } from './Markdown';
 
@@ -129,7 +130,7 @@ export function findReplyRecord(reply: LiveReply, blocks: Block[], pending: bool
   if (reply.recorded) {
     const saved = blocks.find(b => b.key === reply.recorded);
     // The page containing an already verified record may have been paged out.
-    if (!saved || replyRecord(snap.text, [saved], false, snap)) return reply.recorded;
+    if (!saved || replyRecord(snap.text, [saved], false, { ...snap, clipped: phoneMode() })) return reply.recorded;
   }
   const sentAfter = afterCursor(blocks, boundary.sentAfter);
   const prompt = replyPromptIndex(reply, blocks, sentAfter);
@@ -147,7 +148,8 @@ export function findReplyRecord(reply: LiveReply, blocks: Block[], pending: bool
   // A prompt found after its captured send cursor is already on disk, even
   // if the asynchronous send has not yet left the optimistic outbox.
   return replyRecord(snap.text, blocks, pending && !(prompt >= 0 && sentAfter >= 0),
-    { ...snap, since, until, previous: reply.previous })?.key;
+    // The phone does not fetch the full body of a long reply, so its record stays cut.
+    { ...snap, since, until, previous: reply.previous, clipped: phoneMode() })?.key;
 }
 
 /**

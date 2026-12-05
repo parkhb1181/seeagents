@@ -234,6 +234,13 @@ function pendingMatches(event: ChatEvent, p: Pending): boolean {
   return false;
 }
 
+const isSlashCommand = (text: string) => /^\/[^\s/]+(\s|$)/.test(text.trim());
+
+/** Without a file cursor: whether `event` was written after a send at `at`. The
+ * record's time is the agent host's clock and `at` this device's (a phone's clock
+ * can be ahead of the PC's), so allow the same slack as reply correlation. */
+const recordedSince = (event: ChatEvent, at: number) => Date.parse(event.timestamp) >= at - REPLY_CORRELATION_MS;
+
 /**
  * Match one displayed user record to at most one local send, in send order.
  * A fetched (but not committed) page, elapsed time, or a live turn boundary is
@@ -254,7 +261,7 @@ function matchPending(list: Pending[], events: ChatEvent[], key?: string) {
     let cursor = p.cursor;
     for (const event of users) {
       // A newly created/forked session may receive a send before its first page.
-      const newer = cursor ? after(event, cursor) : Date.parse(event.timestamp) >= p.at;
+      const newer = cursor ? after(event, cursor) : recordedSince(event, p.at);
       if (!newer || !pendingMatches(event, p)) continue;
       if (consumed.has(event)) {
         // Persist this reservation even after the earlier send is removed,
@@ -265,6 +272,12 @@ function matchPending(list: Pending[], events: ChatEvent[], key?: string) {
       consumed.add(event);
       matched.set(p.id, `${event.offset}:${event.index}`);
       break;
+    }
+    // Claude records a slash command as a wrapper the server hides, so no user
+    // record ever matches it. An accepted one is done once anything newer is shown.
+    if (p.state === 'sent' && !matched.has(p.id) && isSlashCommand(p.text)) {
+      const next = events.find(e => cursor ? after(e, cursor) : recordedSince(e, p.at));
+      if (next) matched.set(p.id, `${next.offset}:${next.index}`);
     }
     if (p.state === 'sent' && matched.has(p.id)) {
       changed = true;
@@ -354,6 +367,9 @@ interface MatchOptions {
   message_id?: string;
   turn_id?: string;
   until?: number;
+  /** A record cut short (`truncated`) counts when the live text continues it. Only
+   * where the full body is not fetched for the newest reply (the phone). */
+  clipped?: boolean;
 }
 
 /** Some older transcripts mark a hidden path with invisible separators. Only
@@ -378,7 +394,7 @@ function coversMaskedPath(have: string, want: string): boolean {
  * transcript text both come from the server under the same redaction setting. */
 export function replyRecord(
   liveText: string, blocks: ReplyBlock[], pendingHere: boolean,
-  { since = -1, previous, message_id, turn_id, until = blocks.length }: MatchOptions = {},
+  { since = -1, previous, message_id, turn_id, until = blocks.length, clipped }: MatchOptions = {},
 ): ReplyBlock | undefined {
   if (!liveText.trim()) return;
   let start = Math.min(until, blocks.length);
@@ -387,7 +403,7 @@ export function replyRecord(
   let skipPrevious = normalize(previous ?? '');
   for (let i = start; i < until; i++) {
     const block = blocks[i];
-    if (block.kind !== 'say' || block.truncated) continue;
+    if (block.kind !== 'say' || block.truncated && !clipped) continue;
     if (turn_id && block.turn_id && turn_id !== block.turn_id) continue;
     // Antigravity's ACP messageId and JSONL step_index are independent.
     const fileId = message_id?.startsWith('step:') && block.step_index !== undefined
@@ -402,6 +418,12 @@ export function replyRecord(
     }
     if (!identified && skipPrevious && have === skipPrevious) {
       skipPrevious = '';
+      continue;
+    }
+    if (block.truncated) {
+      // The record holds the start of the reply and a `…` where it was cut.
+      const kept = have.endsWith('…') ? have.slice(0, -1).trimEnd() : '';
+      if (kept && want.startsWith(kept)) return block;
       continue;
     }
     if (have === want || have.startsWith(want) && (identified || want.length >= 6 || since >= 0)) return block;

@@ -1,5 +1,5 @@
 import { useState, type MouseEvent, type ReactNode } from 'react';
-import { ChevronDown, ChevronLeft, ChevronRight, Clock, Pencil, Plus, Power, Radio, RefreshCw, RotateCcw, Zap } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, Pencil, Plus, Power, Radio, RefreshCw, RotateCcw, Zap } from 'lucide-react';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
 import { AddAccountDialog, EditAccountDialog } from '../components/AccountDialogs';
@@ -7,23 +7,9 @@ import { QuotaDetails } from '../components/QuotaDetails';
 import { ProfileSection } from '../components/AccountProfile';
 import { ProviderMark, Skeleton, StateCard } from '../components/ui';
 import { useT, type TFn, type TKey } from '../i18n';
-import {
-  accountName,
-  fmtDate,
-  fmtDuration,
-  fmtPercent,
-  fmtRelative,
-  fmtTime,
-  maskEmail,
-  maskEmails,
-  pickWindows,
-  quotaLevel,
-  rankedAccounts,
-  secondsUntil,
-  type Lang,
-} from '../lib/format';
+import { accountName, fmtDate, fmtPercent, fmtRelative, maskEmail, maskEmails, rankedAccounts } from '../lib/format';
 import { useDashboard, useSettings } from '../state/app';
-import type { BurnRecommendation, PublicAccount, QuotaWindow, TimelineEvent } from '../types';
+import type { BurnRecommendation, PublicAccount, TimelineEvent } from '../types';
 
 // Weekly resets are already on every account row; the schedule only lists what is not.
 const TIMELINE_KEYS: Record<string, TKey> = {
@@ -32,52 +18,8 @@ const TIMELINE_KEYS: Record<string, TKey> = {
   promo_expiry: 'acct.tlPromo',
 };
 
-/** When a window resets: a short clock time or date for the row, with the countdown for tooltips. */
-function resetText(w: QuotaWindow | null, t: TFn, lang: Lang, clock: '24h' | '12h'): { short: string; full: string } {
-  const left = secondsUntil(w?.resets_at);
-  if (!w || left === null) return { short: '—', full: t('acct.noReset') };
-  if (left <= 0) return { short: t('acct.resetSoon'), full: t('acct.resetSoon') };
-  const when = left > 20 * 3600 ? fmtDate(w.resets_at, lang) : fmtTime(w.resets_at, lang, clock);
-  return { short: when, full: t('acct.resetIn', { time: fmtDuration(left, lang), when }) };
-}
-
-/** One limit on an account row: short label, grey bar, % left and when it resets. */
-function WindowCell({ label, aria, window: w }: { label: string; aria: string; window: QuotaWindow | null }) {
-  const { t, lang } = useT();
-  const { settings } = useSettings();
-  const pct = w?.remaining_percent;
-  const level = quotaLevel(pct);
-  const value = typeof pct === 'number' ? Math.max(0, Math.min(100, pct)) : 0;
-  const reset = resetText(w, t, lang, settings.clock);
-  return (
-    <div className={`acct-win lv-${level}`}>
-      <span className="acct-win-label" aria-hidden="true">
-        {label}
-      </span>
-      <div
-        className="acct-win-track"
-        role="meter"
-        aria-label={t('acct.meterAria', { label: aria })}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={level === 'unknown' ? undefined : Math.round(value)}
-        aria-valuetext={level === 'unknown' ? t('acct.noData') : t('acct.left', { pct: Math.round(value) })}
-      >
-        <span style={{ transform: `scaleX(${value / 100})` }} />
-      </div>
-      <b className="acct-win-pct" aria-hidden="true">
-        {level === 'critical' ? '▲ ' : level === 'low' ? '◆ ' : ''}
-        {fmtPercent(pct)}
-      </b>
-      <span className="acct-win-reset" title={reset.full}>
-        <Clock size={12} aria-hidden="true" />
-        <span aria-hidden="true">{reset.short}</span>
-        <span className="sr-only">{reset.full}</span>
-      </span>
-    </div>
-  );
-}
-
+/** One account as a card: who it is and its actions, then the tightest limit as a ring and
+ *  every limit as a bar (QuotaDetails), then the extras (banked resets, ranking). */
 function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: BurnRecommendation; onEdit: () => void }) {
   const { t, lang } = useT();
   const { settings } = useSettings();
@@ -85,7 +27,6 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
-  const { five, week } = pickWindows(account.windows);
   const name = maskEmails(accountName(account), settings.privacy.mask);
   const email = maskEmail(account.email, settings.privacy.mask);
   // The plan only when the name does not already say it ("Codex Demo" + Plus, not "Max 5x" twice).
@@ -97,8 +38,6 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
     .sort()[0];
   const bankedText = banked > 0 ? t('acct.banked', { n: banked, when: earliest ? fmtDate(earliest, lang) : '—' }) : '';
   const top = rec?.rank === 1 && account.enabled;
-  // Plans without a 5-hour limit (Codex above $100) leave the 5h column empty.
-  const showFive = Boolean(five || !week);
   const syncError = error ?? account.last_error;
   const detailsLabel = t(!phoneMode() && account.provider === 'claude' ? 'acct.profileDetails' : 'acct.details');
   const detailsId = `acct-more-${account.id}`;
@@ -112,7 +51,7 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
       .then(dashboard.set, (e: unknown) => setError(e instanceof Error ? e.message : String(e)))
       .finally(() => setBusy(false));
   };
-  // A click anywhere on the row opens the details; its buttons keep their own action.
+  // A click on the card's header opens the details; its buttons keep their own action.
   const onRowClick = (e: MouseEvent) => {
     if ((e.target as HTMLElement).closest('button, a, input')) return;
     if (window.getSelection()?.toString()) return;
@@ -120,36 +59,21 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
   };
 
   return (
-    <li className={`acct-row${account.enabled ? '' : ' disabled'}${open ? ' open' : ''}`}>
+    <li className={`acct-row prov-tone-${account.provider}${account.enabled ? '' : ' disabled'}${open ? ' open' : ''}`}>
       <div className="acct-line" onClick={onRowClick}>
         <div className="acct-id">
-          {top && (
-            <span className="acct-top" role="img" aria-label={t('acct.topPick')} title={rec?.headline ? `${t('acct.topPick')} · ${rec.headline}` : t('acct.topPick')}>
-              <Zap size={13} aria-hidden="true" />
-            </span>
-          )}
-          <ProviderMark provider={account.provider} size={14} title={account.provider_name} />
+          <ProviderMark provider={account.provider} size={15} title={account.provider_name} />
           <span className="acct-name" title={email || undefined}>
             {name}
           </span>
+          <span className="acct-provider">{account.provider_name}</span>
           {plan && <span className="acct-plan">{plan}</span>}
-          {banked > 0 && (
-            <span className="acct-banked" role="img" aria-label={bankedText} title={bankedText}>
-              <RotateCcw size={12} aria-hidden="true" />×{banked}
-            </span>
-          )}
           {!account.enabled && (
             <span className="acct-paused" role="img" aria-label={t('acct.disabled')} title={`${t('acct.disabled')} · ${t('edit.enabledHelp')}`}>
               <Power size={13} aria-hidden="true" />
             </span>
           )}
         </div>
-        {showFive ? (
-          <WindowCell label={t('acct.fiveShort')} aria={t('acct.five')} window={five} />
-        ) : (
-          <span className="acct-win acct-win-none" aria-hidden="true" />
-        )}
-        <WindowCell label={t('acct.weekShort')} aria={t('acct.week')} window={week} />
         <div className="acct-actions">
           {!phoneMode() && <><button type="button" className="icon-btn" aria-label={t('acct.refresh')} title={`${t('acct.refresh')} · ${synced}`} disabled={busy} onClick={refresh}>
             <RefreshCw size={14} aria-hidden="true" className={busy ? 'spin' : undefined} />
@@ -170,6 +94,23 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
           </button>
         </div>
       </div>
+      <QuotaDetails account={account} clock={settings.clock} compact />
+      {(top || banked > 0) && (
+        <p className="quota-chips">
+          {top && (
+            <span className="quota-chip acct-top" title={rec?.headline ? `${t('acct.topPick')} · ${rec.headline}` : t('acct.topPick')}>
+              <Zap size={12} aria-hidden="true" />
+              {t('acct.topPick')}
+            </span>
+          )}
+          {banked > 0 && (
+            <span className="quota-chip acct-banked" title={bankedText}>
+              <RotateCcw size={12} aria-hidden="true" />
+              {bankedText}
+            </span>
+          )}
+        </p>
+      )}
       {syncError && (
         <p className="acct-error" role="alert">
           {t('acct.syncError', { msg: syncError })}
@@ -184,8 +125,6 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
               {t('acct.rank', { n: rec.rank })} · {rec.headline}
             </p>
           )}
-          <QuotaDetails account={account} clock={settings.clock} />
-          {bankedText && <p>{bankedText}</p>}
           {!phoneMode() && <ProfileSection account={account} />}
         </div>
       )}

@@ -525,7 +525,12 @@
     "cacheRead": "缓存读取",
     "resetsAt": "{when} 重置",
     "weekShort": "周",
-    "weeklyOnly": "此套餐无 5 小时限额 · 显示每周剩余"
+    "weeklyOnly": "此套餐无 5 小时限额 · 显示每周剩余",
+    "leftWord": "剩余",
+    "tightest": "最紧的限额",
+    "ringAria": "{name}：最紧的限额 {label}，剩余 {pct}%",
+    "extraUsage": "额外用量",
+    "byWindow": "各限额剩余"
   },
   "phone": {
     "pushQuietHours": "手机和外部通知遵守免打扰时段",

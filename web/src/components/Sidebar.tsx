@@ -107,17 +107,28 @@ export const Sidebar = memo(function Sidebar({
       else next.add(key);
       return next;
     });
+  // One request at a time; its outcome only shows in the dialog it was asked from.
+  const [trashBusy, setTrashBusy] = useState(false);
+  const trashLock = useRef(false);
+  const trashingNow = useRef(trashing);
+  trashingNow.current = trashing;
+  const openTrash = useCallback((s: BoardSession | null) => {
+    setTrashError(null);
+    setTrashing(s);
+  }, []);
   const confirmTrash = () => {
-    if (!trashing) return;
-    api.trashSession(trashing.provider, trashing.id).then(
+    if (!trashing || trashLock.current) return;
+    const target = trashing;
+    trashLock.current = true;
+    setTrashBusy(true);
+    api.trashSession(target.provider, target.id).then(
       () => {
-        update(sessionKey(trashing), { archived: false, pinned: false, archiveRestoredAt: '', archiveTitle: '' });
-        setTrashing(null);
-        setTrashError(null);
+        update(sessionKey(target), { archived: false, pinned: false, archiveRestoredAt: '', archiveTitle: '' });
+        if (trashingNow.current === target) openTrash(null);
         board.refresh();
       },
-      (e: unknown) => setTrashError(e instanceof Error ? e.message : String(e)),
-    );
+      (e: unknown) => { if (trashingNow.current === target) setTrashError(e instanceof Error ? e.message : String(e)); },
+    ).finally(() => { trashLock.current = false; setTrashBusy(false); });
   };
   const boardKeys = useMemo(() => new Set(sessions.map(sessionKey)), [sessions]);
   const archivedHistoryKeys = useMemo(() => Object.keys(meta).filter(key => meta[key]?.archived && /^(claude|codex|antigravity):.+$/.test(key) && !boardKeys.has(key)), [meta, boardKeys]);
@@ -227,7 +238,7 @@ export const Sidebar = memo(function Sidebar({
       archiveSelected,
       folderError: setFolderError,
       update: updateRow,
-      trash: setTrashing,
+      trash: openTrash,
       hover: (ref) => {
         clearTimeout(hoverTimer.current);
         if (ref && !onPhone && !stack) hoverTimer.current = setTimeout(() => { void import('./sessionEvents').then(m => m.prefetchSessionEvents(ref)); }, 150);
@@ -245,7 +256,7 @@ export const Sidebar = memo(function Sidebar({
           return next;
         }),
     }),
-    [update, updateRow, onOpen, onAgent, onOpenNew, onOpenWindow, onDragStart, start, movePin, setMenuFor, select, archiveSelected, onPhone, stack],
+    [update, updateRow, onOpen, onAgent, onOpenNew, onOpenWindow, onDragStart, start, movePin, setMenuFor, select, archiveSelected, openTrash, onPhone, stack],
   );
 
   const renderRow = (s: BoardSession, pinZone = false) => {
@@ -426,7 +437,7 @@ export const Sidebar = memo(function Sidebar({
       {folderError && <Dialog title={t('sidebar.openFolder')} onClose={() => setFolderError(null)}><InlineError>{folderError}</InlineError></Dialog>}
       {worktreeCwd && <WorktreesDialog cwd={worktreeCwd} sessions={sessions} onOpen={onOpen} onClose={() => setWorktreeCwd(null)} />}
       {trashing && (
-        <ConfirmDialog title={t('sidebar.trashTitle')} onClose={() => setTrashing(null)}
+        <ConfirmDialog title={t('sidebar.trashTitle')} onClose={() => openTrash(null)} disabled={trashBusy}
           confirmLabel={t('sidebar.trashConfirm')} onConfirm={confirmTrash}>
           <p>{t(trashing.provider === 'claude' ? 'sidebar.trashClaudeBody' : 'sidebar.trashBody', { title: meta[sessionKey(trashing)]?.title?.trim() || trashing.title || t('sidebar.untitled') })}</p>
           {trashError && (

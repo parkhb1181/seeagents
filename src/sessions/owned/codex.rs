@@ -38,6 +38,8 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// Ended turn ids remembered per thread, to ignore late replies naming them.
 const ENDED_KEPT: usize = 16;
+/// How long a stop waits for a turn being started to be named.
+const STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// Model, effort, service tier and permission policy for a turn (already checked by
 /// `clean_choice` / `perm::clean`).
@@ -1095,7 +1097,13 @@ async fn read(
             st.late.clear();
             st.late_open.clear();
             (
-                st.threads.drain().map(|(k, _)| k).collect::<Vec<_>>(),
+                st.threads
+                    .drain()
+                    .map(|(k, t)| {
+                        let lost = exit_notice(&t, &reason);
+                        (k, lost)
+                    })
+                    .collect::<Vec<_>>(),
                 st.pending.drain().map(|(_, w)| w).collect::<Vec<_>>(),
                 st.asks.drain().map(|(_, (_, a))| a).collect::<Vec<_>>(),
             )
@@ -1111,8 +1119,20 @@ async fn read(
             format!("codex app-server exited: {reason}")
         })));
     }
-    for t in threads {
+    for (t, lost) in threads {
         set_busy(CODEX, &t, false);
+        // A turn cut off (or messages never sent) is a failure the user must see.
+        let cancelled = run_tracker()
+            .lock()
+            .map(|mut g| g.cancelled.remove(&key(CODEX, &t)))
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+        if let Some(e) = lost
+            && !cancelled
+        {
+            set_error(CODEX, &t, &e);
+        }
         registry::remove(&key(CODEX, &t));
         live::ended(CODEX, &t);
     }
@@ -1374,6 +1394,26 @@ fn stopped_ends(t: &Thread, system_error: bool) -> bool {
     }
 }
 
+/// What a thread lost when the app-server exited under it: the turn it ran (or was
+/// starting) and the messages waiting behind it. `None` when it was idle.
+fn exit_notice(t: &Thread, reason: &str) -> Option<String> {
+    if !t.active() {
+        return None;
+    }
+    // The lost messages first: the stderr tail after them may be long.
+    let mut msg = "codex app-server exited during the turn".to_owned();
+    match t.queued.len() {
+        0 => {}
+        1 => msg.push_str(" (1 queued message was not sent)"),
+        n => msg.push_str(&format!(" ({n} queued messages were not sent)")),
+    }
+    if !reason.is_empty() {
+        msg.push_str(": ");
+        msg.push_str(reason);
+    }
+    Some(msg)
+}
+
 /// The end of a turn (or of whatever runs in `thread`): busy off, the live view
 /// ended, asks dropped, a failure noted; then the next queued message starts.
 fn finish(thread: &str, turn: Option<&str>, error: Option<String>, interrupted: bool) {
@@ -1489,9 +1529,12 @@ pub(super) async fn compact(
 /// Lets go of threads idle past `limit` (no turn running), and of the server once it
 /// has held none for that long. Holds `OPS` alone throughout, so a send never
 /// resumes a thread between its removal and its `thread/unsubscribe`, nor starts a
-/// turn on a server about to be closed.
+/// turn on a server about to be closed. Skipped (until the next minute) while a send
+/// is in progress: a writer queued behind it would hold back every other send.
 pub(super) async fn sweep(limit: Duration) {
-    let _ops = OPS.write().await;
+    let Ok(_ops) = OPS.try_write() else {
+        return;
+    };
     let idle: Vec<String> = {
         let mut st = state();
         let idle: Vec<String> = st
@@ -1927,13 +1970,48 @@ async fn stop(thread: &str) -> bool {
 
 pub(super) async fn stop_result(thread: &str) -> super::StopResult {
     use super::StopResult::*;
+    // A turn being started has no id yet (its `turn/start` reply or `turn/started`
+    // names it): wait a little for it rather than refuse the stop.
+    let deadline = Instant::now() + STOP_WAIT;
+    loop {
+        let waiting = state()
+            .threads
+            .get(thread)
+            .is_some_and(|t| t.turn.is_none() && !t.compacting && t.starting > 0);
+        if !waiting || Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     // Taken before the interrupt goes out: its turn may end before the reply is read.
-    let Some((turn_id, queued)) = state()
-        .threads
-        .get_mut(thread)
-        .and_then(|t| Some((t.turn.clone()?, std::mem::take(&mut t.queued))))
-    else {
-        return if holds(thread) { Failed } else { NotOwned };
+    let taken = state().threads.get_mut(thread).map(|t| {
+        let queued = std::mem::take(&mut t.queued);
+        match t.turn.clone() {
+            Some(turn) => Ok((turn, queued)),
+            None => Err((t.unsure && t.starting == 0 && !t.compacting, queued)),
+        }
+    });
+    let (turn_id, queued) = match taken {
+        None => return NotOwned,
+        Some(Ok(running)) => running,
+        // A `turn/start` went unanswered and no turn ever showed up: nothing can be
+        // interrupted, so settle the thread here instead of leaving it running. A
+        // turn that shows up after all reports itself and can be stopped then.
+        Some(Err((true, _queued))) => {
+            if let Ok(mut g) = run_tracker().lock() {
+                g.cancelled.insert(key(CODEX, thread), true);
+            }
+            finish(thread, None, None, true);
+            return Stopped;
+        }
+        Some(Err((false, queued))) => {
+            if let Some(t) = state().threads.get_mut(thread) {
+                for m in queued.into_iter().rev() {
+                    t.queued.push_front(m);
+                }
+            }
+            return Failed;
+        }
     };
     if let Ok(mut g) = run_tracker().lock() {
         g.cancelled.insert(key(CODEX, thread), true);
@@ -2719,6 +2797,60 @@ mod tests {
         state().threads.remove(id);
         registry::remove(&key(CODEX, id));
         wire.close();
+    }
+
+    #[test]
+    fn server_exit_reports_the_lost_turn_and_queue() {
+        let mut t = Thread::new();
+        assert_eq!(exit_notice(&t, "boom"), None, "an idle thread lost nothing");
+        t.running("u1");
+        assert_eq!(
+            exit_notice(&t, "").as_deref(),
+            Some("codex app-server exited during the turn")
+        );
+        t.queued.push_back(("a".into(), Choice::default()));
+        t.queued.push_back(("b".into(), Choice::default()));
+        assert_eq!(
+            exit_notice(&t, "boom").as_deref(),
+            Some("codex app-server exited during the turn (2 queued messages were not sent): boom")
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_settles_a_turn_that_never_got_an_id() {
+        let _exclusive = crate::sessions::owned::test_gate::closing().await;
+        let id = "stop-unsure-regression";
+        hold(id);
+        set_busy(CODEX, id, true);
+        if let Some(t) = state().threads.get_mut(id) {
+            t.unsure = true;
+            t.queued.push_back(("next".into(), Choice::default()));
+        }
+        assert_eq!(stop_result(id).await, super::super::StopResult::Stopped);
+        {
+            let st = state();
+            let t = st.threads.get(id).unwrap();
+            assert!(!t.active(), "nothing left running or queued");
+        }
+        assert!(!super::super::is_busy(CODEX, id));
+        assert!(!run_tracker().lock().unwrap().last_error.contains_key(&key(CODEX, id)));
+        state().threads.remove(id);
+        registry::remove(&key(CODEX, id));
+    }
+
+    #[tokio::test]
+    async fn sweep_does_not_queue_behind_a_send() {
+        let _exclusive = crate::sessions::owned::test_gate::closing().await;
+        let id = "sweep-busy-regression";
+        hold(id);
+        let send = OPS.read().await;
+        tokio::time::timeout(Duration::from_secs(1), sweep(Duration::ZERO))
+            .await
+            .expect("the sweep must not wait for a send to finish");
+        assert!(holds(id), "a skipped sweep lets go of nothing");
+        drop(send);
+        state().threads.remove(id);
+        registry::remove(&key(CODEX, id));
     }
 
     #[test]

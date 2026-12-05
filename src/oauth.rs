@@ -525,7 +525,7 @@ impl OAuthManager {
             access_token: String,
             refresh_token: Option<String>,
             id_token: Option<String>,
-            expires_in: i64,
+            expires_in: Option<i64>,
         }
 
         let resp = http
@@ -592,7 +592,7 @@ impl OAuthManager {
                 refresh_token: tokens.refresh_token,
                 id_token: tokens.id_token,
                 external_account_id: Some(ext_id),
-                expires_at: Some(Utc::now().timestamp() + tokens.expires_in),
+                expires_at: Some(Utc::now().timestamp() + tokens.expires_in.unwrap_or(3600)),
                 project_id: None,
             }),
         };
@@ -629,7 +629,7 @@ impl OAuthManager {
         struct GoogleTokens {
             access_token: String,
             refresh_token: Option<String>,
-            expires_in: i64,
+            expires_in: Option<i64>,
         }
 
         let client_secret = agy_client_secret();
@@ -687,7 +687,7 @@ impl OAuthManager {
                 refresh_token: tokens.refresh_token,
                 id_token: None,
                 external_account_id: Some(identity.id),
-                expires_at: Some(Utc::now().timestamp() + tokens.expires_in),
+                expires_at: Some(Utc::now().timestamp() + tokens.expires_in.unwrap_or(3600)),
                 project_id: None,
             }),
         };

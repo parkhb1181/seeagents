@@ -2,7 +2,9 @@ import { IconButton } from './common';
 import type { ReactNode } from 'react';
 import { BarChart3, Gauge, Settings as Gear, Zap } from 'lucide-react';
 import { useT } from '../i18n';
-import { dateFormat, fmtPercent, fmtTime, maskEmails, quotaLevel, rankedAccounts, headlineWindow, secondsUntil, type Lang } from '../lib/format';
+import { dateFormat, fmtPercent, fmtTime, maskEmails, quotaLevel, rankedAccounts, secondsUntil, type Lang } from '../lib/format';
+import { percentLeft, tightestWindow, windowLabel } from '../lib/quota';
+import { QuotaRing, useWindowNames } from './QuotaRing';
 import { useDashboard, useSettings } from '../state/app';
 import { phoneMode } from '../lib/phone';
 import type { PublicAccount } from '../types';
@@ -24,7 +26,7 @@ function footName(a: PublicAccount, all: PublicAccount[]): string {
   return twins.length > 1 && a.label?.trim() ? a.label.trim() : base;
 }
 
-/** Bottom of the sidebar: the headline limit per account, then the agent, account, usage and settings controls. */
+/** Bottom of the sidebar: a small ring per account for its tightest limit (% left), then the agent, account, usage and settings controls. */
 export function SidebarFoot({ compact, usageOn, onUsage, agents }: { compact: boolean; usageOn: boolean; onUsage: () => void; agents?: ReactNode }) {
   const { t, lang } = useT();
   const dashboard = useDashboard();
@@ -34,9 +36,10 @@ export function SidebarFoot({ compact, usageOn, onUsage, agents }: { compact: bo
   const accounts = ranked.slice(0, 3);
   const more = ranked.length - accounts.length;
   const top = data?.recommendations[0]?.account_id;
-  // The lowest headline limit colours the rail's gauge when it runs low.
+  const names = useWindowNames();
+  // The lowest tightest limit colours the rail's gauge when it runs low.
   const lowest = ranked
-    .map((a) => headlineWindow(a.windows).win?.remaining_percent)
+    .map((a) => percentLeft(tightestWindow(a.windows)))
     .filter((v): v is number => typeof v === 'number')
     .sort((x, y) => x - y)[0];
   const railLevel = quotaLevel(lowest);
@@ -70,36 +73,33 @@ export function SidebarFoot({ compact, usageOn, onUsage, agents }: { compact: bo
       {accounts.length > 0 && (
         <ul className="foot-quota" aria-label={t('nav.accounts')}>
           {accounts.map((a) => {
-            const head = headlineWindow(a.windows);
-            const pct = head.win?.remaining_percent ?? null;
+            const win = tightestWindow(a.windows);
+            const pct = percentLeft(win);
             const level = quotaLevel(pct);
             const name = footName(a, data?.accounts ?? []);
-            const reset = footReset(head.win?.resets_at, lang, settings.clock);
-            const windowName = head.weekly ? t('acct.week') : t('acct.five');
+            const reset = footReset(win?.resets_at, lang, settings.clock);
+            const windowName = win ? windowLabel(win, names) : t('acct.noData');
             const tip = [
               maskEmails(`${a.provider_name} · ${a.label || name}${a.email ? ` (${a.email})` : ''}`, settings.privacy.mask),
-              `${windowName} ${fmtPercent(pct)}`,
+              `${t('quota.tightest')}: ${windowName} ${pct == null ? '' : t('acct.left', { pct: Math.round(pct) })}`.trim(),
               reset && t('quota.resetsAt', { when: reset }),
             ]
               .filter(Boolean)
               .join(' · ');
             return (
-              <li key={a.id} className={`lv-${level}${a.id === top ? ' foot-top' : ''}`} title={tip}>
-                <ProviderMark provider={a.provider} size={12} />
-                <span className="foot-name" aria-hidden="true">
-                  {a.id === top && <Zap size={10} aria-hidden="true" className="foot-zap" />}
-                  {maskEmails(name, settings.privacy.mask)}
-                </span>
-                <span className="foot-weekly" aria-hidden="true" title={head.weekly ? t('quota.weeklyOnly') : undefined}>
-                  {head.weekly ? t('quota.weekShort') : ''}
-                </span>
-                <span className="foot-track" aria-hidden="true">
-                  <span style={{ transform: `scaleX(${Math.max(0, Math.min(100, pct ?? 0)) / 100})` }} />
+              <li key={a.id} className={`lv-${level} prov-tone-${a.provider}${a.id === top ? ' foot-top' : ''}`} title={tip}>
+                <QuotaRing pct={pct} size={26} stroke={4.2} />
+                <span className="foot-who" aria-hidden="true">
+                  <span className="foot-name">
+                    <ProviderMark provider={a.provider} size={11} />
+                    {a.id === top && <Zap size={10} aria-hidden="true" className="foot-zap" />}
+                    <span>{maskEmails(name, settings.privacy.mask)}</span>
+                  </span>
+                  <span className="foot-limit">
+                    {[windowName, reset].filter(Boolean).join(' · ')}
+                  </span>
                 </span>
                 <b aria-hidden="true">{fmtPercent(pct)}</b>
-                <span className="foot-reset" aria-hidden="true">
-                  {reset}
-                </span>
                 <span className="sr-only">{tip}</span>
               </li>
             );

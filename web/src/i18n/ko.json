@@ -530,7 +530,12 @@
     "cacheRead": "캐시 읽기",
     "resetsAt": "{when}에 초기화",
     "weekShort": "주간",
-    "weeklyOnly": "5시간 한도가 없는 요금제 · 주간 남은 양"
+    "weeklyOnly": "5시간 한도가 없는 요금제 · 주간 남은 양",
+    "leftWord": "남음",
+    "tightest": "가장 빠듯한 한도",
+    "ringAria": "{name}: 가장 빠듯한 한도 {label}, {pct}% 남음",
+    "extraUsage": "추가 사용량",
+    "byWindow": "한도별 남은 양"
   },
   "phone": {
     "pushQuietHours": "폰 및 외부 알림에 방해 금지 시간 적용",

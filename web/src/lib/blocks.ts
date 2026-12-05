@@ -14,16 +14,16 @@ export interface FileItem {
   removed: number;
 }
 
-export type CommandsBlock = { kind: 'commands'; key: string; items: CommandItem[] };
-export type FilesBlock = { kind: 'files'; key: string; items: FileItem[] };
-export type DelegatedBlock = { kind: 'delegated'; key: string; count: number };
+export type CommandsBlock = { kind: 'commands'; key: string; step_index?: number; items: CommandItem[] };
+export type FilesBlock = { kind: 'files'; key: string; step_index?: number; items: FileItem[] };
+export type DelegatedBlock = { kind: 'delegated'; key: string; step_index?: number; count: number };
 export type WebItem = { key: string; kind: 'search' | 'fetch'; text: string; status: 'running' | 'done' | 'failed' };
-export type WebBlock = { kind: 'web'; key: string; items: WebItem[] };
+export type WebBlock = { kind: 'web'; key: string; step_index?: number; items: WebItem[] };
 
 export type Block =
-  | { kind: 'user'; key: string; text: string; at?: string; editOnly?: boolean }
+  | { kind: 'user'; key: string; text: string; at?: string; editOnly?: boolean; step_index?: number }
   | { kind: 'say'; key: string; text: string; at?: string; message_id?: string; step_index?: number; turn_id?: string; truncated?: boolean; body_hash?: string }
-  | { kind: 'error' | 'tool'; key: string; text: string }
+  | { kind: 'error' | 'tool'; key: string; step_index?: number; text: string }
   | CommandsBlock
   | FilesBlock
   | DelegatedBlock
@@ -34,9 +34,9 @@ export const eventKey = (e: Pick<ChatEvent, 'offset' | 'index'>) => `${e.offset}
 /** Same content (a re-read transcript builds new objects for unchanged blocks). */
 export function sameBlock(a: Block, b: Block): boolean {
   if (a === b) return true;
-  if (a.kind !== b.kind || a.key !== b.key) return false;
+  if (a.kind !== b.kind || a.key !== b.key || a.step_index !== b.step_index) return false;
   if (a.kind === 'user' && b.kind === 'user') return a.text === b.text && a.at === b.at && a.editOnly === b.editOnly;
-  if (a.kind === 'say' && b.kind === 'say') return a.text === b.text && a.at === b.at && a.message_id === b.message_id && a.step_index === b.step_index && a.turn_id === b.turn_id && a.truncated === b.truncated && a.body_hash === b.body_hash;
+  if (a.kind === 'say' && b.kind === 'say') return a.text === b.text && a.at === b.at && a.message_id === b.message_id && a.turn_id === b.turn_id && a.truncated === b.truncated && a.body_hash === b.body_hash;
   if ((a.kind === 'error' || a.kind === 'tool') && b.kind === a.kind) return a.text === b.text;
   if (a.kind === 'delegated' && b.kind === 'delegated') return a.count === b.count;
   if (a.kind === 'web' && b.kind === 'web') return a.items.length === b.items.length &&
@@ -199,10 +199,10 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
   const closeCommands = () => {
     if (!cmds) return;
     const lastItem = cmds.items[cmds.items.length - 1];
-    const key = cmds.key;
+    const { key, step_index } = cmds;
     cmds = null;
     if (lastItem?.failed && lastItem.result) {
-      blocks.push({ kind: 'error', key: `${key}:err`, text: firstLine(lastItem.result) });
+      blocks.push({ kind: 'error', key: `${key}:err`, step_index, text: firstLine(lastItem.result) });
     }
   };
   const closeAll = () => {
@@ -243,7 +243,7 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
       }
       if (!web) {
         closeAll();
-        web = { kind: 'web', key, items: [] };
+        web = { kind: 'web', key, step_index: e.step_index, items: [] };
         blocks.push(web);
       }
       const item: WebItem = { key, text: e.text, kind: e.web.kind, status: e.web.status };
@@ -266,14 +266,14 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
       const message = { key, text: e.text, at: e.timestamp || undefined };
       if (e.kind === 'user') {
         const editOnly = e.truncated || /\[REDACTED\]|\[가림\]/.test(e.text);
-        blocks.push({ kind: 'user', ...message, editOnly });
+        blocks.push({ kind: 'user', ...message, editOnly, step_index: e.step_index });
       } else {
         blocks.push({ kind: 'say', ...message, message_id: e.message_id, step_index: e.step_index, turn_id: e.turn_id, truncated: e.truncated, body_hash: e.body_hash });
       }
     } else if (e.kind === 'tool') {
       // Non-shell tool calls are visible too; their results are not always recorded.
       closeAll();
-      if (e.text.trim()) blocks.push({ kind: 'tool', key, text: e.text });
+      if (e.text.trim()) blocks.push({ kind: 'tool', key, step_index: e.step_index, text: e.text });
     } else if (e.kind === 'command') {
       web = null;
       files = null;
@@ -282,14 +282,14 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
         if (delegated) {
           delegated.count += 1;
         } else {
-          delegated = { kind: 'delegated', key, count: 1 };
+          delegated = { kind: 'delegated', key, step_index: e.step_index, count: 1 };
           blocks.push(delegated);
         }
         continue;
       }
       delegated = null;
       if (!cmds) {
-        cmds = { kind: 'commands', key, items: [] };
+        cmds = { kind: 'commands', key, step_index: e.step_index, items: [] };
         blocks.push(cmds);
       }
       const item: CommandItem = { key, cmd: e.text, result: null, failed: false };
@@ -311,14 +311,14 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
         target.failed = e.failed;
       } else if (e.failed && !webItems && e.text.trim()) {
         closeAll();
-        blocks.push({ kind: 'error', key, text: firstLine(e.text) });
+        blocks.push({ kind: 'error', key, step_index: e.step_index, text: firstLine(e.text) });
       }
     } else if (e.kind === 'diff') {
       web = null;
       closeCommands();
       delegated = null;
       if (!files) {
-        files = { kind: 'files', key, items: [] };
+        files = { kind: 'files', key, step_index: e.step_index, items: [] };
         blocks.push(files);
       }
       const name = e.file || '—';

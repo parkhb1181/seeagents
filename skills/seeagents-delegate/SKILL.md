@@ -19,6 +19,11 @@ seeagents delegate --cd "$PWD" "Review src/security.rs for bugs. List real probl
   two agents edit the same files at once.
 - A remembered sub-session for this folder and target can be resumed for 12 hours, so follow-up
   questions are cheap. `--fresh` starts over.
+- A run can take many minutes (`--timeout`, default 1200 seconds). Your shell tool must wait
+  longer than that, or it kills the run and the work is lost: set the tool's own timeout
+  (Claude Code's Bash tool waits at most 600000 ms, so pass `--timeout 540` there, or run it in
+  the background and read the output when it finishes). If a run was cut off anyway, run the same
+  command again without `--fresh`: it resumes the session the cut-off run started.
 
 ## Keep the token cost down
 

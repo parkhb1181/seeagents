@@ -406,7 +406,7 @@ impl Segments {
         self.prompt = 0;
     }
 
-    fn replayed(&self, update: &Value) -> bool {
+    fn replayed(&self, update: &Value, current_prompt: bool) -> bool {
         if update["sessionUpdate"] != "agent_message_chunk" {
             return false;
         }
@@ -416,7 +416,8 @@ impl Segments {
         // An anonymous full copy at a segment boundary is indistinguishable
         // from an intentional identical reply. Hide the copy in live only;
         // the transcript still shows any newly recorded identical answer.
-        (self.broken || self.answer.is_none())
+        !current_prompt
+            && (self.broken || self.answer.is_none())
             && update
                 .pointer("/content/text")
                 .and_then(Value::as_str)
@@ -479,11 +480,7 @@ fn update_event(update: &Value, seg: &mut Segments) -> Option<live::Ev> {
                 return None;
             }
             let text = c.get("text").and_then(Value::as_str)?;
-            if text.is_empty()
-                || is_retry_notice(text)
-                || failure_notice(text).is_some()
-                || seg.replayed(update)
-            {
+            if text.is_empty() || is_retry_notice(text) || failure_notice(text).is_some() {
                 return None;
             }
             if seg.broken || seg.count == 0 {
@@ -1158,6 +1155,9 @@ impl Peer {
             self.prompt.store(id, Ordering::SeqCst);
         }
         if self.tx.send(request_line(id, method, params)).is_err() {
+            if method == "session/prompt" {
+                self.prompt.store(0, Ordering::SeqCst);
+            }
             self.take_call(id);
             return Err(self.disconnected());
         }
@@ -1247,6 +1247,7 @@ fn wake(peer: &Arc<Peer>, id: &str) -> bool {
                 None => break,
             }
         }
+        let _gate = lock(&peer.gate);
         if !peer.woke()
             && peer.prompt.load(Ordering::SeqCst) == 0
             && peer.turns.load(Ordering::SeqCst) == 0
@@ -1469,12 +1470,16 @@ async fn read(
         if !matches!(n, Ok(n) if n > 0) {
             break;
         }
+        // A frame already read before dispatch cannot become part of the
+        // next RPC merely because the driver won the gate while we parsed it.
+        let received_prompt = peer.prompt.load(Ordering::SeqCst);
         let raw = String::from_utf8_lossy(&buf)
             .trim_end_matches(['\r', '\n'])
             .to_owned();
         buf.clear();
         match classify(&raw) {
             Frame::Response { id, result } => {
+                let _gate = lock(&peer.gate);
                 // The prompt is over: updates from here on are agy's own work.
                 if peer
                     .prompt
@@ -1542,6 +1547,9 @@ async fn read(
                 }
             }
             Frame::Notification { method, params } if method == "session/update" => {
+                // Do not let a frame classified for one prompt cross the
+                // driver's reset of the live snapshot into another prompt.
+                let _gate = lock(&peer.gate);
                 let (Some(id), Some(update)) = (s(&params, "sessionId"), params.get("update"))
                 else {
                     continue;
@@ -1549,8 +1557,8 @@ async fn read(
                 if lock(&peer.session).as_deref() != Some(id) {
                     continue;
                 }
-                lock(&peer.metadata).update(id, update);
                 if peer.replaying.load(Ordering::SeqCst) {
+                    lock(&peer.metadata).update(id, update);
                     // Collect identities/fingerprint without sending any
                     // replayed history to the live snapshot.
                     if update["sessionUpdate"] == "user_message_chunk" {
@@ -1561,13 +1569,25 @@ async fn read(
                     continue;
                 }
                 let prompt = peer.prompt.load(Ordering::SeqCst);
+                // Standard ACP notifications are session-scoped. If a provider
+                // includes a prompt request ID, it is a stronger boundary than
+                // receipt time: late frames for a completed RPC are not wakeups
+                // and must never be attributed to the next RPC.
+                let request_id = params.get("requestId").and_then(Value::as_u64);
+                if is_work(update)
+                    && (received_prompt != prompt
+                        || request_id.is_some_and(|request| request != prompt || prompt == 0))
+                {
+                    continue;
+                }
+                lock(&peer.metadata).update(id, update);
                 if prompt != 0 && prompt != seg.prompt {
                     seg.end_turn();
                     seg.prompt = prompt;
                 }
                 // A replay of a known previous message is not new work, even
                 // when it arrives after the next prompt or with no prompt open.
-                if seg.replayed(update) {
+                if seg.replayed(update, request_id.is_some()) {
                     continue;
                 }
                 if update.get("sessionUpdate").and_then(Value::as_str)
@@ -1576,7 +1596,7 @@ async fn read(
                 {
                     *lock(&peer.options) = o.clone();
                 }
-                if peer.prompt.load(Ordering::SeqCst) == 0 && is_work(update) {
+                if prompt == 0 && is_work(update) {
                     if let Some(tool) = s(update, "toolCallId") {
                         let mut w = lock(&peer.wake);
                         match s(update, "status") {
@@ -1937,8 +1957,13 @@ async fn drive(
                 *lock(&peer.wake) = Wake::default();
                 *lock(&peer.notice) = None;
                 current.store(q.epoch + 1, Ordering::SeqCst);
-                live::begin_prompt(AGY, &id, &q.text, q.at);
-                Some(peer.request("session/prompt", &prompt_params(&id, &q.text)))
+                let sent = peer.request("session/prompt", &prompt_params(&id, &q.text));
+                if let Ok((rpc, _)) = &sent {
+                    // The reader also holds gate: even an immediate update
+                    // cannot race ahead of this exact RPC's live boundary.
+                    live::begin_prompt(AGY, &id, &q.text, q.at, *rpc);
+                }
+                Some(sent)
             }
         };
         drop(applied);
@@ -2073,10 +2098,10 @@ fn queue(
     }
     let _gate = lock(&run.peer.gate);
     let at = chrono::Utc::now().timestamp_millis();
-    // Do not attribute the reply of the running RPC to a queued prompt.
-    if run.turns.fetch_add(1, Ordering::SeqCst) == 0 {
-        live::begin_prompt(AGY, id, prompt, at);
-    }
+    // The outbox owns the optimistic user bubble. In particular, an idle
+    // session may receive updates while this queued prompt's model/mode is
+    // being set. Only the actual prompt RPC may move the live turn forward.
+    run.turns.fetch_add(1, Ordering::SeqCst);
     run.last_used = Instant::now();
     set_busy(AGY, id, true);
     registry::touch(&key(AGY, id));

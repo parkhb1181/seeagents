@@ -74,8 +74,10 @@ export function AgentList({ agents, onSelect }: {
 
 /** One session's running agents (itself and its subagents): a Bot badge with the count that
  *  opens the same list as the sidebar's agents button. Nothing when nothing runs there. */
-export function SessionAgents({ session, onOpen, className }: {
+export function SessionAgents({ session, onOpen, className, placement = 'beside' }: {
   session: BoardSession; onOpen: OpenAgent; className?: string;
+  /** `above`: opens upward from a badge at the bottom of a pane. */
+  placement?: 'beside' | 'above';
 }) {
   const { t } = useT();
   const [open, setOpen] = useState(false);
@@ -96,7 +98,7 @@ export function SessionAgents({ session, onOpen, className }: {
     let frame = 0;
     const place = () => {
       const size = { width: node.offsetWidth, height: node.scrollHeight + 2 };
-      const at = popoverPosition(anchor.getBoundingClientRect(), size, { width: window.innerWidth, height: window.innerHeight }, 'right', false);
+      const at = popoverPosition(anchor.getBoundingClientRect(), size, { width: window.innerWidth, height: window.innerHeight }, placement === 'above' ? 'left' : 'right', placement === 'above');
       Object.assign(node.style, { left: at.left + 'px', top: at.top + 'px', maxHeight: Math.min(360, at.maxHeight) + 'px', visibility: 'visible' });
     };
     const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(place); };
@@ -109,7 +111,7 @@ export function SessionAgents({ session, onOpen, className }: {
       window.removeEventListener('resize', schedule);
       window.removeEventListener('scroll', schedule, true);
     };
-  }, [shown]);
+  }, [shown, placement]);
   if (!agents.count) return null;
   const label = t('agents.session', { n: agents.count });
   const list = shown && <div ref={popover} id={id} className="agents-popover session-agents-popover" role="dialog" tabIndex={-1} aria-label={t('agents.sessionTitle')}>

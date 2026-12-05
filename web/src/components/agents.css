@@ -108,20 +108,21 @@
 }
 .agent-resize:hover, .agent-resize:focus-visible { background: var(--chrome-hover); }
 
-/* Per-session badge: the agents button's Bot + count, on a sidebar row and a pane header. */
+/* Per-session badge: the agents button's Bot + count, at the left of a pane's composer footer. */
 .icon-btn.agents-button.session-agents {
   flex: 0 0 auto;
   justify-content: center;
   padding-inline: var(--space-1);
 }
-.row > .session-agents {
-  width: 40px;
-  height: 24px;
-  margin-inline-end: var(--space-2);
+.composer-agents {
+  display: flex;
+  flex: 0 0 auto;
+  margin-inline-end: auto;
 }
-/* The hover actions cover the row's status slot, not the badge beside it. */
-.row:has(> .session-agents) .row-acts { right: calc(var(--space-2) + 40px + var(--space-2)); }
-.row:has(.row-split):has(> .session-agents) .row-acts { right: calc(36px + 40px + var(--space-2)); }
+.composer-agents .session-agents {
+  min-width: 40px;
+  height: 27px;
+}
 .agents-popover.session-agents-popover {
   position: fixed;
   inset: auto;

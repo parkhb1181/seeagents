@@ -13,7 +13,6 @@ import { Menu, type MenuItem } from './Menu';
 import { StatusDot } from './ui';
 import { copyText, resumeCommand } from '../lib/actions';
 import { useFocusWindow, type Notice } from './useFocusWindow';
-import { SessionAgents, type OpenAgent } from './AgentsButton';
 
 /** The pane header's ⋯ menu: copy the session's id, resume command, folder and title. */
 function paneCopyItems(
@@ -71,12 +70,11 @@ interface PaneHeaderProps {
   onClose?: () => void;
   onBack?: () => void;
   /** Open one of this session's running agents (none: no per-session agents badge). */
-  onAgent?: OpenAgent;
 }
 
 export function PaneHeader({
   paneRef, session, getSessions, onSwitch, title, n, hasTranscript, archive,
-  changesOnly, review, terminal, onToggleChanges, onToggleReview, onToggleTerminal, onClose, onBack, onAgent,
+  changesOnly, review, terminal, onToggleChanges, onToggleReview, onToggleTerminal, onClose, onBack,
 }: PaneHeaderProps) {
   const { t } = useT();
   const { settings: { privacy } } = useSettings();
@@ -140,7 +138,6 @@ export function PaneHeader({
             {session.status === 'running' && <RunningElapsed startedAt={session.started_at} fallback={session.elapsed_seconds} />}
           </span>
         )}
-        {session && onAgent && <SessionAgents session={session} className="pane-agents" onOpen={onAgent} />}
         <IconButton
           label={t('pane.changes')}
           aria-pressed={changesOnly}

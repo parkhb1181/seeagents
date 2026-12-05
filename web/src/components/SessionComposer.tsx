@@ -26,6 +26,7 @@ import { PaneAsks } from './Approvals';
 import { useModelCatalog } from './useModelCatalog';
 import { freshInsert, readDraft, saveDraft, type DraftImage } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
+import { SessionAgents, type OpenAgent } from './AgentsButton';
 
 /** Text handed to the composer from elsewhere in the pane; `seq` changes each time. */
 export interface ComposerInsert {
@@ -111,6 +112,7 @@ export const SessionComposer = memo(function SessionComposer({
   refreshBoard,
   phoneActive = true,
   phoneReady = true,
+  onAgent,
 }: {
   session: BoardSession;
   activeRun: boolean;
@@ -127,6 +129,8 @@ export const SessionComposer = memo(function SessionComposer({
   refreshBoard: () => void;
   phoneActive?: boolean;
   phoneReady?: boolean;
+  /** Opens one of this session's running agents (the footer badge). */
+  onAgent?: OpenAgent;
 }) {
   const { t } = useT();
   const approvals = useLiveSelect(feed, selApprovals, jsonEqual);
@@ -789,6 +793,7 @@ export const SessionComposer = memo(function SessionComposer({
         {!bash && <VoiceInput key={key} disabled={locked || busy || !phoneActive} onText={(words) => setText((cur) => cur.trim() ? `${cur.trimEnd()} ${words}` : words)} />}
       </div>
       <ComposerFooter session={session} compacting={compacting || requestCompact}
+        agents={onAgent && <SessionAgents session={session} className="foot-agents" placement="above" onOpen={onAgent} />}
         model={list && <ModelCard
           list={list}
           current={{ model, effort, fast: m.fast ?? '' }}

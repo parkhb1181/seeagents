@@ -3,10 +3,11 @@ import { expect, it, vi } from 'vitest';
 import { allSessions } from '../lib/status';
 import { buildBoard } from '../mock/fixtures';
 import type { BoardSession } from '../types';
-import { AgentList, AgentsButton, SessionAgents, runningAgents, type OpenAgent } from './AgentsButton';
+import { AgentList, AgentsButton, SessionAgents, runningAgents } from './AgentsButton';
 import { SessionRow, type RowActions } from './SessionRow';
 import { PaneHeader } from './PaneHeader';
 import { AgentPanel } from './AgentPanel';
+import { ComposerFooter } from './ComposerFooter';
 
 const sessions = allSessions(buildBoard());
 const parent = sessions.find(s => s.provider === 'claude' && s.subagents.length > 0)!;
@@ -85,7 +86,7 @@ it('opens a read-only transcript for a session and an independent detail view fo
   expect(sub).not.toContain('role="log"');
 });
 
-it('badges each session with only its own running agents, and nothing when none run there', () => {
+it('badges each session composer footer with only its own running agents, and nothing when none run there', () => {
   const rowActions: RowActions = {
     open: vi.fn(), openNew: vi.fn(), movePin: vi.fn(), openWindow: vi.fn(), dragStart: vi.fn(), rename: vi.fn(),
     menu: vi.fn(), update: vi.fn(), trash: vi.fn(), hover: vi.fn(), toggleSubs: vi.fn(),
@@ -95,9 +96,9 @@ it('badges each session with only its own running agents, and nothing when none 
     renaming={false} selected={false} selectedCount={0} focusNo={0} canSplit splitBelow={false} pinZone={false}
     canMoveUp={false} canMoveDown={false} directionalSplit={false} dropBefore={false} dragging={false} subsOpen={false}
     actions={rowActions} />);
-  const header = (s: BoardSession, onAgent?: OpenAgent) => render(<PaneHeader paneRef={s} session={s} getSessions={() => [s]}
+  const header = (s: BoardSession) => render(<PaneHeader paneRef={s} session={s} getSessions={() => [s]}
     onSwitch={vi.fn()} title={s.title} n={1} hasTranscript archive={false} changesOnly={false} review={false}
-    terminal={false} onToggleChanges={vi.fn()} onToggleReview={vi.fn()} onToggleTerminal={vi.fn()} onAgent={onAgent} />);
+    terminal={false} onToggleChanges={vi.fn()} onToggleReview={vi.fn()} onToggleTerminal={vi.fn()} />);
   const running = { ...active, status: 'running' as const, actively_running: true };
   const stopped = { ...idle, subagents: [{ ...child, status: 'stopped' as const }] };
   // A finished parent still counts its running child; the board total is the sum of the badges.
@@ -114,16 +115,13 @@ it('badges each session with only its own running agents, and nothing when none 
   expect(badge).toContain('class="agents-count">2</b>');
   expect(render(<SessionAgents session={stopped} onOpen={vi.fn()} />)).toBe('');
 
-  const busy = row(running);
-  expect(busy).toContain('class="icon-btn agents-button session-agents row-agents"');
-  expect(busy).toContain('aria-label="Running in this session · 2"');
-  // Its own button beside the row, never nested inside the row's main button.
-  expect(busy.indexOf('session-agents')).toBeGreaterThan(busy.indexOf('</button>'));
-  expect(row(idle)).toContain('aria-label="Running in this session · 1"');
-  expect(row(stopped)).not.toContain('session-agents');
-  expect(row(running, { archived: true })).not.toContain('session-agents');
-
-  expect(header(running, vi.fn())).toContain('class="icon-btn agents-button session-agents pane-agents"');
+  // The badge sits at the left of the pane's composer footer, not on sidebar rows or pane headers.
+  const foot = render(<ComposerFooter session={running} compacting={false} model={null} permissions={null}
+    agents={<SessionAgents session={running} className="foot-agents" placement="above" onOpen={vi.fn()} />} />);
+  expect(foot).toContain('class="composer-agents"');
+  expect(foot).toContain('class="icon-btn agents-button session-agents foot-agents"');
+  expect(foot.indexOf('composer-agents')).toBeLessThan(foot.indexOf('composer-model'));
+  expect(render(<ComposerFooter session={stopped} compacting={false} model={null} permissions={null} />)).not.toContain('composer-agents');
+  expect(row(running)).not.toContain('session-agents');
   expect(header(running)).not.toContain('session-agents');
-  expect(header(stopped, vi.fn())).not.toContain('session-agents');
 });

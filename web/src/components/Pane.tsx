@@ -18,7 +18,7 @@ import { useSessionEvents } from './sessionEvents';
 import { pendingOutbox } from '../lib/live';
 import { useDocumentVisible, useFollowLive, useLiveSelect, useLiveStore } from '../lib/useLive';
 import { shallowEqualProps } from '../lib/share';
-import { Skeleton, StateCard } from './ui';
+import { Loading, Skeleton, StateCard } from './ui';
 import { phoneHasTranscript } from '../lib/pane';
 import { SessionComposer, type Outbox, type ComposerInsert, selRunning } from './SessionComposer';
 import { PaneHeader } from './PaneHeader';
@@ -257,7 +257,7 @@ function PaneView({
 
       <PaneHeader
         paneRef={paneRef} session={session} getSessions={getSessions} onSwitch={onSwitch}
-        title={title} n={n} hasTranscript={hasTranscript} archive={archive} onBack={onBack} onAgent={onAgent}
+        title={title} n={n} hasTranscript={hasTranscript} archive={archive} onBack={onBack}
         changesOnly={changesOnly} review={review} terminal={terminal}
         onToggleChanges={() => setChangesOnly(v => !v)} onToggleReview={() => setReview(v => !v)}
         onToggleTerminal={() => setTerminal(!terminal)} onClose={showClose ? () => onClose(index) : undefined}
@@ -299,7 +299,7 @@ function PaneView({
           {rewindTarget !== undefined && <RewindDialog session={session} target={rewindTarget} messages={rewindMessages}
             onClose={() => setRewindTarget(undefined)}
             onBranch={(id) => { setRewindTarget(undefined); if (rewindTarget?.after) onOpenBranch({ provider: session.provider, id }); else onSwitch({ provider: session.provider, id }); }} />}
-          <SessionComposer phoneActive={phoneActive} phoneReady={phoneReady} session={session} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} refreshBoard={refreshBoard} />
+          <SessionComposer onAgent={onAgent} phoneActive={phoneActive} phoneReady={phoneReady} session={session} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} refreshBoard={refreshBoard} />
           {terminal && !phoneMode() && (
             <TerminalDrawer pane={paneRef} onCollapse={() => setTerminal(false)} />
           )}
@@ -312,7 +312,7 @@ function PaneView({
           {boardReady || (archive && state.error instanceof ApiError && state.error.status === 404) ? (
             <StateCard title={t('pane.missingTitle')} body={t('pane.missingBody')} action={{ label: t('pane.close', { n }), onClick: () => onClose(index) }} />
           ) : (
-            <StateCard title={t('common.loading')} />
+            <Loading />
           )}
         </div>
       )}

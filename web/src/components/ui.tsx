@@ -1,7 +1,7 @@
 import { IconButton, InlineError, Button } from './common';
 import { useEffect, useLayoutEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Copy, X } from 'lucide-react';
+import { Check, Copy, LoaderCircle, X } from 'lucide-react';
 import { copyText } from '../lib/actions';
 import { useT, type TKey } from '../i18n';
 import { splitRedacted } from '../lib/blocks';
@@ -427,6 +427,23 @@ export function ConfirmDialog({ title, onClose, confirmLabel, onConfirm, disable
         <Button type="button" data-dialog-initial onClick={onClose}>{t('common.cancel')}</Button>
       </div>
     </Dialog>
+  );
+}
+
+/** A quiet "loading" line: a small spinner and muted text, no card. It waits a moment before
+ *  showing so a fast load never flashes it. */
+export function Loading({ delay = 300 }: { delay?: number }) {
+  const { t } = useT();
+  const [shown, setShown] = useState(delay <= 0);
+  useEffect(() => {
+    if (delay <= 0) return;
+    const timer = setTimeout(() => setShown(true), delay);
+    return () => clearTimeout(timer);
+  }, [delay]);
+  return (
+    <div className="loading-quiet" role="status" aria-label={t('common.loading')}>
+      {shown && <><LoaderCircle size={15} className="spin" aria-hidden="true" /><span>{t('common.loading')}</span></>}
+    </div>
   );
 }
 

@@ -53,6 +53,7 @@ export const Sidebar = memo(function Sidebar({
   onPalette,
   onAgent,
   onLibrary,
+  onTrashed,
 }: {
   open: boolean;
   narrow: boolean;
@@ -79,6 +80,8 @@ export const Sidebar = memo(function Sidebar({
   onPalette: () => void;
   onAgent?: OpenAgent;
   onLibrary: (view: LibraryView) => void;
+  /** A session was moved to the trash: close the pane showing it. */
+  onTrashed?: (ref: PaneRef) => void;
 }) {
   const { t } = useT();
   const [query, setQuery] = useState('');
@@ -125,6 +128,7 @@ export const Sidebar = memo(function Sidebar({
       () => {
         update(sessionKey(target), { archived: false, pinned: false, archiveRestoredAt: '', archiveTitle: '' });
         if (trashingNow.current === target) openTrash(null);
+        onTrashed?.({ provider: target.provider, id: target.id });
         board.refresh();
       },
       (e: unknown) => { if (trashingNow.current === target) setTrashError(e instanceof Error ? e.message : String(e)); },

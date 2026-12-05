@@ -188,15 +188,72 @@ pub struct ContextUse {
 pub(crate) const CLAUDE_WINDOW: u64 = 200_000;
 const CLAUDE_WINDOW_1M: u64 = 1_000_000;
 
-/// The transcript's model id never says which window is in use (the `[1m]` suffix
-/// stays in the configured alias), so below 200k it is unknown (0) rather than a
-/// guess that shows a 1M session five times as full.
+/// The window Claude Code gives a model. The transcript's model id drops the
+/// `[1m]` suffix, so the window comes from the model family: Fable, Sonnet 5+,
+/// Haiku 5.5+ and Opus 4.7+ run with 1M by default; Opus/Sonnet 4.6 only when
+/// the configured model asks for `[1m]`; everything else has 200k. A request
+/// already past 200k is always the 1M window.
 fn claude_window(model: &str, used: u64) -> u64 {
     if model.contains("[1m]") || used > CLAUDE_WINDOW {
-        CLAUDE_WINDOW_1M
-    } else {
-        0
+        return CLAUDE_WINDOW_1M;
     }
+    let one_m = match claude_family(model) {
+        Some(ClaudeFamily::Default1m) => std::env::var_os("CLAUDE_CODE_DISABLE_1M_CONTEXT")
+            .is_none_or(|v| v.is_empty() || v == "0"),
+        Some(ClaudeFamily::Optional1m) => configured_model_is_1m(),
+        None => false,
+    };
+    if one_m { CLAUDE_WINDOW_1M } else { CLAUDE_WINDOW }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ClaudeFamily {
+    /// 1M unless `CLAUDE_CODE_DISABLE_1M_CONTEXT` is set.
+    Default1m,
+    /// 1M only through the `[1m]` variant.
+    Optional1m,
+}
+
+/// `claude-opus-4-7-20260101` -> family "opus", version (4, 7).
+fn claude_family(model: &str) -> Option<ClaudeFamily> {
+    let model = model.to_ascii_lowercase();
+    let mut parts = model.split(['-', '.', '@']);
+    let family = parts.find(|p| matches!(*p, "fable" | "opus" | "sonnet" | "haiku"))?;
+    let mut numbers = parts.map_while(|p| p.parse::<u32>().ok()).filter(|n| *n < 100);
+    let major = numbers.next();
+    let minor = numbers.next().unwrap_or(0);
+    let version = (major?, minor);
+    match family {
+        "fable" => Some(ClaudeFamily::Default1m),
+        "sonnet" if version >= (5, 0) => Some(ClaudeFamily::Default1m),
+        "haiku" if version >= (5, 5) => Some(ClaudeFamily::Default1m),
+        "opus" if version >= (4, 7) => Some(ClaudeFamily::Default1m),
+        "opus" | "sonnet" if version == (4, 6) => Some(ClaudeFamily::Optional1m),
+        _ => None,
+    }
+}
+
+/// Whether Claude Code's configured model (`model` in its settings.json, e.g.
+/// `opus[1m]`) asks for the 1M window. Re-read at most once a minute.
+fn configured_model_is_1m() -> bool {
+    static CACHE: OnceLock<Mutex<Option<(std::time::Instant, bool)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, value)) = *cached
+        && at.elapsed() < std::time::Duration::from_secs(60)
+    {
+        return value;
+    }
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".claude")));
+    let value = dir
+        .and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|v| v.get("model")?.as_str().map(|m| m.contains("[1m]")))
+        .unwrap_or(false);
+    *cached = Some((std::time::Instant::now(), value));
+    value
 }
 
 /// Whole-file facts that the bounded head/tail window cannot provide.
@@ -1143,9 +1200,9 @@ mod tests {
             st.context,
             Some(ContextUse {
                 used: 152005,
-                window: 0
+                window: 200_000
             }),
-            "200k or 1M: the transcript cannot tell"
+            "a model without a known 1M default has 200k"
         );
         st.add_line(
             LogKind::Claude,
@@ -1185,6 +1242,31 @@ mod tests {
         }
         let usage = state.usage(LogKind::Codex);
         assert_eq!((usage.requests, usage.input, usage.total), (2, 120, 120));
+    }
+
+    #[test]
+    fn claude_windows_follow_the_model_family() {
+        use ClaudeFamily::*;
+        for (model, family) in [
+            ("claude-fable-5-2", Some(Default1m)),
+            ("claude-sonnet-5-5", Some(Default1m)),
+            ("claude-sonnet-5", Some(Default1m)),
+            ("claude-haiku-5-5", Some(Default1m)),
+            ("claude-opus-5-5", Some(Default1m)),
+            ("claude-opus-4-7-20260101", Some(Default1m)),
+            ("claude-opus-4-6", Some(Optional1m)),
+            ("claude-sonnet-4-6", Some(Optional1m)),
+            ("claude-sonnet-4-5-20250929", None),
+            ("claude-haiku-4-5", None),
+            ("claude-3-5-sonnet-20241022", None),
+            ("<synthetic>", None),
+            ("", None),
+        ] {
+            assert_eq!(claude_family(model), family, "{model}");
+        }
+        assert_eq!(claude_window("claude-sonnet-4-5", 1000), CLAUDE_WINDOW);
+        assert_eq!(claude_window("claude-opus-4-6[1m]", 1000), CLAUDE_WINDOW_1M);
+        assert_eq!(claude_window("claude-haiku-4-5", 250_000), CLAUDE_WINDOW_1M);
     }
 
     #[test]

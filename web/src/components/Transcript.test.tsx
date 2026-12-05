@@ -315,3 +315,121 @@ it.each(['antigravity', 'claude', 'codex'])('retains %s prompts through delayed 
     expectTwo();
   } finally { now.mockRestore(); }
 });
+
+it('keeps only one previous agy answer across a repeated send and transcript offset rewrite', async () => {
+  const { addPending, observeNewestPage } = await import('../lib/live');
+  const { createLiveStore } = await import('../lib/useLive');
+  const key = 'antigravity:rewritten-replay';
+  const event = (step_index: number, offset: number, kind: string, text: string) => ({
+    step_index, offset, index: 0, kind, text, file: '', failed: false, timestamp: '',
+  });
+  const prior = [
+    event(0, 0, 'assistant', 'AI first answer'),
+    event(1, 100, 'user', 'Repeat prompt'),
+    event(2, 200, 'assistant', 'AI previous answer'),
+  ];
+  observeNewestPage(key, prior);
+  const pending = addPending([], { id: 1, key, text: 'Repeat prompt', state: 'sent', at: 2000 }, prior);
+  const feed = createLiveStore(key);
+  const next = { generation: 'test', version: 2, segment: 2, user: { text: 'Repeat prompt', at: 2010 },
+    text: '', running: true, done: false };
+  feed.set(next);
+  const rewritten = prior.map(e => ({ ...e, offset: e.offset + 50 }));
+  observeNewestPage(key, rewritten);
+  feed.set({ ...next, version: 3, segment: 3, text: 'AI previous answer' });
+  const render = (events = rewritten) => renderToStaticMarkup(
+    <Transcript state={{ ...state, events }} feed={feed} live changesOnly={false} pending={pending} />);
+  const html = render();
+  expect(html.split('AI previous answer')).toHaveLength(2);
+  expect(html).not.toContain('class="md tx-stream');
+  expect(html.split('Repeat prompt')).toHaveLength(3);
+  expect(html).toContain('data-pending-id="1"');
+  const recorded = [...rewritten, event(3, 350, 'user', 'Repeat prompt')];
+  observeNewestPage(key, recorded);
+  expect(render(recorded).split('AI previous answer')).toHaveLength(2);
+  expect(render(recorded).split('Repeat prompt')).toHaveLength(3);
+  feed.set({ ...next, version: 4, segment: 3, text: 'AI new answer', done: true, running: false });
+  const final = render(recorded);
+  expect(final.split('AI previous answer')).toHaveLength(2);
+  expect(final.split('AI new answer')).toHaveLength(2);
+  expect(final).toContain('class="md tx-stream');
+});
+
+it('shows the latest agy prompt, hides its exact replay, and streams the next answer', async () => {
+  const { addPending, observeNewestPage } = await import('../lib/live');
+  const { createLiveStore } = await import('../lib/useLive');
+  const key = 'antigravity:distinct-next-prompt';
+  const event = (offset: number, kind: string, text: string) => ({
+    offset, step_index: offset, index: 0, kind, text, file: '', failed: false, timestamp: '',
+  });
+  const prior = [
+    event(1, 'assistant', 'AI1'),
+    event(2, 'user', 'USER1'),
+    event(3, 'assistant', 'AI2'),
+  ];
+  observeNewestPage(key, prior);
+  const pending = addPending([], { id: 1, key, text: 'USER2', state: 'sent', at: 2000 }, prior);
+  const feed = createLiveStore(key);
+  const next = { generation: 'test', turn_id: 'acp:4:new', version: 2, segment: 2,
+    user: { text: 'USER2', at: 2010 }, text: '', running: true, done: false };
+  feed.set(next);
+  feed.set({ ...next, version: 3, segment: 3, text: 'AI2' });
+  const render = (events = prior) => renderToStaticMarkup(
+    <Transcript state={{ ...state, events }} feed={feed} live changesOnly={false} pending={pending} />);
+  const expectSingle = (html: string) => {
+    expect(html.split('AI2')).toHaveLength(2);
+    expect(html.split('USER2')).toHaveLength(2);
+    expect(html.indexOf('AI2')).toBeLessThan(html.indexOf('USER2'));
+  };
+  expectSingle(render());
+  expect(render()).toContain('data-pending-id="1"');
+  expect(render()).not.toContain('class="md tx-stream');
+  const recorded = [...prior, event(4, 'user', 'USER2')];
+  observeNewestPage(key, recorded);
+  expectSingle(render(recorded));
+  expect(render(recorded)).not.toContain('data-pending-id');
+  expect(render(recorded)).not.toContain('class="md tx-stream');
+
+  feed.set({ ...next, version: 4, segment: 3, text: 'AI3' });
+  const streaming = render(recorded);
+  expectSingle(streaming);
+  expect(streaming).toContain('class="md tx-stream tx-typing"');
+  feed.set({ ...next, version: 5, segment: 3, text: 'AI3', running: false, done: true });
+  const final = render(recorded);
+  expectSingle(final);
+  expect(final.split('AI3')).toHaveLength(2);
+  expect(final.indexOf('USER2')).toBeLessThan(final.indexOf('AI3'));
+});
+
+it('hides the preceding agy answer even when it reaches the file after the next send', async () => {
+  const { addPending, observeNewestPage } = await import('../lib/live');
+  const { createLiveStore } = await import('../lib/useLive');
+  const key = 'antigravity:late-answer-replay';
+  const event = (step_index: number, kind: string, text: string) => ({
+    offset: step_index * 100, step_index, index: 0, kind, text, file: '', failed: false, timestamp: '',
+  });
+  const before = [event(1, 'assistant', 'First reply'), event(2, 'user', 'First request')];
+  observeNewestPage(key, before);
+  const feed = createLiveStore(key);
+  feed.set({ generation: 'test', turn_id: 'acp:3:old', version: 1, segment: 1,
+    user: { at: 1000, text: 'First request' }, text: 'Completed reply', running: false, done: true });
+  // The user saw the previous answer via live, but its file write is late.
+  const pending = addPending([], { id: 1, key, text: 'Next request', state: 'sent', at: 2000 }, before);
+  const next = { generation: 'test', turn_id: 'acp:4:new', version: 2, segment: 2,
+    user: { at: 2010, text: 'Next request' }, text: '', running: true, done: false };
+  feed.set(next);
+  const prior = [...before, event(3, 'assistant', 'Completed reply')];
+  observeNewestPage(key, prior);
+  feed.set({ ...next, version: 3, segment: 3, text: 'Completed reply' });
+  const render = (events = prior) => renderToStaticMarkup(
+    <Transcript state={{ ...state, events }} feed={feed} live changesOnly={false} pending={pending} />);
+  expect(render()).toContain('data-pending-id="1"');
+  expect(render()).not.toContain('class="md tx-stream');
+  expect(render().split('Completed reply')).toHaveLength(2);
+  const recorded = [...prior, event(4, 'user', 'Next request')];
+  observeNewestPage(key, recorded);
+  expect(render(recorded)).not.toContain('class="md tx-stream');
+  expect(render(recorded).split('Next request')).toHaveLength(2);
+  feed.set({ ...next, version: 4, segment: 3, text: 'Next reply', done: true, running: false });
+  expect(render(recorded).split('Next reply')).toHaveLength(2);
+});

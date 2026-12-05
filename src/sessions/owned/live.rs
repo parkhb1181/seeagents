@@ -244,28 +244,16 @@ impl Snapshot {
 
     /// ACP dispatches one prompt at a time. Unlike a steer/queued send, the
     /// actual RPC start is a hard reply boundary, even if the session stayed busy.
-    fn begin_prompt(&mut self, prompt: &str, at: i64) {
-        let already_announced = self
-            .user
-            .as_ref()
-            .is_some_and(|user| user.at == at && user.text == prompt);
-        if !already_announced {
-            self.sent_generation += 1;
-        }
+    fn begin_prompt(&mut self, prompt: &str, at: i64, rpc: u64) {
+        self.sent_generation += 1;
         self.user = Some(UserMsg {
             text: prompt.to_owned(),
             at,
         });
-        // The first prompt may have been announced as soon as it was queued.
-        if !already_announced
-            || !self.running
-            || self.done
-            || !self.text.is_empty()
-            || self.seg_id.is_some()
-        {
-            self.new_segment(None);
-        }
-        self.turn_id = None;
+        self.new_segment(None);
+        // RPC IDs restart when a process is opened again. Give each dispatch
+        // a unique identity even when the watch channel survives a reload.
+        self.turn_id = Some(format!("acp:{rpc}:{}", uuid::Uuid::new_v4()));
         self.running = true;
         self.version += 1;
     }
@@ -361,10 +349,10 @@ pub(super) fn sent_at(provider: ProviderKind, id: &str, prompt: &str, at: i64) {
     });
 }
 
-pub(super) fn begin_prompt(provider: ProviderKind, id: &str, prompt: &str, at: i64) {
+pub(super) fn begin_prompt(provider: ProviderKind, id: &str, prompt: &str, at: i64, rpc: u64) {
     with(provider, id, |s| {
         super::compact::forget(&key(provider, id));
-        s.begin_prompt(prompt, at);
+        s.begin_prompt(prompt, at, rpc);
     });
 }
 

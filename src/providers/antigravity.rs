@@ -676,7 +676,13 @@ const AGY_MODEL_TURN_ERROR: &str =
 /// A manual refresh or discovery: allow agy to be asked again after a sign-in prompt.
 pub fn allow_agy_retry() {
     AGY_LOGIN_NEEDED.store(false, Ordering::SeqCst);
+    AGY_DISCOVERY_ASKED.store(true, Ordering::SeqCst);
 }
+
+/// Set once the user searched for logins or refreshed by hand. Until then the
+/// background discovery leaves agy alone: an agy that is not signed in yet may
+/// open a sign-in page, which must never happen on its own at app start.
+static AGY_DISCOVERY_ASKED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone)]
 struct AgyUsage {
@@ -995,7 +1001,11 @@ fn agy_account(usage: AgyUsage) -> AccountRecord {
 }
 
 /// The signed-in `agy` CLI as a local account, when it is installed and `/usage` answers.
+/// Only after a user action ([`allow_agy_retry`]); an existing agy account syncs regardless.
 pub async fn discover_agy() -> Option<AccountRecord> {
+    if !AGY_DISCOVERY_ASKED.load(Ordering::SeqCst) {
+        return None;
+    }
     match run_agy_usage().await {
         Ok(usage) => Some(agy_account(usage)),
         Err(AgyFailure::NotInstalled) => None,

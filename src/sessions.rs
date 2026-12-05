@@ -3434,7 +3434,8 @@ pub async fn run_shell(req: ShellReq) -> Result<ShellResp, String> {
         c.args(["-lc", &command]);
         c
     };
-    cmd.current_dir(&cwd)
+    crate::platform::Hidden::hidden(&mut cmd)
+        .current_dir(&cwd)
         .env("PATH", enriched_path())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

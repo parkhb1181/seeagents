@@ -165,7 +165,9 @@ fn safe_relative(entry: &str) -> bool {
 }
 
 fn ignored(root: &Path, entry: &str) -> bool {
+    use crate::platform::Hidden;
     std::process::Command::new("git")
+        .hidden()
         .current_dir(root)
         .args(["check-ignore", "-q", "--", entry])
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -483,7 +485,9 @@ async fn run_one(job: &Arc<Mutex<JobView>>, cmd: &str, dir: &Path, root: &Path) 
         .kill_on_drop(true);
     crate::sessions::prepare_process_tree(&mut c);
     #[cfg(windows)]
-    c.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+    c.creation_flags(
+        windows_sys::Win32::System::Threading::CREATE_SUSPENDED | crate::platform::NO_WINDOW,
+    );
     let mut child = match c.spawn() {
         Ok(c) => c,
         Err(e) => {

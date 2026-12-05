@@ -1086,7 +1086,11 @@ async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings)
     // Thresholds, roots and provider toggles all shape the board. Layout saves
     // (widths, focus) do not, and dropping the cache for them throws away a board
     // being built and makes phone lookups miss until the next build.
-    if board_settings_changed(old, new) {
+    // Privacy changes what may be shown at all, so the old board is never served;
+    // anything else keeps serving it until the rebuild replaces it.
+    if old.privacy != new.privacy {
+        clear_board_cache();
+    } else if board_settings_changed(old, new) {
         invalidate_board_cache();
     }
     if old.phone_approvals != new.phone_approvals {
@@ -2633,7 +2637,7 @@ async fn post_trash_session(Json(req): Json<TrashSessionReq>) -> impl IntoRespon
             if let (Some(p), Some(repo)) = (kind, repo) {
                 crate::checkpoint::forget(&repo, p, &id).await;
             }
-            invalidate_board_cache();
+            forget_board_session(&provider, &id);
             Json(serde_json::json!({ "ok": true, "moved": moved.len() })).into_response()
         }
         Err(e) => (
@@ -3023,18 +3027,115 @@ struct CachedBoard {
 struct BoardCache {
     last: [Option<(Instant, CachedBoard)>; 2],
     building: [bool; 2],
+    /// The cached board is known to be out of date: still served, never fresh.
+    stale: [bool; 2],
+    /// Bumped by every invalidation; a build that saw an older value is out of date.
     generation: u64,
+    /// Bumped when cached boards must not be served at all (privacy changes).
+    cleared: u64,
+    /// Sessions removed since the last up-to-date build, kept out of older builds.
+    forgotten: Vec<(String, String)>,
 }
 
 static BOARD_CACHE: std::sync::LazyLock<std::sync::Mutex<BoardCache>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(BoardCache::default()));
 
-/// Forget cached boards, e.g. after a setting that changes their content.
+/// A build was thrown away because the cached boards were cleared meanwhile.
+const BOARD_DISCARDED: &str = "board settings changed during build";
+
+/// Mark cached boards out of date, e.g. after a setting that changes their content.
+/// Readers keep getting the previous board until a rebuild replaces it.
 fn invalidate_board_cache() {
     if let Ok(mut cache) = BOARD_CACHE.lock() {
-        cache.last = [None, None];
+        cache.stale = [true, true];
         cache.generation = cache.generation.wrapping_add(1);
     }
+}
+
+/// Drop cached boards entirely, for changes that make serving the old one wrong
+/// (e.g. secret redaction): readers wait for the next build instead.
+fn clear_board_cache() {
+    if let Ok(mut cache) = BOARD_CACHE.lock() {
+        cache.last = [None, None];
+        cache.stale = [true, true];
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.cleared = cache.cleared.wrapping_add(1);
+    }
+}
+
+/// Remove one session from the cached boards right away (it was trashed), and keep
+/// it out of any build that started before, until a newer build replaces them.
+fn forget_board_session(provider: &str, id: &str) {
+    let forgotten = [(provider.to_owned(), id.to_owned())];
+    let bodies = match BOARD_CACHE.lock() {
+        Ok(mut cache) => {
+            cache.forgotten.extend(forgotten.iter().cloned());
+            cache.stale = [true, true];
+            cache.generation = cache.generation.wrapping_add(1);
+            cache
+                .last
+                .iter()
+                .map(|slot| slot.as_ref().map(|(_, board)| board.body.clone()))
+                .collect::<Vec<_>>()
+        }
+        Err(_) => return,
+    };
+    // Parse outside the lock, then swap in only if no rebuild replaced the body.
+    for (index, body) in bodies.into_iter().enumerate() {
+        let Some(body) = body else { continue };
+        let Some(patched) = board_without_sessions(&body, &forgotten) else {
+            continue;
+        };
+        if let Ok(mut cache) = BOARD_CACHE.lock()
+            && let Some((_, board)) = cache.last[index].as_mut()
+            && board.body == body
+        {
+            board.body = patched;
+        }
+    }
+}
+
+/// The serialized board without the given (provider, id) sessions, with its counts
+/// adjusted. None when nothing was removed or the body is not a board.
+fn board_without_sessions(body: &[u8], removed: &[(String, String)]) -> Option<Bytes> {
+    let mut board: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let (mut sessions, mut subagents) = (0u64, 0u64);
+    for group in ["running", "needs", "failed", "stopped", "done"] {
+        let Some(list) = board
+            .get_mut("groups")
+            .and_then(|groups| groups.get_mut(group))
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        let before = list.len() as u64;
+        list.retain(|session| {
+            let gone = removed.iter().any(|(provider, id)| {
+                session["provider"].as_str() == Some(provider.as_str())
+                    && session["id"].as_str() == Some(id.as_str())
+            });
+            if gone {
+                subagents += session["subagents"].as_array().map_or(0, |a| a.len() as u64);
+            }
+            !gone
+        });
+        let gone = before - list.len() as u64;
+        if gone > 0 {
+            sessions += gone;
+            if let Some(count) = board.pointer_mut(&format!("/counts/{group}")) {
+                *count = count.as_u64().unwrap_or(0).saturating_sub(gone).into();
+            }
+        }
+    }
+    if sessions == 0 {
+        return None;
+    }
+    for (field, by) in [("total_sessions", sessions), ("total_subagents", subagents)] {
+        if let Some(count) = board.get_mut(field) {
+            *count = count.as_u64().unwrap_or(0).saturating_sub(by).into();
+        }
+    }
+    serde_json::to_vec(&board).ok().map(Bytes::from)
 }
 
 /// Start building the default board in the background unless one is already building.
@@ -3083,21 +3184,47 @@ async fn rebuild_board_with<F>(index: usize, build: F) -> std::result::Result<By
 where
     F: FnOnce() -> std::result::Result<CachedBoard, String> + Send + 'static,
 {
-    let generation = BOARD_CACHE.lock().map_err(|e| e.to_string())?.generation;
-    let built = tokio::task::spawn_blocking(build)
+    let (generation, cleared) = {
+        let cache = BOARD_CACHE.lock().map_err(|e| e.to_string())?;
+        (cache.generation, cache.cleared)
+    };
+    let mut built = tokio::task::spawn_blocking(build)
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r);
     if let Ok(mut cache) = BOARD_CACHE.lock() {
         cache.building[index] = false;
-        if cache.generation != generation {
-            return Err("board settings changed during build".into());
+        if cache.cleared != cleared {
+            return Err(BOARD_DISCARDED.into());
         }
-        if let Ok(board) = &built {
+        if let Ok(board) = &mut built {
+            // Invalidated meanwhile: still at least as new as the cached board, so
+            // publish it, but without trashed sessions and marked for another rebuild.
+            let up_to_date = cache.generation == generation;
+            if !up_to_date
+                && let Some(body) = board_without_sessions(&board.body, &cache.forgotten)
+            {
+                board.body = body;
+            }
             cache.last[index] = Some((Instant::now(), board.clone()));
+            cache.stale[index] = !up_to_date;
+            let pending = (0..2).any(|i| {
+                cache.stale[i] && (cache.last[i].is_some() || cache.building[i])
+            });
+            if up_to_date && !pending {
+                cache.forgotten.clear();
+            }
         }
     }
     built.map(|board| board.body)
+}
+
+/// Whether the cached board can be served without starting a rebuild.
+fn board_is_fresh(cache: &BoardCache, index: usize) -> bool {
+    !cache.stale[index]
+        && cache.last[index]
+            .as_ref()
+            .is_some_and(|(built, _)| built.elapsed() < BOARD_FRESH)
 }
 
 /// Return the existing snapshot immediately, starting at most one background
@@ -3110,10 +3237,7 @@ fn cached_board_with(
     let (cached, start_rebuild) = {
         let mut cache = cache.lock().ok()?;
         let cached = cache.last[index].clone();
-        let fresh = cached
-            .as_ref()
-            .is_some_and(|(built, _)| built.elapsed() < BOARD_FRESH);
-        let start = !fresh && !cache.building[index];
+        let start = !board_is_fresh(&cache, index) && !cache.building[index];
         if start {
             cache.building[index] = true;
         }
@@ -3186,63 +3310,59 @@ async fn get_board(
     if phone.is_some() {
         return phone_board_response(cached_board_for(index).map(|board| board.body));
     }
-    let (cached, start_rebuild) = match BOARD_CACHE.lock() {
-        Ok(mut cache) => {
-            let cached = cache.last[index].clone();
-            let fresh = cached
-                .as_ref()
-                .is_some_and(|(built, _)| built.elapsed() < BOARD_FRESH);
-            let start = !fresh && !cache.building[index];
-            if start {
-                cache.building[index] = true;
-            }
-            (cached, start)
-        }
-        Err(_) => (None, true),
-    };
-
-    if let Some((_, board)) = cached {
-        if start_rebuild {
-            tokio::spawn(async move {
-                if let Err(e) = rebuild_board(index).await {
-                    tracing::warn!(error = %e, "background board rebuild failed");
-                }
-            });
-        }
-        return board_json(board.body);
-    }
-
-    if start_rebuild {
-        // Detached: if this client disconnects, axum drops this handler, but the
-        // build must still finish and clear `building`, or every later request
-        // would wait on a build that never completes.
-        let built = tokio::spawn(rebuild_board(index))
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-        return match built {
-            Ok(body) => board_json(body),
-            Err(e) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e })),
-            )
-                .into_response(),
-        };
-    }
-
-    // Another request is building the very first board: wait for it.
     let deadline = Instant::now() + BOARD_FIRST_BUILD_WAIT;
-    while Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if let Ok(cache) = BOARD_CACHE.lock() {
-            if let Some((_, board)) = &cache.last[index] {
-                return board_json(board.body.clone());
+    loop {
+        let (cached, start_rebuild) = match BOARD_CACHE.lock() {
+            Ok(mut cache) => {
+                let cached = cache.last[index].clone();
+                let start = !board_is_fresh(&cache, index) && !cache.building[index];
+                if start {
+                    cache.building[index] = true;
+                }
+                (cached, start)
             }
-            if !cache.building[index] {
-                break;
+            Err(_) => (None, true),
+        };
+
+        if let Some((_, board)) = cached {
+            if start_rebuild {
+                tokio::spawn(async move {
+                    if let Err(e) = rebuild_board(index).await {
+                        tracing::warn!(error = %e, "background board rebuild failed");
+                    }
+                });
+            }
+            return board_json(board.body);
+        }
+
+        if start_rebuild {
+            // Detached: if this client disconnects, axum drops this handler, but the
+            // build must still finish and clear `building`, or every later request
+            // would wait on a build that never completes.
+            let built = tokio::spawn(rebuild_board(index))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            match built {
+                Ok(body) => return board_json(body),
+                // The cache was cleared mid-build: build again rather than fail.
+                Err(e) if e == BOARD_DISCARDED && Instant::now() < deadline => continue,
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": e })),
+                    )
+                        .into_response()
+                }
             }
         }
+
+        // Another request is building the first board: wait for it, and start the
+        // next build ourselves if that one ends without a board.
+        if Instant::now() >= deadline {
+            return board_not_ready();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    board_not_ready()
 }
 
 /// Redacted event list (newest 400) of one subagent transcript.
@@ -4465,10 +4585,98 @@ mod tests {
         }
     }
 
+    /// Regression (QA H2): an invalidated board is still served while the rebuild
+    /// runs, instead of readers getting 503 until a full build finishes.
+    #[test]
+    fn an_invalidated_board_is_served_while_one_rebuild_runs() {
+        let cache = std::sync::Mutex::new(BoardCache::default());
+        let old = Bytes::from_static(b"{\"old\":true}");
+        {
+            let mut cache = cache.lock().unwrap();
+            cache.last[0] = Some((
+                Instant::now(),
+                CachedBoard {
+                    body: old.clone(),
+                    ..CachedBoard::default()
+                },
+            ));
+            cache.stale[0] = true; // what invalidate_board_cache does
+        }
+        let mut started = 0;
+        let served = cached_board_with(&cache, 0, || started += 1);
+        assert_eq!(served.map(|board| board.body), Some(old.clone()));
+        assert_eq!(started, 1, "a young but stale board still starts a rebuild");
+        let again = cached_board_with(&cache, 0, || panic!("duplicate rebuild"));
+        assert_eq!(again.map(|board| board.body), Some(old));
+    }
+
+    #[test]
+    fn a_trashed_session_leaves_the_serialized_board_with_its_counts() {
+        let board = serde_json::json!({
+            "counts": { "running": 1, "needs": 0, "failed": 0, "stopped": 0, "done": 2 },
+            "total_sessions": 3,
+            "total_subagents": 2,
+            "groups": {
+                "running": [{ "provider": "claude", "id": "keep", "subagents": [] }],
+                "needs": [], "failed": [], "stopped": [],
+                "done": [
+                    { "provider": "claude", "id": "gone", "subagents": [{}, {}] },
+                    { "provider": "codex", "id": "gone", "subagents": [] }
+                ]
+            }
+        });
+        let body = serde_json::to_vec(&board).unwrap();
+        let removed = [("claude".to_owned(), "gone".to_owned())];
+        let patched: serde_json::Value =
+            serde_json::from_slice(&board_without_sessions(&body, &removed).unwrap()).unwrap();
+        assert_eq!(patched["groups"]["done"].as_array().unwrap().len(), 1);
+        assert_eq!(patched["groups"]["done"][0]["provider"], "codex");
+        assert_eq!(patched["counts"]["done"], 1);
+        assert_eq!(patched["total_sessions"], 2);
+        assert_eq!(patched["total_subagents"], 0);
+        let other = [("claude".to_owned(), "missing".to_owned())];
+        assert!(board_without_sessions(&body, &other).is_none());
+    }
+
+    /// A build that started before a session was trashed must not bring it back.
     #[tokio::test]
-    async fn an_invalidated_build_cannot_return_or_publish_its_old_board() {
+    async fn a_build_older_than_a_trash_publishes_without_that_session() {
+        const ID: &str = "trashed-during-build-fixture";
+        let body = serde_json::to_vec(&serde_json::json!({
+            "counts": { "running": 0, "needs": 0, "failed": 0, "stopped": 0, "done": 1 },
+            "total_sessions": 1,
+            "total_subagents": 0,
+            "groups": { "running": [], "needs": [], "failed": [], "stopped": [],
+                "done": [{ "provider": "claude", "id": ID, "subagents": [] }] }
+        }))
+        .unwrap();
+        // Other tests share BOARD_CACHE and may clear it mid-build; only that retries.
+        for _ in 0..20 {
+            let body = body.clone();
+            let result = rebuild_board_with(1, move || {
+                forget_board_session("claude", ID);
+                Ok(CachedBoard {
+                    body: Bytes::from(body),
+                    ..CachedBoard::default()
+                })
+            })
+            .await;
+            match result {
+                Err(e) if e == BOARD_DISCARDED => continue,
+                result => {
+                    let result = result.expect("a soft invalidation keeps the build");
+                    assert!(!String::from_utf8_lossy(&result).contains(ID));
+                    return;
+                }
+            }
+        }
+        panic!("the build was discarded every time");
+    }
+
+    #[tokio::test]
+    async fn a_cleared_build_cannot_return_or_publish_its_old_board() {
         let result = rebuild_board_with(0, || {
-            invalidate_board_cache();
+            clear_board_cache();
             Ok(CachedBoard {
                 body: Bytes::from_static(b"before the settings change"),
                 ..CachedBoard::default()

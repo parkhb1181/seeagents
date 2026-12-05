@@ -329,8 +329,8 @@ fn answers_as_shown(
     let mut result = BTreeMap::new();
     for (original, shown) in raw.iter().zip(display) {
         let answer = answers.get(&shown.question)?;
-        let parts: Vec<_> = if shown.multi_select {
-            answer.split(", ").collect()
+        let parts = if shown.multi_select {
+            split_choices(answer, shown)?
         } else {
             vec![answer.as_str()]
         };
@@ -348,6 +348,28 @@ fn answers_as_shown(
         result.insert(original.question.clone(), picked?.join(", "));
     }
     Some(result)
+}
+
+/// Split a multi-select answer (labels joined with ", ") back into its labels. A label
+/// may itself contain ", ", so the answer is matched against the labels rather than
+/// split on the separator; with `other`, unmatched text is taken as the typed answer.
+fn split_choices<'a>(answer: &'a str, shown: &Question) -> Option<Vec<&'a str>> {
+    for option in &shown.options {
+        let Some(rest) = answer.strip_prefix(option.label.as_str()) else {
+            continue;
+        };
+        let label = &answer[..option.label.len()];
+        if rest.is_empty() {
+            return Some(vec![label]);
+        }
+        if let Some(rest) = rest.strip_prefix(", ")
+            && let Some(mut tail) = split_choices(rest, shown)
+        {
+            tail.insert(0, label);
+            return Some(tail);
+        }
+    }
+    shown.other.then(|| vec![answer])
 }
 
 fn project_of(cwd: Option<&str>) -> Option<String> {
@@ -1335,6 +1357,36 @@ mod tests {
             for q in &raw {
                 assert_eq!(answers[&q.question], q.options[1].label);
             }
+        }
+    }
+
+    #[test]
+    fn multi_select_labels_may_contain_the_separator() {
+        let raw = vec![Question {
+            question: "Which?".into(),
+            header: String::new(),
+            multi_select: true,
+            other: false,
+            options: ["Red, green", "Red", "Blue"]
+                .iter()
+                .map(|l| QuestionOption {
+                    label: (*l).into(),
+                    description: String::new(),
+                })
+                .collect(),
+        }];
+        let ask = |answer: &str| {
+            original_answers(
+                &raw,
+                &[("Which?".to_owned(), answer.to_owned())].into_iter().collect(),
+            )
+            .map(|a| a["Which?"].clone())
+        };
+        for answer in ["Red, green", "Red, green, Blue", "Red, Blue", "Red"] {
+            assert_eq!(ask(answer).as_deref(), Some(answer));
+        }
+        for wrong in ["Red, ", "Green", "", "Red, green, Purple"] {
+            assert_eq!(ask(wrong), None, "{wrong}");
         }
     }
 

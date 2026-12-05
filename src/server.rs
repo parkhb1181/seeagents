@@ -706,6 +706,17 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
                     _ => {}
                 }
             }
+            // The approval hook names this executable: point it at the current one
+            // after an update or a move (nothing is written when it already does).
+            if settings::current().phone_approvals {
+                match tokio::task::spawn_blocking(|| setup::sync_approval_hook(true)).await {
+                    Ok(Ok(true)) => tracing::info!("phone approval hook updated"),
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "could not update the phone approval hook")
+                    }
+                    _ => {}
+                }
+            }
             let discovered = discover_enabled(&st, true).await;
             let (added, updated) = merge_discovered(&st, discovered).await;
             tracing::info!(added, updated, "startup login discovery");

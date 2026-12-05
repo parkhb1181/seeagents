@@ -124,8 +124,37 @@ pub struct DelegateResult {
     pub elapsed_seconds: u64,
 }
 
-/// Which agent is calling, from the environment its CLI sets for tools it runs.
+/// The MCP client this process serves, from its `initialize` request.
+static MCP_CLIENT: std::sync::OnceLock<Option<Target>> = std::sync::OnceLock::new();
+
+/// Record the name an MCP client gave in `initialize` (`clientInfo.name`). Unlike the
+/// environment, which an agent may filter before starting an MCP server, it is always sent.
+pub fn set_mcp_client(name: &str) {
+    let _ = MCP_CLIENT.set(client_target(name));
+}
+
+fn client_target(name: &str) -> Option<Target> {
+    let name = name.to_ascii_lowercase();
+    if name.contains("claude") {
+        Some(Target::Claude)
+    } else if name.contains("codex") {
+        Some(Target::Codex)
+    } else if ["antigravity", "gemini", "agy"]
+        .iter()
+        .any(|n| name.contains(n))
+    {
+        Some(Target::Agy)
+    } else {
+        None
+    }
+}
+
+/// Which agent is calling: the MCP client that named itself, else the environment
+/// its CLI sets for tools it runs.
 pub fn caller() -> Option<Target> {
+    if let Some(&Some(client)) = MCP_CLIENT.get() {
+        return Some(client);
+    }
     if std::env::var_os("CLAUDECODE").is_some()
         || std::env::var_os("CLAUDE_CODE_ENTRYPOINT").is_some()
     {
@@ -141,10 +170,59 @@ pub fn caller() -> Option<Target> {
 }
 
 fn depth() -> u32 {
-    std::env::var(DEPTH_ENV)
+    let level = std::env::var(DEPTH_ENV)
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0)
+        .unwrap_or(0);
+    if level == 0 && delegated_by_ancestor() {
+        return 1;
+    }
+    level
+}
+
+/// The depth variable can be lost on the way down (Codex starts MCP servers with a
+/// minimal environment), so also look for a delegating SeeAgents process among this
+/// process's ancestors: `seeagents delegate` and `seeagents --mcp` are the only
+/// SeeAgents commands that start an agent.
+fn delegated_by_ancestor() -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    let mut ancestors = Vec::new();
+    let mut next = system
+        .process(Pid::from_u32(std::process::id()))
+        .and_then(|p| p.parent());
+    while let Some(pid) = next
+        && ancestors.len() < 64
+        && !ancestors.contains(&pid)
+    {
+        ancestors.push(pid);
+        next = system.process(pid).and_then(|p| p.parent());
+    }
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&ancestors),
+        false,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    ancestors.iter().filter_map(|pid| system.process(*pid)).any(|p| {
+        let cmd: Vec<_> = p.cmd().iter().map(|a| a.to_string_lossy()).collect();
+        is_delegating_command(&p.name().to_string_lossy(), &cmd)
+    })
+}
+
+fn is_delegating_command(name: &str, cmd: &[impl AsRef<str>]) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.strip_suffix(".exe")
+        .unwrap_or(&name)
+        .starts_with("seeagents")
+        && cmd
+            .iter()
+            .skip(1)
+            .any(|a| matches!(a.as_ref(), "delegate" | "--mcp"))
 }
 
 fn binary(target: Target, settings: &Settings) -> Option<PathBuf> {
@@ -374,6 +452,15 @@ fn remembered(cwd: &Path, target: Target) -> Option<String> {
 }
 
 fn remember(path: &Path, cwd: &Path, target: Target, id: &str) -> io::Result<()> {
+    update_memory(path, cwd, target, Some(id))
+}
+
+/// Drop the remembered session, so the next run does not resume into the same failure.
+fn forget(path: &Path, cwd: &Path, target: Target) -> io::Result<()> {
+    update_memory(path, cwd, target, None)
+}
+
+fn update_memory(path: &Path, cwd: &Path, target: Target, id: Option<&str>) -> io::Result<()> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     crate::store::create_private_dir(dir)?;
     // Lock a stable sibling because the JSON file's inode changes on replacement.
@@ -398,7 +485,17 @@ fn remember(path: &Path, cwd: &Path, target: Target, id: &str) -> io::Result<()>
     };
     let now = chrono::Utc::now().timestamp();
     all.retain(|_, (_, at)| now.saturating_sub(*at) < 7 * 24 * 3600);
-    all.insert(memory_key(cwd, target), (id.to_owned(), now));
+    let key = memory_key(cwd, target);
+    match id {
+        Some(id) => {
+            all.insert(key, (id.to_owned(), now));
+        }
+        None => {
+            if all.remove(&key).is_none() {
+                return Ok(());
+            }
+        }
+    }
     crate::store::write_private(path, &serde_json::to_vec_pretty(&all)?)
 }
 
@@ -428,6 +525,8 @@ fn u64_at(v: &Value, path: &str) -> Option<u64> {
 #[derive(Debug, Default)]
 struct Reply {
     turn_completed: bool,
+    /// The run's last event arrived: nothing after it changes the reply.
+    finished: bool,
     text: String,
     id: Option<String>,
     usage: Usage,
@@ -445,13 +544,17 @@ impl Reply {
                 }
                 Some("turn.completed") => {
                     self.turn_completed = true;
+                    self.finished = true;
                     self.usage = Usage {
                         input_tokens: u64_at(v, "/usage/input_tokens"),
                         cached_input_tokens: u64_at(v, "/usage/cached_input_tokens"),
                         output_tokens: u64_at(v, "/usage/output_tokens"),
                     };
                 }
-                Some("turn.failed") => self.error = Some("the delegated turn failed".into()),
+                Some("turn.failed") => {
+                    self.finished = true;
+                    self.error = Some("the delegated turn failed".into());
+                }
                 _ => {}
             }
             return;
@@ -469,6 +572,7 @@ impl Reply {
             Target::Agy if v["event"] == "result" => (&v["result"], "response", "conversation_id"),
             _ => return,
         };
+        self.finished = true;
         if result["is_error"] == true || (target == Target::Agy && result["status"] != "SUCCESS") {
             let detail = result["error"]
                 .as_str()
@@ -500,10 +604,14 @@ const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Drain each event, including oversized tool output. A later final answer can
 /// still complete the run after that output. Never return a stale partial reply.
+/// Returns at the run's last event rather than at end of output: a background
+/// process the sub-agent started can hold the pipe open long after it answered.
+/// `on_id` hears the session id as soon as the stream names it.
 async fn read_reply(
     stdout: impl AsyncRead + Unpin,
     target: Target,
     limit: usize,
+    mut on_id: impl FnMut(&str),
 ) -> io::Result<Reply> {
     let mut reader = BufReader::new(stdout);
     let mut reply = Reply::default();
@@ -523,12 +631,18 @@ async fn read_reply(
             if oversized {
                 reply.error = Some(format!("a sub-agent response event exceeded {limit} bytes"));
             } else if let Ok(value) = serde_json::from_slice(&line) {
+                let known = reply.id.clone();
                 reply.event(target, &value);
+                if let Some(id) = &reply.id
+                    && reply.id != known
+                {
+                    on_id(id);
+                }
             }
             line.clear();
             oversized = false;
         }
-        if eof {
+        if eof || reply.finished {
             return Ok(reply);
         }
     }
@@ -690,37 +804,99 @@ fn use_claude_subscription(cmd: &mut tokio::process::Command) {
     }
 }
 
+/// The sub-agent's whole process tree, ended when this is dropped: when the run is
+/// over, and also when the call is cancelled (a dropped MCP request), where
+/// `kill_on_drop` alone reaches only the leader. On Windows a kill-on-close Job
+/// Object, which the system also closes when this process dies.
+struct ProcessTree {
+    #[cfg(unix)]
+    group: u32,
+    #[cfg(windows)]
+    _job: std::os::windows::io::OwnedHandle,
+}
+
+impl ProcessTree {
+    /// Windows: the child must have been started suspended; this resumes it in the job.
+    fn adopt(child: &tokio::process::Child, pid: u32) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let _ = child;
+            Ok(Self { group: pid })
+        }
+        #[cfg(windows)]
+        {
+            let _ = pid;
+            Ok(Self {
+                _job: crate::terminal::resume_in_job(child)?,
+            })
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        crate::sessions::owned::registry::signal(self.group, true, "KILL");
+    }
+}
+
+/// How long the leader may take to exit after its last event.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+
 async fn execute(
     mut cmd: tokio::process::Command,
     target: Target,
     input: String,
     timeout: Duration,
+    on_id: impl FnMut(&str),
 ) -> Result<Reply, String> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     crate::sessions::prepare_process_tree(&mut cmd);
+    // Suspended until it is in the job, so no descendant can start outside it.
+    #[cfg(windows)]
+    cmd.creation_flags(
+        windows_sys::Win32::System::Threading::CREATE_SUSPENDED | platform::NO_WINDOW,
+    );
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not start `{}`: {e}", target.bin()))?;
     let pid = child.id().ok_or("the sub-agent exited before startup")?;
+    let tree = ProcessTree::adopt(&child, pid)
+        .map_err(|e| format!("could not start `{}`: {e}", target.bin()))?;
     let mut stdin = child.stdin.take().ok_or("missing sub-agent stdin")?;
     let stdout = child.stdout.take().ok_or("missing sub-agent stdout")?;
-    let stderr = child.stderr.take().ok_or("missing sub-agent stderr")?;
+    let stderr = tokio::spawn(stderr_tail(
+        child.stderr.take().ok_or("missing sub-agent stderr")?,
+    ));
+    let mut answered = None;
     let wait = async {
-        let (sent, reply, stderr) = tokio::join!(
+        let (sent, reply) = tokio::join!(
             async move { stdin.write_all(input.as_bytes()).await },
-            read_reply(stdout, target, MAX_EVENT_BYTES),
-            stderr_tail(stderr),
+            read_reply(stdout, target, MAX_EVENT_BYTES, on_id),
         );
-        // Keep the leader unreaped while a descendant still holds an output pipe.
-        (sent, reply, stderr, child.wait().await)
+        let finished = reply.as_ref().is_ok_and(|r| r.finished);
+        answered = Some((sent, reply));
+        if finished {
+            // The answer is in; a descendant may still keep the leader or a pipe busy.
+            tokio::time::timeout(EXIT_GRACE, child.wait()).await.ok()
+        } else {
+            Some(child.wait().await)
+        }
     };
-    let (sent, reply, stderr, status) = match tokio::time::timeout(timeout, wait).await {
-        Ok(result) => result,
+    let status = tokio::time::timeout(timeout, wait).await;
+    let finished = answered
+        .as_ref()
+        .is_some_and(|(_, reply)| reply.as_ref().is_ok_and(|r| r.finished));
+    // Whatever is still running belongs to this run only.
+    drop(tree);
+    let status = match status {
+        Ok(status) => status,
+        // A finished answer is kept even when the leader did not exit in time.
+        Err(_) if finished => None,
         Err(_) => {
-            crate::sessions::kill_process_tree(pid).await;
             let _ = child.kill().await;
             return Err(format!(
                 "{} did not finish within {}s",
@@ -729,18 +905,27 @@ async fn execute(
             ));
         }
     };
-    let status = status.map_err(|e| e.to_string())?;
-    let stderr = stderr.map_err(|e| e.to_string())?;
+    if status.is_none() {
+        let _ = child.kill().await;
+    }
+    // The tree is gone, so the pipe closes; only a stray handle could hold it longer.
+    let stderr = match tokio::time::timeout(Duration::from_secs(2), stderr).await {
+        Ok(Ok(tail)) => tail.map_err(|e| e.to_string())?,
+        _ => String::new(),
+    };
+    let (sent, reply) = answered.ok_or("the sub-agent produced no output")?;
     let reply = reply.map_err(|e| e.to_string())?;
+    let status = status.transpose().map_err(|e| e.to_string())?;
+    let exit = status.map_or_else(|| "still running".to_owned(), |s| s.to_string());
     if std::env::var_os("SEEAGENTS_DELEGATE_DEBUG").is_some() {
         eprintln!(
-            "[delegate] status={status} stderr tail: {}",
+            "[delegate] status={exit} stderr tail: {}",
             crate::board::redact::summary(&stderr, 500)
         );
     }
-    if !status.success() {
+    if status.is_some_and(|s| !s.success()) {
         return Err(format!(
-            "{} exited ({status}): {}",
+            "{} exited ({exit}): {}",
             target.name(),
             reply
                 .error
@@ -756,7 +941,7 @@ async fn execute(
     }
     if reply.text.trim().is_empty() {
         return Err(format!(
-            "{} exited ({status}) without an answer: {}",
+            "{} exited ({exit}) without an answer: {}",
             target.name(),
             crate::board::redact::summary(&stderr, 500)
         ));
@@ -827,10 +1012,34 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
         req.write,
         brief(&req.task, req.write, req.max_chars),
     );
+    // Remember the session as soon as it has an id, not only after success: a caller
+    // whose tool timed out and killed this run can then resume it instead of paying
+    // for the whole context again. Claude only names its session at the end, so a new
+    // one gets its id up front.
+    let memory = memory_path();
+    if target == Target::Claude && resume.is_none() {
+        let id = uuid::Uuid::new_v4().to_string();
+        cmd.arg(format!("--session-id={id}"));
+        let _ = remember(&memory, &cwd, target, &id);
+    }
     let started = Instant::now();
+    let outcome = execute(cmd, target, input, req.timeout, |id| {
+        let _ = remember(&memory, &cwd, target, id);
+    })
+    .await;
     let Reply {
         text, id, usage, ..
-    } = execute(cmd, target, input, req.timeout).await?;
+    } = match outcome {
+        Ok(reply) => reply,
+        Err(error) => {
+            // A run that failed (rather than ran out of time) leaves nothing worth
+            // resuming; a resume that keeps failing would otherwise fail for 12 hours.
+            if started.elapsed() < req.timeout {
+                let _ = forget(&memory, &cwd, target);
+            }
+            return Err(error);
+        }
+    };
     let session_id = if target == Target::Codex {
         id.or_else(|| resume.clone())
     } else {
@@ -908,7 +1117,7 @@ mod tests {
 {"type":"item.completed","item":{"type":"agent_message","text":"hi"}}
 {"type":"turn.completed","usage":{"input_tokens":1200,"cached_input_tokens":800,"output_tokens":90}}"#;
         let partial = out.rsplit_once('\n').unwrap().0;
-        let incomplete = read_reply(partial.as_bytes(), Target::Codex, MAX_EVENT_BYTES)
+        let incomplete = read_reply(partial.as_bytes(), Target::Codex, MAX_EVENT_BYTES, |_| {})
             .await
             .unwrap();
         assert!(!incomplete.turn_completed);
@@ -918,7 +1127,8 @@ mod tests {
             usage,
             error,
             turn_completed,
-        } = read_reply(out.as_bytes(), Target::Codex, MAX_EVENT_BYTES)
+            ..
+        } = read_reply(out.as_bytes(), Target::Codex, MAX_EVENT_BYTES, |_| {})
             .await
             .unwrap();
         assert!(turn_completed && error.is_none());
@@ -939,14 +1149,14 @@ mod tests {
         let out = r#"{"type":"result","is_error":false,"result":"Done.","session_id":"s-9","usage":{"input_tokens":10,"cache_read_input_tokens":500,"output_tokens":20}}"#;
         let Reply {
             text, id, usage, ..
-        } = read_reply(out.as_bytes(), Target::Claude, MAX_EVENT_BYTES)
+        } = read_reply(out.as_bytes(), Target::Claude, MAX_EVENT_BYTES, |_| {})
             .await
             .unwrap();
         assert_eq!((text.as_str(), id.as_deref()), ("Done.", Some("s-9")));
         assert_eq!(usage.cached_input_tokens, Some(500));
         let err = r#"{"type":"result","is_error":true,"result":"Not logged in"}"#;
         assert!(
-            read_reply(err.as_bytes(), Target::Claude, MAX_EVENT_BYTES)
+            read_reply(err.as_bytes(), Target::Claude, MAX_EVENT_BYTES, |_| {})
                 .await
                 .unwrap()
                 .error
@@ -1045,7 +1255,7 @@ mod tests {
             r#"{"event":"result","result":{"response":"ok","status":"SUCCESS"}}"#,
             "\n"
         );
-        let reply = read_reply(stream.as_bytes(), Target::Agy, MAX_EVENT_BYTES)
+        let reply = read_reply(stream.as_bytes(), Target::Agy, MAX_EVENT_BYTES, |_| {})
             .await
             .unwrap();
         assert_eq!(
@@ -1058,7 +1268,7 @@ mod tests {
     async fn bounded_output_keeps_result_after_long_tool_log_and_stderr_tail() {
         let result = r#"{"event":"result","result":{"response":"ok","status":"SUCCESS","conversation_id":"s"}}"#;
         let stream = format!("{}\n{result}\n", "x".repeat(50_000));
-        let reply = read_reply(stream.as_bytes(), Target::Agy, 100)
+        let reply = read_reply(stream.as_bytes(), Target::Agy, 100, |_| {})
             .await
             .unwrap();
         assert!(reply.error.is_none());
@@ -1068,7 +1278,7 @@ mod tests {
         let tail = stderr_tail(log.as_bytes()).await.unwrap();
         assert_eq!(tail.len(), 8192);
         assert!(tail.ends_with("done"));
-        let large = read_reply(result.as_bytes(), Target::Agy, 40)
+        let large = read_reply(result.as_bytes(), Target::Agy, 40, |_| {})
             .await
             .unwrap();
         assert!(large.error.is_some());
@@ -1085,7 +1295,8 @@ mod tests {
                 partial,
                 Target::Codex,
                 String::new(),
-                Duration::from_secs(5)
+                Duration::from_secs(5),
+                |_| {}
             )
             .await
             .unwrap_err(),
@@ -1102,11 +1313,95 @@ mod tests {
                 &exit.to_string(),
             ]);
             assert!(
-                execute(cmd, Target::Agy, String::new(), Duration::from_secs(5))
+                execute(cmd, Target::Agy, String::new(), Duration::from_secs(5), |_| {})
                     .await
                     .is_err()
             );
         }
+    }
+
+    /// A finished answer comes back although a background process the sub-agent
+    /// started still holds its output pipes, and that process is ended with the run.
+    #[tokio::test]
+    async fn an_answer_is_not_held_up_by_a_background_descendant() {
+        let _slot = crate::sessions::owned::test_gate::slot().await;
+        let result = r#"{"type":"result","is_error":false,"result":"done","session_id":"s-1"}"#;
+        #[cfg(unix)]
+        let cmd = {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", &format!("sleep 60 & echo '{result}'")]);
+            cmd
+        };
+        #[cfg(windows)]
+        let cmd = {
+            let mut cmd = tokio::process::Command::new("cmd.exe");
+            cmd.raw_arg(format!("/d /c start /b ping -n 60 127.0.0.1 & echo {result}"));
+            cmd
+        };
+        let started = Instant::now();
+        let mut ids = Vec::new();
+        let reply = execute(cmd, Target::Claude, String::new(), Duration::from_secs(40), |id| {
+            ids.push(id.to_owned())
+        })
+        .await
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(reply.text, "done");
+        assert_eq!(ids, ["s-1"]);
+    }
+
+    #[tokio::test]
+    async fn the_session_id_is_heard_before_the_stream_ends() {
+        let (mut write, read) = tokio::io::duplex(4096);
+        write
+            .write_all(b"{\"type\":\"thread.started\",\"thread_id\":\"t-1\"}\n")
+            .await
+            .unwrap();
+        let (heard, mut ids) = tokio::sync::mpsc::unbounded_channel();
+        let reading = tokio::spawn(read_reply(read, Target::Codex, MAX_EVENT_BYTES, move |id| {
+            heard.send(id.to_owned()).unwrap()
+        }));
+        assert_eq!(ids.recv().await.as_deref(), Some("t-1"));
+        // The last event ends the read although the writer keeps the stream open.
+        write
+            .write_all(b"{\"type\":\"turn.completed\",\"usage\":{}}\n")
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), reading)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(reply.finished && reply.turn_completed);
+        drop(write);
+    }
+
+    #[test]
+    fn a_failed_session_is_forgotten() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join("sessions.json");
+        remember(&path, &dir, Target::Codex, "s-1").unwrap();
+        remember(&path, &dir, Target::Claude, "s-2").unwrap();
+        forget(&path, &dir, Target::Codex).unwrap();
+        let memory = load_memory(&path).unwrap();
+        assert!(!memory.contains_key(&memory_key(&dir, Target::Codex)));
+        assert_eq!(memory[&memory_key(&dir, Target::Claude)].0, "s-2");
+        forget(&path, &dir, Target::Codex).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn callers_and_delegating_ancestors_are_recognized() {
+        assert_eq!(client_target("claude-code"), Some(Target::Claude));
+        assert_eq!(client_target("codex-mcp-client"), Some(Target::Codex));
+        assert_eq!(client_target("Antigravity"), Some(Target::Agy));
+        assert_eq!(client_target("cursor"), None);
+        assert!(is_delegating_command("seeagents.exe", &["seeagents", "--mcp"]));
+        assert!(is_delegating_command("seeagents", &["/x/seeagents", "delegate", "task"]));
+        assert!(!is_delegating_command("SeeAgents", &["SeeAgents", "--background"]));
+        assert!(!is_delegating_command("codex", &["codex", "delegate"]));
+        // This test process is not running under a delegation.
+        assert!(!delegated_by_ancestor());
     }
 
     #[test]

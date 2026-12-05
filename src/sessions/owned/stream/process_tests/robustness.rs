@@ -418,3 +418,26 @@ IFS= read -r finish
     })
     .await;
 }
+
+#[tokio::test]
+async fn an_agy_that_ends_before_naming_its_conversation_fails_the_start() {
+    let fake = FakeClaude::new(
+        r#"
+IFS= read -r first
+echo 'unknown flag --mode' >&2
+exit 2
+"#,
+    );
+    let _slot = crate::sessions::owned::test_gate::slot().await;
+    let err = start(
+        Cli::Agy,
+        &fake.dir.join("claude"),
+        &fake.dir,
+        "hi",
+        vec![],
+        perm::Picks::new(),
+    )
+    .await
+    .expect_err("the start must report the early exit");
+    assert!(err.contains("unknown flag --mode"), "{err}");
+}

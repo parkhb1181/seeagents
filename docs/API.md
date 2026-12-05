@@ -125,7 +125,7 @@ The full `Settings` object with defaults filled in. Defaults:
   "language": "system", "theme": "system", "launchAtLogin": false,
   "defaultView": "split", "trayIcon": "faceAndPercent", "clock": "24h",
   "providers": { "codex": true, "claude": true, "antigravity": true },
-  "credentialVault": true, "autoDelegate": true, "phoneApprovals": false,
+  "credentialVault": true, "autoDelegate": false, "phoneApprovals": false,
   "phoneNotify": { "needs": true, "approvals": true, "failed": true, "done": false, "whenActive": false },
   "externalNotify": { "kind": "off", "url": "" },
   "sessions": {
@@ -137,7 +137,7 @@ The full `Settings` object with defaults filled in. Defaults:
   "layout": { "view": "split", "panes": [], "focus": 0, "sidebarOpen": true },
   "notifications": {
     "needsInput": true, "failed": true, "done": false, "limitLow": true, "limitLowLevels": [20, 10], "bankedExpiry": true,
-    "resetCountdown": true, "quotaEvaporation": true,
+    "resetCountdown": false, "quotaEvaporation": false,
     "quietHours": { "enabled": false, "start": "22:00", "end": "08:00" }
   },
   "refresh": { "quota": "adaptive" },

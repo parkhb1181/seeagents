@@ -510,7 +510,7 @@
     "diagnosticsDesc": "앱 버전, 표시 설정, 마지막 설정 저장의 실패 여부를 포함합니다.",
     "export": "내보내기",
     "delegate": "다른 모델에 자동 위임",
-    "delegateDesc": "Claude Code와 Codex가 검토·독립 작업을 서로에게 알아서 맡김 (짧은 답만 돌려받고, 한도가 많이 남은 쪽으로)",
+    "delegateDesc": "Claude Code와 Codex가 검토·독립 작업을 서로에게 알아서 맡김 (짧은 답만 돌려받고, 한도가 많이 남은 쪽으로). 켜면 ~/.claude 와 ~/.codex 에 스킬 파일을 넣고, 끄면 지웁니다.",
     "nReset": "한도 초기화 알림",
     "nResetDesc": "5시간·주간 한도가 5% 이하로 남으면 초기화 15분·5분·1분 이내와 초기화 직후에 알립니다.",
     "nEvaporate": "남은 한도 초기화 알림",

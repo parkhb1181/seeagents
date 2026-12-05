@@ -510,7 +510,7 @@
     "diagnosticsDesc": "包括应用版本、显示设置以及上次保存设置是否失败。",
     "export": "导出",
     "delegate": "自动跨模型委派",
-    "delegateDesc": "Claude Code 和 Codex 会自动把审查和独立任务交给对方（只返回简短答复，选择剩余额度更多的一方）",
+    "delegateDesc": "Claude Code 和 Codex 会自动把审查和独立任务交给对方（只返回简短答复，选择剩余额度更多的一方）。开启时会在 ~/.claude 和 ~/.codex 写入技能文件，关闭时删除。",
     "nReset": "额度恢复倒计时",
     "nResetDesc": "当 5 小时或每周额度剩余不超过 5% 时，在距重置 15 分钟、5 分钟和 1 分钟以内及重置后提醒。",
     "nEvaporate": "剩余额度重置提醒",

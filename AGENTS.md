@@ -140,7 +140,7 @@ seeagents_api() {
 
 ## Cross-model delegation (`seeagents delegate`)
 
-With `autoDelegate` on (the default), SeeAgents installs the delegation skill for existing `~/.claude` and `~/.codex` directories. From a SeeAgents checkout, for example, run this read-only review.
+With `autoDelegate` on (off by default; Settings → *Automatic cross-model delegation*), SeeAgents installs the delegation skill for existing `~/.claude` and `~/.codex` directories. From a SeeAgents checkout, for example, run this read-only review.
 
 ```bash
 seeagents delegate --cd "$PWD" "Review src/security.rs for bugs. List real problems only."

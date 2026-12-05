@@ -1,7 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { RewindAction, RewindPreview } from './RewindDialog';
+import { hasUndo, RewindAction, RewindPreview } from './RewindDialog';
 import { matchingCheckpoint, promptHash, type Checkpoint } from '../lib/checkpoints';
 
 const at = Date.parse('2026-12-01T00:00:00Z');
@@ -39,4 +39,13 @@ it('allows only subsecond rounding for a second-precision timestamp', () => {
   expect(matchingCheckpoint([later], target)).toBeUndefined();
   expect(matchingCheckpoint([later], rounded, [{ ...rounded, offset: 1 }, rounded])).toBeUndefined();
   expect(matchingCheckpoint([{ ...later, at: at + 1000 }], rounded)).toBeUndefined();
+});
+
+describe('undo file restore link', () => {
+  it('is offered only when a saved pre-rewind state exists', () => {
+    expect(hasUndo(undefined)).toBe(false);
+    expect(hasUndo({ repo: true, conversation: true, checkpoints: [] })).toBe(false);
+    expect(hasUndo({ repo: true, conversation: true, checkpoints: [cp] })).toBe(false);
+    expect(hasUndo({ repo: true, conversation: true, checkpoints: [cp, { ...cp, n: 2, kind: 'rewind' }] })).toBe(true);
+  });
 });

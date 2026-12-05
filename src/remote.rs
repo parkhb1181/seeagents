@@ -104,6 +104,13 @@ const MAX_LAN_STREAMS_PER_PEER: usize = 4;
 const MAX_LAN_STREAMS: usize = 16;
 
 const FILE_NAME: &str = "remote.json";
+/// The relay pings every 25 s and answers ours; this long with nothing received
+/// means a half-open connection (the relay itself gives up after 3 pings too).
+const RELAY_SILENCE: Duration = Duration::from_secs(75);
+/// How often the LAN address is looked at again (network change, boot offline).
+const LAN_CHECK: Duration = Duration::from_secs(30);
+/// Phone RPCs from the relay running at once.
+const MAX_RELAY_RPCS: usize = 16;
 
 /// What `remote.json` holds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,27 +234,60 @@ pub struct Remote {
     // RPC tests use their own snapshot, never the process-wide live log scanner.
     #[cfg(test)]
     board_fixture: Arc<crate::server::BoardAccess>,
+    /// Open LAN event streams, counted and per phone.
+    lan_streams: Arc<Mutex<LanStreams>>,
+}
+
+/// One open LAN event stream of a phone: its id, the signal that ends it and the
+/// count keys it holds.
+type OpenStream = (u64, oneshot::Sender<()>, [String; 3]);
+
+#[derive(Default)]
+struct LanStreams {
     /// `dev:<id>` / `ip:<peer>` / `all` → open LAN event streams.
-    lan_streams: Arc<Mutex<HashMap<String, usize>>>,
+    counts: HashMap<String, usize>,
+    /// Each phone's open streams, oldest first.
+    by_device: HashMap<String, VecDeque<OpenStream>>,
+    next_id: u64,
+}
+
+impl LanStreams {
+    fn release(&mut self, keys: &[String; 3]) {
+        for key in keys {
+            if let Some(n) = self.counts.get_mut(key) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.counts.remove(key);
+                }
+            }
+        }
+    }
 }
 
 /// A slot in [`Remote::lan_streams`], released when the stream ends.
 struct StreamSlot {
-    counts: Arc<Mutex<HashMap<String, usize>>>,
-    keys: [String; 3],
+    streams: Arc<Mutex<LanStreams>>,
+    device: String,
+    id: u64,
 }
 
 impl Drop for StreamSlot {
     fn drop(&mut self) {
-        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
-        for key in &self.keys {
-            if let Some(n) = counts.get_mut(key) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    counts.remove(key);
-                }
-            }
+        let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(open) = streams.by_device.get_mut(&self.device) else {
+            return;
+        };
+        // Not listed: replaced by a newer stream, which already gave its counts back.
+        let Some(at) = open.iter().position(|(id, _, _)| *id == self.id) else {
+            return;
+        };
+        let Some((_, _, keys)) = open.remove(at) else {
+            return;
+        };
+        if open.is_empty() {
+            streams.by_device.remove(&self.device);
         }
+        streams.release(&keys);
     }
 }
 
@@ -645,6 +685,9 @@ impl Remote {
             tokio::spawn(async move {
                 if let Err(e) = me.enable_at(revision).await {
                     tracing::warn!(error = e.code(), "could not resume phone access");
+                    // Started without a network: the watcher binds the LAN
+                    // listener once an address shows up.
+                    me.ensure_watcher();
                 }
             });
         }
@@ -1108,8 +1151,13 @@ impl Remote {
         Some(key)
     }
 
-    /// Take a slot for a LAN event stream, or `None` when a limit is reached.
-    fn open_stream_slot(&self, device: &str, peer: IpAddr) -> Option<StreamSlot> {
+    /// Take a slot for a LAN event stream, or `None` when a limit is reached. The
+    /// receiver fires when a newer stream of the same phone takes the slot over.
+    fn open_stream_slot(
+        &self,
+        device: &str,
+        peer: IpAddr,
+    ) -> Option<(StreamSlot, oneshot::Receiver<()>)> {
         let keys = [
             format!("dev:{device}"),
             format!("ip:{peer}"),
@@ -1120,21 +1168,50 @@ impl Remote {
             MAX_LAN_STREAMS_PER_PEER,
             MAX_LAN_STREAMS,
         ];
-        let mut counts = self.lan_streams.lock().unwrap_or_else(|e| e.into_inner());
-        if keys
-            .iter()
-            .zip(limits)
-            .any(|(k, max)| counts.get(k).copied().unwrap_or(0) >= max)
-        {
-            return None;
+        let mut streams = self.lan_streams.lock().unwrap_or_else(|e| e.into_inner());
+        let full = |s: &LanStreams| {
+            keys.iter()
+                .zip(limits)
+                .any(|(k, max)| s.counts.get(k).copied().unwrap_or(0) >= max)
+        };
+        if full(&streams) {
+            // A phone that went to sleep or changed networks leaves half-open
+            // streams behind that only a TCP timeout would end. Its fresh proof
+            // replaces its own oldest stream instead of being refused.
+            let oldest = streams
+                .by_device
+                .get_mut(device)
+                .and_then(VecDeque::pop_front);
+            if let Some((_, end, old_keys)) = oldest {
+                let _ = end.send(());
+                streams.release(&old_keys);
+                if streams.by_device.get(device).is_some_and(VecDeque::is_empty) {
+                    streams.by_device.remove(device);
+                }
+            }
+            if full(&streams) {
+                return None;
+            }
         }
         for k in &keys {
-            *counts.entry(k.clone()).or_insert(0) += 1;
+            *streams.counts.entry(k.clone()).or_insert(0) += 1;
         }
-        Some(StreamSlot {
-            counts: Arc::clone(&self.lan_streams),
-            keys,
-        })
+        let id = streams.next_id;
+        streams.next_id += 1;
+        let (end, ended) = oneshot::channel();
+        streams
+            .by_device
+            .entry(device.to_owned())
+            .or_default()
+            .push_back((id, end, keys));
+        Some((
+            StreamSlot {
+                streams: Arc::clone(&self.lan_streams),
+                device: device.to_owned(),
+                id,
+            },
+            ended,
+        ))
     }
 
     /// Decrypt, check and run one phone request; returns the sealed response.
@@ -1155,11 +1232,13 @@ impl Remote {
                 .ok_or(StatusCode::UNAUTHORIZED)?;
             let req: RpcRequest = pc::open_json(&key, &env).ok_or(StatusCode::UNAUTHORIZED)?;
             let now = Utc::now().timestamp_millis();
-            if now.abs_diff(req.ts) > CLOCK_SKEW_MS as u64
-                || req.rid.is_empty()
-                || req.rid.len() > 64
-            {
+            if req.rid.is_empty() || req.rid.len() > 64 {
                 return Err(StatusCode::UNAUTHORIZED);
+            }
+            if now.abs_diff(req.ts) > CLOCK_SKEW_MS as u64 {
+                // The phone proved its key, so this is not "unpaired": answer sealed
+                // (never dispatched) so the phone can tell a wrong clock apart.
+                return Ok((key, req, None));
             }
             let allowed = phone_may_call(&req.method, &req.path);
             remote.claim_rid(
@@ -1168,10 +1247,20 @@ impl Remote {
                 (allowed && req.method != "GET").then_some(req.ts),
             )?;
             remote.touch(&device_id);
-            Ok((key, req, allowed))
+            Ok((key, req, Some(allowed)))
         })
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+        let Some(allowed) = allowed else {
+            return Ok(pc::seal_json(
+                &key,
+                &json!({
+                    "rid": req.rid,
+                    "status": 400,
+                    "body": { "error": "clock_skew", "now": Utc::now().timestamp_millis() },
+                }),
+            ));
+        };
         let (status, body) = if allowed {
             self.dispatch_phone(device, &req.method, &req.path, req.body, &req.rid)
                 .await
@@ -1286,6 +1375,13 @@ impl Remote {
             && self.board_cwd(provider, id).is_none()
         {
             return (404, json!({ "error": "session_not_on_board" }));
+        }
+        if route == "/api/sessions/stop" {
+            // Stop only a session the board shows, like a send.
+            let pick = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("");
+            if self.board_cwd(pick("provider"), pick("session_id")).is_none() {
+                return (404, json!({ "error": "session_not_on_board" }));
+            }
         }
         if route == "/api/sessions/send" {
             // Only to a session on the board, resuming that same session, in the folder
@@ -1509,11 +1605,21 @@ impl Remote {
         let weak = Arc::downgrade(self);
         let mut updates = crate::notices::subscribe();
         inner.watcher = Some(tokio::spawn(async move {
+            let mut lan_check = tokio::time::interval(LAN_CHECK);
+            lan_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                let update = match updates.recv().await {
-                    Ok(u) => u,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(_) => return,
+                let update = tokio::select! {
+                    update = updates.recv() => match update {
+                        Ok(u) => u,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => return,
+                    },
+                    _ = lan_check.tick() => {
+                        let Some(me) = weak.upgrade() else { return };
+                        let ip = tokio::task::spawn_blocking(lan_address).await.ok().flatten();
+                        me.refresh_lan(ip).await;
+                        continue;
+                    }
                 };
                 let Some(me) = weak.upgrade() else { return };
                 if update.changed {
@@ -1579,6 +1685,38 @@ impl Remote {
             id,
             secret,
         )));
+    }
+
+    /// Follow this computer's LAN address: listen on `ip` when there is no listener
+    /// yet (started offline) or the address changed (new network, DHCP). Without an
+    /// address the current listener stays (the same address usually comes back).
+    async fn refresh_lan(self: &Arc<Self>, ip: Option<IpAddr>) {
+        let Some(ip) = ip else { return };
+        let revision = {
+            let inner = self.lock();
+            if inner.closed || !inner.saved.enabled || !inner.saved.lan_http() {
+                return;
+            }
+            if inner.lan.as_ref().is_some_and(|lan| lan.addr.ip() == ip) {
+                return;
+            }
+            inner.lan_revision
+        };
+        let Ok(lan) = self.listen(ip).await else {
+            return;
+        };
+        let old = {
+            let mut inner = self.lock();
+            if inner.closed
+                || revision != inner.lan_revision
+                || !inner.saved.enabled
+                || !inner.saved.lan_http()
+            {
+                return;
+            }
+            inner.lan.replace(lan)
+        };
+        tracing::info!(moved = old.is_some(), "phone listener follows the LAN address");
     }
 
     fn set_relay_connected(&self, up: bool) {
@@ -1701,10 +1839,22 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
             .replacen("http://", "ws://", 1)
     );
     let mut backoff = 2u64;
+    // Subscribed once: what happens while the relay is unreachable (an approval
+    // request's push, say) is sent after reconnecting instead of being lost.
+    let Some(me) = remote.upgrade() else { return };
+    let mut events = me.events.subscribe();
+    drop(me);
+    // Phone RPCs run as their own tasks, so a dropped connection never cancels a
+    // send or stop half way. A reply for an older connection is dropped (the relay
+    // already failed that request).
+    let (reply_tx, mut replies) =
+        tokio::sync::mpsc::unbounded_channel::<(u64, Option<Value>)>();
+    let mut inflight = 0usize;
+    let mut connection = 0u64;
     loop {
-        let Some(me) = remote.upgrade() else { return };
-        let mut events = me.events.subscribe();
-        drop(me);
+        if remote.strong_count() == 0 {
+            return;
+        }
         let request = ws_url.as_str().into_client_request().map(|mut r| {
             if let Ok(v) = HeaderValue::from_str(&format!("Bearer {secret}")) {
                 r.headers_mut().insert(header::AUTHORIZATION, v);
@@ -1726,43 +1876,78 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
             continue;
         };
         backoff = 2;
+        connection += 1;
         if let Some(me) = remote.upgrade() {
             me.set_relay_connected(true);
         }
         tracing::info!("connected to the phone relay");
         let (mut tx, mut rx) = ws.split();
         let mut ping = tokio::time::interval(Duration::from_secs(25));
+        let mut last_heard = Instant::now();
         // Tell the relay which phones belong to this desktop (it only routes pushes
         // and event streams for those), now and whenever the list changes.
         let mut announced: Option<Vec<Value>> = None;
         let mut check_devices = tokio::time::interval(Duration::from_secs(3));
-        let mut rpc = futures_util::stream::FuturesUnordered::new();
+        // First, before any event held back while disconnected.
+        {
+            let Some(me) = remote.upgrade() else { return };
+            let ids = me.relay_devices();
+            drop(me);
+            let frame = json!({ "type": "devices", "devices": ids });
+            if matches!(tokio::time::timeout(Duration::from_secs(10), tx.send(Message::Text(frame.to_string().into()))).await, Ok(Ok(()))) {
+                announced = Some(ids);
+            }
+        }
         // Do not allow an unresponsive peer or a slow local API request to
         // starve event delivery and heartbeats indefinitely.
         loop {
             let reply = tokio::select! {
                 frame = rx.next() => {
                     let Some(Ok(frame)) = frame else { break };
+                    last_heard = Instant::now();
                     let Message::Text(text) = frame else { continue };
                     let Ok(msg) = serde_json::from_str::<Value>(&text) else { continue };
                     let Some(me) = remote.upgrade() else { return };
                     if msg["type"] == "rpc" {
-                        if rpc.len() >= 16 {
+                        if inflight >= MAX_RELAY_RPCS {
                             Some(json!({"type": "rpc_reply", "rid": msg["rid"], "status": 429}))
                         } else {
                             let url = url.clone();
-                            rpc.push(async move { relay_frame(&me, &msg, &url).await });
+                            let done = reply_tx.clone();
+                            let from = connection;
+                            inflight += 1;
+                            tokio::spawn(async move {
+                                let reply = relay_frame(&me, &msg, &url).await;
+                                let _ = done.send((from, reply));
+                            });
                             continue;
                         }
                     } else {
                         relay_frame(&me, &msg, &url).await
                     }
                 }
-                Some(reply) = rpc.next(), if !rpc.is_empty() => reply,
+                Some((from, reply)) = replies.recv() => {
+                    inflight = inflight.saturating_sub(1);
+                    if from != connection {
+                        continue;
+                    }
+                    reply
+                }
                 event = events.recv() => {
-                    // A lagged channel can lose a final live frame. Reconnect to
-                    // the relay, whose SSE clients will renew their full snapshot.
-                    let Ok(event) = event else { break };
+                    let event = match event {
+                        Ok(event) => event,
+                        // Events were missed (a burst, or a long time offline). Keep
+                        // the connection and its RPCs: phones reload the board, and
+                        // an open live view gets its full snapshot at its next
+                        // renewal (every 25 s).
+                        Err(broadcast::error::RecvError::Lagged(_)) => PhoneEvent {
+                            kind: "board",
+                            data: Value::Null,
+                            push: false,
+                            device: None,
+                        },
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    };
                     let Some(me) = remote.upgrade() else { return };
                     let devices = me.devices_on(Via::Relay);
                     drop(me);
@@ -1796,6 +1981,10 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
                     continue;
                 }
                 _ = ping.tick() => {
+                    if last_heard.elapsed() > RELAY_SILENCE {
+                        tracing::info!("phone relay went silent");
+                        break;
+                    }
                     if !matches!(tokio::time::timeout(Duration::from_secs(10), tx.send(Message::Text(json!({ "type": "ping" }).to_string().into()))).await, Ok(Ok(()))) { break; }
                     continue;
                 }
@@ -2195,7 +2384,7 @@ async fn lan_events(
         )
             .into_response();
     };
-    let Some(slot) = remote.open_stream_slot(&q.device, peer.ip()) else {
+    let Some((slot, ended)) = remote.open_stream_slot(&q.device, peer.ip()) else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({ "error": "too_many_streams" })),
@@ -2206,7 +2395,7 @@ async fn lan_events(
     drop(remote);
     let weak = state.remote.clone();
     let device = q.device.clone();
-    let stream = futures_util::stream::unfold((rx, state.closed), move |(mut rx, mut closed)| {
+    let stream = futures_util::stream::unfold((rx, state.closed, ended), move |(mut rx, mut closed, mut ended)| {
         let weak = weak.clone();
         let device = device.clone();
         // Held for as long as the stream lives (dropped with it).
@@ -2216,6 +2405,8 @@ async fn lan_events(
                 let event = tokio::select! {
                     biased;
                     _ = closed.changed() => return None,
+                    // A newer stream of this phone took the slot over.
+                    _ = &mut ended => return None,
                     event = rx.recv() => event,
                 };
                 match event {
@@ -2235,7 +2426,7 @@ async fn lan_events(
                         let data = serde_json::to_string(&env).unwrap_or_default();
                         return Some((
                             Ok::<Event, Infallible>(Event::default().data(data)),
-                            (rx, closed),
+                            (rx, closed, ended),
                         ));
                     }
                     // A gap may have swallowed the final live frame. Reopen the
@@ -2715,18 +2906,22 @@ mod tests {
                 .unwrap_err(),
             StatusCode::UNAUTHORIZED
         );
-        // Old timestamp.
+        // Old timestamp: a paired phone with a wrong clock is told so (sealed),
+        // not answered with the 401 that means "unpaired", and nothing runs.
+        let reply = remote
+            .handle_rpc(
+                &id,
+                &rpc(&key, "GET", "/api/health", now - 10 * 60_000, "r2"),
+                Via::Relay,
+            )
+            .await
+            .unwrap();
+        let v: Value = pc::open_json(&key, &reply).unwrap();
         assert_eq!(
-            remote
-                .handle_rpc(
-                    &id,
-                    &rpc(&key, "GET", "/api/health", now - 10 * 60_000, "r2"),
-                    Via::Relay
-                )
-                .await
-                .unwrap_err(),
-            StatusCode::UNAUTHORIZED
+            (v["status"].as_u64(), v["rid"].as_str(), v["body"]["error"].as_str()),
+            (Some(400), Some("r2"), Some("clock_skew"))
         );
+        assert!(v["body"]["host"].is_null());
         // Wrong key / unknown device.
         let other: Key = pc::random_bytes();
         assert_eq!(
@@ -2888,6 +3083,25 @@ mod tests {
             let out: Value = pc::open_json(&key, &reply).unwrap();
             assert_eq!(out["status"], 403, "{rid}");
         }
+        // Stopping: a board session only (the router has no stop route, so a
+        // dispatched stop would answer 404 without the board error).
+        let reply = remote
+            .handle_rpc(
+                &id,
+                &send_to(
+                    "x1",
+                    "/api/sessions/stop",
+                    json!({ "provider": "claude", "session_id": "not-on-board" }),
+                ),
+                Via::Relay,
+            )
+            .await
+            .unwrap();
+        let out: Value = pc::open_json(&key, &reply).unwrap();
+        assert_eq!(
+            (out["status"].as_u64(), out["body"]["error"].as_str()),
+            (Some(404), Some("session_not_on_board"))
+        );
         assert_eq!(
             hits.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -2948,6 +3162,94 @@ mod tests {
             !remote.status().enabled && remote.lock().lan.is_none(),
             "no plain-http listener was opened"
         );
+    }
+
+    #[tokio::test]
+    async fn relay_reconnect_delivers_what_happened_while_offline() {
+        use futures_util::StreamExt;
+        let remote = Remote::in_memory();
+        let s = offer_secret(&remote);
+        let (device, key) = pair(&remote, &s);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(relay_loop(
+            Arc::downgrade(&remote),
+            url,
+            "d_test".into(),
+            "secret".into(),
+        ));
+        let text = |msg: tokio_tungstenite::tungstenite::Message| -> Value {
+            serde_json::from_str(msg.to_text().unwrap()).unwrap()
+        };
+        // First connection: the relay hears the device list, then goes away.
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let first = text(ws.next().await.unwrap().unwrap());
+        assert_eq!(first["type"], "devices");
+        drop(ws);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Something happens while the desktop waits to reconnect.
+        remote.notify(PhoneEvent {
+            kind: "notice",
+            data: json!({ "notices": [], "push": [] }),
+            push: false,
+            device: None,
+        });
+        let (tcp, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let mut kinds = Vec::new();
+        while kinds.len() < 2 {
+            let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let v = text(frame);
+            if v["type"] == "event" {
+                assert_eq!(v["device"], device.as_str());
+                let env: Envelope = serde_json::from_value(v["env"].clone()).unwrap();
+                let event: Value = pc::open_json(&key, &env).unwrap();
+                assert_eq!(event["type"], "notice");
+            }
+            kinds.push(v["type"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(kinds, ["devices", "event"], "devices first, then the held event");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn lan_listener_follows_the_address() {
+        let remote = Remote::in_memory();
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        // Off, or not enabled: nothing is opened.
+        remote.refresh_lan(Some(loopback)).await;
+        assert!(remote.lock().lan.is_none());
+        {
+            let mut inner = remote.lock();
+            inner.saved.enabled = true;
+            inner.saved.lan_http = Some(true);
+        }
+        // Started without a network: no address yet, then one shows up.
+        remote.refresh_lan(None).await;
+        assert!(remote.lock().lan.is_none());
+        remote.refresh_lan(Some(loopback)).await;
+        let first = remote.lock().lan.as_ref().map(|lan| lan.addr);
+        assert_eq!(first.map(|a| a.ip()), Some(loopback));
+        // Same address, or none for a moment: the listener stays as it is.
+        remote.refresh_lan(Some(loopback)).await;
+        remote.refresh_lan(None).await;
+        assert_eq!(remote.lock().lan.as_ref().map(|lan| lan.addr), first);
+        // A different address: the listener moves.
+        let other = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        remote.refresh_lan(Some(other)).await;
+        assert_eq!(
+            remote.lock().lan.as_ref().map(|lan| lan.addr.ip()),
+            Some(other)
+        );
+        remote.shutdown();
     }
 
     #[test]
@@ -3283,8 +3585,25 @@ mod tests {
             assert_eq!(r.status(), 200);
             open.push(r);
         }
+        // Over the cap, the phone's fresh stream replaces its oldest (which may be
+        // half-open after sleep or a network change) instead of a 429.
         let r = http.get(proof("over", "events")).send().await.unwrap();
-        assert_eq!(r.status(), 429, "streams per phone are capped");
+        assert_eq!(r.status(), 200, "a new stream replaces the phone's oldest");
+        let mut oldest = open.remove(0);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), oldest.chunk())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none(),
+            "the replaced stream ends"
+        );
+        open.push(r);
+        assert_eq!(
+            remote.lan_streams.lock().unwrap().counts.get(&format!("dev:{device}")),
+            Some(&MAX_LAN_STREAMS_PER_DEVICE),
+            "streams per phone stay capped"
+        );
         drop(open.pop());
         tokio::time::sleep(Duration::from_millis(100)).await;
         let r = http.get(proof("again", "events")).send().await.unwrap();

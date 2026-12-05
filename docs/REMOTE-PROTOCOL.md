@@ -29,7 +29,10 @@ Plaintext is UTF-8 JSON.
 - Event: `{ "ts": <unix ms>, "type": "board" | "notice" | "live", ... }`
 
 The desktop rejects a request whose `ts` is more than 120 s away from its clock, or whose
-`rid` it has seen in the last 10 minutes (replay).
+`rid` it has seen in the last 10 minutes (replay). A request that opens with the device key
+but whose `ts` is off by more than 120 s is not run; it is answered (sealed) with
+`status: 400, body: { "error": "clock_skew", "now": <desktop unix ms> }` rather than an
+outer 401, which means "unpaired".
 
 ## Pairing
 

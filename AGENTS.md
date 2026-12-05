@@ -63,7 +63,7 @@ seeagents_api() {
      python3 -c 'import json,sys; r=json.load(sys.stdin); print("Added", r["added"], "Updated", r["updated"])'
    ```
 
-2. **Connect an extra account.** Choose `codex`, `antigravity` or `claude` and open the login in `firefox`, `chrome` or `default`.
+2. **Connect an extra account.** Choose `codex`, `antigravity` or `claude` and open the login in `firefox`, `chrome` or `default`. The app itself adds Claude accounts through Claude Code's own `claude auth login` (`POST /api/claude-login`) and reads Antigravity through the `agy` CLI; the OAuth routes below remain for scripts.
 
    ```bash
    SID=$(seeagents_api oauth/start -d '{"provider":"codex","label":"Codex #2"}' |

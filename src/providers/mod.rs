@@ -112,7 +112,10 @@ pub async fn discover_local_accounts(
     }
 
     if settings.provider_enabled(ProviderKind::Antigravity) {
-        if let Some(acc) = antigravity::discover_local_rpc(client).await {
+        // The official `agy` CLI first: no Google token of ours is used.
+        if let Some(acc) = antigravity::discover_agy().await {
+            found.push(acc);
+        } else if let Some(acc) = antigravity::discover_local_rpc(client).await {
             found.push(acc);
         } else if include_keychain && let Some(mut acc) = antigravity::discover_keychain().await {
             sync_account(client, &mut acc).await;

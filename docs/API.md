@@ -533,6 +533,18 @@ credentials stay in the account store. Window pace uses recent in-memory reading
 available, otherwise the average from the current window start through the last sync.
 Null `empty_at` means no depletion is predicted before reset or no estimate is available.
 
+## Claude sign-in through Claude Code
+
+The app's "Add account → Claude" uses Claude Code's own `claude auth login`, not an
+in-app OAuth flow. SeeAgents makes an empty CLI home under `<data dir>/profiles` and
+reads the login the CLI saves there.
+
+| Route | Request | Response |
+|---|---|---|
+| `POST /api/claude-login` | | `{ id, command, cli_found, opened }`: `opened` is true when a terminal running `command` was started; otherwise show `command` to run by hand |
+| `GET /api/claude-login/{id}` | | `{ status: "waiting" }`, or `{ status: "completed", email, added }` once the login is saved and read; `404` |
+| `DELETE /api/claude-login/{id}` | | `204`; removes the folder if it never got a login |
+
 ## OAuth (adding accounts)
 
 | Route | Request | Response |

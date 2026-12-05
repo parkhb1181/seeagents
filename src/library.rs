@@ -483,6 +483,13 @@ pub fn artifacts_from(roots: &Roots, days: u64, limit: usize) -> Vec<Artifact> {
                 })
                 .unwrap_or_else(|| (chrono::DateTime::from(modified), rfc3339(modified)));
             for (p, action) in changes {
+                // One spelling per file: Codex patches name `src/x.rs` under a
+                // `C:\...` folder, Claude names the same file with backslashes.
+                let p = Path::new(&p)
+                    .components()
+                    .collect::<PathBuf>()
+                    .display()
+                    .to_string();
                 let newer = latest.get(&p).is_none_or(|(t, _)| *t <= instant);
                 if !newer {
                     continue;
@@ -928,7 +935,13 @@ mod tests {
         assert!(!by["old.rs"].exists);
         let theme = by["theme.css"];
         assert_eq!(theme.provider, "codex");
-        assert!(theme.path.ends_with("work/src/theme.css"), "{}", theme.path);
+        assert!(
+            Path::new(&theme.path).ends_with("work/src/theme.css"),
+            "{}",
+            theme.path
+        );
+        #[cfg(windows)]
+        assert!(!theme.path.contains('/'), "{}", theme.path);
         // 03:05Z is later than 10:01+09:00 on the same date.
         assert_eq!(list[0].name, "theme.css");
         fs::remove_dir_all(&dir).ok();

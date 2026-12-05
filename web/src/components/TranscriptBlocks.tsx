@@ -2,7 +2,9 @@ import { MaskedContent } from './MaskedContent';
 import { IconButton, InlineError } from './common';
 import { RewindAction } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
-import { memo, useMemo, useState, type ReactNode } from 'react';
+import { memo, useContext, useMemo, useState, type ReactNode } from 'react';
+import { AuthHelpContext, AuthNotice } from './AuthNotice';
+import { isAuthFailure } from '../lib/authFailure';
 import { Bookmark, Check, GitFork, ChevronDown, ChevronRight, ExternalLink, Globe, LoaderCircle, Monitor, Pencil, RotateCcw, TriangleAlert } from 'lucide-react';
 import { phoneMode } from '../lib/phone';
 import { api } from '../api';
@@ -240,7 +242,8 @@ function LinkButtons({ text }: { text: string }) {
 
 export const BlockView = memo(function BlockView({ block, readMore, actions, rewind, fork, chapterName, onChapter, webActive = false }: { block: Block; readMore?: (key: string) => void; actions?: PromptActions; rewind?: (target: RewindTarget) => void; fork?: (target: RewindTarget) => void; chapterName?: string | null; onChapter?: (key: string, name: string | null) => void; webActive?: boolean }) {
   const { t } = useT();
-  const chapterLabel = t(chapterName ? 'chapter.remove' : 'chapter.pin');
+  const authHelp = useContext(AuthHelpContext);
+  const chapterLabel =t(chapterName ? 'chapter.remove' : 'chapter.pin');
   const chapter = onChapter && (block.kind === 'user' || block.kind === 'say') && (
     <IconButton className={`icon-sm${chapterName ? ' chapter-pinned' : ''}`} label={chapterLabel}
       aria-pressed={Boolean(chapterName)} onClick={() => onChapter(block.key, chapterName ? null : firstLine(block.text))}>
@@ -251,6 +254,9 @@ export const BlockView = memo(function BlockView({ block, readMore, actions, rew
     case 'user':
       return <UserBubble chapter={chapter} messageKey={block.key} text={block.text} at={block.at} actions={actions} editOnly={block.editOnly} rewind={rewind && (() => rewind({ offset: Number(block.key.split(':')[0]), text: block.text, at: block.at, editOnly: block.editOnly }))} />;
     case 'say':
+      if (authHelp?.provider === 'claude' && isAuthFailure(block.text)) {
+        return <AuthNotice raw={block.text.trim()} blockKey={block.key} />;
+      }
       return (
         <div className="tx-msg" tabIndex={-1} data-message-key={block.key} data-block-key={block.key}>
           <MaskedContent><Markdown text={block.text} /></MaskedContent>
@@ -264,6 +270,9 @@ export const BlockView = memo(function BlockView({ block, readMore, actions, rew
         </div>
       );
     case 'error':
+      if (authHelp?.provider === 'claude' && isAuthFailure(block.text)) {
+        return <AuthNotice raw={block.text} blockKey={block.key} />;
+      }
       return (
         <p className="tx-error" data-block-key={block.key}>
           <span aria-hidden="true">▲ </span>

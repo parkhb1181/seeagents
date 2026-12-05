@@ -1,7 +1,7 @@
 import { IconButton, InlineError, Button } from './common';
 import { useEffect, useLayoutEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Copy, X } from 'lucide-react';
+import { Check, Copy, LoaderCircle, X } from 'lucide-react';
 import { copyText } from '../lib/actions';
 import { useT, type TKey } from '../i18n';
 import { splitRedacted } from '../lib/blocks';
@@ -410,22 +410,32 @@ export function Dialog({
   return typeof document === 'undefined' ? dialog : createPortal(dialog, document.body);
 }
 
-export function ConfirmDialog({ title, onClose, confirmLabel, onConfirm, disabled, children }: {
+export function ConfirmDialog({ title, onClose, confirmLabel, onConfirm, disabled, busy, busyLabel, children }: {
   title: string;
   onClose: () => void;
   confirmLabel: string;
   onConfirm: () => void;
   disabled?: boolean;
+  /** The confirmed action is in flight: both buttons wait, and the dialog cannot be dismissed. */
+  busy?: boolean;
+  /** Shown on the confirm button while `busy` (defaults to `confirmLabel`). */
+  busyLabel?: string;
   children: ReactNode;
 }) {
   const { t } = useT();
+  const close = () => { if (!busy) onClose(); };
   return (
-    <Dialog title={title} onClose={onClose}>
+    <Dialog title={title} onClose={close}>
       {children}
       <div className="btn-row">
-        <Button type="button" variant="danger" disabled={disabled} onClick={onConfirm}>{confirmLabel}</Button>
-        <Button type="button" data-dialog-initial onClick={onClose}>{t('common.cancel')}</Button>
+        <Button type="button" variant="danger" disabled={disabled || busy} aria-busy={busy || undefined}
+          onClick={() => { if (!busy) onConfirm(); }}>
+          {busy && <LoaderCircle size={14} className="spin" aria-hidden="true" />}
+          {busy ? (busyLabel ?? confirmLabel) : confirmLabel}
+        </Button>
+        <Button type="button" data-dialog-initial disabled={busy} onClick={close}>{t('common.cancel')}</Button>
       </div>
+      {busy && <span className="sr-only" role="status">{busyLabel ?? confirmLabel}</span>}
     </Dialog>
   );
 }

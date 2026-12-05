@@ -20,6 +20,7 @@ import { Skeleton, StateCard } from './ui';
 import { phoneHasTranscript } from '../lib/pane';
 import { SessionComposer, type Outbox, type ComposerInsert, selRunning } from './SessionComposer';
 import { PaneHeader } from './PaneHeader';
+import { AuthHelpContext, type AuthHelp } from './AuthNotice';
 
 const ReviewPanel = lazy(() => import('./Review').then((m) => ({ default: m.ReviewPanel })));
 
@@ -232,8 +233,15 @@ function PaneView({
   const title = session ? `${session.title || t('sidebar.untitled')} · ${folderOf(session)}` : paneRef.id;
   const onReviewInsert = useCallback((text: string) => toComposer(text, 'append'), [toComposer]);
   const focusHere = () => onFocus(index);
+  // A failed Claude sign-in in the transcript offers this folder's terminal to log in again.
+  const canTerminal = Boolean(session) && !phone;
+  const authHelp = useMemo<AuthHelp>(() => ({
+    provider: paneRef.provider,
+    openTerminal: canTerminal ? () => setTerminal(true) : undefined,
+  }), [paneRef.provider, canTerminal, setTerminal]);
 
   return (
+    <AuthHelpContext.Provider value={authHelp}>
     <section
       className={`pane${focused ? ' focused' : ''}`}
       aria-label={t('pane.label', { n })}
@@ -303,6 +311,7 @@ function PaneView({
         </div>
       )}
     </section>
+    </AuthHelpContext.Provider>
   );
 }
 

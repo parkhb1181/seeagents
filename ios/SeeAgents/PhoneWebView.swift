@@ -120,6 +120,17 @@ struct PhoneWebView: UIViewRepresentable {
             parent.onState(.loaded)
         }
 
+        // iOS kills the page's process while the app is in the background; without
+        // a reload the web view stays blank on return.
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            if webView.url != nil {
+                parent.onState(.loading)
+                webView.reload()
+            } else if let url = loadedURL {
+                load(url)
+            }
+        }
+
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
             report(error)
         }

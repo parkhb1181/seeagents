@@ -407,13 +407,21 @@ pub async fn remove(
                     "--others",
                     "--ignored",
                     "--exclude-standard",
+                    "--directory",
                     "-z",
                 ],
             )
             .await?;
-            let changed = changed.saturating_add(
-                u32::try_from(ignored.bytes().filter(|&b| b == 0).count()).unwrap_or(u32::MAX),
-            );
+            let only_here = tokio::task::spawn_blocking({
+                let (root, dir) = (root.clone(), dir.clone());
+                move || {
+                    let copies = worktree_setup::plan(&root).copy;
+                    ignored_only_here(&root, &dir, &ignored, &copies)
+                }
+            })
+            .await
+            .unwrap_or(u32::MAX);
+            let changed = changed.saturating_add(only_here);
             if changed > 0 || unpushed > 0 {
                 return Err(RemoveError::Unsafe { changed, unpushed });
             }
@@ -442,6 +450,51 @@ pub async fn remove(
         }
     }
     Ok(out)
+}
+
+/// Ignored files in the worktree `dir` that removing it would lose: those that are
+/// not the same as in the main checkout `root`. `listing` is `git ls-files --others
+/// --ignored --directory -z`. A wholly ignored folder (dependencies, build output)
+/// counts only when the setup hook copies something in it, as with `.env` files.
+fn ignored_only_here(root: &Path, dir: &Path, listing: &str, copies: &[String]) -> u32 {
+    fn differs(root: &Path, dir: &Path, rel: &Path) -> u32 {
+        let (mine, main) = (dir.join(rel), root.join(rel));
+        match std::fs::symlink_metadata(&mine) {
+            Ok(m) if m.is_dir() => std::fs::read_dir(&mine)
+                .map(|it| {
+                    it.flatten()
+                        .map(|e| differs(root, dir, &rel.join(e.file_name())))
+                        .fold(0u32, u32::saturating_add)
+                })
+                .unwrap_or(1),
+            Ok(m) if m.is_file() => {
+                let same = std::fs::symlink_metadata(&main)
+                    .is_ok_and(|o| o.is_file() && o.len() == m.len())
+                    && std::fs::read(&mine).ok() == std::fs::read(&main).ok();
+                u32::from(!same)
+            }
+            _ => 1,
+        }
+    }
+    listing
+        .split('\0')
+        .filter(|e| !e.is_empty())
+        .map(|entry| match entry.strip_suffix('/') {
+            Some(folder) => {
+                let copied = copies.iter().any(|c| {
+                    c == folder
+                        || c.starts_with(&format!("{folder}/"))
+                        || folder.starts_with(&format!("{c}/"))
+                });
+                if copied {
+                    differs(root, dir, Path::new(folder))
+                } else {
+                    0
+                }
+            }
+            None => differs(root, dir, Path::new(entry)),
+        })
+        .fold(0, u32::saturating_add)
 }
 
 /// `git worktree prune -v`: what it removed, one line each.
@@ -678,7 +731,7 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         sh(&repo, &["init", "-q", "-b", "main"]);
         std::fs::write(repo.join("a.txt"), "a").unwrap();
-        std::fs::write(repo.join(".gitignore"), ".env\nsecrets/\n").unwrap();
+        std::fs::write(repo.join(".gitignore"), ".env\nsecrets/\nbuild/\n").unwrap();
         std::fs::write(
             repo.join(".worktreeinclude"),
             "# copied\n.env\nsecrets\na.txt\n../evil\n*.log\nmissing\n",
@@ -761,7 +814,7 @@ mod tests {
         std::fs::write(nested.path.join(".env"), "only here").unwrap();
         assert!(matches!(
             remove(&repo, &nested.path, false, true).await,
-            Err(RemoveError::Unsafe { changed: 2, .. })
+            Err(RemoveError::Unsafe { changed: 1, .. })
         ));
         assert_eq!(
             std::fs::read(nested.path.join(".env")).unwrap(),
@@ -776,6 +829,9 @@ mod tests {
         std::fs::write(two.join("b.txt"), "b").unwrap();
         sh(&two, &["add", "b.txt"]);
         sh(&two, &["commit", "-q", "-m", "two"]);
+        // Build output and unchanged copies of ignored files are not work to lose.
+        std::fs::create_dir_all(two.join("build")).unwrap();
+        std::fs::write(two.join("build/out.txt"), "generated").unwrap();
 
         let l = list(&repo, None).await.unwrap();
         assert_eq!(l.base.as_deref(), Some("main"));
@@ -804,7 +860,7 @@ mod tests {
         assert_eq!(
             remove(&repo, &two, false, true).await.unwrap_err(),
             RemoveError::Unsafe {
-                changed: 2,
+                changed: 0,
                 unpushed: 1
             }
         );
@@ -812,7 +868,7 @@ mod tests {
         assert_eq!(
             remove(&repo, &c.path, false, false).await.unwrap_err(),
             RemoveError::Unsafe {
-                changed: 3,
+                changed: 1,
                 unpushed: 0
             }
         );
@@ -835,8 +891,6 @@ mod tests {
             .unwrap();
         assert!(t.merged);
         assert_eq!(t.unpushed, Some(0));
-        std::fs::remove_file(two.join(".env")).unwrap();
-        std::fs::remove_dir_all(two.join("secrets")).unwrap();
         let r = remove(&repo, &two, false, true).await.unwrap();
         assert!(r.ok && r.branch_deleted);
         assert!(!two.exists());

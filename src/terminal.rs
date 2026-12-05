@@ -859,6 +859,22 @@ mod tests {
             "no verbatim prefix for the shell: {}",
             dir.display()
         );
+        // The board and the transcript fallback can spell one folder differently; a
+        // session terminal must get the same folder either way or its running shell
+        // is refused as "terminal folder changed".
+        let mut spellings = vec![
+            format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR),
+            dir.join(".").display().to_string(),
+        ];
+        #[cfg(windows)]
+        spellings.extend([
+            format!(r"\\?\{}", dir.display()),
+            dir.display().to_string().to_uppercase(),
+            dir.display().to_string().replace('\\', "/"),
+        ]);
+        for spelling in spellings {
+            assert_eq!(checked_dir(&spelling).as_ref(), Some(&dir), "{spelling}");
+        }
         assert!(checked_dir("relative/path").is_none());
         assert!(checked_dir("/definitely/not/here/seeagents").is_none());
         let file = tmp.join(format!("seeagents-term-{}", uuid::Uuid::new_v4()));

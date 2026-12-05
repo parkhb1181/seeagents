@@ -3,6 +3,16 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it } from 'vitest';
 import type { Schedule } from '../types';
 import { ScheduleForm } from './Library';
+import { ListState } from './ui';
+
+it('offers a retry when a library list fails to load', () => {
+  const base = { errorKey: 'library.artifactsError' as const, title: 'none', body: 'none' };
+  const failed = renderToStaticMarkup(createElement(ListState, { ...base, error: 'timeout', loading: false, onRetry() {} }));
+  expect(failed).toContain('timeout');
+  expect(failed).toMatch(/<button[^>]*>Retry<\/button>/);
+  const loading = renderToStaticMarkup(createElement(ListState, { ...base, error: null, loading: true, slow: true }));
+  expect(loading).toContain('skeleton');
+});
 
 const props = { folders: ['/project'], onClose() {}, onSaved() {} };
 

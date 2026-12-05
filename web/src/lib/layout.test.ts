@@ -145,6 +145,15 @@ describe('close and focus', () => {
     expect(s.focus).toBe(0);
   });
 
+  it('closes the pane of a trashed session and leaves the rest alone', () => {
+    const s = run(withPanes(['a', 'b', 'c'], 2), { type: 'closeRef', ref: ref('b') });
+    expect(ids(s)).toEqual(['a', 'c']);
+    expect(s.focus).toBe(1);
+    const before = withPanes(['a', 'b']);
+    expect(run(before, { type: 'closeRef', ref: ref('b', 'codex') })).toBe(before);
+    expect(run(before, { type: 'closeRef', ref: ref('z') })).toBe(before);
+  });
+
   it('ignores out-of-range indexes', () => {
     const before = withPanes(['a', 'b']);
     expect(run(before, { type: 'close', index: 5 })).toBe(before);

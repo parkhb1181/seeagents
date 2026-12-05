@@ -24,6 +24,7 @@ import { copyText, recallStep, resumeCommand } from '../lib/actions';
 import { canStopTurn, deliveredTo } from '../lib/pane';
 import { PaneAsks } from './Approvals';
 import { useModelCatalog } from './useModelCatalog';
+import { freshInsert, readDraft, saveDraft, type DraftImage } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 
 /** Text handed to the composer from elsewhere in the pane; `seq` changes each time. */
@@ -76,12 +77,6 @@ function shellContext(runs: ShellRun[]): string {
 }
 
 let shellSeq = 0;
-
-interface DraftImage {
-  id: number;
-  path: string;
-  preview: string;
-}
 
 function recentPrompts(history: string[], local: string[]) {
   const recent = new Set<string>();
@@ -138,7 +133,9 @@ export const SessionComposer = memo(function SessionComposer({
   const asks = useMemo(() => approvalsFor(approvals, session.provider, session.id), [approvals, session.provider, session.id]);
   const compacting = useLiveSelect(feed, selCompacting);
   const compacted = useLiveSelect(feed, selCompacted, jsonEqual);
-  const [text, setText] = useState('');
+  // The unsent draft survives showing another session in this pane (see `saveDraft`).
+  const [restored] = useState(() => readDraft(sessionKey(session)));
+  const [text, setText] = useState(restored?.text ?? '');
   const [busy, setBusy] = useState(false);
   const sendLock = useRef(false);
   const stopLock = useRef(false);
@@ -147,9 +144,9 @@ export const SessionComposer = memo(function SessionComposer({
   const [requestCompact, setRequestCompact] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
   const [runs, setRuns] = useState<ShellRun[]>([]);
-  const imageSlots = useRef<DraftImage[]>([]);
-  const imageSeq = useRef(0);
-  const [images, showImages] = useState<DraftImage[]>([]);
+  const imageSlots = useRef<DraftImage[]>(restored?.images ?? []);
+  const imageSeq = useRef(Math.max(0, ...imageSlots.current.map((image) => image.id)));
+  const [images, showImages] = useState<DraftImage[]>(imageSlots.current);
   const setImages = (update: (list: DraftImage[]) => DraftImage[]) => {
     imageSlots.current = update(imageSlots.current);
     showImages(imageSlots.current);
@@ -162,8 +159,11 @@ export const SessionComposer = memo(function SessionComposer({
   const [dropping, setDropping] = useState(false);
   const sentHere = useRef<string[]>([]);
   const recall = useRef(-1);
+  // The insert the pane held when this composer mounted was handled by an earlier one.
+  const handledInsert = useRef(insert?.seq);
   useEffect(() => {
-    if (!insert) return;
+    if (!insert || !freshInsert(insert.seq, handledInsert.current)) return;
+    handledInsert.current = insert.seq;
     recall.current = -1;
     if (insert.mode === 'send') {
       if (sendLock.current || busy || locked) {
@@ -183,6 +183,7 @@ export const SessionComposer = memo(function SessionComposer({
   const [slashAt, setSlashAt] = useState(0);
   const input = useRef<HTMLTextAreaElement>(null);
   const key = sessionKey(session);
+  useEffect(() => saveDraft(key, text, images), [key, text, images]);
   const goWindow = useFocusWindow(session, setNotice);
   const models = useModelCatalog('shared', phoneActive && phoneReady);
   const { meta, update } = useSessionMeta();
@@ -356,6 +357,9 @@ export const SessionComposer = memo(function SessionComposer({
     const submittedMenu = menuDraft.current;
     const clearSubmitted = () => {
       if (override !== undefined) return;
+      // Confirmed after the pane moved on to another session: forget the saved copy too.
+      const saved = readDraft(key);
+      if (saved && saved.text === text) saveDraft(key, '', saved.images.filter((image) => !images.includes(image)));
       if (submittedMenu && menuDraft.current === submittedMenu) finishMenu();
       else setText((current) => current === text ? '' : current);
       setRuns((current) => current.filter((run) => !runs.includes(run)));

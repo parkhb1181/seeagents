@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import { SessionRow, type RowActions } from './SessionRow';
+import { renamedTitle, SessionRow, type RowActions } from './SessionRow';
 import { HistorySessionRow } from './History';
 import { PaneHeader } from './PaneHeader';
 import type { BoardSession, SubagentSummary } from '../types';
@@ -51,6 +51,16 @@ describe('session title rows', () => {
     expect(html).toContain('class="session-label-title row-text">[Mine] Renamed</span>');
     expect(html).toContain('title="[Mine] Renamed · /work/project"');
     expect(html).not.toContain('Provider conversation title');
+  });
+
+  it('saves a rename only when the name changed', () => {
+    // Opening rename and leaving does not pin the automatic title.
+    expect(renamedTitle('  Provider title ', undefined, 'Provider title')).toBeNull();
+    expect(renamedTitle('Mine', 'Mine', 'Provider title')).toBeNull();
+    expect(renamedTitle('Mine ', undefined, 'Provider title')).toBe('Mine');
+    // A real change over a custom name is saved; clearing it returns to the automatic title.
+    expect(renamedTitle('Provider title', 'Mine', 'Provider title')).toBe('Provider title');
+    expect(renamedTitle('  ', 'Mine', 'Provider title')).toBe('');
   });
 
   it('masks emails in path attributes and falls back to the project when cwd is missing', () => {

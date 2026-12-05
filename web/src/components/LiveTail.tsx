@@ -1,5 +1,7 @@
 import { MaskedContent } from './MaskedContent';
-import { memo, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { memo, useContext, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { AuthHelpContext, AuthNotice } from './AuthNotice';
+import { isAuthFailure } from '../lib/authFailure';
 import { useT } from '../i18n';
 import { streamBlocks, type StreamBlocks, type Block } from '../lib/blocks';
 import { after, normalize, REPLY_CORRELATION_MS, replyRecord, sameMessage, segmentKey, type EventCursor, type Pending } from '../lib/live';
@@ -41,6 +43,8 @@ function LiveReplyView({ reply }: { reply: LiveReply }) {
   }, [text, visible]);
   const tail = text.slice(chunkStart, visible);
   const typing = !finished || shown.length < text.length;
+  const authHelp = useContext(AuthHelpContext);
+  if (finished && authHelp?.provider === 'claude' && isAuthFailure(text)) return <AuthNotice raw={text.trim()} />;
   return (
     <MaskedContent><div className={typing ? 'md tx-stream tx-typing' : 'md tx-stream'} aria-busy={typing}>
       <span className="sr-only">{t('tx.replying')}</span>

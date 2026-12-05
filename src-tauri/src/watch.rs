@@ -15,6 +15,8 @@ use std::{
 pub const DONE_FLASH: Duration = Duration::from_secs(10);
 /// A board that suddenly grows (e.g. a longer history window) must not flood the desktop.
 pub const MAX_NOTICES_PER_TICK: usize = 3;
+/// How long a session that left the board is still remembered.
+const SEEN_FOR: Duration = Duration::from_secs(30 * 86400);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeKind {
@@ -32,19 +34,19 @@ pub struct Notice {
 #[derive(Default)]
 pub struct Tracker {
     /// `None` until the first board: what is already there at launch is not news.
-    previous: Option<HashMap<String, SessionState>>,
+    /// Each session's last observed state and when, kept while it is briefly off the
+    /// board so its return is not announced again.
+    previous: Option<HashMap<String, (SessionState, Instant)>>,
     done_until: Option<Instant>,
 }
 
 impl Tracker {
     /// Take in a new board; returns the state changes since the last one.
     pub fn update(&mut self, board: &BoardBrief, now: Instant) -> Vec<Notice> {
-        let current: HashMap<String, SessionState> =
-            board.sessions.iter().map(|s| (s.key(), s.state)).collect();
         let mut notices = Vec::new();
         if let Some(previous) = &self.previous {
             for session in &board.sessions {
-                let before = previous.get(&session.key()).copied();
+                let before = previous.get(&session.key()).map(|(state, _)| *state);
                 let kind = match session.state {
                     SessionState::Needs if before != Some(SessionState::Needs) => {
                         Some(NoticeKind::Needs)
@@ -71,7 +73,12 @@ impl Tracker {
                 }
             }
         }
-        self.previous = Some(current);
+        let seen = self.previous.get_or_insert_with(HashMap::new);
+        // The board shows at most 30 days of history.
+        seen.retain(|_, (_, at)| now.saturating_duration_since(*at) < SEEN_FOR);
+        for session in &board.sessions {
+            seen.insert(session.key(), (session.state, now));
+        }
         notices
     }
 
@@ -194,6 +201,26 @@ mod tests {
         );
         assert_eq!(appeared.len(), 1);
         assert_eq!(appeared[0].session.id, "e");
+    }
+
+    #[test]
+    fn a_session_that_briefly_left_the_board_is_not_announced_again() {
+        let mut tracker = Tracker::default();
+        let now = Instant::now();
+        tracker.update(&board(&[("a", Running), ("b", Running)]), now);
+        assert_eq!(
+            tracker
+                .update(&board(&[("a", Needs), ("b", Failed)]), now)
+                .len(),
+            2
+        );
+        assert!(tracker.update(&board(&[]), now).is_empty());
+        assert!(
+            tracker
+                .update(&board(&[("a", Needs), ("b", Failed)]), now)
+                .is_empty(),
+            "same state as before it left"
+        );
     }
 
     #[test]

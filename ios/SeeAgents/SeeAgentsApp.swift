@@ -27,6 +27,8 @@ struct RootView: View {
     @State private var state: PhoneWebView.LoadState = .loading
     @State private var reload = 0
     @State private var retried = false
+    /// The pairing link has loaded; the page finishes pairing in its own time.
+    @State private var pairLoaded = false
 
     var body: some View {
         ZStack {
@@ -49,6 +51,7 @@ struct RootView: View {
                 scanning = false
                 _ = store.add(link)
                 opening = link.pairURL
+                pairLoaded = false
             }
         }
         .sheet(isPresented: $managing) {
@@ -58,6 +61,7 @@ struct RootView: View {
             }, choose: { host in
                 managing = false
                 opening = nil
+                pairLoaded = false
                 store.use(host)
                 reload += 1
             })
@@ -69,6 +73,7 @@ struct RootView: View {
                let link = PairingLink(scanned: args[i + 1]) {
                 _ = store.add(link)
                 opening = link.pairURL
+                pairLoaded = false
             }
             #endif
         }
@@ -82,14 +87,21 @@ struct RootView: View {
             // One quiet retry: the first request after launch can be slow through the relay.
             if case .failed = new, !retried {
                 retried = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { reload += 1 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { reloadPage() }
             }
             if new == .loaded { retried = false }
-            // After the one pairing load, later reloads go to the plain page.
-            if new == .loaded, opening != nil {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { opening = nil }
-            }
+            // Leave the loaded pairing page alone (a slow relay may still be pairing);
+            // only a later reload goes to the plain page.
+            if new == .loaded, opening != nil { pairLoaded = true }
         }
+    }
+
+    private func reloadPage() {
+        if pairLoaded {
+            opening = nil
+            pairLoaded = false
+        }
+        reload += 1
     }
 
     private var isFailed: Bool {
@@ -110,7 +122,7 @@ struct RootView: View {
             Text("PC에서 SeeAgents가 켜져 있는지, 같은 네트워크(또는 중계)에 연결돼 있는지 확인하세요.")
                 .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
             HStack(spacing: 10) {
-                Button { reload += 1 } label: { Text("다시 시도").foregroundStyle(onAccent) }.buttonStyle(.borderedProminent)
+                Button { reloadPage() } label: { Text("다시 시도").foregroundStyle(onAccent) }.buttonStyle(.borderedProminent)
                 Button("다른 PC") { managing = true }.buttonStyle(.bordered)
             }
         }

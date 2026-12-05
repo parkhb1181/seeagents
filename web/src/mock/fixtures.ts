@@ -39,7 +39,7 @@ type Ev = [kind: ChatEvent['kind'], text: string, file?: string, failed?: boolea
 
 /** One reply that uses every kind of formatting, so each provider's look can be compared. */
 const SHOWCASE: Ev[] = [
-  ['user', '세션 목록 정렬 버그를 찾아서 고치고, 바뀐 점을 표로 정리해 줘.'],
+  ['user', 'Find and fix the session list sort bug, then sum up the changes in a table.'],
   ['command', 'rg -n "sort_by" src/sessions.rs'],
   ['result', '412:    list.sort_by(|a, b| b.modified.cmp(&a.modified));'],
   ['command', 'Read src/sessions.rs'],
@@ -47,16 +47,16 @@ const SHOWCASE: Ev[] = [
   ['result', 'test result: ok. 4 passed; 0 failed'],
   ['diff', '-    list.sort_by(|a, b| b.modified.cmp(&a.modified));\n+    list.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));', 'src/sessions.rs'],
   ['assistant', [
-    '## 원인',
+    '## Cause',
     '',
-    '수정 시각이 **같은 세션 두 개**가 있으면 `sort_by`가 순서를 보장하지 않아, 새로 고칠 때마다 목록이 뒤바뀌었습니다.',
+    'When **two sessions share a modified time**, `sort_by` keeps no fixed order, so the list reshuffled on every refresh.',
     '',
-    '### 바꾼 점',
+    '### Changes',
     '',
-    '1. 시각이 같으면 `id`로 한 번 더 정렬합니다.',
-    '2. 테스트를 추가했습니다:',
-    '   - 같은 시각 두 개',
-    '   - 빈 목록',
+    '1. Ties are now broken by `id`.',
+    '2. Added tests for:',
+    '   - two equal times',
+    '   - an empty list',
     '',
     '```rust',
     'list.sort_by(|a, b| {',
@@ -64,15 +64,15 @@ const SHOWCASE: Ev[] = [
     '});',
     '```',
     '',
-    '| 항목 | 전 | 후 |',
+    '| Item | Before | After |',
     '|---|---|---|',
-    '| 같은 시각 정렬 | 무작위 | `id` 순 |',
-    '| 테스트 | 2개 | 4개 |',
-    '| 새로 고침 깜빡임 | 있음 | 없음 |',
+    '| Equal-time order | Random | By `id` |',
+    '| Tests | 2 | 4 |',
+    '| Flicker on refresh | Yes | No |',
     '',
-    '> 참고: 다른 정렬 코드(`board.rs`)는 이미 `then_with`를 쓰고 있었습니다.',
+    '> Note: the other sort (`board.rs`) already used `then_with`.',
     '',
-    '자세한 내용은 [Rust 문서](https://doc.rust-lang.org/std/cmp/enum.Ordering.html#method.then_with)를 보세요.',
+    'See the [Rust docs](https://doc.rust-lang.org/std/cmp/enum.Ordering.html#method.then_with) for details.',
   ].join('\n')],
 ];
 
@@ -377,27 +377,27 @@ export const SESSIONS: MockSession[] = [
   },
   {
     // A long first request with a [tag] and an absolute path, as the list gets them.
-    session: session(8, 'antigravity', 'seeagents', '[SeeAgents] 먼저 /Users/demo/project/seeagents/web 에서 사이드바 가독성을 점검하고 고쳐 줘', 'running', {
+    session: session(8, 'antigravity', 'seeagents', 'Make the sidebar easier to read', 'running', {
       model: 'gemini-demo-pro',
       doing: 'Reading Sidebar.tsx',
       elapsed_seconds: 540,
       tool_calls: 12,
       subagents: [
         // Antigravity repeats the session's own request as an agent: left out of the list.
-        sub('ag-1', 'agent', '[SeeAgents] 먼저 /Users/demo/project/seeagents/web 에서 사이드바 가독성을 점검하고 고쳐 줘', 'running', 540, 12, 80_000, 'Reading Sidebar.tsx'),
+        sub('ag-1', 'agent', 'Make the sidebar easier to read', 'running', 540, 12, 80_000, 'Reading Sidebar.tsx'),
         sub('ag-2', 'browser', 'Take before and after screenshots', 'running', 120, 4, 20_000, 'Opening http://localhost:5174'),
       ],
     }),
     ageSeconds: 3,
     base: events([
-      ['user', '[SeeAgents] 먼저 /Users/demo/project/seeagents/web 에서 사이드바 가독성을 점검하고 고쳐 줘'],
+      ['user', 'Make the sidebar easier to read'],
       ['assistant', 'Sidebar.tsx 와 index.css 를 읽는 중입니다.'],
       ...SHOWCASE,
     ]),
     subEvents: {},
   },
   {
-    session: session(9, 'claude', 'seeagents', '[조사 대상] Orca 하나만 깊게: 세션 목록 구조와 상태 표시를 비교해 줘', 'done', {
+    session: session(9, 'claude', 'seeagents', 'Review how the session list shows each state', 'done', {
       doing: 'Summary written',
       elapsed_seconds: 1300,
       tool_calls: 40,
@@ -405,7 +405,7 @@ export const SESSIONS: MockSession[] = [
     ageSeconds: 30 * 60,
     base: events(
       [
-        ['user', '[조사 대상] Orca 하나만 깊게: 세션 목록 구조와 상태 표시를 비교해 줘'],
+        ['user', 'Review how the session list shows each state'],
         ['assistant', 'Orca 의 세션 목록은 폴더별로 묶고 상태를 점 하나로 보여 줍니다.'],
         ...SHOWCASE,
       ],

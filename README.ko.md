@@ -1,40 +1,56 @@
 <div align="center">
 
-<img src="web/public/brand/seeagents-mark.svg" alt="" width="88" />
+<a href="https://github.com/parkhb1181/seeagents/releases/latest"><img src="docs/brand/banner.png" alt="SeeAgents. 설치하고, 켜면 끝. 모든 에이전트가 한눈에." width="100%" /></a>
 
 # SeeAgents
 
-**돌리고 있는 Claude Code·Codex·Antigravity 세션과 하위 에이전트, 그리고 어느 계정에 한도가 남았는지를 한 창에서 봅니다.**
+### 설치하고, 켜면 끝.
 
-Windows · macOS · 한국어 · English · 日本語 · 简体中文 · [English README](README.md)
+<p>돌리고 있는 Claude Code·Codex·Antigravity 세션을 한 창에서 보고,<br />
+어느 계정에 한도가 남았는지도 한눈에 확인합니다.</p>
+
+[![Latest release](https://img.shields.io/github/v/release/parkhb1181/seeagents?style=flat-square&color=B6FF00&labelColor=111111)](https://github.com/parkhb1181/seeagents/releases/latest)
+![Windows · macOS](https://img.shields.io/badge/Windows%20%C2%B7%20macOS-111111?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/license-MIT-B6FF00?style=flat-square&labelColor=111111)](LICENSE)
+
+**[Windows용 내려받기](https://github.com/parkhb1181/seeagents/releases/latest)** &nbsp;·&nbsp;
+**[macOS용 내려받기](https://github.com/parkhb1181/seeagents/releases/latest)**
+
+<sub>한국어 · English · 日本語 · 简体中文 &nbsp;|&nbsp; [English README](README.md)</sub>
 
 </div>
 
-<p align="center">
-  <img src="docs/screenshots/split-drag-preview.jpg" alt="왼쪽 세션 목록, 오른쪽 세션 칸, 세션을 칸 오른쪽 가장자리로 끌어 나란히 여는 모습" width="800" />
-  <br />
-  <sub>목록의 세션을 칸 위로 끌어 놓기: 가운데는 바꾸기, 양쪽 가장자리는 나누기. (데모 데이터)</sub>
-</p>
-
 ---
 
-## 왜 만들었나
+## 세 단계면 시작합니다
+
+1. **내려받기** — [최신 릴리스](https://github.com/parkhb1181/seeagents/releases/latest)에서 내 컴퓨터에 맞는 설치 파일을 받습니다.
+2. **SeeAgents 켜기** — Claude Code·Codex·Antigravity 세션을 알아서 찾습니다. 따로 설정할 것은 없습니다.
+3. **하던 일 계속하기** — 에이전트가 나를 기다리면 작업 표시줄(메뉴 막대)의 얼굴이 알려 줍니다.
+
+## 이런 걸 해 줍니다
+
+<p align="center"><img src="docs/brand/needs-you.jpg" alt="권한 요청을 기다리는 에이전트가 맨 위에 허용·거절 버튼과 함께 보이는 화면" width="100%" /></p>
+
+<p align="center"><img src="docs/brand/quota.jpg" alt="Codex·Claude·Antigravity 계정별 5시간·주간 한도 카드" width="100%" /></p>
+
+<p align="center"><img src="docs/brand/side-by-side.jpg" alt="Claude Code·Codex·Antigravity 세션을 세 칸에 나란히 띄운 화면" width="100%" /></p>
+
+<p align="center"><img src="docs/brand/tray-faces.jpg" alt="트레이 아이콘 표정 다섯 가지: 대기, 작업 중, 확인 필요, 완료, 실패" width="100%" /></p>
+
+## 왜 SeeAgents인가
 
 터미널 하나에는 Claude Code, 다른 하나에는 Codex, 가끔은 Antigravity까지 띄워 두면 각자 알아서 하위 에이전트를
 돌립니다. 그러다 하나는 내가 못 본 승인 요청에서 멈춰 있고, 다른 계정은 작업 중간에 5시간 한도에 걸립니다.
-SeeAgents는 그걸 한눈에 보려고 만든 창입니다.
+SeeAgents는 이걸 한곳에 모아 줍니다.
 
-- **이미 돌리고 있는 세션을 그대로 봅니다.** SeeAgents에서 새로 시작할 필요가 없습니다. Claude Code·Codex·
-  Antigravity가 이 컴퓨터에 남기는 세션 기록을 읽습니다.
-- **한도를 압니다.** 서비스마다 계정이 여러 개여도 5시간·주간 한도를 계정별로 보여 주고, 떨어지기 전에 어느
-  계정으로 바꿀지 알려 줍니다.
-- **작은 네이티브 앱입니다.** Rust 백엔드와 Tauri 셸로 만들었고, 폰을 연결하거나 외부 알림을 켜지 않는 한 세션
-  내용은 이 컴퓨터를 떠나지 않습니다.
+- **쓰던 방식 그대로 둡니다.** 터미널과 앱은 지금처럼 쓰세요. SeeAgents는 Claude Code·Codex·Antigravity가 이
+  컴퓨터에 남기는 세션 기록을 읽습니다.
+- **한도를 알려 줍니다.** 계정마다 5시간·주간 한도를 보여 주고, 떨어지기 전에 어느 계정으로 바꿀지 알려 줍니다.
+- **이 컴퓨터 안에서 돌아갑니다.** Rust와 Tauri로 만든 작은 네이티브 앱입니다. 폰을 연결하거나 외부 알림을 켜지
+  않는 한 세션 내용은 이 컴퓨터를 떠나지 않습니다.
 
-**이런 분께는 맞지 않습니다:** 터미널 하나에서 에이전트 하나만 쓰고 한도에 걸릴 일이 없는 분, Linux가 필요한 분
-(지금은 Windows와 macOS만 지원).
-
-## 화면에서 보이는 것
+## 보여 주는 것 전부
 
 SeeAgents는 실시간으로 이런 것을 보여 줍니다.
 

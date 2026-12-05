@@ -89,7 +89,7 @@ fn db_time(raw: &str) -> Option<SystemTime> {
     let raw = raw.trim();
     chrono::DateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f%:z")
         .ok()
-        .map(|d| SystemTime::from(d.with_timezone(&chrono::Utc)))
+        .and_then(|d| super::subagents::system_time(d.with_timezone(&chrono::Utc)))
         .or_else(|| parse_timestamp(raw))
         .filter(|t| *t > SystemTime::UNIX_EPOCH)
 }
@@ -211,21 +211,32 @@ struct Scan {
 #[derive(serde::Deserialize, serde::Serialize, Default)]
 #[serde(default)]
 struct LargeStep {
-    #[serde(rename = "type")]
+    #[serde(
+        rename = "type",
+        deserialize_with = "super::transcript::null_as_default"
+    )]
     kind: String,
     step_index: Option<u64>,
+    #[serde(deserialize_with = "super::transcript::null_as_default")]
     source: String,
+    #[serde(deserialize_with = "super::transcript::null_as_default")]
     model: String,
+    #[serde(deserialize_with = "super::transcript::null_as_default")]
     created_at: String,
+    #[serde(deserialize_with = "super::transcript::null_as_default")]
     input_tokens: u64,
+    #[serde(deserialize_with = "super::transcript::null_as_default")]
     output_tokens: u64,
+    #[serde(deserialize_with = "super::transcript::null_as_default")]
     cache_read_tokens: u64,
+    #[serde(deserialize_with = "super::transcript::null_as_default")]
     tool_calls: Vec<LargeCall>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize, Default)]
 #[serde(default)]
 struct LargeCall {
+    #[serde(deserialize_with = "super::transcript::null_as_default")]
     name: String,
 }
 
@@ -472,7 +483,16 @@ impl Scan {
     }
 }
 
-type ScanCache = HashMap<PathBuf, (u64, Option<SystemTime>, Option<(u64, u64)>, Arc<Scan>)>;
+type ScanCache = HashMap<
+    PathBuf,
+    (
+        u64,
+        Option<SystemTime>,
+        Option<(u64, u64)>,
+        Vec<u8>,
+        Arc<Scan>,
+    ),
+>;
 
 fn scan_cache() -> &'static Mutex<ScanCache> {
     static CACHE: OnceLock<Mutex<ScanCache>> = OnceLock::new();
@@ -489,19 +509,28 @@ pub fn clear_cache() {
 }
 
 /// The transcript's scan, continued from where the last one stopped when the file
-/// only grew.
+/// only grew (a rewrite that keeps growing is scanned again from its start).
 fn scan(path: &Path) -> Option<Arc<Scan>> {
-    let meta = std::fs::metadata(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
     let signature = (meta.len(), meta.modified().ok());
     let identity = super::tokens::file_identity(&meta);
     let cached = scan_cache().lock().ok().and_then(|g| g.get(path).cloned());
     let mut state = match cached {
-        Some((len, modified, id, state)) if id == identity && (len, modified) == signature => {
+        Some((len, modified, id, _, state)) if id == identity && (len, modified) == signature => {
             return Some(state);
         }
-        Some((len, _, id, state)) if id == identity && len < signature.0 => Scan::clone(&state),
+        Some((len, _, id, tail, state))
+            if id == identity
+                && len < signature.0
+                && super::tokens::bytes_before(&file, len) == tail =>
+        {
+            Scan::clone(&state)
+        }
         _ => Scan::default(),
     };
+    let tail = super::tokens::bytes_before(&file, signature.0);
+    drop(file);
     state.advance(path, signature.0).ok()?;
     state.lines = state
         .tail
@@ -519,7 +548,7 @@ fn scan(path: &Path) -> Option<Arc<Scan>> {
         }
         guard.insert(
             path.to_path_buf(),
-            (signature.0, signature.1, identity, Arc::clone(&state)),
+            (signature.0, signature.1, identity, tail, Arc::clone(&state)),
         );
     }
     Some(state)
@@ -867,11 +896,18 @@ pub(super) fn board_sessions(
             .or_else(|| owned_cwd(&conversation.id))
             .or_else(|| infer_cwd(&scan.paths))
             .unwrap_or_default();
-        let named = super::renamed_title(roots, PROVIDER, &conversation.id)
-            .or_else(|| conversation.summary.as_ref()
+        let named = super::renamed_title(roots, PROVIDER, &conversation.id).or_else(|| {
+            conversation
+                .summary
+                .as_ref()
                 .map(|s| super::format_title(&s.title))
-                .filter(|s| !s.is_empty()));
-        let prompt_lines = if named.is_some() { Vec::new() } else { scan.request_lines.clone() };
+                .filter(|s| !s.is_empty())
+        });
+        let prompt_lines = if named.is_some() {
+            Vec::new()
+        } else {
+            scan.request_lines.clone()
+        };
         let title = named.unwrap_or_else(|| super::prompt_title(&scan.request));
         let started = parse_timestamp(&scan.first_ts);
         let end = if status.is_live() { now } else { last };
@@ -1436,7 +1472,8 @@ mod tests {
         assert_eq!(run.status, Status::Running);
         assert!(run.actively_running);
         assert_eq!(run.title, "Running task");
-        let history = super::super::history::history_from(&roots, "Running task", Some(PROVIDER), 10);
+        let history =
+            super::super::history::history_from(&roots, "Running task", Some(PROVIDER), 10);
         assert_eq!(history.total, 1);
         assert_eq!(history.items[0].title, run.title);
 
@@ -1685,6 +1722,39 @@ mod tests {
         let state = scan(&path).unwrap();
         assert_eq!(state.request, "New request");
         assert_eq!(state.tail.len(), 1);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn large_step_tolerates_null_fields() {
+        let step: LargeStep = serde_json::from_str(
+            r#"{"type":"PLANNER_RESPONSE","source":null,"model":null,"created_at":null,
+                "input_tokens":5,"output_tokens":null,"tool_calls":[{"name":null}]}"#,
+        )
+        .expect("null fields must not drop the record");
+        assert_eq!((step.input_tokens, step.tool_calls.len()), (5, 1));
+    }
+
+    #[test]
+    fn a_longer_rewrite_is_scanned_from_its_start() {
+        let (base, roots) = temp_root("rewrite");
+        let root = roots.antigravity[0].clone();
+        let answer = planner(1, json!([]), Some("Answer"));
+        let path = write_transcript(&root, "conv-a", &[user(0, "First"), answer.clone()], 0);
+        assert_eq!(scan(&path).unwrap().requests, 1);
+        // Rewritten in place (same file, so no identity change) and longer.
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{answer}\n{}\n",
+                user(0, "Rewritten first request"),
+                planner(2, json!([]), Some("More"))
+            ),
+        )
+        .unwrap();
+        let state = scan(&path).unwrap();
+        assert_eq!(state.request, "Rewritten first request");
+        assert_eq!(state.requests, 2, "not 3: the old rows are not kept");
         std::fs::remove_dir_all(base).unwrap();
     }
 

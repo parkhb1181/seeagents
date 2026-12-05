@@ -341,6 +341,7 @@
     "discoverResult": "新增 {added} · 更新 {updated}",
     "oauthTitle": "浏览器登录",
     "oauthBody": "不保存密码",
+    "agyHint": "Antigravity：先用官方 agy CLI 登录（在终端运行 agy 并按提示登录），然后点击“{detect}”。",
     "oauthWaiting": "正在等待登录。关闭此窗口后，仍可在浏览器中完成授权。",
     "oauthOpen": "重新打开",
     "oauthCode": "输入登录后显示的代码",

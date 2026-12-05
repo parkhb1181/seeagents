@@ -813,6 +813,16 @@
   align-items: center;
   gap: var(--space-3);
 }
+.add-agy {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  margin: 0;
+}
+.add-agy > :first-child {
+  flex: none;
+  margin-top: 0.15em;
+}
 .grid-form,
 .inline-form {
   display: flex;

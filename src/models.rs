@@ -406,9 +406,22 @@ fn same_login(a: &AccountRecord, b: &AccountRecord) -> bool {
 }
 
 /// Whether a locally discovered login is also present as an OAuth or manual account.
+/// An older local Antigravity login (desktop RPC / Keychain) also counts as one while
+/// the official `agy` CLI account reads the quota.
 pub fn is_duplicate_login(acc: &AccountRecord, all: &[AccountRecord]) -> bool {
     acc.source == AccountSource::LocalAuto
         && all.iter().any(|other| {
-            other.id != acc.id && other.source != AccountSource::LocalAuto && same_login(acc, other)
+            other.id != acc.id
+                && (other.source != AccountSource::LocalAuto && same_login(acc, other)
+                    || superseded_by_agy(acc, other))
         })
+}
+
+fn superseded_by_agy(acc: &AccountRecord, agy: &AccountRecord) -> bool {
+    use crate::providers::antigravity::AGY_ACCOUNT_ID;
+    acc.provider == ProviderKind::Antigravity
+        && acc.id != AGY_ACCOUNT_ID
+        && agy.id == AGY_ACCOUNT_ID
+        && agy.enabled
+        && agy.last_error.is_none()
 }

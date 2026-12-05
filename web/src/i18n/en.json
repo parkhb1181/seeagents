@@ -341,6 +341,7 @@
     "discoverResult": "{added} added · {updated} updated",
     "oauthTitle": "Browser sign-in",
     "oauthBody": "No password stored",
+    "agyHint": "Antigravity: sign in with the official agy CLI (run agy in a terminal and follow its login), then press “{detect}”.",
     "oauthWaiting": "Waiting for sign-in. You can still approve in the browser after closing this window.",
     "oauthOpen": "Reopen",
     "oauthCode": "Enter code shown after sign-in",

@@ -114,7 +114,12 @@ pub fn agent_kind_of(name: &str, cmd: &[String]) -> Option<LogKind> {
     let candidate = candidate.replace('\\', "/");
     let base = strip_exe(&executable);
     let base = base.strip_suffix(".js").unwrap_or(base);
-    if base == "codex" || base.starts_with("codex-") || candidate.contains("/@openai/codex/") {
+    // `codex-<target triple>` is the native binary an npm/brew install runs; other
+    // `codex-*` tools are not the agent.
+    let native_codex = base
+        .strip_prefix("codex-")
+        .is_some_and(|triple| triple.starts_with("x86_64") || triple.starts_with("aarch64"));
+    if base == "codex" || native_codex || candidate.contains("/@openai/codex/") {
         Some(LogKind::Codex)
     } else if base == "claude" || candidate.contains("@anthropic-ai/claude-code/") {
         Some(LogKind::Claude)
@@ -211,19 +216,32 @@ pub fn attribute_writers(sessions: &[SessionProbe], snapshot: &ProcessSnapshot) 
         }
     }
 
-    // 3. Absence only counts when the snapshot can prove it.
+    // 3. Absence only counts when the snapshot can prove it. A multi-session host
+    // hides which sessions it serves, unless Claude's registry already lists them.
+    let hidden_by_host = |kind: LogKind| {
+        !(kind == LogKind::Claude && snapshot.claude_registry_present)
+            && snapshot
+                .processes
+                .iter()
+                .any(|p| p.kind == kind && p.multi_session_host)
+    };
     for (i, session) in sessions.iter().enumerate() {
-        if !attributed[i]
-            && (!snapshot.reliable(session.kind)
-                || snapshot
-                    .processes
-                    .iter()
-                    .any(|p| p.kind == session.kind && p.multi_session_host))
-        {
+        if !attributed[i] && (!snapshot.reliable(session.kind) || hidden_by_host(session.kind)) {
             writers[i] = Writer::Unknown;
         }
     }
     writers
+}
+
+/// Drop agent processes started directly by another agent process of the same kind
+/// (the native binary under the npm `codex.js` wrapper): one session, one process.
+fn drop_wrapped(found: Vec<(AgentProcess, Option<u32>)>) -> Vec<AgentProcess> {
+    let agents: HashMap<u32, LogKind> = found.iter().map(|(p, _)| (p.pid, p.kind)).collect();
+    found
+        .into_iter()
+        .filter(|(p, parent)| parent.and_then(|pid| agents.get(&pid)) != Some(&p.kind))
+        .map(|(p, _)| p)
+        .collect()
 }
 
 /// Windows FILETIME (100ns ticks since 1601) -> Unix seconds.
@@ -334,6 +352,19 @@ fn probe() -> ProcessSnapshot {
     let mut live: HashMap<u32, u64> = HashMap::new();
     let table_readable = !system.processes().is_empty();
     let (mut claude_ok, mut codex_ok) = (table_readable, table_readable);
+    let own = sysinfo::Pid::from_u32(std::process::id());
+    // Our own app-server serves only sessions SeeAgents runs, which the board knows.
+    let ours = |mut pid: sysinfo::Pid| {
+        for _ in 0..16 {
+            match system.process(pid).and_then(|p| p.parent()) {
+                Some(parent) if parent == own => return true,
+                Some(parent) => pid = parent,
+                None => return false,
+            }
+        }
+        false
+    };
+    let mut found = Vec::new();
 
     for (pid, process) in system.processes() {
         let name = process.name().to_string_lossy();
@@ -353,6 +384,9 @@ fn probe() -> ProcessSnapshot {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         let host = is_multi_session_host(&cmd, &exe);
+        if host && ours(*pid) {
+            continue;
+        }
         let cwd = process.cwd().map(Path::to_path_buf);
         if cwd.is_none() && !host {
             // A real agent process we cannot place: absence can no longer be proven.
@@ -361,14 +395,18 @@ fn probe() -> ProcessSnapshot {
                 LogKind::Codex => codex_ok = false,
             }
         }
-        snapshot.processes.push(AgentProcess {
-            pid: pid.as_u32(),
-            kind,
-            cwd,
-            start_time: process.start_time(),
-            multi_session_host: host,
-        });
+        found.push((
+            AgentProcess {
+                pid: pid.as_u32(),
+                kind,
+                cwd,
+                start_time: process.start_time(),
+                multi_session_host: host,
+            },
+            process.parent().map(|p| p.as_u32()),
+        ));
     }
+    snapshot.processes = drop_wrapped(found);
 
     if let Some(home) = dirs::home_dir() {
         let registry = home.join(".claude").join("sessions");
@@ -488,6 +526,34 @@ mod tests {
             None
         );
         assert_eq!(agent_kind_of("python", &args(&["python", "claude"])), None);
+        assert_eq!(
+            agent_kind_of(
+                "codex-x86_64-pc-windows-msvc.exe",
+                &args(&["C:\\npm\\vendor\\codex-x86_64-pc-windows-msvc.exe"])
+            ),
+            Some(LogKind::Codex)
+        );
+        // Other `codex-*` tools are not the agent.
+        assert_eq!(
+            agent_kind_of("codex-acp", &args(&["/usr/local/bin/codex-acp"])),
+            None
+        );
+    }
+
+    #[test]
+    fn npm_wrapper_and_its_native_binary_count_once() {
+        let wrapper = process(1, LogKind::Codex, Some("/work"));
+        let native = process(2, LogKind::Codex, Some("/work"));
+        let other = process(3, LogKind::Codex, Some("/work"));
+        let claude = process(4, LogKind::Claude, Some("/work"));
+        let kept = drop_wrapped(vec![
+            (wrapper.clone(), Some(100)),
+            (native, Some(1)),
+            (other.clone(), Some(100)),
+            // A different kind under an agent is its own agent.
+            (claude.clone(), Some(1)),
+        ]);
+        assert_eq!(kept, [wrapper, other, claude]);
     }
 
     #[test]
@@ -660,6 +726,23 @@ mod tests {
             modified: 2,
         }];
         assert_eq!(attribute_writers(&sessions, &snapshot), [Writer::Unknown]);
+    }
+
+    #[test]
+    fn claude_registry_explains_sessions_of_a_claude_host() {
+        let mut snapshot = ProcessSnapshot::reliable_empty();
+        let mut host = process(1, LogKind::Claude, None);
+        host.multi_session_host = true;
+        snapshot.processes.push(host);
+        let sessions = [SessionProbe {
+            kind: LogKind::Claude,
+            session_id: "dead",
+            cwd: "/work/proj",
+            modified: 2,
+        }];
+        assert_eq!(attribute_writers(&sessions, &snapshot), [Writer::Unknown]);
+        snapshot.claude_registry_present = true;
+        assert_eq!(attribute_writers(&sessions, &snapshot), [Writer::Absent]);
     }
 
     #[test]

@@ -28,7 +28,7 @@ use serde::Serialize;
 use serde_json::Value;
 use status::{
     DONE_VISIBLE_SECONDS, EXPIRE_SECONDS, NeedsSource, Probe, Reported, STALE_SECONDS, Status,
-    TailState, Writer, actively_running, classify, needs_input, tail_state,
+    TailState, Writer, actively_running, classify, needs_input,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -41,7 +41,7 @@ use std::{
 use subagents::{SubagentSummary, iso, parse_timestamp, seconds_between};
 use tokens::{ClaudeUsage, LogKind, TokenUsage, scan_file_cached};
 use transcript::{
-    ChatEvent, EVENT_LIMIT, EventLine, bounded_records, feed, json_events, read_last_events,
+    ChatEvent, EVENT_LIMIT, EventLine, feed, json_events, read_last_events,
     text_content,
 };
 
@@ -830,7 +830,12 @@ fn parse_session(kind: LogKind, path: &Path) -> Option<Parsed> {
 }
 
 fn parse_session_uncached(kind: LogKind, path: &Path) -> Option<Parsed> {
-    let items = bounded_records(path).ok()?;
+    let (items, gap) = File::open(path)
+        .and_then(|mut file| {
+            let size = file.metadata()?.len();
+            transcript::bounded_records_with_gap(&mut file, size)
+        })
+        .ok()?;
     let mut parsed = Parsed::default();
     if kind == LogKind::Codex
         && items
@@ -859,7 +864,7 @@ fn parse_session_uncached(kind: LogKind, path: &Path) -> Option<Parsed> {
         LogKind::Codex => {}
     }
     parsed.lines = feed(&json_events(&items), 6);
-    parsed.tail = tail_state(&items);
+    parsed.tail = status::tail_state_after_gap(&items, gap);
     if parsed.id.is_empty() && parsed.lines.is_empty() {
         return None;
     }
@@ -947,35 +952,41 @@ fn discover(roots: &Roots, now: SystemTime) -> Vec<Candidate> {
     let mut ids = HashSet::new();
     let fresh = |t: SystemTime| seconds_between(now, t) <= roots.thresholds.expire_seconds;
 
+    // `<projects>/<proj>/<sessionId>.jsonl` only; subagent files live deeper.
+    // The first root holding an id wins, and its newest copy there; a copy that is
+    // not shown leaves the id to the next.
+    let mut files = Vec::new();
     for root in roots.claude_dirs() {
-        // `<projects>/<proj>/<sessionId>.jsonl` only; subagent files live deeper.
-        let mut files = Vec::new();
-        jsonl_files(root, 2, &mut files);
-        for (path, modified) in files {
-            let id = path.file_stem().unwrap_or_default().to_os_string();
-            if !ids.insert(id.clone()) {
-                continue;
-            }
-            let mut children = subagents::subagent_files(&path);
-            let activity = children
-                .iter()
-                .map(|child| child.2)
-                .fold(modified, SystemTime::max);
-            if !(fresh(activity) || roots.kept(LogKind::Claude, &id.to_string_lossy()))
-                || !seen.insert(path.clone())
-            {
-                continue;
-            }
-            if let Some(parsed) = parse_session(LogKind::Claude, &path) {
-                children.sort_by_key(|child| child.2);
-                found.push(Candidate {
-                    kind: LogKind::Claude,
-                    children,
-                    path,
-                    activity,
-                    parsed,
-                });
-            }
+        let mut in_root = Vec::new();
+        jsonl_files(root, 2, &mut in_root);
+        in_root.sort_by_key(|(_, modified)| std::cmp::Reverse(*modified));
+        files.extend(in_root);
+    }
+    for (path, modified) in files {
+        let id = path.file_stem().unwrap_or_default().to_os_string();
+        if ids.contains(&id) {
+            continue;
+        }
+        let mut children = subagents::subagent_files(&path);
+        let activity = children
+            .iter()
+            .map(|child| child.2)
+            .fold(modified, SystemTime::max);
+        if !(fresh(activity) || roots.kept(LogKind::Claude, &id.to_string_lossy()))
+            || !seen.insert(path.clone())
+        {
+            continue;
+        }
+        if let Some(parsed) = parse_session(LogKind::Claude, &path) {
+            ids.insert(id);
+            children.sort_by_key(|child| child.2);
+            found.push(Candidate {
+                kind: LogKind::Claude,
+                children,
+                path,
+                activity,
+                parsed,
+            });
         }
     }
     let mut ids = HashSet::new();
@@ -1138,7 +1149,19 @@ fn candidate_writers(candidates: &[Candidate], snapshot: &ProcessSnapshot) -> Ve
             modified: unix_seconds(c.activity),
         })
         .collect();
-    attribute_writers(&probes, snapshot)
+    let mut writers = attribute_writers(&probes, snapshot);
+    // The process snapshot leaves out our own app-server; a session SeeAgents runs
+    // is still served by it.
+    for (writer, c) in writers.iter_mut().zip(candidates) {
+        let provider = match c.kind {
+            LogKind::Claude => crate::models::ProviderKind::Claude,
+            LogKind::Codex => crate::models::ProviderKind::Codex,
+        };
+        if *writer == Writer::Absent && crate::sessions::owns_session(provider, &c.parsed.id) {
+            *writer = Writer::Unknown;
+        }
+    }
+    writers
 }
 
 /// Build the board from explicit roots, clock and process snapshot (pure enough to test).
@@ -1842,13 +1865,15 @@ fn session_file(roots: &Roots, provider: &str, session_id: &str) -> Option<(LogK
         return None;
     }
     match provider {
+        // The first root's newest copy, as on the board.
         "claude" => roots.claude_dirs().into_iter().find_map(|root| {
             let mut files = Vec::new();
             jsonl_files(root, 2, &mut files);
-            files.into_iter().find_map(|(path, _)| {
-                (path.file_stem().and_then(|s| s.to_str()) == Some(session_id))
-                    .then_some((LogKind::Claude, path))
-            })
+            files
+                .into_iter()
+                .filter(|(path, _)| path.file_stem().and_then(|s| s.to_str()) == Some(session_id))
+                .min_by_key(|(_, modified)| std::cmp::Reverse(*modified))
+                .map(|(path, _)| (LogKind::Claude, path))
         }),
         "codex" => codex_files(roots).into_iter().find_map(|(path, _)| {
             (codex_file_id(&path) == session_id).then_some((LogKind::Codex, path))
@@ -1881,11 +1906,11 @@ pub fn trash_session_from(
     trash_selected(roots, provider, session_id, trash, None)
 }
 
-fn trash_selected(
+/// The transcript and, for Claude, its subagent folder.
+fn trash_targets(
     roots: &Roots,
     provider: &str,
     session_id: &str,
-    trash: &Path,
     expected: Option<&Path>,
 ) -> Result<Vec<PathBuf>, String> {
     // Antigravity keeps more than the transcript (database rows, artifacts): its
@@ -1897,14 +1922,25 @@ fn trash_selected(
     if expected.is_some_and(|previous| previous != path) {
         return Err("session transcript changed; refresh the board".into());
     }
-    std::fs::create_dir_all(trash).map_err(|e| e.to_string())?;
-    let mut moved: Vec<(PathBuf, PathBuf, Option<PathBuf>)> = Vec::new();
     let mut targets = vec![path.clone()];
     // Claude keeps subagent transcripts in `<project>/<sessionId>/`.
     let sibling = path.with_extension("");
     if provider == "claude" && sibling.is_dir() {
         targets.push(sibling);
     }
+    Ok(targets)
+}
+
+fn trash_selected(
+    roots: &Roots,
+    provider: &str,
+    session_id: &str,
+    trash: &Path,
+    expected: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
+    let targets = trash_targets(roots, provider, session_id, expected)?;
+    std::fs::create_dir_all(trash).map_err(|e| e.to_string())?;
+    let mut moved: Vec<(PathBuf, PathBuf, Option<PathBuf>)> = Vec::new();
     let info_dir = if cfg!(target_os = "linux") && trash.file_name().is_some_and(|n| n == "files") {
         trash.parent().map(|p| p.join("info"))
     } else {
@@ -2032,7 +2068,6 @@ pub(crate) fn trash_dir() -> Option<PathBuf> {
 /// `POST /api/sessions/trash`
 pub fn trash_session(provider: &str, session_id: &str) -> Result<Vec<PathBuf>, String> {
     let settings = crate::settings::current();
-    let trash = trash_dir().ok_or("no Trash folder on this system")?;
     let expected = (provider == "codex")
         .then(|| {
             BOARD_CODEX_PATHS
@@ -2043,13 +2078,64 @@ pub fn trash_session(provider: &str, session_id: &str) -> Result<Vec<PathBuf>, S
                 .cloned()
         })
         .flatten();
-    trash_selected(
-        &Roots::from_settings(&settings),
-        provider,
-        session_id,
-        &trash,
-        expected.as_deref(),
-    )
+    let roots = Roots::from_settings(&settings);
+    // Windows has no Trash folder to move into: the Recycle Bin goes through the shell.
+    #[cfg(windows)]
+    {
+        let targets = trash_targets(&roots, provider, session_id, expected.as_deref())?;
+        let result = recycle(&targets);
+        clear_caches();
+        result.map_err(|e| format!("could not move to Trash: {e}"))?;
+        Ok(targets)
+    }
+    #[cfg(not(windows))]
+    {
+        let trash = trash_dir().ok_or("no Trash folder on this system")?;
+        trash_selected(&roots, provider, session_id, &trash, expected.as_deref())
+    }
+}
+
+/// Send files and folders to the Recycle Bin in one shell operation, never deleting
+/// outright: an item that cannot be recycled makes the shell ask first.
+#[cfg(windows)]
+fn recycle(paths: &[PathBuf]) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NO_UI, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW,
+        SHFileOperationW,
+    };
+    let from = recycle_list(paths)?;
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: from.as_ptr(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NO_UI | FOF_WANTNUKEWARNING) as u16,
+        ..Default::default()
+    };
+    // SAFETY: `from` is a double-NUL-terminated list that outlives the call.
+    let code = unsafe { SHFileOperationW(&mut op) };
+    if code != 0 {
+        Err(format!("shell error {code:#x}"))
+    } else if op.fAnyOperationsAborted != 0 {
+        Err("cancelled".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Absolute paths, each NUL-terminated, then one more NUL (the shell's list format,
+/// which does not accept `\\?\` paths).
+#[cfg(windows)]
+fn recycle_list(paths: &[PathBuf]) -> Result<Vec<u16>, String> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut list = Vec::new();
+    for path in paths {
+        let absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
+        let text = absolute.to_string_lossy();
+        let text = text.strip_prefix(r"\\?\").filter(|t| !t.starts_with("UNC\\")).unwrap_or(&text);
+        list.extend(std::ffi::OsStr::new(text).encode_wide());
+        list.push(0);
+    }
+    list.push(0);
+    Ok(list)
 }
 
 /// A page of redacted events of one session, from explicit roots. `before` is the
@@ -2827,6 +2913,54 @@ mod tests {
         assert!(trash_session_from(&roots, "claude", "gone", &trash).is_err());
         assert!(trash_session_from(&roots, "claude", "../x", &trash).is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn newest_copy_of_a_duplicate_claude_id_is_shown() {
+        let (base, mut roots) = temp_roots("dup-id");
+        roots.thresholds.expire_seconds = 3600.0;
+        let claude = roots.claude_projects.clone().unwrap();
+        // `a` sorts first by name but is too old for the board.
+        write(&claude.join("a/dup.jsonl"), &claude_rows("dup", ""), 86_400);
+        let mut rows = claude_rows("dup", "");
+        for row in &mut rows {
+            row["cwd"] = json!("/synthetic/newer");
+        }
+        write(&claude.join("b/dup.jsonl"), &rows, 10);
+        let board = build_board_from(&roots, SystemTime::now(), &ProcessSnapshot::reliable_empty(), true);
+        let shown: Vec<_> = all(&board).into_iter().filter(|s| s.id == "dup").collect();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].actual_cwd.as_deref(), Some("/synthetic/newer"));
+        assert_eq!(
+            session_file(&roots, "claude", "dup").map(|(_, p)| p),
+            Some(claude.join("b/dup.jsonl"))
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recycle_list_is_double_nul_terminated_without_verbatim_prefix() {
+        let list = recycle_list(&[
+            PathBuf::from(r"\\?\C:\a\b.jsonl"),
+            PathBuf::from(r"C:\a\b"),
+        ])
+        .unwrap();
+        let text = String::from_utf16(&list).unwrap();
+        assert_eq!(text, "C:\\a\\b.jsonl\0C:\\a\\b\0\0");
+    }
+
+    // Leaves a small file in the real Recycle Bin: run by hand with `--ignored`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn recycle_sends_files_and_folders_to_the_recycle_bin() {
+        let dir = std::env::temp_dir().join(format!("seeagents-recycle-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("s.jsonl"), "{}\n").unwrap();
+        recycle(&[dir.join("s.jsonl"), dir.join("sub")]).unwrap();
+        assert!(!dir.join("s.jsonl").exists() && !dir.join("sub").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -12,6 +12,9 @@ import { AccountField, selectedAccount, useReadyAccounts } from './AccountProfil
 import { errText } from './libraryFormat';
 import { FolderField, ModelFields, ProviderField } from './SessionFields';
 import { useModelCatalog } from './useModelCatalog';
+import { startChoice } from './ModelCard';
+import { useSessionMeta } from '../state/app';
+import { sessionKey } from '../lib/status';
 
 /** "새로 만들기": start a new Claude Code / Codex session in a folder with a first message. */
 export function NewSessionDialog({
@@ -29,6 +32,7 @@ export function NewSessionDialog({
 }) {
   const { t } = useT();
   const models = useModelCatalog('mount');
+  const { update: updateMeta } = useSessionMeta();
   const [provider, setProvider] = useState<BoardProvider>(initialProvider);
   const [cwd, setCwd] = useState(folders[0] ?? '');
   // The board may still be loading when the dialog opens.
@@ -87,6 +91,9 @@ export function NewSessionDialog({
         permission: permission.picks,
         ...(account ? { account } : {}),
       });
+      // The chips and the next messages keep what the session was started with.
+      const chosen = startChoice({ model, effort });
+      if (r.session_id && chosen) updateMeta(sessionKey({ provider, id: r.session_id }), chosen);
       if (r.session_id && onOpen) {
         onOpen({ provider, id: r.session_id });
         onClose();

@@ -1,6 +1,6 @@
 import { SessionLabel } from './SessionLabel';
 import { IconButton } from './common';
-import { useEffect, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
 import { AppWindow, ArrowLeft, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Terminal as TerminalSquare, X } from 'lucide-react';
 import { phoneMode } from '../lib/phone';
 import { PortLinks } from './PortLinks';
@@ -33,6 +33,45 @@ function paneCopyItems(
       ? [{ key: 'title', label: t('act.copyTitle'), shortcut: 't', onSelect: () => copy(session.title, t('act.copiedTitle')) }]
       : []),
   ];
+}
+
+/** Below this header width the secondary buttons move into the ⋯ menu (one line at any width). */
+export const PANE_HEAD_COMPACT = 560;
+/** Below this the status text hides too (the title button still names it for screen readers). */
+export const PANE_HEAD_TIGHT = 340;
+
+export interface PaneViewActions {
+  changes: { pressed: boolean; disabled: boolean; onToggle: () => void };
+  review: { pressed: boolean; disabled: boolean; onToggle: () => void };
+  /** Desktop only. */
+  terminal?: { pressed: boolean; disabled: boolean; onToggle: () => void };
+  goWindow?: { disabled: boolean; onSelect: () => void };
+}
+
+/** The header's secondary buttons as ⋯ menu items, for a pane too narrow to show them. */
+export function paneViewItems(actions: PaneViewActions, t: ReturnType<typeof useT>['t']): MenuItem[] {
+  const { changes, review, terminal, goWindow } = actions;
+  return [
+    { key: 'changes', label: t('pane.changes'), current: changes.pressed, disabled: changes.disabled, onSelect: changes.onToggle },
+    { key: 'review', label: t('review.title'), current: review.pressed, disabled: review.disabled, onSelect: review.onToggle },
+    ...(terminal ? [{ key: 'terminal', label: t('terminal.toggle'), current: terminal.pressed, disabled: terminal.disabled, onSelect: terminal.onToggle }] : []),
+    ...(goWindow ? [{ key: 'window', label: t('pane.goWindow'), disabled: goWindow.disabled, onSelect: goWindow.onSelect }] : []),
+  ];
+}
+
+/** The element's width, kept current (no ResizeObserver, e.g. tests: Infinity). */
+function useWidth(ref: RefObject<HTMLElement | null>): number {
+  const [width, setWidth] = useState(Infinity);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const measure = () => setWidth(el.getBoundingClientRect().width);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [ref]);
+  return width;
 }
 
 /** The elapsed display is the sole consumer of the running session clock.
@@ -100,6 +139,31 @@ export function PaneHeader({
   const [more, setMore] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
   const focusWindow = useFocusWindow(session, setNotice);
+  const head = useRef<HTMLElement>(null);
+  const width = useWidth(head);
+  const compact = width < PANE_HEAD_COMPACT && !mobile;
+  const viewActions: PaneViewActions = {
+    changes: { pressed: changesOnly, disabled: !hasTranscript || (!session && !archive), onToggle: onToggleChanges },
+    review: { pressed: review, disabled: !hasTranscript || !session, onToggle: onToggleReview },
+    ...(!mobile ? {
+      terminal: { pressed: terminal, disabled: !session, onToggle: onToggleTerminal },
+      goWindow: { disabled: !session, onSelect: focusWindow },
+    } : {}),
+  };
+  const copyItems = session ? paneCopyItems(session, t, (text, done) =>
+    copyText(text).then(
+      () => setNotice({ tone: 'ok', text: done }),
+      () => setNotice({ tone: 'error', text: t('act.copyFailed') }),
+    ),
+  ) : [];
+  const viewItems = compact ? paneViewItems(viewActions, t) : [];
+  const moreItems = [...viewItems, ...copyItems.map((item, i) => (i === 0 && viewItems.length ? { ...item, separator: true } : item))];
+  if (onMove) {
+    moreItems.push(
+      { key: 'move-left', label: t('pane.moveLeft'), separator: moreItems.length > 0, disabled: !canMoveLeft, onSelect: () => onMove(-1) },
+      { key: 'move-right', label: t('pane.moveRight'), disabled: !canMoveRight, onSelect: () => onMove(1) },
+    );
+  }
   useEffect(() => {
     if (!notice) return;
     const id = setTimeout(() => setNotice(null), 4000);
@@ -109,7 +173,8 @@ export function PaneHeader({
   return (
     <>
       <header
-        className="pane-head"
+        className={`pane-head${compact ? ' compact' : ''}${width < PANE_HEAD_TIGHT ? ' tight' : ''}`}
+        ref={head}
         data-draggable={onDragHead ? '' : undefined}
         onMouseDown={onDragHead ? (e) => { if (e.button === 0 && startsHeaderDrag(e.target)) onDragHead(e); } : undefined}
       >
@@ -156,39 +221,43 @@ export function PaneHeader({
             {session.status === 'running' && <RunningElapsed startedAt={session.started_at} fallback={session.elapsed_seconds} />}
           </span>
         )}
-        <IconButton
-          label={t('pane.changes')}
-          aria-pressed={changesOnly}
-          disabled={!hasTranscript || (!session && !archive)}
-          onClick={onToggleChanges}
-        >
-          <FileDiff size={16} aria-hidden="true" />
-        </IconButton>
-        <IconButton
-          label={t('review.title')}
-          aria-pressed={review}
-          disabled={!hasTranscript || !session}
-          onClick={onToggleReview}
-        >
-          <GitCompare size={16} aria-hidden="true" />
-        </IconButton>
-        {!mobile && (
-          <IconButton
-            label={t('terminal.toggle')}
-            aria-pressed={terminal}
-            aria-expanded={terminal}
-            disabled={!session}
-            onClick={onToggleTerminal}
-          >
-            <TerminalSquare size={16} aria-hidden="true" />
-          </IconButton>
+        {!compact && (
+          <>
+            <IconButton
+              label={t('pane.changes')}
+              aria-pressed={changesOnly}
+              disabled={viewActions.changes.disabled}
+              onClick={onToggleChanges}
+            >
+              <FileDiff size={16} aria-hidden="true" />
+            </IconButton>
+            <IconButton
+              label={t('review.title')}
+              aria-pressed={review}
+              disabled={viewActions.review.disabled}
+              onClick={onToggleReview}
+            >
+              <GitCompare size={16} aria-hidden="true" />
+            </IconButton>
+            {!mobile && (
+              <IconButton
+                label={t('terminal.toggle')}
+                aria-pressed={terminal}
+                aria-expanded={terminal}
+                disabled={!session}
+                onClick={onToggleTerminal}
+              >
+                <TerminalSquare size={16} aria-hidden="true" />
+              </IconButton>
+            )}
+            {!mobile && (
+              <IconButton label={t('pane.goWindow')} disabled={!session} onClick={focusWindow}>
+                <AppWindow size={16} aria-hidden="true" />
+              </IconButton>
+            )}
+          </>
         )}
-        {!mobile && (
-          <IconButton label={t('pane.goWindow')} disabled={!session} onClick={focusWindow}>
-            <AppWindow size={16} aria-hidden="true" />
-          </IconButton>
-        )}
-        {session && (
+        {moreItems.length > 0 && (
           <div className="pane-more">
             <IconButton
               label={t('pane.more')}
@@ -203,18 +272,7 @@ export function PaneHeader({
                 label={t('pane.more')}
                 align="right"
                 onClose={() => setMore(false)}
-                items={[
-                  ...paneCopyItems(session, t, (text, done) =>
-                    copyText(text).then(
-                      () => setNotice({ tone: 'ok', text: done }),
-                      () => setNotice({ tone: 'error', text: t('act.copyFailed') }),
-                    ),
-                  ),
-                  ...(onMove ? [
-                    { key: 'move-left', label: t('pane.moveLeft'), separator: true, disabled: !canMoveLeft, onSelect: () => onMove(-1) },
-                    { key: 'move-right', label: t('pane.moveRight'), disabled: !canMoveRight, onSelect: () => onMove(1) },
-                  ] : []),
-                ]}
+                items={moreItems}
               />
             )}
           </div>

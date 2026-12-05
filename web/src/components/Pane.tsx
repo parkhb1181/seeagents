@@ -1,5 +1,5 @@
 import { PALETTE_KEY, type PaneCommand } from './CommandPalette';
-import { RewindDialog } from './RewindDialog';
+import { RewindDialog, useUndoAvailable } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
 import type { LineNote } from '../lib/diff';
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
@@ -133,6 +133,8 @@ function PaneView({
   const chapters = meta[here]?.chapters;
   const saveChapter = useCallback((key: string, name: string | null) => update(here, { chapters: { [key]: name } }), [here, update]);
   useEffect(() => setRewindTarget(undefined), [here]);
+  // Asked again after the rewind dialog closes: a restore there leaves a state to undo.
+  const [rewindRevision, setRewindRevision] = useState(0);
   const pending = useSyncExternalStore(pendingOutbox.subscribe, pendingOutbox.get, pendingOutbox.get);
   const [sendRevision, setSendRevision] = useState(0);
   const pendingHere = useMemo(() => pending.filter((p) => p.key === here), [pending, here]);
@@ -201,6 +203,11 @@ function PaneView({
     setSendRevision(n => n + 1);
     pendingOutbox.retry(id, eventsRef.current);
   }, []);
+  const undoAvailable = useUndoAvailable(
+    { provider: paneRef.provider, id: paneRef.id, cwd: session?.cwd ?? null },
+    Boolean(session) && hasTranscript && !phone,
+    rewindRevision,
+  );
   const n = index + 1;
   // Off the board (trashed, or past the board window): a remembered title, never the raw id.
   const title = session ? `${session.title || t('sidebar.untitled')} · ${folderOf(session)}`
@@ -262,7 +269,7 @@ function PaneView({
               onRetry={retry}
               onDiscard={discard}
               rewind={phoneMode() || session.status === 'running' || session.status === 'needs' || state.activeRun || pendingHere.length > 0 ? undefined : onRewind}
-              onUndoRewind={phoneMode() || session.status === 'running' || session.status === 'needs' || state.activeRun || pendingHere.length > 0 ? undefined : () => setRewindTarget(null)}
+              onUndoRewind={!undoAvailable || phoneMode() || session.status === 'running' || session.status === 'needs' || state.activeRun || pendingHere.length > 0 ? undefined : () => setRewindTarget(null)}
               chapters={chapters}
               onChapter={saveChapter}
               fork={!phone && session.provider !== 'antigravity' && session.status !== 'running' && session.status !== 'needs' && !state.activeRun && !pendingHere.length ? onRewind : undefined}
@@ -271,7 +278,7 @@ function PaneView({
             </div>
           </>)}
           {rewindTarget !== undefined && <RewindDialog session={session} target={rewindTarget} messages={rewindMessages}
-            onClose={() => setRewindTarget(undefined)}
+            onClose={() => { setRewindTarget(undefined); setRewindRevision((n) => n + 1); }}
             onBranch={(id) => { setRewindTarget(undefined); if (rewindTarget?.after) onOpenBranch({ provider: session.provider, id }); else onSwitch({ provider: session.provider, id }); }} />}
           <SessionComposer onAgent={onAgent} phoneActive={phoneActive} phoneReady={phoneReady} session={session} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} refreshBoard={refreshBoard} />
           {terminal && !phoneMode() && (

@@ -30,13 +30,36 @@ pub struct Notifier {
     retry_at: Mutex<HashMap<String, DateTime<Utc>>>,
     /// Track previous session % per account to detect 5h recovery
     prev_session: Mutex<HashMap<String, Recovery>>,
+    /// Where sent alerts are kept, so a restart does not send them again.
+    sent_file: Option<std::path::PathBuf>,
 }
 
+/// A failed delivery (no notification service, PowerShell refused) waits this long
+/// before the same alert is tried again, instead of every clock tick.
+const FAILED_RETRY_SECONDS: i64 = 5 * 60;
+
 impl Notifier {
+    #[cfg(test)]
     pub fn new() -> Self {
         Self {
             retry_at: Mutex::new(HashMap::new()),
             prev_session: Mutex::new(HashMap::new()),
+            sent_file: None,
+        }
+    }
+
+    /// A notifier that remembers sent alerts in `file` across restarts.
+    pub fn persistent(file: std::path::PathBuf) -> Self {
+        let now = Utc::now();
+        let mut sent: HashMap<String, DateTime<Utc>> = std::fs::read(&file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        sent.retain(|_, until| *until > now);
+        Self {
+            retry_at: Mutex::new(sent),
+            prev_session: Mutex::new(HashMap::new()),
+            sent_file: Some(file),
         }
     }
 
@@ -206,16 +229,32 @@ impl Notifier {
             // evaluations cannot both send it; a failed/cancelled attempt can retry.
             retry_at.insert(key.to_owned(), now + chrono::Duration::seconds(20));
         }
-        if send.await.is_ok() {
-            self.retry_at.lock().await.insert(
-                key.to_owned(),
-                now + chrono::Duration::hours(cooldown_hours),
-            );
-            true
-        } else {
-            false
+        let ok = send.await.is_ok();
+        let saved = {
+            let mut retry_at = self.retry_at.lock().await;
+            let until = if ok {
+                now + chrono::Duration::hours(cooldown_hours)
+            } else {
+                now + chrono::Duration::seconds(FAILED_RETRY_SECONDS)
+            };
+            retry_at.insert(key.to_owned(), until);
+            ok.then(|| serde_json::to_vec(&*retry_at).ok()).flatten()
+        };
+        if let (Some(file), Some(bytes)) = (self.sent_file.clone(), saved) {
+            let written =
+                tokio::task::spawn_blocking(move || crate::store::write_private(&file, &bytes))
+                    .await;
+            if !matches!(written, Ok(Ok(()))) {
+                tracing::debug!("could not save sent alerts");
+            }
         }
+        ok
     }
+}
+
+/// Reset times move by seconds between readings: alert keys use the 10-minute slot.
+fn reset_slot(reset: DateTime<Utc>) -> i64 {
+    (reset.timestamp() + 300).div_euclid(600)
 }
 
 /// One alert of the reset clock. `key` names the window, its reset and the step, so
@@ -261,7 +300,7 @@ pub fn clock_alerts(
             } else {
                 lang.fill(["5시간 한도", "5h limit", "5時間枠", "5 小时额度"], &[])
             };
-            let base = format!("{}:{}:{}", acc.id, w.id, reset.timestamp());
+            let base = format!("{}:{}:{}", acc.id, w.id, reset_slot(reset));
             // Used up: count down to the moment it is back. The stored reading predates
             // the reset, so "back" is announced from the clock, within 10 minutes after.
             if countdown && left <= 5.0 {
@@ -442,13 +481,7 @@ pub fn low_alerts(
                 ));
             }
             out.push(ClockAlert {
-                // Reset times move by seconds between readings: key on the 10-minute slot.
-                key: format!(
-                    "low:{}:{}:{}:{level}",
-                    acc.id,
-                    w.id,
-                    (reset.timestamp() + 300).div_euclid(600)
-                ),
+                key: format!("low:{}:{}:{}:{level}", acc.id, w.id, reset_slot(reset)),
                 title: lang.fill(
                     ["한도 부족", "Limit running low", "残り枠わずか", "额度不足"],
                     &[],
@@ -625,16 +658,72 @@ mod tests {
                 Ok(())
             }
         };
-        for seconds in [0, 1, 20, 21] {
+        for seconds in [
+            0,
+            1,
+            20,
+            21,
+            FAILED_RETRY_SECONDS - 1,
+            FAILED_RETRY_SECONDS,
+            FAILED_RETRY_SECONDS + 1,
+        ] {
             notifier
                 .send_if_due("reset", now + Duration::seconds(seconds), 12, send())
                 .await;
         }
-        assert_eq!(attempts.into_inner(), 2);
+        assert_eq!(
+            attempts.into_inner(),
+            2,
+            "a failed delivery waits before its retry"
+        );
         notifier
             .quota_clock(&[], now + Duration::hours(13), true, true, &[], Lang::Ko)
             .await;
         assert!(notifier.retry_at.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sent_alerts_survive_a_restart() {
+        let file = std::env::temp_dir()
+            .join(format!("seeagents-alerts-{}", uuid::Uuid::new_v4()))
+            .join("alerts-sent.json");
+        let now = Utc::now();
+        let first = Notifier::persistent(file.clone());
+        assert!(first.send_if_due("k", now, 12, async { Ok(()) }).await);
+        let again = Notifier::persistent(file.clone());
+        assert!(
+            !again
+                .send_if_due("k", now + Duration::minutes(1), 12, async { Ok(()) })
+                .await,
+            "already sent before the restart"
+        );
+        assert!(
+            again
+                .send_if_due("k", now + Duration::hours(13), 12, async { Ok(()) })
+                .await
+        );
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn reset_clock_keys_are_stable_when_the_reset_time_jitters() {
+        let reset = DateTime::parse_from_rfc3339("2026-12-02T15:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let now = reset - Duration::minutes(10);
+        let key = |r| {
+            clock_alerts(
+                &[acc(vec![win("five_hour", 18000, 0.0, r)])],
+                now,
+                true,
+                true,
+                Lang::En,
+            )[0]
+            .key
+            .clone()
+        };
+        assert_eq!(key(reset), key(reset + Duration::seconds(2)));
+        assert_eq!(key(reset), key(reset - Duration::seconds(2)));
     }
 
     #[test]

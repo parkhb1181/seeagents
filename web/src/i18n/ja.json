@@ -350,7 +350,12 @@
     "provider": "サービス",
     "label": "名前",
     "plan": "プラン",
-    "manualSubmit": "手動で追加"
+    "manualSubmit": "手動で追加",
+    "claudeCliOpened": "Claude Code 公式のログインをターミナルで開きました。そこで完了すると、SeeAgents は保存されたログインを読むだけです。",
+    "claudeCliManual": "ターミナルを開けませんでした。ターミナルでこのコマンドを実行して Claude Code でログインしてください。",
+    "claudeCliMissing": "Claude Code（`claude` コマンド）がインストールされていません。インストール後、ターミナルでこのコマンドを実行してください。",
+    "claudeCliWaiting": "ログインの完了を待っています…",
+    "claudeCliDone": "接続済み: {email}"
   },
   "edit": {
     "title": "{name} を編集",

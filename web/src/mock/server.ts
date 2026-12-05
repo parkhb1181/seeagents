@@ -38,6 +38,7 @@ function mockProfile(a: PublicAccount): AccountProfile {
     login_email: state === 'ready' ? a.email : null };
 }
 const oauth = new Map<string, { view: OAuthSessionView; polls: number }>();
+const claudeLogins = new Map<string, number>();
 
 // Phone access: an in-memory stand-in with one fake phone after the first QR.
 let remote: RemoteStatus = { enabled: false, address: null, relay_url: null, relay_connected: false, lan_http: false, offer_expires_at: null, devices: [], max_devices: 5 };
@@ -303,6 +304,20 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
       accounts = accounts.filter((_, i) => i !== at);
       return undefined;
     }
+  }
+  if (seg[0] === 'claude-login') {
+    if (!seg[1]) {
+      const id = `login-demo${claudeLogins.size + 1}`;
+      claudeLogins.set(id, 0);
+      return { id, command: `$env:CLAUDE_CONFIG_DIR='~/.seeagents/profiles/${id}'; claude auth login`, cli_found: true, opened: true };
+    }
+    if (method === 'DELETE') { claudeLogins.delete(seg[1]); return undefined; }
+    const polls = claudeLogins.get(seg[1]);
+    if (polls === undefined) throw notFound();
+    claudeLogins.set(seg[1], polls + 1);
+    if (polls < 2) return { status: 'waiting' };
+    if (accounts.length === 0) accounts = buildAccounts().slice(0, 1);
+    return { status: 'completed', email: 'demo@example.com', added: 1 };
   }
   if (seg[0] === 'oauth') {
     if (seg[1] === 'start') {

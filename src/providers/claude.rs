@@ -63,17 +63,63 @@ fn read_local_claude_email(config_dir: &Path, default_home: Option<&Path>) -> Op
     None
 }
 
-pub async fn discover_local(include_keychain: bool) -> Option<AccountRecord> {
-    let mut account = local_credentials(include_keychain).await?;
-    let credentials = account.credentials.as_ref()?;
-    let profile = fetch_profile(
-        &super::build_http_client(),
-        credentials.access_token.as_deref()?,
-    )
-    .await
-    .ok()?;
-    identify_local(&mut account, &profile)?;
-    Some(account)
+/// The default Claude Code login plus every SeeAgents sign-in folder (accounts added
+/// with the official `claude auth login`), each identified by its Anthropic account.
+pub async fn discover_local_all(include_keychain: bool) -> Vec<AccountRecord> {
+    let client = super::build_http_client();
+    let mut found: Vec<AccountRecord> = Vec::new();
+    let mut candidates = Vec::new();
+    if let Some(acc) = local_credentials(include_keychain).await {
+        candidates.push(acc);
+    }
+    let home = dirs::home_dir();
+    for dir in crate::profiles::homes() {
+        if let Some(acc) = discover_in(home.as_deref(), Some(&dir), include_keychain).await {
+            candidates.push(acc);
+        }
+    }
+    for mut account in candidates {
+        let Some(token) = account
+            .credentials
+            .as_ref()
+            .and_then(|c| c.access_token.clone())
+        else {
+            continue;
+        };
+        let Ok(profile) = fetch_profile(&client, &token).await else {
+            continue;
+        };
+        if identify_local(&mut account, &profile).is_some()
+            && !found.iter().any(|a| a.id == account.id)
+        {
+            found.push(account);
+        }
+    }
+    found
+}
+
+/// Fresh tokens for a local account from any folder it may be signed in to.
+async fn local_token_candidates(include_keychain: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(token) = local_credentials(include_keychain)
+        .await
+        .and_then(|a| a.credentials)
+        .and_then(|c| c.access_token)
+    {
+        out.push(token);
+    }
+    let home = dirs::home_dir();
+    for dir in crate::profiles::homes() {
+        if let Some(token) = discover_in(home.as_deref(), Some(&dir), include_keychain)
+            .await
+            .and_then(|a| a.credentials)
+            .and_then(|c| c.access_token)
+            && !out.contains(&token)
+        {
+            out.push(token);
+        }
+    }
+    out
 }
 
 fn identify_local(account: &mut AccountRecord, profile: &Value) -> Option<()> {
@@ -263,16 +309,22 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
             // A just-discovered credential is already current. On a later sync,
             // only consult Keychain if this process has applied the user's vault setting.
             let vault_allowed = crate::settings::applied().is_some_and(|s| s.credential_vault);
-            let fresh = local_credentials(vault_allowed)
-                .await
-                .and_then(|acc| acc.credentials)
-                .and_then(|creds| creds.access_token)
-                .filter(|fresh| fresh != &token)
-                .ok_or(e)?;
-            let profile = fetch_profile(client, &fresh).await?;
-            if !profile_matches_account(account, &profile) {
-                return Err("The active Claude login does not match this account".into());
+            // The login may live in the default folder or in a SeeAgents sign-in folder.
+            let mut matched = None;
+            for fresh in local_token_candidates(vault_allowed).await {
+                if fresh == token {
+                    continue;
+                }
+                if let Ok(profile) = fetch_profile(client, &fresh).await
+                    && profile_matches_account(account, &profile)
+                {
+                    matched = Some((fresh, profile));
+                    break;
+                }
             }
+            let Some((fresh, profile)) = matched else {
+                return Err(e);
+            };
             let usage = fetch_usage(client, &fresh).await?;
             account.credentials.as_mut().unwrap().access_token = Some(fresh);
             verified_profile = Some(profile);

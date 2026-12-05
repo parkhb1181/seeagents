@@ -350,7 +350,12 @@
     "provider": "서비스",
     "label": "이름",
     "plan": "플랜",
-    "manualSubmit": "직접 추가"
+    "manualSubmit": "직접 추가",
+    "claudeCliOpened": "Claude Code 공식 로그인이 터미널에서 열렸습니다. 거기서 마치면 SeeAgents는 저장된 로그인만 읽습니다.",
+    "claudeCliManual": "터미널을 열지 못했습니다. 터미널에서 이 명령을 실행해 Claude Code로 로그인하세요.",
+    "claudeCliMissing": "Claude Code(`claude` 명령)가 설치되어 있지 않습니다. 설치한 뒤 터미널에서 이 명령을 실행하세요.",
+    "claudeCliWaiting": "로그인이 끝나기를 기다리는 중…",
+    "claudeCliDone": "연결됨: {email}"
   },
   "edit": {
     "title": "{name} 편집",

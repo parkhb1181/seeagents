@@ -30,9 +30,46 @@ pub fn is_placeholder_label(label: &str) -> bool {
     )
 }
 
+/// Usage endpoints answer 429 readily. After one, an account is left alone for 15
+/// minutes, doubling up to 2 hours while they keep coming; a good reading clears it.
+const BACKOFF_BASE_MINUTES: i64 = 15;
+const BACKOFF_MAX_STEP: u32 = 4;
+
+fn backoff() -> &'static std::sync::Mutex<std::collections::HashMap<String, (chrono::DateTime<Utc>, u32)>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (chrono::DateTime<Utc>, u32)>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default)
+}
+
+fn is_rate_limited(error: &str) -> bool {
+    error.contains("429")
+}
+
+/// When `id` may be asked again after a run of 429s (`None`: now).
+pub fn backoff_until(id: &str, now: chrono::DateTime<Utc>) -> Option<chrono::DateTime<Utc>> {
+    let map = backoff().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(id).map(|(until, _)| *until).filter(|until| *until > now)
+}
+
+fn note_result(id: &str, rate_limited: bool, now: chrono::DateTime<Utc>) {
+    let mut map = backoff().lock().unwrap_or_else(|e| e.into_inner());
+    if !rate_limited {
+        map.remove(id);
+        return;
+    }
+    let step = map.get(id).map_or(1, |(_, s)| (s + 1).min(BACKOFF_MAX_STEP));
+    let wait = chrono::Duration::minutes(BACKOFF_BASE_MINUTES << (step - 1));
+    map.insert(id.to_owned(), (now + wait, step));
+}
+
 /// Refreshes quota & banked resets for a single account record in-place.
 pub async fn sync_account(client: &Client, account: &mut AccountRecord) {
     if account.source == AccountSource::Manual && account.credentials.is_none() {
+        return;
+    }
+    // Still backing off after 429s: keep the last reading instead of asking again.
+    if backoff_until(&account.id, Utc::now()).is_some() {
         return;
     }
 
@@ -42,7 +79,13 @@ pub async fn sync_account(client: &Client, account: &mut AccountRecord) {
         ProviderKind::Antigravity => antigravity::sync(client, account).await,
     };
 
-    account.last_synced_at = Some(Utc::now());
+    let now = Utc::now();
+    note_result(
+        &account.id,
+        result.as_ref().err().is_some_and(|e| is_rate_limited(e)),
+        now,
+    );
+    account.last_synced_at = Some(now);
     match result {
         Ok(()) => {
             account.last_error = None;
@@ -77,11 +120,11 @@ pub async fn discover_local_accounts(
         }
     }
 
-    if settings.provider_enabled(ProviderKind::Claude)
-        && let Some(mut acc) = claude::discover_local(include_keychain).await
-    {
-        sync_account(client, &mut acc).await;
-        found.push(acc);
+    if settings.provider_enabled(ProviderKind::Claude) {
+        for mut acc in claude::discover_local_all(include_keychain).await {
+            sync_account(client, &mut acc).await;
+            found.push(acc);
+        }
     }
 
     found
@@ -95,3 +138,29 @@ fn test_account(provider: ProviderKind) -> AccountRecord {
     }))
     .unwrap()
 }
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::*;
+
+    #[test]
+    fn rate_limits_back_off_and_double_then_clear() {
+        let now = Utc::now();
+        let id = "backoff-test-account";
+        assert!(backoff_until(id, now).is_none());
+        note_result(id, true, now);
+        assert_eq!(backoff_until(id, now), Some(now + chrono::Duration::minutes(15)));
+        note_result(id, true, now);
+        assert_eq!(backoff_until(id, now), Some(now + chrono::Duration::minutes(30)));
+        for _ in 0..5 {
+            note_result(id, true, now);
+        }
+        assert_eq!(backoff_until(id, now), Some(now + chrono::Duration::minutes(120)));
+        assert!(backoff_until(id, now + chrono::Duration::minutes(121)).is_none());
+        note_result(id, false, now);
+        assert!(backoff_until(id, now).is_none());
+        assert!(is_rate_limited("Claude API HTTP 429 Too Many Requests"));
+        assert!(!is_rate_limited("Claude API HTTP 401 Unauthorized"));
+    }
+}
+

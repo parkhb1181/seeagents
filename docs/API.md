@@ -182,7 +182,7 @@ Body: a partial `Settings` object. Returns the full object after the change.
 | `notifications.limitLow`, `notifications.limitLowLevels` | bool, array of up to 4 integers (1–90) | alerts when remaining quota falls to a threshold; empty thresholds disable this alert |
 | `prices` | array of up to 40 objects `{model,input,output,cacheWrite?,cacheRead?}` | USD per million tokens; longest model prefix wins. Optional cache rates default to input. |
 | `notifications.quietHours` | `{enabled, start, end}` | `enabled` is boolean. Start and end are local times in `HH:MM` format. |
-| `refresh.quota` | `"adaptive"` or `60` `120` `300` `900` `1800` (seconds) | background quota refresh interval; adaptive = 3 min while the API is in use, 15 min otherwise |
+| `refresh.quota` | `"adaptive"` or `60` `120` `300` `900` `1800` (seconds) | background quota refresh interval; adaptive = 10 min while the API is in use, 15 min otherwise; an account that answers 429 is left alone for 15 min, doubling up to 2 h |
 | `privacy.redactSecrets` | bool | controls masking on board and transcript-event paths. See Redaction for the legacy list and detail exceptions. |
 | `privacy.telemetry` | must be `false` | there is no telemetry |
 | `updates.auto` | bool | toggles the desktop shell's background update check/download and stores the backend updater preferences |

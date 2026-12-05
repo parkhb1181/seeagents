@@ -350,7 +350,12 @@
     "provider": "服务商",
     "label": "名称",
     "plan": "套餐",
-    "manualSubmit": "手动添加"
+    "manualSubmit": "手动添加",
+    "claudeCliOpened": "已在终端中打开 Claude Code 官方登录。在那里完成后，SeeAgents 只读取保存的登录。",
+    "claudeCliManual": "无法打开终端。请在终端中运行此命令，用 Claude Code 登录。",
+    "claudeCliMissing": "未安装 Claude Code（`claude` 命令）。安装后请在终端中运行此命令。",
+    "claudeCliWaiting": "正在等待登录完成…",
+    "claudeCliDone": "已连接：{email}"
   },
   "edit": {
     "title": "编辑 {name}",

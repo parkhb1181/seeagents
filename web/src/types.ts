@@ -412,3 +412,18 @@ export interface HandoffResp {
   account_label: string;
   cwd: string;
 }
+
+/** `POST /api/claude-login`: a terminal running `claude auth login` was opened (or not). */
+export interface ClaudeLoginStart {
+  id: string;
+  command: string;
+  cli_found: boolean;
+  opened: boolean;
+}
+
+/** `GET /api/claude-login/{id}`. */
+export interface ClaudeLoginState {
+  status: 'waiting' | 'completed';
+  email?: string;
+  added?: number;
+}

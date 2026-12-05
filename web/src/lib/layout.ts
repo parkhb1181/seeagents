@@ -225,6 +225,17 @@ export function phoneLayout(input: LayoutState): LayoutState {
   return { view: layout.view, panes, focus: Math.max(0, focus), sidebarOpen: layout.sidebarOpen };
 }
 
+let startupDone = false;
+
+/** Whether this workspace mount should start empty: only the first one after the app
+ * opens, when layouts are not restored. Coming back from Settings or Accounts mounts
+ * the workspace again; that must keep the panes (and their terminal shells). */
+export function startsWithoutLayout(restoreLayout: boolean): boolean {
+  const first = !startupDone;
+  startupDone = true;
+  return first && !restoreLayout;
+}
+
 export function layoutReducer(state: LayoutState, action: LayoutAction): LayoutState {
   const last = Math.max(0, state.panes.length - 1);
   switch (action.type) {

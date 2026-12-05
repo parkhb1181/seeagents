@@ -21,7 +21,7 @@ import { phoneMode } from '../lib/phone';
 import { Splitter, drawnSizes } from '../components/Splitter';
 import { Mark, Skeleton, StateCard } from '../components/ui';
 import { useT } from '../i18n';
-import { EMPTY_LAYOUT, MAX_PANES, columnsOf, layoutReducer, paneKey, phoneLayout, type SplitSide } from '../lib/layout';
+import { EMPTY_LAYOUT, MAX_PANES, columnsOf, layoutReducer, paneKey, phoneLayout, startsWithoutLayout, type SplitSide } from '../lib/layout';
 import { parseOpenKey, soloHash } from '../lib/route';
 import { api, ApiError } from '../api';
 import { onNewCredentials } from '../lib/auth';
@@ -233,13 +233,14 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     }
     const saved = settings.layout;
     const remote = phoneMode();
-    if (!settings.sessions.restoreLayout) {
+    const empty = startsWithoutLayout(settings.sessions.restoreLayout);
+    if (empty) {
       discardLayoutTerminals(saved.panes, remote, api.closeTerminal);
     }
     const restoredLayout = remote ? phoneLayout(saved) : saved;
     dispatch({
       type: 'restore',
-      layout: settings.sessions.restoreLayout ? restoredLayout : { view: 'split', panes: [], focus: 0, sidebarOpen: saved.sidebarOpen },
+      layout: empty ? { view: 'split', panes: [], focus: 0, sidebarOpen: saved.sidebarOpen } : restoredLayout,
     });
     savedLayout.current = JSON.stringify(saved);
     setRestored(true);

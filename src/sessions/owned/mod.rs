@@ -291,6 +291,64 @@ pub async fn stop(provider: ProviderKind, id: &str) -> StopResult {
     }
 }
 
+/// End the process SeeAgents runs session `id` in, mid-turn too: the session is
+/// going to the trash, so nothing may keep writing (or, on Windows, holding open)
+/// its transcript. Stop only ends a turn and keeps the process for the next
+/// message; this is what lets it go. Codex threads share one app-server, so only
+/// a running turn is interrupted. Waits a moment for the exit; `false` when a
+/// process of ours still runs after that.
+pub async fn close(provider: ProviderKind, id: &str) -> bool {
+    let pid = match provider {
+        ProviderKind::Codex => {
+            if is_busy(provider, id) {
+                let _ = codex::stop_result(id).await;
+            }
+            None
+        }
+        ProviderKind::Antigravity => match acp::close(id).await {
+            Some(pid) => Some(pid),
+            None => stream::close(provider, id).await,
+        },
+        ProviderKind::Claude => stream::close(provider, id).await,
+    };
+    // A process the registry still holds for the session though no reader does.
+    let pid = match pid {
+        Some(pid) => Some(pid),
+        None => {
+            let k = key(provider, id);
+            let orphan = tokio::task::spawn_blocking({
+                let k = k.clone();
+                move || registry::get(&k).and_then(|r| orphan_pid(&r))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(pid) = orphan {
+                terminate(pid).await;
+                registry::ending(&k, pid);
+            }
+            orphan
+        }
+    };
+    match pid {
+        Some(pid) => wait_gone(vec![pid], Duration::from_secs(3))
+            .await
+            .is_empty(),
+        None => true,
+    }
+}
+
+/// The pid of a session's own live process per its record, only while that pid
+/// still names the process started for it (same OS start time).
+fn orphan_pid(rec: &registry::Record) -> Option<u32> {
+    let pid = rec.pid?;
+    (rec.role == registry::Role::Session
+        && rec.state.live()
+        && rec.process_started_at.is_some()
+        && registry::start_time(pid) == rec.process_started_at)
+        .then_some(pid)
+}
+
 /// Let go of sessions idle past `sessions.ownedIdleMinutes` (never one in a turn).
 /// Runs every minute from the server.
 /// Follows Orca (stablyai/orca, MIT): src/main/runtime/agent-session/termination/structured-agent-session-idle-sweep.ts
@@ -471,6 +529,58 @@ mod tests {
         assert!(registry::get(&k).unwrap().last_error.is_none());
         assert!(!run_tracker().lock().unwrap().last_error.contains_key(&k));
         registry::remove(&k);
+    }
+
+    #[tokio::test]
+    async fn closing_a_trashed_session_ends_its_process() {
+        let _slot = test_gate::slot().await;
+        let provider = ProviderKind::Claude;
+        let id = "close-on-trash-regression";
+        let k = key(provider, id);
+        let mut cmd = if cfg!(windows) {
+            let mut c = tokio::process::Command::new("ping");
+            c.args(["-n", "60", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = tokio::process::Command::new("sleep");
+            c.arg("60");
+            c
+        };
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let token = own(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id().unwrap();
+        let mut rec = registry::Record::new(provider, id, registry::Role::Session)
+            .with_process(pid, &token);
+        rec.state = registry::State::Idle;
+        assert_eq!(orphan_pid(&rec), Some(pid));
+        registry::put(rec);
+
+        close(provider, id).await;
+        let exited = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+        let _ = child.start_kill();
+        registry::remove(&k);
+        assert!(exited.is_ok(), "the session's process outlived the trash");
+        assert!(!owns(provider, id));
+    }
+
+    #[test]
+    fn only_a_live_session_process_of_ours_is_an_orphan() {
+        let pid = std::process::id();
+        let mut rec = registry::Record::new(ProviderKind::Claude, "x", registry::Role::Session)
+            .with_process(pid, "t");
+        rec.state = registry::State::Idle;
+        assert_eq!(orphan_pid(&rec), Some(pid));
+        let mut thread = rec.clone();
+        thread.role = registry::Role::Thread;
+        assert_eq!(orphan_pid(&thread), None);
+        let mut ended = rec.clone();
+        ended.state = registry::State::Exited;
+        assert_eq!(orphan_pid(&ended), None);
+        let mut reused = rec;
+        reused.process_started_at = reused.process_started_at.map(|t| t + 1000);
+        assert_eq!(orphan_pid(&reused), None);
     }
 
     #[test]

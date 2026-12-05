@@ -2425,6 +2425,21 @@ pub(super) async fn sweep(limit: Duration) {
     }
 }
 
+/// End the `agy acp` process holding conversation `id`, in a turn or not (its
+/// transcript is going to the trash); its exit lets go of the conversation.
+/// Returns the pid to wait for, `None` when it is not ours.
+pub(super) async fn close(id: &str) -> Option<u32> {
+    let pid = {
+        let owned = OWNED.lock().await;
+        let run = owned.get(&key(AGY, id))?;
+        run.peer.cancel_asks();
+        run.pid
+    };
+    crate::approvals::clear_owned("antigravity", Some(id));
+    terminate(pid).await;
+    Some(pid)
+}
+
 /// App shutdown: cancel running turns and SIGTERM every process. Returns the pids
 /// to wait for (unnamed ones are in the registry; `stream::close_all` lists those).
 pub(super) async fn close_all() -> Vec<u32> {

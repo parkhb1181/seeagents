@@ -1,6 +1,7 @@
 import { PALETTE_KEY, type PaneCommand } from './CommandPalette';
 import { RewindDialog } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
+import type { LineNote } from '../lib/diff';
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react';
 import { ApiError } from '../api';
 import { phoneMode } from '../lib/phone';
@@ -131,6 +132,8 @@ function PaneView({
   const { t } = useT();
   const [changesOnly, setChangesOnly] = useState(false);
   const [review, setReview] = useState(false);
+  // Line notes outlive closing the review (the panel itself unmounts).
+  const [reviewNotes, setReviewNotes] = useState<Map<string, LineNote>>(() => new Map());
   // The folder's terminal folds out under the conversation; open drawers come back after a reload.
   const [terminal, setTerminalState] = useState(() => drawerOpen(sessionKey(paneRef)));
   const setTerminal = useCallback((open: boolean) => { setTerminalState(open); setDrawerOpen(sessionKey(paneRef), open); }, [paneRef]);
@@ -259,11 +262,15 @@ function PaneView({
         <>
           {!hasTranscript ? (
             <div className="tx-wrap"><StateCard title={t('pane.phoneTranscriptUnavailable')} /></div>
-          ) : review ? (
-            <Suspense fallback={<div className="tx-wrap"><Skeleton lines={3} /></div>}>
-              <ReviewPanel key={here} pane={paneRef} title={title} onInsert={onReviewInsert} session={session} events={state.events} running={liveRunning || session.status === 'running' || session.status === 'needs'} />
-            </Suspense>
-          ) : (
+          ) : (<>
+            {review && (
+              <Suspense fallback={<div className="tx-wrap"><Skeleton lines={3} /></div>}>
+                <ReviewPanel key={here} pane={paneRef} title={title} onInsert={onReviewInsert} session={session} events={state.events} running={liveRunning || session.status === 'running' || session.status === 'needs'}
+                  notes={reviewNotes} onNotes={setReviewNotes} />
+              </Suspense>
+            )}
+            {/* Kept mounted under the review, so the reader's place survives it. */}
+            <div style={{ display: review ? 'none' : 'contents' }}>
             <Transcript
               state={state}
               live={session.status === 'running' || liveRunning}
@@ -281,7 +288,8 @@ function PaneView({
               fork={!phone && session.provider !== 'antigravity' && session.status !== 'running' && session.status !== 'needs' && !state.activeRun && !pendingHere.length ? onRewind : undefined}
               prompt={session.status === 'needs' ? undefined : promptActions}
             />
-          )}
+            </div>
+          </>)}
           {rewindTarget !== undefined && <RewindDialog session={session} target={rewindTarget} messages={rewindMessages}
             onClose={() => setRewindTarget(undefined)}
             onBranch={(id) => { setRewindTarget(undefined); if (rewindTarget?.after) onOpenBranch({ provider: session.provider, id }); else onSwitch({ provider: session.provider, id }); }} />}

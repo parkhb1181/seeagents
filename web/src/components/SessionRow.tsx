@@ -26,6 +26,15 @@ function listedSubagents(subs: SubagentSummary[] = [], ...titles: string[]): Sub
 }
 
 /** What a sidebar row can do; one stable object for all rows, so rows skip rendering. */
+/**
+ * The custom title a rename form saves, or null when nothing changed: leaving the field
+ * as it was must not pin the current automatic title as a custom one. Empty clears it.
+ */
+export function renamedTitle(value: string, custom: string | undefined, auto: string): string | null {
+  const next = value.trim();
+  return next === (custom || auto) ? null : next;
+}
+
 export interface RowActions {
   open: (ref: PaneRef) => void;
   openAgent?: OpenAgent;
@@ -161,7 +170,8 @@ export const SessionRow = memo(function SessionRow({
           onSubmit={(e) => {
             e.preventDefault();
             const value = new FormData(e.currentTarget).get('name');
-            actions.update(key, { title: typeof value === 'string' ? value.trim() : '' });
+            const title = renamedTitle(typeof value === 'string' ? value : '', custom, s.title);
+            if (title !== null) actions.update(key, { title });
             actions.rename(null);
           }}
         >

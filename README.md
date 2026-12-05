@@ -4,7 +4,7 @@
 
 # SeeAgents
 
-**See every AI coding agent you are running — and every subagent they spawned — in one window.**
+**Every Claude Code, Codex and Antigravity session you are running — their subagents, and which of your accounts still has quota — in one window.**
 
 Windows · macOS · English · 한국어 · 日本語 · 简体中文 · [한국어 README](README.ko.md)
 
@@ -18,8 +18,25 @@ Windows · macOS · English · 한국어 · 日本語 · 简体中文 · [한국
 
 ---
 
-You run Claude Code in one terminal, Codex in another, and each of them quietly spins up subagents. SeeAgents reads
-their local session logs and shows you, live:
+## Why
+
+You run Claude Code in one terminal, Codex in another, maybe Antigravity too, and each of them quietly spins up
+subagents. Then one of them waits for an approval you never saw, and another account hits its 5-hour limit in the
+middle of a task. SeeAgents is the window for that:
+
+- **It watches the sessions you already have.** Nothing has to be started from SeeAgents: it reads the session
+  logs Claude Code, Codex and Antigravity already write on your computer.
+- **It knows your limits.** With several accounts per provider, it shows each one's 5-hour and weekly quota and
+  tells you which account to switch to before you run out.
+- **It is a small native app.** Rust backend and a Tauri shell; your sessions never leave the computer unless you
+  pair a phone or turn on external notifications.
+
+**Not for you if** you run one agent in one terminal and never hit a limit, or you need Linux (Windows and macOS
+only for now).
+
+## What you see
+
+SeeAgents shows you, live:
 
 - **Which sessions are running, waiting for you, failed, stalled or done** — sorted by urgency.
 - **What each subagent is doing right now** — choose a running session or subagent from **Agents** in the sidebar.
@@ -57,9 +74,17 @@ Download the latest installer from **Releases**:
 | Windows 10/11 (x64) | `SeeAgents_<version>_x64-setup.exe` or `SeeAgents_<version>_x64_en-US.msi` |
 | macOS 13+ (Apple Silicon) | `SeeAgents_<version>_aarch64.dmg` |
 
-At startup SeeAgents automatically discovers local Claude Code, Codex and Antigravity logins. With the
-credential vault enabled, macOS may ask for Keychain permission at startup. Every ten minutes SeeAgents checks
-files and local apps for new logins. To add another account, sign in through the provider in your browser.
+At startup SeeAgents automatically discovers local Claude Code and Codex logins. With the credential vault
+enabled, macOS may ask for Keychain permission at startup. Every ten minutes SeeAgents checks files and local
+apps for new logins. To add another account:
+
+- **Claude** — *Add account → Claude* opens a terminal running Claude Code's own `claude auth login`; SeeAgents
+  only reads the login it saves.
+- **Codex** — sign in through OpenAI in your browser.
+- **Antigravity** — sign in with the `agy` CLI (1.1.11 or newer), then press *Detect local logins*.
+
+Quotas are checked every 10 minutes while the window is open and every 15 minutes otherwise; an account that
+gets rate-limited is left alone for a while.
 
 ## How it decides a session's state
 

@@ -274,6 +274,7 @@ function PaneView({
               onChapter={saveChapter}
               fork={!phone && session.provider !== 'antigravity' && session.status !== 'running' && session.status !== 'needs' && !state.activeRun && !pendingHere.length ? onRewind : undefined}
               prompt={session.status === 'needs' ? undefined : promptActions}
+              provider={paneRef.provider}
             />
             </div>
           </>)}
@@ -287,7 +288,7 @@ function PaneView({
         </>
       ) : archive && (recovering || !(state.error instanceof ApiError && state.error.status === 404)) ? (
         <Transcript state={state} feed={feed} reconnect={reconnect} live={liveRunning} changesOnly={changesOnly}
-          pending={pendingHere} sendRevision={sendRevision} onRetry={retry} onDiscard={discard} chapters={chapters} onChapter={saveChapter} />
+          pending={pendingHere} sendRevision={sendRevision} onRetry={retry} onDiscard={discard} chapters={chapters} onChapter={saveChapter} provider={paneRef.provider} />
       ) : (
         <div className="pane-missing">
           {boardReady || (archive && state.error instanceof ApiError && state.error.status === 404) ? (

@@ -168,7 +168,22 @@
     "newCount": "{n} new",
     "newCount_one": "1 new",
     "toBottom": "Jump to latest",
-    "emptyBookmark": "No messages yet. When a message appears, use its bookmark icon to return to it later."
+    "emptyBookmark": "No messages yet. When a message appears, use its bookmark icon to return to it later.",
+    "cmdCount_run": "Ran {n} commands",
+    "cmdCount_run_one": "Ran a command",
+    "cmdCount_read": "Read {n} files",
+    "cmdCount_read_one": "Read a file",
+    "cmdCount_search": "Searched {n} times",
+    "cmdCount_search_one": "Searched files",
+    "cmdCount_edit": "Edited {n} files",
+    "cmdCount_edit_one": "Edited a file",
+    "cmdCount_agent": "Ran {n} agents",
+    "cmdCount_agent_one": "Ran an agent",
+    "cmdKind_run": "ran commands",
+    "cmdKind_read": "read files",
+    "cmdKind_search": "searched",
+    "cmdKind_edit": "edited files",
+    "cmdKind_agent": "ran agents"
   },
   "ev": {
     "user": "Request",

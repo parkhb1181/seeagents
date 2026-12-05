@@ -168,7 +168,22 @@
     "newCount": "새 항목 {n}개",
     "newCount_one": "새 항목 1개",
     "toBottom": "맨 아래로",
-    "emptyBookmark": "아직 대화 기록이 없습니다. 메시지가 표시되면 책갈피 아이콘을 눌러 나중에 다시 찾아보세요."
+    "emptyBookmark": "아직 대화 기록이 없습니다. 메시지가 표시되면 책갈피 아이콘을 눌러 나중에 다시 찾아보세요.",
+    "cmdCount_run": "명령 {n}개 실행",
+    "cmdCount_run_one": "명령 1개 실행",
+    "cmdCount_read": "파일 {n}개 읽음",
+    "cmdCount_read_one": "파일 1개 읽음",
+    "cmdCount_search": "{n}번 검색",
+    "cmdCount_search_one": "1번 검색",
+    "cmdCount_edit": "파일 {n}개 수정",
+    "cmdCount_edit_one": "파일 1개 수정",
+    "cmdCount_agent": "에이전트 {n}개 실행",
+    "cmdCount_agent_one": "에이전트 1개 실행",
+    "cmdKind_run": "명령 실행",
+    "cmdKind_read": "파일 읽음",
+    "cmdKind_search": "검색",
+    "cmdKind_edit": "파일 수정",
+    "cmdKind_agent": "에이전트 실행"
   },
   "ev": {
     "user": "요청",

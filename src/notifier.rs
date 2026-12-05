@@ -275,6 +275,67 @@ fn is_session(w: &QuotaWindow) -> bool {
     w.window_seconds == Some(5 * 3600) || w.label.to_lowercase().contains("5h")
 }
 
+/// The account to switch to while `except` is low: enabled, readable, and the most
+/// left in its tightest overall (5-hour / weekly) window, at least 20%.
+fn alternative<'a>(
+    accounts: &'a [AccountRecord],
+    except: &AccountRecord,
+    now: DateTime<Utc>,
+) -> Option<(&'a AccountRecord, f64)> {
+    accounts
+        .iter()
+        .filter(|a| {
+            a.enabled
+                && a.last_error.is_none()
+                && a.id != except.id
+                && !crate::models::is_duplicate_login(a, accounts)
+        })
+        .filter_map(|a| {
+            let left = a
+                .windows
+                .iter()
+                .filter(|w| is_weekly(w) || is_session(w))
+                .filter(|w| w.resets_at.is_none_or(|r| r > now))
+                .filter_map(|w| w.remaining_percent.filter(|l| l.is_finite()))
+                .reduce(f64::min)?;
+            (left >= 20.0).then_some((a, left))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// " Use … instead" (or "no other account has room"), appended to a running-low alert.
+fn switch_hint(
+    accounts: &[AccountRecord],
+    low: &AccountRecord,
+    now: DateTime<Utc>,
+    lang: Lang,
+) -> String {
+    match alternative(accounts, low, now) {
+        Some((alt, left)) => lang.fill(
+            [
+                "대신 {0} · {1} 계정을 쓰세요({2}% 남음).",
+                "Switch to {0} · {1} ({2}% left).",
+                "代わりに {0} · {1} を使ってください（残り {2}%）。",
+                "请改用 {0} · {1}（剩余 {2}%）。",
+            ],
+            &[
+                &alt.provider.display_name(),
+                &alt.label,
+                &format!("{left:.0}"),
+            ],
+        ),
+        None => lang.fill(
+            [
+                "다른 계정도 여유가 없습니다.",
+                "No other account has room left.",
+                "他のアカウントにも余裕がありません。",
+                "其他账号也没有余量。",
+            ],
+            &[],
+        ),
+    }
+}
+
 /// Countdown steps before a used-up window comes back, in minutes (0 = it is back).
 const COUNTDOWN: [i64; 4] = [15, 5, 1, 0];
 
@@ -331,7 +392,8 @@ pub fn clock_alerts(
                                 "{0} 的{1}将在 {2} 分钟内重置。",
                             ],
                             &[&acc.label, &window, &m],
-                        )
+                        ) + " "
+                            + &switch_hint(accounts, acc, now, lang)
                     };
                     out.push(ClockAlert {
                         key: format!("countdown:{base}:{m}"),
@@ -480,6 +542,8 @@ pub fn low_alerts(
                     &[&when],
                 ));
             }
+            body.push(' ');
+            body.push_str(&switch_hint(accounts, acc, now, lang));
             out.push(ClockAlert {
                 key: format!("low:{}:{}:{}:{level}", acc.id, w.id, reset_slot(reset)),
                 title: lang.fill(
@@ -854,5 +918,34 @@ mod tests {
         model.label = "Opus Weekly".into();
         let a = low_alerts(&[acc(vec![model])], now, &levels, Lang::Ko);
         assert!(a[0].body.contains("Opus Weekly"), "{}", a[0].body);
+    }
+    #[test]
+    fn low_limit_says_which_account_to_use_instead() {
+        let now = Utc::now();
+        let low = acc(vec![win("five_hour", 18000, 8.0, now + Duration::hours(3))]);
+        let mut codex = acc(vec![
+            win("five_hour", 18000, 90.0, now + Duration::hours(2)),
+            win("seven_day", 7 * 86400, 64.0, now + Duration::days(3)),
+        ]);
+        codex.id = "c1".into();
+        codex.provider = ProviderKind::Codex;
+        codex.label = "Work".into();
+        let mut thin = codex.clone();
+        thin.id = "c2".into();
+        thin.label = "Spare".into();
+        thin.windows[1].remaining_percent = Some(30.0);
+        let a = low_alerts(&[low.clone(), thin, codex], now, &[10], Lang::Ko);
+        assert!(
+            a[0].body
+                .contains("대신 OpenAI Codex · Work 계정을 쓰세요(64% 남음)"),
+            "{}",
+            a[0].body
+        );
+        let alone = low_alerts(&[low], now, &[10], Lang::En);
+        assert!(
+            alone[0].body.ends_with("No other account has room left."),
+            "{}",
+            alone[0].body
+        );
     }
 }

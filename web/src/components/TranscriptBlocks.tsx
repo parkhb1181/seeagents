@@ -2,7 +2,7 @@ import { MaskedContent } from './MaskedContent';
 import { IconButton, InlineError } from './common';
 import { RewindAction } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
-import { memo, useContext, useMemo, useState, type ReactNode } from 'react';
+import { createContext, memo, useContext, useMemo, useState, type ReactNode } from 'react';
 import { AuthHelpContext, AuthNotice } from './AuthNotice';
 import { isAuthFailure } from '../lib/authFailure';
 import { Bookmark, Check, GitFork, ChevronDown, ChevronRight, ExternalLink, Globe, LoaderCircle, Monitor, Pencil, RotateCcw, TriangleAlert } from 'lucide-react';
@@ -15,6 +15,11 @@ import { dateFormat } from '../lib/format';
 import { useClock } from '../state/app';
 import { CopyButton, RichText } from './ui';
 import { Markdown } from './Markdown';
+import { commandCounts, summaryStyle } from '../lib/commandSummary';
+import type { ProviderKind } from '../types';
+
+/** Whose transcript this is, so tool groups can be worded the way that app words them. */
+export const TranscriptProviderContext = createContext<ProviderKind | undefined>(undefined);
 
 /** One command in an expanded group: status shape, first line, and the full command and output on demand. */
 function CommandRow({ item }: { item: CommandItem }) {
@@ -74,10 +79,18 @@ const CommandGroup = memo(function CommandGroup({ block }: { block: Extract<Bloc
   const { t } = useT();
   const [open, setOpen] = useState(false);
   const failed = block.items.some((i) => i.failed);
+  const style = summaryStyle(useContext(TranscriptProviderContext));
+  const counts = commandCounts(block.items);
+  const kinds = counts.map(([k]) => t(`tx.cmdKind_${k}`)).join(', ');
+  const label = style === 'counts'
+    ? counts.map(([k, n]) => t(`tx.cmdCount_${k}`, { n })).join(' · ')
+    : style === 'kinds'
+      ? kinds.charAt(0).toUpperCase() + kinds.slice(1)
+      : t('tx.ranCommands', { n: block.items.length });
   return (
     <div className="tx-cmds" data-block-key={block.key}>
       <button type="button" className="tx-cmds-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        {t('tx.ranCommands', { n: block.items.length })}
+        {label}
         {failed && <span className="st-failed"> ▲ {t('status.failed')}</span>} <span aria-hidden="true">{open ? '⌄' : '›'}</span>
       </button>
       {open && (

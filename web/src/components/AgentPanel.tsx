@@ -21,7 +21,7 @@ function SessionConversation({ target, session }: { target: PaneRef; session?: B
   const running = session?.status === 'running' || streaming;
   const state = useSessionEvents(target, true, visible, running);
   const reconnect = useFollowLive(feed, target.provider, target.id, visible && Boolean(session?.managed || state.activeRun), state.refresh);
-  return <Transcript state={state} live={running} changesOnly={false} feed={feed} reconnect={reconnect} />;
+  return <Transcript state={state} live={running} changesOnly={false} feed={feed} reconnect={reconnect} provider={target.provider} />;
 }
 
 export function AgentPanel({ target, session, onClose }: {

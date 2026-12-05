@@ -8,13 +8,14 @@ import { projectPending, type Pending } from '../lib/live';
 import { NO_STORE, type LiveStore } from '../lib/useLive';
 import { ApiError } from '../api';
 import { phoneMode } from '../lib/phone';
-import type { ChatEvent } from '../types';
+import type { ChatEvent, ProviderKind } from '../types';
 import { Skeleton } from './ui';
-import { BlockView, type PromptActions } from './TranscriptBlocks';
+import { BlockView, TranscriptProviderContext, type PromptActions } from './TranscriptBlocks';
 import type { SessionEventsState } from './sessionEvents';
 import { LiveTail } from './LiveTail';
 import { followsScroll, nearBottom, readScrollGeometry, scrollLayoutChanged, scrollToEnd } from '../lib/transcriptScroll';
 import { EarlierScrollAnchor, shouldLoadEarlier } from './transcriptScroll';
+import './provider-transcript.css';
 
 const noop = () => {};
 const NO_PENDING: Pending[] = [];
@@ -63,6 +64,7 @@ export const Transcript = memo(function Transcript({
   fork,
   chapters,
   onChapter,
+  provider,
 }: {
   state: SessionEventsState;
   /** Session is running: show the "following live" marker. */
@@ -84,6 +86,8 @@ export const Transcript = memo(function Transcript({
   fork?: (target: RewindTarget) => void;
   chapters?: Record<string, string | null>;
   onChapter?: (key: string, name: string | null) => void;
+  /** Whose session this is: the transcript takes on that app's look. */
+  provider?: ProviderKind;
 }) {
   const { t } = useT();
   const box = useRef<HTMLDivElement>(null);
@@ -291,7 +295,8 @@ export const Transcript = memo(function Transcript({
   if (pending.length === 0 && !showing) for (let i = blocks.length - 1; i >= 0 && lastUser < 0; i--) if (blocks[i].kind === 'user') lastUser = i;
   const empty = !state.loading && blocks.length === 0 && pending.length === 0 && !showing;
   return (
-    <div className="tx-wrap tx-with-chapters">
+    <TranscriptProviderContext.Provider value={provider}>
+    <div className="tx-wrap tx-with-chapters" data-provider={provider}>
       <ConnectionStatus feed={feed} state={state} waiting={waiting || !live && pending.some(p => p.state === 'sent')} reconnect={reconnect ?? state.refresh} />
       {!changesOnly && chapterEntries.length > 0 && <div className="chapter-bar">
         <button type="button" className="foot-pick chapter-toggle" ref={chapterToggle} aria-expanded={chapterOpen} onClick={() => setChapterOpen(v => !v)}>
@@ -372,6 +377,7 @@ export const Transcript = memo(function Transcript({
         </button>
       )}
     </div>
+    </TranscriptProviderContext.Provider>
   );
 });
 

@@ -24,7 +24,11 @@ export const Markdown = memo(function Markdown({ text }: { text: string }) {
         disallowedElements={['img']}
         unwrapDisallowed
         components={{
-          a: ({ href, children }) => (
+          // A relative link (a file in the agent's project, `#anchor`) would open this
+          // app's own origin: show it as text with the target in its tooltip.
+          a: ({ href, children }) => !href || !/^([a-z][a-z\d+.-]*:|\/\/)/i.test(href) ? (
+            <span title={href}>{children}</span>
+          ) : (
             <a
               href={href}
               target="_blank"

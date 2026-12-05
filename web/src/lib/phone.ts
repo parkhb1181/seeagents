@@ -448,7 +448,9 @@ export function subscribe(onEvent: (e: PhoneEvent) => void, onOpen?: () => void,
     stream.onerror = () => {
       eventsOpen = false;
       onLost?.();
-      if (lan) {
+      // The browser retries a relay stream by itself, except after a failed
+      // reconnect (non-200 or network error), which leaves it CLOSED for good.
+      if (lan || stream.readyState === 2 /* EventSource.CLOSED */) {
         disconnect();
         if (!stopped && !hidden()) retry = setTimeout(connect, 3000);
       }

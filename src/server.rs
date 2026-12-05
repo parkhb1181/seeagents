@@ -1047,6 +1047,24 @@ async fn get_settings(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     Json(state.store.settings().await)
 }
 
+/// Whether a settings change touches anything `board::Roots::from_settings` (or the
+/// board build) reads: provider switches, session roots/thresholds/probe, privacy,
+/// the open panes and per-session meta (titles, archive, pins).
+fn board_settings_changed(old: &Settings, new: &Settings) -> bool {
+    let panes = |s: &Settings| -> Vec<(String, String)> {
+        s.layout
+            .panes
+            .iter()
+            .map(|p| (p.provider.clone(), p.id.clone()))
+            .collect()
+    };
+    old.providers != new.providers
+        || old.sessions != new.sessions
+        || old.privacy != new.privacy
+        || panes(old) != panes(new)
+        || old.extra.get("sessionMeta") != new.extra.get("sessionMeta")
+}
+
 /// Things that have to happen outside the store when a setting changes.
 async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings) {
     settings::set_current(new.clone());
@@ -1054,8 +1072,12 @@ async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings)
     if old.privacy.redact_secrets != new.privacy.redact_secrets {
         board::clear_caches();
     }
-    // Thresholds, roots and provider toggles all shape the board.
-    invalidate_board_cache();
+    // Thresholds, roots and provider toggles all shape the board. Layout saves
+    // (widths, focus) do not, and dropping the cache for them throws away a board
+    // being built and makes phone lookups miss until the next build.
+    if board_settings_changed(old, new) {
+        invalidate_board_cache();
+    }
     if old.phone_approvals != new.phone_approvals {
         let enabled = new.phone_approvals;
         match tokio::task::spawn_blocking(move || setup::sync_approval_hook(enabled)).await {
@@ -3673,6 +3695,32 @@ mod tests {
             assert_eq!(serde_json::to_value(&permission).unwrap(), picks);
             assert!(sessions::perm::clean(req.session.provider, &permission).is_ok());
         }
+    }
+
+    #[test]
+    fn layout_only_settings_changes_keep_the_board_cache() {
+        let old = Settings::default();
+        let mut new = old.clone();
+        new.layout.sizes = vec![5000, 5000];
+        new.layout.focus = 1;
+        new.layout.sidebar_open = false;
+        new.theme = "dark".into();
+        assert!(!board_settings_changed(&old, &new));
+
+        let mut panes = old.clone();
+        panes.layout.panes.push(settings::PaneRef {
+            provider: "claude".into(),
+            id: "a".into(),
+            cwd: None,
+        });
+        assert!(board_settings_changed(&old, &panes));
+        let mut stale = old.clone();
+        stale.sessions.stale_minutes += 1;
+        assert!(board_settings_changed(&old, &stale));
+        let mut meta = old.clone();
+        meta.extra
+            .insert("sessionMeta".into(), json!({"claude:a": {"title": "x"}}));
+        assert!(board_settings_changed(&old, &meta));
     }
 
     fn temp_dir(tag: &str) -> PathBuf {

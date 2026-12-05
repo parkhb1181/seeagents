@@ -1,5 +1,5 @@
 import { useState, type MouseEvent, type ReactNode } from 'react';
-import { ChevronDown, ChevronLeft, ChevronRight, Pencil, Plus, Pointer, Power, Radio, RefreshCw, RotateCcw, Zap } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, Pencil, Plus, Power, Radio, RefreshCw, RotateCcw, Zap } from 'lucide-react';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
 import { AddAccountDialog, EditAccountDialog } from '../components/AccountDialogs';
@@ -69,7 +69,6 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
           aria-label={rec?.headline ? `${rankText} · ${rec.headline}` : rankText}
           title={top ? (rec?.headline ? `${t('acct.topPick')} · ${rec.headline}` : t('acct.topPick')) : rec?.headline || rankText}
         >
-          {rank === 1 && <Pointer size={18} strokeWidth={2.4} aria-hidden="true" />}
           <b aria-hidden="true"><i>#</i>{rank}</b>
         </span>
       )}
@@ -252,11 +251,20 @@ export function Accounts() {
         )}
 
         {accounts.length > 0 && (
+          <>
+          {/* Rough edge for the rank stickers' torn paper. */}
+          <svg width="0" height="0" className="sr-only" aria-hidden="true" focusable="false">
+            <filter id="acct-torn" x="-10%" y="-20%" width="120%" height="140%">
+              <feTurbulence type="fractalNoise" baseFrequency="0.09" numOctaves="3" seed="7" result="n" />
+              <feDisplacementMap in="SourceGraphic" in2="n" scale="5" xChannelSelector="R" yChannelSelector="G" />
+            </filter>
+          </svg>
           <ul className="acct-list" aria-label={t('acct.title')}>
             {accounts.map((a) => (
               <AccountRow key={a.id} account={a} rec={recs.get(a.id)} onEdit={() => setEditing(a.id)} />
             ))}
           </ul>
+          </>
         )}
 
         {timeline.length > 0 && (

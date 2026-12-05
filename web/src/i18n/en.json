@@ -1137,6 +1137,8 @@
     "title": "Agents",
     "count": "Agents · {n} running",
     "empty": "No running agents",
-    "resize": "Resize agent panel"
+    "resize": "Resize agent panel",
+    "session": "Running in this session · {n}",
+    "sessionTitle": "Running in this session"
   }
 }

@@ -1,5 +1,8 @@
-import { useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Bot } from 'lucide-react';
+import { popoverPosition } from '../lib/popover';
+import { usePopoverFocus } from './usePopoverFocus';
 import { useT } from '../i18n';
 import { fmtDuration, maskEmails } from '../lib/format';
 import { orderSubagents, providerOfModel, sessionKey } from '../lib/status';
@@ -67,6 +70,65 @@ export function AgentList({ agents, onSelect }: {
       )}</ul>}
     </li>;
   })}</ul>;
+}
+
+/** One session's running agents (itself and its subagents): a Bot badge with the count that
+ *  opens the same list as the sidebar's agents button. Nothing when nothing runs there. */
+export function SessionAgents({ session, onOpen, className }: {
+  session: BoardSession; onOpen: OpenAgent; className?: string;
+}) {
+  const { t } = useT();
+  const [open, setOpen] = useState(false);
+  const agents = useMemo(() => runningAgents([session]), [session]);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const popover = useRef<HTMLDivElement>(null);
+  const id = useId();
+  const shown = open && agents.count > 0;
+  const close = useCallback(() => setOpen(false), []);
+  const returnFocus = useCallback(() => trigger.current?.focus({ preventScroll: true }), []);
+  usePopoverFocus(popover, shown, close, { trigger, returnFocus });
+  useEffect(() => { if (!agents.count) setOpen(false); }, [agents.count]);
+  // Portaled and fixed: a sidebar row sits inside a scrolling list that would clip it.
+  useLayoutEffect(() => {
+    const node = popover.current;
+    const anchor = trigger.current;
+    if (!shown || !node || !anchor) return;
+    let frame = 0;
+    const place = () => {
+      const size = { width: node.offsetWidth, height: node.scrollHeight + 2 };
+      const at = popoverPosition(anchor.getBoundingClientRect(), size, { width: window.innerWidth, height: window.innerHeight }, 'right', false);
+      Object.assign(node.style, { left: at.left + 'px', top: at.top + 'px', maxHeight: Math.min(360, at.maxHeight) + 'px', visibility: 'visible' });
+    };
+    const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(place); };
+    place();
+    node.focus({ preventScroll: true });
+    window.addEventListener('resize', schedule);
+    window.addEventListener('scroll', schedule, true);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener('resize', schedule);
+      window.removeEventListener('scroll', schedule, true);
+    };
+  }, [shown]);
+  if (!agents.count) return null;
+  const label = t('agents.session', { n: agents.count });
+  const list = shown && <div ref={popover} id={id} className="agents-popover session-agents-popover" role="dialog" tabIndex={-1} aria-label={t('agents.sessionTitle')}>
+    <AgentList agents={agents} onSelect={target => {
+      setOpen(false);
+      if (trigger.current) onOpen(target, trigger.current);
+    }} />
+  </div>;
+  return <>
+    <IconButton ref={trigger} className={`agents-button session-agents${className ? ` ${className}` : ''}`} data-running="true"
+      aria-expanded={shown} aria-controls={shown ? id : undefined} aria-haspopup="dialog" label={label}
+      onMouseDown={e => e.stopPropagation()}
+      onDoubleClick={e => e.stopPropagation()}
+      onContextMenu={e => e.stopPropagation()}
+      onClick={e => { e.stopPropagation(); setOpen(v => !v); }}>
+      <Bot size={14} aria-hidden="true" /><b className="agents-count">{agents.count}</b>
+    </IconButton>
+    {list && (typeof document === 'undefined' ? list : createPortal(list, document.body))}
+  </>;
 }
 
 export function AgentsButton({ sessions, onOpen }: { sessions: BoardSession[]; onOpen: OpenAgent }) {

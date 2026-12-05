@@ -12,6 +12,7 @@ import { useT } from '../i18n';
 import { folderOf, sessionKey } from '../lib/status';
 import { useSettings, useSessionMeta } from '../state/app';
 import type { BoardSession, PaneRef } from '../types';
+import type { OpenAgent } from './AgentsButton';
 import { Transcript } from './Transcript';
 import { useSessionEvents } from './sessionEvents';
 import { pendingOutbox } from '../lib/live';
@@ -95,6 +96,8 @@ export interface PaneProps {
   phoneActive?: boolean;
   phoneReady?: boolean;
   onBack?: () => void;
+  /** Open one of the session's running agents from the header's agents badge. */
+  onAgent?: OpenAgent;
 }
 
 /**
@@ -128,6 +131,7 @@ function PaneView({
   phoneActive = true,
   phoneReady = true,
   onBack,
+  onAgent,
 }: PaneProps) {
   const { t } = useT();
   const [changesOnly, setChangesOnly] = useState(false);
@@ -251,7 +255,7 @@ function PaneView({
 
       <PaneHeader
         paneRef={paneRef} session={session} getSessions={getSessions} onSwitch={onSwitch}
-        title={title} n={n} hasTranscript={hasTranscript} archive={archive} onBack={onBack}
+        title={title} n={n} hasTranscript={hasTranscript} archive={archive} onBack={onBack} onAgent={onAgent}
         changesOnly={changesOnly} review={review} terminal={terminal}
         onToggleChanges={() => setChangesOnly(v => !v)} onToggleReview={() => setReview(v => !v)}
         onToggleTerminal={() => setTerminal(!terminal)} onClose={showClose ? () => onClose(index) : undefined}

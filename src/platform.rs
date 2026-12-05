@@ -6,6 +6,42 @@ use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
 // ------------------------------------------------------------
+// Background processes
+// ------------------------------------------------------------
+
+/// `CREATE_NO_WINDOW`. The desktop app has no console of its own, so on Windows
+/// every console program it starts (git, netstat, taskkill, the agent CLIs, ...)
+/// would otherwise get a console window that flashes up and closes again.
+#[cfg(windows)]
+pub const NO_WINDOW: u32 = 0x0800_0000;
+
+/// Start a child process without a console window (Windows; a no-op elsewhere).
+/// `creation_flags` replaces earlier flags: code that also needs another flag sets
+/// both at once, `NO_WINDOW | ...`.
+pub trait Hidden {
+    fn hidden(&mut self) -> &mut Self;
+}
+
+impl Hidden for std::process::Command {
+    fn hidden(&mut self) -> &mut Self {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            self.creation_flags(NO_WINDOW);
+        }
+        self
+    }
+}
+
+impl Hidden for Command {
+    fn hidden(&mut self) -> &mut Self {
+        #[cfg(windows)]
+        self.creation_flags(NO_WINDOW);
+        self
+    }
+}
+
+// ------------------------------------------------------------
 // Opening URLs / apps
 // ------------------------------------------------------------
 
@@ -159,6 +195,7 @@ pub async fn copy_to_clipboard(text: &str) -> bool {
         };
 
     let spawned = Command::new(program)
+        .hidden()
         .args(&args)
         .env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
@@ -339,7 +376,14 @@ pub fn npm_shim_target(shim_text: &str, shim_dir: &Path) -> Option<PathBuf> {
 /// On Windows an npm `.cmd` shim goes through `cmd.exe`, whose quoting rules
 /// make arbitrary prompt text unsafe as an argument, so the shim is resolved
 /// to the real executable (or `node <script>`) first whenever possible.
+/// The command starts without a console window ([`Hidden`]).
 pub fn cli_command(bin: &Path) -> Command {
+    let mut cmd = cli_command_for(bin);
+    cmd.hidden();
+    cmd
+}
+
+fn cli_command_for(bin: &Path) -> Command {
     let ext = bin
         .extension()
         .and_then(|e| e.to_str())
@@ -425,6 +469,7 @@ pub async fn terminate_pid(pid: u32) -> bool {
     #[cfg(windows)]
     {
         Command::new("taskkill")
+            .hidden()
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

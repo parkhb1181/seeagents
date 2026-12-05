@@ -464,7 +464,7 @@ pub async fn hunk_dir(
 async fn git_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
     let off = crate::review::filters_off_async(dir).await?;
-    let mut child = tokio::process::Command::new("git")
+    let mut child = crate::platform::Hidden::hidden(&mut tokio::process::Command::new("git"))
         .current_dir(dir)
         .args(&off)
         .args([

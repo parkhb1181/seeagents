@@ -6,6 +6,7 @@
 //! off (external diff, textconv, fsmonitor), no pager, no optional locks, and a timeout.
 
 use serde::Serialize;
+use crate::platform::Hidden;
 use std::{path::Path, time::Duration};
 
 /// Largest diff sent (bytes); the rest is cut and flagged.
@@ -54,6 +55,7 @@ pub(crate) async fn filters_off_async(dir: &Path) -> Result<Vec<String>, String>
     let out = tokio::time::timeout(
         Duration::from_secs(10),
         tokio::process::Command::new("git")
+            .hidden()
             .current_dir(dir)
             .args(["config", "--name-only", "--get-regexp", r"^filter\."])
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -113,7 +115,8 @@ async fn git_capped_index(
 
     let off = filters_off_async(cwd).await?;
     let mut cmd = tokio::process::Command::new("git");
-    cmd.current_dir(cwd)
+    cmd.hidden()
+        .current_dir(cwd)
         .args(&off)
         .args([
             "-c",
@@ -429,7 +432,9 @@ async fn capture_command(
 ) -> Result<(std::process::Output, bool), String> {
     crate::sessions::prepare_process_tree(cmd);
     #[cfg(windows)]
-    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+    cmd.creation_flags(
+        windows_sys::Win32::System::Threading::CREATE_SUSPENDED | crate::platform::NO_WINDOW,
+    );
     let mut child = cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

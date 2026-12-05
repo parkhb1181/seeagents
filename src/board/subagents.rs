@@ -98,7 +98,17 @@ pub fn seconds_between(later: SystemTime, earlier: SystemTime) -> f64 {
 pub fn parse_timestamp(raw: &str) -> Option<SystemTime> {
     DateTime::parse_from_rfc3339(raw)
         .ok()
-        .map(|d| SystemTime::from(d.with_timezone(&Utc)))
+        .and_then(|d| system_time(d.with_timezone(&Utc)))
+}
+
+/// `None` before the Unix epoch: `SystemTime::from` panics on Windows for anything
+/// before 1601 (Go's zero time `0001-01-01` turns up in real data).
+pub fn system_time(time: DateTime<Utc>) -> Option<SystemTime> {
+    let secs = u64::try_from(time.timestamp()).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::new(
+        secs,
+        time.timestamp_subsec_nanos(),
+    ))
 }
 
 /// `<proj>/<sessionId>.jsonl` -> `<proj>/<sessionId>/subagents`
@@ -410,6 +420,16 @@ mod tests {
             );
         }
         rows
+    }
+
+    #[test]
+    fn timestamps_before_the_epoch_are_none_not_a_panic() {
+        assert!(parse_timestamp("0001-01-01T00:00:00Z").is_none());
+        assert!(parse_timestamp("1969-12-31T23:59:59Z").is_none());
+        assert_eq!(
+            parse_timestamp("1970-01-01T00:00:01.5Z"),
+            Some(SystemTime::UNIX_EPOCH + Duration::from_millis(1500))
+        );
     }
 
     #[test]

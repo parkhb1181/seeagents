@@ -177,7 +177,7 @@ pub enum LogKind {
 }
 
 /// How full the conversation's context window is: the input of its latest model
-/// request (cached input included) against the model's window.
+/// request (cached input included) against the model's window (0 when unknown).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct ContextUse {
     pub used: u64,
@@ -185,15 +185,75 @@ pub struct ContextUse {
 }
 
 /// Claude's usual window; a request already past it means the 1M window.
-const CLAUDE_WINDOW: u64 = 200_000;
+pub(crate) const CLAUDE_WINDOW: u64 = 200_000;
 const CLAUDE_WINDOW_1M: u64 = 1_000_000;
 
+/// The window Claude Code gives a model. The transcript's model id drops the
+/// `[1m]` suffix, so the window comes from the model family: Fable, Sonnet 5+,
+/// Haiku 5.5+ and Opus 4.7+ run with 1M by default; Opus/Sonnet 4.6 only when
+/// the configured model asks for `[1m]`; everything else has 200k. A request
+/// already past 200k is always the 1M window.
 fn claude_window(model: &str, used: u64) -> u64 {
     if model.contains("[1m]") || used > CLAUDE_WINDOW {
-        CLAUDE_WINDOW_1M
-    } else {
-        CLAUDE_WINDOW
+        return CLAUDE_WINDOW_1M;
     }
+    let one_m = match claude_family(model) {
+        Some(ClaudeFamily::Default1m) => std::env::var_os("CLAUDE_CODE_DISABLE_1M_CONTEXT")
+            .is_none_or(|v| v.is_empty() || v == "0"),
+        Some(ClaudeFamily::Optional1m) => configured_model_is_1m(),
+        None => false,
+    };
+    if one_m { CLAUDE_WINDOW_1M } else { CLAUDE_WINDOW }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ClaudeFamily {
+    /// 1M unless `CLAUDE_CODE_DISABLE_1M_CONTEXT` is set.
+    Default1m,
+    /// 1M only through the `[1m]` variant.
+    Optional1m,
+}
+
+/// `claude-opus-4-7-20260101` -> family "opus", version (4, 7).
+fn claude_family(model: &str) -> Option<ClaudeFamily> {
+    let model = model.to_ascii_lowercase();
+    let mut parts = model.split(['-', '.', '@']);
+    let family = parts.find(|p| matches!(*p, "fable" | "opus" | "sonnet" | "haiku"))?;
+    let mut numbers = parts.map_while(|p| p.parse::<u32>().ok()).filter(|n| *n < 100);
+    let major = numbers.next();
+    let minor = numbers.next().unwrap_or(0);
+    let version = (major?, minor);
+    match family {
+        "fable" => Some(ClaudeFamily::Default1m),
+        "sonnet" if version >= (5, 0) => Some(ClaudeFamily::Default1m),
+        "haiku" if version >= (5, 5) => Some(ClaudeFamily::Default1m),
+        "opus" if version >= (4, 7) => Some(ClaudeFamily::Default1m),
+        "opus" | "sonnet" if version == (4, 6) => Some(ClaudeFamily::Optional1m),
+        _ => None,
+    }
+}
+
+/// Whether Claude Code's configured model (`model` in its settings.json, e.g.
+/// `opus[1m]`) asks for the 1M window. Re-read at most once a minute.
+fn configured_model_is_1m() -> bool {
+    static CACHE: OnceLock<Mutex<Option<(std::time::Instant, bool)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut cached = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, value)) = *cached
+        && at.elapsed() < std::time::Duration::from_secs(60)
+    {
+        return value;
+    }
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|h| h.join(".claude")));
+    let value = dir
+        .and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|v| v.get("model")?.as_str().map(|m| m.contains("[1m]")))
+        .unwrap_or(false);
+    *cached = Some((std::time::Instant::now(), value));
+    value
 }
 
 /// Whole-file facts that the bounded head/tail window cannot provide.
@@ -362,13 +422,23 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 #[derive(serde::Deserialize, serde::Serialize, Default)]
 #[serde(default)]
 struct UsageRecord {
-    #[serde(rename = "type")]
+    #[serde(
+        rename = "type",
+        deserialize_with = "super::transcript::null_as_default"
+    )]
     kind: String,
+    #[serde(deserialize_with = "super::transcript::null_as_default")]
     subtype: String,
     timestamp: Option<String>,
-    #[serde(rename = "requestId")]
+    #[serde(
+        rename = "requestId",
+        deserialize_with = "super::transcript::null_as_default"
+    )]
     request_id: String,
-    #[serde(rename = "isSidechain")]
+    #[serde(
+        rename = "isSidechain",
+        deserialize_with = "super::transcript::null_as_default"
+    )]
     sidechain: bool,
     message: Option<UsageMessage>,
     payload: Option<UsagePayload>,
@@ -377,7 +447,9 @@ struct UsageRecord {
 #[derive(serde::Deserialize, serde::Serialize, Default)]
 #[serde(default)]
 struct UsageMessage {
+    #[serde(deserialize_with = "super::transcript::null_as_default")]
     id: String,
+    #[serde(deserialize_with = "super::transcript::null_as_default")]
     model: String,
     usage: Option<Value>,
     #[serde(deserialize_with = "usage_content")]
@@ -414,15 +486,22 @@ fn usage_content<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<UsageBloc
 #[derive(serde::Deserialize, serde::Serialize, Default)]
 #[serde(default)]
 struct UsageBlock {
-    #[serde(rename = "type")]
+    #[serde(
+        rename = "type",
+        deserialize_with = "super::transcript::null_as_default"
+    )]
     kind: String,
+    #[serde(deserialize_with = "super::transcript::null_as_default")]
     id: String,
 }
 
 #[derive(serde::Deserialize, serde::Serialize, Default)]
 #[serde(default)]
 struct UsagePayload {
-    #[serde(rename = "type")]
+    #[serde(
+        rename = "type",
+        deserialize_with = "super::transcript::null_as_default"
+    )]
     kind: String,
     timestamp: Option<String>,
     info: Option<Value>,
@@ -512,7 +591,13 @@ pub fn scan_file(kind: LogKind, path: &Path) -> std::io::Result<FileStats> {
     Ok(stats)
 }
 
-type CacheEntry = (u64, Option<SystemTime>, Option<(u64, u64)>, Arc<FileStats>);
+type CacheEntry = (
+    u64,
+    Option<SystemTime>,
+    Option<(u64, u64)>,
+    Vec<u8>,
+    Arc<FileStats>,
+);
 
 /// Which file this is (device and inode): a log replaced at the same path by a
 /// longer one is not the old file grown. `None` where it cannot be told.
@@ -527,6 +612,22 @@ pub(super) fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
         let _ = meta;
         None
     }
+}
+
+/// The last bytes before `end` (empty when they cannot be read). A file that only
+/// grew past `end` still holds them; one rewritten in place or replaced, which
+/// `file_identity` cannot tell on Windows, almost never does.
+pub(super) fn bytes_before(mut file: &File, end: u64) -> Vec<u8> {
+    let start = end.saturating_sub(256);
+    let mut bytes = vec![0; (end - start) as usize];
+    if file
+        .seek(SeekFrom::Start(start))
+        .and_then(|_| file.read_exact(&mut bytes))
+        .is_err()
+    {
+        bytes.clear();
+    }
+    bytes
 }
 
 fn cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
@@ -556,13 +657,18 @@ pub(super) fn scan_file_cached_at(
     let identity = file_identity(meta);
     let previous = cache().lock().ok().and_then(|g| g.get(path).cloned());
     let mut stats = match previous {
-        Some((len, modified, id, stats)) if id == identity && (len, modified) == signature => {
+        Some((len, modified, id, _, stats)) if id == identity && (len, modified) == signature => {
             return stats;
         }
-        Some((len, _, id, stats)) if id == identity && len < signature.0 => stats,
+        Some((len, _, id, tail, stats))
+            if id == identity && len < signature.0 && bytes_before(&file, len) == tail =>
+        {
+            stats
+        }
         // Shrunk, replaced or rewritten, including a previously unfinished suffix.
         _ => Arc::default(),
     };
+    let tail = bytes_before(&file, signature.0);
     if scan_into(Arc::make_mut(&mut stats), kind, file, signature.0).is_err() {
         return stats;
     }
@@ -572,7 +678,7 @@ pub(super) fn scan_file_cached_at(
         }
         guard.insert(
             path.to_path_buf(),
-            (signature.0, signature.1, identity, stats.clone()),
+            (signature.0, signature.1, identity, tail, stats.clone()),
         );
     }
     stats
@@ -940,6 +1046,32 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[test]
+    fn null_metadata_fields_read_as_missing() {
+        let record: UsageRecord = serde_json::from_str(
+            r#"{"type":"assistant","subtype":null,"requestId":null,"isSidechain":null,
+                "message":{"id":null,"model":null,"content":[{"type":"tool_use","id":null}],
+                           "usage":{"input_tokens":3}}}"#,
+        )
+        .expect("null fields must not drop the record");
+        assert_eq!(record.kind, "assistant");
+        assert_eq!(record.message.unwrap().content.len(), 1);
+    }
+
+    /// A log rewritten in place with longer content (same file, so no identity
+    /// change on any platform) is scanned from its start.
+    #[test]
+    fn a_longer_in_place_rewrite_is_not_read_as_growth() {
+        let path = std::env::temp_dir().join(format!("seeagents-inplace-{}", uuid::Uuid::new_v4()));
+        let call = r#"{"type":"response_item","payload":{"type":"function_call"}}"#;
+        std::fs::write(&path, format!("{call}\n")).unwrap();
+        assert_eq!(scan_file_cached(LogKind::Codex, &path).tool_calls, 1);
+        std::fs::write(&path, format!("{}\n{call}\n", " ".repeat(call.len()))).unwrap();
+        let fresh = scan_file_cached(LogKind::Codex, &path);
+        assert_eq!(fresh.tool_calls, 1);
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// A log replaced (renamed over) by a longer one is scanned from its start.
     #[cfg(unix)]
     #[test]
@@ -1069,7 +1201,8 @@ mod tests {
             Some(ContextUse {
                 used: 152005,
                 window: 200_000
-            })
+            }),
+            "a model without a known 1M default has 200k"
         );
         st.add_line(
             LogKind::Claude,
@@ -1109,6 +1242,31 @@ mod tests {
         }
         let usage = state.usage(LogKind::Codex);
         assert_eq!((usage.requests, usage.input, usage.total), (2, 120, 120));
+    }
+
+    #[test]
+    fn claude_windows_follow_the_model_family() {
+        use ClaudeFamily::*;
+        for (model, family) in [
+            ("claude-fable-5-2", Some(Default1m)),
+            ("claude-sonnet-5-5", Some(Default1m)),
+            ("claude-sonnet-5", Some(Default1m)),
+            ("claude-haiku-5-5", Some(Default1m)),
+            ("claude-opus-5-5", Some(Default1m)),
+            ("claude-opus-4-7-20260101", Some(Default1m)),
+            ("claude-opus-4-6", Some(Optional1m)),
+            ("claude-sonnet-4-6", Some(Optional1m)),
+            ("claude-sonnet-4-5-20250929", None),
+            ("claude-haiku-4-5", None),
+            ("claude-3-5-sonnet-20241022", None),
+            ("<synthetic>", None),
+            ("", None),
+        ] {
+            assert_eq!(claude_family(model), family, "{model}");
+        }
+        assert_eq!(claude_window("claude-sonnet-4-5", 1000), CLAUDE_WINDOW);
+        assert_eq!(claude_window("claude-opus-4-6[1m]", 1000), CLAUDE_WINDOW_1M);
+        assert_eq!(claude_window("claude-haiku-4-5", 250_000), CLAUDE_WINDOW_1M);
     }
 
     #[test]

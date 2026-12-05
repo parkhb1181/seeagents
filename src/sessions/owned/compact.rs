@@ -138,7 +138,17 @@ fn context_of(provider: ProviderKind, id: &str) -> Option<ContextUse> {
     match provider {
         ProviderKind::Claude => {
             let path = crate::sessions::workdirs::transcript(id)?;
-            scan_file_cached(LogKind::Claude, &path).context
+            // An unknown window counts as the smaller one: summarising early is safer.
+            scan_file_cached(LogKind::Claude, &path)
+                .context
+                .map(|c| ContextUse {
+                    window: if c.window == 0 {
+                        crate::board::tokens::CLAUDE_WINDOW
+                    } else {
+                        c.window
+                    },
+                    ..c
+                })
         }
         ProviderKind::Codex => {
             let path = crate::board::transcript_path("codex", id)?;

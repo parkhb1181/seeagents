@@ -129,6 +129,11 @@ static CODE_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     ))
 });
 
+/// Words that start an expression: in `token = await fetch()` the value is code.
+const CODE_KEYWORDS: &[&str] = &[
+    "await", "new", "yield", "typeof", "async", "lambda", "match",
+];
+
 /// Values that stand in for a secret without being one.
 const PLACEHOLDERS: &[&str] = &[
     "true",
@@ -302,8 +307,11 @@ fn assigned_secret(key: &str, sep: &str, value: &str, rest: &str) -> bool {
     }
     let spaced = sep.len() > 1;
     if sep.contains('=') {
-        if spaced && CODE_VALUE.is_match(value).unwrap_or(false) {
-            return false; // `token = tokens[0]`, `secret = load_secret()`
+        if spaced
+            && (CODE_VALUE.is_match(value).unwrap_or(false)
+                || (CODE_KEYWORDS.contains(&value) && !ends_statement(rest)))
+        {
+            return false; // `token = tokens[0]`, `secret = load_secret()`, `token = await get()`
         }
         // `next_token=5` is a counter, not a credential.
         let counter =
@@ -422,9 +430,14 @@ fn redact_with(text: &str, preserve_lines: bool) -> String {
             break;
         }
         text = sub(&PHONE, &text, preserve_lines, |c, _| {
-            let digits = group(c, "num").chars().filter(char::is_ascii_digit).count();
-            (9..=15)
-                .contains(&digits)
+            let num = group(c, "num");
+            let digits = num.chars().filter(char::is_ascii_digit).count();
+            // `+1733400000` opening a line is a diff's added number, not a phone.
+            let diff_line = matches!(group(c, "pre"), "" | "\n" | "\r")
+                && num
+                    .strip_prefix('+')
+                    .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+            ((9..=15).contains(&digits) && !diff_line)
                 .then(|| format!("{}{MASK}{}", group(c, "pre"), group(c, "post")))
         });
     }
@@ -492,6 +505,8 @@ mod tests {
             "test.person@example.com",
             "010-1234-5678",
             "+82 10 1234 5678",
+            "+82 10-1234-5678\n",
+            "call +821012345678",
             "01012345678",
             "password=hunter2",
             "\"api_key\": \"super private\"",
@@ -662,6 +677,9 @@ mod tests {
             "192.168.0.100:8080",
             "exit code 1234567890",
             "@@ -120,7 +120,9 @@",
+            "+1733400000,\n+    let started = 1733400000;",
+            "const token = await fetchToken();",
+            "let secret = new Secret(bytes);",
             "1,234,567 bytes in 12.5s",
             "pid 4242 port 4747",
             // Addresses that are not mailboxes.

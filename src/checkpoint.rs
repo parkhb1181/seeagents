@@ -87,7 +87,7 @@ async fn git_status(
     input: Option<Vec<u8>>,
     timeout: Duration,
 ) -> Result<(bool, Vec<u8>, String), String> {
-    let off = crate::review::filters_off_async(dir).await?;
+    let off = filters_off(dir).await?;
     let mut cmd = tokio::process::Command::new("git");
     crate::platform::Hidden::hidden(&mut cmd)
         .current_dir(dir)
@@ -149,6 +149,28 @@ async fn git_status(
         out.stdout,
         String::from_utf8_lossy(&out.stderr).into_owned(),
     ))
+}
+
+/// `filters_off_async` for `dir`, reused for a moment: a snapshot before each message
+/// runs a dozen git commands in one repository, and reading its config before every
+/// one of them doubled the processes started (and the delay) on Windows.
+async fn filters_off(dir: &Path) -> Result<Vec<String>, String> {
+    const FRESH: Duration = Duration::from_secs(2);
+    type Cache = HashMap<PathBuf, (std::time::Instant, Vec<String>)>;
+    static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
+    if let Some((at, off)) = CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(dir)
+        && at.elapsed() < FRESH
+    {
+        return Ok(off.clone());
+    }
+    let off = crate::review::filters_off_async(dir).await?;
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|_, (at, _)| at.elapsed() < FRESH);
+    cache.insert(dir.to_path_buf(), (std::time::Instant::now(), off.clone()));
+    Ok(off)
 }
 
 fn first_line(s: &str) -> String {
@@ -278,29 +300,30 @@ struct Tree {
 
 async fn write_tree(repo: &Repo) -> Result<Tree, String> {
     let index = TempIndex::new();
-    let info = text(
-        &git(
-            &repo.dir,
-            &["rev-parse", "--git-path", "info/attributes"],
-            None,
-            None,
-            QUICK,
-        )
-        .await?,
-    );
-    if std::fs::metadata(repo.dir.join(info)).is_ok_and(|m| m.len() > 0) {
-        return Err("unsupported_info_attributes".into());
-    }
-    // Start from the user's index: its stat data lets `add` skip unchanged files.
-    let real = git(
+    let paths = git(
         &repo.dir,
-        &["rev-parse", "--git-path", "index"],
+        &[
+            "rev-parse",
+            "--git-path",
+            "info/attributes",
+            "--git-path",
+            "index",
+        ],
         None,
         None,
         QUICK,
     )
     .await?;
-    let real = repo.dir.join(text(&real));
+    let paths = String::from_utf8_lossy(&paths).into_owned();
+    let mut paths = paths.lines();
+    let (Some(info), Some(real)) = (paths.next(), paths.next()) else {
+        return Err("git rev-parse: no paths".into());
+    };
+    if std::fs::metadata(repo.dir.join(info)).is_ok_and(|m| m.len() > 0) {
+        return Err("unsupported_info_attributes".into());
+    }
+    // Start from the user's index: its stat data lets `add` skip unchanged files.
+    let real = repo.dir.join(real);
     if real.is_file() {
         std::fs::copy(&real, &index.0).map_err(|e| e.to_string())?;
     }
@@ -470,17 +493,38 @@ async fn numbers(repo: &Repo, prefix: &str) -> Result<Vec<u32>, String> {
 /// A completed pre-send snapshot, named only after the message was accepted.
 pub struct Pending(Option<(Repo, String)>);
 
+/// Why the last pre-send snapshot of a repository was not saved, until one is: the
+/// rewind dialog says so instead of only showing no checkpoints.
+fn failures() -> &'static Mutex<HashMap<PathBuf, String>> {
+    static F: LazyLock<Mutex<HashMap<PathBuf, String>>> = LazyLock::new(Default::default);
+    &F
+}
+
+fn note_failure(top: &Path, reason: Option<String>) {
+    let mut m = failures().lock().unwrap_or_else(|e| e.into_inner());
+    match reason {
+        Some(r) => m.insert(top.to_path_buf(), r),
+        None => m.remove(top),
+    };
+}
+
 pub async fn begin(cwd: Option<&Path>, prompt: &str) -> Pending {
     let Some(dir) = cwd else { return Pending(None) };
+    let mut top = None;
     // The timeout covers the lock as well. Never keep capturing after the turn starts.
     let taken = tokio::time::timeout(BEFORE_SEND_TIMEOUT, async {
         let repo = repo_of(dir).await?;
+        top = Some(repo.top.clone());
         let lock = lock_for(&repo.top);
         let _held = lock.lock().await;
         match snapshot(&repo, KIND_TURN, prompt).await {
-            Ok(commit) => Some((repo, commit)),
+            Ok(commit) => {
+                note_failure(&repo.top, None);
+                Some((repo, commit))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "checkpoint not saved");
+                note_failure(&repo.top, Some(e));
                 None
             }
         }
@@ -488,6 +532,9 @@ pub async fn begin(cwd: Option<&Path>, prompt: &str) -> Pending {
     .await;
     if taken.is_err() {
         tracing::warn!("checkpoint skipped: pre-send deadline exceeded");
+        if let Some(top) = &top {
+            note_failure(top, Some("checkpoint_timeout".into()));
+        }
     }
     Pending(taken.ok().flatten())
 }
@@ -586,6 +633,9 @@ pub struct Listing {
     pub conversation: bool,
     /// Oldest first.
     pub checkpoints: Vec<Checkpoint>,
+    /// Why the last checkpoint of this repository could not be saved (an error code
+    /// such as `large_untracked_file`), while that is still so.
+    pub unavailable: Option<String>,
 }
 
 fn parse_message(n: u32, msg: &str) -> Checkpoint {
@@ -690,6 +740,7 @@ pub async fn list(provider: ProviderKind, session: &str, cwd: Option<&str>) -> L
             repo: false,
             conversation,
             checkpoints: Vec::new(),
+            unavailable: None,
         };
     }
     match locate(provider, session, cwd).await {
@@ -697,11 +748,17 @@ pub async fn list(provider: ProviderKind, session: &str, cwd: Option<&str>) -> L
             repo: true,
             conversation,
             checkpoints: checkpoints(&repo, provider, session).await,
+            unavailable: failures()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&repo.top)
+                .cloned(),
         },
         None => Listing {
             repo: false,
             conversation,
             checkpoints: Vec::new(),
+            unavailable: None,
         },
     }
 }

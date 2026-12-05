@@ -1031,6 +1031,7 @@
     "conversation": "Branch from before this message",
     "noRepo": "No Git repository — file checkpoints are unavailable.",
     "noCheckpoint": "No file checkpoint matches this message. Choose another message to restore files.",
+    "notSaved": "File checkpoints are not being saved for this folder ({reason}).",
     "unsupported": "Conversation rewind is not supported by this provider.",
     "fileWarning": "Files changed since this checkpoint will be restored or removed. The current state is saved first. Ignored files and submodule contents are not restored.",
     "branchWarning": "Copies the history up to, but excluding, this message into a new conversation and sends the message below.",

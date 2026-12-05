@@ -12,6 +12,8 @@ export interface CheckpointListing {
   repo: boolean;
   conversation: boolean;
   checkpoints: Checkpoint[];
+  /** Why the last checkpoint of this folder could not be saved, while that is still so. */
+  unavailable?: string | null;
 }
 export interface CheckpointPreview {
   tree: string;

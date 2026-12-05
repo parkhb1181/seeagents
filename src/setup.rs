@@ -210,6 +210,9 @@ fn bundled_delegate_skill(bytes: &[u8]) -> bool {
             format!("{:x}", Sha256::digest(bytes)).as_str(),
             "3eeeef341c85057422e4d89e6aab0a487ea4f207c8a67c5af4e43ad64e8b41bd"
                 | "93101a76c80de8fe1bc758b138d914ed1eb6c424c5b32a638a5cb5bcb1520cec"
+                // Before the timeout advice (LF, and CRLF as built from a Windows checkout).
+                | "01bb8c5eed8ce0f5c2e676ceb7262a5a5712f9c4b803c108d1962d4a5b779c9a"
+                | "85a4647483694f47de985701fbbf42ff662ec6192fd0489a6e0a844c7a2fe3bc"
         )
 }
 
@@ -265,8 +268,34 @@ pub fn sync_delegate_skill(enabled: bool) -> Result<Vec<String>, String> {
                 changed.push(local_bin.join(CLI_NAME).display().to_string());
             }
         }
+    } else if cfg!(windows)
+        && enabled
+        && let (Ok(exe), Some(home)) = (cli_target(), dirs::home_dir())
+    {
+        // Best effort: a copy in use by a running command cannot be replaced now.
+        let copy = home.join(".local/bin").join(CLI_NAME);
+        if refresh_cli_copy(&exe, &copy).unwrap_or(false) {
+            changed.push(copy.display().to_string());
+        }
     }
     Ok(changed)
+}
+
+/// On Windows `~/.local/bin/seeagents.exe` is a copy, not a link, so an app update
+/// leaves the old build behind. Replace a copy older than `exe`: `fs::copy` keeps the
+/// source's modification time, so a current copy has the same time and is left alone,
+/// and a newer build placed there is never downgraded.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn refresh_cli_copy(exe: &Path, copy: &Path) -> Result<bool, String> {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified());
+    let (Ok(copied), Ok(current)) = (modified(copy), modified(exe)) else {
+        return Ok(false);
+    };
+    if copied >= current {
+        return Ok(false);
+    }
+    replace_symlink(exe, copy)?;
+    Ok(true)
 }
 
 /// File name of the installed command: Windows only runs `seeagents` from a shell
@@ -682,13 +711,31 @@ pub(crate) fn sync_approval_hook_in(
             .or_insert_with(|| serde_json::json!([]))
             .as_array_mut()
             .ok_or_else(|| format!("{event} is not a list"))?;
-        changed |= remove_our_hooks(list);
-        if enabled {
+        let wanted = if enabled {
             let command = command.clone().ok_or("seeagents command not found")?;
-            list.push(serde_json::json!({
+            Some(serde_json::json!({
                 "matcher": matcher,
                 "hooks": [{ "type": "command", "command": command, "timeout": 660 }]
-            }));
+            }))
+        } else {
+            None
+        };
+        // Already exactly as wanted (same executable path): leave the file alone.
+        let ours: Vec<_> = list
+            .iter()
+            .filter(|group| {
+                group
+                    .get("hooks")
+                    .and_then(|h| h.as_array())
+                    .is_some_and(|h| h.iter().any(is_our_hook))
+            })
+            .collect();
+        if wanted.as_ref().is_some_and(|w| ours == [w]) {
+            continue;
+        }
+        changed |= remove_our_hooks(list);
+        if let Some(group) = wanted {
+            list.push(group);
             changed = true;
         }
         if list.is_empty() {
@@ -728,11 +775,25 @@ mod approval_hook_tests {
         assert_eq!(v["model"], "opus");
         assert_eq!(v["hooks"]["PermissionRequest"].as_array().unwrap().len(), 2);
         assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "AskUserQuestion");
-        // Turning on twice keeps one copy.
-        sync_approval_hook_in(&file, true, Some("\"/x/seeagents\" approve-hook".into())).unwrap();
+        // Turning on twice keeps one copy and does not rewrite the file.
+        let before = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            !sync_approval_hook_in(&file, true, Some("\"/x/seeagents\" approve-hook".into()))
+                .unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        // A moved executable is written over the old path.
+        assert!(
+            sync_approval_hook_in(&file, true, Some("\"/y/seeagents\" approve-hook".into()))
+                .unwrap()
+        );
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(v["hooks"]["PermissionRequest"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            v["hooks"]["PermissionRequest"][1]["hooks"][0]["command"],
+            "\"/y/seeagents\" approve-hook"
+        );
         assert!(sync_approval_hook_in(&file, false, None).unwrap());
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -780,6 +841,38 @@ mod approval_hook_tests {
         assert_eq!(groups[1]["hooks"][0]["command"], "my-tool approve-hook");
         // Nothing of ours left: a second pass changes nothing.
         assert!(!sync_approval_hook_in(&file, false, None).unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_older_cli_copy_is_replaced_and_a_current_one_kept() {
+        let dir = std::env::temp_dir().join(format!("seeagents-copy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("app.exe");
+        let copy = dir.join("seeagents.exe");
+        let at = |p: &Path, secs: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap()
+        };
+        std::fs::write(&exe, b"new build").unwrap();
+        std::fs::write(&copy, b"old build").unwrap();
+        at(&exe, 2_000_000_000);
+        at(&copy, 1_900_000_000);
+        assert!(refresh_cli_copy(&exe, &copy).unwrap());
+        assert_eq!(std::fs::read(&copy).unwrap(), b"new build");
+        // The copy keeps the source's time, so the next start does not copy again.
+        assert!(!refresh_cli_copy(&exe, &copy).unwrap());
+        // Same time (a fresh copy) or newer: left alone.
+        std::fs::remove_file(&copy).unwrap();
+        std::fs::write(&copy, b"newer build").unwrap();
+        at(&copy, 2_100_000_000);
+        assert!(!refresh_cli_copy(&exe, &copy).unwrap());
+        assert_eq!(std::fs::read(&copy).unwrap(), b"newer build");
+        assert!(!refresh_cli_copy(&exe, &dir.join("missing.exe")).unwrap());
         std::fs::remove_dir_all(&dir).ok();
     }
 

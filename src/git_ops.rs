@@ -217,7 +217,9 @@ pub async fn files_dir(
                 }
             }
             if restore.len() > 3 {
-                git(dir, &restore)
+                // With the repository's filters, as `add` above: without its smudge
+                // filter a Git LFS file would be written back as pointer text.
+                git_plain(dir, &restore)
                     .await
                     .map_err(|e| backup_error(e, &outcome))?;
             }
@@ -407,6 +409,11 @@ pub async fn hunk_dir(
         return Err("untracked".into());
     }
     let p = spec(path);
+    // The diff runs without content filters: for an LFS (or other filtered) file a
+    // hunk is pointer text against real content, and applying it would write that.
+    if action != Action::Unstage && filtered(dir, &p).await? {
+        return Err("filtered".into());
+    }
     let mut args = vec![
         "diff",
         "--no-color",
@@ -441,14 +448,16 @@ pub async fn hunk_dir(
     let patch = format!("{header}{found}");
     let top = toplevel(dir).await?;
     let mut outcome = Outcome::default();
+    let mut lf_only = false;
+    let file = top.join(path);
     let apply: &[&str] = match action {
         Action::Stage => &["apply", "--cached", "--whitespace=nowarn", "-"],
         Action::Unstage => &["apply", "--cached", "--reverse", "--whitespace=nowarn", "-"],
         Action::Discard => {
             let trash = trash.ok_or("no_trash")?;
-            let file = top.join(path);
             if regular_inside(&top, path)? {
                 outcome.backups.push(copy_to(trash, &file)?);
+                lf_only = std::fs::read(&file).is_ok_and(|b| !b.contains(&b'\r'));
             }
             &["apply", "--reverse", "--whitespace=nowarn", "-"]
         }
@@ -457,7 +466,28 @@ pub async fn hunk_dir(
     git_stdin(&top, apply, patch.as_bytes())
         .await
         .map_err(|e| backup_error(e, &outcome))?;
+    // `git apply` writes the whole file back through the end-of-line conversion
+    // (`core.autocrlf`, `eol`): a file kept with LF endings would come back CRLF.
+    if lf_only
+        && let Ok(bytes) = std::fs::read(&file)
+        && bytes.windows(2).any(|w| w == b"\r\n")
+    {
+        let mut lf = Vec::with_capacity(bytes.len());
+        for (i, b) in bytes.iter().enumerate() {
+            if !(*b == b'\r' && bytes.get(i + 1) == Some(&b'\n')) {
+                lf.push(*b);
+            }
+        }
+        std::fs::write(&file, lf).map_err(|e| backup_error(format!("file: {e}"), &outcome))?;
+    }
     Ok(outcome)
+}
+
+/// Whether the repository's attributes give `spec` a content filter (Git LFS, …).
+async fn filtered(dir: &Path, spec: &str) -> Result<bool, String> {
+    let out = git(dir, &["check-attr", "-z", "filter", "--", spec]).await?;
+    let value = out.split(|b| *b == 0).nth(2).unwrap_or_default();
+    Ok(!matches!(value, b"" | b"unspecified" | b"unset"))
 }
 
 /// Git with a patch on stdin, using the same filter policy as the diff.
@@ -931,6 +961,8 @@ mod tests {
     #[tokio::test]
     async fn a_single_hunk_is_staged_unstaged_and_discarded() {
         let dir = repo();
+        // As on Windows: the discarded hunk must not turn an LF file into CRLF.
+        run(&dir, &["config", "core.autocrlf", "true"]);
         let trash = dir
             .join("../")
             .join(format!("trash-{}", uuid::Uuid::new_v4()));
@@ -980,9 +1012,49 @@ mod tests {
             .unwrap();
         let now = std::fs::read_to_string(dir.join("f.txt")).unwrap();
         assert!(now.contains("line two\n") && now.contains("line 28\n"));
+        assert!(!now.contains('\r'), "{now:?}");
         assert_eq!(
             std::fs::read_to_string(trash.join("f.txt.discarded")).unwrap(),
             edited
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&trash).ok();
+    }
+
+    #[tokio::test]
+    async fn filtered_files_are_restored_through_their_filter() {
+        let dir = repo();
+        let trash = dir
+            .join("../")
+            .join(format!("trash-{}", uuid::Uuid::new_v4()));
+        run(&dir, &["config", "core.autocrlf", "false"]);
+        run(&dir, &["config", "filter.up.clean", "tr A-Z a-z"]);
+        run(&dir, &["config", "filter.up.smudge", "tr a-z A-Z"]);
+        std::fs::write(dir.join(".gitattributes"), "*.up filter=up\n").unwrap();
+        std::fs::write(dir.join("f.up"), "HELLO\n").unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-qm", "base"]);
+        std::fs::write(dir.join("f.up"), "HELLO\nMORE\n").unwrap();
+
+        // A hunk of a filtered file compares stored and filtered content: refused.
+        let review =
+            crate::review::review_dir_area(dir.to_str().unwrap(), crate::review::Area::Unstaged)
+                .await
+                .unwrap();
+        let (_, hunks) = split_hunks(&review.diff);
+        assert_eq!(
+            hunk_dir(&dir, Action::Discard, "f.up", &hunks[0], Some(&trash))
+                .await
+                .unwrap_err(),
+            "filtered"
+        );
+        // A whole-file discard goes through the smudge filter, as a checkout does.
+        files_dir(&dir, Action::Discard, &["f.up".into()], Some(&trash))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("f.up")).unwrap(),
+            "HELLO\n"
         );
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&trash).ok();

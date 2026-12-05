@@ -1,4 +1,4 @@
-import type { OpenAgent } from './AgentsButton';
+import { SessionAgents, type OpenAgent } from './AgentsButton';
 import { SessionLabel } from './SessionLabel';
 import { IconButton } from './common';
 import { memo, type MouseEvent as ReactMouseEvent } from 'react';
@@ -246,6 +246,7 @@ export const SessionRow = memo(function SessionRow({
             </span>
           </span>
         </button>
+        {!hidden && <SessionAgents session={s} className="row-agents" onOpen={actions.openAgent ?? (() => openRef(ref))} />}
         {/* Phone: one tap puts this session below the one on screen (top/bottom split). */}
         {splitBelow && (
           <IconButton

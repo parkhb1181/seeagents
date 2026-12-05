@@ -338,6 +338,9 @@ enum Out {
 struct Screen {
     ring: VecDeque<u8>,
     ended: bool,
+    /// A page has sent the shell input. Until then a query in the ring (ConPTY's
+    /// startup `ESC[6n`, which it blocks on) may still be waiting for its reply.
+    answered: bool,
 }
 
 /// A shell that keeps running between page visits.
@@ -368,6 +371,62 @@ fn completion_list() -> &'static Mutex<Vec<tokio::sync::watch::Receiver<bool>>> 
     static LIVE: OnceLock<Mutex<Vec<tokio::sync::watch::Receiver<bool>>>> = OnceLock::new();
     LIVE.get_or_init(|| Mutex::new(Vec::new()))
 }
+
+/// `bytes` without the terminal queries that make a terminal type a reply back
+/// (DSR/CPR `CSI … n`, device attributes `CSI … c`, mode reports `CSI … $p`).
+/// Replayed history goes through this: an answer to an old query would reach the
+/// shell as input, and Windows cmd reads the cursor report `ESC[1;1R` as F3, which
+/// types the previous command back in.
+fn strip_queries(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
+            // CSI: parameter bytes 0x30–0x3f, intermediates 0x20–0x2f, then a final byte.
+            let mut j = i + 2;
+            while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
+                j += 1;
+            }
+            let params = j;
+            while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+                j += 1;
+            }
+            if let Some(&last) = bytes.get(j) {
+                if (0x40..=0x7e).contains(&last) {
+                    let query = match last {
+                        b'n' | b'c' => params == j,
+                        b'p' => &bytes[params..j] == b"$",
+                        _ => false,
+                    };
+                    if !query {
+                        out.extend_from_slice(&bytes[i..=j]);
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// What a newly attached page is sent first, and whether it is old history. Until
+/// a page has answered, the ring goes out as it is so the shell's pending startup
+/// query still gets its reply; afterwards the queries are stripped.
+fn replay_of(screen: &Screen) -> (Vec<u8>, bool) {
+    let ring: Vec<u8> = screen.ring.iter().copied().collect();
+    if screen.answered {
+        (strip_queries(&ring), true)
+    } else {
+        (ring, false)
+    }
+}
+
+/// Tells the page that the next binary frame is replayed history, so it does not
+/// pass on the replies xterm.js makes while drawing it.
+const REPLAY_MARK: &str = r#"{"t":"replay"}"#;
 
 fn push_ring(ring: &mut VecDeque<u8>, bytes: &[u8]) {
     if bytes.len() >= SCROLLBACK {
@@ -484,6 +543,7 @@ fn open_with_shell(
         screen: Mutex::new(Screen {
             ring: VecDeque::new(),
             ended: false,
+            answered: false,
         }),
         out,
         stop: Notify::new(),
@@ -619,15 +679,19 @@ pub async fn serve(mut socket: WebSocket, ticket: String) {
         }
     };
     // Snapshot and subscription under one lock: nothing is missed or sent twice.
-    let (replay, mut rx, ended) = {
+    let ((replay, history), mut rx, ended) = {
         let screen = term.screen.lock().unwrap_or_else(|e| e.into_inner());
-        let replay: Vec<u8> = screen.ring.iter().copied().collect();
-        (replay, term.out.subscribe(), screen.ended)
+        (replay_of(&screen), term.out.subscribe(), screen.ended)
     };
     use futures_util::{SinkExt, StreamExt};
     let (mut sink, mut stream) = socket.split();
-    if !replay.is_empty() && sink.send(Message::Binary(replay.into())).await.is_err() {
-        return;
+    if !replay.is_empty() {
+        if history && sink.send(Message::Text(REPLAY_MARK.into())).await.is_err() {
+            return;
+        }
+        if sink.send(Message::Binary(replay.into())).await.is_err() {
+            return;
+        }
     }
     if ended {
         let _ = sink
@@ -674,7 +738,9 @@ pub async fn serve(mut socket: WebSocket, ticket: String) {
                             let input = term.input.lock().unwrap_or_else(|e| e.into_inner());
                             let Some(input) = input.as_ref() else { return false; };
                             match input.try_send(d) {
-                                Ok(()) => {}
+                                Ok(()) => {
+                                    term.screen.lock().unwrap_or_else(|e| e.into_inner()).answered = true;
+                                }
                                 Err(mpsc::error::TrySendError::Full(_)) => return true,
                                 Err(mpsc::error::TrySendError::Closed(_)) => return false,
                             }
@@ -839,6 +905,35 @@ mod tests {
         push_ring(&mut ring, &vec![b'z'; SCROLLBACK + 5]);
         assert_eq!(ring.len(), SCROLLBACK);
         assert!(ring.iter().all(|&b| b == b'z'));
+    }
+
+    #[test]
+    fn replayed_history_cannot_ask_the_page_for_replies() {
+        let raw = b"\x1b[6nC:\\>\x1b[?25h\x1b[c\x1b[0c\x1b[>c\x1b[5n\x1b[?6n\x1b[?2004$p\x1b[1;1Hdir\x1b[0m\x1b[";
+        assert_eq!(
+            strip_queries(raw),
+            b"C:\\>\x1b[?25h\x1b[1;1Hdir\x1b[0m\x1b[".to_vec(),
+            "queries go; other sequences and a cut-off tail stay"
+        );
+        assert_eq!(
+            strip_queries(b"plain \x1b]0;t\x07 text\x1b[2J"),
+            b"plain \x1b]0;t\x07 text\x1b[2J".to_vec()
+        );
+
+        let mut screen = Screen {
+            ring: VecDeque::new(),
+            ended: false,
+            answered: false,
+        };
+        push_ring(&mut screen.ring, b"\x1b[6n");
+        assert_eq!(
+            replay_of(&screen),
+            (b"\x1b[6n".to_vec(), false),
+            "the first page still answers ConPTY's startup query"
+        );
+        screen.answered = true;
+        push_ring(&mut screen.ring, b"C:\\>");
+        assert_eq!(replay_of(&screen), (b"C:\\>".to_vec(), true));
     }
 
     #[test]

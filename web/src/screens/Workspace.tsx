@@ -632,6 +632,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         onClose={closePane}
         onSwitch={switchPane}
         onOpenBranch={openBranch}
+        onAgent={openAgent}
         style={style}
       />
     );

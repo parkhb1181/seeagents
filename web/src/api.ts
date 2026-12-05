@@ -31,6 +31,8 @@ import type {
   Meta,
   NewsSnapshot,
   OAuthSessionView,
+  ClaudeLoginStart,
+  ClaudeLoginState,
   PairingOffer,
   ProviderKind,
   RemoteStatus,
@@ -459,6 +461,10 @@ export const api = {
     post<{ account_id: string; label: string }>(`/api/oauth/sessions/${enc(id)}/code`, { code }),
   openOAuthInBrowser: (id: string) =>
     post<{ ok: boolean }>(`/api/oauth/sessions/${enc(id)}/open`, { browser: 'default' }),
+  // Claude accounts sign in with Claude Code's own `claude auth login`.
+  startClaudeLogin: () => post<ClaudeLoginStart>('/api/claude-login'),
+  pollClaudeLogin: (id: string) => request<ClaudeLoginState>(`/api/claude-login/${enc(id)}`),
+  cancelClaudeLogin: (id: string) => request<void>(`/api/claude-login/${enc(id)}`, { method: 'DELETE' }),
 
   // ── phone access (src/remote.rs, docs/MOBILE.md) ──
   getRemote: () => request<RemoteStatus>('/api/remote'),

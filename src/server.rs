@@ -837,6 +837,11 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/notifications", patch(patch_notifications))
         .route("/notifications/test", post(post_test_notification))
         .route("/oauth/start", post(post_oauth_start))
+        .route("/claude-login", post(post_claude_login))
+        .route(
+            "/claude-login/{id}",
+            get(get_claude_login).delete(delete_claude_login),
+        )
         .route("/oauth/sessions/{id}", get(get_oauth_session))
         .route("/oauth/sessions/{id}/code", post(post_oauth_code))
         .route("/oauth/sessions/{id}/open", post(post_oauth_open_browser))
@@ -1660,11 +1665,11 @@ async fn discover_enabled(state: &AppState, keychain: bool) -> Vec<AccountRecord
             accounts.push(acc);
         }
     }
-    if enabled.claude
-        && let Some(mut acc) = providers::claude::discover_local(include_keychain).await
-    {
-        providers::sync_account(&state.http, &mut acc).await;
-        accounts.push(acc);
+    if enabled.claude {
+        for mut acc in providers::claude::discover_local_all(include_keychain).await {
+            providers::sync_account(&state.http, &mut acc).await;
+            accounts.push(acc);
+        }
     }
     accounts
 }
@@ -2059,6 +2064,65 @@ async fn post_oauth_start(
         )
             .into_response(),
     }
+}
+
+/// "Add a Claude account": make an empty CLI home and open a terminal running
+/// Claude Code's own `claude auth login` in it. SeeAgents never sees the sign-in;
+/// it reads the saved login afterwards like any other local one.
+async fn post_claude_login() -> impl IntoResponse {
+    let (id, dir) = match crate::profiles::start_login() {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response();
+        }
+    };
+    let command = crate::profiles::command(&dir, "auth login");
+    let cli_found = crate::platform::find_cli_binary("claude").is_some();
+    let opened = cli_found && crate::platform::open_terminal(&command);
+    Json(serde_json::json!({
+        "id": id,
+        "command": command,
+        "cli_found": cli_found,
+        "opened": opened,
+    }))
+    .into_response()
+}
+
+/// Poll a sign-in from [`post_claude_login`]. Once the CLI has saved a login,
+/// the account is read, synced and saved, and `status` is `completed`.
+async fn get_claude_login(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let Some(dir) = crate::profiles::login_dir(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(email) = crate::profiles::login_email(&dir) else {
+        return Json(serde_json::json!({ "status": "waiting" })).into_response();
+    };
+    let keychain = settings::current().credential_vault;
+    let mut found = Vec::new();
+    for mut acc in providers::claude::discover_local_all(keychain).await {
+        providers::sync_account(&state.http, &mut acc).await;
+        found.push(acc);
+    }
+    let (added, _) = merge_discovered(&state, found).await;
+    Json(serde_json::json!({
+        "status": "completed",
+        "email": email,
+        "added": added,
+    }))
+    .into_response()
+}
+
+/// Cancel a sign-in that has not finished; its empty folder is removed.
+async fn delete_claude_login(Path(id): Path<String>) -> impl IntoResponse {
+    crate::profiles::drop_login(&id);
+    StatusCode::NO_CONTENT
 }
 
 async fn get_oauth_session(

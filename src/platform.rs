@@ -105,6 +105,47 @@ pub fn open_url_in_browser(url: &str, browser: &str) -> Result<(), String> {
     }
 }
 
+/// Open a visible terminal window that runs `command` (a PowerShell line on
+/// Windows, a POSIX shell line elsewhere) and stays open afterwards, so the user
+/// can follow an interactive sign-in. Returns false when no terminal could start.
+pub fn open_terminal(command: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        std::process::Command::new("powershell")
+            .args(["-NoExit", "-Command", command])
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let quoted = command.replace('\\', "\\\\").replace('"', "\\\"");
+        let script =
+            format!("tell application \"Terminal\"\nactivate\ndo script \"{quoted}\"\nend tell");
+        std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let line = format!("{command}; exec \"${{SHELL:-sh}}\"");
+        ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"]
+            .iter()
+            .any(|term| {
+                let mut c = std::process::Command::new(term);
+                if *term == "gnome-terminal" {
+                    c.args(["--", "sh", "-c", &line]);
+                } else {
+                    c.args(["-e", "sh", "-c", &line]);
+                }
+                c.spawn().is_ok()
+            })
+    }
+}
+
 /// URL scheme that brings a known desktop app to the front on platforms
 /// without `open -a <App>`.
 #[cfg_attr(target_os = "macos", allow(dead_code))] // macOS uses `open -a`

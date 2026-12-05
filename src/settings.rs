@@ -790,7 +790,9 @@ impl Settings {
     pub fn quota_interval(&self, ui_active: bool) -> Duration {
         let seconds = match &self.refresh.quota {
             QuotaRefresh::Seconds(seconds) => *seconds,
-            QuotaRefresh::Mode(_) if ui_active => 180,
+            // Every 15 minutes, as other usage trackers do: these endpoints rate-limit
+            // eagerly. A window open on screen gets 10.
+            QuotaRefresh::Mode(_) if ui_active => 600,
             QuotaRefresh::Mode(_) => 900,
         };
         Duration::from_secs(seconds.clamp(60, 1800))
@@ -1529,7 +1531,7 @@ mod tests {
     #[test]
     fn quota_interval_and_quiet_hours() {
         let mut s = Settings::default();
-        assert_eq!(s.quota_interval(true), Duration::from_secs(180));
+        assert_eq!(s.quota_interval(true), Duration::from_secs(600));
         assert_eq!(s.quota_interval(false), Duration::from_secs(900));
         s.refresh.quota = QuotaRefresh::Seconds(60);
         assert_eq!(s.quota_interval(false), Duration::from_secs(60));

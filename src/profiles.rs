@@ -132,7 +132,7 @@ fn default_claude_email() -> Option<String> {
     let home = dirs::home_dir()?;
     claude_login_email(&home).or_else(|| claude_login_email(&home.join(".claude")))
 }
-fn has_claude_login(dir: &Path) -> bool {
+pub(crate) fn has_claude_login(dir: &Path) -> bool {
     if dir.join(".credentials.json").is_file() {
         return true;
     }
@@ -154,7 +154,7 @@ fn has_claude_login(dir: &Path) -> bool {
     #[cfg(any(not(target_os = "macos"), test))]
     false
 }
-fn command(dir: &Path, args: &str) -> String {
+pub(crate) fn command(dir: &Path, args: &str) -> String {
     let d = dir.display().to_string();
     if cfg!(windows) {
         format!(
@@ -164,6 +164,50 @@ fn command(dir: &Path, args: &str) -> String {
     } else {
         format!("{CLAUDE_ENV}='{}' claude {args}", d.replace('\'', r"'\''"))
     }
+}
+/// A sign-in folder made by "Add a Claude account": the user signs in with Claude
+/// Code's own `claude auth login` into it, and SeeAgents only reads the result.
+const LOGIN_PREFIX: &str = "login-";
+
+/// Make an empty CLI home for a new sign-in and remember it, so discovery and the
+/// transcript scan include it. Returns its id and folder.
+pub fn start_login() -> Result<(String, PathBuf), String> {
+    let id = format!("{LOGIN_PREFIX}{}", uuid::Uuid::new_v4().simple());
+    let dir = profile_dir(&id);
+    index(|i| {
+        crate::store::create_private_dir(&dir).map_err(|e| e.to_string())?;
+        i.profiles.insert(id.clone(), String::new());
+        Ok(((), true))
+    })?;
+    Ok((id, dir))
+}
+
+/// The folder of a sign-in started by [`start_login`].
+pub fn login_dir(id: &str) -> Option<PathBuf> {
+    if !id.starts_with(LOGIN_PREFIX) {
+        return None;
+    }
+    index(|i| Ok((i.profiles.contains_key(id).then(|| profile_dir(id)), false)))
+        .ok()
+        .flatten()
+}
+
+/// Forget a sign-in folder that never got a login (cancelled or abandoned).
+pub fn drop_login(id: &str) {
+    let Some(dir) = login_dir(id) else { return };
+    if has_claude_login(&dir) {
+        return;
+    }
+    let _ = index(|i| {
+        i.profiles.remove(id);
+        Ok(((), true))
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The email a CLI home is signed in to, when it has a login.
+pub fn login_email(dir: &Path) -> Option<String> {
+    has_claude_login(dir).then(|| claude_login_email(dir)).flatten()
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct ProfileView {

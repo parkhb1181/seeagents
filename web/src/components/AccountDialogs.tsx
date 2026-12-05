@@ -7,6 +7,7 @@ import { accountName, maskEmails } from '../lib/format';
 import { useDashboard, useSettings } from '../state/app';
 import type { OAuthSessionView, ProviderKind, PublicAccount } from '../types';
 import { Dialog, ProviderMark, Switch } from './ui';
+import { ClaudeCliLogin } from './ClaudeCliLogin';
 
 const PROVIDERS: { id: ProviderKind; name: string }[] = [
   { id: 'codex', name: 'Codex' },
@@ -67,6 +68,7 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
   const [manual, setManual] = useState({ provider: 'codex' as ProviderKind, label: '', plan: '' });
   const [manualOpen, setManualOpen] = useState(false);
   const [pollError, setPollError] = useState<string | null>(null);
+  const [claudeCli, setClaudeCli] = useState(false);
   useEffect(() => {
     let id: string | null = null;
     try { id = sessionStorage.getItem(OAUTH_ID_KEY); } catch { /* no storage */ }
@@ -198,16 +200,17 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
           {t('add.oauthTitle')}
           <span className="muted small">{t('add.oauthBody')}</span>
         </h3>
-        {!oauth && (
+        {!oauth && !claudeCli && (
           <div className="btn-row">
             {PROVIDERS.map((p) => (
-              <Button key={p.id} type="button" disabled={busy} onClick={() => start(p.id)}>
+              <Button key={p.id} type="button" disabled={busy} onClick={() => (p.id === 'claude' ? setClaudeCli(true) : start(p.id))}>
                 <ProviderMark provider={p.id} size={14} />
                 {p.name}
               </Button>
             ))}
           </div>
         )}
+        {claudeCli && <ClaudeCliLogin onDone={refreshDashboard} onCancel={() => setClaudeCli(false)} />}
         {oauth?.status === 'waiting' && (
           <div className="oauth-wait" role="status">
             <p>{t('add.oauthWaiting')}</p>

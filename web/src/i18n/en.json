@@ -350,7 +350,12 @@
     "provider": "Provider",
     "label": "Name",
     "plan": "Plan",
-    "manualSubmit": "Add manually"
+    "manualSubmit": "Add manually",
+    "claudeCliOpened": "A terminal opened with Claude Code's own sign-in. Finish it there; SeeAgents only reads the saved login.",
+    "claudeCliManual": "Couldn't open a terminal. Run this command in one to sign in with Claude Code:",
+    "claudeCliMissing": "Claude Code (the `claude` command) isn't installed. Install it, then run this command in a terminal:",
+    "claudeCliWaiting": "Waiting for the sign-in to finish…",
+    "claudeCliDone": "Connected: {email}"
   },
   "edit": {
     "title": "Edit {name}",

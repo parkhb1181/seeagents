@@ -168,7 +168,22 @@
     "newCount": "{n} 条新内容",
     "newCount_one": "1 条新内容",
     "toBottom": "跳到最新",
-    "emptyBookmark": "暂无对话记录。消息出现后，可点击旁边的书签图标，方便以后查找。"
+    "emptyBookmark": "暂无对话记录。消息出现后，可点击旁边的书签图标，方便以后查找。",
+    "cmdCount_run": "执行了 {n} 条命令",
+    "cmdCount_run_one": "执行了 1 条命令",
+    "cmdCount_read": "读取了 {n} 个文件",
+    "cmdCount_read_one": "读取了 1 个文件",
+    "cmdCount_search": "搜索了 {n} 次",
+    "cmdCount_search_one": "搜索了 1 次",
+    "cmdCount_edit": "编辑了 {n} 个文件",
+    "cmdCount_edit_one": "编辑了 1 个文件",
+    "cmdCount_agent": "运行了 {n} 个代理",
+    "cmdCount_agent_one": "运行了 1 个代理",
+    "cmdKind_run": "执行命令",
+    "cmdKind_read": "读取文件",
+    "cmdKind_search": "搜索",
+    "cmdKind_edit": "编辑文件",
+    "cmdKind_agent": "运行代理"
   },
   "ev": {
     "user": "请求",

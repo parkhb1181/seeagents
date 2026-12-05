@@ -1,0 +1,292 @@
+/* Each provider's transcript in that provider's own look (2026-12 comparison with the
+   installed Claude desktop Code tab and Codex app bundles, and Antigravity's docs).
+   Only the conversation: the composer and the rest of SeeAgents keep the house style.
+   Scoped by `.tx-wrap[data-provider]` (set by Transcript). */
+
+/* ── Claude (desktop app, Code tab) ─────────────────────────────────────────────
+   Sans 14/20 body, prose flow .75em, semibold headings on a 1.75/1.375/1.125/1em
+   scale, borderless ghost inline code, a full-bleed fence with only a hover copy
+   button (no language bar), "flat" tables: horizontal rules only, no header fill. */
+.tx-wrap[data-provider='claude'] {
+  --pv-ghost: color-mix(in srgb, var(--text) 7.5%, transparent);
+  --pv-rule: color-mix(in srgb, var(--text) 12%, transparent);
+}
+.tx-wrap[data-provider='claude'] .tx .md,
+.tx-wrap[data-provider='claude'] .tx-user {
+  font-size: 14px;
+  line-height: 20px;
+}
+.tx-wrap[data-provider='claude'] .tx .md {
+  gap: 0.75em;
+}
+.tx-wrap[data-provider='claude'] .tx .md li + li,
+.tx-wrap[data-provider='claude'] .tx .md li > ul,
+.tx-wrap[data-provider='claude'] .tx .md li > ol {
+  margin-top: 0.25em;
+}
+.tx-wrap[data-provider='claude'] .md ul,
+.tx-wrap[data-provider='claude'] .md ol {
+  padding-left: 2em;
+}
+.tx-wrap[data-provider='claude'] .md ul ul { list-style-type: circle; }
+.tx-wrap[data-provider='claude'] .md ul ul ul { list-style-type: square; }
+.tx-wrap[data-provider='claude'] .md ol ol { list-style-type: lower-alpha; }
+.tx-wrap[data-provider='claude'] .tx .md h1,
+.tx-wrap[data-provider='claude'] .tx .md h2,
+.tx-wrap[data-provider='claude'] .tx .md h3,
+.tx-wrap[data-provider='claude'] .tx .md h4 {
+  font-weight: 600;
+  line-height: 1.3;
+}
+.tx-wrap[data-provider='claude'] .tx .md h1 { margin-top: 1.5em; font-size: 1.75em; line-height: 1.25; }
+.tx-wrap[data-provider='claude'] .tx .md h2 { margin-top: 1.125em; font-size: 1.375em; line-height: 1.25; }
+.tx-wrap[data-provider='claude'] .tx .md h3 { margin-top: 0.75em; font-size: 1.125em; }
+.tx-wrap[data-provider='claude'] .tx .md h4 { margin-top: 0.5em; font-size: 1em; }
+.tx-wrap[data-provider='claude'] .tx .md > :first-child { margin-top: 0; }
+.tx-wrap[data-provider='claude'] .tx .md strong { font-weight: 600; }
+.tx-wrap[data-provider='claude'] .md a {
+  color: var(--accent);
+  text-underline-offset: 3px;
+  text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
+}
+.tx-wrap[data-provider='claude'] .md a:hover { text-decoration-color: currentColor; }
+.tx-wrap[data-provider='claude'] .tx .md .code-inline {
+  padding: 1px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--pv-ghost);
+  font-size: 0.9em;
+  line-height: 1;
+}
+.tx-wrap[data-provider='claude'] .code-wrap {
+  position: relative;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+.tx-wrap[data-provider='claude'] .code-head {
+  position: absolute;
+  top: 5px;
+  right: 7px;
+  z-index: 1;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.tx-wrap[data-provider='claude'] .code-lang { display: none; }
+.tx-wrap[data-provider='claude'] .code-head .icon-btn { opacity: 0; }
+.tx-wrap[data-provider='claude'] .code-wrap:hover .code-head .icon-btn,
+.tx-wrap[data-provider='claude'] .code-head .icon-btn:focus-visible { opacity: 1; }
+.tx-wrap[data-provider='claude'] .tx .md .code-block {
+  padding: 0.875rem;
+  background: transparent;
+  font-size: 13px;
+  line-height: 19px;
+  tab-size: 2;
+}
+.tx-wrap[data-provider='claude'] .table-wrap {
+  border: 0;
+  border-radius: 0;
+}
+.tx-wrap[data-provider='claude'] .md table {
+  width: auto;
+  font-size: inherit;
+}
+.tx-wrap[data-provider='claude'] .md th,
+.tx-wrap[data-provider='claude'] .md td {
+  padding: calc(0.4375em + 1px) 1.5em calc(0.4375em + 1px) 0;
+  border-bottom: 1px solid var(--pv-rule);
+  vertical-align: top;
+}
+.tx-wrap[data-provider='claude'] .md th:last-child,
+.tx-wrap[data-provider='claude'] .md td:last-child { padding-right: 0; }
+.tx-wrap[data-provider='claude'] .md th {
+  background: transparent;
+  font-weight: 600;
+}
+.tx-wrap[data-provider='claude'] .md tr:last-child td { border-bottom: 0; }
+.tx-wrap[data-provider='claude'] .md blockquote {
+  margin-left: 0.5em;
+  padding-left: 1em;
+  border-left: 4px solid var(--pv-rule);
+}
+.tx-wrap[data-provider='claude'] .tx-user {
+  padding: 12px 16px;
+  border-radius: 12px;
+}
+
+/* ── Codex (desktop app) ────────────────────────────────────────────────────────
+   Sans 16/24 body, semibold 1.5/1.25/1.125/1em headings, dotted link underline,
+   rounded pill inline code, a big-radius code card whose header (language, copy)
+   shows on hover, tables with a strong header rule and subtle row rules, no fill,
+   blockquote as a 4px rounded bar, user bubble 70% wide with 22px radius. */
+.tx-wrap[data-provider='codex'] {
+  --pv-ghost: color-mix(in srgb, var(--text) 8%, transparent);
+  --pv-subtle: color-mix(in srgb, var(--text) 10%, transparent);
+  --pv-strong: color-mix(in srgb, var(--text) 22%, transparent);
+}
+.tx-wrap[data-provider='codex'] .tx .md,
+.tx-wrap[data-provider='codex'] .tx-user {
+  font-size: 16px;
+  line-height: 24px;
+}
+.tx-wrap[data-provider='codex'] .tx .md {
+  gap: 16px;
+}
+.tx-wrap[data-provider='codex'] .tx .md li + li,
+.tx-wrap[data-provider='codex'] .tx .md li > ul,
+.tx-wrap[data-provider='codex'] .tx .md li > ol {
+  margin-top: 0;
+}
+.tx-wrap[data-provider='codex'] .md ul,
+.tx-wrap[data-provider='codex'] .md ol {
+  padding-left: 24px;
+}
+.tx-wrap[data-provider='codex'] .md li { padding-left: 6px; }
+.tx-wrap[data-provider='codex'] .md li::marker { font-weight: 600; }
+.tx-wrap[data-provider='codex'] .md ul ul { list-style-type: circle; }
+.tx-wrap[data-provider='codex'] .md ul ul ul { list-style-type: square; }
+.tx-wrap[data-provider='codex'] .tx .md h1,
+.tx-wrap[data-provider='codex'] .tx .md h2,
+.tx-wrap[data-provider='codex'] .tx .md h3,
+.tx-wrap[data-provider='codex'] .tx .md h4 {
+  margin-top: 0;
+  font-weight: 600;
+}
+.tx-wrap[data-provider='codex'] .tx .md h1 { font-size: 1.5em; line-height: 32px; }
+.tx-wrap[data-provider='codex'] .tx .md h2 { font-size: 1.25em; line-height: 28px; }
+.tx-wrap[data-provider='codex'] .tx .md h3 { font-size: 1.125em; line-height: 28px; }
+.tx-wrap[data-provider='codex'] .tx .md h4 { font-size: 1em; line-height: 24px; }
+.tx-wrap[data-provider='codex'] .tx .md :is(h1, h2, h3) + * { margin-top: -8px; }
+.tx-wrap[data-provider='codex'] .tx .md strong { font-weight: 600; }
+.tx-wrap[data-provider='codex'] .md a {
+  color: inherit;
+  text-decoration: underline dotted 1px;
+  text-decoration-color: var(--text-2);
+  text-underline-offset: 2px;
+}
+.tx-wrap[data-provider='codex'] .md a:hover { color: var(--accent); }
+.tx-wrap[data-provider='codex'] .tx .md .code-inline {
+  padding: 1px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--pv-ghost);
+  font-size: 0.92em;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.tx-wrap[data-provider='codex'] .code-wrap {
+  margin: 4px 0;
+  border: 1px solid var(--pv-subtle);
+  border-radius: 20px;
+  background: var(--surface);
+}
+.tx-wrap[data-provider='codex'] .code-head {
+  min-height: 36px;
+  padding: 0 8px 0 20px;
+  border-bottom: 0;
+  font-family: inherit;
+}
+.tx-wrap[data-provider='codex'] .code-head .icon-btn { opacity: 0; }
+.tx-wrap[data-provider='codex'] .code-wrap:hover .code-head .icon-btn,
+.tx-wrap[data-provider='codex'] .code-head:focus-within .icon-btn { opacity: 1; }
+.tx-wrap[data-provider='codex'] .tx .md .code-block {
+  padding: 0 20px 16px;
+  background: transparent;
+  font-size: 14px;
+  line-height: 20px;
+}
+.tx-wrap[data-provider='codex'] .table-wrap {
+  border: 0;
+  border-radius: 0;
+}
+.tx-wrap[data-provider='codex'] .md table {
+  width: auto;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.tx-wrap[data-provider='codex'] .md th,
+.tx-wrap[data-provider='codex'] .md td {
+  padding: 10px 24px 10px 0;
+  border-bottom: 1px solid var(--pv-subtle);
+  vertical-align: top;
+}
+.tx-wrap[data-provider='codex'] .md th {
+  padding-block: 8px;
+  border-bottom-color: var(--pv-strong);
+  background: transparent;
+  font-weight: 600;
+  line-height: 16px;
+}
+.tx-wrap[data-provider='codex'] .md th:last-child { padding-right: 40px; }
+.tx-wrap[data-provider='codex'] .md tr:last-child td { border-bottom: 0; }
+.tx-wrap[data-provider='codex'] .md blockquote {
+  position: relative;
+  padding: 8px 0 8px 24px;
+  border-left: 0;
+  color: inherit;
+}
+.tx-wrap[data-provider='codex'] .md blockquote::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 4px;
+  border-radius: 2px;
+  background: var(--pv-strong);
+}
+.tx-wrap[data-provider='codex'] .tx-user {
+  max-width: 70%;
+  padding: 8px 16px;
+  border-radius: 22px;
+}
+
+/* ── Antigravity (agent panel) ──────────────────────────────────────────────────
+   No bundle to read (not installed); from its docs and changelog: Google Sans,
+   a right-aligned chat bubble, tables that fit the column (no sideways scroll),
+   code with a plain header. Values not published are kept close to Codex/Claude. */
+.tx-wrap[data-provider='antigravity'] {
+  --pv-subtle: color-mix(in srgb, var(--text) 12%, transparent);
+}
+.tx-wrap[data-provider='antigravity'] .tx .md,
+.tx-wrap[data-provider='antigravity'] .tx-user {
+  font-family: 'Google Sans', 'Google Sans Text', var(--font-ui, system-ui), sans-serif;
+  font-size: 14px;
+  line-height: 22px;
+}
+.tx-wrap[data-provider='antigravity'] .tx .md { gap: 12px; }
+.tx-wrap[data-provider='antigravity'] .tx .md h1,
+.tx-wrap[data-provider='antigravity'] .tx .md h2,
+.tx-wrap[data-provider='antigravity'] .tx .md h3,
+.tx-wrap[data-provider='antigravity'] .tx .md h4 {
+  margin-top: 4px;
+  font-weight: 500;
+}
+.tx-wrap[data-provider='antigravity'] .tx .md h1 { font-size: 1.5em; line-height: 1.3; }
+.tx-wrap[data-provider='antigravity'] .tx .md h2 { font-size: 1.25em; line-height: 1.3; }
+.tx-wrap[data-provider='antigravity'] .tx .md h3 { font-size: 1.1em; line-height: 1.4; }
+.tx-wrap[data-provider='antigravity'] .tx .md .code-inline {
+  padding: 1px 5px;
+  border: 0;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--text) 9%, transparent);
+  font-size: 0.9em;
+}
+.tx-wrap[data-provider='antigravity'] .code-wrap { border-radius: 8px; }
+.tx-wrap[data-provider='antigravity'] .tx .md .code-block { font-size: 13px; }
+.tx-wrap[data-provider='antigravity'] .table-wrap { overflow: visible; }
+.tx-wrap[data-provider='antigravity'] .md table {
+  table-layout: fixed;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.tx-wrap[data-provider='antigravity'] .md th,
+.tx-wrap[data-provider='antigravity'] .md td {
+  padding: 8px 12px;
+  border-bottom-color: var(--pv-subtle);
+}
+.tx-wrap[data-provider='antigravity'] .tx-user {
+  padding: 10px 16px;
+  border-radius: 18px;
+}

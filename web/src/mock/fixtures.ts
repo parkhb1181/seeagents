@@ -37,6 +37,46 @@ const tokens = (total: number): TokenUsage => ({
 
 type Ev = [kind: ChatEvent['kind'], text: string, file?: string, failed?: boolean];
 
+/** One reply that uses every kind of formatting, so each provider's look can be compared. */
+const SHOWCASE: Ev[] = [
+  ['user', '세션 목록 정렬 버그를 찾아서 고치고, 바뀐 점을 표로 정리해 줘.'],
+  ['command', 'rg -n "sort_by" src/sessions.rs'],
+  ['result', '412:    list.sort_by(|a, b| b.modified.cmp(&a.modified));'],
+  ['command', 'Read src/sessions.rs'],
+  ['command', 'cargo test sessions::order'],
+  ['result', 'test result: ok. 4 passed; 0 failed'],
+  ['diff', '-    list.sort_by(|a, b| b.modified.cmp(&a.modified));\n+    list.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));', 'src/sessions.rs'],
+  ['assistant', [
+    '## 원인',
+    '',
+    '수정 시각이 **같은 세션 두 개**가 있으면 `sort_by`가 순서를 보장하지 않아, 새로 고칠 때마다 목록이 뒤바뀌었습니다.',
+    '',
+    '### 바꾼 점',
+    '',
+    '1. 시각이 같으면 `id`로 한 번 더 정렬합니다.',
+    '2. 테스트를 추가했습니다:',
+    '   - 같은 시각 두 개',
+    '   - 빈 목록',
+    '',
+    '```rust',
+    'list.sort_by(|a, b| {',
+    '    b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id))',
+    '});',
+    '```',
+    '',
+    '| 항목 | 전 | 후 |',
+    '|---|---|---|',
+    '| 같은 시각 정렬 | 무작위 | `id` 순 |',
+    '| 테스트 | 2개 | 4개 |',
+    '| 새로 고침 깜빡임 | 있음 | 없음 |',
+    '',
+    '> 참고: 다른 정렬 코드(`board.rs`)는 이미 `then_with`를 쓰고 있었습니다.',
+    '',
+    '자세한 내용은 [Rust 문서](https://doc.rust-lang.org/std/cmp/enum.Ordering.html#method.then_with)를 보세요.',
+  ].join('\n')],
+];
+
+
 function events(list: Ev[], startOffset = 0, ageMs = 10 * 60_000): ChatEvent[] {
   return list.map(([kind, text, file, failed], i) => ({
     offset: startOffset + i * 512,
@@ -328,6 +368,7 @@ export const SESSIONS: MockSession[] = [
         ['result', 'Finished dev profile'],
         ['diff', '+    #[arg(long)]\n+    json: bool,\n-    // flags', 'src/cli.rs'],
         ['assistant', 'Added `--json` to the list command. Output is one object per line.'],
+        ...SHOWCASE,
       ],
       0,
       15 * 60_000,
@@ -351,6 +392,7 @@ export const SESSIONS: MockSession[] = [
     base: events([
       ['user', '[SeeAgents] 먼저 /Users/demo/project/seeagents/web 에서 사이드바 가독성을 점검하고 고쳐 줘'],
       ['assistant', 'Sidebar.tsx 와 index.css 를 읽는 중입니다.'],
+      ...SHOWCASE,
     ]),
     subEvents: {},
   },
@@ -365,6 +407,7 @@ export const SESSIONS: MockSession[] = [
       [
         ['user', '[조사 대상] Orca 하나만 깊게: 세션 목록 구조와 상태 표시를 비교해 줘'],
         ['assistant', 'Orca 의 세션 목록은 폴더별로 묶고 상태를 점 하나로 보여 줍니다.'],
+        ...SHOWCASE,
       ],
       0,
       40 * 60_000,

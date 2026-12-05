@@ -168,7 +168,22 @@
     "newCount": "新着 {n} 件",
     "newCount_one": "新着 1 件",
     "toBottom": "最新へ移動",
-    "emptyBookmark": "会話の履歴はまだありません。メッセージが表示されたら、ブックマークアイコンで後から読み返せます。"
+    "emptyBookmark": "会話の履歴はまだありません。メッセージが表示されたら、ブックマークアイコンで後から読み返せます。",
+    "cmdCount_run": "コマンド {n} 件を実行",
+    "cmdCount_run_one": "コマンド 1 件を実行",
+    "cmdCount_read": "ファイル {n} 件を読み込み",
+    "cmdCount_read_one": "ファイル 1 件を読み込み",
+    "cmdCount_search": "{n} 回検索",
+    "cmdCount_search_one": "1 回検索",
+    "cmdCount_edit": "ファイル {n} 件を編集",
+    "cmdCount_edit_one": "ファイル 1 件を編集",
+    "cmdCount_agent": "エージェント {n} 件を実行",
+    "cmdCount_agent_one": "エージェント 1 件を実行",
+    "cmdKind_run": "コマンド実行",
+    "cmdKind_read": "ファイル読み込み",
+    "cmdKind_search": "検索",
+    "cmdKind_edit": "ファイル編集",
+    "cmdKind_agent": "エージェント実行"
   },
   "ev": {
     "user": "依頼",

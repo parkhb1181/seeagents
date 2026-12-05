@@ -341,6 +341,7 @@
     "discoverResult": "追加 {added} · 更新 {updated}",
     "oauthTitle": "ブラウザーでログイン",
     "oauthBody": "パスワードは保存しません",
+    "agyHint": "Antigravity: 公式の agy CLI でログインしてから（ターミナルで agy を実行し、表示に従ってログイン）「{detect}」を押してください。",
     "oauthWaiting": "ログインを待っています。この画面を閉じても、ブラウザで承認できます。",
     "oauthOpen": "再表示",
     "oauthCode": "ログイン後に表示されたコードを入力",

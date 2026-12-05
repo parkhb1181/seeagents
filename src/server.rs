@@ -1595,6 +1595,8 @@ async fn post_refresh_all(
 ) -> impl IntoResponse {
     let lang = resolve_lang(q.lang.as_deref());
     let lang = lang.as_str();
+    // A manual refresh may follow an `agy` sign-in.
+    providers::antigravity::allow_agy_retry();
     if !refresh_all_accounts(&state).await {
         return error_json(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1651,7 +1653,9 @@ async fn discover_enabled(state: &AppState, keychain: bool) -> Vec<AccountRecord
         accounts.push(acc);
     }
     if enabled.antigravity {
-        if let Some(acc) = providers::antigravity::discover_local_rpc(&state.http).await {
+        if let Some(acc) = providers::antigravity::discover_agy().await {
+            accounts.push(acc);
+        } else if let Some(acc) = providers::antigravity::discover_local_rpc(&state.http).await {
             accounts.push(acc);
         } else if include_keychain
             && let Some(mut acc) = providers::antigravity::discover_keychain().await
@@ -1681,6 +1685,8 @@ async fn post_discover(
     let lang = resolve_lang(body_lang.as_deref().or(q.lang.as_deref()));
     let lang = lang.as_str();
     // `credentialVault` off = never touch the OS credential store; `providers.*` off = skip.
+    // The user asked for this search: agy may be asked again after a sign-in.
+    providers::antigravity::allow_agy_retry();
     let discovered = discover_enabled(&state, include_keychain).await;
     let (added, updated) = merge_discovered(&state, discovered).await;
 
@@ -1932,6 +1938,9 @@ async fn post_refresh_one(
             "provider_disabled",
             "This provider is turned off in the settings.",
         );
+    }
+    if acc.id == providers::antigravity::AGY_ACCOUNT_ID {
+        providers::antigravity::allow_agy_retry();
     }
     match sync_existing_account(&state, acc).await {
         Ok(true) => {

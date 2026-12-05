@@ -37,8 +37,8 @@ data for structure, copy and behaviour. Brand SVGs: `..\seeagents-brand\*.svg` n
 | `--border` | `#E2E5DE` | `#3E3E38` | 1px dividers |
 | `--text` | `#16201C` | `#F5F4EF` | |
 | `--text-2` | `#56605B` | `#C2C0B6` | secondary (≥4.5:1 on its surface) |
-| `--accent` (≤10%) | `#9BD33A` | `#A6E23A` | primary button, focused-pane top line, #1 badge |
-| `--accent-neon` | `#B6FF00` | `#B6FF00` | the logo only |
+| `--accent` (≤10%) | `#9BD33A` | `#A6E23A` | primary button, focused-pane top line |
+| `--accent-neon` | `#B6FF00` | `#B6FF00` | the logo, and the #1 digit on the account rank sticker (lime on its black torn-paper scrap; ranks 2+ stay grey) |
 | `--on-accent` | `#111111` | `#1F1E1D` | text/icons on accent — always ink |
 | `--running` | `#2563EB` | `#60A5FA` | status running |
 | `--needs` | `#B45309` | `#F59E0B` | status needs-input (◆) |

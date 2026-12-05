@@ -377,7 +377,8 @@ fn apply_usage(usage_val: &Value, account: &mut AccountRecord) -> Result<(), Str
 struct RefreshResp {
     access_token: String,
     refresh_token: Option<String>,
-    expires_in: i64,
+    /// Optional in practice: a response without it must not lose the rotated tokens.
+    expires_in: Option<i64>,
 }
 
 async fn refresh_oauth_token(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
@@ -416,7 +417,7 @@ async fn refresh_oauth_token(client: &Client, account: &mut AccountRecord) -> Re
         if let Some(new_rt) = body.refresh_token {
             creds.refresh_token = Some(new_rt);
         }
-        creds.expires_at = Some(Utc::now().timestamp() + body.expires_in);
+        creds.expires_at = Some(Utc::now().timestamp() + body.expires_in.unwrap_or(3600));
     }
     Ok(())
 }
@@ -612,6 +613,14 @@ fn parse_banked_resets(value: &Value, now: DateTime<Utc>) -> Vec<BankedResetCred
 #[cfg(test)]
 mod banked_tests {
     use super::*;
+
+    #[test]
+    fn refresh_response_without_expires_in_keeps_the_rotated_tokens() {
+        let body: RefreshResp =
+            serde_json::from_value(json!({"access_token":"a2","refresh_token":"r2"})).unwrap();
+        assert_eq!(body.refresh_token.as_deref(), Some("r2"));
+        assert_eq!(body.expires_in, None);
+    }
 
     #[test]
     fn banked_resets_from_cedar_ember_grants() {

@@ -190,7 +190,8 @@ struct RefreshResponse {
     access_token: String,
     refresh_token: Option<String>,
     id_token: Option<String>,
-    expires_in: i64,
+    /// Optional in practice: a response without it must not lose the rotated tokens.
+    expires_in: Option<i64>,
 }
 
 async fn refresh_oauth_token(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
@@ -232,7 +233,7 @@ async fn refresh_oauth_token(client: &Client, account: &mut AccountRecord) -> Re
         if let Some(idt) = body.id_token {
             creds.id_token = Some(idt);
         }
-        creds.expires_at = Some(Utc::now().timestamp() + body.expires_in);
+        creds.expires_at = Some(Utc::now().timestamp() + body.expires_in.unwrap_or(3600));
     }
     Ok(())
 }
@@ -559,6 +560,14 @@ fn parse_reset_credits(value: &Value) -> Vec<BankedResetCredit> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn refresh_response_without_expires_in_keeps_the_rotated_tokens() {
+        let body: RefreshResponse =
+            serde_json::from_value(json!({"access_token":"a2","refresh_token":"r2"})).unwrap();
+        assert_eq!(body.refresh_token.as_deref(), Some("r2"));
+        assert_eq!(body.expires_in, None);
+    }
 
     #[test]
     fn missing_credits_clears_balance() {

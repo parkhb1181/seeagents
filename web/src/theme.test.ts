@@ -119,10 +119,11 @@ describe('provider tones', () => {
     }
   });
 
-  it('lets warning and critical colours override the provider tone', () => {
+  it('keeps meters neutral and lets only warning and critical colours tint them', () => {
     const quota = readFileSync(new URL('./components/quota.css', import.meta.url), 'utf8');
-    expect(quota).toMatch(/\.quota-ring-arc\s*\{[^}]*stroke:\s*var\(--quota-warning, var\(--prov-fill/);
-    expect(quota).toMatch(/\.quota-detail-track > span\s*\{[^}]*background:\s*var\(--quota-warning, var\(--prov-fill/);
-    for (const p of providers) expect(quota).toContain(`.prov-tone-${p} { --prov-fill: var(--provider-${p}-fill); --prov-fg: var(--provider-${p}); }`);
+    expect(quota).toMatch(/\.quota-ring-arc\s*\{[^}]*stroke:\s*var\(--quota-warning, var\(--quota-fill\)\)/);
+    expect(quota).toMatch(/\.quota-detail-track > span\s*\{[^}]*background:\s*var\(--quota-warning, var\(--quota-fill\)\)/);
+    expect(quota).not.toMatch(/(stroke|background):\s*var\(--quota-warning, var\(--prov-fill/);
+    for (const p of providers) expect(quota).toContain(`.prov-tone-${p} { --prov-fill: var(--provider-${p}-fill); --prov-fg: var(--provider-${p});`);
   });
 });

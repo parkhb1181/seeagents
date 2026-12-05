@@ -1,15 +1,17 @@
-/* Provider tone of a card, ring and bars (tokens in index.css). Low amounts override it
-   with the status colours, so urgency reads the same for every provider. */
-.prov-tone-claude { --prov-fill: var(--provider-claude-fill); --prov-fg: var(--provider-claude); }
-.prov-tone-codex { --prov-fill: var(--provider-codex-fill); --prov-fg: var(--provider-codex); }
-.prov-tone-antigravity { --prov-fill: var(--provider-antigravity-fill); --prov-fg: var(--provider-antigravity); }
+/* Provider tone of a card (tokens in index.css): it colours the card's wash, border and
+   logo tile, never the meters. Rings and bars stay neutral and only take a status colour
+   when little is left, so a brand colour never reads as a warning. */
+.prov-tone-claude { --prov-fill: var(--provider-claude-fill); --prov-fg: var(--provider-claude); --prov-wash: 15%; }
+.prov-tone-codex { --prov-fill: var(--provider-codex-fill); --prov-fg: var(--provider-codex); --prov-wash: 8%; }
+.prov-tone-antigravity { --prov-fill: var(--provider-antigravity-fill); --prov-fg: var(--provider-antigravity); --prov-wash: 17%; }
+:root { --quota-fill: color-mix(in srgb, var(--text) 78%, transparent); }
 :is(.quota-detail, .quota-headline, .foot-quota li).lv-low { --quota-warning: var(--needs); }
 :is(.quota-detail, .quota-headline, .foot-quota li).lv-critical { --quota-warning: var(--failed); }
 
 .quota-ring { position: relative; display: inline-block; flex: none; }
 .quota-ring svg { display: block; }
 .quota-ring-track { stroke: var(--border); }
-.quota-ring-arc { stroke: var(--quota-warning, var(--prov-fill, var(--bar))); transition: stroke-dasharray var(--motion-enter) ease; }
+.quota-ring-arc { stroke: var(--quota-warning, var(--quota-fill)); transition: stroke-dasharray var(--motion-enter) ease; }
 .quota-ring-center {
   position: absolute;
   inset: 0;
@@ -34,7 +36,7 @@
 }
 .quota-detail-track { height: 4px; background: var(--border); border-radius: var(--r-xs); overflow: hidden; }
 .quota-detail-heading strong { color: var(--quota-warning, var(--text)); }
-.quota-detail-track > span { display: block; height: 100%; border-radius: inherit; background: var(--quota-warning, var(--prov-fill, var(--bar))); }
+.quota-detail-track > span { display: block; height: 100%; border-radius: inherit; background: var(--quota-warning, var(--quota-fill)); }
 .quota-pace {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));

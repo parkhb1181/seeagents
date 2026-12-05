@@ -36,11 +36,11 @@ export function isLiveSnapshot(value: unknown): value is LiveSnapshot {
     typeof s.text === 'string' && typeof s.running === 'boolean' && typeof s.done === 'boolean';
 }
 
-export const segmentKey = (s: LiveSnapshot) => `${s.generation ?? ''}:${s.segment}`;
+export const segmentKey = (s: LiveSnapshot) => `${s.generation ?? ''}:${s.turn_id ?? ''}:${s.segment}`;
 
 export type PendingState = 'sending' | 'sent' | 'failed';
 
-type EventCursor = Pick<ChatEvent, 'offset' | 'index' | 'step_index'>;
+export type EventCursor = Pick<ChatEvent, 'offset' | 'index' | 'step_index'>;
 
 function eventCursor(event: ChatEvent): EventCursor {
   return { offset: event.offset, index: event.index, ...(event.step_index === undefined ? {} : { step_index: event.step_index }) };
@@ -58,23 +58,22 @@ export function observeNewestPage(key: string, events: ChatEvent[], hasOlder = f
 export function replyBoundary(session: string, snap: LiveSnapshot) {
   const events = newestPages.get(session)?.events.deref() ?? [];
   const last = events.at(-1);
-  const key = (e: EventCursor) => `${e.offset}:${e.index}`;
   // A newer queued send must not take over the cursor of the reply in flight.
   const user = snap.user;
   const sent = user && (sentFrom.get(session) ?? []).filter(p =>
     sameMessage(user.text, p.text) && Math.abs(user.at - p.at) < REPLY_CORRELATION_MS
   ).sort((a, b) => Math.abs(user.at - a.at) - Math.abs(user.at - b.at))[0];
   const cursor = sent ? sent.cursor : undefined;
-  let prompt: string | undefined;
+  let prompt: EventCursor | undefined;
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
     if (event.kind === 'user' && (!cursor || after(event, cursor)) &&
         (!snap.user || sameMessage(event.text, snap.user.text))) {
-      prompt = key(event);
+      prompt = eventCursor(event);
       break;
     }
   }
-  return { prompt, sentAfter: cursor && key(cursor), tail: !snap.done && last ? key(last) : undefined, exclusive: !snap.text };
+  return { prompt, sentAfter: cursor, tail: !snap.done && last ? eventCursor(last) : undefined, exclusive: !snap.text };
 }
 
 export function forgetNewestPages() {
@@ -82,7 +81,7 @@ export function forgetNewestPages() {
   sentFrom.clear();
 }
 
-function after(event: EventCursor, cursor: EventCursor): boolean {
+export function after(event: EventCursor, cursor: EventCursor): boolean {
   // agy's JSONL can be rewritten as earlier steps grow. A shifted byte offset
   // is not a new provider step (and cannot acknowledge a repeated prompt).
   if (event.step_index !== undefined && cursor.step_index !== undefined) {

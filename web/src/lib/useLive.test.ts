@@ -219,3 +219,16 @@ it('retries a phone watch when the new session is not on the board yet', async (
   await vi.advanceTimersByTimeAsync(1100);
   expect(renew).toHaveBeenCalledTimes(2);
 });
+
+it('does not carry a confirmed ACP reply into a new prompt identity with the same segment number', () => {
+  const store = createLiveStore('antigravity:rpc-turn');
+  const old = { ...final, turn_id: 'acp:3:first', user: { at: 100, text: 'First prompt' } };
+  store.set(old);
+  store.confirm(store.replies()[0], '2:0');
+  const next = { ...old, version: old.version + 1, turn_id: 'acp:4:second',
+    user: { at: 200, text: 'Second prompt' }, text: '', running: true, done: false };
+  store.set(next);
+  expect(store.replies()).toEqual([]);
+  store.set({ ...next, version: next.version + 1, text: 'New answer' });
+  expect(store.replies().map(r => r.snap.text)).toEqual(['New answer']);
+});

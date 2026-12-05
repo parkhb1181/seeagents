@@ -2,7 +2,7 @@ import { MaskedContent } from './MaskedContent';
 import { memo, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { useT } from '../i18n';
 import { streamBlocks, type StreamBlocks, type Block } from '../lib/blocks';
-import { normalize, REPLY_CORRELATION_MS, replyRecord, sameMessage, segmentKey, sinceIndex, type Pending } from '../lib/live';
+import { after, normalize, REPLY_CORRELATION_MS, replyRecord, sameMessage, segmentKey, type EventCursor, type Pending } from '../lib/live';
 import { NO_STORE, useTypewriter, type LiveReply, type LiveStore } from '../lib/useLive';
 import { RichText } from './ui';
 import { Markdown } from './Markdown';
@@ -78,10 +78,43 @@ function PendingBubble({ p, onRetry, onDiscard }: { p: Pending; onRetry: (id: nu
   );
 }
 
+/** File offsets are still the UI/paging keys, but agy can rewrite an older
+ * step and move every following byte offset. Use provider positions for reply
+ * correlation, just as the outbox does for acknowledging a send. */
+function blockCursor(b: Block): EventCursor {
+  const [offset, index] = b.key.split(':').map(Number);
+  return { offset, index, step_index: b.step_index };
+}
+
+function cursorIndex(blocks: Block[], cursor?: EventCursor) {
+  if (!cursor) return -1;
+  if (cursor.step_index === undefined) {
+    const key = `${cursor.offset}:${cursor.index}`;
+    return blocks.findIndex(b => b.key === key);
+  }
+  return blocks.findIndex(b => b.step_index === cursor.step_index && blockCursor(b).index === cursor.index);
+}
+
+/** A cursor may refer to a tool result folded into another block, or a page
+ * that has moved out of view. The next message still has a stable step index. */
+function afterCursor(blocks: Block[], cursor?: EventCursor) {
+  const exact = cursorIndex(blocks, cursor);
+  if (exact >= 0) return exact + 1;
+  if (cursor?.step_index === undefined) return -1;
+  let hasSteps = false;
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (b.step_index === undefined) continue;
+    hasSteps = true;
+    if (after(blockCursor(b), cursor)) return i;
+  }
+  return hasSteps ? blocks.length : -1;
+}
+
 /** Resolve the prompt within the cursor captured for this reply, not the newest turn. */
 function replyPromptIndex(reply: LiveReply, blocks: Block[], sentAfter: number) {
   const { snap, boundary } = reply;
-  const prompt = blocks.findIndex(b => b.key === boundary.prompt);
+  const prompt = cursorIndex(blocks, boundary.prompt);
   if (prompt >= 0 || !snap.user) return prompt;
   for (let i = blocks.length - 1; i >= Math.max(0, sentAfter); i--) {
     const b = blocks[i];
@@ -98,7 +131,7 @@ export function findReplyRecord(reply: LiveReply, blocks: Block[], pending: bool
     // The page containing an already verified record may have been paged out.
     if (!saved || replyRecord(snap.text, [saved], false, snap)) return reply.recorded;
   }
-  const sentAfter = sinceIndex(blocks, boundary.sentAfter);
+  const sentAfter = afterCursor(blocks, boundary.sentAfter);
   const prompt = replyPromptIndex(reply, blocks, sentAfter);
   let until = blocks.length;
   if (prompt >= 0) {
@@ -106,7 +139,7 @@ export function findReplyRecord(reply: LiveReply, blocks: Block[], pending: bool
     if (nextPrompt >= 0) until = nextPrompt;
   }
   // A snapshot already carrying text can arrive just after its record.
-  const tail = blocks.findIndex(b => b.key === boundary.tail);
+  const tail = cursorIndex(blocks, boundary.tail);
   // The file can already have advanced to the next user message when we
   // first see this reply. That newer tail cannot be this reply's start.
   const since = Math.max(sentAfter, prompt >= 0 ? prompt + 1 : -1,
@@ -136,11 +169,14 @@ export function findReplayRecord(reply: LiveReply, blocks: Block[]): string | un
     }
   }
   if (!snap.user) return;
-  const sentAfter = sinceIndex(blocks, boundary.sentAfter);
+  const sentAfter = afterCursor(blocks, boundary.sentAfter);
   const prompt = replyPromptIndex(reply, blocks, sentAfter);
-  // Only consider the previous turn (or the latest recorded turn if the
-  // new prompt has not reached the transcript yet).
-  const end = prompt >= 0 ? prompt : sentAfter >= 0 ? sentAfter : blocks.length;
+  // The send cursor is a lower bound for the NEW user record, not the
+  // end of the preceding answer. That answer may have been shown live
+  // when Send was pressed and reach the transcript only afterwards.
+  // Stop before the next recorded user, not before those late records.
+  const nextUser = sentAfter >= 0 ? blocks.findIndex((b, i) => i >= sentAfter && b.kind === 'user') : -1;
+  const end = prompt >= 0 ? prompt : nextUser >= 0 ? nextUser : blocks.length;
   for (let i = end - 1; i >= 0; i--) {
     const b = blocks[i];
     if (b.kind === 'user') break;

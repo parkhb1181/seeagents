@@ -112,3 +112,116 @@ result(prompt["id"], {"stopReason": "end_turn"})
         .await;
     fake.close().await;
 }
+
+/// A provider can tag a late chunk with the prompt RPC that produced it.
+/// That identity (not a match against the first words of the last answer)
+/// determines whether the chunk belongs to the current prompt.
+#[tokio::test]
+async fn next_prompt_rejects_chunks_from_completed_prompt_rpc() {
+    let fake = FakeAgy::new(
+        r#"
+def chunk(text, prompt):
+    send({"method": "session/update", "params": {"sessionId": sid,
+        "requestId": prompt["id"], "update": {"sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": text}}}})
+
+first = recv()
+assert first["method"] == "session/prompt"
+chunk("Previous answer.", first)
+result(first["id"], {"stopReason": "end_turn"})
+second = recv()
+assert second["method"] == "session/prompt"
+chunk("Previous ", first)
+chunk("answer.", first)
+send({"id": "barrier", "method": "unknown", "params": {}})
+record("replayed", recv()["id"])
+wait_signal("new-text")
+# A genuine new answer may begin with, or even equal, the previous answer.
+chunk("Previous answer.", second)
+chunk(" New content.", second)
+result(second["id"], {"stopReason": "end_turn"})
+"#,
+    );
+    let view = live::subscribe(AGY, &fake.id);
+    fake.start("first prompt").await.unwrap();
+    wait_until(|| view.borrow().done && view.borrow().text == "Previous answer.").await;
+    let first_turn = view.borrow().turn_id.clone();
+    fake.send("second prompt").await.unwrap();
+    assert_eq!(fake.record("replayed").await, "barrier");
+    {
+        let snap = view.borrow();
+        assert!(snap.running && snap.text.is_empty());
+        assert_eq!(snap.user.as_ref().unwrap().text, "second prompt");
+        assert_ne!(snap.turn_id, first_turn);
+    }
+    fake.signal("new-text");
+    wait_until(|| view.borrow().done && view.borrow().text == "Previous answer. New content.")
+        .await;
+    fake.close().await;
+}
+
+/// Enqueuing after idle is not yet the start of an ACP turn. In particular,
+/// updates that arrive during a model change still belong to the old turn.
+#[tokio::test]
+async fn queued_prompt_does_not_take_over_live_until_its_rpc_starts() {
+    let fake = FakeAgy::new(
+        r#"
+def chunk(text, **fields):
+    send({"method": "session/update", "params": {"sessionId": sid, "update": {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": text}, **fields}}})
+
+first = recv()
+assert first["method"] == "session/prompt"
+chunk("Previous answer.", messageId="old")
+result(first["id"], {"stopReason": "end_turn"})
+config = recv()
+assert config["method"] == "session/set_config_option"
+chunk("Previous answer.", messageId="old")
+send({"id": "before-prompt", "method": "unknown", "params": {}})
+record("before-prompt", recv()["id"])
+wait_signal("dispatch")
+result(config["id"], {})
+second = recv()
+assert second["method"] == "session/prompt"
+chunk("Previous ", messageId="old")
+chunk("answer.", messageId="old")
+send({"id": "after-prompt", "method": "unknown", "params": {}})
+record("after-prompt", recv()["id"])
+wait_signal("new-text")
+chunk("New answer.", messageId="new")
+result(second["id"], {"stopReason": "end_turn"})
+"#,
+    );
+    let view = live::subscribe(AGY, &fake.id);
+    fake.start("first prompt").await.unwrap();
+    wait_until(|| view.borrow().done && view.borrow().text == "Previous answer.").await;
+    let first_turn = view.borrow().turn_id.clone().unwrap();
+    fake.send_with(
+        "second prompt",
+        &Choice {
+            model: Some("other-model".into()),
+            ..Choice::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(fake.record("before-prompt").await, "before-prompt");
+    {
+        let snap = view.borrow();
+        assert_eq!(snap.turn_id.as_deref(), Some(first_turn.as_str()));
+        assert_eq!(snap.user.as_ref().unwrap().text, "first prompt");
+        assert_eq!(snap.text, "Previous answer.");
+    }
+    fake.signal("dispatch");
+    assert_eq!(fake.record("after-prompt").await, "after-prompt");
+    {
+        let snap = view.borrow();
+        assert_ne!(snap.turn_id.as_deref(), Some(first_turn.as_str()));
+        assert_eq!(snap.user.as_ref().unwrap().text, "second prompt");
+        assert!(snap.running && !snap.done && snap.text.is_empty());
+    }
+    fake.signal("new-text");
+    wait_until(|| view.borrow().done && view.borrow().text == "New answer.").await;
+    fake.close().await;
+}

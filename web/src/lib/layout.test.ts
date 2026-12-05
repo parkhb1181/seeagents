@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { EMPTY_LAYOUT, columnsOf, MAX_PANES, layoutReducer, normalizeLayout, paneKey, phoneLayout, type LayoutAction } from './layout';
+import { EMPTY_LAYOUT, columnsOf, MAX_PANES, layoutReducer, normalizeLayout, paneKey, phoneLayout, startsWithoutLayout, type LayoutAction } from './layout';
 import type { LayoutState, PaneRef } from '../types';
 
 const ref = (id: string, provider: PaneRef['provider'] = 'claude'): PaneRef => ({ provider, id });
@@ -346,5 +346,13 @@ describe('phone layout restoration', () => {
     expect(layout.panes).toEqual([ref('b'), ref('c'), ref('d')]);
     expect(layout.focus).toBe(1);
     expect(columnsOf(layout).every(c => c.panes.length <= 2)).toBe(true);
+  });
+});
+
+describe('startsWithoutLayout', () => {
+  it('empties only the first workspace of the app run, not one mounted again after Settings', () => {
+    expect(startsWithoutLayout(false)).toBe(true);
+    expect(startsWithoutLayout(false)).toBe(false);
+    expect(startsWithoutLayout(true)).toBe(false);
   });
 });

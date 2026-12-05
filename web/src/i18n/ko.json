@@ -341,6 +341,7 @@
     "discoverResult": "추가 {added} · 갱신 {updated}",
     "oauthTitle": "브라우저 로그인",
     "oauthBody": "비밀번호 저장 안 함",
+    "agyHint": "Antigravity: 공식 agy CLI로 로그인한 뒤(터미널에서 agy를 실행하고 안내에 따라 로그인) ‘{detect}’를 누르세요.",
     "oauthWaiting": "로그인 대기 중입니다. 이 창을 닫아도 브라우저에서 승인을 마칠 수 있습니다.",
     "oauthOpen": "다시 열기",
     "oauthCode": "로그인 후 표시된 코드 입력",

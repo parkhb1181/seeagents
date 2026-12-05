@@ -202,7 +202,8 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
         </h3>
         {!oauth && !claudeCli && (
           <div className="btn-row">
-            {PROVIDERS.map((p) => (
+            {/* Antigravity is read through the official `agy` CLI, not our own Google sign-in. */}
+            {PROVIDERS.filter((p) => p.id !== 'antigravity').map((p) => (
               <Button key={p.id} type="button" disabled={busy} onClick={() => (p.id === 'claude' ? setClaudeCli(true) : start(p.id))}>
                 <ProviderMark provider={p.id} size={14} />
                 {p.name}
@@ -211,6 +212,10 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
           </div>
         )}
         {claudeCli && <ClaudeCliLogin onDone={refreshDashboard} onCancel={() => setClaudeCli(false)} />}
+        <p className="muted small add-agy">
+          <ProviderMark provider="antigravity" size={14} />
+          {t('add.agyHint', { detect: t('onboard.detect') })}
+        </p>
         {oauth?.status === 'waiting' && (
           <div className="oauth-wait" role="status">
             <p>{t('add.oauthWaiting')}</p>

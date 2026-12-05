@@ -5,6 +5,10 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio::process::Command;
 
 pub const AGY_CLIENT_ID: &str =
@@ -276,6 +280,10 @@ pub async fn discover_keychain() -> Option<AccountRecord> {
 }
 
 pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
+    if account.id == AGY_ACCOUNT_ID {
+        return sync_agy(account).await;
+    }
+
     // If local RPC account without OAuth credentials, re-probe local RPC
     if account.source == AccountSource::LocalAuto && account.credentials.is_none() {
         let probed = discover_local_rpc(client)
@@ -640,6 +648,393 @@ fn parse_bucket_windows(value: &Value) -> Result<Vec<QuotaWindow>, String> {
     Ok(windows)
 }
 
+// ------------------------------------------------------------
+// Official `agy` CLI (`agy -p /usage`): reads the quota without our own Google OAuth.
+// ------------------------------------------------------------
+
+/// The one account backed by the signed-in `agy` CLI on this computer.
+pub const AGY_ACCOUNT_ID: &str = "antigravity-agy";
+const AGY_DEFAULT_LABEL: &str = "Antigravity (agy)";
+/// Below this version `/usage` is sent to the model as a prompt (a billed turn).
+const AGY_MIN_VERSION: (u32, u32, u32) = (1, 1, 11);
+const AGY_USAGE_TIMEOUT: Duration = Duration::from_secs(30);
+const AGY_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Set once `/usage` spent a model turn: agy is never asked again in this process.
+static AGY_MODEL_TURN: AtomicBool = AtomicBool::new(false);
+/// Set when agy asked for a sign-in (it opens a browser): no retry until a manual refresh.
+static AGY_LOGIN_NEEDED: AtomicBool = AtomicBool::new(false);
+/// One agy run at a time (discovery and refresh can overlap).
+static AGY_RUN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// agy binaries that already passed the version gate.
+static AGY_VERSION_OK: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+const AGY_LOGIN_ERROR: &str = "Sign in with agy first (run `agy` in a terminal), then refresh.";
+const AGY_MODEL_TURN_ERROR: &str =
+    "agy answered /usage with a model turn; SeeAgents stopped calling agy until it restarts.";
+
+/// A manual refresh or discovery: allow agy to be asked again after a sign-in prompt.
+pub fn allow_agy_retry() {
+    AGY_LOGIN_NEEDED.store(false, Ordering::SeqCst);
+    AGY_DISCOVERY_ASKED.store(true, Ordering::SeqCst);
+}
+
+/// Set once the user searched for logins or refreshed by hand. Until then the
+/// background discovery leaves agy alone: an agy that is not signed in yet may
+/// open a sign-in page, which must never happen on its own at app start.
+static AGY_DISCOVERY_ASKED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone)]
+struct AgyUsage {
+    windows: Vec<QuotaWindow>,
+    email: Option<String>,
+    plan: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum AgyFailure {
+    NotInstalled,
+    ModelTurn,
+    LoginNeeded,
+    Other(String),
+}
+
+impl AgyFailure {
+    fn message(&self) -> String {
+        match self {
+            Self::NotInstalled => "The agy CLI was not found".to_owned(),
+            Self::ModelTurn => AGY_MODEL_TURN_ERROR.to_owned(),
+            Self::LoginNeeded => AGY_LOGIN_ERROR.to_owned(),
+            Self::Other(msg) => msg.clone(),
+        }
+    }
+}
+
+fn find_agy() -> Option<PathBuf> {
+    crate::settings::current()
+        .cli_override("agy")
+        .or_else(|| crate::platform::find_cli_binary("agy"))
+}
+
+/// The first `x.y.z` in `agy --version` output.
+fn parse_agy_version(text: &str) -> Option<(u32, u32, u32)> {
+    text.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .find_map(|token| {
+            let mut parts = token.split('.');
+            let major = parts.next()?.parse().ok()?;
+            let minor = parts.next()?.parse().ok()?;
+            let patch = parts.next()?.parse().ok()?;
+            Some((major, minor, patch))
+        })
+}
+
+fn agy_command(bin: &Path) -> Command {
+    let mut cmd = crate::platform::cli_command(bin);
+    cmd.env("PATH", crate::platform::enriched_path())
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    cmd
+}
+
+async fn check_agy_version(bin: &Path) -> Result<(), AgyFailure> {
+    if AGY_VERSION_OK
+        .lock()
+        .is_ok_and(|ok| ok.iter().any(|p| p == bin))
+    {
+        return Ok(());
+    }
+    let mut cmd = agy_command(bin);
+    cmd.arg("--version");
+    let out = tokio::time::timeout(AGY_VERSION_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| AgyFailure::Other("`agy --version` timed out".into()))?
+        .map_err(|e| AgyFailure::Other(format!("could not start agy: {e}")))?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    agy_version_gate(&text)?;
+    if let Ok(mut ok) = AGY_VERSION_OK.lock() {
+        ok.push(bin.to_path_buf());
+    }
+    Ok(())
+}
+
+/// Refuse versions whose `/usage` is a billed model turn.
+fn agy_version_gate(version_output: &str) -> Result<(), AgyFailure> {
+    match parse_agy_version(version_output) {
+        Some(v) if v >= AGY_MIN_VERSION => Ok(()),
+        Some((a, b, c)) => Err(AgyFailure::Other(format!(
+            "agy 1.1.11 or newer needed (found {a}.{b}.{c})"
+        ))),
+        None => Err(AgyFailure::Other(
+            "agy 1.1.11 or newer needed (version unknown)".into(),
+        )),
+    }
+}
+
+async fn run_agy_usage() -> Result<AgyUsage, AgyFailure> {
+    let stopped = || {
+        if AGY_MODEL_TURN.load(Ordering::SeqCst) {
+            Err(AgyFailure::ModelTurn)
+        } else if AGY_LOGIN_NEEDED.load(Ordering::SeqCst) {
+            Err(AgyFailure::LoginNeeded)
+        } else {
+            Ok(())
+        }
+    };
+    stopped()?;
+    let bin = find_agy().ok_or(AgyFailure::NotInstalled)?;
+    let _running = AGY_RUN.lock().await;
+    // Another run may have hit a stop condition while this one waited.
+    stopped()?;
+    check_agy_version(&bin).await?;
+
+    // Never `--disable-slash-commands`: /usage would then be a billed prompt.
+    let mut cmd = agy_command(&bin);
+    cmd.args([
+        "-p",
+        "/usage",
+        "--output-format",
+        "json",
+        "--print-timeout",
+        "20s",
+    ]);
+    let out = tokio::time::timeout(AGY_USAGE_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| AgyFailure::Other("`agy /usage` timed out".into()))?
+        .map_err(|e| AgyFailure::Other(format!("could not start agy: {e}")))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let result = if is_agy_login_prompt(&stderr) {
+        // A model turn is still checked first: it must stop all further runs.
+        match parse_agy_usage(&stdout) {
+            Err(AgyFailure::ModelTurn) => Err(AgyFailure::ModelTurn),
+            _ => Err(AgyFailure::LoginNeeded),
+        }
+    } else {
+        parse_agy_usage(&stdout)
+    };
+    match &result {
+        Err(AgyFailure::ModelTurn) => {
+            AGY_MODEL_TURN.store(true, Ordering::SeqCst);
+            tracing::warn!("agy /usage ran a model turn; agy is no longer polled");
+        }
+        Err(AgyFailure::LoginNeeded) => AGY_LOGIN_NEEDED.store(true, Ordering::SeqCst),
+        Err(AgyFailure::Other(_)) if !out.status.success() => {
+            let tail: String = stderr.trim().chars().take(300).collect();
+            if !tail.is_empty() {
+                return Err(AgyFailure::Other(format!("agy /usage failed: {tail}")));
+            }
+        }
+        _ => {}
+    }
+    result
+}
+
+fn is_agy_login_prompt(text: &str) -> bool {
+    text.contains("Authentication required. Please visit the URL")
+}
+
+/// Parse `agy -p /usage --output-format json` stdout. Log noise is skipped: only
+/// lines starting with `{` that parse as JSON objects are envelopes.
+fn parse_agy_usage(stdout: &str) -> Result<AgyUsage, AgyFailure> {
+    let envelopes: Vec<Value> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with('{'))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(Value::is_object)
+        .collect();
+
+    // A model turn ran: this /usage was billed as a prompt.
+    if envelopes.iter().any(|env| {
+        env.get("num_turns").and_then(Value::as_u64).unwrap_or(0) > 0
+            || env
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty())
+    }) {
+        return Err(AgyFailure::ModelTurn);
+    }
+
+    let Some(env) = envelopes.iter().find(|env| env.get("status").is_some()) else {
+        return Err(AgyFailure::Other("agy returned no usage data".into()));
+    };
+    match env.get("status").and_then(Value::as_str) {
+        Some("SUCCESS") => {}
+        Some("ERROR") => {
+            let msg = env
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            if is_agy_login_prompt(msg) {
+                return Err(AgyFailure::LoginNeeded);
+            }
+            return Err(AgyFailure::Other(format!("agy /usage: {msg}")));
+        }
+        other => {
+            return Err(AgyFailure::Other(format!(
+                "agy /usage returned status {}",
+                other.unwrap_or("?")
+            )));
+        }
+    }
+    let data = env
+        .pointer("/command/data")
+        .ok_or_else(|| AgyFailure::Other("agy /usage returned no data".into()))?;
+    let groups = data
+        .get("groups")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AgyFailure::Other("agy /usage returned no quota groups".into()))?;
+
+    let mut windows: Vec<QuotaWindow> = Vec::new();
+    for (gi, group) in groups.iter().enumerate() {
+        let group_name = group
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
+            continue;
+        };
+        for (bi, bucket) in buckets.iter().enumerate() {
+            if bucket.get("disabled").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let raw_id = bucket
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let name = bucket
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .or(raw_id)
+                .unwrap_or("Quota");
+            let (window_seconds, suffix) =
+                match bucket.get("window").and_then(Value::as_str).unwrap_or("") {
+                    "weekly" => (Some(7 * 86400), " (7d)"),
+                    "5h" => (Some(5 * 3600), " (5h)"),
+                    _ => (None, ""),
+                };
+            let base = if group_name.is_empty() || name.starts_with(group_name) {
+                name.to_owned()
+            } else {
+                format!("{group_name} {name}")
+            };
+            let rem_pct = bucket
+                .get("remaining_fraction")
+                .and_then(Value::as_f64)
+                .map(|f| (f * 100.0).clamp(0.0, 100.0));
+            let resets_at = bucket
+                .get("reset_time")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.with_timezone(&Utc));
+            let mut id = match raw_id {
+                Some(raw) => format!("agy-cli-{raw}"),
+                None => format!("agy-cli-{gi}-{bi}"),
+            };
+            if windows.iter().any(|w| w.id == id) {
+                id = format!("{id}-{gi}-{bi}");
+            }
+            windows.push(QuotaWindow {
+                id,
+                label: format!("{base}{suffix}"),
+                remaining_percent: rem_pct,
+                used_percent: rem_pct.map(|r| (100.0 - r).clamp(0.0, 100.0)),
+                window_seconds,
+                resets_at,
+                extra_note: None,
+            });
+        }
+    }
+    if windows.is_empty() {
+        return Err(AgyFailure::Other(
+            "agy /usage returned no quota buckets".into(),
+        ));
+    }
+    let email = ["/email", "/account/email", "/user/email", "/accountEmail"]
+        .iter()
+        .filter_map(|p| data.pointer(p).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|e| e.contains('@'))
+        .map(str::to_owned);
+    Ok(AgyUsage {
+        windows,
+        email,
+        plan: plan_of(data),
+    })
+}
+
+fn agy_account(usage: AgyUsage) -> AccountRecord {
+    AccountRecord {
+        id: AGY_ACCOUNT_ID.into(),
+        provider: ProviderKind::Antigravity,
+        source: AccountSource::LocalAuto,
+        label: usage
+            .email
+            .clone()
+            .unwrap_or_else(|| AGY_DEFAULT_LABEL.to_owned()),
+        email: usage.email,
+        plan: usage.plan,
+        native_app_note: Some("Antigravity CLI (agy)".into()),
+        task_tags: ProviderKind::Antigravity.default_task_tags(),
+        billing: BillingInfo::default(),
+        manual_banked_resets: vec![],
+        api_banked_resets: vec![],
+        windows: usage.windows,
+        extra_credits_balance: None,
+        profile_stats: None,
+        last_synced_at: Some(Utc::now()),
+        last_error: None,
+        enabled: true,
+        credentials: None,
+    }
+}
+
+/// The signed-in `agy` CLI as a local account, when it is installed and `/usage` answers.
+/// Only after a user action ([`allow_agy_retry`]); an existing agy account syncs regardless.
+pub async fn discover_agy() -> Option<AccountRecord> {
+    if !AGY_DISCOVERY_ASKED.load(Ordering::SeqCst) {
+        return None;
+    }
+    match run_agy_usage().await {
+        Ok(usage) => Some(agy_account(usage)),
+        Err(AgyFailure::NotInstalled) => None,
+        Err(failure) => {
+            tracing::info!(reason = %failure.message(), "agy quota not readable");
+            None
+        }
+    }
+}
+
+async fn sync_agy(account: &mut AccountRecord) -> Result<(), String> {
+    let usage = run_agy_usage().await.map_err(|f| f.message())?;
+    if let (Some(expected), Some(actual)) = (&account.email, &usage.email)
+        && !expected.eq_ignore_ascii_case(actual)
+    {
+        return Err(format!(
+            "agy is signed in to a different account ({actual})"
+        ));
+    }
+    account.windows = usage.windows;
+    if account.email.is_none() {
+        account.email = usage.email;
+    }
+    if usage.plan.is_some() {
+        account.plan = usage.plan;
+    }
+    Ok(())
+}
+
 fn local_account_id(email: &str) -> String {
     format!(
         "antigravity-rpc-{:x}",
@@ -686,5 +1081,121 @@ mod plan_tests {
         );
         assert_eq!(plan_of(&json!({"tier": {"name": "unknown"}})), None);
         assert_eq!(plan_of(&json!({})), None);
+    }
+}
+
+#[cfg(test)]
+mod agy_tests {
+    use super::{AgyFailure, agy_version_gate, parse_agy_usage, parse_agy_version};
+
+    const SUCCESS: &str = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"description":"Usage","groups":[{"name":"Gemini","buckets":[{"id":"gemini-weekly","name":"Weekly","window":"weekly","remaining_fraction":0.66,"reset_time":"2026-12-10T00:00:00Z","disabled":false},{"id":"gemini-5h","name":"5-hour","window":"5h","remaining_fraction":1.0,"reset_time":"2026-12-06T05:00:00Z","disabled":false},{"id":"gemini-daily","name":"Daily","window":"daily","remaining_fraction":0.5,"disabled":false}]},{"name":"Claude","buckets":[{"id":"3p-weekly","name":"Weekly","window":"weekly","remaining_fraction":0.1,"disabled":true}]}]}}}"#;
+
+    #[test]
+    fn success_with_log_noise() {
+        let out = format!("Checking for updates...\n[info] {{not json\n  {SUCCESS}  \ndone\n");
+        let usage = parse_agy_usage(&out).unwrap();
+        // The disabled Claude bucket is skipped.
+        assert_eq!(usage.windows.len(), 3);
+        let weekly = &usage.windows[0];
+        assert_eq!(weekly.id, "agy-cli-gemini-weekly");
+        assert_eq!(weekly.label, "Gemini Weekly (7d)");
+        assert_eq!(weekly.window_seconds, Some(7 * 86400));
+        assert!((weekly.remaining_percent.unwrap() - 66.0).abs() < 1e-9);
+        assert!((weekly.used_percent.unwrap() - 34.0).abs() < 1e-9);
+        assert_eq!(
+            weekly.resets_at.unwrap().to_rfc3339(),
+            "2026-12-10T00:00:00+00:00"
+        );
+        let session = &usage.windows[1];
+        assert_eq!(session.label, "Gemini 5-hour (5h)");
+        assert_eq!(session.window_seconds, Some(5 * 3600));
+        // An unknown window keeps its name and has no duration.
+        let daily = &usage.windows[2];
+        assert_eq!(daily.label, "Gemini Daily");
+        assert_eq!(daily.window_seconds, None);
+        assert_eq!(daily.resets_at, None);
+        assert_eq!(usage.email, None);
+    }
+
+    #[test]
+    fn error_envelope() {
+        let out = "noise\n{\"status\":\"ERROR\",\"error\":\"quota service unavailable\"}\n";
+        assert_eq!(
+            parse_agy_usage(out).unwrap_err(),
+            AgyFailure::Other("agy /usage: quota service unavailable".into())
+        );
+    }
+
+    #[test]
+    fn model_turn_is_detected() {
+        let turns = format!("{{\"type\":\"result\",\"num_turns\":1}}\n{SUCCESS}\n");
+        assert_eq!(parse_agy_usage(&turns).unwrap_err(), AgyFailure::ModelTurn);
+        let conversation =
+            "{\"status\":\"SUCCESS\",\"conversation_id\":\"abc-123\",\"result\":\"Sure!\"}";
+        assert_eq!(
+            parse_agy_usage(conversation).unwrap_err(),
+            AgyFailure::ModelTurn
+        );
+        // Zero turns and an empty id are not a model turn.
+        let quiet = SUCCESS.replacen('{', "{\"num_turns\":0,\"conversation_id\":\"\",", 1);
+        assert!(parse_agy_usage(&quiet).is_ok());
+    }
+
+    #[test]
+    fn no_envelope_or_no_buckets() {
+        assert!(matches!(
+            parse_agy_usage("Authentication required\n"),
+            Err(AgyFailure::Other(_))
+        ));
+        let all_disabled = r#"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"Gemini","buckets":[{"id":"x","window":"weekly","remaining_fraction":0.5,"disabled":true}]}]}}}"#;
+        assert!(matches!(
+            parse_agy_usage(all_disabled),
+            Err(AgyFailure::Other(_))
+        ));
+    }
+
+    #[test]
+    fn email_when_reported() {
+        let out = SUCCESS.replacen(
+            "\"description\":\"Usage\"",
+            "\"description\":\"Usage\",\"email\":\"me@example.org\"",
+            1,
+        );
+        assert_eq!(
+            parse_agy_usage(&out).unwrap().email.as_deref(),
+            Some("me@example.org")
+        );
+    }
+
+    #[test]
+    fn version_gate() {
+        assert_eq!(parse_agy_version("agy 1.1.11\n"), Some((1, 1, 11)));
+        assert_eq!(parse_agy_version("v1.2.0 (build 77)"), Some((1, 2, 0)));
+        assert_eq!(parse_agy_version("agy version 0.9"), None);
+        assert!(agy_version_gate("1.1.11").is_ok());
+        assert!(agy_version_gate("agy 1.10.0").is_ok());
+        assert!(agy_version_gate("2.0.0").is_ok());
+        assert_eq!(
+            agy_version_gate("agy 1.1.10"),
+            Err(AgyFailure::Other(
+                "agy 1.1.11 or newer needed (found 1.1.10)".into()
+            ))
+        );
+        assert!(agy_version_gate("unknown").is_err());
+    }
+
+    #[test]
+    fn agy_account_supersedes_older_local_logins() {
+        use crate::models::is_duplicate_login;
+        let usage = parse_agy_usage(SUCCESS).unwrap();
+        let mut agy = super::agy_account(usage);
+        let mut rpc = agy.clone();
+        rpc.id = "antigravity-keychain-default".into();
+        let all = vec![agy.clone(), rpc.clone()];
+        assert!(is_duplicate_login(&rpc, &all));
+        assert!(!is_duplicate_login(&agy, &all));
+        // A failing agy account does not hide the working one.
+        agy.last_error = Some("Sign in with agy first".into());
+        assert!(!is_duplicate_login(&rpc, &[agy, rpc.clone()]));
     }
 }

@@ -1,40 +1,55 @@
 <div align="center">
 
-<img src="web/public/brand/seeagents-mark.svg" alt="" width="88" />
+<a href="https://github.com/parkhb1181/seeagents/releases/latest"><img src="docs/brand/banner.png" alt="SeeAgents. Install it. Open it. See every agent." width="100%" /></a>
 
 # SeeAgents
 
-**Every Claude Code, Codex and Antigravity session you are running — their subagents, and which of your accounts still has quota — in one window.**
+<p>Every Claude Code, Codex and Antigravity session you run, in one window,<br />
+plus which of your accounts still has quota.</p>
 
-Windows · macOS · English · 한국어 · 日本語 · 简体中文 · [한국어 README](README.ko.md)
+[![Latest release](https://img.shields.io/github/v/release/parkhb1181/seeagents?style=flat-square&color=B6FF00&labelColor=111111)](https://github.com/parkhb1181/seeagents/releases/latest)
+![Windows · macOS](https://img.shields.io/badge/Windows%20%C2%B7%20macOS-111111?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/license-MIT-B6FF00?style=flat-square&labelColor=111111)](LICENSE)
+
+**[Download for Windows](https://github.com/parkhb1181/seeagents/releases/latest)** &nbsp;·&nbsp;
+**[Download for macOS](https://github.com/parkhb1181/seeagents/releases/latest)**
+
+<sub>English · 한국어 · 日本語 · 简体中文 &nbsp;|&nbsp; [한국어 README](README.ko.md)</sub>
 
 </div>
 
-<p align="center">
-  <img src="docs/screenshots/split-drag-preview.jpg" alt="SeeAgents: the session list on the left, a session pane on the right, and a session being dragged onto the pane's right edge to open it side by side" width="800" />
-  <br />
-  <sub>Drag a session from the list onto a pane: the centre replaces it, either edge splits it. (Demo data.)</sub>
-</p>
-
 ---
 
-## Why
+## Start in three steps
+
+1. **Download** the installer for your computer from the [latest release](https://github.com/parkhb1181/seeagents/releases/latest).
+2. **Open SeeAgents.** It finds your Claude Code, Codex and Antigravity sessions on its own. Nothing to set up.
+3. **Get back to work.** When an agent needs you, the face in your taskbar or menu bar tells you.
+
+## What it does
+
+<p align="center"><img src="docs/brand/needs-you.jpg" alt="An agent waiting for permission sits at the top of SeeAgents with Allow and Deny buttons" width="100%" /></p>
+
+<p align="center"><img src="docs/brand/quota.jpg" alt="Account cards with 5-hour and weekly quota left for Codex, Claude and Antigravity" width="100%" /></p>
+
+<p align="center"><img src="docs/brand/side-by-side.jpg" alt="Claude Code, Codex and Antigravity sessions open side by side in three panes" width="100%" /></p>
+
+<p align="center"><img src="docs/brand/tray-faces.jpg" alt="Five tray icon faces: idle, working, needs you, done and failed" width="100%" /></p>
+
+## Why SeeAgents
 
 You run Claude Code in one terminal, Codex in another, maybe Antigravity too, and each of them quietly spins up
 subagents. Then one of them waits for an approval you never saw, and another account hits its 5-hour limit in the
-middle of a task. SeeAgents is the window for that:
+middle of a task. SeeAgents keeps all of that in one place.
 
-- **It watches the sessions you already have.** Nothing has to be started from SeeAgents: it reads the session
-  logs Claude Code, Codex and Antigravity already write on your computer.
-- **It knows your limits.** With several accounts per provider, it shows each one's 5-hour and weekly quota and
-  tells you which account to switch to before you run out.
-- **It is a small native app.** Rust backend and a Tauri shell; your sessions never leave the computer unless you
-  pair a phone or turn on external notifications.
+- **It watches the sessions you already have.** Keep using your terminals and apps as before. SeeAgents reads the
+  session logs Claude Code, Codex and Antigravity already write on your computer.
+- **It knows your limits.** See each account's 5-hour and weekly quota, and which account to switch to before
+  one runs out.
+- **It stays on your computer.** A small native app (Rust and Tauri). Your sessions never leave the computer
+  unless you pair a phone or turn on external notifications.
 
-**Not for you if** you run one agent in one terminal and never hit a limit, or you need Linux (Windows and macOS
-only for now).
-
-## What you see
+## Everything it shows
 
 SeeAgents shows you, live:
 

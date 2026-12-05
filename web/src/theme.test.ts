@@ -107,3 +107,22 @@ it.each([['dark', tokens], ['light', lightTokens]] as const)('keeps the running-
     expect(contrast('text-2', bg, palette)).toBeGreaterThanOrEqual(4.5);
   }
 });
+
+describe('provider tones', () => {
+  const providers = ['claude', 'codex', 'antigravity'];
+  it.each([['dark', tokens], ['light', lightTokens]] as const)('keeps provider text AA and rings/bars visible in %s mode', (_theme, palette) => {
+    for (const p of providers) {
+      for (const bg of ['bg', 'surface', 'surface-2', 'chrome']) {
+        expect(contrast(`provider-${p}`, bg, palette), `provider-${p} on ${bg}`).toBeGreaterThanOrEqual(4.5);
+        expect(contrast(`provider-${p}-fill`, bg, palette), `provider-${p}-fill on ${bg}`).toBeGreaterThanOrEqual(3);
+      }
+    }
+  });
+
+  it('lets warning and critical colours override the provider tone', () => {
+    const quota = readFileSync(new URL('./components/quota.css', import.meta.url), 'utf8');
+    expect(quota).toMatch(/\.quota-ring-arc\s*\{[^}]*stroke:\s*var\(--quota-warning, var\(--prov-fill/);
+    expect(quota).toMatch(/\.quota-detail-track > span\s*\{[^}]*background:\s*var\(--quota-warning, var\(--prov-fill/);
+    for (const p of providers) expect(quota).toContain(`.prov-tone-${p} { --prov-fill: var(--provider-${p}-fill); --prov-fg: var(--provider-${p}); }`);
+  });
+});

@@ -1065,9 +1065,9 @@ fn board_settings_changed(old: &Settings, new: &Settings) -> bool {
         || old.extra.get("sessionMeta") != new.extra.get("sessionMeta")
 }
 
-/// Things that have to happen outside the store when a setting changes.
+/// Things that have to happen outside the store when a setting changes. The live
+/// settings snapshot itself is replaced under the store lock (`patch_settings`).
 async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings) {
-    settings::set_current(new.clone());
     crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
     if old.privacy.redact_secrets != new.privacy.redact_secrets {
         board::clear_caches();
@@ -1136,9 +1136,12 @@ async fn patch_settings(State(state): State<Arc<AppState>>, body: Bytes) -> impl
             );
         }
     };
-    let old = state.store.settings().await;
-    match state.store.update_settings(&patch).await {
-        Ok(new) => {
+    match state
+        .store
+        .update_settings_then(&patch, settings::set_current)
+        .await
+    {
+        Ok((old, new)) => {
             apply_settings_change(&state, &old, &new).await;
             tracing::info!(
                 changed = old != new,
@@ -1274,6 +1277,16 @@ async fn refresh_all_accounts(state: &AppState) -> bool {
     saved
 }
 
+/// One refresh per account at a time: two concurrent syncs of one OAuth login would
+/// spend the same single-use refresh token, and the loser's error would stick.
+fn account_sync_lock(id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: std::sync::LazyLock<
+        std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let mut locks = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(locks.entry(id.to_owned()).or_default())
+}
+
 /// Apply a provider response only to the account version that requested it.
 /// Network I/O runs outside the store lock. The comparison and replacement
 /// run together under that lock and cannot recreate a deleted account.
@@ -1281,6 +1294,19 @@ async fn sync_existing_account(
     state: &AppState,
     before: AccountRecord,
 ) -> std::result::Result<bool, String> {
+    let lock = account_sync_lock(&before.id);
+    let _sync = lock.lock().await;
+    // A refresh that finished while this one waited may have rotated the tokens.
+    let Some(before) = state
+        .store
+        .snapshot()
+        .await
+        .accounts
+        .into_iter()
+        .find(|a| a.id == before.id)
+    else {
+        return Ok(false);
+    };
     let mut refreshed = before.clone();
     providers::sync_account(&state.http, &mut refreshed).await;
     save_account_refresh(&state.store, &before, refreshed).await
@@ -4218,6 +4244,14 @@ mod tests {
         assert!(!save_account_refresh(&store, &before, result).await.unwrap());
         assert!(store.snapshot().await.accounts.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refreshes_of_one_account_take_turns() {
+        let first = account_sync_lock("fixture-sync-lock");
+        let _held = first.lock().await;
+        assert!(account_sync_lock("fixture-sync-lock").try_lock().is_err());
+        assert!(account_sync_lock("fixture-sync-other").try_lock().is_ok());
     }
 
     #[tokio::test]

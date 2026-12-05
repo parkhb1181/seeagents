@@ -330,7 +330,8 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
 #[derive(Deserialize)]
 struct GoogleRefreshResp {
     access_token: String,
-    expires_in: i64,
+    /// Optional in practice: a response without it must not lose the rotated tokens.
+    expires_in: Option<i64>,
 }
 
 async fn refresh_google_token(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
@@ -367,7 +368,7 @@ async fn refresh_google_token(client: &Client, account: &mut AccountRecord) -> R
 
     if let Some(creds) = account.credentials.as_mut() {
         creds.access_token = Some(body.access_token);
-        creds.expires_at = Some(Utc::now().timestamp() + body.expires_in);
+        creds.expires_at = Some(Utc::now().timestamp() + body.expires_in.unwrap_or(3600));
     }
     Ok(())
 }

@@ -123,11 +123,16 @@ impl Snapshot {
     pub(super) fn apply(&mut self, ev: Ev) {
         match ev {
             Ev::Segment(index) => {
+                // Claude writes each content block as its own record (and its own
+                // `assistant` frame), so a text block is block 0 of its record even
+                // when it is block 1 of the API message (after thinking). Name the
+                // segment as the transcript and `FinalText` do, or the live copy never
+                // matches its record and the reply shows twice.
                 let id = self
                     .claude_message
                     .as_ref()
                     .zip(index)
-                    .map(|(m, i)| format!("{m}:{i}"));
+                    .map(|(m, _)| format!("{m}:0"));
                 self.ignore_claude_block = self.stale_segment(&id);
                 if !self.ignore_claude_block {
                     self.new_segment(id);
@@ -607,6 +612,36 @@ mod tests {
         assert_eq!(s.text, "done");
         assert!(!s.running && s.done);
         assert_eq!(s.segment, 2);
+    }
+
+    #[test]
+    fn claude_text_after_thinking_keeps_the_record_id() {
+        // Thinking is API block 0, the text block 1; the transcript record (and the
+        // `assistant` frame) holds the text alone, as block 0.
+        let lines = [
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_1"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}"#,
+            r#"{"type":"assistant","message":{"id":"msg_1","content":[{"type":"thinking","thinking":"hm"}]}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Answer"}}}"#,
+        ];
+        let mut s = Snapshot::default();
+        for l in lines {
+            if let Some(e) = claude_event(&serde_json::from_str(l).unwrap()) {
+                s.apply(e);
+            }
+        }
+        assert_eq!(s.seg_id.as_deref(), Some("msg_1:0"));
+        let segment = s.segment;
+        s.apply(
+            claude_event(&json!({"type":"assistant","message":{"id":"msg_1",
+                "content":[{"type":"text","text":"Answer"}]}}))
+            .unwrap(),
+        );
+        // The final frame completes the same segment, not a second copy of it.
+        assert_eq!(s.segment, segment);
+        assert_eq!(s.text, "Answer");
+        assert_eq!(s.seg_id.as_deref(), Some("msg_1:0"));
     }
 
     #[test]

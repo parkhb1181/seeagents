@@ -125,6 +125,8 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const confirmed = useRef(settings);
   const saving = useRef<DeepPartial<Settings> | null>(null);
+  /** Saves that failed in a row (network or server down): spaces out the retries. */
+  const failures = useRef(0);
   const journal = useRef<string | null>(null);
   const persist = (patch: DeepPartial<Settings> | null) => {
     try { journal.current = recordUnconfirmed(journal.current, patch); }
@@ -286,11 +288,13 @@ export function AppProviders({ children }: { children: ReactNode }) {
     pending.current = null;
     saving.current = body;
     let flushRemaining = true;
+    let retryIn = 0;
     // The backend merges session metadata by key. Send only this window's patch,
     // including on pagehide (no preliminary non-keepalive request).
     const send = api.patchSettings(body, keepalive);
     send.then(
       (saved) => {
+        failures.current = 0;
         confirmed.current = deepMerge(DEFAULT_SETTINGS, saved);
         setSettings(deepMerge(confirmed.current, pending.current ?? undefined));
         confirmPreferences({ theme: confirmed.current.theme, redactSecrets: confirmed.current.privacy.redactSecrets });
@@ -312,9 +316,10 @@ export function AppProviders({ children }: { children: ReactNode }) {
           pending.current = Object.keys(keep).length ? keep : null;
           setSettings(deepMerge(confirmed.current, keep));
         } else {
-          // A transient failure keeps the unsent patch for the next save.
-          flushRemaining = pending.current !== null;
+          // A transient failure keeps the unsent patch and tries it again later,
+          // even when nothing else changes in the meantime.
           pending.current = deepMerge(body, pending.current ?? undefined);
+          retryIn = Math.min(60_000, 2000 * 2 ** failures.current++);
         }
         setSaveError(e instanceof Error ? e.message : String(e));
       },
@@ -322,7 +327,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
       saving.current = null;
       if (journal.current) persist(pending.current);
       if (flushRemaining && pending.current) {
-        timer.current = setTimeout(flush, pending.current.theme === undefined ? SAVE_DEBOUNCE_MS : 0);
+        timer.current = setTimeout(flush, retryIn || (pending.current.theme === undefined ? SAVE_DEBOUNCE_MS : 0));
       }
     });
   }, [confirmPreferences]);

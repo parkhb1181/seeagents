@@ -159,6 +159,27 @@ describe('pending messages', () => {
     expect(reconcilePending(list, K, [])).toBe(list);
   });
 
+  it('without a cursor, tolerates a phone clock ahead of the PC that wrote the record', () => {
+    const at = Date.parse('2026-12-05T10:00:30Z');
+    const list: Pending[] = [{ ...base, key: 'claude:new', id: 1, text: 'hello', at }];
+    const record = { ...event(1, 'hello'), timestamp: '2026-12-05T10:00:00Z' };
+    expect(reconcilePending(list, 'claude:new', [record])).toEqual([]);
+    const old = { ...record, timestamp: '2026-12-05T09:50:00Z' };
+    expect(reconcilePending(list, 'claude:new', [old])).toBe(list);
+  });
+
+  it('acknowledges an accepted slash command once anything newer is shown (its record is hidden)', () => {
+    const previous = [event(10, 'old')];
+    const list: Pending[] = [
+      { ...base, id: 1, text: '/review src', cursor: { offset: 10, index: 0 } },
+      { ...base, id: 2, text: '/review', cursor: { offset: 10, index: 0 }, state: 'sending' },
+      { ...base, id: 3, text: '/usr/bin/ls', cursor: { offset: 10, index: 0 } },
+    ];
+    expect(reconcilePending(list, K, previous)).toBe(list);
+    const reply = { ...event(12, 'Reviewing…'), kind: 'assistant' };
+    expect(reconcilePending(list, K, [...previous, reply]).map(p => p.id)).toEqual([2, 3]);
+  });
+
 });
 
 describe('live reply', () => {
@@ -287,6 +308,16 @@ it('compares all visible text and rejects a shorter, truncated, or unrelated rec
   expect(caughtUp(reply, [say(shared), say(reply)], false)).toBe(true);
   expect(caughtUp('OK', [say('different')], false)).toBe(false);
   expect(caughtUp('See /project/file then run tests', [say('See ⁣masked⁣')], false)).toBe(false);
+});
+
+it('on the phone, takes a cut record of a long reply as its record', () => {
+  const reply = 'long answer '.repeat(20) + 'and its ending';
+  const cut = { kind: 'say', text: 'long answer '.repeat(10) + '\n…', truncated: true, message_id: 'm:0' };
+  expect(caughtUp(reply, [cut], false, { clipped: true })).toBe(true);
+  expect(caughtUp(reply, [cut], false, { clipped: true, message_id: 'm:0' })).toBe(true);
+  expect(caughtUp(reply, [cut], false, { clipped: true, message_id: 'other:0' })).toBe(false);
+  expect(caughtUp('another answer entirely', [cut], false, { clipped: true })).toBe(false);
+  expect(caughtUp(reply, [cut], false)).toBe(false);
 });
 
 it('uses body evidence when an ACP message and a transcript step have different ID schemes', () => {

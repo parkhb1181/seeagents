@@ -80,6 +80,9 @@ export function createLiveStore(session = '') {
       replies = [...replies];
       if (!record || snap && segmentKey(snap) === segmentKey(reply.snap)) replies[i] = { ...reply, recorded: record };
       else replies.splice(i, 1);
+      // The file has a later reply, so it is past every finished one before it: one
+      // that still matches no record (interrupted, rewritten) never will.
+      if (record) replies = replies.filter((r, j) => j >= i || !r.snap.done || r.recorded);
       notify();
     },
     subscribe: (fn: () => void) => {

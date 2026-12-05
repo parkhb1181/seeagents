@@ -12,6 +12,11 @@ describe('resumeCommand', () => {
     expect(resumeCommand('claude', 'x', '/a/b')).toBe('cd /a/b && claude --resume x');
     expect(resumeCommand('claude', 'x', "/a b/it's")).toBe(`cd '/a b/it'\\''s' && claude --resume x`);
   });
+  it('uses PowerShell syntax for a Windows folder', () => {
+    expect(resumeCommand('claude', 'x', 'C:\\repo\\app')).toBe('cd C:\\repo\\app; claude --resume x');
+    expect(resumeCommand('codex', 'x', "C:\\My Repo\\it's")).toBe(`cd 'C:\\My Repo\\it''s'; codex resume x`);
+    expect(resumeCommand('claude', 'x', '\\\\server\\share')).toBe('cd \\\\server\\share; claude --resume x');
+  });
   it('shellQuote leaves plain paths alone', () => {
     expect(shellQuote('/Users/me/repo')).toBe('/Users/me/repo');
   });

@@ -27,6 +27,16 @@ const TRUNCATED_NOTE: &str = "\n…";
 /// giant tool result) is stepped over without being buffered.
 pub const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
+/// `null` reads as the default, like a missing field: `#[serde(default)]` alone
+/// rejects it, which would drop the whole record's metadata.
+pub(super) fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default,
+{
+    Ok(<Option<T> as serde::Deserialize>::deserialize(d)?.unwrap_or_default())
+}
+
 /// Metadata-only decoders don't need a full Value tree. For moderately oversized
 /// lines, slice parsing avoids serde_json's byte-at-a-time reader overhead. Keep
 /// a hard allocation ceiling; arbitrarily large records still stream.

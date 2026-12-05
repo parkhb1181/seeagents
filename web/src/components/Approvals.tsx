@@ -32,6 +32,8 @@ function useApprovalAnswer(source: AnswerSource) {
   const busy = useRef(new Set<string>());
   const [blocked, setBlocked] = useState<Set<string>>(() => new Set());
   const [failed, setFailed] = useState<Set<string>>(() => new Set());
+  // Pane requests answered here, hidden until the live feed drops them.
+  const [done, setDone] = useState<Set<string>>(() => new Set());
   const asks = 'paneRequests' in source ? source.paneRequests : null;
 
   useEffect(() => {
@@ -39,10 +41,12 @@ function useApprovalAnswer(source: AnswerSource) {
     const ids = new Set(asks.map(a => a.id));
     for (const id of busy.current) if (!ids.has(id)) busy.current.delete(id);
     setBlocked(prev => prev.size === busy.current.size ? prev : new Set(busy.current));
-    setFailed(prev => {
+    const keep = (prev: Set<string>) => {
       const next = new Set([...prev].filter(id => ids.has(id)));
       return next.size === prev.size ? prev : next;
-    });
+    };
+    setFailed(keep);
+    setDone(keep);
   }, [asks]);
 
   const answer: Answer = async (id, decision, answers) => {
@@ -58,10 +62,13 @@ function useApprovalAnswer(source: AnswerSource) {
         await sendAnswer(id, decision, answers);
       });
       if (isPhoneOrigin()) window.dispatchEvent(new Event(CHANGED));
-      // A live pane keeps its button locked until its feed drops the answered request.
-      if ('paneRequests' in source) return;
-      source.answered.add(id);
-      source.onAnswered(id);
+      // A live pane hides the answered request itself: its feed may never send the
+      // update that drops it, and a card left locked could not be answered again.
+      if ('paneRequests' in source) setDone(prev => new Set(prev).add(id));
+      else {
+        source.answered.add(id);
+        source.onAnswered(id);
+      }
     } catch {
       setFailed(prev => new Set(prev).add(id));
       if ('onFailure' in source) source.onFailure();
@@ -69,7 +76,7 @@ function useApprovalAnswer(source: AnswerSource) {
     busy.current.delete(id);
     setBlocked(new Set(busy.current));
   };
-  return { answer, blocked, failed, setFailed };
+  return { answer, blocked, failed, setFailed, done };
 }
 
 function ApprovalCard({ approval, pane = false, busy, failed, answer }: {
@@ -119,8 +126,8 @@ function ApprovalCard({ approval, pane = false, busy, failed, answer }: {
 }
 
 export function PaneAsks({ asks, onFailure }: { asks: Approval[]; onFailure: () => void }) {
-  const { answer, blocked, failed } = useApprovalAnswer({ paneRequests: asks, onFailure });
-  return <>{asks.map(a => (
+  const { answer, blocked, failed, done } = useApprovalAnswer({ paneRequests: asks, onFailure });
+  return <>{asks.filter(a => !done.has(a.id)).map(a => (
     <ApprovalCard key={a.id} approval={a} pane busy={blocked.has(a.id)} failed={failed.has(a.id)} answer={answer} />
   ))}</>;
 }

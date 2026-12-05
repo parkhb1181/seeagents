@@ -526,10 +526,20 @@ fn detect_is_live(
     let mtime_age_secs = (now - system_time_to_utc(mtime)).num_seconds();
     let msg_age_secs = (now - last_msg_at).num_seconds();
 
-    // Fast path: if the file hasn't been touched in >2m, or last real chat message was >5m ago, it's not live.
-    if mtime_age_secs > 120 || msg_age_secs > 300 {
+    // Fast path: if the file hasn't been touched in >2m, it's not live.
+    if mtime_age_secs > 120 {
         return false;
     }
+    // The turn entry deciding liveness must be from the last 5m. Use its own timestamp:
+    // a turn that only runs tools adds no chat message, so `last_msg_at` alone goes stale.
+    let recent = |obj: &Value| {
+        let entry_age = obj
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| (now - t.with_timezone(&Utc)).num_seconds());
+        entry_age.map_or(msg_age_secs, |a| a.min(msg_age_secs)) <= 300
+    };
 
     let tail = read_tail_lines(path, 16 * 1024);
     match provider {
@@ -570,10 +580,10 @@ fn detect_is_live(
                         return false;
                     }
                     // tool_use or streaming (None) -> active if very recent
-                    return mtime_age_secs <= 90;
+                    return mtime_age_secs <= 90 && recent(&obj);
                 }
                 if matches!(kind, "api-request" | "user" | "progress") {
-                    return mtime_age_secs <= 90;
+                    return mtime_age_secs <= 90 && recent(&obj);
                 }
             }
             false
@@ -610,7 +620,7 @@ fn detect_is_live(
                 {
                     return false;
                 }
-                return mtime_age_secs <= 90;
+                return mtime_age_secs <= 90 && recent(&obj);
             }
             false
         }
@@ -627,11 +637,11 @@ fn detect_is_live(
                     return false;
                 }
                 if matches!(kind, "USER_INPUT" | "GENERIC") {
-                    return mtime_age_secs <= 60;
+                    return mtime_age_secs <= 60 && recent(&obj);
                 }
                 if kind == "PLANNER_RESPONSE" {
                     // Only considered live while actively writing (<=15s)
-                    return mtime_age_secs <= 15;
+                    return mtime_age_secs <= 15 && recent(&obj);
                 }
             }
             false
@@ -3854,6 +3864,29 @@ mod session_id_tests {
         assert!(live_paste_error(not_front).contains("copied"));
         assert!(live_paste_error(not_sent).contains("not sent"));
         assert!(live_paste_error("-1743").contains("Automation"));
+    }
+
+    #[test]
+    fn a_long_tool_only_turn_stays_live_but_an_old_one_does_not() {
+        let path =
+            std::env::temp_dir().join(format!("seeagents-live-{}.jsonl", uuid::Uuid::new_v4()));
+        let ago = |mins: i64| (Utc::now() - chrono::Duration::minutes(mins)).to_rfc3339();
+        let tool_use = |ts: String| {
+            serde_json::json!({ "type": "assistant", "timestamp": ts,
+                "message": { "stop_reason": "tool_use", "content": [{ "type": "tool_use" }] } })
+            .to_string()
+        };
+        // The last chat text is 10 minutes old; only tool calls followed.
+        let last_msg_at = Utc::now() - chrono::Duration::minutes(10);
+        std::fs::write(&path, tool_use(ago(0))).unwrap();
+        let now = SystemTime::now();
+        let live =
+            |path: &Path| detect_is_live(ProviderKind::Claude, path, now, last_msg_at, false);
+        assert!(live(&path));
+        // A fresh write after a stale turn (metadata) is not a live turn.
+        std::fs::write(&path, tool_use(ago(10))).unwrap();
+        assert!(!live(&path));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

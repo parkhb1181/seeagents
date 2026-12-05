@@ -8,6 +8,7 @@ import { MOCK } from '../api';
 import { useT } from '../i18n';
 import type { PaneRef } from '../types';
 import type { TerminalState } from '../lib/terminals';
+import { REPLAY_MARK, replayGate } from '../lib/terminalReplay';
 
 /** The server's close code for a page that fell behind the output (`terminal::LAGGED_CLOSE`). */
 const LAGGED_CLOSE = 4000;
@@ -103,6 +104,7 @@ export function TerminalPanel({
       term.write('\x1b[2mmock terminal — no shell in the mock\x1b[0m\r\n$ ');
       typed = term.onData((d) => term.write(d === '\r' ? '\r\n$ ' : d));
     } else {
+      const gate = replayGate((d) => send({ t: 'in', d }));
       connectRef.current().then(
         ({ ticket }) => {
           if (!live) return;
@@ -115,7 +117,22 @@ export function TerminalPanel({
             setState('open');
             resize();
           };
-          ws.onmessage = (m) => live && term.write(typeof m.data === 'string' ? m.data : new Uint8Array(m.data as ArrayBuffer));
+          let nextIsReplay = false;
+          ws.onmessage = (m) => {
+            if (!live) return;
+            if (typeof m.data === 'string') {
+              if (m.data === REPLAY_MARK) nextIsReplay = true;
+              else term.write(m.data);
+              return;
+            }
+            const bytes = new Uint8Array(m.data as ArrayBuffer);
+            if (nextIsReplay) {
+              nextIsReplay = false;
+              gate.replay((done) => term.write(bytes, done));
+            } else {
+              term.write(bytes);
+            }
+          };
           ws.onclose = (e) => {
             if (!live) return;
             // Fell behind a burst of output: the shell is still running, attach again
@@ -127,7 +144,7 @@ export function TerminalPanel({
         },
         () => live && setState('error'),
       );
-      typed = term.onData((d) => send({ t: 'in', d }));
+      typed = term.onData(gate.input);
     }
     let resizeFrame = 0;
     const ro = new ResizeObserver(() => {

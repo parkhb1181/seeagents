@@ -468,12 +468,39 @@ export function StateCard({
   );
 }
 
-export function ListState({ error, errorKey = 'common.failed', loading, title, body }: {
+/** How long a load may look like an ordinary skeleton before it says it is still working. */
+export const SLOW_LOAD_MS = 4000;
+
+/** A skeleton that, after a few seconds, says the (local log) read is still going. */
+export function SlowSkeleton({ lines = 6 }: { lines?: number }) {
+  const { t } = useT();
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSlow(true), SLOW_LOAD_MS);
+    return () => window.clearTimeout(timer);
+  }, []);
+  return (
+    <>
+      {slow && <p className="muted small" role="status">{t('common.slowLoading')}</p>}
+      <Skeleton lines={lines} />
+    </>
+  );
+}
+
+export function ListState({ error, errorKey = 'common.failed', loading, title, body, onRetry, slow }: {
   error: string | null; errorKey?: TKey; loading: boolean; title: string; body: string;
+  onRetry?: () => void;
+  /** The load reads local logs and can take a while: say so after a few seconds. */
+  slow?: boolean;
 }) {
   const { t } = useT();
-  if (error) return <InlineError>{t(errorKey, { msg: error })}</InlineError>;
-  if (loading) return <Skeleton lines={6} />;
+  if (error) return (
+    <InlineError>
+      {t(errorKey, { msg: error })}
+      {onRetry && <> <button type="button" className="link-btn" onClick={onRetry}>{t('common.retry')}</button></>}
+    </InlineError>
+  );
+  if (loading) return slow ? <SlowSkeleton /> : <Skeleton lines={6} />;
   return <StateCard title={title} body={body} />;
 }
 

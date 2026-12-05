@@ -7,7 +7,7 @@ import type { UsageRow } from '../types';
 import { QuotaDetails } from './QuotaDetails';
 import { useDashboard, useSettings } from '../state/app';
 import { maskEmail, maskEmails, accountName, fmtRelative, fmtCompact as compact } from '../lib/format';
-import { ProviderMark, Skeleton, StateCard } from './ui';
+import { ProviderMark, Skeleton, SlowSkeleton, StateCard } from './ui';
 
 const tokensOf = (r: UsageRow) => r.input + r.output + r.cache_write + r.cache_read;
 
@@ -201,7 +201,7 @@ function UsageStatistics() {
         </div>
       </header>
       {error ? <InlineError>{t('common.failed', { msg: error })} <button type="button" className="link-btn" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></InlineError>
-        : !rows ? <Skeleton lines={6} /> : !rows.length ? <StateCard title={t('usage.empty')} body={t('usage.emptyBody')} /> : <>
+        : !rows ? <SlowSkeleton lines={6} /> : !rows.length ? <StateCard title={t('usage.empty')} body={t('usage.emptyBody')} /> : <>
         <div className="usage-tiles">
           <div className="usage-tile">
             <span className="muted small">{t('usage.tokens')}</span>

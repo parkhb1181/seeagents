@@ -18,7 +18,7 @@ use std::{
     fs::File,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -444,6 +444,90 @@ fn allowed() -> &'static Mutex<ListedPaths> {
     A.get_or_init(Default::default)
 }
 
+/// One confirmed file change in a transcript.
+struct FileWrite {
+    instant: chrono::DateTime<chrono::Utc>,
+    at: String,
+    /// One spelling per file (see `file_writes`).
+    path: String,
+    action: &'static str,
+}
+
+/// The confirmed file changes in one transcript, in transcript order.
+fn file_writes(path: &Path, modified: SystemTime, cwd: &str) -> Vec<FileWrite> {
+    let mut out = Vec::new();
+    let Ok(file) = File::open(path) else {
+        return out;
+    };
+    let mut pending = HashMap::new();
+    for line in transcript_lines(BufReader::new(file), LINE_CAP, || false) {
+        // Only tool calls and their results can matter; skip parsing the rest.
+        let mentions = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
+        if !(mentions(b"\"tool_use") || mentions(b"call_id")) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let changes = confirmed_writes(&v, cwd, &mut pending);
+        if changes.is_empty() {
+            continue;
+        }
+        let (instant, at) = v
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|s| {
+                chrono::DateTime::parse_from_rfc3339(s)
+                    .ok()
+                    .map(|t| (t.to_utc(), s.to_owned()))
+            })
+            .unwrap_or_else(|| (chrono::DateTime::from(modified), rfc3339(modified)));
+        for (p, action) in changes {
+            // One spelling per file: Codex patches name `src/x.rs` under a
+            // `C:\...` folder, Claude names the same file with backslashes.
+            let p = Path::new(&p)
+                .components()
+                .collect::<PathBuf>()
+                .display()
+                .to_string();
+            out.push(FileWrite {
+                instant,
+                at: at.clone(),
+                path: p,
+                action,
+            });
+        }
+    }
+    out
+}
+
+type WritesCache = Mutex<HashMap<PathBuf, (u64, SystemTime, String, Arc<Vec<FileWrite>>)>>;
+
+/// `file_writes`, cached by (size, mtime, folder): reading every transcript of the
+/// last weeks takes a minute on a large history, so only changed files are read again.
+fn file_writes_cached(path: &Path, modified: SystemTime, cwd: &str) -> Arc<Vec<FileWrite>> {
+    static CACHE: OnceLock<WritesCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if let Ok(c) = cache.lock()
+        && let Some((l, m, folder, writes)) = c.get(path)
+        && (*l, *m, folder.as_str()) == (len, modified, cwd)
+    {
+        return writes.clone();
+    }
+    let writes = Arc::new(file_writes(path, modified, cwd));
+    if let Ok(mut c) = cache.lock() {
+        if c.len() > 20_000 {
+            c.clear();
+        }
+        c.insert(
+            path.to_path_buf(),
+            (len, modified, cwd.to_owned(), writes.clone()),
+        );
+    }
+    writes
+}
+
 /// Files agents wrote in sessions changed within `days`, newest first, one row per path.
 pub fn artifacts_from(roots: &Roots, days: u64, limit: usize) -> Vec<Artifact> {
     let since = SystemTime::now() - Duration::from_secs(days.clamp(1, 90) * 86_400);
@@ -456,66 +540,38 @@ pub fn artifacts_from(roots: &Roots, days: u64, limit: usize) -> Vec<Artifact> {
         let Some(info) = light(roots, kind, &path) else {
             continue;
         };
-        let Ok(file) = File::open(&path) else {
-            continue;
-        };
-        let mut pending = HashMap::new();
-        for line in transcript_lines(BufReader::new(file), LINE_CAP, || false) {
-            // Only tool calls and their results can matter; skip parsing the rest.
-            let mentions = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
-            if !(mentions(b"\"tool_use") || mentions(b"call_id")) {
+        for write in file_writes_cached(&path, modified, &info.cwd).iter() {
+            let FileWrite {
+                instant,
+                at,
+                path: p,
+                action,
+            } = write;
+            let newer = latest.get(p).is_none_or(|(t, _)| t <= instant);
+            if !newer {
                 continue;
             }
-            let Ok(v) = serde_json::from_slice::<Value>(&line) else {
-                continue;
-            };
-            let changes = confirmed_writes(&v, &info.cwd, &mut pending);
-            if changes.is_empty() {
-                continue;
-            }
-            let (instant, at) = v
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .and_then(|s| {
-                    chrono::DateTime::parse_from_rfc3339(s)
-                        .ok()
-                        .map(|t| (t.to_utc(), s.to_owned()))
-                })
-                .unwrap_or_else(|| (chrono::DateTime::from(modified), rfc3339(modified)));
-            for (p, action) in changes {
-                // One spelling per file: Codex patches name `src/x.rs` under a
-                // `C:\...` folder, Claude names the same file with backslashes.
-                let p = Path::new(&p)
-                    .components()
-                    .collect::<PathBuf>()
-                    .display()
-                    .to_string();
-                let newer = latest.get(&p).is_none_or(|(t, _)| *t <= instant);
-                if !newer {
-                    continue;
-                }
-                let name = Path::new(&p)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| p.clone());
-                latest.insert(
-                    p.clone(),
-                    (
-                        instant,
-                        Artifact {
-                            exists: false,
-                            name,
-                            path: p,
-                            action,
-                            provider: provider_name(kind),
-                            session_id: info.id.clone(),
-                            session_title: summary(&info.title, 80),
-                            cwd: info.cwd.clone(),
-                            at: at.clone(),
-                        },
-                    ),
-                );
-            }
+            let name = Path::new(p)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.clone());
+            latest.insert(
+                p.clone(),
+                (
+                    *instant,
+                    Artifact {
+                        exists: false,
+                        name,
+                        path: p.clone(),
+                        action,
+                        provider: provider_name(kind),
+                        session_id: info.id.clone(),
+                        session_title: summary(&info.title, 80),
+                        cwd: info.cwd.clone(),
+                        at: at.clone(),
+                    },
+                ),
+            );
         }
     }
     let mut list: Vec<_> = latest.into_values().collect();
@@ -944,6 +1000,34 @@ mod tests {
         assert!(!theme.path.contains('/'), "{}", theme.path);
         // 03:05Z is later than 10:01+09:00 on the same date.
         assert_eq!(list[0].name, "theme.css");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn artifact_scans_are_cached_until_the_transcript_changes() {
+        let dir = tmp("artifacts-cache");
+        let path = dir.join("s.jsonl");
+        let modified = SystemTime::now();
+        let line = |id: &str, file: &str| {
+            [
+                serde_json::json!({"type":"assistant","timestamp":"2026-01-01T00:01:00Z","message":{"content":[
+                    {"type":"tool_use","id":id,"name":"Write","input":{"file_path":file,"content":"x"}}]}}),
+                serde_json::json!({"type":"user","timestamp":"2026-01-01T00:02:00Z","message":{"content":[
+                    {"type":"tool_result","tool_use_id":id,"content":"ok"}]}}),
+            ]
+        };
+        write(&path, &line("a", "/w/a.rs"));
+        let first = file_writes_cached(&path, modified, "/w");
+        assert_eq!(first.len(), 1);
+        assert!(
+            Arc::ptr_eq(&first, &file_writes_cached(&path, modified, "/w")),
+            "an unchanged transcript is not read again"
+        );
+        let mut both = line("a", "/w/a.rs").to_vec();
+        both.extend(line("b", "/w/b.rs"));
+        write(&path, &both);
+        let grown = file_writes_cached(&path, modified, "/w");
+        assert_eq!(grown.len(), 2, "a grown transcript is read again");
         fs::remove_dir_all(&dir).ok();
     }
 

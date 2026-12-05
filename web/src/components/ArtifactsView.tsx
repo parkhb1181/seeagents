@@ -14,15 +14,24 @@ export function ArtifactsView({ onOpenSession }: { onOpenSession: (ref: PaneRef)
   const [list, setList] = useState<Artifact[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState('');
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    api.getArtifacts(14).then(setList, (e) => setError(errText(e)));
-  }, []);
+    let active = true;
+    setList(null);
+    setError(null);
+    api.getArtifacts(14).then(
+      (data) => { if (active) setList(data); },
+      (e) => { if (active) setError(errText(e)); },
+    );
+    return () => { active = false; };
+  }, [attempt]);
   const shown = (list ?? []).filter((a) => {
     const f = filter.trim().toLowerCase();
     return !f || a.path.toLowerCase().includes(f) || a.session_title.toLowerCase().includes(f);
   });
   if (error || !list?.length) return (
-    <ListState error={error} errorKey="library.artifactsError" loading={!list} title={t('library.noArtifacts')} body={t('library.noArtifactsBody')} />
+    <ListState error={error} errorKey="library.artifactsError" loading={!list} title={t('library.noArtifacts')} body={t('library.noArtifactsBody')}
+      slow onRetry={() => setAttempt((n) => n + 1)} />
   );
   return (
     <>

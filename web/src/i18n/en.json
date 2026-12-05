@@ -28,6 +28,7 @@
   "common": {
     "close": "Close",
     "loading": "Loading…",
+    "slowLoading": "Still reading your local session logs. The first load can take a minute.",
     "retry": "Retry",
     "cancel": "Cancel",
     "save": "Save",
@@ -720,7 +721,7 @@
     "branch": "Branch name",
     "browse": "Browse…",
     "folderManual": "Enter the folder path directly.",
-    "artifactsError": "Couldn’t load recent file changes. Reopen Artifacts to retry. {msg}",
+    "artifactsError": "Couldn’t load recent file changes. {msg}",
     "artifactsNoMatch": "No files match “{q}”. Clear the filter or enter another filename."
   },
   "notices": {

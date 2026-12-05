@@ -47,7 +47,7 @@ export interface TabStripProps {
 /** Primary tab label: the session title, or the terminal folder. */
 function tabTitle(p: LayoutPane, s: BoardSession | undefined, untitled: string): string {
   if (isTerminal(p)) return folderName(p.cwd);
-  return s ? s.title || untitled : p.id;
+  return s?.title || untitled;
 }
 
 /**
@@ -167,7 +167,7 @@ export function TabStrip(props: TabStripProps) {
           const key = paneKey(p);
           const m = meta[key] ?? {};
           const session: ArchiveSession | null = isTerminal(p) ? null : (s ?? { provider: p.provider, id: p.id, title: m.title || m.archiveTitle });
-          const title = !s && session ? m.title || m.archiveTitle || session.id : tabTitle(p, s, t('sidebar.untitled'));
+          const title = !s && session ? m.title || m.archiveTitle || t('sidebar.untitled') : tabTitle(p, s, t('sidebar.untitled'));
           const menuAnchor = menu?.key === key ? menu.anchor : undefined;
           const path = s ? maskEmails(s.cwd || folderOf(s), hideEmails) : undefined;
           const dragging = drag?.from === i;

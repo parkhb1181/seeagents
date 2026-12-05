@@ -28,6 +28,7 @@
   "common": {
     "close": "关闭",
     "loading": "加载中…",
+    "slowLoading": "仍在读取本地会话记录。首次加载可能需要一分钟左右。",
     "retry": "重试",
     "cancel": "取消",
     "save": "保存",
@@ -720,7 +721,7 @@
     "branch": "分支名",
     "browse": "浏览…",
     "folderManual": "请直接输入文件夹路径。",
-    "artifactsError": "未能加载最近更改的文件。请重新打开产物页面重试。{msg}",
+    "artifactsError": "未能加载最近更改的文件。{msg}",
     "artifactsNoMatch": "没有与“{q}”匹配的文件。请清空筛选条件或输入其他文件名。"
   },
   "notices": {

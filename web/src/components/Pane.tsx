@@ -236,7 +236,9 @@ function PaneView({
     pendingOutbox.retry(id, eventsRef.current);
   }, []);
   const n = index + 1;
-  const title = session ? `${session.title || t('sidebar.untitled')} · ${folderOf(session)}` : paneRef.id;
+  // Off the board (trashed, or past the board window): a remembered title, never the raw id.
+  const title = session ? `${session.title || t('sidebar.untitled')} · ${folderOf(session)}`
+    : meta[here]?.title || meta[here]?.archiveTitle || t('sidebar.untitled');
   const onReviewInsert = useCallback((text: string) => toComposer(text, 'append'), [toComposer]);
   const focusHere = () => onFocus(index);
 

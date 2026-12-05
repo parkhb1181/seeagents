@@ -3448,11 +3448,15 @@ async fn post_open_session_folder(
 async fn post_terminal_ticket(
     Path((provider, id)): Path<(String, String)>,
 ) -> axum::response::Response {
-    match crate::remote::board_cwd(&provider.to_ascii_lowercase(), &id).await {
-        Some(cwd) if std::path::Path::new(&cwd).is_dir() => {
+    // Canonical folder: the board cache and the transcript fallback can spell the
+    // same folder differently (casing, `\\?\` prefix, separators), and the shell
+    // already running under this id must match it on the next attach.
+    let cwd = crate::remote::board_cwd(&provider.to_ascii_lowercase(), &id).await;
+    match cwd.as_deref().and_then(crate::terminal::checked_dir) {
+        Some(cwd) => {
             let term = crate::terminal::session_term_id(&provider.to_ascii_lowercase(), &id);
             Json(serde_json::json!({
-                "ticket": crate::terminal::issue(term.clone(), cwd.into()),
+                "ticket": crate::terminal::issue(term.clone(), cwd),
                 "term": term,
             }))
             .into_response()

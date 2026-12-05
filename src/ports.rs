@@ -98,7 +98,9 @@ fn probe() -> Vec<Listening> {
     }
     #[cfg(windows)]
     {
+        use crate::platform::Hidden;
         let out = std::process::Command::new("netstat")
+            .hidden()
             .args(["-ano", "-p", "TCP"])
             .output();
         if let Ok(o) = out {

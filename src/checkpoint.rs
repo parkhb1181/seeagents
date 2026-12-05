@@ -89,7 +89,8 @@ async fn git_status(
 ) -> Result<(bool, Vec<u8>, String), String> {
     let off = crate::review::filters_off_async(dir).await?;
     let mut cmd = tokio::process::Command::new("git");
-    cmd.current_dir(dir)
+    crate::platform::Hidden::hidden(&mut cmd)
+        .current_dir(dir)
         .args(&off)
         .args([
             "-c",

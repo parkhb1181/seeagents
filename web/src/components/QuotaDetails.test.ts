@@ -19,7 +19,7 @@ const acct = { provider: 'codex', windows: [week, spark], window_paces: [pace], 
 describe('quota details', () => {
   it('renders scoped limits, credits and measured pace and keeps weekly headline', () => {
     const html = renderToStaticMarkup(createElement(QuotaDetails, { account: acct, clock: '24h' }));
-    expect(html).toContain('Codex Spark Session');
+    expect(html).toContain('5 hours · Codex Spark');
     expect(html).toContain('Credits remaining');
     expect(html).toContain('17');
     expect(html).toContain('2% / hour');
@@ -44,10 +44,28 @@ describe('quota details', () => {
   });
 });
 
+describe('account ring headline', () => {
+  it('rings the tightest limit as % left and marks its bar', () => {
+    const claude = {
+      provider: 'claude', label: 'Max', windows: [
+        { ...week, id: 'five_hour', label: 'Session (5h)', remaining_percent: 58, window_seconds: 18000 },
+        { ...week, id: 'seven_day', label: 'Weekly (7d)', remaining_percent: 42 },
+        { ...week, id: 'claude-limit-0', label: 'Fable Weekly', remaining_percent: 33 },
+      ], window_paces: [], extra_credits_balance: null,
+    } as unknown as PublicAccount;
+    const html = renderToStaticMarkup(createElement(QuotaDetails, { account: claude, clock: '24h', compact: true }));
+    expect(html).toContain('prov-tone-claude');
+    expect(html).toContain('aria-label="Max: tightest limit Weekly · Fable, 33% left"');
+    expect(html).toMatch(/class="quota-ring-pct"[^>]*>33%</);
+    expect(html).toMatch(/quota-detail lv-ok quota-binding"><div class="quota-window-summary"><span class="quota-window-label"[^>]*>Weekly · Fable</);
+    expect(html).not.toContain('Fable Weekly');
+  });
+});
+
 describe('current quota summary', () => {
   it('shows every window with explicit remaining quota and folds the pace details', () => {
     const html = renderToStaticMarkup(createElement(QuotaDetails, { account: acct, clock: '24h', compact: true }));
-    expect(html).toContain('Codex Spark Session');
+    expect(html).toContain('5 hours · Codex Spark');
     expect(html).toContain('12% left');
     expect(html).toContain('aria-valuetext="12% left"');
     expect(html).toContain('Expected to run out before reset');

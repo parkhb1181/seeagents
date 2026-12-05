@@ -1,5 +1,5 @@
 import { InlineError, Button, IconButton } from './common';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { ChevronDown, ChevronRight, MessageSquarePlus, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
@@ -16,13 +16,19 @@ const noteKey = (path: string, l: DiffLine) => `${path}:${l.kind === 'del' ? `-$
  * "Review changes": what the session changed in its folder, file by file. Click a line to
  * leave a note; the notes go into the message box as one message for the agent.
  */
-export function ReviewPanel({ pane, title, onInsert, session, events = [], running = false }: { pane: PaneRef; title: string; onInsert: (text: string) => void; session?: BoardSession; events?: ChatEvent[]; running?: boolean }) {
+export function ReviewPanel({ pane, title, onInsert, session, events = [], running = false, notes: keptNotes, onNotes }: {
+  pane: PaneRef; title: string; onInsert: (text: string) => void; session?: BoardSession; events?: ChatEvent[]; running?: boolean;
+  /** Line notes held by the pane, so closing the review does not lose them. */
+  notes?: Map<string, LineNote>; onNotes?: Dispatch<SetStateAction<Map<string, LineNote>>>;
+}) {
   const { t } = useT();
   const [data, setData] = useState<ReviewResp | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [closed, setClosed] = useState<Set<string>>(() => new Set());
-  const [notes, setNotes] = useState<Map<string, LineNote>>(() => new Map());
+  const [ownNotes, setOwnNotes] = useState<Map<string, LineNote>>(() => new Map());
+  const notes = keptNotes ?? ownNotes;
+  const setNotes = onNotes ?? setOwnNotes;
   const [editing, setEditing] = useState<string | null>(null);
 
   const [area, setArea] = useState<ReviewArea>('all');

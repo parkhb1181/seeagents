@@ -194,6 +194,15 @@ it('matches a late previous reply even after the transcript moved into the next 
   expect(findReplyRecord(store.replies()[0], blocks, false)).toBe('2:0');
 });
 
+it('drops a finished reply that never matched once a later reply is recorded', () => {
+  const store = createLiveStore('claude:unmatched');
+  store.set({ ...final, message_id: 'msg_a:1', text: 'Never recorded under this id' });
+  store.set({ ...partial, version: 10, segment: 2, text: 'Next answer' });
+  expect(store.replies().map(r => r.snap.text)).toEqual(['Never recorded under this id', 'Next answer']);
+  store.confirm(store.replies()[1], '4:0');
+  expect(store.replies().map(r => r.snap.text)).toEqual(['Next answer']);
+});
+
 it('does not resurrect an earlier snapshot delivered after the next turn starts', () => {
   const store = createLiveStore('antigravity:stale');
   store.set(final);

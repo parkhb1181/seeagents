@@ -120,6 +120,8 @@ struct DesktopConn {
 
 enum Reply {
     Rpc(Value),
+    /// The desktop refused the request with this HTTP error status.
+    RpcError(u16),
     Pair(u16, Value),
 }
 
@@ -153,6 +155,8 @@ pub struct Relay {
     push_slots: Arc<tokio::sync::Semaphore>,
     /// `"<desktop>/<device>"` → when its last push was started (coalescing).
     push_recent: Mutex<HashMap<String, Instant>>,
+    /// `"<desktop>/<device>"` → the latest coalesced payload, sent when its window ends.
+    push_trailing: Mutex<HashMap<String, Option<Vec<u8>>>>,
 }
 
 impl Relay {
@@ -168,6 +172,7 @@ impl Relay {
         let relay = Arc::new(Self {
             push_slots,
             push_recent: Mutex::default(),
+            push_trailing: Mutex::default(),
             settings,
             store,
             vapid_public,
@@ -300,8 +305,14 @@ impl Relay {
         let rid = frame["rid"].as_str().unwrap_or_default();
         match frame["type"].as_str().unwrap_or_default() {
             "rpc_reply" => {
-                let env = frame.get("env").cloned().unwrap_or(Value::Null);
-                self.complete(desktop, rid, Reply::Rpc(env));
+                let reply = match (frame.get("env"), frame["status"].as_u64()) {
+                    (Some(env), _) => Reply::Rpc(env.clone()),
+                    // Pass the desktop's refusal on (401 unpaired, 429 busy, ...) so
+                    // the phone can react as it does on the local network.
+                    (None, Some(code @ 400..=599)) => Reply::RpcError(code as u16),
+                    (None, _) => Reply::Rpc(Value::Null),
+                };
+                self.complete(desktop, rid, reply);
             }
             "pair_reply" => {
                 let status = frame["status"]
@@ -411,11 +422,29 @@ impl Relay {
                 let window = self.settings.push_coalesce;
                 recent.retain(|_, at| now.duration_since(*at) < window);
             }
-            if recent
-                .get(&key)
-                .is_some_and(|at| now.duration_since(*at) < self.settings.push_coalesce)
+            if let Some(at) = recent.get(&key)
+                && now.duration_since(*at) < self.settings.push_coalesce
             {
+                // Keep the latest one (another session's request, say) and send it
+                // when the window ends, rather than dropping it.
+                let wait = self.settings.push_coalesce - now.duration_since(*at);
                 tracing::debug!(device = short(&device), "push coalesced");
+                let first = self
+                    .push_trailing
+                    .lock()
+                    .unwrap()
+                    .insert(key.clone(), payload)
+                    .is_none();
+                if first {
+                    let relay = self.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(wait).await;
+                        let payload = relay.push_trailing.lock().unwrap().remove(&key);
+                        if let Some(payload) = payload {
+                            relay.send_push(desktop, device, payload);
+                        }
+                    });
+                }
                 return;
             }
         }
@@ -900,6 +929,9 @@ async fn rpc(
         .await;
     match reply {
         Ok(Reply::Rpc(env)) if env.is_object() => Json(json!({ "env": env })).into_response(),
+        Ok(Reply::RpcError(code)) => {
+            status(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY))
+        }
         Ok(_) => status(StatusCode::BAD_GATEWAY),
         Err(code) => status(code),
     }

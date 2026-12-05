@@ -40,10 +40,13 @@ struct PairingLink {
         home.host = host
         home.port = url.port
         home.path = url.path.hasPrefix("/m") ? "/m/" : "/"
+        let viaRelay = fields["r"] != nil && !url.path.hasPrefix("/m")
+        // Every PC behind one relay shares its origin: name the PC so each keeps its
+        // own entry and opening it selects that PC in the page.
+        if viaRelay { home.queryItems = [URLQueryItem(name: "phoneHost", value: desktop)] }
         guard let homeURL = home.url else { return nil }
         self.pairURL = url
         self.homeURL = homeURL
-        let viaRelay = fields["r"] != nil && !url.path.hasPrefix("/m")
         self.name = viaRelay ? "\(desktop.prefix(8)) · 중계 \(host)" : "\(desktop.prefix(8)) · \(host)"
     }
 }

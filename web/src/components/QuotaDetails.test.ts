@@ -45,7 +45,7 @@ describe('quota details', () => {
 });
 
 describe('account ring headline', () => {
-  it('rings the tightest limit as % left and marks its bar', () => {
+  it('rings the plan-wide limit as % left, not a tighter model limit, and marks its bar', () => {
     const claude = {
       provider: 'claude', label: 'Max', windows: [
         { ...week, id: 'five_hour', label: 'Session (5h)', remaining_percent: 58, window_seconds: 18000 },
@@ -55,9 +55,9 @@ describe('account ring headline', () => {
     } as unknown as PublicAccount;
     const html = renderToStaticMarkup(createElement(QuotaDetails, { account: claude, clock: '24h', compact: true }));
     expect(html).toContain('prov-tone-claude');
-    expect(html).toContain('aria-label="Max: tightest limit Weekly · Fable, 33% left"');
-    expect(html).toMatch(/class="quota-ring-pct"[^>]*>33%</);
-    expect(html).toMatch(/quota-detail lv-ok quota-binding"><div class="quota-window-summary"><span class="quota-window-label"[^>]*>Weekly · Fable</);
+    expect(html).toContain('aria-label="Max: overall limit Weekly, 42% left"');
+    expect(html).toMatch(/class="quota-ring-pct"[^>]*>42%</);
+    expect(html).toMatch(/quota-detail lv-ok quota-binding"><div class="quota-window-summary"><span class="quota-window-label"[^>]*>Weekly</);
     expect(html).not.toContain('Fable Weekly');
   });
 });

@@ -532,8 +532,8 @@
     "weekShort": "주간",
     "weeklyOnly": "5시간 한도가 없는 요금제 · 주간 남은 양",
     "leftWord": "남음",
-    "tightest": "가장 빠듯한 한도",
-    "ringAria": "{name}: 가장 빠듯한 한도 {label}, {pct}% 남음",
+    "tightest": "전체 한도 (모든 모델)",
+    "ringAria": "{name}: 전체 한도 {label}, {pct}% 남음",
     "extraUsage": "추가 사용량",
     "byWindow": "한도별 남은 양"
   },

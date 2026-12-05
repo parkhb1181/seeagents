@@ -532,8 +532,8 @@
     "weekShort": "wk",
     "weeklyOnly": "No 5-hour limit on this plan · weekly left",
     "leftWord": "left",
-    "tightest": "Tightest limit",
-    "ringAria": "{name}: tightest limit {label}, {pct}% left",
+    "tightest": "Overall limit (all models)",
+    "ringAria": "{name}: overall limit {label}, {pct}% left",
     "extraUsage": "Extra usage",
     "byWindow": "Remaining per limit"
   },

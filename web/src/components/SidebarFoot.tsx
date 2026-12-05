@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import { BarChart3, Gauge, Settings as Gear, Zap } from 'lucide-react';
 import { useT } from '../i18n';
 import { dateFormat, fmtPercent, fmtTime, maskEmails, quotaLevel, rankedAccounts, secondsUntil, type Lang } from '../lib/format';
-import { percentLeft, tightestWindow, windowLabel } from '../lib/quota';
+import { percentLeft, headlineWindow, windowLabel } from '../lib/quota';
 import { QuotaRing, useWindowNames } from './QuotaRing';
 import { useDashboard, useSettings } from '../state/app';
 import { phoneMode } from '../lib/phone';
@@ -26,7 +26,7 @@ function footName(a: PublicAccount, all: PublicAccount[]): string {
   return twins.length > 1 && a.label?.trim() ? a.label.trim() : base;
 }
 
-/** Bottom of the sidebar: a small ring per account for its tightest limit (% left), then the agent, account, usage and settings controls. */
+/** Bottom of the sidebar: a small ring per account for its plan-wide limit (% left), then the agent, account, usage and settings controls. */
 export function SidebarFoot({ compact, usageOn, onUsage, agents }: { compact: boolean; usageOn: boolean; onUsage: () => void; agents?: ReactNode }) {
   const { t, lang } = useT();
   const dashboard = useDashboard();
@@ -37,9 +37,9 @@ export function SidebarFoot({ compact, usageOn, onUsage, agents }: { compact: bo
   const more = ranked.length - accounts.length;
   const top = data?.recommendations[0]?.account_id;
   const names = useWindowNames();
-  // The lowest tightest limit colours the rail's gauge when it runs low.
+  // The lowest headline limit colours the rail's gauge when it runs low.
   const lowest = ranked
-    .map((a) => percentLeft(tightestWindow(a.windows)))
+    .map((a) => percentLeft(headlineWindow(a.windows)))
     .filter((v): v is number => typeof v === 'number')
     .sort((x, y) => x - y)[0];
   const railLevel = quotaLevel(lowest);
@@ -73,7 +73,7 @@ export function SidebarFoot({ compact, usageOn, onUsage, agents }: { compact: bo
       {accounts.length > 0 && (
         <ul className="foot-quota" aria-label={t('nav.accounts')}>
           {accounts.map((a) => {
-            const win = tightestWindow(a.windows);
+            const win = headlineWindow(a.windows);
             const pct = percentLeft(win);
             const level = quotaLevel(pct);
             const name = footName(a, data?.accounts ?? []);

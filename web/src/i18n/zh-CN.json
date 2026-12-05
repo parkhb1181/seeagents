@@ -532,8 +532,8 @@
     "weekShort": "周",
     "weeklyOnly": "此套餐无 5 小时限额 · 显示每周剩余",
     "leftWord": "剩余",
-    "tightest": "最紧的限额",
-    "ringAria": "{name}：最紧的限额 {label}，剩余 {pct}%",
+    "tightest": "总体限额（所有模型）",
+    "ringAria": "{name}：总体限额 {label}，剩余 {pct}%",
     "extraUsage": "额外用量",
     "byWindow": "各限额剩余"
   },

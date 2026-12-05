@@ -14,12 +14,26 @@ export function percentLeft(w: Pick<QuotaWindow, 'remaining_percent'> | null | u
   return Math.max(0, Math.min(100, left));
 }
 
+/** A limit for the whole plan ("Session (5h)", "Weekly (7d)"), not one scoped to a model. */
+export function isOverallWindow(w: Pick<QuotaWindow, 'id' | 'label'>): boolean {
+  if (isCreditWindow(w)) return false;
+  if (w.id === 'five_hour' || w.id === 'seven_day') return true;
+  const label = w.label.trim().replace(/\s*\((?:5h|7d)\)$/i, '');
+  return /^(?:session|5h|five[ _-]?hour|weekly|week|7d|seven[ _-]?day)$/i.test(label);
+}
+
 /**
- * The limit that binds first: the plan limit with the least left (e.g. a model's weekly
- * limit at 33% beats the all-models weekly at 58%). Ties go to the one that resets later,
- * since it blocks for longer. Credit balances and windows without a reading are skipped.
+ * The limit an account's ring shows: the plan-wide limit (5h or weekly, all models) with the
+ * least left, so the ring tracks total usage rather than one model. Accounts that report only
+ * model-scoped limits fall back to the scoped limit with the least left. Ties go to the one
+ * that resets later, since it blocks for longer. Credit balances and windows without a
+ * reading are skipped.
  */
-export function tightestWindow(windows: QuotaWindow[]): QuotaWindow | null {
+export function headlineWindow(windows: QuotaWindow[]): QuotaWindow | null {
+  return leastLeft(windows.filter(isOverallWindow)) ?? leastLeft(windows);
+}
+
+function leastLeft(windows: QuotaWindow[]): QuotaWindow | null {
   let best: QuotaWindow | null = null;
   let bestLeft = Infinity;
   for (const w of windows) {

@@ -2117,7 +2117,7 @@ html.mask .needs-ask:hover {
   font-size: var(--font-size-display);
   font-weight: 700;
 }
-/* Accounts screen: one card per account (ring for the tightest limit, bars for the rest). */
+/* Accounts screen: one card per account (ring for the plan-wide limit, bars for the rest). */
 .acct-page {
   gap: var(--space-6);
 }
@@ -2673,7 +2673,7 @@ body.is-tray {
   padding: var(--space-4) var(--space-4) var(--space-3);
   border-top: 1px solid var(--border);
 }
-/* Per account: a small ring for its tightest limit (% left), the name over that limit and
+/* Per account: a small ring for its plan-wide limit (% left), the name over that limit and
    its reset, then the number. Rings take the provider tone until a limit runs low. */
 .foot-quota {
   display: flex;

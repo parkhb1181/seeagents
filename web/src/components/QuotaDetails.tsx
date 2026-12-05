@@ -1,7 +1,7 @@
 import { AlertTriangle, Clock } from 'lucide-react';
 import { useT, type TFn } from '../i18n';
 import { accountName, fmtDate, fmtDuration, fmtPercent, fmtRelative, fmtTime, maskEmails, numberFormat, quotaLevel, secondsUntil, type Lang } from '../lib/format';
-import { percentLeft, tightestWindow, windowLabel } from '../lib/quota';
+import { percentLeft, headlineWindow, windowLabel } from '../lib/quota';
 import { useSettings } from '../state/app';
 import type { PublicAccount, WindowPace } from '../types';
 import { QuotaRing, useWindowNames } from './QuotaRing';
@@ -73,7 +73,7 @@ function resetTexts(iso: string | null, t: TFn, lang: Lang, clock: '12h' | '24h'
 export function QuotaHeadline({ account, clock, name }: { account: PublicAccount; clock: '12h' | '24h'; name: string }) {
   const { t, lang } = useT();
   const names = useWindowNames();
-  const win = tightestWindow(account.windows);
+  const win = headlineWindow(account.windows);
   const pct = percentLeft(win);
   const level = quotaLevel(pct);
   const label = win ? windowLabel(win, names) : t('acct.noData');
@@ -96,7 +96,7 @@ export function QuotaDetails({ account, clock, pacesOnly = false, compact = fals
   const names = useWindowNames();
   const paces = new Map((account.window_paces ?? []).map((p) => [p.window_id, p]));
   const windows = account.windows.filter((w) => !pacesOnly || paces.has(w.id));
-  const tightest = tightestWindow(windows);
+  const headline = headlineWindow(windows);
   const matchedPaces = windows.flatMap(w => {
     const pace = paces.get(w.id);
     return pace ? [{ window: w, pace }] : [];
@@ -114,7 +114,7 @@ export function QuotaDetails({ account, clock, pacesOnly = false, compact = fals
     const meter = <div className="quota-detail-track" role="meter" aria-label={t('acct.meterAria', { label })} aria-valuemin={0} aria-valuemax={100} aria-valuenow={level === 'unknown' ? undefined : remaining} aria-valuetext={remainingText}>
       <span style={{ width: `${level === 'unknown' ? 0 : remaining}%` }} />
     </div>;
-    const binding = compact && w === tightest;
+    const binding = compact && w === headline;
     return <li key={w.id} className={`quota-detail lv-${level}${binding ? ' quota-binding' : ''}`}>
       {compact ? (
         <div className="quota-window-summary">

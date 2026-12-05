@@ -466,9 +466,40 @@ fn shell(cmd: &str) -> tokio::process::Command {
         let mut c = tokio::process::Command::new(
             std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into()),
         );
-        c.args(["/D", "/S", "/C", cmd]);
+        // cmd.exe does not parse its command line the way the C runtime does: an
+        // argument quoted for it (`\"`) reaches cmd verbatim. `/S` strips just the
+        // outer pair of quotes, so the command keeps its own quoting.
+        c.raw_arg(format!("/D /S /C \"{cmd}\""));
         c
     }
+}
+
+/// Setup output as text. Windows console programs, cmd.exe itself included, write
+/// in the OEM code page (CP949 on Korean Windows) rather than UTF-8.
+fn decode(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_owned();
+    }
+    #[cfg(windows)]
+    if let Some(s) = oem_text(bytes) {
+        return s;
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(windows)]
+fn oem_text(bytes: &[u8]) -> Option<String> {
+    use windows_sys::Win32::Globalization::{CP_OEMCP, MultiByteToWideChar};
+    let len = i32::try_from(bytes.len()).ok()?;
+    // SAFETY: the input pointer and length describe `bytes`; the first call only
+    // measures, the second writes at most `wide.len()` units into `wide`.
+    let n = unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if n <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; n as usize];
+    let n = unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n) };
+    (n > 0).then(|| String::from_utf16_lossy(&wide[..n as usize]))
 }
 
 async fn run_one(job: &Arc<Mutex<JobView>>, cmd: &str, dir: &Path, root: &Path) -> bool {
@@ -508,11 +539,23 @@ async fn run_one(job: &Arc<Mutex<JobView>>, cmd: &str, dir: &Path, root: &Path) 
         let job = job.clone();
         async move {
             let mut buf = [0u8; 8192];
+            let mut pending = Vec::new();
             while let Ok(n) = r.read(&mut buf).await {
                 if n == 0 {
                     break;
                 }
-                push_output(&job, &clean(&String::from_utf8_lossy(&buf[..n])));
+                pending.extend_from_slice(&buf[..n]);
+                // A UTF-8 character cut off at the end of a read waits for the rest.
+                let keep = match std::str::from_utf8(&pending) {
+                    Err(e) if e.error_len().is_none() => pending.len() - e.valid_up_to(),
+                    _ => 0,
+                };
+                let text = decode(&pending[..pending.len() - keep]);
+                pending.drain(..pending.len() - keep);
+                push_output(&job, &clean(&text));
+            }
+            if !pending.is_empty() {
+                push_output(&job, &clean(&decode(&pending)));
             }
         }
     };
@@ -717,7 +760,9 @@ mod tests {
 @if not exist release goto waiting
 "#;
         std::fs::write(dir.join("setup.cmd"), script).unwrap();
-        let run = run_one(&job, "setup.cmd", &dir, &dir);
+        // `.\`: with NoDefaultCurrentDirectoryInExePath set (as some agent shells
+        // do) cmd.exe does not look in the current folder.
+        let run = run_one(&job, r".\setup.cmd", &dir, &dir);
         let observe = async {
             let pid = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
@@ -740,7 +785,7 @@ mod tests {
             handle
         };
         let (ok, handle) = tokio::join!(run, observe);
-        assert!(ok);
+        assert!(ok, "{}", job.lock().unwrap().output);
         let handle = handle.expect("background process started");
         // SAFETY: the test retains the owned process handle until the wait returns.
         assert_eq!(
@@ -768,6 +813,40 @@ mod tests {
     #[test]
     fn output_is_cleaned() {
         assert_eq!(clean("\x1b[32mok\x1b[0m\r\n10%\r20%"), "ok\n10%\n20%");
+    }
+
+    #[test]
+    fn output_in_the_console_code_page_is_decoded() {
+        assert_eq!(decode("설치 완료".as_bytes()), "설치 완료");
+        #[cfg(windows)]
+        // SAFETY: GetOEMCP takes no arguments.
+        if unsafe { windows_sys::Win32::Globalization::GetOEMCP() } == 949 {
+            assert_eq!(decode(&[0xbc, 0xb3, 0xc4, 0xa1]), "설치");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn quoted_setup_commands_reach_cmd_intact() {
+        let dir = std::env::temp_dir().join(format!("seeagents-setup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let job = Arc::new(Mutex::new(JobView {
+            id: String::new(),
+            path: String::new(),
+            commands: vec![],
+            step: 0,
+            done: false,
+            ok: None,
+            output: String::new(),
+        }));
+        assert!(run_one(&job, r#"echo "a b" > "out file.txt""#, &dir, &dir).await);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("out file.txt"))
+                .unwrap()
+                .trim(),
+            r#""a b""#
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

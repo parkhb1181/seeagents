@@ -26,6 +26,38 @@ export function fromSlug(list: ProviderModels, slug: string | null | undefined):
   return null;
 }
 
+/**
+ * The model and effort a session runs with, as the picker lists them. Antigravity
+ * names both in one slug; Claude's transcript names the full model id
+ * (`claude-haiku-4-5-20251001`), which the picker offers by its alias (`haiku`).
+ * Anything else stays as the session reported it.
+ */
+export function sessionPick(list: ProviderModels | null, provider: string, model: string | null | undefined, effort: string | null | undefined): { model: string; effort: string } {
+  const raw = { model: model ?? '', effort: effort ?? '' };
+  if (!list || !model) return raw;
+  if (provider === 'antigravity') {
+    const slug = fromSlug(list, model);
+    return slug ? { model: slug.model, effort: slug.effort || raw.effort } : raw;
+  }
+  if (list.models.some((m) => m.id === model)) return raw;
+  if (provider === 'claude') {
+    const words = model.toLowerCase().split(/[-_.\s]+/);
+    const alias = list.models.find((m) => words.includes(m.id.toLowerCase()));
+    if (alias) return { model: alias.id, effort: raw.effort };
+  }
+  return raw;
+}
+
+/**
+ * The model, effort and fast mode a new session was started with, kept as its
+ * composer choice: the chips show them and the next messages resume with them
+ * (a Claude transcript does not record the effort). Null when all were defaults.
+ */
+export function startChoice(pick: Partial<ModelPick>): Partial<ModelPick> | null {
+  const kept = Object.fromEntries(Object.entries(pick).filter(([, v]) => typeof v === 'string' && v.trim())) as Partial<ModelPick>;
+  return Object.keys(kept).length ? kept : null;
+}
+
 /** A reasoning effort by its localized name; one this app does not know keeps the provider's name. */
 export function effortLabel(t: TFn, effort: string): string {
   const key = `composer.effortLevels.${effort}` as TKey;

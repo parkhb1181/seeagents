@@ -1,7 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it } from 'vitest';
-import { effortSliderState, fromSlug, ModelCard, modelEfforts } from './ModelCard';
+import { effortSliderState, fromSlug, ModelCard, modelEfforts, sessionPick, startChoice } from './ModelCard';
 
 it('displays an unfamiliar effort returned by the provider', () => {
   const pick = { model: 'm', effort: 'custom-effort', fast: '' };
@@ -74,4 +74,35 @@ it('uses a supported default rather than mistaking an unknown effort for the fir
   expect(effortSliderState(efforts, 'max', 'ultra')).toMatchObject({ index: -1, value: 0, fill: 0 });
   expect(effortSliderState(efforts, '', null)).toMatchObject({ index: -1, value: 0, fill: 0 });
   expect(effortSliderState([], 'high', 'high')).toEqual({ index: -1, value: 0, inset: 0, fill: 0 });
+});
+
+it('reads the model a Claude session reports as the alias the picker lists', () => {
+  const list = {
+    models: [{ id: 'opus', label: 'Opus', efforts: [], fast: [] }, { id: 'haiku', label: 'Haiku', efforts: [], fast: [] }],
+    efforts: ['low', 'high'], fast: [], default_model: null, default_effort: null,
+  };
+  expect(sessionPick(list, 'claude', 'claude-haiku-4-5-20251001', null)).toEqual({ model: 'haiku', effort: '' });
+  expect(sessionPick(list, 'claude', 'opus', 'low')).toEqual({ model: 'opus', effort: 'low' });
+  // Unknown to the picker: shown as reported, never as the default.
+  expect(sessionPick(list, 'claude', 'claude-mystery-1', null)).toEqual({ model: 'claude-mystery-1', effort: '' });
+  expect(sessionPick(list, 'claude', null, null)).toEqual({ model: '', effort: '' });
+  expect(sessionPick(null, 'codex', 'gpt-6', 'high')).toEqual({ model: 'gpt-6', effort: 'high' });
+});
+
+it('keeps only the model and effort actually chosen when a session starts', () => {
+  expect(startChoice({ model: 'haiku', effort: 'low' })).toEqual({ model: 'haiku', effort: 'low' });
+  expect(startChoice({ model: 'haiku', effort: '', fast: undefined })).toEqual({ model: 'haiku' });
+  expect(startChoice({ model: '', effort: '' })).toBeNull();
+  expect(startChoice({})).toBeNull();
+});
+
+it('shows the chosen model and effort instead of Default on the chip', () => {
+  const list = {
+    models: [{ id: 'haiku', label: 'Haiku', efforts: [], fast: [] }],
+    efforts: ['low', 'high'], fast: [], default_model: null, default_effort: null,
+  };
+  const pick = { model: 'haiku', effort: 'low', fast: '' };
+  const html = renderToStaticMarkup(createElement(ModelCard, { current: pick, chosen: pick, list, onChange() {}, onReset() {} }));
+  expect(html).toContain('Haiku');
+  expect(html).not.toContain('Default');
 });

@@ -13,6 +13,30 @@ export function RewindAction({ onClick, disabled }: { onClick: () => void; disab
     label={t('rewind.here')} title={t('rewind.hereHint')} onClick={onClick}><History size={14} aria-hidden="true" /></IconButton>;
 }
 
+/** A file restore this session can undo: the state saved before a rewind. */
+export function hasUndo(listing: CheckpointListing | undefined): boolean {
+  return Boolean(listing?.checkpoints.some((c) => c.kind === 'rewind'));
+}
+
+/**
+ * Whether the session has a file restore to undo. Asked again when the session,
+ * its folder or `revision` changes (bump it after the rewind dialog closes).
+ */
+export function useUndoAvailable(session: Pick<BoardSession, 'provider' | 'id' | 'cwd'>, enabled: boolean, revision: number): boolean {
+  const [available, setAvailable] = useState(false);
+  const { provider, id, cwd } = session;
+  useEffect(() => {
+    if (!enabled) { setAvailable(false); return; }
+    let canceled = false;
+    api.getCheckpoints(provider, id, cwd).then(
+      (list) => { if (!canceled) setAvailable(hasUndo(list)); },
+      () => { if (!canceled) setAvailable(false); },
+    );
+    return () => { canceled = true; };
+  }, [provider, id, cwd, enabled, revision]);
+  return available;
+}
+
 export function RewindPreview({ preview }: { preview: CheckpointPreview }) {
   const { t } = useT();
   return <div className="rewind-preview">

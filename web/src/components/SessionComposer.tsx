@@ -12,7 +12,7 @@ import { sessionKey } from '../lib/status';
 import { useSessionMeta } from '../state/app';
 import { fmtTokens } from './ContextRing';
 import { ComposerFooter } from './ComposerFooter';
-import { fromSlug, ModelCard } from './ModelCard';
+import { ModelCard, sessionPick, startChoice } from './ModelCard';
 import { PermissionBar, PermissionLoad, PermissionMenu, useDraftPermissions } from './PermissionModes';
 import type { BoardSession, PaneRef, ShellResp, SlashCommand } from '../types';
 import { Menu, type MenuItem } from './Menu';
@@ -213,10 +213,10 @@ export const SessionComposer = memo(function SessionComposer({
 
   // Models and efforts this agent offers; the chosen one, else what the session last used.
   const list = (models ? models[session.provider] : null) ?? null;
-  // Antigravity names the model and its level in one slug (`gemini-4-neon-high`).
-  const fromSession = list && session.provider === 'antigravity' ? fromSlug(list, session.model) : null;
-  const model = m.model || fromSession?.model || session.model || list?.default_model || '';
-  const effort = m.effort || fromSession?.effort || session.effort || list?.default_effort || '';
+  // What the session reports running with (its transcript), read as the picker lists it.
+  const fromSession = sessionPick(list, session.provider, session.model, session.effort);
+  const model = m.model || fromSession.model || list?.default_model || '';
+  const effort = m.effort || fromSession.effort || list?.default_effort || '';
 
   // Grow with the text. Where CSS `field-sizing` works the browser does it; else
   // measure only when the line count changes (see `autosizeStep`).
@@ -442,7 +442,9 @@ export const SessionComposer = memo(function SessionComposer({
         setRuns((current) => current.filter((run) => !runs.includes(run)));
         setImages((current) => current.filter((image) => !images.includes(image)));
         setNewNext(false);
-        // Known at once (Claude): show the new conversation here.
+        // Known at once (Claude): show the new conversation here, keeping the chosen model.
+        const chosen = startChoice(choice);
+        if (r.session_id && chosen) update(sessionKey({ provider: session.provider, id: r.session_id }), chosen);
         if (r.session_id) onSwitch({ provider: session.provider, id: r.session_id });
         else setNotice({ tone: 'ok', text: t('composer.newStarted') });
         refreshBoard();

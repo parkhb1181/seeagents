@@ -94,7 +94,16 @@ pub async fn create(cwd: &Path, name: &str, base: Option<&str>) -> Result<PathBu
             if let Some(view) = crate::worktree_setup::job(&job.id) {
                 if view.done {
                     if view.ok != Some(true) {
-                        return Err(format!("setup_failed: {}", c.path.display()));
+                        // Left behind, the new folder and branch would refuse a retry
+                        // under the same name (`worktree_exists`).
+                        let path = c.path.display().to_string();
+                        if git(&c.root, &["worktree", "remove", "--force", &path])
+                            .await
+                            .is_ok()
+                        {
+                            let _ = git(&c.root, &["branch", "-D", "--", &c.branch]).await;
+                        }
+                        return Err(format!("setup_failed: {path}"));
                     }
                     break;
                 }

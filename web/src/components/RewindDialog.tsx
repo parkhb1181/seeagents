@@ -118,6 +118,7 @@ export function RewindDialog({ session, target, messages, onClose, onBranch }: {
         {!target?.after && <>
           <label className="rewind-choice"><input type="checkbox" checked={files} disabled={!cp || pending} onChange={(e) => { setFiles(e.target.checked); setPreview(undefined); }} />{t('rewind.files')}</label>
           {!cp && <p className="muted small">{t(!target ? 'rewind.noUndo' : listing.repo ? 'rewind.noCheckpoint' : 'rewind.noRepo')}</p>}
+          {listing.repo && listing.unavailable && <p className="muted small">{t('rewind.notSaved', { reason: listing.unavailable })}</p>}
           {cp && <p className="muted small">#{cp.n} · {date(cp.at)}</p>}
           {files && <>
             <p className="muted small">{t('rewind.fileWarning')}</p>

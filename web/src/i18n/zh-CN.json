@@ -100,7 +100,12 @@
   "pane": {
     "label": "窗格 {n}",
     "dropOpen": "在此打开",
-    "dropSplit": "分屏查看",
+    "dropSplit": "拆分为新窗格",
+    "dropReplace": "替换此窗格",
+    "dropSwap": "交换位置",
+    "dropMove": "移到这里",
+    "moveLeft": "向左移动",
+    "moveRight": "向右移动",
     "switch": "切换会话",
     "changes": "仅文件改动",
     "goWindow": "切换到原应用窗口",

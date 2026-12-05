@@ -23,6 +23,9 @@ export type LayoutAction =
   | { type: 'closeRef'; ref: LayoutPane }
   /** Tab dragged from `from` to `to`: the pane moves, the grid of slots stays. */
   | { type: 'move'; from: number; to: number }
+  /** Pane `from` and pane `to` trade places (drag a pane header onto another pane, or
+   *  Move left/right); the grid of slots and their sizes stay, focus follows the moved pane. */
+  | { type: 'swap'; from: number; to: number }
   | { type: 'focus'; index: number }
   | { type: 'view'; view: LayoutState['view'] }
   | { type: 'sidebar'; open?: boolean }
@@ -115,6 +118,19 @@ export function cellOf(state: Pick<LayoutState, 'panes' | 'rows'>, i: number): {
     start += rows[col];
   }
   return { col: Math.max(0, rows.length - 1), row: 0 };
+}
+
+/**
+ * The pane beside pane `i` in the next column (`dir` 1) or the previous one (-1), on the
+ * same row or the last row there; -1 when there is no such column.
+ */
+export function besideIndex(state: Pick<LayoutState, 'panes' | 'rows'>, i: number, dir: -1 | 1): number {
+  if (i < 0 || i >= state.panes.length) return -1;
+  const columns = columnsOf(state);
+  const { col, row } = cellOf(state, i);
+  const next = columns[col + dir];
+  if (!next) return -1;
+  return next.start + Math.min(row, next.panes.length - 1);
 }
 
 interface Grid {
@@ -332,6 +348,14 @@ export function layoutReducer(state: LayoutState, action: LayoutAction): LayoutS
       const focusRef = state.panes[state.focus] ?? null;
       const focus = focusRef ? indexOf(panes, focusRef) : 0;
       return { ...state, panes, focus: Math.max(0, focus) };
+    }
+    case 'swap': {
+      const n = state.panes.length;
+      const { from, to } = action;
+      if (from < 0 || from >= n || to < 0 || to >= n || from === to) return state;
+      const panes = state.panes.slice();
+      [panes[from], panes[to]] = [panes[to], panes[from]];
+      return { ...state, panes, focus: to };
     }
     case 'focus': {
       if (action.index < 0 || action.index >= state.panes.length || action.index === state.focus) {

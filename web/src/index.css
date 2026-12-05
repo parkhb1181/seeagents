@@ -1220,36 +1220,37 @@
   justify-content: center;
   padding: var(--space-8);
 }
-.drop-overlay {
-  position: absolute;
-  inset: 0;
-  z-index: 20;
+/* While dragging, the panes under the pointer stay inert (no hover, no terminal selection);
+   the workspace hit-tests their boxes itself. */
+.app.dragging .panes {
+  pointer-events: none;
 }
-/* Only the area the dragged session would take is tinted (Claude-desktop style). */
+/* Only the area the dragged session would take is tinted (Claude-desktop style).
+   One fixed box, moved by the workspace with transform/size per animation frame. */
 .drop-preview {
-  position: absolute;
-  top: var(--space-3);
-  bottom: var(--space-3);
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 65;
   display: flex;
   align-items: center;
   justify-content: center;
+  width: 0;
+  height: 0;
+  opacity: 0;
   border: 1.5px solid var(--accent);
   border-radius: var(--r-ctl);
   background: var(--accent-tint);
   pointer-events: none;
-  transition: opacity var(--motion-fast) ease;
+  will-change: transform;
+  transition:
+    transform var(--motion-fast) ease,
+    width var(--motion-fast) ease,
+    height var(--motion-fast) ease,
+    opacity var(--motion-fast) ease;
 }
-.drop-replace {
-  left: var(--space-3);
-  right: var(--space-3);
-}
-.drop-left {
-  left: var(--space-3);
-  right: 50%;
-}
-.drop-right {
-  left: 50%;
-  right: var(--space-3);
+.pane-head[data-draggable] {
+  user-select: none;
 }
 .drop-pill {
   padding: var(--space-2) var(--space-6);
@@ -3615,19 +3616,6 @@ body.is-tray {
 .pane-col > .pane + .pane,
 .splitter-y + .pane {
   border-left: 0;
-}
-.drop-top,
-.drop-bottom {
-  left: var(--space-3);
-  right: var(--space-3);
-}
-.drop-top {
-  top: var(--space-3);
-  bottom: 50%;
-}
-.drop-bottom {
-  top: 50%;
-  bottom: var(--space-3);
 }
 
 /* Service colours for the session mark. */

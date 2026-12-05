@@ -2,7 +2,7 @@ import { PALETTE_KEY, type PaneCommand } from './CommandPalette';
 import { RewindDialog } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
 import type { LineNote } from '../lib/diff';
-import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react';
+import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
 import { ApiError } from '../api';
 import { phoneMode } from '../lib/phone';
 import { drawerOpen, setDrawerOpen } from '../lib/terminals';
@@ -25,53 +25,12 @@ import { PaneHeader } from './PaneHeader';
 
 const ReviewPanel = lazy(() => import('./Review').then((m) => ({ default: m.ReviewPanel })));
 
-/** Where a dragged session lands: over the whole pane, or as a new pane on its left/right. */
-export type DropZone = 'replace' | 'left' | 'right' | 'top' | 'bottom';
-
-/** Share of the pane width, at each edge, that means "split" rather than "open here". */
-const EDGE = 0.25;
-
-/**
- * Drop target shown while a session is dragged from the sidebar. Nothing is drawn until
- * the pointer is over the pane; then only the area the session would take is tinted,
- * with one label: the centre replaces this pane, the outer quarter on either side splits.
- */
-export function DropTarget({
-  canSplit,
-  canReplace = true,
-  hover,
-  onHover,
-}: {
-  canSplit: boolean;
-  canReplace?: boolean;
-  hover: DropZone | null;
-  onHover: (zone: DropZone | null) => void;
-}) {
-  const { t } = useT();
-  const pick = (e: { clientX: number; clientY: number; currentTarget: HTMLElement }) => {
-    const r = e.currentTarget.getBoundingClientRect();
-    const fx = r.width > 0 ? (e.clientX - r.left) / r.width : 0.5;
-    const fy = r.height > 0 ? (e.clientY - r.top) / r.height : 0.5;
-    // The nearest edge within the outer quarter splits; the middle replaces.
-    const edges: [DropZone, number][] = [
-      ['left', fx],
-      ['right', 1 - fx],
-      ['top', fy],
-      ['bottom', 1 - fy],
-    ];
-    const [near, dist] = edges.reduce((a, b) => (b[1] < a[1] ? b : a));
-    const zone: DropZone | null = canSplit && (dist < EDGE || !canReplace) ? near : canReplace ? 'replace' : null;
-    if (zone !== hover) onHover(zone);
-  };
-  return (
-    <div className="drop-overlay" onMouseEnter={pick} onMouseMove={pick} onMouseLeave={() => onHover(null)}>
-      {hover && (
-        <div className={`drop-preview drop-${hover}`}>
-          <span className="drop-pill">{hover === 'replace' ? t('pane.dropOpen') : t('pane.dropSplit')}</span>
-        </div>
-      )}
-    </div>
-  );
+/** Drag a pane by its header (onto another pane: swap or split), or move it a column over. */
+export interface PaneMoves {
+  /** Mouse down on the header: may become a drag of this pane. */
+  onDragHead: (index: number, e: ReactMouseEvent) => void;
+  /** Trade places with the pane in the column on the left (-1) or right (1). */
+  onMove: (index: number, dir: -1 | 1) => void;
 }
 
 export interface PaneProps {
@@ -85,7 +44,11 @@ export interface PaneProps {
   showClose: boolean;
   boardReady: boolean;
   refreshBoard: () => void;
-  drag: { canSplit: boolean; hover: DropZone | null; onHover: (zone: DropZone | null) => void } | null;
+  /** Header drag and Move left/right (none on the phone). */
+  moves?: PaneMoves;
+  /** A column exists on the left / right to move this pane into. */
+  canMoveLeft?: boolean;
+  canMoveRight?: boolean;
   onFocus: (index: number) => void;
   onClose: (index: number) => void;
   onSwitch: (index: number, ref: PaneRef) => void;
@@ -122,7 +85,9 @@ function PaneView({
   showClose,
   boardReady,
   refreshBoard,
-  drag,
+  moves,
+  canMoveLeft = false,
+  canMoveRight = false,
   onFocus,
   onClose,
   onSwitch: switchAt,
@@ -253,11 +218,12 @@ function PaneView({
       onMouseDownCapture={focused ? undefined : focusHere}
       onFocusCapture={focused ? undefined : focusHere}
     >
-      {drag && <DropTarget canSplit={drag.canSplit} hover={drag.hover} onHover={drag.onHover} />}
-
       <PaneHeader
         paneRef={paneRef} session={session} getSessions={getSessions} onSwitch={onSwitch}
         title={title} n={n} hasTranscript={hasTranscript} archive={archive} onBack={onBack}
+        onDragHead={moves && !onBack ? (e) => moves.onDragHead(index, e) : undefined}
+        onMove={moves && (canMoveLeft || canMoveRight) ? (dir) => moves.onMove(index, dir) : undefined}
+        canMoveLeft={canMoveLeft} canMoveRight={canMoveRight}
         changesOnly={changesOnly} review={review} terminal={terminal}
         onToggleChanges={() => setChangesOnly(v => !v)} onToggleReview={() => setReview(v => !v)}
         onToggleTerminal={() => setTerminal(!terminal)} onClose={showClose ? () => onClose(index) : undefined}

@@ -100,7 +100,12 @@
   "pane": {
     "label": "ペイン {n}",
     "dropOpen": "ここで開く",
-    "dropSplit": "分割表示",
+    "dropSplit": "新しいペインに分割",
+    "dropReplace": "このペインを置き換え",
+    "dropSwap": "入れ替え",
+    "dropMove": "ここへ移動",
+    "moveLeft": "左へ移動",
+    "moveRight": "右へ移動",
     "switch": "セッション切替",
     "changes": "ファイル変更のみ",
     "goWindow": "元のアプリのウィンドウへ移動",

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { EMPTY_LAYOUT, columnsOf, MAX_PANES, layoutReducer, normalizeLayout, paneKey, phoneLayout, startsWithoutLayout, type LayoutAction } from './layout';
+import { EMPTY_LAYOUT, besideIndex, columnsOf, MAX_PANES, layoutReducer, normalizeLayout, paneKey, phoneLayout, startsWithoutLayout, type LayoutAction } from './layout';
 import type { LayoutState, PaneRef } from '../types';
 
 const ref = (id: string, provider: PaneRef['provider'] = 'claude'): PaneRef => ({ provider, id });
@@ -363,5 +363,45 @@ describe('startsWithoutLayout', () => {
     expect(startsWithoutLayout(false)).toBe(true);
     expect(startsWithoutLayout(false)).toBe(false);
     expect(startsWithoutLayout(true)).toBe(false);
+  });
+});
+
+describe('swap (drag a pane onto another, Move left/right)', () => {
+  it('trades two panes, keeps the widths in their slots and focuses the moved pane', () => {
+    const start: LayoutState = { ...withPanes(['a', 'b', 'c'], 0), sizes: [5000, 2500, 2500] };
+    const s = run(start, { type: 'swap', from: 0, to: 2 });
+    expect(ids(s)).toEqual(['c', 'b', 'a']);
+    expect(s.sizes).toEqual([5000, 2500, 2500]);
+    expect(s.focus).toBe(2);
+  });
+
+  it('keeps stacked columns as they are', () => {
+    const start: LayoutState = { ...withPanes(['a', 'b', 'c']), rows: [2, 1] };
+    const s = run(start, { type: 'swap', from: 2, to: 0 });
+    expect(ids(s)).toEqual(['c', 'b', 'a']);
+    expect(s.rows).toEqual([2, 1]);
+    expect(unique(s)).toBe(true);
+  });
+
+  it('ignores a swap with itself or out of range', () => {
+    const start = withPanes(['a', 'b']);
+    expect(run(start, { type: 'swap', from: 1, to: 1 })).toBe(start);
+    expect(run(start, { type: 'swap', from: 0, to: 5 })).toBe(start);
+    expect(run(start, { type: 'swap', from: -1, to: 0 })).toBe(start);
+  });
+});
+
+describe('besideIndex', () => {
+  it('finds the neighbouring column, on the same row when it has one', () => {
+    const flat = withPanes(['a', 'b', 'c']);
+    expect(besideIndex(flat, 0, 1)).toBe(1);
+    expect(besideIndex(flat, 2, -1)).toBe(1);
+    expect(besideIndex(flat, 0, -1)).toBe(-1);
+    expect(besideIndex(flat, 2, 1)).toBe(-1);
+    // Columns [a, b] and [c]: b (row 1) goes to c, c goes back to a (row 0).
+    const stacked: LayoutState = { ...withPanes(['a', 'b', 'c']), rows: [2, 1] };
+    expect(besideIndex(stacked, 1, 1)).toBe(2);
+    expect(besideIndex(stacked, 2, -1)).toBe(0);
+    expect(besideIndex(stacked, 9, 1)).toBe(-1);
   });
 });

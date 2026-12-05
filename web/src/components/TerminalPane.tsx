@@ -6,7 +6,8 @@ import { useT } from '../i18n';
 import { folderName, type TerminalState } from '../lib/terminals';
 import { phoneMode } from '../lib/phone';
 import type { TerminalRef } from '../types';
-import { DropTarget, type DropZone } from './Pane';
+import type { PaneMoves } from './Pane';
+import { startsHeaderDrag } from './PaneHeader';
 import { Skeleton, StateCard } from './ui';
 import './tabs.css';
 
@@ -19,7 +20,7 @@ export const TerminalPane = memo(function TerminalPane({
   index,
   count,
   focused,
-  drag,
+  moves,
   onFocus,
   onClose,
   onState,
@@ -29,7 +30,8 @@ export const TerminalPane = memo(function TerminalPane({
   index: number;
   count: number;
   focused: boolean;
-  drag: { canSplit: boolean; canReplace: boolean; hover: DropZone | null; onHover: (zone: DropZone | null) => void } | null;
+  /** Header drag onto another pane (none on the phone). */
+  moves?: PaneMoves;
   onFocus: (index: number) => void;
   onClose: (index: number) => void;
   onState?: (id: string, state: TerminalState) => void;
@@ -51,8 +53,11 @@ export const TerminalPane = memo(function TerminalPane({
       onMouseDownCapture={focused ? undefined : focusHere}
       onFocusCapture={focused ? undefined : focusHere}
     >
-      {drag && <DropTarget canSplit={drag.canSplit} canReplace={drag.canReplace} hover={drag.hover} onHover={drag.onHover} />}
-      <header className="pane-head">
+      <header
+        className="pane-head"
+        data-draggable={moves ? '' : undefined}
+        onMouseDown={moves ? (e) => { if (e.button === 0 && startsHeaderDrag(e.target)) moves.onDragHead(index, e); } : undefined}
+      >
         <div className="terminal-pane-title" title={term.cwd}>
           <TerminalIcon size={15} aria-hidden="true" />
           <span className="pane-title-text">{name}</span>

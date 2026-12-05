@@ -100,7 +100,12 @@
   "pane": {
     "label": "칸 {n}",
     "dropOpen": "여기서 열기",
-    "dropSplit": "분할 보기",
+    "dropSplit": "새 창으로 분할",
+    "dropReplace": "이 창 바꾸기",
+    "dropSwap": "자리 바꾸기",
+    "dropMove": "여기로 이동",
+    "moveLeft": "왼쪽으로 이동",
+    "moveRight": "오른쪽으로 이동",
     "switch": "세션 변경",
     "changes": "파일 변경만",
     "goWindow": "원래 앱 창으로 이동",

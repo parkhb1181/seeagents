@@ -2,10 +2,11 @@ import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo
 import { createPortal } from 'react-dom';
 import { DISMISS_MENUS } from '../components/Menu';
 import { AddAccountDialog, useDiscover } from '../components/AccountDialogs';
-import { DropTarget, Pane, type DropZone } from '../components/Pane';
+import { Pane, type PaneMoves } from '../components/Pane';
 import { TabStrip } from '../components/TabStrip';
 import { TerminalPane } from '../components/TerminalPane';
-import { discardLayoutTerminals, isTerminal, setDrawerOpen, type TerminalState } from '../lib/terminals';
+import { discardLayoutTerminals, folderName, isTerminal, setDrawerOpen, type TerminalState } from '../lib/terminals';
+import { dropTargetAt, previewBox, type DropRect, type DropZone } from '../lib/dropZone';
 import type { AgentTarget, OpenAgent } from '../components/AgentsButton';
 import { AgentPanel } from '../components/AgentPanel';
 import { Sidebar } from '../components/Sidebar';
@@ -21,7 +22,7 @@ import { phoneMode } from '../lib/phone';
 import { Splitter, drawnSizes } from '../components/Splitter';
 import { Mark, Skeleton, StateCard } from '../components/ui';
 import { useT } from '../i18n';
-import { EMPTY_LAYOUT, MAX_PANES, columnsOf, layoutReducer, paneKey, phoneLayout, startsWithoutLayout, type SplitSide } from '../lib/layout';
+import { EMPTY_LAYOUT, MAX_PANES, besideIndex, columnsOf, layoutReducer, paneKey, phoneLayout, startsWithoutLayout, type LayoutAction, type SplitSide } from '../lib/layout';
 import { parseOpenKey, soloHash } from '../lib/route';
 import { api, ApiError } from '../api';
 import { onNewCredentials } from '../lib/auth';
@@ -30,9 +31,18 @@ import { useData, useSessionMeta, useSettings } from '../state/app';
 import type { AgentStatus, Approval, BoardProvider, BoardSession, LayoutPane, NoticesPage, PaneRef } from '../types';
 
 interface DragState {
-  ref: PaneRef;
+  ref: LayoutPane;
   title: string;
 }
+
+interface Hit {
+  index: number;
+  zone: DropZone;
+  rect: DropRect;
+}
+
+/** Scrolled boxes inside the panes whose place a pane move must not lose. */
+const KEPT_SCROLLERS = '.tx, .xterm-viewport';
 
 // Keep each pane's React tree and portal host together as it moves between columns.
 function MountedPane({ slotId, children }: { slotId: string; children: ReactNode }) {
@@ -137,16 +147,25 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   const [libraryView, setLibraryView] = useState<LibraryView | null>(null);
   const [newSession, setNewSession] = useState<{ provider: BoardProvider; tab: boolean } | null>(null);
   const [palette, setPalette] = useState(false);
-  const [hover, setHover] = useState<{ index: number; zone: DropZone } | null>(null);
   const [announce, setAnnounce] = useState('');
   const [keysHelp, setKeysHelp] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const panesRef = useRef<HTMLDivElement>(null);
   const ghostRef = useRef<HTMLDivElement>(null);
-  const pendingDrag = useRef<{ session: BoardSession; x: number; y: number } | null>(null);
+  // The drop preview is moved through these refs, never through React state:
+  // pointer moves over the panes do not render anything.
+  const previewRef = useRef<HTMLDivElement>(null);
+  const previewLabel = useRef<HTMLSpanElement>(null);
+  const pendingDrag = useRef<(DragState & { x: number; y: number }) | null>(null);
   const dragRef = useRef<DragState | null>(null);
-  const hoverRef = useRef<{ index: number; zone: DropZone } | null>(null);
+  const hoverRef = useRef<Hit | null>(null);
   const suppressClick = useRef(false);
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
+  const tRef = useRef(t);
+  tRef.current = t;
+  // Scroll positions taken just before panes move, put back once they have.
+  const keptScroll = useRef<Map<HTMLElement, number> | null>(null);
   const autoOpened = useRef(false);
   const savedLayout = useRef('');
   const restoredOnce = useRef(false);
@@ -419,53 +438,154 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     else openInWindow(next);
   }, [layout.panes, addTab, openInWindow]);
 
-  // ── drag a sidebar row onto a pane (mouse events, not HTML5 drag-and-drop) ──
+  // Moving a pane's DOM to another slot resets its scroll boxes: note them first.
+  const keepScroll = useCallback(() => {
+    const kept = new Map<HTMLElement, number>();
+    panesRef.current?.querySelectorAll<HTMLElement>(KEPT_SCROLLERS).forEach((el) => {
+      if (el.scrollTop > 0) kept.set(el, el.scrollTop);
+    });
+    keptScroll.current = kept;
+  }, []);
+  const rearrange = useCallback((action: LayoutAction) => {
+    keepScroll();
+    dispatch(action);
+  }, [keepScroll]);
+  useLayoutEffect(() => {
+    const kept = keptScroll.current;
+    if (!kept) return;
+    keptScroll.current = null;
+    kept.forEach((top, el) => {
+      if (el.isConnected && el.scrollTop !== top) el.scrollTop = top;
+    });
+  }, [layout]);
+
+  // ── drag a sidebar row or a pane header onto a pane (mouse events, not HTML5 drag-and-drop) ──
   const onDragStart = useCallback((session: BoardSession, e: ReactMouseEvent) => {
     if (e.button !== 0) return;
-    pendingDrag.current = { session, x: e.clientX, y: e.clientY };
+    pendingDrag.current = { ref: { provider: session.provider, id: session.id }, title: `${folderOf(session)} · ${session.title}`, x: e.clientX, y: e.clientY };
   }, []);
-  const setHoverZone = useCallback((value: { index: number; zone: DropZone } | null) => {
-    hoverRef.current = value;
-    setHover(value);
+  const onDragHead = useCallback((index: number, e: ReactMouseEvent) => {
+    const ref = layoutRef.current.panes[index];
+    if (e.button !== 0 || !ref || phoneMode()) return;
+    const s = isTerminal(ref) ? undefined : byKeyRef.current.get(paneKey(ref));
+    const title = isTerminal(ref) ? folderName(ref.cwd) : s ? `${folderOf(s)} · ${s.title || tRef.current('sidebar.untitled')}` : tRef.current('sidebar.untitled');
+    pendingDrag.current = { ref, title, x: e.clientX, y: e.clientY };
   }, []);
+  const movePane = useCallback((index: number, dir: -1 | 1) => {
+    const to = besideIndex(layoutRef.current, index, dir);
+    if (to >= 0) rearrange({ type: 'swap', from: index, to });
+  }, [rearrange]);
+  const paneMoves = useMemo<PaneMoves | undefined>(() => (phone ? undefined : { onDragHead, onMove: movePane }), [phone, onDragHead, movePane]);
+
+  /** The pane and zone under the pointer while dragging, from the panes' boxes on screen. */
+  const hitAt = useCallback((x: number, y: number): Hit | null => {
+    const active = dragRef.current;
+    const strip = panesRef.current;
+    if (!active || !strip) return null;
+    const box = strip.getBoundingClientRect();
+    if (x < box.left || x >= box.right || y < box.top || y >= box.bottom) return null;
+    const { panes } = layoutRef.current;
+    if (panes.length === 0) {
+      const rect = { index: 0, left: box.left, top: box.top, width: box.width, height: box.height };
+      return { index: 0, zone: 'replace', rect };
+    }
+    const rects: DropRect[] = [];
+    strip.querySelectorAll<HTMLElement>('.pane[data-pane]').forEach((el) => {
+      const r = el.getBoundingClientRect();
+      rects.push({ index: Number(el.dataset.pane), left: r.left, top: r.top, width: r.width, height: r.height });
+    });
+    const self = panes.findIndex((p) => paneKey(p) === paneKey(active.ref));
+    const hit = dropTargetAt(rects, x, y, {
+      self,
+      // Moving an open pane does not count against the limit.
+      canSplit: panes.length < MAX_PANES || self >= 0,
+      // A terminal tab is never closed by a drop; it can only trade places.
+      canReplace: (i) => self >= 0 || !isTerminal(panes[i]),
+    });
+    const rect = hit && rects.find((r) => r.index === hit.index);
+    return hit && rect ? { ...hit, rect } : null;
+  }, []);
+
+  /** Draw (or hide) the drop preview: the area the dragged item would take, and what happens. */
+  const paintHit = useCallback((hit: Hit | null) => {
+    const el = previewRef.current;
+    if (!el) return;
+    if (!hit) {
+      el.style.opacity = '0';
+      return;
+    }
+    const shown = el.style.opacity === '1';
+    const box = previewBox(hit.rect, hit.zone);
+    // Appearing: no slide in from the last spot, only fade in.
+    el.style.transition = shown ? '' : 'opacity var(--motion-fast) ease';
+    el.style.transform = `translate(${box.left}px, ${box.top}px)`;
+    el.style.width = `${box.width}px`;
+    el.style.height = `${box.height}px`;
+    el.style.opacity = '1';
+    const t = tRef.current;
+    const moving = dragRef.current ? layoutRef.current.panes.some((p) => paneKey(p) === paneKey(dragRef.current!.ref)) : false;
+    const label = layoutRef.current.panes.length === 0 ? t('pane.dropOpen')
+      : hit.zone === 'replace' ? t(moving ? 'pane.dropSwap' : 'pane.dropReplace')
+      : t(moving ? 'pane.dropMove' : 'pane.dropSplit');
+    if (previewLabel.current && previewLabel.current.textContent !== label) previewLabel.current.textContent = label;
+  }, []);
+
+  const frame = useRef(0);
   const endDrag = useCallback(() => {
+    cancelAnimationFrame(frame.current);
+    frame.current = 0;
     pendingDrag.current = null;
     dragRef.current = null;
     hoverRef.current = null;
     setDrag(null);
-    setHover(null);
   }, []);
 
   useEffect(() => {
+    let point = { x: 0, y: 0 };
     const onMove = (e: MouseEvent) => {
       const pending = pendingDrag.current;
       if (pending && !dragRef.current && Math.hypot(e.clientX - pending.x, e.clientY - pending.y) > 5) {
-        const s = pending.session;
-        dragRef.current = { ref: { provider: s.provider, id: s.id }, title: `${folderOf(s)} · ${s.title}` };
+        dragRef.current = { ref: pending.ref, title: pending.title };
         setDrag(dragRef.current);
       }
-      if (dragRef.current && ghostRef.current) {
-        ghostRef.current.style.transform = `translate(${e.clientX + 12}px, ${e.clientY + 12}px)`;
-      }
+      if (!dragRef.current) return;
+      if (ghostRef.current) ghostRef.current.style.transform = `translate(${e.clientX + 12}px, ${e.clientY + 12}px)`;
+      // Hit-test once per frame, however many moves arrive.
+      point = { x: e.clientX, y: e.clientY };
+      if (!frame.current) frame.current = requestAnimationFrame(() => {
+        frame.current = 0;
+        const hit = hitAt(point.x, point.y);
+        hoverRef.current = hit;
+        paintHit(hit);
+      });
     };
     const onUp = (e: MouseEvent) => {
       const active = dragRef.current;
-      const target = hoverRef.current;
+      const target = active ? hitAt(e.clientX, e.clientY) : null;
       const outside = e.clientX < 0 || e.clientY < 0 || e.clientX > window.innerWidth || e.clientY > window.innerHeight;
       if (active && outside && !target) {
         // Dropped outside the window: open the session in a window of its own there.
-        openInWindow(active.ref, e.screenX, e.screenY);
+        if (!isTerminal(active.ref)) openInWindow(active.ref, e.screenX, e.screenY);
         endDrag();
         return;
       }
       if (active) {
-        // The click that follows this mouseup must not also open the session.
+        // The click that follows this mouseup must not also open the session (or a header menu).
         suppressClick.current = true;
+        const swallow = (ev: MouseEvent) => { ev.stopPropagation(); ev.preventDefault(); };
+        window.addEventListener('click', swallow, { capture: true, once: true });
         setTimeout(() => {
           suppressClick.current = false;
+          window.removeEventListener('click', swallow, { capture: true });
         }, 0);
-        if (target?.zone === 'replace') dispatch({ type: 'replace', index: target.index, ref: active.ref });
-        else if (target) dispatch({ type: 'split', index: target.index, ref: active.ref, side: target.zone });
+        const from = layoutRef.current.panes.findIndex((p) => paneKey(p) === paneKey(active.ref));
+        if (target?.zone === 'replace') {
+          if (from >= 0) rearrange({ type: 'swap', from, to: target.index });
+          else dispatch({ type: 'replace', index: target.index, ref: active.ref });
+        } else if (target) {
+          if (from >= 0) rearrange({ type: 'split', index: target.index, ref: active.ref, side: target.zone });
+          else dispatch({ type: 'split', index: target.index, ref: active.ref, side: target.zone });
+        }
       }
       endDrag();
     };
@@ -478,7 +598,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     };
     const droppedOutside = () => {
       const active = dragRef.current;
-      if (active && leftAt) openInWindow(active.ref, leftAt.x, leftAt.y);
+      if (active && leftAt && !isTerminal(active.ref)) openInWindow(active.ref, leftAt.x, leftAt.y);
       leftAt = null;
       endDrag();
     };
@@ -499,7 +619,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       document.documentElement.removeEventListener('mouseleave', onLeave);
       document.documentElement.removeEventListener('mouseenter', onEnter);
     };
-  }, [endDrag, openInWindow]);
+  }, [endDrag, openInWindow, hitAt, paintHit, rearrange]);
 
   const showPalette = useCallback(() => {
     window.dispatchEvent(new Event(DISMISS_MENUS));
@@ -580,7 +700,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   const switchPane = useCallback((index: number, next: PaneRef) => { expectArrival(next); dispatch({ type: 'replace', index, ref: next }); }, [expectArrival]);
   const toggleSidebar = useCallback(() => dispatch({ type: 'sidebar' }), []);
   const showNewSession = useCallback(() => setNewSession({ provider: 'claude', tab: false }), []);
-  const tabMove = useCallback((from: number, to: number) => dispatch({ type: 'move', from, to }), []);
+  const tabMove = useCallback((from: number, to: number) => rearrange({ type: 'move', from, to }), [rearrange]);
   const tabFocus = (index: number) => { setLibraryView(null); focusPane(index); };
   const showLibrary = useCallback((v: LibraryView) => {
     setLibraryView(v);
@@ -592,24 +712,16 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   }, []);
 
   const count = layout.panes.length;
-  // Widths while a splitter is being dragged; committed to the layout on release.
-  const [liveSizes, setLiveSizes] = useState<number[] | null>(null);
+  // A splitter drag moves the panes' flex directly and commits on release (see Splitter).
   const columns = columnsOf(layout);
-  const sizes = liveSizes && liveSizes.length === columns.length ? liveSizes : drawnSizes(layout.sizes, columns.length);
-  // Heights while a splitter inside a column is dragged.
-  const [liveRows, setLiveRows] = useState<{ col: number; sizes: number[] } | null>(null);
-  const heightsOf = (c: number) =>
-    liveRows && liveRows.col === c && liveRows.sizes.length === columns[c].panes.length
-      ? liveRows.sizes
-      : drawnSizes(columns[c].heights ?? undefined, columns[c].panes.length);
-  const dragOpenAlready = drag ? paneNumbers.has(paneKey(drag.ref)) : false;
+  const sizes = drawnSizes(layout.sizes, columns.length);
+  const heightsOf = (c: number) => drawnSizes(columns[c].heights ?? undefined, columns[c].panes.length);
 
   const renderPane = (ref: LayoutPane, index: number, style?: CSSProperties) => {
     if (isTerminal(ref)) return (
       <TerminalPane key={paneKey(ref)} term={ref} index={index} count={count}
         focused={index === focus} onFocus={focusPane} onClose={closePane} onState={reportTerminal} style={style}
-        drag={drag ? { canSplit: count < MAX_PANES || dragOpenAlready, canReplace: dragOpenAlready, hover: hover?.index === index ? hover.zone : null,
-          onHover: (zone) => setHoverZone(zone ? { index, zone } : null) } : null} />
+        moves={paneMoves} />
     );
     const session = byKey.get(paneKey(ref));
     return (
@@ -624,15 +736,9 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         showClose
         refreshBoard={refreshBoard}
         boardReady={Boolean(board.data) && !(arriving.has(paneKey(ref)) && !session)}
-        drag={
-          drag
-            ? {
-                canSplit: count < MAX_PANES || dragOpenAlready,
-                hover: hover?.index === index ? hover.zone : null,
-                onHover: (zone) => setHoverZone(zone ? { index, zone } : null),
-              }
-            : null
-        }
+        moves={paneMoves}
+        canMoveLeft={besideIndex(layout, index, -1) >= 0}
+        canMoveRight={besideIndex(layout, index, 1) >= 0}
         onFocus={focusPane}
         onClose={closePane}
         onSwitch={switchPane}
@@ -669,13 +775,6 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   } else if (count === 0) {
     main = (
       <div className="center-state pane-placeholder">
-        {drag && (
-          <DropTarget
-            canSplit={false}
-            hover={hover ? hover.zone : null}
-            onHover={(zone) => setHoverZone(zone ? { index: 0, zone } : null)}
-          />
-        )}
         <StateCard title={t('state.pickTitle')} body={t(phoneMode() ? 'state.pickPhone' : 'state.pickBody')} />
       </div>
     );
@@ -701,7 +800,6 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
                 index={r - 1}
                 sizes={heights}
                 label={t('pane.resize', { a: index, b: index + 1 })}
-                onLive={(next) => setLiveRows(next ? { col: c, sizes: next } : null)}
                 onCommit={(next) => dispatch({ type: 'resizeRows', col: c, sizes: next })}
               />,
               pane,
@@ -727,7 +825,6 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
               index={c - 1}
               sizes={sizes}
               label={t('pane.resize', { a: c, b: c + 1 })}
-              onLive={setLiveSizes}
               onCommit={(next) => dispatch({ type: 'resize', sizes: next })}
             />,
             column,
@@ -842,6 +939,11 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       {drag && (
         <div ref={ghostRef} className="drag-ghost" aria-hidden="true">
           {drag.title}
+        </div>
+      )}
+      {drag && (
+        <div ref={previewRef} className="drop-preview" aria-hidden="true">
+          <span ref={previewLabel} className="drop-pill" />
         </div>
       )}
     </div>

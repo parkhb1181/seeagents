@@ -70,7 +70,7 @@ describe('workspace tab components', () => {
     const phone = renderToStaticMarkup(<AddMenu {...props} onDone={vi.fn()} />);
     expect(phone).not.toContain('>Terminal<');
     expect(phone).toContain('Open existing session');
-    const pane = renderToStaticMarkup(<TerminalPane term={term} index={0} count={1} focused drag={null} onFocus={vi.fn()} onClose={vi.fn()} />);
+    const pane = renderToStaticMarkup(<TerminalPane term={term} index={0} count={1} focused onFocus={vi.fn()} onClose={vi.fn()} />);
     expect(pane).toContain('Terminals are unavailable remotely.');
     remote.phone = false;
   });

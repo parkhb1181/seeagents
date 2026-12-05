@@ -100,7 +100,12 @@
   "pane": {
     "label": "Pane {n}",
     "dropOpen": "Open here",
-    "dropSplit": "Split view",
+    "dropSplit": "Split into a new pane",
+    "dropReplace": "Replace this pane",
+    "dropSwap": "Swap places",
+    "dropMove": "Move here",
+    "moveLeft": "Move left",
+    "moveRight": "Move right",
     "switch": "Switch session",
     "changes": "File changes only",
     "goWindow": "Go to original app window",

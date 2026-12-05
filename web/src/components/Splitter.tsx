@@ -5,14 +5,30 @@ import { MIN_SIZE, SIZE_TOTAL, equalSizes, scaleSizes } from '../lib/layout';
 const STEP = SIZE_TOTAL / 50;
 
 /**
+ * The boxes a splitter sizes: the columns of the row (`x`), or the panes of a column (`y`),
+ * whose slots are `display: contents` wrappers around the pane itself.
+ */
+export function sizedItems(row: Element, axis: 'x' | 'y'): HTMLElement[] | null {
+  const items: HTMLElement[] = [];
+  for (const child of Array.from(row.children)) {
+    if (child.classList.contains('splitter')) continue;
+    const el = axis === 'x' ? child : child.querySelector('.pane');
+    if (!(el instanceof HTMLElement)) return null;
+    if (axis === 'x' && !el.classList.contains('pane-col')) continue;
+    items.push(el);
+  }
+  return items;
+}
+
+/**
  * Draggable border between pane `index` and `index + 1`.
- * While dragging it only calls `onLive` (no settings write); the final widths go to `onCommit`.
+ * While dragging it sets the neighbours' flex directly, once per frame, so nothing
+ * re-renders (no transcript, no settings write); the final sizes go to `onCommit`.
  */
 export function Splitter({
   index,
   sizes,
   label,
-  onLive,
   onCommit,
   axis = 'x',
 }: {
@@ -22,12 +38,17 @@ export function Splitter({
   /** Current width weights of every pane. */
   sizes: number[];
   label: string;
-  onLive: (sizes: number[] | null) => void;
   onCommit: (sizes: number[] | null) => void;
 }) {
   const frame = useRef(0);
   useEffect(() => () => cancelAnimationFrame(frame.current), []);
-  const drag = useRef<{ x: number; width: number; start: number[]; last: number[] } | null>(null);
+  const drag = useRef<{ x: number; width: number; start: number[]; last: number[]; items: HTMLElement[] | null; el: HTMLElement } | null>(null);
+
+  const paint = (d: NonNullable<typeof drag.current>, next: number[]) => {
+    if (!d.items || d.items.length !== next.length) return;
+    d.items.forEach((el, i) => { el.style.flex = `${next[i]} 1 0`; });
+    d.el.setAttribute('aria-valuenow', String(Math.round((next[index] / SIZE_TOTAL) * 100)));
+  };
 
   /** Move the border by `delta` weight units, keeping both neighbours above the minimum. */
   const moved = (start: number[], delta: number) => {
@@ -52,6 +73,8 @@ export function Splitter({
       width: (axis === 'x' ? box.width : box.height) || 1,
       start: sizes,
       last: sizes,
+      items: sizedItems(row, axis),
+      el: e.currentTarget,
     };
   };
 
@@ -63,7 +86,7 @@ export function Splitter({
     d.last = next;
     if (!frame.current) frame.current = requestAnimationFrame(() => {
       frame.current = 0;
-      if (drag.current) onLive(drag.current.last);
+      if (drag.current) paint(drag.current, drag.current.last);
     });
   };
 
@@ -74,8 +97,12 @@ export function Splitter({
     cancelAnimationFrame(frame.current);
     frame.current = 0;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
-    onLive(null);
-    if (e.type === 'pointerup') onCommit(d.last);
+    if (e.type === 'pointerup') {
+      paint(d, d.last);
+      onCommit(d.last);
+    } else {
+      paint(d, d.start);
+    }
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {

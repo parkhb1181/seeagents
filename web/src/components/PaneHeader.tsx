@@ -1,6 +1,6 @@
 import { SessionLabel } from './SessionLabel';
 import { IconButton } from './common';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { AppWindow, ArrowLeft, ChevronDown, FileDiff, GitCompare, MoreHorizontal, Terminal as TerminalSquare, X } from 'lucide-react';
 import { phoneMode } from '../lib/phone';
 import { PortLinks } from './PortLinks';
@@ -69,12 +69,26 @@ interface PaneHeaderProps {
   onToggleTerminal: () => void;
   onClose?: () => void;
   onBack?: () => void;
-  /** Open one of this session's running agents (none: no per-session agents badge). */
+  /** Mouse down on the header (not on a control): may start dragging the pane. */
+  onDragHead?: (e: ReactMouseEvent) => void;
+  /** Trade places with the pane a column to the left (-1) or right (1). */
+  onMove?: (dir: -1 | 1) => void;
+  canMoveLeft?: boolean;
+  canMoveRight?: boolean;
+}
+
+/** Controls in the header keep their own clicks; the title button and the bare header drag. */
+export function startsHeaderDrag(target: EventTarget | null): boolean {
+  const el = target instanceof Element ? target : null;
+  if (!el) return false;
+  const control = el.closest('button, a, input, select, textarea, [role="menu"], [role="menuitem"]');
+  return !control || control.classList.contains('pane-title');
 }
 
 export function PaneHeader({
   paneRef, session, getSessions, onSwitch, title, n, hasTranscript, archive,
   changesOnly, review, terminal, onToggleChanges, onToggleReview, onToggleTerminal, onClose, onBack,
+  onDragHead, onMove, canMoveLeft = false, canMoveRight = false,
 }: PaneHeaderProps) {
   const { t } = useT();
   const { settings: { privacy } } = useSettings();
@@ -94,7 +108,11 @@ export function PaneHeader({
 
   return (
     <>
-      <header className="pane-head">
+      <header
+        className="pane-head"
+        data-draggable={onDragHead ? '' : undefined}
+        onMouseDown={onDragHead ? (e) => { if (e.button === 0 && startsHeaderDrag(e.target)) onDragHead(e); } : undefined}
+      >
         {onBack && <IconButton className="phone-back" label={t('phoneApp.sessions')} onClick={onBack}><ArrowLeft size={20} aria-hidden="true" /></IconButton>}
         <div className="pane-title-wrap">
           <button
@@ -185,12 +203,18 @@ export function PaneHeader({
                 label={t('pane.more')}
                 align="right"
                 onClose={() => setMore(false)}
-                items={paneCopyItems(session, t, (text, done) =>
-                  copyText(text).then(
-                    () => setNotice({ tone: 'ok', text: done }),
-                    () => setNotice({ tone: 'error', text: t('act.copyFailed') }),
+                items={[
+                  ...paneCopyItems(session, t, (text, done) =>
+                    copyText(text).then(
+                      () => setNotice({ tone: 'ok', text: done }),
+                      () => setNotice({ tone: 'error', text: t('act.copyFailed') }),
+                    ),
                   ),
-                )}
+                  ...(onMove ? [
+                    { key: 'move-left', label: t('pane.moveLeft'), separator: true, disabled: !canMoveLeft, onSelect: () => onMove(-1) },
+                    { key: 'move-right', label: t('pane.moveRight'), disabled: !canMoveRight, onSelect: () => onMove(1) },
+                  ] : []),
+                ]}
               />
             )}
           </div>

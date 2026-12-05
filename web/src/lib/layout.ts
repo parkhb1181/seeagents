@@ -19,6 +19,8 @@ export type LayoutAction =
   /** Drop on an edge of pane `index` (or Ctrl+\ with index = focus). Default side: right. */
   | { type: 'split'; index: number; ref: LayoutPane; side?: SplitSide }
   | { type: 'close'; index: number }
+  /** The pane showing `ref`, if any, closes (its session was moved to the trash). */
+  | { type: 'closeRef'; ref: LayoutPane }
   /** Tab dragged from `from` to `to`: the pane moves, the grid of slots stays. */
   | { type: 'move'; from: number; to: number }
   | { type: 'focus'; index: number }
@@ -313,6 +315,10 @@ export function layoutReducer(state: LayoutState, action: LayoutAction): LayoutS
       if (action.index < focus) focus -= 1;
       const next = fromGrid(state, grid, null);
       return { ...next, focus: clamp(focus, Math.max(0, next.panes.length - 1)) };
+    }
+    case 'closeRef': {
+      const index = indexOf(state.panes, action.ref);
+      return index < 0 ? state : layoutReducer(state, { type: 'close', index });
     }
     case 'move': {
       const n = state.panes.length;

@@ -86,6 +86,8 @@ function Onboarding() {
   );
 }
 
+let workspacePainted = false;
+
 export function Workspace({ openParam, solo = null }: { openParam: string | null; solo?: string | null }) {
   const { t } = useT();
   const { board, dashboard } = useData();
@@ -104,7 +106,9 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   const [initialApprovals, setInitialApprovals] = useState<Approval[] | null | undefined>(null);
   const [initialNotices, setInitialNotices] = useState<NoticesPage | null | undefined>(() => phoneMode() ? null : undefined);
   const [startupExpired, setStartupExpired] = useState(false);
-  const startupPainted = useRef(false);
+  // Only the first workspace of the page waits for data: coming back from Settings
+  // remounts it, and a skeleton there would flash the whole workspace.
+  const startupPainted = useRef(workspacePainted);
   useEffect(() => {
     let active = true;
     api.getApprovals().then(
@@ -572,6 +576,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
 
   const focusPane = useCallback((index: number) => dispatch({ type: 'focus', index }), []);
   const closePane = useCallback((index: number) => dispatch({ type: 'close', index }), []);
+  const closeTrashed = useCallback((ref: PaneRef) => dispatch({ type: 'closeRef', ref }), []);
   const switchPane = useCallback((index: number, next: PaneRef) => { expectArrival(next); dispatch({ type: 'replace', index, ref: next }); }, [expectArrival]);
   const toggleSidebar = useCallback(() => dispatch({ type: 'sidebar' }), []);
   const showNewSession = useCallback(() => setNewSession({ provider: 'claude', tab: false }), []);
@@ -736,6 +741,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       return <div className="center-state" aria-busy="true"><Skeleton lines={6} /></div>;
     }
     startupPainted.current = true;
+    workspacePainted = true;
   }
   return (
     <div className={`app${drag ? ' dragging' : ''}`}>
@@ -771,6 +777,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
             onPalette={showPalette}
             onAgent={openAgent}
             onLibrary={toggleLibrary}
+            onTrashed={closeTrashed}
           />
         )}
         <main id="main" className="panes-wrap" inert={!solo && narrow && layout.sidebarOpen}>

@@ -653,6 +653,11 @@ where
 
 async fn handle_mcp_request(req: Value, id: Value) -> Value {
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    if method == "initialize"
+        && let Some(client) = req.pointer("/params/clientInfo/name").and_then(Value::as_str)
+    {
+        crate::delegate::set_mcp_client(client);
+    }
     match method {
         "initialize" => json!({
             "jsonrpc": "2.0",

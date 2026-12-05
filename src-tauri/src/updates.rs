@@ -19,6 +19,8 @@ pub const PUBKEY_PLACEHOLDER: &str = "REPLACE_WITH_TAURI_UPDATER_PUBLIC_KEY";
 
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(30);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// A failed check (offline, GitHub unreachable) is tried again this much later.
+const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 const POLL: Duration = Duration::from_secs(60);
 
 /// A downloaded, signature-checked update waiting for a restart.
@@ -123,18 +125,26 @@ pub async fn run(app: AppHandle) {
         return;
     }
     tokio::time::sleep(FIRST_CHECK_AFTER).await;
-    let mut last_check: Option<Instant> = None;
+    let mut next_check: Option<Instant> = None;
     loop {
-        let due = last_check.is_none_or(|at| at.elapsed() >= CHECK_EVERY);
+        let due = next_check.is_none_or(|at| Instant::now() >= at);
         let auto = seeagents::settings::current().updates.auto;
         if due && auto && pending_version(&app).is_none() {
-            last_check = Some(Instant::now());
-            if let Err(error) = check_and_download(&app).await {
+            let started = Instant::now();
+            let result = check_and_download(&app).await;
+            if let Err(error) = &result {
                 tracing::warn!(%error, "update check failed");
             }
+            next_check = Some(started + check_delay(result.is_ok()));
         }
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// How long until the next check: the full interval after a good one, much sooner
+/// after a failure, which would otherwise hide a release for six hours.
+fn check_delay(ok: bool) -> Duration {
+    if ok { CHECK_EVERY } else { RETRY_AFTER }
 }
 
 /// Tray menu "Restart to update": install what was downloaded and start the new version.
@@ -188,6 +198,12 @@ pub fn install_pending(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_check_is_retried_sooner() {
+        assert_eq!(check_delay(true), CHECK_EVERY);
+        assert!(check_delay(false) < CHECK_EVERY);
+    }
 
     #[test]
     fn placeholder_or_missing_key_turns_updates_off() {

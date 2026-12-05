@@ -9,6 +9,8 @@ import { useT } from '../i18n';
 import type { PaneRef } from '../types';
 import type { TerminalState } from '../lib/terminals';
 
+/** The server's close code for a page that fell behind the output (`terminal::LAGGED_CLOSE`). */
+const LAGGED_CLOSE = 4000;
 /** Session ids are plain tokens; anything else is never typed into a shell. */
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -114,7 +116,13 @@ export function TerminalPanel({
             resize();
           };
           ws.onmessage = (m) => live && term.write(typeof m.data === 'string' ? m.data : new Uint8Array(m.data as ArrayBuffer));
-          ws.onclose = () => live && setState(cur => cur === 'error' ? cur : 'closed');
+          ws.onclose = (e) => {
+            if (!live) return;
+            // Fell behind a burst of output: the shell is still running, attach again
+            // and get its scrollback instead of showing "closed".
+            if (e.code === LAGGED_CLOSE) setAttempt((n) => n + 1);
+            else setState(cur => cur === 'error' ? cur : 'closed');
+          };
           ws.onerror = () => live && setState('error');
         },
         () => live && setState('error'),

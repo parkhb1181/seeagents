@@ -16,7 +16,16 @@ export function resumeCommand(provider: string, id: string, cwd?: string | null)
           ? `agy --conversation ${id}`
           : null;
   if (!cmd) return null;
-  return cwd ? `cd ${shellQuote(cwd)} && ${cmd}` : cmd;
+  if (!cwd) return cmd;
+  // A Windows folder is pasted into PowerShell (the default terminal), where 5.1 has
+  // no `&&` and only single quotes are literal.
+  if (/^([A-Za-z]:[\\/]|\\\\)/.test(cwd)) return `cd ${powershellQuote(cwd)}; ${cmd}`;
+  return `cd ${shellQuote(cwd)} && ${cmd}`;
+}
+
+/** Quote a path for PowerShell (single quotes, inner quotes doubled). */
+function powershellQuote(s: string): string {
+  return /^[\w:,.\\/-]+$/.test(s) ? s : `'${s.replace(/['‘’‚‛]/g, '$&$&')}'`;
 }
 
 /** The fence language of a Markdown code block (`language-ts` → `ts`). */

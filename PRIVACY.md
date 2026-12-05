@@ -13,7 +13,19 @@ SeeAgents is local-first. This page lists exactly what it reads, what it sends, 
 - Login tokens of the AI tools you choose to connect (`~/.claude/.credentials.json`, `~/.codex/auth.json`, the OS
   credential vault when enabled) — used only to call that provider's own usage endpoint.
 
-SeeAgents never writes to, moves or deletes any of these files.
+Reading never changes these files. SeeAgents writes outside its own folder only when you act or turn a
+setting on:
+
+- **Move to Trash** moves that session's original transcript (and a Claude session's subagent folder) to the
+  system trash; restoring brings it back.
+- Sessions you start, continue, rewind or fork from SeeAgents run the official `claude` / `codex` / `agy` CLI,
+  which writes its own transcript as usual. Rewind restores files from that session's checkpoint.
+- **Automatic cross-model delegation** (off by default) puts a skill file in `~/.claude/skills` and
+  `~/.codex/skills`, and removes it when turned off.
+- **Phone approvals** (off by default) adds a permission hook to `~/.claude/settings.json`, and removes it when
+  turned off.
+- **Install CLI** links the `seeagents` command into `~/.local/bin` (a copy on Windows) and copies the quota skill
+  into the agent folders that exist.
 
 ## What it sends
 
@@ -23,9 +35,19 @@ SeeAgents never writes to, moves or deletes any of these files.
 - Update checks (desktop app, when "Automatic updates" is on): a request for
   `github.com/parkhb1181/seeagents/releases/latest/download/latest.json`, and the installer download when you
   choose to update. Nothing about you or your sessions is attached.
-- No analytics or telemetry unless you turn on "Send anonymous usage statistics" (off by default).
+- No analytics or telemetry.
 
-Conversation content, prompts, file contents, tokens, emails and file paths are **never** sent anywhere.
+Conversation content, prompts and file contents leave this computer only through something you start or turn on:
+
+- **Delegation** (`seeagents delegate`, the delegation skill or MCP tool) hands the task text to the other
+  provider's official CLI, which sends it to that provider like any session you run yourself.
+- **Phone access**: a paired phone reads and sends session content. Over the relay it is end-to-end encrypted
+  between your computer and the phone; the relay sees only encrypted envelopes and timing. Direct Wi-Fi pairing
+  serves the pairing page over plain HTTP on your local network.
+- **External notifications** (ntfy or a webhook) send what you chose in Settings, such as session titles and
+  projects.
+
+Login tokens, emails and file paths are never sent anywhere except a token to its own provider.
 
 ## What it stores
 

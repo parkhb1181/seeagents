@@ -74,7 +74,8 @@ impl Default for Settings {
             clock: "24h".into(),
             providers: ProviderToggles::default(),
             credential_vault: true,
-            auto_delegate: true,
+            // Off until the user turns it on: it writes a skill into ~/.claude and ~/.codex.
+            auto_delegate: false,
             phone_approvals: false,
             phone_notify: PhoneNotify::default(),
             external_notify: ExternalNotify::default(),
@@ -322,8 +323,10 @@ impl Default for NotifySettings {
             limit_low: true,
             limit_low_levels: vec![20, 10],
             banked_expiry: true,
-            reset_countdown: true,
-            quota_evaporation: true,
+            // Off until asked for: four countdown steps and the evaporation
+            // reminders are the alerts people turn off first.
+            reset_countdown: false,
+            quota_evaporation: false,
             quiet_hours: QuietHours::default(),
         }
     }
@@ -1182,7 +1185,7 @@ mod tests {
                 "language": "system", "theme": "system", "launchAtLogin": false,
                 "defaultView": "split", "trayIcon": "faceAndPercent", "clock": "24h",
                 "providers": { "codex": true, "claude": true, "antigravity": true },
-                "credentialVault": true, "autoDelegate": true, "phoneApprovals": false,
+                "credentialVault": true, "autoDelegate": false, "phoneApprovals": false,
                 "phoneNotify": { "needs": true, "approvals": true, "failed": true, "done": false, "whenActive": false, "quietHours": true, "mutedProjects": [] },
                 "externalNotify": { "kind": "off", "url": "" },
                 "sessions": {
@@ -1195,7 +1198,7 @@ mod tests {
                 },
                 "layout": { "view": "split", "panes": [], "focus": 0, "sidebarOpen": true },
                 "notifications": {
-                    "needsInput": true, "failed": true, "done": false, "limitLow": true, "limitLowLevels": [20, 10], "bankedExpiry": true, "resetCountdown": true, "quotaEvaporation": true,
+                    "needsInput": true, "failed": true, "done": false, "limitLow": true, "limitLowLevels": [20, 10], "bankedExpiry": true, "resetCountdown": false, "quotaEvaporation": false,
                     "quietHours": { "enabled": false, "start": "22:00", "end": "08:00" }
                 },
                 "refresh": { "quota": "adaptive" },

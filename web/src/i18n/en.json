@@ -510,7 +510,7 @@
     "diagnosticsDesc": "App version, display settings, and whether the last settings save failed.",
     "export": "Export",
     "delegate": "Automatic cross-model delegation",
-    "delegateDesc": "Claude Code and Codex hand reviews and independent tasks to each other on their own (only a short answer comes back; the one with more quota left is picked)",
+    "delegateDesc": "Claude Code and Codex hand reviews and independent tasks to each other on their own (only a short answer comes back; the one with more quota left is picked). Turning it on writes a skill file into ~/.claude and ~/.codex; turning it off removes it.",
     "nReset": "Limit reset countdown",
     "nResetDesc": "When a 5-hour or weekly quota has 5% or less left, notify within 15, 5 and 1 minute of reset, and just after it resets.",
     "nEvaporate": "Unused quota reset reminder",

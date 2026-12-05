@@ -104,7 +104,7 @@
 .quota-account-head .acct-plan { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .quota-account-head > .small { overflow-wrap: anywhere; }
 .quota-sync-warning { color: var(--failed); }
-/* Compact: the ring for the tightest limit beside one bar per limit (label and reset over
+/* Compact: the ring for the plan-wide limit beside one bar per limit (label and reset over
    the bar, % left after it). Narrow cards stack the ring above the bars. */
 .quota-details-compact { container: quota-card / inline-size; gap: var(--space-5); }
 .quota-overview {

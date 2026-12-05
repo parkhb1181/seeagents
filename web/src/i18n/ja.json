@@ -532,8 +532,8 @@
     "weekShort": "週",
     "weeklyOnly": "5時間枠のないプラン · 週の残り",
     "leftWord": "残り",
-    "tightest": "最も残りが少ない上限",
-    "ringAria": "{name}: 最も残りが少ない上限 {label}、残り {pct}%",
+    "tightest": "全体の上限（全モデル）",
+    "ringAria": "{name}: 全体の上限 {label}、残り {pct}%",
     "extraUsage": "追加使用量",
     "byWindow": "上限ごとの残り"
   },

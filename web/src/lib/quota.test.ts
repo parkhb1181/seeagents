@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isCreditWindow, percentLeft, tightestWindow, windowLabel } from './quota';
+import { isCreditWindow, percentLeft, headlineWindow, windowLabel } from './quota';
 import type { QuotaWindow } from '../types';
 
 const win = (id: string, label: string, remaining: number | null, resets_at: string | null = null): QuotaWindow => ({
@@ -20,28 +20,36 @@ describe('percentLeft', () => {
   });
 });
 
-describe('tightestWindow', () => {
-  it('picks the limit with the least left, scoped model limits included', () => {
+describe('headlineWindow', () => {
+  it('picks the plan-wide limit with the least left, ignoring tighter model limits', () => {
     const five = win('five_hour', 'Session (5h)', 58);
     const week = win('seven_day', 'Weekly (7d)', 42);
     const fable = win('claude-limit-0', 'Fable Weekly', 33);
-    expect(tightestWindow([five, week, fable])).toBe(fable);
+    expect(headlineWindow([five, week, fable])).toBe(week);
+    expect(headlineWindow([win('five_hour', 'Session (5h)', 10), week, fable])?.id).toBe('five_hour');
+  });
+
+  it('falls back to model limits when no plan-wide limit has a reading', () => {
+    const gemini = win('agy-0-0-gemini-5h', 'Gemini Session (5h)', 70);
+    const other = win('agy-0-1-3p-weekly', 'Claude/GPT Weekly (7d)', 25);
+    expect(headlineWindow([gemini, other])).toBe(other);
+    expect(headlineWindow([win('seven_day', 'Weekly (7d)', null), gemini])).toBe(gemini);
   });
 
   it('skips credit balances and windows without a reading', () => {
     const week = win('codex-primary', 'Weekly', 54);
     const credits = win('claude-extra-usage', 'Extra Usage ($3.00 left)', 2);
     const unknown = win('codex-add-0-p', 'Codex Spark Session', null);
-    expect(tightestWindow([credits, unknown, week])).toBe(week);
-    expect(tightestWindow([credits, unknown])).toBeNull();
-    expect(tightestWindow([])).toBeNull();
+    expect(headlineWindow([credits, unknown, week])).toBe(week);
+    expect(headlineWindow([credits, unknown])).toBeNull();
+    expect(headlineWindow([])).toBeNull();
   });
 
   it('breaks ties toward the limit that resets later', () => {
     const soon = win('a', 'Session (5h)', 20, '2026-12-06T15:00:00Z');
     const later = win('b', 'Weekly', 20, '2026-12-09T06:00:00Z');
-    expect(tightestWindow([soon, later])).toBe(later);
-    expect(tightestWindow([later, soon])).toBe(later);
+    expect(headlineWindow([soon, later])).toBe(later);
+    expect(headlineWindow([later, soon])).toBe(later);
   });
 });
 

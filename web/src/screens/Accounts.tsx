@@ -18,7 +18,7 @@ const TIMELINE_KEYS: Record<string, TKey> = {
   promo_expiry: 'acct.tlPromo',
 };
 
-/** One account as a card: who it is and its actions, then the tightest limit as a ring and
+/** One account as a card: who it is and its actions, then the plan-wide limit as a ring and
  *  every limit as a bar (QuotaDetails), then the extras (banked resets, ranking). */
 function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: BurnRecommendation; onEdit: () => void }) {
   const { t, lang } = useT();

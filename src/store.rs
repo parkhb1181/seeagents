@@ -16,6 +16,12 @@ fn preserve_discovered_fields(account: &mut AccountRecord, previous: &AccountRec
     account.enabled = previous.enabled;
     account.billing = previous.billing.clone();
     account.manual_banked_resets = previous.manual_banked_resets.clone();
+    // Tags and a plan the user set (PATCH) outlive the defaults a rediscovery brings;
+    // a plan the provider reports still wins.
+    account.task_tags = previous.task_tags.clone();
+    if account.plan.is_none() {
+        account.plan = previous.plan.clone();
+    }
     if !previous.label.is_empty() && !crate::providers::is_placeholder_label(&previous.label) {
         account.label = previous.label.clone();
     }
@@ -142,9 +148,49 @@ fn read_store(path: &Path) -> io::Result<PersistedStore> {
         Ok(data) => Ok(data),
         Err(_) => {
             back_up_corrupt(path, &raw)?;
-            Ok(PersistedStore::default())
+            Ok(salvage_store(&raw))
         }
     }
+}
+
+/// Keep every part of a damaged store that still parses: one malformed account (or
+/// field) must not reset the others to defaults on the next save.
+fn salvage_store(raw: &[u8]) -> PersistedStore {
+    let mut store = PersistedStore::default();
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(raw) else {
+        return store;
+    };
+    for (key, value) in map {
+        if key == "accounts" {
+            let serde_json::Value::Array(items) = value else {
+                continue;
+            };
+            let total = items.len();
+            store.accounts = items
+                .into_iter()
+                .filter_map(|item| serde_json::from_value(item).ok())
+                .collect();
+            if store.accounts.len() < total {
+                tracing::warn!(
+                    skipped = total - store.accounts.len(),
+                    "unreadable stored accounts skipped"
+                );
+            }
+            continue;
+        }
+        let Ok(part) = serde_json::from_value::<PersistedStore>(serde_json::json!({ &key: value }))
+        else {
+            continue;
+        };
+        match key.as_str() {
+            "account_profiles" => store.account_profiles = part.account_profiles,
+            "promo_events" => store.promo_events = part.promo_events,
+            "notifications" => store.notifications = part.notifications,
+            "settings" => store.settings = part.settings,
+            _ => {}
+        }
+    }
+    store
 }
 
 pub(crate) fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -285,8 +331,18 @@ impl Store {
     /// the request awaiting this blocking job disconnects.
     async fn commit(
         &self,
+        guard: OwnedRwLockWriteGuard<PersistedStore>,
+        next: PersistedStore,
+    ) -> Result<(), String> {
+        self.commit_then(guard, next, || {}).await
+    }
+
+    /// `commit`, running `after` once the save landed and before the lock is released.
+    async fn commit_then(
+        &self,
         mut guard: OwnedRwLockWriteGuard<PersistedStore>,
         next: PersistedStore,
+        after: impl FnOnce() + Send + 'static,
     ) -> Result<(), String> {
         if let Some(error) = &self.load_error {
             return Err(error.clone());
@@ -298,6 +354,7 @@ impl Store {
             let json = serde_json::to_string_pretty(&next).map_err(|e| e.to_string())?;
             write_store(&path, &json)?;
             *guard = next;
+            after();
             Ok(())
         })
         .await
@@ -337,13 +394,19 @@ impl Store {
             if discovery {
                 preserve_discovered_fields(&mut account, existing);
             }
-            // Discovery syncs a fresh record, so its parser has no cached quota to retain.
-            if account.provider == crate::models::ProviderKind::Codex
-                && account.source == crate::models::AccountSource::LocalAuto
-                && account.last_error.is_some()
-            {
+            // Discovery syncs a fresh record, so its parser has no cached quota to retain:
+            // a failed sync keeps the last known limits instead of wiping them.
+            if account.last_error.is_some() {
                 account.windows.clone_from(&existing.windows);
                 account.extra_credits_balance = existing.extra_credits_balance;
+                if account.api_banked_resets.is_empty() {
+                    account
+                        .api_banked_resets
+                        .clone_from(&existing.api_banked_resets);
+                }
+                if account.profile_stats.is_none() {
+                    account.profile_stats.clone_from(&existing.profile_stats);
+                }
             }
             *existing = account.clone();
         } else if discovery && crate::models::is_duplicate_login(&account, &staged.accounts) {
@@ -446,19 +509,33 @@ impl Store {
     }
 
     /// Deep-merge `patch` into the saved settings, validate, save. All or nothing.
+    #[cfg(test)]
     pub async fn update_settings(
         &self,
         patch: &serde_json::Value,
     ) -> Result<Settings, SettingsUpdateError> {
+        self.update_settings_then(patch, |_| {})
+            .await
+            .map(|(_, next)| next)
+    }
+
+    /// `update_settings`, returning the settings it replaced and handing the saved ones
+    /// to `apply` under the store lock, so concurrent patches apply in save order.
+    pub async fn update_settings_then(
+        &self,
+        patch: &serde_json::Value,
+        apply: impl FnOnce(Settings) + Send + 'static,
+    ) -> Result<(Settings, Settings), SettingsUpdateError> {
         let guard = self.data.clone().write_owned().await;
         let mut staged = guard.clone();
         let current = settings::from_stored(&guard.settings);
         let next = settings::apply_patch(&current, patch).map_err(SettingsUpdateError::Invalid)?;
         staged.settings = next.to_value();
-        self.commit(guard, staged)
+        let applied = next.clone();
+        self.commit_then(guard, staged, move || apply(applied))
             .await
             .map_err(SettingsUpdateError::Storage)?;
-        Ok(next)
+        Ok((current, next))
     }
 }
 
@@ -525,6 +602,83 @@ mod tests {
         );
         assert_eq!(store.snapshot().await.accounts.len(), 3);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_rediscovery_keeps_limits_and_user_edits() {
+        let dir = temp_dir("rediscovery-keeps");
+        let store = Store::load_from(&dir);
+        let saved: AccountRecord = serde_json::from_value(json!({
+            "id": "claude-local-account-a", "provider": "claude", "source": "local_auto",
+            "label": "A", "enabled": true, "plan": "Max", "task_tags": ["mine"],
+            "windows": [{"id": "w", "label": "Weekly", "remaining_percent": 40.0}],
+            "api_banked_resets": [{"id": "b", "label": "Banked", "source": "claude_api"}]
+        }))
+        .unwrap();
+        store.upsert_account(saved).await.unwrap();
+        let fresh: AccountRecord = serde_json::from_value(json!({
+            "id": "claude-local-account-a", "provider": "claude", "source": "local_auto",
+            "label": "A", "enabled": true, "task_tags": ["default"],
+            "last_error": "HTTP 500"
+        }))
+        .unwrap();
+        assert_eq!(
+            store.merge_discovered_account(fresh).await.unwrap(),
+            Some(false)
+        );
+        let current = store.snapshot().await.accounts.remove(0);
+        assert_eq!(current.windows.len(), 1);
+        assert_eq!(current.api_banked_resets.len(), 1);
+        assert_eq!(current.task_tags, ["mine"]);
+        assert_eq!(current.plan.as_deref(), Some("Max"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_unreadable_account_does_not_reset_the_store() {
+        let dir = temp_dir("salvage");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("store.json"),
+            json!({
+                "accounts": [
+                    {"id": "good", "provider": "codex", "source": "manual", "label": "G", "enabled": true},
+                    {"id": "bad", "provider": "nope"}
+                ],
+                "account_profiles": {"good": "p"},
+                "notifications": "junk",
+                "settings": {"theme": "dark"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = Store::load_from(&dir);
+        let data = store.data.try_read().unwrap().clone();
+        assert_eq!(data.accounts.len(), 1);
+        assert_eq!(data.accounts[0].id, "good");
+        assert_eq!(
+            data.account_profiles.get("good").map(String::as_str),
+            Some("p")
+        );
+        assert_eq!(data.settings, json!({"theme": "dark"}));
+        assert!(store.load_error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn settings_update_hands_over_old_and_new_under_the_lock() {
+        let dir = temp_dir("settings-then");
+        let store = Store::load_from(&dir);
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let (old, new) = store
+            .update_settings_then(&json!({"theme": "dark"}), move |s| {
+                seen_tx.send(s.theme).unwrap();
+            })
+            .await
+            .unwrap();
+        assert_eq!((old.theme.as_str(), new.theme.as_str()), ("system", "dark"));
+        assert_eq!(seen_rx.try_recv().unwrap(), "dark");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

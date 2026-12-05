@@ -441,8 +441,9 @@ export const Sidebar = memo(function Sidebar({
       {folderError && <Dialog title={t('sidebar.openFolder')} onClose={() => setFolderError(null)}><InlineError>{folderError}</InlineError></Dialog>}
       {worktreeCwd && <WorktreesDialog cwd={worktreeCwd} sessions={sessions} onOpen={onOpen} onClose={() => setWorktreeCwd(null)} />}
       {trashing && (
-        <ConfirmDialog title={t('sidebar.trashTitle')} onClose={() => openTrash(null)} disabled={trashBusy}
-          confirmLabel={t('sidebar.trashConfirm')} onConfirm={confirmTrash}>
+        <ConfirmDialog title={t('sidebar.trashTitle')} onClose={() => openTrash(null)}
+          confirmLabel={t('sidebar.trashConfirm')} onConfirm={confirmTrash}
+          busy={trashBusy} busyLabel={t('sidebar.trashMoving')}>
           <p>{t(trashing.provider === 'claude' ? 'sidebar.trashClaudeBody' : 'sidebar.trashBody', { title: meta[sessionKey(trashing)]?.title?.trim() || trashing.title || t('sidebar.untitled') })}</p>
           {trashError && (
             <InlineError>

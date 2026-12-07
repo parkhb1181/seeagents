@@ -9,7 +9,7 @@
     "build:web": "npm --prefix web run build",
     "dev": "tauri dev",
     "build": "tauri build",
-    "icons": "tauri icon web/public/brand/seeagents-mark.svg --output src-tauri/icons"
+    "icons": "node scripts/generate-icons.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.9.0"

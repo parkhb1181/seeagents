@@ -1,8 +1,10 @@
+import { UserMessageContent } from './MessageImages';
 import { MaskedContent } from './MaskedContent';
 import { IconButton, InlineError } from './common';
 import { RewindAction } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
 import { createContext, memo, useContext, useMemo, useState, type ReactNode } from 'react';
+import type { RecapTarget } from '../lib/returnSummary';
 import { AuthHelpContext, AuthNotice } from './AuthNotice';
 import { isAuthFailure } from '../lib/authFailure';
 import { Bookmark, Check, GitFork, ChevronDown, ChevronRight, ExternalLink, Globe, LoaderCircle, Monitor, Pencil, RotateCcw, TriangleAlert } from 'lucide-react';
@@ -21,14 +23,28 @@ import type { ProviderKind } from '../types';
 /** Whose transcript this is, so tool groups can be worded the way that app words them. */
 export const TranscriptProviderContext = createContext<ProviderKind | undefined>(undefined);
 
+export const RecapTargetContext = createContext<RecapTarget | null>(null);
+
+/** Open for each requested destination, preserving a subsequent manual collapse. */
+function useReveal(wanted: RecapTarget | null) {
+  const [handled, setHandled] = useState(wanted);
+  const [open, setOpen] = useState(Boolean(wanted));
+  if (handled !== wanted) {
+    setHandled(wanted);
+    if (wanted) setOpen(true);
+  }
+  return [open, setOpen] as const;
+}
+
 /** One command in an expanded group: status shape, first line, and the full command and output on demand. */
 function CommandRow({ item }: { item: CommandItem }) {
   const { t } = useT();
-  const [open, setOpen] = useState(false);
+  const target = useContext(RecapTargetContext);
+  const [open, setOpen] = useReveal(target?.item === item.key ? target : null);
   const shape = item.result === null ? '…' : item.failed ? '▲' : '✓';
   const state = item.result === null ? t('tx.cmdRunning') : item.failed ? t('status.failed') : t('tx.cmdOk');
   return (
-    <li className={item.failed ? 'ev-failed' : undefined}>
+    <li data-recap-item={item.key} className={item.failed ? 'ev-failed' : undefined}>
       <div className="tx-cmd-line">
         <button type="button" className="tx-cmd-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
           {open ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
@@ -36,25 +52,13 @@ function CommandRow({ item }: { item: CommandItem }) {
             {shape}
           </span>
           <span className="sr-only">{state}: </span>
-          <span className="cmd">
-            $ <RichText text={firstLine(item.cmd, 400)} />
-          </span>
-          {item.result !== null && !open && (
-            <span className="res">
-              {' '}
-              → <RichText text={firstLine(item.result, 200) || t('tx.noOutput')} />
-            </span>
-          )}
+          <span className="cmd">{firstLine(item.cmd, 80)}</span>
         </button>
         <CopyButton text={item.cmd} label={t('act.copyCommand')} />
       </div>
       {open && (
         <div className="tx-cmd-detail">
-          {item.cmd.includes('\n') && (
-            <pre className="tx-cmd-out">
-              <RichText text={item.cmd} />
-            </pre>
-          )}
+          <pre className="tx-cmd-out"><RichText text={item.cmd} /></pre>
           {item.result !== null ? (
             <>
               <pre className="tx-cmd-out">
@@ -75,9 +79,10 @@ function CommandRow({ item }: { item: CommandItem }) {
   );
 }
 
-const CommandGroup = memo(function CommandGroup({ block }: { block: Extract<Block, { kind: 'commands' }> }) {
+const CommandGroup = memo(function CommandGroup({ block, expanded = false }: { block: Extract<Block, { kind: 'commands' }>; expanded?: boolean }) {
   const { t } = useT();
-  const [open, setOpen] = useState(false);
+  const target = useContext(RecapTargetContext);
+  const [open, setOpen] = useReveal(target?.block === block.key ? target : null);
   const failed = block.items.some((i) => i.failed);
   const style = summaryStyle(useContext(TranscriptProviderContext));
   const counts = commandCounts(block.items);
@@ -89,11 +94,11 @@ const CommandGroup = memo(function CommandGroup({ block }: { block: Extract<Bloc
       : t('tx.ranCommands', { n: block.items.length });
   return (
     <div className="tx-cmds" data-block-key={block.key}>
-      <button type="button" className="tx-cmds-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+      {!expanded && <button type="button" className="tx-cmds-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         {label}
         {failed && <span className="st-failed"> ▲ {t('status.failed')}</span>} <span aria-hidden="true">{open ? '⌄' : '›'}</span>
-      </button>
-      {open && (
+      </button>}
+      {(expanded || open) && (
         <MaskedContent><ul className="tx-cmd-list">
           {block.items.map((item) => (
             <CommandRow key={item.key} item={item} />
@@ -114,9 +119,10 @@ function WebStatus({ status }: { status: WebItem['status'] }) {
   </span>;
 }
 
-const WebGroup = memo(function WebGroup({ block, active }: { block: Extract<Block, { kind: 'web' }>; active: boolean }) {
+const WebGroup = memo(function WebGroup({ block, active, expanded = false }: { block: Extract<Block, { kind: 'web' }>; active: boolean; expanded?: boolean }) {
   const { t } = useT();
-  const [open, setOpen] = useState(false);
+  const target = useContext(RecapTargetContext);
+  const [open, setOpen] = useReveal(target?.block === block.key ? target : null);
   const searches = block.items.filter(item => item.kind === 'search').length;
   const pages = block.items.length - searches;
   const label = [
@@ -127,14 +133,14 @@ const WebGroup = memo(function WebGroup({ block, active }: { block: Extract<Bloc
   const status = block.items.some(item => statusOf(item) === 'running') ? 'running' :
     block.items.some(item => item.status === 'failed') ? 'failed' : 'done';
   return <div className="tx-cmds tx-web" data-block-key={block.key}>
-    <button type="button" className="tx-cmds-toggle tx-web-toggle" aria-expanded={open} onClick={() => setOpen(v => !v)}>
+    {!expanded && <button type="button" className="tx-cmds-toggle tx-web-toggle" aria-expanded={open} onClick={() => setOpen(v => !v)}>
       {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
       <Globe size={14} aria-hidden="true" />
       <span className="tx-web-label">{label}</span>
       <WebStatus status={status} />
-    </button>
-    {open && <MaskedContent><ul className="tx-cmd-list tx-web-list">
-      {block.items.map(item => <li key={item.key}>
+    </button>}
+    {(expanded || open) && <MaskedContent><ul className="tx-cmd-list tx-web-list">
+      {block.items.map(item => <li key={item.key} data-recap-item={item.key}>
         <WebStatus status={statusOf(item)} />
         <div className="tx-web-detail">
           <span className="muted">{t(item.kind === 'search' ? 'tx.webSearch' : 'tx.webPage')}</span>
@@ -144,6 +150,54 @@ const WebGroup = memo(function WebGroup({ block, active }: { block: Extract<Bloc
     </ul></MaskedContent>}
   </div>;
 });
+
+/** Keep message and error boundaries visible while folding consecutive activity rows. */
+export function transcriptRows(blocks: Block[]): (Block | Block[])[] {
+  const rows: (Block | Block[])[] = [];
+  let activity: Block[] = [];
+  const flush = () => {
+    if (activity.length) rows.push(activity.length === 1 ? activity[0] : activity);
+    activity = [];
+  };
+  for (const block of blocks) {
+    if (block.kind === 'user' || block.kind === 'say' || block.kind === 'error' || block.kind === 'interrupted') {
+      flush();
+      rows.push(block);
+    } else activity.push(block);
+  }
+  flush();
+  return rows;
+}
+
+export function ActivityGroup({ blocks, active }: { blocks: Block[]; active: boolean }) {
+  const { t } = useT();
+  const target = useContext(RecapTargetContext);
+  const [open, setOpen] = useReveal(target && blocks.some(b => b.key === target.block) ? target : null);
+  const count = blocks.reduce((n, b) => n + ('items' in b ? b.items.length : b.kind === 'delegated' ? b.count : 1), 0);
+  const details = useMemo(() => {
+    const rows: { block: Block; count: number }[] = [];
+    for (const block of blocks) {
+      const previous = rows.at(-1);
+      if (block.kind === 'tool' && previous?.block.kind === 'tool' && block.text === previous.block.text) previous.count++;
+      else rows.push({ block, count: 1 });
+    }
+    return rows;
+  }, [blocks]);
+  const failed = blocks.some(b => b.kind === 'commands' && b.items.some(i => i.failed) ||
+    b.kind === 'web' && b.items.some(i => i.status === 'failed'));
+  return <div className="tx-cmds tx-activity" data-block-key={blocks[0].key}>
+    <button type="button" className="tx-cmds-toggle" aria-expanded={open} onClick={() => setOpen(v => !v)}>
+      {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+      {t('tx.activityCount', { n: count })}
+      {failed && <span className="st-failed"> ▲ {t('status.failed')}</span>}
+    </button>
+    {open && <div className="tx-activity-items">{details.map(({ block: b, count }) =>
+      b.kind === 'commands' ? <CommandGroup key={b.key} block={b} /> :
+      b.kind === 'web' ? <WebGroup key={b.key} block={b} active={active} /> :
+      b.kind === 'tool' && count > 1 ? <p key={b.key} className="muted small tx-tool"><RichText text={b.text} /> × {count}</p> :
+      <BlockView key={b.key} block={b} />)}</div>}
+  </div>;
+}
 
 const FULL_DATE: Intl.DateTimeFormatOptions = { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' };
 
@@ -184,7 +238,7 @@ function UserBubble({ text, at, actions, editOnly, rewind, chapter, messageKey }
     <div className="tx-msg tx-msg-user" tabIndex={-1} data-message-key={messageKey} data-block-key={messageKey}>
       <MaskedContent><div className={clipped ? 'tx-user tx-user-clipped' : 'tx-user'}>
         <span className="sr-only">{t('ev.user')}: </span>
-        <RichText text={text} />
+        <UserMessageContent text={text} />
         {long && (
           <button type="button" className="link-btn tx-user-more" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
             {open ? t('tx.showLess') : t('tx.showMore')}
@@ -282,6 +336,8 @@ export const BlockView = memo(function BlockView({ block, readMore, actions, rew
           </MsgActions>
         </div>
       );
+    case 'interrupted':
+      return <p className="small muted" data-block-key={block.key}>{t('tx.interrupted')}</p>;
     case 'error':
       if (authHelp?.provider === 'claude' && isAuthFailure(block.text)) {
         return <AuthNotice raw={block.text} blockKey={block.key} />;
@@ -305,7 +361,7 @@ export const BlockView = memo(function BlockView({ block, readMore, actions, rew
           <span className="tx-files-head">{t('tx.filesChanged', { n: block.items.length })}</span>
           <ul>
             {block.items.map((f) => (
-              <li key={f.name}>
+              <li key={f.name} data-recap-file={f.name}>
                 <span className="file-name" title={f.name}>
                   {shortPath(f.name)}
                 </span>

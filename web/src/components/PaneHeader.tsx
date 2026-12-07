@@ -1,3 +1,4 @@
+import { agentNames } from '../lib/conversations';
 import { SessionLabel } from './SessionLabel';
 import { IconButton } from './common';
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
@@ -95,6 +96,8 @@ interface PaneHeaderProps {
   paneRef: PaneRef;
   session: BoardSession | undefined;
   getSessions: () => BoardSession[];
+  handoff?: (target: PaneRef['provider']) => Promise<void>;
+  handoffDisabled?: boolean;
   onSwitch: (ref: PaneRef) => void;
   title: string;
   n: number;
@@ -125,7 +128,7 @@ export function startsHeaderDrag(target: EventTarget | null): boolean {
 }
 
 export function PaneHeader({
-  paneRef, session, getSessions, onSwitch, title, n, hasTranscript, archive,
+  paneRef, session, getSessions, onSwitch, handoff, handoffDisabled, title, n, hasTranscript, archive,
   changesOnly, review, terminal, onToggleChanges, onToggleReview, onToggleTerminal, onClose, onBack,
   onDragHead, onMove, canMoveLeft = false, canMoveRight = false,
 }: PaneHeaderProps) {
@@ -136,6 +139,8 @@ export function PaneHeader({
   const path = session ? maskEmails(session.cwd || folderOf(session), hideEmails) : undefined;
   const mobile = phoneMode() || Boolean(onBack);
   const [menu, setMenu] = useState(false);
+  const switching = useRef(false);
+  const [changing, setChanging] = useState(false);
   const [more, setMore] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
   const focusWindow = useFocusWindow(session, setNotice);
@@ -158,6 +163,19 @@ export function PaneHeader({
   ) : [];
   const viewItems = compact ? paneViewItems(viewActions, t) : [];
   const moreItems = [...viewItems, ...copyItems.map((item, i) => (i === 0 && viewItems.length ? { ...item, separator: true } : item))];
+  if (handoff) {
+    for (const target of Object.keys(agentNames) as PaneRef['provider'][]) {
+      if (target === paneRef.provider) continue;
+      moreItems.push({ key: 'handoff-' + target, label: t('handover.switch', { name: agentNames[target] }),
+        disabled: changing || handoffDisabled, onSelect: () => {
+          if (switching.current) return;
+          switching.current = true;
+          setChanging(true);
+          void handoff(target).catch(error => setNotice({ tone: 'error', text: String(error instanceof Error ? error.message : error) }))
+            .finally(() => { switching.current = false; setChanging(false); });
+        } });
+    }
+  }
   if (onMove) {
     moreItems.push(
       { key: 'move-left', label: t('pane.moveLeft'), separator: moreItems.length > 0, disabled: !canMoveLeft, onSelect: () => onMove(-1) },
@@ -217,7 +235,9 @@ export function PaneHeader({
         {session && !mobile && <PortLinks cwd={session.cwd} />}
         {session && (
           <span className={`pane-status st-${session.status}`}>
-            {t(`status.${session.status}`)}
+            {session.root_status && session.status === 'running' && session.root_status !== 'running'
+              ? t('status.childWork', { status: t(`status.${session.root_status}`), n: session.subagent_counts.running })
+              : t(`status.${session.status}`)}
             {session.status === 'running' && <RunningElapsed startedAt={session.started_at} fallback={session.elapsed_seconds} />}
           </span>
         )}
@@ -283,6 +303,7 @@ export function PaneHeader({
           </IconButton>
         )}
       </header>
+      {changing && <p className="pane-notice" role="status">{t('handover.pending')}</p>}
       {notice && (
         <p className={`pane-notice${notice.tone === 'error' ? ' inline-error' : ''}`} role="status">
           {notice.text}

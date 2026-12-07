@@ -23,7 +23,7 @@
     "copyright": "Copyright (c) 2026 SeeAgents contributors. MIT License.",
     "category": "DeveloperTool",
     "shortDescription": "See every AI coding agent you are running",
-    "longDescription": "SeeAgents shows every running Claude Code and Codex session, their subagents and your account quotas in one window. Local-first: session logs are only read, nothing leaves your computer.",
+    "longDescription": "SeeAgents brings local Claude Code, Codex and Antigravity sessions, subagent activity and account quotas into one desktop workspace.",
     "homepage": "https://github.com/parkhb1181/seeagents",
     "licenseFile": "../LICENSE",
     "icon": [

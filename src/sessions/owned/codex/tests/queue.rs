@@ -290,3 +290,23 @@ async fn reconnect_recovers_a_completed_message_from_the_fake_process() {
         assert_eq!(final_reply.turn_id.as_deref(), Some("t"));
     }).await;
 }
+
+#[tokio::test]
+async fn quiet_turn_reconciles_only_its_own_terminal_record() {
+    with_server(async |server| {
+        let thread = "quiet-turn-health";
+        first_turn(server, thread, &Choice::default(), "current").await;
+        for id in ["previous", "current"] {
+            tokio::join!(check_quiet_turn(thread, Some("current")), async {
+                let read = server.recv().await;
+                assert_eq!(read["method"], "thread/read");
+                server.emit(json!({"id":read["id"],"result":{"thread":{"status":{"type":"idle"}}}})).await;
+                let turns = server.recv().await;
+                assert_eq!(turns["method"], "thread/turns/list");
+                server.emit(json!({"id":turns["id"],"result":{"data":[{"id":id,"status":"completed"}]}})).await;
+            });
+            assert_eq!(is_busy(CODEX, thread), id != "current");
+        }
+        server.barrier().await;
+    }).await;
+}

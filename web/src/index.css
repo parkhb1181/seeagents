@@ -310,6 +310,7 @@
 .st-failed {
   color: var(--failed);
 }
+.st-unknown,
 .st-stopped,
 .st-done {
   color: var(--status-inactive-fg);
@@ -327,6 +328,7 @@
 .dot-failed {
   color: var(--failed);
 }
+.dot-unknown,
 .dot-stopped,
 .dot-done {
   color: var(--status-inactive-mark);
@@ -1854,6 +1856,7 @@ html.mask .needs-ask:hover {
   gap: var(--space-3);
   /* Typing re-lays out the composer only, not the pane around it. */
   contain: layout;
+  container: composer / inline-size;
   padding: var(--space-4) var(--space-5) var(--space-3);
   border-top: 1px solid var(--border);
 }
@@ -2041,6 +2044,9 @@ html.mask .needs-ask:hover {
   color: var(--text);
   font-weight: 600;
   cursor: default;
+}
+.perm-opt.perm-neutral {
+  color: var(--text);
 }
 .perm-opt.perm-caution.on {
   color: var(--needs);
@@ -2790,6 +2796,9 @@ body.is-tray {
 }
 .rail-mark {
   display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
   padding: var(--space-1);
   border-radius: var(--r-sm);
 }
@@ -2888,7 +2897,8 @@ body.is-tray {
   gap: var(--space-2);
 }
 .foot-link {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
+  margin-inline-start: auto;
   display: flex;
   align-items: center;
   gap: var(--space-2);
@@ -2903,6 +2913,7 @@ body.is-tray {
 }
 .foot-link > svg, .foot-more { flex: 0 0 auto; }
 .foot-link > span:first-of-type { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.foot-link[aria-current="page"], .rail-gauge[aria-current="page"],
 .foot-link:hover {
   background: var(--chrome-3);
 }
@@ -3033,10 +3044,7 @@ body.is-tray {
 }
 .row-prov {
   display: inline-flex;
-  color: var(--text-2);
 }
-.row-prov .prov-mark { color: inherit; }
-.row.current .row-prov { color: var(--text); }
 .row-acts {
   position: absolute;
   right: var(--space-2);
@@ -3146,10 +3154,6 @@ body.is-tray {
 }
 .group-archived > ul {
   margin-top: var(--space-1);
-}
-.foot-row .icon-btn.on {
-  color: var(--text);
-  background: var(--chrome-3);
 }
 
 /* Subagents under a session: one quiet summary line, opened into a list. */
@@ -3265,9 +3269,7 @@ body.is-tray {
   font-variant-numeric: tabular-nums;
 }
 .sb-sub-main .prov-mark {
-  flex: 0 0 auto;
   margin-top: var(--space-2);
-  opacity: 0.6;
 }
 .sb-sub.st-done .sb-sub-text,
 .sb-sub.st-stopped .sb-sub-text {
@@ -3469,6 +3471,12 @@ body.is-tray {
   vertical-align: -2px;
   color: var(--accent-fg);
 }
+.mc-ultra-bolt { flex: none; }
+.foot-pick .mc-ultra-bolt, .seg.on .mc-ultra-bolt {
+  color: var(--accent-fg);
+  fill: color-mix(in srgb, currentColor 28%, transparent);
+  filter: drop-shadow(0 0 2px color-mix(in srgb, currentColor 45%, transparent));
+}
 .model-card {
   position: absolute;
   left: 0;
@@ -3481,50 +3489,15 @@ body.is-tray {
   background: var(--surface);
   box-shadow: var(--shadow-popover);
 }
-.mc-top {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--space-3);
+.model-card-inline {
+  position: static; width: 100%; min-width: 0; padding: 0;
+  border: 0; box-shadow: none; background: transparent;
 }
-.mc-center {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--space-1);
-  min-width: 0;
-  flex: 1 1 0;
-}
-.mc-effort {
-  font-size: var(--font-size-heading);
-  font-weight: 600;
-  color: var(--text);
-  min-height: 24px;
-  max-width: 100%;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.mc-model {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  max-width: 100%;
-  padding: var(--space-1) var(--space-4);
-  border: 0;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text-2);
-  font-size: var(--font-size-control);
-  overflow-wrap: anywhere;
-  min-width: 0;
-}
-.mc-model:hover {
-  background: var(--surface-2);
-  color: var(--text);
-}
-.mc-fast.on {
-  color: var(--accent-fg);
-}
+.model-card { display: grid; gap: 12px; text-align: start; color: var(--text); }
+.mc-field { display: grid; min-width: 0; gap: 5px; }
+.mc-heading { display: flex; align-items: center; justify-content: space-between; }
+.mc-heading .icon-btn { width: 22px; height: 22px; }
+.mc-caption, .mc-heading > label { color: var(--text-2); font-size: var(--font-size-meta); font-weight: 550; }
 /* Equal label cells put their centers half a cell from either edge. Give the
    native range an extra half-thumb on each end so its travel matches them. */
 .mc-effort-picker {
@@ -3536,8 +3509,8 @@ body.is-tray {
   box-sizing: border-box;
   width: calc(100% - 2 * var(--step-inset) + var(--slider-thumb-size));
   max-width: 100%;
-  height: 18px;
-  margin: var(--space-5) auto var(--space-1);
+  height: 24px;
+  margin: 0 auto;
   padding: 0;
   border: 0;
   /* Paint only between the thumb centers, so the fill uses the same travel. */
@@ -3590,77 +3563,44 @@ body.is-tray {
   color: var(--text-2);
   overflow-wrap: anywhere;
 }
+.mc-ticks button {
+  min-width: 0;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  overflow-wrap: inherit;
+  cursor: pointer;
+}
 .mc-ticks .on {
   color: var(--accent-fg);
 }
-.mc-back {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  margin-bottom: var(--space-2);
-  padding: var(--space-1) var(--space-2);
-  border: 0;
-  background: transparent;
-  color: var(--text-2);
-  font-size: var(--font-size-control);
+.mc-select { position: relative; min-width: 0; }
+.mc-select > svg { pointer-events: none; position: absolute; right: 10px; top: 50%; transform: translateY(-50%); color: var(--text-2); }
+.mc-select select {
+  appearance: none; display: block; width: 100%; min-width: 0; height: 34px; padding: 0 32px 0 10px;
+  border: 1px solid var(--border-strong); border-radius: var(--r-ctl); background: var(--surface);
+  font: inherit; font-size: var(--font-size-control); font-weight: 550; color: var(--text); cursor: pointer;
 }
-.mc-models {
-  max-height: 260px;
-  margin: 0;
-  padding: 0;
-  overflow: auto;
-  list-style: none;
+:is(.mc-field,.mc-scope,.mc-providers,.mc-policy) .perm-seg {
+  display: flex; flex-wrap: wrap; width: 100%; padding: 3px; gap: 3px; overflow: visible;
+  border: 0; border-radius: var(--r-ctl); background: var(--surface-2);
 }
-.mc-models button {
-  width: 100%;
-  min-height: 32px;
-  padding: var(--space-3) var(--space-5);
-  border: 0;
-  border-radius: var(--r-sm);
-  background: transparent;
-  color: var(--text);
-  text-align: left;
-  font-size: var(--font-size-ui);
+:is(.mc-field,.mc-providers,.mc-policy,.mc-scope) .seg {
+  position: relative; flex: 1 1 auto; justify-content: center; gap: 5px; min-height: 27px;
+  padding: 3px 6px; border: 1px solid transparent; border-radius: var(--r-sm);
+  color: var(--text-2); font-size: var(--font-size-meta); line-height: 1.25;
 }
-.mc-models button:hover {
-  background: var(--surface-2);
+:is(.mc-field,.mc-providers,.mc-policy,.mc-scope) .seg.on {
+  border-color: var(--selected-outline); background: var(--surface); color: var(--text); box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
 }
-.mc-models button.on {
-  color: var(--accent-fg);
-  font-weight: 600;
-}
-.icon-btn.mc-fast[aria-pressed='true'] {
-  background: transparent;
-}
-
-
-/* Card: steady layout — the foot keeps a slot for the bolt, the card's centre has a fixed width. */
-.foot-pick .fast-off {
-  margin-right: var(--space-2);
-  vertical-align: -2px;
-  opacity: 0;
-}
-.mc-fast {
-  position: relative;
-  flex: 0 0 32px;
-}
-.mc-fast-steps {
-  position: absolute;
-  left: 50%;
-  bottom: 1px;
-  display: flex;
-  gap: var(--space-1);
-  transform: translateX(-50%);
-}
-.mc-fast-steps i {
-  width: 3px;
-  height: 3px;
-  border-radius: var(--r-circle);
-  background: var(--border-strong);
-}
-.mc-fast-steps i.on {
-  background: var(--accent-fg);
-}
+:is(.mc-field,.mc-providers,.mc-policy,.mc-scope) .seg:hover { color: var(--text); }
+:is(.mc-field,.mc-providers,.mc-policy,.mc-scope) .seg:has(:focus-visible) { outline: 2px solid var(--accent-fg); outline-offset: 1px; }
+.mc-providers .seg { min-height: 32px; font-weight: 550; }
+.mc-policy .perm-seg { background: transparent; justify-content: flex-start; padding: 0; }
+.mc-policy .seg { flex: 0 1 auto; border-color: var(--border); }
+.foot-pick .fast-off { margin-right: var(--space-2); vertical-align: -2px; opacity: 0; }
 /* Short hint on hover/focus (no native title delay). */
 [data-tip] {
   position: relative;
@@ -3707,15 +3647,9 @@ body.is-tray {
   border-left: 0;
 }
 
-/* Service colours for the session mark. */
-.prov-claude {
-  color: var(--provider-claude);
-}
-.prov-codex {
-  color: var(--text);
-}
-.prov-antigravity {
-  color: var(--provider-antigravity);
+.prov-mark {
+  display: block;
+  flex: none;
 }
 
 /* State shapes keep a steady foreground while the working ripple expands. */
@@ -3949,7 +3883,7 @@ body.is-tray {
   .composer-box textarea {
     font-size: var(--font-size-heading); /* no zoom-on-focus in iOS Safari */
   }
-  .model-card {
+  .model-card:not(.model-card-inline) {
     width: min(340px, calc(100vw - 72px));
   }
   /* Permission details must remain readable at phone widths. */
@@ -5420,8 +5354,25 @@ body.is-tray {
 .model-card-wrap .model-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .model-card-wrap .foot-pick svg,
 .model-card-wrap .model-effort-label { flex: 0 0 auto; }
-.mc-model svg { flex: 0 0 auto; }
+
 .perm-compact .foot-pick { max-width: 100%; overflow-wrap: anywhere; }
+.perm-summary-icon { display: none; }
+@container composer (max-width: 420px) {
+  .composer-foot { column-gap: var(--space-2); }
+  .composer-foot .composer-permissions { flex: none; }
+  .composer-foot .perm-compact > .foot-pick {
+    display: inline-grid; place-items: center; min-width: 28px; vertical-align: middle;
+  }
+  .composer-foot .perm-summary-icon { display: block; }
+  .composer-foot .perm-summary, .composer-foot .fast-off { display: none; }
+  .composer-foot .fast-on { margin-inline-end: 0; }
+}
+@container composer (max-width: 260px) {
+  .composer-foot { column-gap: var(--space-1); padding-inline: 0; }
+}
+@container composer (max-width: 235px) {
+  .composer-foot .model-effort-label { display: none; }
+}
 .tx-acts .icon-btn { flex: 0 0 26px; }
 .tx-msg, .tx-wrap, .code-wrap, .table-wrap { min-width: 0; max-width: 100%; }
 .md th, .md td { min-width: 10ch; overflow-wrap: anywhere; }

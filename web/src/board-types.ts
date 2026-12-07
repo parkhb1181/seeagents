@@ -1,6 +1,6 @@
 // SeeAgents board (src/board/mod.rs), settings and meta (docs/DESIGN.md §6).
 
-export type AgentStatus = 'running' | 'needs' | 'failed' | 'stopped' | 'done';
+export type AgentStatus = 'running' | 'needs' | 'failed' | 'stopped' | 'unknown' | 'done';
 export type BoardProvider = 'claude' | 'codex' | 'antigravity';
 export type WriterState = 'alive' | 'absent' | 'unknown';
 
@@ -44,6 +44,7 @@ export interface StatusCounts {
   needs: number;
   failed: number;
   stopped: number;
+  unknown?: number;
   done: number;
 }
 
@@ -82,6 +83,7 @@ export interface BoardSession {
   model: string | null;
   effort: string | null;
   status: AgentStatus;
+  root_status?: AgentStatus;
   /** Strict activity signal (excludes the server's running-status grace period). */
   actively_running?: boolean;
   needs?: NeedsInfo | null;
@@ -199,6 +201,11 @@ export interface Settings {
   externalNotify: { kind: 'off' | 'ntfy' | 'webhook'; url: string };
   /** Let Claude Code and Codex hand work to each other (installs the delegate skill). */
   autoDelegate: boolean;
+  newSessionDefault?: { provider: BoardProvider; model?: string; effort?: string; fast?: string };
+  agentLimit?: number | null;
+  delegateModel?: string;
+  delegateEffort?: string;
+  delegateFast?: string;
   /** Per-session choices made in this app (`provider:id` → meta). Only kept here, never written to transcripts. */
   sessionMeta?: Record<string, SessionMeta>;
   /** Finishes before this time count as already seen (set on first run, so old sessions start grey). */
@@ -233,7 +240,7 @@ export interface Settings {
     quietHours: { enabled: boolean; start: string; end: string };
   };
   refresh: { quota: QuotaRefresh };
-  privacy: { mask: boolean; redactSecrets: boolean; telemetry: boolean };
+  privacy: { localSessionsOnly: boolean; mask: boolean; redactSecrets: boolean; telemetry: boolean };
   updates: { auto: boolean; channel: 'stable' | 'preview' };
 }
 
@@ -272,6 +279,10 @@ export interface HistoryPage {
 
 /** What the user set on a session in SeeAgents (right-click menu). */
 export interface SessionMeta {
+  agentLimit?: number | null;
+  delegateModel?: string;
+  delegateEffort?: string;
+  delegateFast?: string;
   /** Stable transcript event keys; null removes just that chapter on the server. */
   chapters?: Record<string, string | null>;
   /** Name shown instead of the first request. Empty = none. */
@@ -325,8 +336,8 @@ export interface ModelsResp {
 export interface SlashCommand {
   name: string;
   description: string;
-  kind: 'app' | 'command' | 'skill' | 'prompt';
-  scope: 'app' | 'user' | 'project' | 'session';
+  kind: 'app' | 'command' | 'skill' | 'prompt' | 'native';
+  scope: 'app' | 'user' | 'project' | 'session' | 'cli';
   insert: string;
 }
 /** `POST /api/sessions/shell`: the composer's `!command` mode. */

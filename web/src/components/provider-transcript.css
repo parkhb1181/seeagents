@@ -290,3 +290,21 @@
   padding: 10px 16px;
   border-radius: 18px;
 }
+
+.tx-activity > button { display: inline-flex; align-items: center; gap: 5px; }
+.tx-activity-items { display: grid; gap: 6px; min-width: 0; width: 100%; padding-inline-start: 12px; border-inline-start: 1px solid var(--border); }
+.tx-activity-items .tx-tool { margin: 0; }
+.tx-thumbnails { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 4px; }
+.tx-thumbnail { display: grid; align-items: center; min-height: 32px; max-width: 100%; }
+.tx-thumbnail img { display: block; max-width: min(100%, 220px); max-height: 160px; object-fit: contain; border-radius: 8px; }
+
+.tx-provider-boundary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-block: 12px;
+  padding-block-start: 8px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 12px;
+}

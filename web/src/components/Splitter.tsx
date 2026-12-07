@@ -1,5 +1,5 @@
 import { useEffect, useRef, type KeyboardEvent, type PointerEvent } from 'react';
-import { MIN_SIZE, SIZE_TOTAL, equalSizes, scaleSizes } from '../lib/layout';
+import { minSize, SIZE_TOTAL, equalSizes, scaleSizes } from '../lib/layout';
 
 /** One keyboard step: 2% of the row. */
 const STEP = SIZE_TOTAL / 50;
@@ -53,7 +53,7 @@ export function Splitter({
   /** Move the border by `delta` weight units, keeping both neighbours above the minimum. */
   const moved = (start: number[], delta: number) => {
     const pair = start[index] + start[index + 1];
-    const min = Math.min(MIN_SIZE, pair / 2);
+    const min = Math.min(minSize(start.length), pair / 2);
     const left = Math.max(min, Math.min(pair - min, start[index] + delta));
     const next = start.slice();
     next[index] = left;

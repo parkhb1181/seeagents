@@ -2,7 +2,7 @@ import { SessionLabel } from './SessionLabel';
 import { maskEmails } from '../lib/format';
 import { usePopoverFocus } from './usePopoverFocus';
 import { IconButton, InlineError, EmptyState, Button } from './common';
-import { useEffect, useMemo, useRef, useState, type RefObject, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { ArrowLeft, FolderOpen, History, Plus, Terminal as TerminalIcon, X } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
@@ -11,6 +11,7 @@ import { phoneMode } from '../lib/phone';
 import { folderOf, sessionKey } from '../lib/status';
 import { folderName, isTerminal, newTerminalRef, type TerminalState } from '../lib/terminals';
 import { paneKey } from '../lib/layout';
+import { popoverPosition } from '../lib/popover';
 import type { BoardProvider, BoardSession, HistoryItem, LayoutPane, PaneRef, TerminalRef } from '../types';
 import { Dialog, ProviderMark, StatusDot } from './ui';
 import { Menu, MenuItemButton, navigateMenu } from './Menu';
@@ -282,6 +283,29 @@ export function AddMenu({
   }, []);
   const [folderPath, setFolderPath] = useState('');
 
+  useLayoutEffect(() => {
+    const anchor = trigger?.current;
+    const menu = box.current;
+    if (!menu || !anchor) return;
+    const place = () => {
+      const rect = anchor.getBoundingClientRect();
+      const at = popoverPosition(rect, { width: menu.offsetWidth, height: menu.offsetHeight },
+        { width: window.innerWidth, height: window.innerHeight }, 'left', false);
+      menu.style.left = (at.left - rect.left) + 'px';
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    const tabs = anchor.closest('.tab-strip')?.querySelector('.tab-list');
+    if (tabs) observer.observe(tabs);
+    observer.observe(menu);
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', place, true);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', place, true);
+    };
+  }, [trigger]);
   usePopoverFocus(box, true, onDone, { trigger });
   useEffect(() => {
     // The first control of each view takes the focus.

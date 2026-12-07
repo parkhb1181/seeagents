@@ -716,10 +716,6 @@ fn is_busy(conversation: &Conversation, now: SystemTime, stale_seconds: f64) -> 
     }
 }
 
-fn turn_busy(recent_and_busy: bool, child_running: bool, owned_turn_running: bool) -> bool {
-    recent_and_busy || child_running || owned_turn_running
-}
-
 fn classify(conversation: &Conversation, scan: &Scan, busy: bool) -> Status {
     let killed = conversation.summary.as_ref().is_some_and(|s| s.killed);
     if killed {
@@ -773,14 +769,13 @@ fn quota_limit(text: &str, at: Option<SystemTime>) -> Option<LimitInfo> {
 
 /// One board card per top-level Antigravity conversation inside the board's age
 /// window. Returns the cards with their prompt lines (for title disambiguation),
-/// the number of hidden old "done" cards and the number of child agents counted.
+/// and the number of child agents counted.
 pub(super) fn board_sessions(
     roots: &Roots,
     now: SystemTime,
-    include_old_done: bool,
-) -> (Vec<(BoardSession, Vec<String>)>, usize, usize) {
+) -> (Vec<(BoardSession, Vec<String>)>, usize) {
     if roots.antigravity.is_empty() {
-        return (Vec::new(), 0, 0);
+        return (Vec::new(), 0);
     }
     let thresholds = roots.thresholds;
     // App and CLI conversations together; ids are unique UUIDs, the first copy wins.
@@ -800,7 +795,7 @@ pub(super) fn board_sessions(
         }
     }
     let mut out = Vec::new();
-    let (mut hidden_done, mut total_children) = (0usize, 0usize);
+    let mut total_children = 0;
     for conversation in top {
         let kept = roots
             .keep
@@ -850,7 +845,6 @@ pub(super) fn board_sessions(
                 &conversation.id,
             );
         let own_busy = is_busy(&conversation, now, thresholds.stale_seconds);
-        let busy = turn_busy(own_busy, child_running, owned_turn);
         let limit = if !owned_turn && !child_running {
             let logged = scan.logged_limit.clone();
             logged.or_else(|| {
@@ -861,11 +855,11 @@ pub(super) fn board_sessions(
         } else {
             None
         };
-        let status = if limit.is_some() {
+        let root_status = if limit.is_some() {
             Status::Failed
         } else if owned {
             // Actual owned pending questions are overlaid by apply_owned_asks.
-            if owned_turn || child_running {
+            if owned_turn {
                 Status::Running
             } else if conversation.summary.as_ref().is_some_and(|s| s.killed)
                 || scan.last_kind == "ERROR_MESSAGE"
@@ -875,17 +869,14 @@ pub(super) fn board_sessions(
                 Status::Done
             }
         } else {
-            classify(&conversation, &scan, busy)
+            classify(&conversation, &scan, own_busy)
+        };
+        let status = if child_running && !root_status.is_live() {
+            Status::Running
+        } else {
+            root_status
         };
         let age = seconds_between(now, last);
-        if status == Status::Done
-            && age > thresholds.done_visible_seconds
-            && !include_old_done
-            && !kept
-        {
-            hidden_done += 1;
-            continue;
-        }
         total_children += subagents.len();
 
         let lines = scan.lines.clone();
@@ -935,8 +926,8 @@ pub(super) fn board_sessions(
             model: Some(scan.model.clone()).filter(|m| !m.is_empty()),
             effort: None,
             status,
-            actively_running: status == Status::Running
-                && if owned { owned_turn } else { own_busy },
+            root_status,
+            actively_running: root_status == Status::Running,
             writer: Writer::Unknown,
             reported_status: conversation
                 .summary
@@ -969,7 +960,7 @@ pub(super) fn board_sessions(
         };
         out.push((session, prompt_lines));
     }
-    (out, hidden_done, total_children)
+    (out, total_children)
 }
 
 /// The launch folder of a conversation managed by SeeAgents, even before agy
@@ -1315,6 +1306,7 @@ mod tests {
             .iter()
             .chain(&g.needs)
             .chain(&g.failed)
+            .chain(&g.unknown)
             .chain(&g.stopped)
             .chain(&g.done)
             .collect()
@@ -1346,7 +1338,7 @@ mod tests {
             .execute("UPDATE conversation_summaries SET last_modified_time = '2001-01-01 00:00:00+00:00'", []).unwrap();
         write_transcript(root, "parent", &[user(0, "parent")], 200_000);
         write_transcript(root, "child", &[user(0, "child")], 0);
-        let (sessions, _, _) = board_sessions(&roots, SystemTime::now(), false);
+        let (sessions, _) = board_sessions(&roots, SystemTime::now());
         let row = &sessions[0].0;
         assert_eq!(row.id, "parent");
         assert_eq!(row.status, Status::Running);
@@ -1550,15 +1542,15 @@ mod tests {
         assert_eq!(fresh.title, "Brand new");
         assert_eq!(board.total_subagents, 1);
 
-        // Old "done" cards are hidden unless asked for.
+        // An hour of inactivity keeps completed cards in the recent list.
         let board = build_board_from(
             &roots,
             SystemTime::now() + Duration::from_secs(3600),
             &ProcessSnapshot::reliable_empty(),
             false,
         );
-        assert!(all(&board).iter().all(|s| s.id != "conv-new"));
-        assert!(board.hidden_done >= 1);
+        assert!(all(&board).iter().any(|s| s.id == "conv-new"));
+        assert_eq!(board.hidden_done, 0);
         let _ = std::fs::remove_dir_all(base);
     }
 
@@ -1801,14 +1793,8 @@ mod tests {
             ..Scan::default()
         };
         // The database row went stale, no child runs: only the owned turn says busy.
-        assert_eq!(
-            classify(&quiet, &scan, turn_busy(false, false, true)),
-            Status::Running
-        );
-        assert_eq!(
-            classify(&quiet, &scan, turn_busy(false, false, false)),
-            Status::Done
-        );
+        assert_eq!(classify(&quiet, &scan, true), Status::Running);
+        assert_eq!(classify(&quiet, &scan, false), Status::Done);
     }
 
     #[test]

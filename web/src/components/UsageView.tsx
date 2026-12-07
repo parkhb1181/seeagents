@@ -1,12 +1,14 @@
 import { SegmentedControl, InlineError, Button } from './common';
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Download } from 'lucide-react';
 import { api } from '../api';
+import { usePoll } from '../lib/poll';
+import { shareSnapshot } from '../lib/share';
 import { useT } from '../i18n';
 import type { UsageRow } from '../types';
 import { QuotaDetails } from './QuotaDetails';
 import { useDashboard, useSettings } from '../state/app';
-import { maskEmail, maskEmails, accountName, fmtRelative, fmtCompact as compact } from '../lib/format';
+import { maskEmail, maskEmails, accountName, fmtRelative, fmtCompact as compact, numberFormat } from '../lib/format';
 import { ProviderMark, Skeleton, SlowSkeleton, StateCard } from './ui';
 
 const tokensOf = (r: UsageRow) => r.input + r.output + r.cache_write + r.cache_read;
@@ -140,20 +142,11 @@ function UsageStatistics() {
   const { t, lang } = useT();
   const { settings, pricesApplied } = useSettings();
   const [days, setDays] = useState(30);
-  const [attempt, retry] = useState(0);
-  const [rows, setRows] = useState<UsageRow[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [selectedDay, setSelectedDay] = useState<string | null>(null);
-  useEffect(() => {
-    let active = true;
-    setRows(null);
-    setError(null);
-    api.getUsage(days).then(
-      (data) => { if (active) setRows(data); },
-      (e: unknown) => { if (active) setError(e instanceof Error ? e.message : String(e)); },
-    );
-    return () => { active = false; };
-  }, [days, pricesApplied, attempt]);
+  const { data, error, refresh } = usePoll(signal => api.getUsage(days, signal), 30_000, {
+    key: JSON.stringify([days, pricesApplied]), pauseWhenHidden: true, share: shareSnapshot,
+  });
+  const rows = data ?? null;
   const money = useMemo(() => new Intl.NumberFormat(lang, { style: 'currency', currency: 'USD', maximumFractionDigits: 2 }), [lang]);
   const byDay = useMemo(() => dailyTokens(rows, days), [rows, days]);
 
@@ -167,8 +160,6 @@ function UsageStatistics() {
     <SegmentedControl label={t('usage.range')} group="group" value={days} onChange={n => {
       if (n === days) return;
       setDays(n);
-      setRows(null);
-      setError(null);
       setSelectedDay(null);
     }} options={[7, 30, 90].map(n => ({ value: n, label: t('usage.days', { n }) }))} />
   );
@@ -200,12 +191,13 @@ function UsageStatistics() {
           </Button>
         </div>
       </header>
-      {error ? <InlineError>{t('common.failed', { msg: error })} <button type="button" className="link-btn" onClick={() => retry(n => n + 1)}>{t('common.retry')}</button></InlineError>
-        : !rows ? <SlowSkeleton lines={6} /> : !rows.length ? <StateCard title={t('usage.empty')} body={t('usage.emptyBody')} /> : <>
+      {error && <InlineError>{t('common.failed', { msg: error.message })} <button type="button" className="link-btn" onClick={refresh}>{t('common.retry')}</button></InlineError>}
+      {!rows && !error && <SlowSkeleton lines={6} />}
+      {rows && (!rows.length ? <StateCard title={t('usage.empty')} body={t('usage.emptyBody')} /> : <>
         <div className="usage-tiles">
           <div className="usage-tile">
             <span className="muted small">{t('usage.tokens')}</span>
-            <strong>{compact(total, lang)}</strong>
+            <strong>{numberFormat(lang).format(total)}</strong>
           </div>
           <div className="usage-tile">
             <span className="muted small">{t('usage.cost')}</span>
@@ -220,7 +212,7 @@ function UsageStatistics() {
           <figcaption>
             {t('usage.perDay')}
             <span className="muted">
-              {selectedIndex >= 0 ? ` · ${selected.day}: ${compact(selected.tokens, lang)}` : ''}
+              {selectedIndex >= 0 ? ` · ${selected.day}: ${numberFormat(lang).format(selected.tokens)}` : ''}
             </span>
           </figcaption>
           <div className="usage-plot">
@@ -259,7 +251,7 @@ function UsageStatistics() {
           </details>
         </figure>
         <UsageTables rows={rows} money={money} mask={settings.privacy.mask} />
-      </>}
+      </>)}
     </section>
   );
 }

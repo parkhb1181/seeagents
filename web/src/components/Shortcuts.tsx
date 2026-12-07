@@ -19,7 +19,7 @@ const GROUPS: { title: TKey; rows: [TKey, string[]][] }[] = [
       ['palette.title', paletteKeys],
       ['set.scSplit', [MOD, '\\']],
       ['set.scNeeds', [MOD, 'Shift', 'U']],
-      ['set.scFocus', [MOD, '1–4']],
+      ['set.scFocus', [MOD, '1–9']],
       ['set.scClose', [MOD, 'W']],
       ['keys.help', ['?']],
       ['set.scEsc', ['Esc']],

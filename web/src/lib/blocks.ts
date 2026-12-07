@@ -22,6 +22,7 @@ export type WebBlock = { kind: 'web'; key: string; step_index?: number; items: W
 
 export type Block =
   | { kind: 'user'; key: string; text: string; at?: string; editOnly?: boolean; step_index?: number }
+  | { kind: 'interrupted'; key: string; step_index?: number; turn_id?: string }
   | { kind: 'say'; key: string; text: string; at?: string; message_id?: string; step_index?: number; turn_id?: string; truncated?: boolean; body_hash?: string }
   | { kind: 'error' | 'tool'; key: string; step_index?: number; text: string }
   | CommandsBlock
@@ -35,6 +36,7 @@ export const eventKey = (e: Pick<ChatEvent, 'offset' | 'index'>) => `${e.offset}
 export function sameBlock(a: Block, b: Block): boolean {
   if (a === b) return true;
   if (a.kind !== b.kind || a.key !== b.key || a.step_index !== b.step_index) return false;
+  if (a.kind === 'interrupted' && b.kind === 'interrupted') return a.turn_id === b.turn_id;
   if (a.kind === 'user' && b.kind === 'user') return a.text === b.text && a.at === b.at && a.editOnly === b.editOnly;
   if (a.kind === 'say' && b.kind === 'say') return a.text === b.text && a.at === b.at && a.message_id === b.message_id && a.turn_id === b.turn_id && a.truncated === b.truncated && a.body_hash === b.body_hash;
   if ((a.kind === 'error' || a.kind === 'tool') && b.kind === a.kind) return a.text === b.text;
@@ -183,7 +185,7 @@ export function diffCounts(text: string): { added: number; removed: number } {
 }
 
 /** Fold a flat event list into transcript blocks (collapsed command runs, file-change cards, …). */
-export function buildBlocks(events: ChatEvent[]): Block[] {
+export function buildBlocks(events: ChatEvent[], record?: (event: ChatEvent, targetKey: string) => void): Block[] {
   const blocks: Block[] = [];
   let cmds: CommandsBlock | null = null;
   let files: FilesBlock | null = null;
@@ -229,6 +231,7 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
       let parts = e.tool_use_id ? webIds.get(e.tool_use_id) : undefined;
       const existing = parts?.get(e.web.part);
       if (existing) {
+        if (e.web.status === 'failed' && existing.status !== 'failed') record?.(e, existing.key);
         // A repeated start or progress snapshot must not undo a terminal result.
         const terminal = existing.status !== 'running' && e.web.status === 'running';
         if (!terminal || !existing.text) {
@@ -248,6 +251,7 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
       }
       const item: WebItem = { key, text: e.text, kind: e.web.kind, status: e.web.status };
       web.items.push(item);
+      if (item.status === 'failed') record?.(e, item.key);
       if (e.tool_use_id) {
         if (!parts) webIds.set(e.tool_use_id, parts = new Map());
         parts.set(e.web.part, item);
@@ -270,6 +274,12 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
       } else {
         blocks.push({ kind: 'say', ...message, message_id: e.message_id, step_index: e.step_index, turn_id: e.turn_id, truncated: e.truncated, body_hash: e.body_hash });
       }
+    } else if (e.kind === 'interrupted') {
+      closeAll();
+      commandIds.clear();
+      for (const item of pendingWeb.keys()) item.status = 'failed';
+      pendingWeb.clear();
+      blocks.push({ kind: 'interrupted', key, turn_id: e.turn_id });
     } else if (e.kind === 'tool') {
       // Non-shell tool calls are visible too; their results are not always recorded.
       closeAll();
@@ -299,6 +309,7 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
       const webItems = e.tool_use_id ? webIds.get(e.tool_use_id) : undefined;
       if (webItems) {
         for (const item of webItems.values()) {
+          if (e.failed && item.status !== 'failed') record?.(e, item.key);
           item.status = e.failed ? 'failed' : 'done';
           pendingWeb.delete(item);
         }
@@ -309,9 +320,11 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
       if (target && target.result === null) {
         target.result = e.text;
         target.failed = e.failed;
+        if (e.failed) record?.(e, target.key);
       } else if (e.failed && !webItems && e.text.trim()) {
         closeAll();
         blocks.push({ kind: 'error', key, step_index: e.step_index, text: firstLine(e.text) });
+        record?.(e, key);
       }
     } else if (e.kind === 'diff') {
       web = null;
@@ -321,6 +334,7 @@ export function buildBlocks(events: ChatEvent[]): Block[] {
         files = { kind: 'files', key, step_index: e.step_index, items: [] };
         blocks.push(files);
       }
+      record?.(e, files.key);
       const name = e.file || '—';
       const { added, removed } = diffCounts(e.text);
       const existing = files.items.find((f) => f.name === name);

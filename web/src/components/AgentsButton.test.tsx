@@ -110,10 +110,10 @@ it('badges each session composer footer with only its own running agents, and no
   expect(badge).toContain('class="icon-btn agents-button session-agents"');
   expect(badge).toContain('aria-haspopup="dialog"');
   expect(badge).toContain('aria-expanded="false"');
-  expect(badge).toContain('aria-label="Running in this session · 2"');
+  expect(badge).toContain('aria-label="Running in this session · 2 · Default subagent model"');
   expect(badge).toContain('lucide-bot');
   expect(badge).toContain('class="agents-count">2</b>');
-  expect(render(<SessionAgents session={stopped} onOpen={vi.fn()} />)).toBe('');
+  expect(render(<SessionAgents session={stopped} onOpen={vi.fn()} />)).toContain('data-running="false"');
 
   // The badge sits at the left of the pane's composer footer, not on sidebar rows or pane headers.
   const foot = render(<ComposerFooter session={running} compacting={false} model={null} permissions={null}

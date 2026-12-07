@@ -20,7 +20,7 @@ pub const LANGUAGES: [&str; 5] = ["system", "ko", "en", "ja", "zh-CN"];
 pub const QUOTA_INTERVALS: [u64; 5] = [60, 120, 300, 900, 1800];
 const MAX_ROOTS: usize = 16;
 const MAX_PATH_CHARS: usize = 1024;
-const MAX_PANES: usize = 4;
+pub(crate) const MAX_PANES: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -153,8 +153,8 @@ impl Default for SessionSettings {
             claude_path: None,
             codex_path: None,
             stale_minutes: 30,
-            done_hide_minutes: 30,
-            board_hours: 24,
+            done_hide_minutes: 0,
+            board_hours: 720,
             process_probe: true,
             restore_layout: true,
             owned_idle_minutes: 60,
@@ -357,6 +357,8 @@ impl Default for RefreshSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PrivacySettings {
+    /// Keep SeeAgents sessions on this desktop for every provider.
+    pub local_sessions_only: bool,
     /// Hide account emails and names in the UI (applied by the web UI).
     pub mask: bool,
     /// Mask secrets in everything read from transcripts.
@@ -368,6 +370,7 @@ pub struct PrivacySettings {
 impl Default for PrivacySettings {
     fn default() -> Self {
         Self {
+            local_sessions_only: false,
             mask: false,
             redact_secrets: true,
             telemetry: false,
@@ -1192,7 +1195,7 @@ mod tests {
                 "externalNotify": { "kind": "off", "url": "" },
                 "sessions": {
                     "extraClaudeRoots": [], "extraCodexRoots": [], "claudePath": null, "codexPath": null,
-                    "staleMinutes": 30, "doneHideMinutes": 30, "boardHours": 24,
+                    "staleMinutes": 30, "doneHideMinutes": 0, "boardHours": 720,
                     "processProbe": true, "restoreLayout": true,
                     "ownedIdleMinutes": 60, "ownedMax": 8,
                     "autoCompact": true, "compactIdleMinutes": 54, "compactMinTokens": 200000,
@@ -1204,7 +1207,7 @@ mod tests {
                     "quietHours": { "enabled": false, "start": "22:00", "end": "08:00" }
                 },
                 "refresh": { "quota": "adaptive" },
-                "privacy": { "mask": false, "redactSecrets": true, "telemetry": false },
+                "privacy": { "localSessionsOnly": false, "mask": false, "redactSecrets": true, "telemetry": false },
                 "updates": { "auto": true, "channel": "stable" },
                 "prices": []
             })
@@ -1228,7 +1231,7 @@ mod tests {
         .unwrap();
         assert_eq!(patched.theme, "dark");
         assert_eq!(patched.sessions.stale_minutes, 45);
-        assert_eq!(patched.sessions.done_hide_minutes, 30);
+        assert_eq!(patched.sessions.done_hide_minutes, 0);
         assert_eq!(
             patched.sessions.claude_path.as_deref(),
             Some("C:\\tools\\claude.exe")
@@ -1420,10 +1423,17 @@ mod tests {
             let err = apply_patch(&base, &patch).expect_err(&patch.to_string());
             assert_eq!((err.field.as_str(), err.code), (field, code), "{patch}");
         }
-        let five: Vec<Value> = (0..5)
+        let panes: Vec<Value> = (0..=MAX_PANES)
             .map(|i| json!({ "provider": "claude", "id": format!("s{i}") }))
             .collect();
-        let err = apply_patch(&base, &json!({ "layout": { "panes": five } })).unwrap_err();
+        assert!(
+            apply_patch(
+                &base,
+                &json!({ "layout": { "panes": &panes[..MAX_PANES] } })
+            )
+            .is_ok()
+        );
+        let err = apply_patch(&base, &json!({ "layout": { "panes": panes } })).unwrap_err();
         assert_eq!(err.field, "layout.panes");
     }
 
@@ -1452,18 +1462,26 @@ mod tests {
 
     #[test]
     fn archive_and_restore_patches_preserve_existing_session_metadata() {
-        let base = apply_patch(&Settings::default(), &json!({"sessionMeta": {
-            "claude:a": {"title":"A","pinned":true,"chapters":{"1:0":"First"}},
-            "codex:b": {"title":"B"}
-        }})).unwrap();
+        let base = apply_patch(
+            &Settings::default(),
+            &json!({"sessionMeta": {
+                "claude:a": {"title":"A","pinned":true,"chapters":{"1:0":"First"}},
+                "codex:b": {"title":"B"}
+            }}),
+        )
+        .unwrap();
         let archived = apply_patch(&base, &json!({"sessionMeta": {
             "claude:a": {"archived":true,"pinned":false,"archiveUpdatedAt":"2026-12-04T00:00:00Z"},
             "codex:b": {"archived":true,"pinned":false,"archiveUpdatedAt":"2026-12-04T00:00:01Z"}
         }})).unwrap();
         let loaded = from_stored(&archived.to_value());
-        let restored = apply_patch(&loaded, &json!({"sessionMeta": {
-            "claude:a": {"archived":false,"archiveRestoredAt":"2026-12-04T01:00:00Z"}
-        }})).unwrap();
+        let restored = apply_patch(
+            &loaded,
+            &json!({"sessionMeta": {
+                "claude:a": {"archived":false,"archiveRestoredAt":"2026-12-04T01:00:00Z"}
+            }}),
+        )
+        .unwrap();
         let meta = restored.to_value()["sessionMeta"].clone();
         assert_eq!(meta["claude:a"]["archived"], false);
         assert_eq!(meta["claude:a"]["title"], "A");

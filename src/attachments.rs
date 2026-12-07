@@ -8,7 +8,7 @@
 use base64::Engine;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -17,7 +17,10 @@ pub const MAX_BYTES: usize = 10 * 1024 * 1024;
 const KEEP_FOR: Duration = Duration::from_secs(7 * 86_400);
 
 /// Only prune the exact kind of basename this server issues (`<uuid v4>.<ext>`).
-fn attachment_name(path: &Path) -> bool {
+pub fn attachment_name(path: &Path) -> bool {
+    if path.components().count() != 1 || path.file_name() != Some(path.as_os_str()) {
+        return false;
+    }
     let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
         return false;
     };
@@ -75,6 +78,61 @@ pub fn image_kind(bytes: &[u8]) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Read only server-issued image names and return a bounded preview for desktop and phone.
+pub fn preview(dir: &Path, name: &str) -> Option<String> {
+    if !attachment_name(Path::new(name)) {
+        return None;
+    }
+    let path = real_dir(dir).ok()?.join(name);
+    if !fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(&path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_BYTES || image_kind(&bytes)? != path.extension()?.to_str()? {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(80 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
+    let thumb = img
+        .thumbnail(img.width().min(384), img.height().min(288))
+        .to_rgb8();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+        .encode_image(&thumb)
+        .ok()?;
+    Some(format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(jpeg)
+    ))
 }
 
 /// Save base64 image data; returns the absolute path.
@@ -139,6 +197,31 @@ mod tests {
         let huge = "A".repeat(MAX_BYTES / 3 * 4 + 100);
         assert_eq!(save_in(&dir, &huge).unwrap_err(), "too_big");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn previews_only_issued_raster_attachments() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let name = format!("{}.png", uuid::Uuid::new_v4());
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join(&name);
+        image::RgbImage::new(500, 200).save(&path).unwrap();
+        let data = preview(&dir, &name).unwrap();
+        let jpeg = base64::engine::general_purpose::STANDARD
+            .decode(data.strip_prefix("data:image/jpeg;base64,").unwrap())
+            .unwrap();
+        let image = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!(image.width(), 384);
+        assert!(image.height() < 200);
+        assert!(preview(&dir, path.to_str().unwrap()).is_none());
+        assert!(preview(&dir, &format!("../{name}")).is_none());
+        #[cfg(unix)]
+        {
+            let link = format!("{}.png", uuid::Uuid::new_v4());
+            std::os::unix::fs::symlink(&path, dir.join(&link)).unwrap();
+            assert!(preview(&dir, &link).is_none());
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

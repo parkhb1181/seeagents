@@ -126,7 +126,7 @@ static CLOSING: AtomicBool = AtomicBool::new(false);
 pub(crate) mod test_gate;
 
 /// Run-tracker key of a session, the same one `send_prompt_to_session` uses.
-fn key(provider: ProviderKind, id: &str) -> String {
+pub(crate) fn key(provider: ProviderKind, id: &str) -> String {
     let prefix = match provider {
         ProviderKind::Claude => "claude",
         ProviderKind::Codex => "codex",
@@ -289,6 +289,23 @@ pub async fn stop(provider: ProviderKind, id: &str) -> StopResult {
             }
         }
     }
+}
+
+pub async fn release_for_cli(provider: ProviderKind, id: &str) -> Result<(), String> {
+    if provider == ProviderKind::Codex {
+        return codex::release_for_cli(id).await;
+    }
+    if owns(provider, id) {
+        if is_busy(provider, id)
+            || crate::approvals::waiting(super::cli_name_for_board(provider), id)
+        {
+            return Err("Finish the current turn before opening the CLI".into());
+        }
+        if !close(provider, id).await {
+            return Err("Could not release the current session".into());
+        }
+    }
+    Ok(())
 }
 
 /// End the process SeeAgents runs session `id` in, mid-turn too: the session is
@@ -551,8 +568,8 @@ mod tests {
         let token = own(&mut cmd);
         let mut child = cmd.spawn().unwrap();
         let pid = child.id().unwrap();
-        let mut rec = registry::Record::new(provider, id, registry::Role::Session)
-            .with_process(pid, &token);
+        let mut rec =
+            registry::Record::new(provider, id, registry::Role::Session).with_process(pid, &token);
         rec.state = registry::State::Idle;
         assert_eq!(orphan_pid(&rec), Some(pid));
         registry::put(rec);

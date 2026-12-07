@@ -62,7 +62,17 @@ it('offers earlier pages when loaded events contain no file changes', () => {
 it('shows typing dots in the transcript immediately on send, even before the first recorded message', () => {
   const pending = [{ id: 1, key: 'codex:test', text: 'First prompt', at: 1, state: 'sending' as const }];
   const html = renderToStaticMarkup(<Transcript state={state} pending={pending} live={false} changesOnly={false} />);
-  expect(html).toMatch(/class="tx-inner".*First prompt.*class="tx-live"/);
+  expect(html).toMatch(/class="tx-inner".*First prompt.*class="tx-live".*<span>Thinking<\/span>/);
+});
+
+it('labels an unfinished tool and stops naming it after a result or a new prompt', () => {
+  const command = { offset: 1, index: 0, kind: 'command', text: 'Read src/main.rs', file: '', failed: false, timestamp: '' };
+  const render = (events: typeof command[], pending: Parameters<typeof Transcript>[0]['pending'] = []) =>
+    renderToStaticMarkup(<Transcript state={{ ...state, events }} live pending={pending} changesOnly={false} />);
+  expect(render([command])).toContain('<span>Reading a file</span>');
+  expect(render([command, { ...command, offset: 2, kind: 'result', text: 'done' }])).toContain('<span>Thinking</span>');
+  expect(render([command], [{ id: 1, key: 'codex:test', text: 'Next prompt', at: 1, state: 'sending' }]))
+    .toContain('<span>Thinking</span>');
 });
 
 it('keeps typing dots while awaiting the record after delivery or while running', () => {
@@ -432,4 +442,171 @@ it('hides the preceding agy answer even when it reaches the file after the next 
   expect(render(recorded).split('Next request')).toHaveLength(2);
   feed.set({ ...next, version: 4, segment: 3, text: 'Next reply', done: true, running: false });
   expect(render(recorded).split('Next reply')).toHaveLength(2);
+});
+
+it('collapses interleaved exec and command rows without folding the next reply', () => {
+  const events = ['exec', 'pwd', 'exec', 'exec', 'Reply', 'exec', 'exec'].map((text, offset) => ({
+    text, offset, index: 0, kind: text === 'pwd' ? 'command' : text === 'Reply' ? 'assistant' : 'tool',
+    file: '', failed: false, timestamp: '',
+  }));
+  const html = renderToStaticMarkup(<Transcript state={{ ...state, events }} live changesOnly={false} />);
+  expect(html.match(/class="tx-cmds tx-activity"/g)).toHaveLength(2);
+  expect(html).toMatch(/Activity \(4\).*Reply.*Activity \(2\)/);
+  expect(html).not.toContain('class="muted small tx-tool"');
+});
+
+it('shows the same image attachment in a pending and a recorded message', () => {
+  const note = '[Attached image: /path with spaces/attachments/20d002a2-e6a8-44c5-b9b1-b57b02ee42fb.png]';
+  const recordText = 'My picture\n\n' + note;
+  const pending = [{ id: 1, key: 'codex:test', text: 'My picture', recordText, at: 1, state: 'sending' as const }];
+  const stored = [{ text: recordText, offset: 1, index: 0, kind: 'user', file: '', failed: false, timestamp: '' }];
+  for (const html of [
+    renderToStaticMarkup(<Transcript state={state} live pending={pending} changesOnly={false} />),
+    renderToStaticMarkup(<Transcript state={{ ...state, events: stored }} live={false} changesOnly={false} />),
+  ]) {
+    expect(html).toContain('tx-thumbnail');
+    expect(html).toContain('My picture');
+    expect(html).not.toContain(note);
+  }
+});
+
+it('opens the enclosing activity, command group and exact failed item for a recap jump', () => {
+  const events = ['command', 'command', 'result', 'tool'].map((kind, offset) => ({
+    offset, index: 0, timestamp: '', text: ['pwd', 'cargo test', 'failed line\nsecond detail', 'exec'][offset],
+    kind, file: '', failed: kind === 'result', tool_use_id: ['a', 'b', 'b', 'c'][offset],
+  }));
+  const html = renderToStaticMarkup(<Transcript state={{ ...state, events }} live={false} changesOnly={false}
+    reveal={{ block: '0:0', item: '1:0' }} />);
+  expect(html).toMatch(/data-recap-item="1:0".*?aria-expanded="true"/s);
+  expect(html).toContain('second detail');
+  expect(html).toMatch(/data-recap-item="0:0".*?aria-expanded="false"/s);
+});
+
+it('keeps a history read error distinct from a disconnected live stream', async () => {
+  const { ApiError } = await import('../api');
+  const { createLiveStore } = await import('../lib/useLive');
+  const { I18nContext, translate } = await import('../i18n');
+  const feed = createLiveStore('history-retry');
+  feed.setConnection('receiving');
+  const html = renderToStaticMarkup(<I18nContext.Provider value={{ lang: 'en', t: (key, args) => translate('en', key, args) }}>
+    <Transcript state={{ ...state, error: new ApiError(500, 'read failed') }} feed={feed} live={false} changesOnly={false} />
+  </I18nContext.Provider>);
+  expect(html).toContain('Could not load the transcript.');
+  expect(html).toContain('Reload history');
+  expect(html).not.toContain('Disconnected');
+});
+
+it('distinguishes an unconfirmed quiet turn from provider-confirmed activity', async () => {
+  const { createLiveStore } = await import('../lib/useLive');
+  const feed = createLiveStore('codex:health');
+  for (const provider_active of [false, true]) {
+    feed.set({ generation: 'g', version: provider_active ? 2 : 1, segment: 1, running: true,
+      user: null, done: false, text: '', turn_health: { last_progress_at: 1700000000000, provider_active } });
+    const html = renderToStaticMarkup(<Transcript state={state} live changesOnly={false} feed={feed} />);
+    expect(html).toContain(provider_active ? 'Agent active · last activity' : 'Progress unconfirmed · last activity');
+  }
+});
+
+it('reopens repeated prompts in their original turns and keeps an interrupted reply with its question', async () => {
+  const { createLiveStore } = await import('../lib/useLive');
+  const { observeNewestPage } = await import('../lib/live');
+  const key = 'codex:cold-start-order';
+  const event = (offset: number, kind: string, text: string) => ({
+    offset, index: 0, kind, text, file: '', failed: false, timestamp: new Date(offset * 1000).toISOString(),
+  });
+  const events = [event(1, 'user', 'Repeated question'), event(2, 'assistant', 'Earlier reply'),
+    event(4, 'user', 'Repeated question'), event(5, 'assistant', 'Latest reply')];
+  observeNewestPage(key, events);
+  const restore = (text: string, synced = true, error: Error | null = null) => {
+    const feed = createLiveStore(key);
+    const saved = { generation: 'saved', version: 1, segment: 1, text, user: { text: 'Repeated question', at: 1000 },
+      recovered_at: 3000, done: true, running: false };
+    feed.set(saved);
+    return renderToStaticMarkup(<Transcript state={{ ...state, events, synced, error }} feed={feed} live={false} changesOnly={false} />);
+  };
+  expect(restore('Earlier reply').split('Earlier reply')).toHaveLength(2);
+  const partial = restore('Unrecorded partial answer');
+  expect(partial.indexOf('Unrecorded partial answer')).toBeGreaterThan(partial.indexOf('Earlier reply'));
+  expect(partial.indexOf('Unrecorded partial answer')).toBeLessThan(partial.lastIndexOf('Repeated question'));
+  expect(restore('Unrecorded partial answer', false)).not.toContain('Unrecorded partial answer');
+  expect(restore('Unrecorded partial answer', false, new Error('offline'))).toContain('Unrecorded partial answer');
+});
+
+it('matches a restored answer without provider IDs even when it is clipped and several turns old', async () => {
+  const { createLiveStore } = await import('../lib/useLive');
+  const { sha256 } = await import('@noble/hashes/sha256');
+  const { bytesToHex } = await import('@noble/hashes/utils');
+  const text = 'Long original answer '.repeat(150).trim();
+  const event = (offset: number, kind: string, body: string) => ({
+    offset, kind, text: body, index: 0, timestamp: new Date(offset * 1000).toISOString(), failed: false, file: '',
+  });
+  const events = [event(1, 'user', 'First question'),
+    { ...event(2, 'assistant', 'Long original …'), truncated: true, body_hash: bytesToHex(sha256(text)) },
+    event(4, 'user', 'Second question'), event(5, 'assistant', 'Second reply'),
+    event(6, 'user', 'Third question'), event(7, 'assistant', 'Third reply')];
+  const feed = createLiveStore();
+  feed.set({ version: 2, segment: 1, text, user: null, recovered_at: 3000, done: true, running: false });
+  const html = renderToStaticMarkup(<Transcript state={{ ...state, events }} feed={feed} changesOnly={false} live={false} />);
+  expect(html).toContain('Long original');
+  expect(html).not.toContain('tx-stream');
+});
+
+it('reconciles a short checkpoint only when the identified preview already contains all its text', async () => {
+  const { createLiveStore } = await import('../lib/useLive');
+  const { sha256 } = await import('@noble/hashes/sha256');
+  const { bytesToHex } = await import('@noble/hashes/utils');
+  const partial = 'Initial progress.';
+  const preview = partial + ' More progress.';
+  const hash = bytesToHex(sha256(preview + ' Full output.'));
+  const event = (offset: number, kind: string, text: string) => ({
+    offset, kind, text, index: 0, file: '', failed: false, timestamp: new Date(offset * 1000).toISOString(),
+  });
+  const records = [event(1, 'user', 'First question'),
+    { ...event(2, 'assistant', preview + '\n…'), truncated: true, body_hash: hash, turn_id: 'turn-1', message_id: 'reply-1' },
+    event(4, 'user', 'Later question'), event(5, 'assistant', 'Another reply')];
+  const restore = (text: string, message_id?: string) => {
+    const feed = createLiveStore();
+    feed.set({ version: 2, segment: 1, text, message_id, turn_id: 'turn-1', user: null,
+      recovered_at: 3000, done: true, running: false, end_reason: 'interrupted' });
+    return renderToStaticMarkup(<Transcript state={{ ...state, events: records }} feed={feed} changesOnly={false} live={false} />);
+  };
+  expect(restore(partial, 'reply-1').split(partial)).toHaveLength(2);
+  expect(restore(partial, 'reply-2')).toContain('tx-stream');
+  expect(restore(partial)).toContain('tx-stream');
+  expect(restore('Independent wording', 'reply-1')).toContain('tx-stream');
+  expect(restore(preview + ' More than the preview', 'reply-1')).toContain('tx-stream');
+  expect(restore(preview + '\n…', 'reply-1')).toContain('tx-stream');
+});
+
+it('puts an unconfirmed restored send before a later recorded answer and preserves its recovery actions', () => {
+  const text = 'Unconfirmed first question';
+  const events = [{ offset: 2, index: 0, kind: 'assistant', text: 'Later recorded answer', file: '', failed: false,
+    timestamp: new Date(2000).toISOString() }];
+  const pending = [{ id: 3, key: 'codex:restore', at: 1000, text, state: 'unconfirmed' as const }];
+  const html = renderToStaticMarkup(<Transcript state={{ ...state, events }} pending={pending} changesOnly={false} live={false} />);
+  expect(html).toContain(text);
+  expect(html.indexOf(text)).toBeLessThan(html.indexOf('Later recorded answer'));
+  expect(html).toContain('tx-pending-fail');
+});
+
+it('keeps the interrupted turn visible after restart, including after its answer was recorded', async () => {
+  const { createLiveStore } = await import('../lib/useLive');
+  const event = (offset: number, kind: string, text: string) => ({
+    offset, kind, text, index: 0, file: '', failed: false, turn_id: 'a', timestamp: new Date(offset * 1000).toISOString(),
+  });
+  const feed = createLiveStore();
+  const render = (text: string) => {
+    feed.set({ done: true, running: false, version: 2, segment: 1, text, turn_id: 'a', user: null,
+      end_reason: 'interrupted', recovered_at: 2500 });
+    const events = [event(1, 'user', 'Question'), event(2, 'assistant', 'Earlier answer'), event(3, 'interrupted', ''),
+      event(4, 'user', 'Later question')];
+    return renderToStaticMarkup(<Transcript state={{ ...state, events }} feed={feed} live={false} changesOnly={false} />);
+  };
+  for (const answer of ['Earlier answer', 'Unrecorded partial reply']) {
+    const html = render(answer);
+    expect(html.split('Reply interrupted.')).toHaveLength(2);
+    expect(html.indexOf(answer)).toBeGreaterThan(-1);
+    expect(html.indexOf(answer)).toBeLessThan(html.indexOf('Reply interrupted.'));
+    expect(html.indexOf('Reply interrupted.')).toBeLessThan(html.indexOf('Later question'));
+  }
 });

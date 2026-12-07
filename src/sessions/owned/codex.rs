@@ -161,6 +161,7 @@ struct Thread {
     /// not seen yet.
     unsure: bool,
     compacting: bool,
+    goal_active: bool,
     /// Model / effort / tier the thread's turns run with, as far as we set them.
     applied: Choice,
     /// Messages whose choice differs from the running turn's: started in order once
@@ -180,6 +181,7 @@ impl Thread {
             starting: 0,
             unsure: false,
             compacting: false,
+            goal_active: false,
             applied: Choice::default(),
             queued: VecDeque::new(),
         }
@@ -716,6 +718,12 @@ fn open_params(thread: Option<&str>, cwd: Option<&Path>, choice: &Choice) -> Val
     let mut p = json!({
         "approvalPolicy": choice.approval.as_deref().unwrap_or("on-request"),
     });
+    let session = thread.map(|id| format!("codex:{id}"));
+    if let Some(limit) =
+        crate::delegate::agent_limit(&crate::settings::current(), session.as_deref())
+    {
+        p["config"] = json!({ "agents.max_threads": limit });
+    }
     if let Some(r) = &choice.reviewer {
         p["approvalsReviewer"] = json!(r);
     }
@@ -1239,6 +1247,14 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
         }
         Frame::Notification { method, params } => match turn_event(&method, &params) {
             None => {
+                if matches!(
+                    method.as_str(),
+                    "thread/goal/updated" | "thread/goal/cleared"
+                ) && let Some(thread) = thread_of(&params)
+                    && let Some(t) = state().threads.get_mut(&thread)
+                {
+                    t.goal_active = str_at(&params, "/goal/status") == Some("active");
+                }
                 if method == "thread/compacted"
                     && let Some(thread) = thread_of(&params)
                 {
@@ -1283,7 +1299,7 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                     }
                     st.files.insert(item, text);
                 }
-                if let Some(ev) = live::codex_event(&method, &params)
+                if (method.starts_with("item/") || method == "thread/compacted")
                     && let Some(thread) = thread_of(&params)
                 {
                     let current = str_at(&params, "/turnId").is_none_or(|turn| {
@@ -1293,7 +1309,11 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                             .is_none_or(|t| t.accepts_live(turn, method == "item/completed"))
                     });
                     if current {
-                        live::apply(CODEX, &thread, ev);
+                        if let Some(ev) = live::codex_event(&method, &params) {
+                            live::apply(CODEX, &thread, ev);
+                        } else {
+                            live::progress(CODEX, &thread);
+                        }
                     }
                 }
             }
@@ -1417,8 +1437,27 @@ fn exit_notice(t: &Thread, reason: &str) -> Option<String> {
 /// The end of a turn (or of whatever runs in `thread`): busy off, the live view
 /// ended, asks dropped, a failure noted; then the next queued message starts.
 fn finish(thread: &str, turn: Option<&str>, error: Option<String>, interrupted: bool) {
+    finish_checked(thread, turn, error, interrupted, None);
+}
+
+fn finish_checked(
+    thread: &str,
+    turn: Option<&str>,
+    error: Option<String>,
+    interrupted: bool,
+    generation: Option<u64>,
+) {
     let (current, next) = {
         let mut st = state();
+        if let Some(generation) = generation
+            && (st.generation != generation
+                || !st
+                    .threads
+                    .get(thread)
+                    .is_some_and(|t| t.turn.as_deref() == turn && t.starting == 0))
+        {
+            return;
+        }
         match st.threads.get_mut(thread) {
             Some(t) => {
                 let current = t.settle(turn);
@@ -1459,6 +1498,56 @@ fn finish(thread: &str, turn: Option<&str>, error: Option<String>, interrupted: 
     start_queued(thread, next);
 }
 
+/// Read-only reconciliation after a quiet turn. Idle alone does not identify
+/// which turn ended, so only settle a terminal record with the exact turn id.
+pub(super) async fn check_quiet_turn(thread: &str, observed_turn: Option<&str>) -> bool {
+    let (generation, turn) = {
+        let st = state();
+        let Some(t) = st.threads.get(thread).filter(|t| t.active()) else {
+            return false;
+        };
+        if observed_turn.is_some() && observed_turn != t.turn.as_deref() {
+            return false;
+        }
+        (st.generation, t.turn.clone())
+    };
+    let timeout = Duration::from_secs(5);
+    let Ok(info) = request("thread/read", json!({"threadId":thread}), None, timeout).await else {
+        return false;
+    };
+    match str_at(&info, "/thread/status/type") {
+        Some("active") => return true,
+        Some("idle" | "systemError") => {}
+        _ => return false,
+    }
+    let Some(turn) = turn else { return false };
+    let params =
+        json!({"threadId":thread,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"});
+    let Ok(history) = request("thread/turns/list", params, None, timeout).await else {
+        return false;
+    };
+    if let Some(last) = history.pointer("/data/0")
+        && last["id"].as_str() == Some(turn.as_str())
+    {
+        let status = last["status"].as_str();
+        if matches!(status, Some("completed" | "interrupted" | "failed")) {
+            let error = (status == Some("failed")).then(|| {
+                str_at(last, "/error/message")
+                    .unwrap_or("The turn failed")
+                    .to_owned()
+            });
+            finish_checked(
+                thread,
+                Some(turn.as_str()),
+                error,
+                status == Some("interrupted"),
+                Some(generation),
+            );
+        }
+    }
+    false
+}
+
 /// Start a message `Thread::take_next` took off the queue (its start is already
 /// counted, so nothing lets go of the thread before the request is out).
 fn start_queued(thread: &str, next: Option<(String, Choice)>) {
@@ -1482,6 +1571,85 @@ pub(super) fn idle_threads() -> Vec<(String, Duration)> {
         .filter(|(id, t)| !t.active() && !crate::approvals::waiting("codex", id))
         .map(|(id, t)| (id.clone(), t.last_used.elapsed()))
         .collect()
+}
+
+async fn request_goal(
+    thread: &str,
+    command: &crate::sessions::GoalCommand,
+) -> Result<Value, String> {
+    use crate::sessions::GoalCommand::*;
+    let mut params = json!({ "threadId": thread });
+    let method = match command {
+        Get => "thread/goal/get",
+        Clear => "thread/goal/clear",
+        Set { objective } => {
+            params["objective"] = json!(objective.trim());
+            params["status"] = json!("active");
+            "thread/goal/set"
+        }
+        Pause | Resume => {
+            params["status"] = json!(if matches!(command, Pause) {
+                "paused"
+            } else {
+                "active"
+            });
+            "thread/goal/set"
+        }
+    };
+    if !matches!(command, Get) {
+        params["origin"] = json!("user");
+    }
+    let result = request(method, params, None, REQUEST_TIMEOUT).await?;
+    if let Some(t) = state().threads.get_mut(thread) {
+        t.last_used = Instant::now();
+        t.goal_active = str_at(&result, "/goal/status") == Some("active");
+    }
+    Ok(result)
+}
+
+pub async fn goal(
+    bin: &Path,
+    thread: &str,
+    cwd: Option<&Path>,
+    command: &crate::sessions::GoalCommand,
+) -> Result<Value, String> {
+    let _ops = OPS.read().await;
+    ensure(bin).await?;
+    if !holds(thread)
+        && matches!(
+            command,
+            crate::sessions::GoalCommand::Set { .. } | crate::sessions::GoalCommand::Resume
+        )
+    {
+        let picks = crate::sessions::perm::get(CODEX, thread);
+        let dir = resume(thread, cwd, &queued_choice(&Choice::default(), &picks)).await?;
+        hold_with_cwd(thread, dir.as_deref().or(cwd));
+    }
+    request_goal(thread, command).await
+}
+
+/// Release an idle writer before opening this exact conversation in the interactive CLI.
+pub(super) async fn release_for_cli(thread: &str) -> Result<(), String> {
+    let _ops = OPS.write().await;
+    {
+        let st = state();
+        let Some(t) = st.threads.get(thread) else {
+            return Ok(());
+        };
+        if t.active() || t.goal_active || crate::approvals::waiting("codex", thread) {
+            return Err("Finish the current turn or pause its goal before opening the CLI".into());
+        }
+    }
+    request(
+        "thread/unsubscribe",
+        json!({ "threadId": thread }),
+        None,
+        REQUEST_TIMEOUT,
+    )
+    .await?;
+    state().threads.remove(thread);
+    registry::remove(&key(CODEX, thread));
+    Ok(())
 }
 
 /// Ask Codex to summarise a held thread (`thread/compact/start`); `thread/compacted`
@@ -1542,6 +1710,7 @@ pub(super) async fn sweep(limit: Duration) {
             .iter()
             .filter(|(id, t)| {
                 !t.active()
+                    && !t.goal_active
                     && t.last_used.elapsed() >= limit
                     && !crate::approvals::waiting("codex", id)
             })
@@ -1942,6 +2111,18 @@ pub async fn start(
     choice: &Choice,
     picks: &crate::sessions::perm::Picks,
 ) -> Result<String, String> {
+    start_bound(bin, cwd, prompt, choice, picks, |_| Ok(())).await
+}
+
+/// Link a provider-issued id to its chat before the first instruction can be delivered.
+pub(crate) async fn start_bound(
+    bin: &Path,
+    cwd: &Path,
+    prompt: &str,
+    choice: &Choice,
+    picks: &crate::sessions::perm::Picks,
+    bind: impl FnOnce(&str) -> Result<(), String> + Send,
+) -> Result<String, String> {
     let _ops = OPS.read().await;
     ensure(bin).await?;
     let mut params = open_params(None, Some(cwd), choice);
@@ -1953,8 +2134,13 @@ pub async fn start(
         .ok_or("codex app-server did not name the thread it started")?
         .to_owned();
     crate::sessions::perm::initialize(CODEX, &id, picks).await?;
+    bind(&id)?;
     hold_with_cwd(&id, Some(cwd));
-    turn(&id, prompt, choice).await?;
+    if let Some(command) = crate::sessions::GoalCommand::for_new_session(prompt)? {
+        request_goal(&id, &command).await?;
+    } else {
+        turn(&id, prompt, choice).await?;
+    }
     Ok(id)
 }
 
@@ -2833,7 +3019,13 @@ mod tests {
             assert!(!t.active(), "nothing left running or queued");
         }
         assert!(!super::super::is_busy(CODEX, id));
-        assert!(!run_tracker().lock().unwrap().last_error.contains_key(&key(CODEX, id)));
+        assert!(
+            !run_tracker()
+                .lock()
+                .unwrap()
+                .last_error
+                .contains_key(&key(CODEX, id))
+        );
         state().threads.remove(id);
         registry::remove(&key(CODEX, id));
     }

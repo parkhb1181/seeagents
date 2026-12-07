@@ -21,8 +21,8 @@ export const DEFAULT_SETTINGS: Settings = {
     claudePath: null,
     codexPath: null,
     staleMinutes: 30,
-    doneHideMinutes: 30,
-    boardHours: 24,
+    doneHideMinutes: 0,
+    boardHours: 720,
     processProbe: true,
     restoreLayout: true,
     autoCompact: true,
@@ -43,6 +43,6 @@ export const DEFAULT_SETTINGS: Settings = {
     quietHours: { enabled: false, start: '22:00', end: '08:00' },
   },
   refresh: { quota: 'adaptive' },
-  privacy: { mask: false, redactSecrets: true, telemetry: false },
+  privacy: { localSessionsOnly: false, mask: false, redactSecrets: true, telemetry: false },
   updates: { auto: true, channel: 'stable' },
 };

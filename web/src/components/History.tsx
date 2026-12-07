@@ -18,7 +18,7 @@ const PAGE_SIZE = 60;
 const HISTORY_LIMIT = 200; // Server cap in board/history.rs.
 const DEBOUNCE_MS = 250;
 
-/** "Past sessions": every session on this computer, not only the board's last day. */
+/** "Past sessions": sessions last active more than 30 days ago. */
 export function PastSessions({
   query,
   active = true,
@@ -53,7 +53,7 @@ export function PastSessions({
     let live = true;
     const id = setTimeout(
       () => {
-        api.getHistory(query.trim(), limit).then(
+        api.getHistory(query.trim(), limit, true).then(
           (page) => {
             if (!live) return;
             setItems(page.items);

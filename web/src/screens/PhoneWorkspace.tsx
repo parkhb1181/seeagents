@@ -1,3 +1,4 @@
+import { refreshErrorStatus } from '../lib/poll';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft } from 'lucide-react';
 import { Sidebar } from '../components/Sidebar';
@@ -93,7 +94,7 @@ export function PhoneWorkspace({ openParam, solo }: { openParam: string | null; 
     </Button>
   </header>;
   return <div className={`app phone-stack${conversation ? ' is-conversation' : ''}`}>
-    {board.error && board.data && !revoked && <p className="banner" role="status">{t('state.reconnecting')}</p>}
+    {board.error && board.data && !revoked && <p className="banner" role="status">{t(refreshErrorStatus(board.error))}</p>}
     {phoneMode() && board.data && !verified && !board.error && <p className="banner" role="status">{t('phoneApp.updating')}</p>}
     {saveError && <p className="banner inline-error" role="alert">{t('common.failed', { msg: saveError })}</p>}
     {!revoked && (phoneMode() ? <ApprovalsBar remoteList={approvals} /> : <ApprovalsBar />)}

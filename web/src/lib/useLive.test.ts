@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { api, ApiError } from '../api';
-import { createLiveStore, startLiveFollow } from './useLive';
+import { createLiveStore, restoreDisplayedReply, startLiveFollow } from './useLive';
 import { findReplyRecord } from '../components/LiveTail';
 import { observeNewestPage, type LiveSnapshot } from './live';
 import type { Block } from './blocks';
@@ -20,22 +20,20 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it('resumes at the last complete SSE id, recovering missing text and done from the first snapshot', async () => {
+it('recovers an incomplete SSE frame from the first finite snapshot', async () => {
   const store = createLiveStore();
   const refresh = vi.fn();
   const wire = (snap: LiveSnapshot) => `id: ${snap.generation}:${snap.version}\ndata: ${JSON.stringify(snap)}\n\n`;
   const fetch = vi.fn().mockResolvedValueOnce(new Response(wire(partial) + 'id: first:8\ndata: {"text":'))
-    .mockImplementationOnce(async () => new Response(new ReadableStream({
-      start(c) { c.enqueue(new TextEncoder().encode(wire(final))); },
-    })));
+    .mockResolvedValueOnce(Response.json(final));
   vi.stubGlobal('fetch', fetch);
   follow = startLiveFollow(store, 'claude', 'fake', refresh);
   await vi.advanceTimersByTimeAsync(0);
-  expect(store.connection()).toBe('disconnected');
+  expect(store.connection()).toBe('receiving');
   expect(store.replies()[0].snap).toEqual(partial);
   expect(store.cursor()).toBe('first:1');
   await vi.advanceTimersByTimeAsync(1100);
-  expect(fetch.mock.calls[1][1].headers['Last-Event-ID']).toBe('first:1');
+  expect(fetch.mock.calls[1][0]).toContain('?snapshot=true');
   expect(store.connection()).toBe('receiving');
   expect(store.get()).toEqual(final);
   expect(refresh).toHaveBeenCalledTimes(2);
@@ -89,7 +87,7 @@ it('retries a 401 after a new ticket and preserves an interrupted answer across 
   expect(findReplyRecord(store.replies()[0], [{ kind: 'say', key: '90:1', text: final.text }], false)).toBe('90:1');
 });
 
-it('wakes a stalled stream after sleep, and reopens immediately on foreground or online recovery', async () => {
+it('wakes a stalled stream after sleep, and reopens immediately on foreground without disrupting a healthy loopback connection', async () => {
   const store = createLiveStore();
   const transport = vi.spyOn(api, 'followLive').mockImplementation(async (_p, _id, receive, signal) => {
     receive(partial, 'first:1');
@@ -99,14 +97,55 @@ it('wakes a stalled stream after sleep, and reopens immediately on foreground or
   vi.setSystemTime(Date.now() + 120_000);
   await vi.advanceTimersByTimeAsync(5000);
   expect(transport).toHaveBeenCalledTimes(2);
+  window.dispatchEvent(new Event('offline'));
+  expect(store.connection()).toBe('receiving');
   window.dispatchEvent(new Event('online'));
   await vi.advanceTimersByTimeAsync(0);
-  expect(transport).toHaveBeenCalledTimes(3);
+  expect(transport).toHaveBeenCalledTimes(2);
   follow.stop(); // hidden pane
   expect(store.get()?.text).toBe(partial.text);
   follow = startLiveFollow(store, 'claude', 'fixture', vi.fn());
-  expect(transport).toHaveBeenCalledTimes(4);
+  expect(transport).toHaveBeenCalledTimes(3);
   expect(transport.mock.calls.at(-1)?.[4]).toBe('first:1');
+});
+
+it('restores the visible interrupted reply when reopening a session without a running provider', async () => {
+  const interrupted = { ...partial, running: false, done: true, end_reason: 'interrupted' as const };
+  vi.spyOn(api, 'liveSnapshot').mockResolvedValue(interrupted);
+  const store = createLiveStore('codex:fixture');
+  await restoreDisplayedReply(store, 'codex', 'fixture', new AbortController().signal);
+  expect(store.replies().map(r => r.snap)).toEqual([interrupted]);
+  expect(store.connection()).toBe('idle');
+});
+
+it('recovers the complete answer when a stream stays open after its last text frame', async () => {
+  const store = createLiveStore();
+  const transport = vi.spyOn(api, 'followLive').mockImplementation(async (_p, _id, receive, signal) => {
+    receive(partial, 'first:1');
+    await new Promise(resolve => signal.addEventListener('abort', resolve));
+  });
+  const read = vi.spyOn(api, 'liveSnapshot').mockResolvedValueOnce(partial).mockResolvedValue(final);
+  follow = startLiveFollow(store, 'codex', 'fixture', vi.fn());
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(transport).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(store.get()).toEqual(final);
+  expect(store.cursor()).toBe('first:9');
+  expect(store.replies()).toHaveLength(1);
+  expect(transport).toHaveBeenCalledTimes(2);
+});
+
+it('recovers a first answer even when the stream never delivers its opening frame', async () => {
+  const store = createLiveStore();
+  vi.spyOn(api, 'followLive').mockImplementation(async (_p, _id, _receive, signal) => {
+    await new Promise(resolve => signal.addEventListener('abort', resolve));
+  });
+  vi.spyOn(api, 'liveSnapshot').mockResolvedValue(final);
+  follow = startLiveFollow(store, 'codex', 'fixture', vi.fn());
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(store.get()).toEqual(final);
+  expect(store.connection()).toBe('receiving');
 });
 
 it('counts keepalive bytes as activity and aborts a silent fetch', async () => {
@@ -203,6 +242,17 @@ it('drops a finished reply that never matched once a later reply is recorded', (
   expect(store.replies().map(r => r.snap.text)).toEqual(['Next answer']);
 });
 
+it('retains interrupted text and ignores delayed frames from the previous server', () => {
+  const store = createLiveStore();
+  store.set(partial);
+  const newReply = { ...final, generation: 'second', text: 'Recovered turn' };
+  store.set(newReply);
+  store.confirm(store.replies()[1], '4:0');
+  store.set(final);
+  expect(store.get()).toEqual(newReply);
+  expect(store.replies()[0].snap).toMatchObject({ text: partial.text, end_reason: 'interrupted' });
+});
+
 it('does not resurrect an earlier snapshot delivered after the next turn starts', () => {
   const store = createLiveStore('antigravity:stale');
   store.set(final);
@@ -240,4 +290,104 @@ it('does not carry a confirmed ACP reply into a new prompt identity with the sam
   expect(store.replies()).toEqual([]);
   store.set({ ...next, version: next.version + 1, text: 'New answer' });
   expect(store.replies().map(r => r.snap.text)).toEqual(['New answer']);
+});
+
+it('uses finite reads to finish a turn while the event stream remains unavailable', async () => {
+  const store = createLiveStore();
+  let snapshots = 0;
+  vi.spyOn(api, 'followLive').mockImplementation(async (_p, _id, receive, _signal, _cursor, snapshotOnly) => {
+    if (!snapshotOnly) {
+      receive(partial);
+      throw new TypeError('stream ended');
+    }
+    snapshots++;
+    receive(final);
+  });
+  follow = startLiveFollow(store, 'codex', 'fixture', vi.fn());
+  await vi.advanceTimersByTimeAsync(1500);
+  expect(snapshots).toBe(1);
+  expect(store.connection()).toBe('receiving');
+  expect(store.get()).toEqual(final);
+});
+
+it('reports a sustained desktop outage until a successful retry', async () => {
+  const store = createLiveStore();
+  const transport = vi.spyOn(api, 'followLive').mockRejectedValue(new TypeError('offline'));
+  follow = startLiveFollow(store, 'codex', 'fixture', vi.fn());
+  await vi.advanceTimersByTimeAsync(2499);
+  expect(store.connection()).toBe('connecting');
+  await vi.advanceTimersByTimeAsync(1);
+  expect(store.connection()).toBe('disconnected');
+  transport.mockImplementation(async (_provider, _id, receive, signal) => {
+    receive(partial);
+    await new Promise(resolve => signal.addEventListener('abort', resolve));
+  });
+  window.dispatchEvent(new Event('online'));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(store.connection()).toBe('receiving');
+});
+
+it('releases unfocused streams immediately and updates their partial and final replies', async () => {
+  const store = createLiveStore();
+  const signals: AbortSignal[] = [];
+  const snapshots = [partial, final];
+  vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+    signals.push(init.signal);
+    const snap = snapshots.shift();
+    expect(_url).toContain('?snapshot=true');
+    return Response.json(snap);
+  }));
+  const refresh = vi.fn();
+  follow = startLiveFollow(store, 'codex', 'fixture', refresh, false);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(store.get()).toEqual(partial);
+  expect(signals[0].aborted).toBe(true);
+  await vi.advanceTimersByTimeAsync(1200);
+  expect(store.get()).toEqual(final);
+  expect(signals[1].aborted).toBe(true);
+  expect(store.connection()).toBe('receiving');
+  expect(refresh).toHaveBeenCalledTimes(2);
+});
+
+it('continues a mock turn between one-shot snapshots without replaying it when a pane refocuses', async () => {
+  const { mockLive, mockRequest } = await import('../mock/server');
+  const { SESSIONS } = await import('../mock/fixtures');
+  const { provider, id } = SESSIONS.find(s => s.session.provider === 'codex')!.session;
+  const ctl = new AbortController();
+  const received = vi.fn();
+  const send = mockRequest('POST', '/api/sessions/send', { provider, session_id: id, prompt: 'snapshot test' });
+  await vi.advanceTimersByTimeAsync(300);
+  await send;
+  await mockLive(provider, id, received, ctl.signal, true);
+  expect(received).toHaveBeenCalledTimes(1);
+  expect(received.mock.calls[0][0]).toMatchObject({ running: true, user: { text: 'snapshot test' } });
+  await vi.advanceTimersByTimeAsync(60_000);
+  await mockLive(provider, id, received, ctl.signal, true);
+  expect(received).toHaveBeenCalledTimes(2);
+  const done = received.mock.calls[1][0];
+  expect(done).toMatchObject({ done: true, running: false });
+  const active = mockLive(provider, id, received, ctl.signal);
+  expect(received.mock.calls[2][0]).toEqual(done);
+  ctl.abort();
+  await active;
+});
+
+it('recovers a silent open stream when its independent progress reads also fail', async () => {
+  const store = createLiveStore();
+  const probes = vi.spyOn(api, 'liveSnapshot').mockRejectedValue(new TypeError('read timed out'));
+  let streams = 0;
+  vi.spyOn(api, 'followLive').mockImplementation(async (_p, _id, receive, signal, _cursor, snapshotOnly) => {
+    if (snapshotOnly) { receive(final); return; }
+    streams++;
+    receive(partial);
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+  });
+  follow = startLiveFollow(store, 'codex', 'quiet-socket', vi.fn());
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(probes).toHaveBeenCalledTimes(1);
+  expect(store.get()).toEqual(partial);
+  await vi.advanceTimersByTimeAsync(5500);
+  expect(streams).toBe(1);
+  expect(store.get()).toEqual(final);
+  expect(store.connection()).toBe('receiving');
 });

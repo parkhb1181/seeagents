@@ -438,7 +438,7 @@ export function findSession(provider: string, id: string): MockSession | undefin
 const boardStartedAt = Date.now();
 
 export function buildBoard(): BoardSnapshot {
-  const groups: BoardSnapshot['groups'] = { running: [], needs: [], failed: [], stopped: [], done: [] };
+  const groups: BoardSnapshot['groups'] = { running: [], needs: [], failed: [], stopped: [], unknown: [], done: [] };
   let totalSubs = 0;
   for (const m of SESSIONS) {
     const all = sessionEvents(m);

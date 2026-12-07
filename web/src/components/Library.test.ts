@@ -31,7 +31,7 @@ it('keeps the provider locked to Antigravity when editing a continuation', () =>
     last_run: null, last_error: null, runs: 0, next_run: null,
   };
   const html = renderToStaticMarkup(createElement(ScheduleForm, { ...props, initial }));
-  expect(html).toMatch(/aria-pressed="true"[^>]*>.*?Antigravity/);
+  expect(html).toMatch(/type="radio"[^>]*checked=""[^>]*\/>.*?Antigravity/);
   expect(html).not.toContain('Claude Code');
   expect(html).not.toContain('Codex');
 });

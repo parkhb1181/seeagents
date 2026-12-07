@@ -16,20 +16,68 @@ export function apiToken(): string | null {
   }
 }
 
-function remember(token: string): void {
-  try {
-    localStorage.setItem(KEY, token);
-  } catch {
-    // Private mode or blocked storage: this page still works until it is reloaded.
-  }
-  memory = token;
+// Keep the credential this window received even if another window changes the
+// shared value, including across a WebView reload.
+let memory: string | null = null;
+const rejected = new Set<string | null>();
+const changedEvent = 'seeagents:credentials-changed';
+
+function windowToken(): string | null {
+  if (memory) return memory;
+  try { return sessionStorage.getItem(KEY); } catch { return null; }
 }
 
-let memory: string | null = null;
+function remember(token: string): void {
+  memory = token;
+  rejected.delete(token);
+  try { sessionStorage.setItem(KEY, token); } catch { /* Memory covers this window. */ }
+  try { localStorage.setItem(KEY, token); } catch { /* Storage can be unavailable. */ }
+  window.dispatchEvent(new Event(changedEvent));
+}
 
-/** The token to send: stored, or the one this page received when storage is blocked. */
+function candidates(): (string | null)[] {
+  const values = [...new Set([windowToken(), apiToken()].filter((v): v is string => Boolean(v)))];
+  return values.length ? values : [null];
+}
+
 export function currentToken(): string | null {
-  return apiToken() ?? memory;
+  return candidates().find(token => !rejected.has(token)) ?? null;
+}
+
+let requestedSignIn = false;
+function restoreDesktopSignIn(): void {
+  if (typeof window === 'undefined' || !(window as Window & { __seeagentsNativeSignIn?: boolean }).__seeagentsNativeSignIn || requestedSignIn) return;
+  const cooldownKey = 'seeagents.lastNativeSignIn';
+  try {
+    if (Date.now() - Number(sessionStorage.getItem(cooldownKey)) < 60_000) return;
+    sessionStorage.setItem(cooldownKey, String(Date.now()));
+  } catch { /* The in-memory guard still prevents duplicate navigation. */ }
+  requestedSignIn = true;
+  location.assign('/__seeagents/reauth');
+}
+
+/** Only the local guard's explicit pre-dispatch denial permits another attempt.
+ * Never repeat a request after a timeout, network loss or provider error. */
+export async function fetchLocalApi(path: string, init: RequestInit): Promise<Response> {
+  const attempted = new Set<string | null>();
+  let last: Response | undefined;
+  for (;;) {
+    const token = candidates().find(value => !attempted.has(value) && !rejected.has(value));
+    if (token === undefined) {
+      restoreDesktopSignIn();
+      return last ?? Response.json({ error: 'unauthorized' }, { status: 401 });
+    }
+    attempted.add(token);
+    const headers = new Headers(init.headers);
+    if (token) headers.set('Authorization', 'Bearer ' + token);
+    const res = await fetch(path, { ...init, headers });
+    if (res.status !== 401) return res;
+    const body = await res.clone().json().catch(() => null);
+    if (body?.error !== 'unauthorized' || res.headers.get('X-SeeAgents-Auth') !== 'rejected') return res;
+    rejected.add(token);
+    if (rejected.size > 12) rejected.delete(rejected.values().next().value ?? null);
+    last = res;
+  }
 }
 
 /** `?token=` / `?ticket=` taken out of a URL, and the URL without them. */
@@ -71,8 +119,9 @@ export async function bootstrapAuth(): Promise<void> {
 /** A newly opened desktop window or browser ticket signs this origin in again. */
 export function onNewCredentials(wake: () => void): () => void {
   const changed = (event: StorageEvent) => {
-    if (event.key === KEY && event.newValue) wake();
+    if (event.key === KEY && event.newValue) { rejected.delete(event.newValue); wake(); }
   };
   window.addEventListener('storage', changed);
-  return () => window.removeEventListener('storage', changed);
+  window.addEventListener(changedEvent, wake);
+  return () => { window.removeEventListener('storage', changed); window.removeEventListener(changedEvent, wake); };
 }

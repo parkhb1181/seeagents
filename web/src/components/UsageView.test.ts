@@ -2,6 +2,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it, vi } from 'vitest';
 import { csvText, dailyTokens, projectFolderName, UsageTables, UsageView } from './UsageView';
+import * as poll from '../lib/poll';
 import type { PublicAccount, UsageRow } from '../types';
 
 const accounts = [{
@@ -21,6 +22,19 @@ const row: UsageRow = {
   day: '2026-12-04', provider: 'codex', model: 'gpt-demo', project: '/Users/demo/work/repo',
   input: 10, output: 20, cache_read: 30, cache_write: 40, cost: 0.5, price_source: 'list',
 };
+
+it('shows new tokens even when two large totals round to the same compact label', () => {
+  const read = vi.spyOn(poll, 'usePoll');
+  try {
+    for (const total of [19_031_552_225, 19_032_475_125]) {
+      read.mockReturnValue({ data: [{ ...row, input: total - 90 }], error: null,
+        loading: false, refresh: vi.fn(), set: vi.fn() });
+      expect(renderToStaticMarkup(createElement(UsageView))).toContain(`<strong>${total.toLocaleString('en')}</strong>`);
+    }
+  } finally {
+    read.mockRestore();
+  }
+});
 
 it('keeps formula-looking model and project names as text', () => {
   for (const name of ['=1+1', '  +1', '-1', '@project', '\tname', '\rname']) {

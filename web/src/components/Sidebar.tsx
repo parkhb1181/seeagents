@@ -49,9 +49,11 @@ export const Sidebar = memo(function Sidebar({
   onOpenWindow,
   onDragStart,
   libraryView,
+  accountsOpen = false,
   onNewSession,
   onPalette,
   onAgent,
+  onRequest,
   onLibrary,
   onTrashed,
 }: {
@@ -76,9 +78,11 @@ export const Sidebar = memo(function Sidebar({
   onDragStart: (session: BoardSession, e: ReactMouseEvent) => void;
   /** The library page open in the main area, if any. */
   libraryView: LibraryView | null;
+  accountsOpen?: boolean;
   onNewSession: () => void;
   onPalette: () => void;
   onAgent?: OpenAgent;
+  onRequest?: (ref: PaneRef) => void;
   onLibrary: (view: LibraryView) => void;
   /** A session was moved to the trash: close the pane showing it. */
   onTrashed?: (ref: PaneRef) => void;
@@ -189,6 +193,7 @@ export const Sidebar = memo(function Sidebar({
   }, [updateMany, focusAfterMove]);
   const archiveMenu = useSessionContextMenu(setMenuFor);
   const expression = useMemo(() => expressionFor(sessions), [sessions]);
+  const markStatus = expression === 'idle' ? undefined : t(`status.${expression}`);
   const trimmed = query.trim();
   // The box filters the list; Enter searches inside the conversations (library search).
   const searchConversations = () => {
@@ -296,16 +301,17 @@ export const Sidebar = memo(function Sidebar({
     );
   };
 
-  const foot = <SidebarFoot compact={!open} usageOn={libraryView === 'usage'} onUsage={() => onLibrary('usage')}
-    agents={onAgent && <AgentsButton sessions={sessions} onOpen={onAgent} />} />;
+  const foot = <SidebarFoot compact={!open} accountsOpen={accountsOpen}
+    agents={onAgent && <AgentsButton sessions={sessions} onOpen={onAgent} focusedKey={focusedKey}
+      waiting={sessions.filter(s => s.status === 'needs' && !meta[sessionKey(s)]?.archived)} onRequest={onRequest ?? onOpen} />} />;
 
   if (!open) {
     return (
       <nav className="side-rail" aria-label={t('sidebar.label')}>
-        {toggle}
-        <a href="#/" className="rail-mark" aria-label={t('nav.workspace')}>
-          <Mark size={24} expression={expression} />
+        <a href="#/" className="rail-mark" title={markStatus} aria-description={markStatus} aria-label={t('nav.workspace')}>
+          <Mark size={22} />
         </a>
+        {toggle}
         <span className="grow" />
         {foot}
       </nav>
@@ -316,8 +322,7 @@ export const Sidebar = memo(function Sidebar({
   return (
     <nav className="sidebar" aria-label={t('sidebar.label')} hidden={!active} inert={!active}>
       <div className="sidebar-head">
-        <a href="#/" className="brand" aria-label={t('nav.workspace')}>
-          <Mark size={22} expression={expression} />
+        <a href="#/" className="brand" title={markStatus} aria-description={markStatus} aria-label={t('nav.workspace')}>
           <Wordmark />
         </a>
         <span className="grow" />

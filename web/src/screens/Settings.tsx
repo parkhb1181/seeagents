@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { X } from 'lucide-react';
+import { DelegateModelPicker, NewSessionModelPicker } from '../components/DelegateModelPicker';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
 import { PriceEditor, ThresholdEditor } from '../components/QuotaSettings';
@@ -13,6 +14,7 @@ import { useDashboard, useSettings } from '../state/app';
 import type { LangSetting, PairingOffer, QuotaRefresh, RemoteStatus, Settings as SettingsShape } from '../types';
 
 type Row =
+  | { kind: 'newSessionModel' | 'delegateModel'; label: string; desc?: string }
   | { kind: 'toggle'; label: string; desc?: string; disabled?: boolean; value: boolean; set: (v: boolean) => void }
   | { kind: 'select'; label: string; desc?: string; disabled?: boolean; value: string; options: { value: string; label: string }[]; set: (v: string) => void }
   | { kind: 'text'; label: string; desc?: string; value: string; placeholder?: string; set: (v: string) => void }
@@ -64,6 +66,10 @@ function TextRow({ row }: { row: Extract<Row, { kind: 'text' }> }) {
 function RowControl({ row }: { row: Row }) {
   const { t } = useT();
   switch (row.kind) {
+    case 'newSessionModel':
+      return <NewSessionModelPicker showLabel={false} />;
+    case 'delegateModel':
+      return <DelegateModelPicker showLabel={false} />;
     case 'toggle':
       return <Switch checked={row.value} onChange={row.set} label={row.label} disabled={row.disabled} />;
     case 'select':
@@ -173,8 +179,9 @@ export function Settings() {
       () => {},
     );
   };
-  const exportDiagnostics = () => {
-    const body = diagnostics(s, meta, saveError !== null);
+  const exportDiagnostics = async () => {
+    const responsiveness = await api.getResponsiveness().catch(() => undefined);
+    const body = { ...diagnostics(s, meta, saveError !== null), responsiveness };
     const url = URL.createObjectURL(new Blob([JSON.stringify(body, null, 2)], { type: 'application/json' }));
     const a = document.createElement('a');
     a.href = url;
@@ -363,6 +370,8 @@ export function Settings() {
         { kind: 'toggle', label: 'Google Antigravity', desc: connected('antigravity'), value: s.providers.antigravity, set: (v) => patch({ providers: { antigravity: v } }) },
         { kind: 'button', label: t('acct.add'), desc: t('set.addDesc'), action: `+ ${t('acct.add')}`, primary: true, onClick: () => setAdding(true) },
         { kind: 'toggle', label: t('set.vault'), desc: t('set.vaultDesc'), value: s.credentialVault, set: (v) => patch({ credentialVault: v }) },
+        { kind: 'newSessionModel', label: t('agents.newSessionModel') },
+        { kind: 'delegateModel', label: t('agents.delegateModel') },
         { kind: 'toggle', label: t('set.delegate'), desc: t('set.delegateDesc'), value: s.autoDelegate, set: (v) => patch({ autoDelegate: v }) },
         {
           kind: 'select',
@@ -398,8 +407,6 @@ export function Settings() {
         { kind: 'text', label: t('set.claudePath'), desc: t('set.pathDesc'), value: s.sessions.claudePath ?? '', placeholder: t('set.auto'), set: (v) => patch({ sessions: { claudePath: v.trim() || null } }) },
         { kind: 'text', label: t('set.codexPath'), desc: t('set.pathDesc'), value: s.sessions.codexPath ?? '', placeholder: t('set.auto'), set: (v) => patch({ sessions: { codexPath: v.trim() || null } }) },
         { kind: 'select', label: t('set.stale'), desc: t('set.staleDesc'), value: String(s.sessions.staleMinutes), options: minutes([15, 30, 60]), set: (v) => patch({ sessions: { staleMinutes: Number(v) } }) },
-        { kind: 'select', label: t('set.doneHide'), desc: t('set.doneHideDesc'), value: String(s.sessions.doneHideMinutes), options: minutes([10, 30, 120, 0], 'set.never'), set: (v) => patch({ sessions: { doneHideMinutes: Number(v) } }) },
-        { kind: 'select', label: t('set.boardHours'), desc: t('set.boardHoursDesc'), value: String(s.sessions.boardHours), options: [12, 24, 48, 72].map((h) => ({ value: String(h), label: t('set.hours', { n: h }) })), set: (v) => patch({ sessions: { boardHours: Number(v) } }) },
         { kind: 'toggle', label: t('set.probe'), desc: t('set.probeDesc'), value: s.sessions.processProbe, set: (v) => patch({ sessions: { processProbe: v } }) },
         { kind: 'toggle', label: t('profile.auto'), desc: t('profile.autoDesc'), value: s.sessions.autoContinueOtherAccount === true, set: (v) => patch({ sessions: { autoContinueOtherAccount: v } }) },
         { kind: 'toggle', label: t('set.restore'), desc: t('set.restoreDesc'), value: s.sessions.restoreLayout, set: (v) => patch({ sessions: { restoreLayout: v } }) },
@@ -450,8 +457,10 @@ export function Settings() {
       label: t('phone.title'),
       desc: t('phone.desc'),
       note: t('phone.note'),
-      rows: phoneRows,
-      extra: phoneQr,
+      rows: s.privacy.localSessionsOnly
+        ? [{ kind: 'info', label: t('set.localSessionsOnly'), value: t('set.localPhonePaused') }]
+        : phoneRows,
+      extra: s.privacy.localSessionsOnly ? undefined : phoneQr,
     },
     privacy: {
       id: 'privacy',
@@ -459,6 +468,7 @@ export function Settings() {
       desc: t('set.privacyDesc'),
       note: t('set.privacyNote'),
       rows: [
+        { kind: 'toggle', label: t('set.localSessionsOnly'), desc: t('set.localSessionsDesc'), value: s.privacy.localSessionsOnly, set: (v) => { setOffer(null); patch({ privacy: { localSessionsOnly: v } }); } },
         { kind: 'toggle', label: t('set.mask'), desc: t('set.maskDesc'), value: s.privacy.mask, set: (v) => patch({ privacy: { mask: v } }) },
         { kind: 'toggle', label: t('set.redact'), desc: t('set.redactDesc'), value: s.privacy.redactSecrets, set: (v) => patch({ privacy: { redactSecrets: v } }) },
         { kind: 'toggle', label: t('set.telemetry'), desc: t('set.telemetryDesc'), value: s.privacy.telemetry, set: (v) => patch({ privacy: { telemetry: v } }) },
@@ -474,7 +484,7 @@ export function Settings() {
         { kind: 'info', mono: true, label: t('palette.title'), value: 'Ctrl / ⌘ + Shift + P' },
         { kind: 'info', mono: true, label: t('set.scSplit'), value: 'Ctrl + \\' },
         { kind: 'info', mono: true, label: t('set.scNeeds'), value: 'Ctrl + Shift + U' },
-        { kind: 'info', mono: true, label: t('set.scFocus'), value: 'Ctrl + 1 – 4' },
+        { kind: 'info', mono: true, label: t('set.scFocus'), value: 'Ctrl + 1 – 9' },
         { kind: 'info', mono: true, label: t('set.scClose'), value: 'Ctrl + W' },
         { kind: 'info', mono: true, label: t('set.scEsc'), value: 'Esc' },
       ],

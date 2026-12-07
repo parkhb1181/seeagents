@@ -8,13 +8,14 @@
 
 use super::key;
 use crate::models::ProviderKind;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UserMsg {
     pub text: String,
     /// Unix milliseconds.
@@ -23,6 +24,9 @@ pub struct UserMsg {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Snapshot {
+    /// Original checkpoint time in Unix milliseconds, present only on journal replay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovered_at: Option<i64>,
     /// Unique to this watch channel, including after eviction or a server restart.
     pub generation: uuid::Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -40,6 +44,13 @@ pub struct Snapshot {
     pub version: u64,
     /// A turn is running.
     pub running: bool,
+    /// Present only while no new provider progress has been observed for a minute.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_health: Option<TurnHealth>,
+    #[serde(skip)]
+    progress: Option<(Instant, i64)>,
+    #[serde(skip)]
+    next_probe: Option<Instant>,
     /// The last message SeeAgents sent to this session.
     pub user: Option<UserMsg>,
     /// The reply message streaming now (or the last one, with `done`).
@@ -49,6 +60,9 @@ pub struct Snapshot {
     /// The provider finished a message or reported idle; the file may now have
     /// its final record even while the turn controller awaits an acknowledgement.
     pub awaiting_record: bool,
+    /// The provider supplied the complete text of this message, even if its turn continues.
+    #[serde(skip)]
+    pub(crate) message_complete: bool,
     /// Counts the reply messages: a new one replaces `text`.
     pub segment: u64,
     /// Approvals and questions this session waits on, answered in SeeAgents.
@@ -66,6 +80,169 @@ pub struct Snapshot {
     compact_generation: Option<u64>,
     #[serde(skip)]
     quiet_since: Option<std::time::Instant>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TurnHealth {
+    pub last_progress_at: i64,
+    pub provider_active: bool,
+}
+
+const SILENCE: Duration = Duration::from_secs(60);
+const RECHECK: Duration = Duration::from_secs(120);
+
+impl Snapshot {
+    fn observed(&mut self) {
+        self.turn_health = None;
+        self.next_probe = None;
+        self.progress = self
+            .running
+            .then(|| (Instant::now(), chrono::Utc::now().timestamp_millis()));
+    }
+
+    fn check_silence(&mut self, now: Instant) -> bool {
+        let Some((seen, last_progress_at)) = self.progress else {
+            return false;
+        };
+        if !self.running
+            || !self.approvals.is_empty()
+            || now.duration_since(seen) < SILENCE
+            || self.next_probe.is_some_and(|next| now < next)
+        {
+            return false;
+        }
+        self.next_probe = Some(now + RECHECK);
+        if self.turn_health.is_none() {
+            self.turn_health = Some(TurnHealth {
+                last_progress_at,
+                provider_active: false,
+            });
+            self.version += 1;
+        }
+        true
+    }
+}
+
+/// Tool or reasoning activity without reply text. Avoid waking stream consumers
+/// for each token, unless it clears an outstanding health notice.
+pub(super) fn progress(provider: ProviderKind, id: &str) {
+    let Ok(map) = LIVE.lock() else { return };
+    if let Some(tx) = map.get(&key(provider, id)) {
+        tx.send_if_modified(|s| {
+            if !s.running {
+                return false;
+            }
+            let notify = s.turn_health.is_some();
+            s.observed();
+            s.version += u64::from(notify);
+            notify
+        });
+    }
+}
+
+pub(crate) async fn monitor_turns() {
+    use futures_util::stream::{self, StreamExt};
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let probes = {
+            let Ok(map) = LIVE.lock() else { continue };
+            let now = Instant::now();
+            let mut probes = Vec::new();
+            for (k, tx) in map.iter() {
+                tx.send_if_modified(|s| {
+                    let version = s.version;
+                    if s.check_silence(now)
+                        && let Some(thread) = k.strip_prefix("codex:")
+                    {
+                        probes.push((
+                            thread.to_owned(),
+                            s.turn_id.clone(),
+                            s.generation,
+                            s.progress,
+                        ));
+                    }
+                    s.version != version
+                });
+            }
+            probes
+        };
+        stream::iter(probes)
+            .for_each_concurrent(4, |(id, turn, generation, progress)| async move {
+                let active = super::codex::check_quiet_turn(&id, turn.as_deref()).await;
+                let Ok(map) = LIVE.lock() else { return };
+                if let Some(tx) = map.get(&key(ProviderKind::Codex, &id)) {
+                    tx.send_if_modified(|s| {
+                        if s.generation != generation || s.progress != progress {
+                            return false;
+                        }
+                        let Some(health) = &mut s.turn_health else {
+                            return false;
+                        };
+                        if health.provider_active == active {
+                            return false;
+                        }
+                        health.provider_active = active;
+                        s.version += 1;
+                        true
+                    });
+                }
+            })
+            .await;
+    }
+}
+
+/// Only reply content is recoverable. Approvals, running state and process controls
+/// belong to the live process and must never be replayed after it exits.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SavedReply {
+    generation: uuid::Uuid,
+    version: u64,
+    segment: u64,
+    turn_id: Option<String>,
+    message_id: Option<String>,
+    user: Option<UserMsg>,
+    text: String,
+    completed: bool,
+    #[serde(default)]
+    message_complete: bool,
+}
+
+impl From<&Snapshot> for SavedReply {
+    fn from(s: &Snapshot) -> Self {
+        Self {
+            generation: s.generation,
+            version: s.version,
+            segment: s.segment,
+            turn_id: s.turn_id.clone(),
+            message_id: s.seg_id.clone(),
+            user: s.user.clone(),
+            text: s.text.clone(),
+            completed: s.done && s.end_reason == Some("completed"),
+            message_complete: s.message_complete,
+        }
+    }
+}
+
+impl From<SavedReply> for Snapshot {
+    fn from(r: SavedReply) -> Self {
+        Self {
+            generation: r.generation,
+            version: r.version,
+            segment: r.segment,
+            turn_id: r.turn_id,
+            seg_id: r.message_id,
+            user: r.user,
+            text: r.text,
+            message_complete: r.message_complete,
+            done: true,
+            end_reason: Some(if r.completed {
+                "completed"
+            } else {
+                "interrupted"
+            }),
+            ..Self::default()
+        }
+    }
 }
 
 // ACP can omit messageId; those local segment boundaries have no file identifier.
@@ -120,6 +297,11 @@ pub enum Ev {
 }
 
 impl Snapshot {
+    pub(crate) fn checkpoint_expired(&self) -> bool {
+        self.quiet_since
+            .is_some_and(|at| at.elapsed() >= KEEP_QUIET)
+    }
+
     pub(super) fn apply(&mut self, ev: Ev) {
         match ev {
             Ev::Segment(index) => {
@@ -172,7 +354,10 @@ impl Snapshot {
                     self.text = text;
                 } else if seg.is_none() || seg == self.seg_id {
                     self.text = text;
+                } else {
+                    return;
                 }
+                self.message_complete = true;
                 self.awaiting_record = true;
             }
             Ev::End | Ev::Interrupted => {
@@ -205,11 +390,13 @@ impl Snapshot {
             }
         }
         self.version += 1;
+        self.observed();
     }
 
     /// Text arrives: the turn runs, and a different message starts its own segment.
     fn enter(&mut self, seg: Option<String>) {
         self.awaiting_record = false;
+        self.message_complete = false;
         if self.done || (seg.is_some() && seg != self.seg_id) {
             self.new_segment(seg);
         }
@@ -240,6 +427,7 @@ impl Snapshot {
         }
         self.ignore_claude_block = false;
         self.awaiting_record = false;
+        self.message_complete = false;
         self.end_reason = None;
         self.text.clear();
         self.segment += 1;
@@ -318,6 +506,9 @@ pub fn set_approvals(k: &str, list: Vec<crate::approvals::Approval>) {
     }
     let tx = map.entry(k.to_owned()).or_insert_with(new_channel);
     tx.send_modify(|s| {
+        if s.approvals != list {
+            s.observed();
+        }
         s.approvals = list;
         s.quiet_since = (!s.running && s.approvals.is_empty()).then(std::time::Instant::now);
         s.version += 1;
@@ -330,6 +521,7 @@ pub fn compacting(provider: ProviderKind, id: &str, auto: bool) {
         s.compact_generation = Some(s.sent_generation);
         s.compacting = true;
         s.running = true;
+        s.observed();
         s.done = false;
         // Remembers who asked until the summary arrives (`at` 0 = still pending).
         s.compacted = Some(Compacted {
@@ -350,7 +542,11 @@ pub fn sent(provider: ProviderKind, id: &str, prompt: &str) {
 pub(super) fn sent_at(provider: ProviderKind, id: &str, prompt: &str, at: i64) {
     with(provider, id, |s| {
         super::compact::forget(&key(provider, id));
+        let was_running = s.running;
         s.sent(prompt, at);
+        if !was_running {
+            s.observed();
+        }
     });
 }
 
@@ -358,6 +554,7 @@ pub(super) fn begin_prompt(provider: ProviderKind, id: &str, prompt: &str, at: i
     with(provider, id, |s| {
         super::compact::forget(&key(provider, id));
         s.begin_prompt(prompt, at, rpc);
+        s.observed();
     });
 }
 
@@ -381,6 +578,13 @@ pub fn ended(provider: ProviderKind, id: &str) {
             s.apply(Ev::Interrupted);
         }
     });
+}
+
+/// Latest terminal outcome, without opening a subscription or cloning reply text.
+pub(crate) fn end_reason(provider: ProviderKind, id: &str) -> Option<&'static str> {
+    let channels = LIVE.lock().ok()?;
+    let snap = channels.get(&key(provider, id))?.borrow();
+    snap.end_reason.filter(|_| snap.done)
 }
 
 /// The session's snapshots, starting with the current one (empty when nothing was
@@ -564,6 +768,63 @@ pub fn codex_event(method: &str, params: &Value) -> Option<Ev> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn quiet_turn_ignores_polls_and_incoming_queue_until_provider_progress() {
+        let id = "turn-health-quiet";
+        let p = ProviderKind::Claude;
+        sent(p, id, "first");
+        let rx = subscribe(p, id);
+        let seen = rx.borrow().progress.unwrap().0;
+        with(p, id, |s| {
+            assert!(!s.check_silence(seen + SILENCE - Duration::from_millis(1)));
+            assert!(s.check_silence(seen + SILENCE));
+            assert!(!s.check_silence(seen + SILENCE + Duration::from_secs(1)));
+        });
+        sent(p, id, "queued");
+        assert!(rx.borrow().turn_health.is_some());
+        progress(p, id);
+        assert!(rx.borrow().turn_health.is_none());
+        ended(p, id);
+        assert!(!rx.borrow().running);
+        with(p, id, |s| {
+            assert!(!s.check_silence(seen + SILENCE + RECHECK))
+        });
+    }
+
+    #[test]
+    fn completed_codex_message_releases_the_last_word_while_tools_continue() {
+        let mut s = Snapshot::default();
+        let message = "[Orca 공식 문서](https://orca.dev/docs/agents/codex)";
+        let segment = Some("m1".to_owned());
+        let public = |snap: &Snapshot| {
+            let mut copy = snap.clone();
+            crate::server::redact_live_text(&mut copy);
+            copy.text
+        };
+        s.apply(Ev::Append {
+            seg: segment.clone(),
+            text: message.into(),
+        });
+        s.apply(Ev::CheckRecord);
+        assert_eq!(public(&s), "[Orca 공식 ");
+        let final_frame =
+            serde_json::json!({"item":{"id":"m1", "type":"agentMessage", "text":message}});
+        s.apply(codex_event("item/completed", &final_frame).unwrap());
+        assert!(s.running && !s.done);
+        assert_eq!(public(&s), message);
+        assert_eq!(public(&Snapshot::from(SavedReply::from(&s))), message);
+        s.apply(Ev::Append {
+            seg: Some("m2".into()),
+            text: "secret token=fi".into(),
+        });
+        assert_eq!(public(&s), "secret ");
+        s.apply(Ev::FinalText {
+            seg: Some("m2".into()),
+            text: "secret token=fixture1234".into(),
+        });
+        assert_eq!(public(&s), "secret token=[REDACTED]");
+    }
 
     fn run(evs: Vec<Ev>) -> Snapshot {
         let mut s = Snapshot::default();

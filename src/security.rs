@@ -504,6 +504,13 @@ pub async fn guard(State(guard): State<Guard>, request: Request, next: Next) -> 
         tracing::warn!(
             reason = rejection.code(),
             method = %request.method(),
+            endpoint = match request.uri().path().rsplit('/').next() {
+                Some("live") => "live",
+                Some("events") => "events",
+                Some("board") => "board",
+                _ => "other",
+            },
+            credential_present = bearer(authorization).is_some(),
             "request rejected by the local API guard"
         );
         let mut response = (
@@ -515,6 +522,9 @@ pub async fn guard(State(guard): State<Guard>, request: Request, next: Next) -> 
         )
             .into_response();
         let headers = response.headers_mut();
+        if rejection == Rejection::Unauthorized {
+            headers.insert("x-seeagents-auth", HeaderValue::from_static("rejected"));
+        }
         headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return response;

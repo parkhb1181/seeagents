@@ -1,9 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { api, forgetRemembered } from '../api';
-import { readPoll } from './poll';
+import { api, ApiError, forgetRemembered } from '../api';
+import { readPoll, refreshErrorStatus } from './poll';
 import { waitForReconnect } from './useLive';
 
-vi.mock('./auth', () => ({ currentToken: () => null }));
 vi.mock('./phone', () => ({ phoneMode: () => false }));
 
 afterEach(() => {
@@ -31,15 +30,18 @@ describe('poll lifetime', () => {
   it('gives the shared port read its own body deadline', async () => {
     const ctl = new AbortController();
     const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(ctl.signal);
+    let startBody!: () => void;
+    const readingBody = new Promise<void>(resolve => { startBody = resolve; });
     vi.stubGlobal('fetch', async (_url: string, { signal }: RequestInit) => ({
       status: 200, ok: true,
       text: () => new Promise((_resolve, reject) => {
+        startBody();
         signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
       }),
     }));
     try {
       const failed = expect(api.getPorts()).rejects.toHaveProperty('name', 'AbortError');
-      await Promise.resolve();
+      await readingBody;
       expect(timeout).toHaveBeenCalledWith(30_000);
       ctl.abort();
       await failed;
@@ -69,4 +71,10 @@ describe('poll lifetime', () => {
     expect(removed).toHaveBeenCalledTimes(2);
     expect(vi.getTimerCount()).toBe(0);
   });
+});
+
+it('distinguishes an unavailable backend response from loss of the local transport', () => {
+  expect(refreshErrorStatus(new ApiError(503, 'board still building'))).toBe('state.refreshFailed');
+  expect(refreshErrorStatus(new ApiError(401, 'expired ticket'))).toBe('tx.reauth');
+  expect(refreshErrorStatus(new ApiError(0, 'network error'))).toBe('state.reconnecting');
 });

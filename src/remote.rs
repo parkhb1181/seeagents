@@ -296,6 +296,7 @@ struct Inner {
     saved: Saved,
     dispatch: Option<Dispatch>,
     closed: bool,
+    local_only: bool,
     lan_revision: u64,
     lan: Option<Lan>,
     offer: Option<Offer>,
@@ -320,6 +321,7 @@ impl Inner {
 
     fn active(&self, via: Via) -> bool {
         !self.closed
+            && !self.local_only
             && self.saved.enabled
             && match via {
                 Via::Lan => self.saved.lan_http() && self.lan.is_some(),
@@ -407,6 +409,7 @@ pub enum RemoteError {
     BadRelay,
     /// Local-network (plain HTTP) phone access is off and there is no relay.
     LanOff,
+    LocalOnly,
     Storage,
     Closed,
 }
@@ -422,6 +425,7 @@ impl RemoteError {
             RemoteError::Expired => "pairing_code_expired",
             RemoteError::TooManyDevices => "too_many_devices",
             RemoteError::BadRelay => "bad_relay_url",
+            RemoteError::LocalOnly => "local_sessions_only",
             RemoteError::LanOff => "lan_http_off",
         }
     }
@@ -433,7 +437,7 @@ impl RemoteError {
             RemoteError::BadCode | RemoteError::Expired => StatusCode::UNAUTHORIZED,
             RemoteError::TooManyDevices => StatusCode::CONFLICT,
             RemoteError::BadRelay => StatusCode::BAD_REQUEST,
-            RemoteError::LanOff => StatusCode::CONFLICT,
+            RemoteError::LocalOnly | RemoteError::LanOff => StatusCode::CONFLICT,
         }
     }
 
@@ -449,6 +453,7 @@ impl RemoteError {
             RemoteError::Expired => "The pairing QR expired. Make a new one on the computer.",
             RemoteError::TooManyDevices => "Too many phones are paired. Remove one first.",
             RemoteError::BadRelay => "The relay address must start with https://",
+            RemoteError::LocalOnly => "Local session mode is enabled.",
             RemoteError::LanOff => {
                 "Phone access on the local network (plain HTTP) is off. Set a relay, or turn \
                  on local-network access in Settings → Phone."
@@ -556,6 +561,9 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
         ("POST", ["api", "sessions", "send" | "stop" | "new"]) => true,
         // Photos for a message: images only, saved under a server-chosen name.
         ("POST", ["api", "attachments"]) => true,
+        ("GET", ["api", "attachments", name, "preview"]) => {
+            query.is_none() && crate::attachments::attachment_name(std::path::Path::new(name))
+        }
         ("POST", ["api", "approvals", id]) => safe(id) && *id != "request",
         _ => false,
     }
@@ -626,6 +634,7 @@ impl Remote {
                 saved,
                 dispatch: None,
                 closed: false,
+                local_only: false,
                 lan_revision: 0,
                 lan: None,
                 offer: None,
@@ -674,12 +683,31 @@ impl Remote {
         crate::store::write_private(file, &bytes)
     }
 
+    /// Suspend transports without removing paired devices or their preferences.
+    pub fn set_local_only(self: &Arc<Self>, on: bool) {
+        let mut inner = self.lock();
+        if inner.local_only == on {
+            return;
+        }
+        inner.local_only = on;
+        inner.stop_transports();
+        if !on && inner.saved.enabled && inner.dispatch.is_some() {
+            let revision = inner.lan_revision;
+            let me = self.clone();
+            tokio::spawn(async move {
+                if me.enable_at(revision).await.is_err() {
+                    me.ensure_watcher();
+                }
+            });
+        }
+    }
+
     /// Called once the local API router exists. Resume configured phone access.
     pub fn attach(self: &Arc<Self>, router: Router, addr: SocketAddr, web_dist: Option<PathBuf>) {
         let _ = self.web_dist.set(web_dist);
         let mut inner = self.lock();
         inner.dispatch = Some((router, addr));
-        if inner.saved.enabled {
+        if inner.saved.enabled && !inner.local_only {
             let revision = inner.lan_revision;
             let me = Arc::clone(self);
             tokio::spawn(async move {
@@ -696,7 +724,7 @@ impl Remote {
     pub fn status(&self) -> RemoteStatus {
         let inner = self.lock();
         RemoteStatus {
-            enabled: inner.saved.enabled,
+            enabled: inner.saved.enabled && !inner.local_only,
             error: self.storage_failed.then_some(RemoteError::Storage.code()),
             address: inner.lan.as_ref().map(|lan| lan.addr.to_string()),
             relay_url: inner.saved.relay_url.clone(),
@@ -724,7 +752,7 @@ impl Remote {
 
     pub fn has_devices(&self) -> bool {
         let inner = self.lock();
-        inner.saved.enabled && !inner.saved.devices.is_empty()
+        inner.saved.enabled && !inner.local_only && !inner.saved.devices.is_empty()
     }
 
     /// Turn phone access on: LAN listener (when there is a private address), relay
@@ -737,6 +765,9 @@ impl Remote {
     async fn enable_at(self: &Arc<Self>, revision: u64) -> Result<(), RemoteError> {
         let (lan_on, needs_listener) = {
             let inner = self.lock();
+            if inner.local_only {
+                return Err(RemoteError::LocalOnly);
+            }
             (inner.saved.lan_http(), inner.lan.is_none())
         };
         let lan = if lan_on
@@ -751,6 +782,9 @@ impl Remote {
             let mut inner = self.lock();
             if self.storage_failed {
                 return Err(RemoteError::Storage);
+            }
+            if inner.local_only {
+                return Err(RemoteError::LocalOnly);
             }
             if inner.closed || revision != inner.lan_revision {
                 return Err(RemoteError::Closed);
@@ -809,7 +843,7 @@ impl Remote {
         let secret: [u8; 32] = pc::random_bytes();
         let expires_at = Utc::now() + chrono::Duration::from_std(OFFER_TTL).unwrap_or_default();
         let mut inner = self.lock();
-        if inner.closed || !inner.saved.enabled {
+        if inner.closed || inner.local_only || !inner.saved.enabled {
             return Err(RemoteError::Closed);
         }
         let fragment = format!("p={}&d={}", pc::b64(&secret), inner.saved.desktop_id);
@@ -875,6 +909,9 @@ impl Remote {
         };
         let enabled = {
             let mut inner = self.lock();
+            if inner.local_only && url.is_some() {
+                return Err(RemoteError::LocalOnly);
+            }
             let changed = inner.saved.relay_url != url;
             self.update_saved(&mut inner, |s| s.relay_url = url)?;
             if changed && inner.offer.as_ref().is_some_and(|o| o.via == Via::Relay) {
@@ -898,6 +935,9 @@ impl Remote {
     pub async fn set_lan_http(self: &Arc<Self>, on: bool) -> Result<(), RemoteError> {
         let (enabled, revision) = {
             let mut inner = self.lock();
+            if inner.local_only && on {
+                return Err(RemoteError::LocalOnly);
+            }
             self.update_saved(&mut inner, |s| s.lan_http = Some(on))?;
             inner.lan_revision += 1;
             if !on {
@@ -1185,7 +1225,11 @@ impl Remote {
             if let Some((_, end, old_keys)) = oldest {
                 let _ = end.send(());
                 streams.release(&old_keys);
-                if streams.by_device.get(device).is_some_and(VecDeque::is_empty) {
+                if streams
+                    .by_device
+                    .get(device)
+                    .is_some_and(VecDeque::is_empty)
+                {
                     streams.by_device.remove(device);
                 }
             }
@@ -1379,7 +1423,10 @@ impl Remote {
         if route == "/api/sessions/stop" {
             // Stop only a session the board shows, like a send.
             let pick = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("");
-            if self.board_cwd(pick("provider"), pick("session_id")).is_none() {
+            if self
+                .board_cwd(pick("provider"), pick("session_id"))
+                .is_none()
+            {
                 return (404, json!({ "error": "session_not_on_board" }));
             }
         }
@@ -1596,7 +1643,7 @@ impl Remote {
     /// them (push) when a session needs the user, failed or finished.
     fn ensure_watcher(self: &Arc<Self>) {
         let mut inner = self.lock();
-        if inner.closed || !inner.saved.enabled {
+        if inner.closed || inner.local_only || !inner.saved.enabled {
             return;
         }
         if inner.watcher.as_ref().is_some_and(|t| !t.is_finished()) {
@@ -1668,7 +1715,7 @@ impl Remote {
 
     fn restart_relay(self: &Arc<Self>) {
         let mut inner = self.lock();
-        if inner.closed || !inner.saved.enabled {
+        if inner.closed || inner.local_only || !inner.saved.enabled {
             return;
         }
         if let Some(task) = inner.relay.take() {
@@ -1694,7 +1741,7 @@ impl Remote {
         let Some(ip) = ip else { return };
         let revision = {
             let inner = self.lock();
-            if inner.closed || !inner.saved.enabled || !inner.saved.lan_http() {
+            if inner.closed || inner.local_only || !inner.saved.enabled || !inner.saved.lan_http() {
                 return;
             }
             if inner.lan.as_ref().is_some_and(|lan| lan.addr.ip() == ip) {
@@ -1716,7 +1763,10 @@ impl Remote {
             }
             inner.lan.replace(lan)
         };
-        tracing::info!(moved = old.is_some(), "phone listener follows the LAN address");
+        tracing::info!(
+            moved = old.is_some(),
+            "phone listener follows the LAN address"
+        );
     }
 
     fn set_relay_connected(&self, up: bool) {
@@ -1847,8 +1897,7 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
     // Phone RPCs run as their own tasks, so a dropped connection never cancels a
     // send or stop half way. A reply for an older connection is dropped (the relay
     // already failed that request).
-    let (reply_tx, mut replies) =
-        tokio::sync::mpsc::unbounded_channel::<(u64, Option<Value>)>();
+    let (reply_tx, mut replies) = tokio::sync::mpsc::unbounded_channel::<(u64, Option<Value>)>();
     let mut inflight = 0usize;
     let mut connection = 0u64;
     loop {
@@ -1894,7 +1943,14 @@ async fn relay_loop(remote: Weak<Remote>, url: String, desktop_id: String, secre
             let ids = me.relay_devices();
             drop(me);
             let frame = json!({ "type": "devices", "devices": ids });
-            if matches!(tokio::time::timeout(Duration::from_secs(10), tx.send(Message::Text(frame.to_string().into()))).await, Ok(Ok(()))) {
+            if matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    tx.send(Message::Text(frame.to_string().into()))
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
                 announced = Some(ids);
             }
         }
@@ -2395,48 +2451,51 @@ async fn lan_events(
     drop(remote);
     let weak = state.remote.clone();
     let device = q.device.clone();
-    let stream = futures_util::stream::unfold((rx, state.closed, ended), move |(mut rx, mut closed, mut ended)| {
-        let weak = weak.clone();
-        let device = device.clone();
-        // Held for as long as the stream lives (dropped with it).
-        let _slot = &slot;
-        async move {
-            loop {
-                let event = tokio::select! {
-                    biased;
-                    _ = closed.changed() => return None,
-                    // A newer stream of this phone took the slot over.
-                    _ = &mut ended => return None,
-                    event = rx.recv() => event,
-                };
-                match event {
-                    Ok(event) if !event.for_device(&device) => continue,
-                    Ok(event) => {
-                        // A phone removed on the computer stops hearing anything at once.
-                        let still_paired = weak
-                            .upgrade()
-                            .is_some_and(|r| r.device_key_on(&device, Via::Lan).is_some());
-                        if !still_paired {
-                            return None;
+    let stream = futures_util::stream::unfold(
+        (rx, state.closed, ended),
+        move |(mut rx, mut closed, mut ended)| {
+            let weak = weak.clone();
+            let device = device.clone();
+            // Held for as long as the stream lives (dropped with it).
+            let _slot = &slot;
+            async move {
+                loop {
+                    let event = tokio::select! {
+                        biased;
+                        _ = closed.changed() => return None,
+                        // A newer stream of this phone took the slot over.
+                        _ = &mut ended => return None,
+                        event = rx.recv() => event,
+                    };
+                    match event {
+                        Ok(event) if !event.for_device(&device) => continue,
+                        Ok(event) => {
+                            // A phone removed on the computer stops hearing anything at once.
+                            let still_paired = weak
+                                .upgrade()
+                                .is_some_and(|r| r.device_key_on(&device, Via::Lan).is_some());
+                            if !still_paired {
+                                return None;
+                            }
+                            let env = pc::seal_json(
+                                &key,
+                                &json!({ "ts": Utc::now().timestamp_millis(), "type": event.kind, "data": event.data }),
+                            );
+                            let data = serde_json::to_string(&env).unwrap_or_default();
+                            return Some((
+                                Ok::<Event, Infallible>(Event::default().data(data)),
+                                (rx, closed, ended),
+                            ));
                         }
-                        let env = pc::seal_json(
-                            &key,
-                            &json!({ "ts": Utc::now().timestamp_millis(), "type": event.kind, "data": event.data }),
-                        );
-                        let data = serde_json::to_string(&env).unwrap_or_default();
-                        return Some((
-                            Ok::<Event, Infallible>(Event::default().data(data)),
-                            (rx, closed, ended),
-                        ));
+                        // A gap may have swallowed the final live frame. Reopen the
+                        // stream so the phone renews its watch with a fresh snapshot.
+                        Err(broadcast::error::RecvError::Lagged(_))
+                        | Err(broadcast::error::RecvError::Closed) => return None,
                     }
-                    // A gap may have swallowed the final live frame. Reopen the
-                    // stream so the phone renews its watch with a fresh snapshot.
-                    Err(broadcast::error::RecvError::Lagged(_))
-                    | Err(broadcast::error::RecvError::Closed) => return None,
                 }
             }
-        }
-    });
+        },
+    );
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
         .into_response()
@@ -2716,6 +2775,28 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn local_sessions_suspend_remote_transports_and_preserve_preferences() {
+        let remote = Remote::in_memory();
+        let offer = remote
+            .start_pairing_on(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+            .await
+            .unwrap();
+        assert!(!offer.url.is_empty());
+        remote.set_local_only(true);
+        let status = remote.status();
+        assert!(!status.enabled && status.address.is_none() && status.offer_expires_at.is_none());
+        assert!(status.lan_http);
+        assert_eq!(remote.enable().await, Err(RemoteError::LocalOnly));
+        assert_eq!(remote.set_lan_http(true).await, Err(RemoteError::LocalOnly));
+        assert_eq!(
+            remote.set_relay(Some("https://example.com".into())),
+            Err(RemoteError::LocalOnly)
+        );
+        remote.set_local_only(false);
+        assert!(remote.status().enabled);
+    }
+
     #[test]
     fn relay_must_be_https() {
         let remote = Remote::in_memory();
@@ -2918,7 +2999,11 @@ mod tests {
             .unwrap();
         let v: Value = pc::open_json(&key, &reply).unwrap();
         assert_eq!(
-            (v["status"].as_u64(), v["rid"].as_str(), v["body"]["error"].as_str()),
+            (
+                v["status"].as_u64(),
+                v["rid"].as_str(),
+                v["body"]["error"].as_str()
+            ),
             (Some(400), Some("r2"), Some("clock_skew"))
         );
         assert!(v["body"]["host"].is_null());
@@ -3216,7 +3301,11 @@ mod tests {
             }
             kinds.push(v["type"].as_str().unwrap().to_owned());
         }
-        assert_eq!(kinds, ["devices", "event"], "devices first, then the held event");
+        assert_eq!(
+            kinds,
+            ["devices", "event"],
+            "devices first, then the held event"
+        );
         task.abort();
     }
 
@@ -3600,7 +3689,12 @@ mod tests {
         );
         open.push(r);
         assert_eq!(
-            remote.lan_streams.lock().unwrap().counts.get(&format!("dev:{device}")),
+            remote
+                .lan_streams
+                .lock()
+                .unwrap()
+                .counts
+                .get(&format!("dev:{device}")),
             Some(&MAX_LAN_STREAMS_PER_DEVICE),
             "streams per phone stay capped"
         );

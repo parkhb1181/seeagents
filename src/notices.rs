@@ -325,7 +325,7 @@ pub fn ensure_watcher() {
 async fn send_external(fresh: &[Notice]) {
     let s = crate::settings::current();
     let ext = &s.external_notify;
-    if ext.kind == "off" || ext.url.trim().is_empty() {
+    if s.privacy.local_sessions_only || ext.kind == "off" || ext.url.trim().is_empty() {
         return;
     }
     let wanted: Vec<&Notice> = fresh
@@ -406,6 +406,10 @@ async fn send_external(fresh: &[Notice]) {
         http.post(url)
             .json(&serde_json::json!({ "source": "seeagents", "notices": notices }))
     };
+    // Preferences may change while checking whether the user is away.
+    if crate::settings::current().privacy.local_sessions_only {
+        return;
+    }
     match req.send().await {
         Ok(r) if r.status().is_success() => {
             tracing::info!(n = wanted.len(), "external notification sent")

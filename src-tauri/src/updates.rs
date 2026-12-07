@@ -162,6 +162,7 @@ pub fn install_pending(app: &AppHandle) {
         tracing::warn!("not running from an app bundle; the update is not installed");
         return;
     }
+    tracing::info!(source = "tray_update", "Desktop restart requested");
     let app = app.clone();
     // A plain thread: installing blocks, and the exit hook stops the server with `block_on`.
     std::thread::spawn(move || {

@@ -1,7 +1,5 @@
-//! Follows the agent board: which face the tray shows and which state changes
-//! deserve a notification. Pure logic; the polling loop lives in `shell.rs`.
+//! Tracks agent-board state changes for desktop notifications.
 
-use crate::face::Face;
 use seeagents::{
     Settings,
     desktop::{BoardBrief, SessionBrief, SessionState},
@@ -11,8 +9,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long the "done" face stays after a session finishes.
-pub const DONE_FLASH: Duration = Duration::from_secs(10);
 /// A board that suddenly grows (e.g. a longer history window) must not flood the desktop.
 pub const MAX_NOTICES_PER_TICK: usize = 3;
 /// How long a session that left the board is still remembered.
@@ -37,7 +33,6 @@ pub struct Tracker {
     /// Each session's last observed state and when, kept while it is briefly off the
     /// board so its return is not announced again.
     previous: Option<HashMap<String, (SessionState, Instant)>>,
-    done_until: Option<Instant>,
 }
 
 impl Tracker {
@@ -63,9 +58,6 @@ impl Tracker {
                     _ => None,
                 };
                 if let Some(kind) = kind {
-                    if kind == NoticeKind::Done {
-                        self.done_until = Some(now + DONE_FLASH);
-                    }
                     notices.push(Notice {
                         kind,
                         session: session.clone(),
@@ -80,21 +72,6 @@ impl Tracker {
             seen.insert(session.key(), (session.state, now));
         }
         notices
-    }
-
-    /// The face of the most urgent session: needs > failed > (just finished) > running > idle.
-    pub fn face(&self, board: &BoardBrief, now: Instant) -> Face {
-        if board.count(SessionState::Needs) > 0 {
-            Face::Needs
-        } else if board.count(SessionState::Failed) > 0 {
-            Face::Failed
-        } else if self.done_until.is_some_and(|until| now < until) {
-            Face::Done
-        } else if board.count(SessionState::Running) > 0 {
-            Face::Running
-        } else {
-            Face::Idle
-        }
     }
 }
 
@@ -267,40 +244,6 @@ mod tests {
         assert_eq!(shown.len(), 1);
         assert_eq!(shown[0].kind, NoticeKind::Failed);
         assert_eq!(shown[0].session.id, "d");
-    }
-
-    #[test]
-    fn face_follows_urgency_and_flashes_done() {
-        let mut tracker = Tracker::default();
-        let start = Instant::now();
-        let running = board(&[("a", Running), ("b", Running)]);
-        tracker.update(&running, start);
-        assert_eq!(tracker.face(&running, start), Face::Running);
-        assert_eq!(tracker.face(&board(&[]), start), Face::Idle);
-        assert_eq!(
-            tracker.face(&board(&[("x", Stopped), ("y", Done)]), start),
-            Face::Idle
-        );
-
-        let one_done = board(&[("a", Done), ("b", Running)]);
-        tracker.update(&one_done, start);
-        assert_eq!(
-            tracker.face(&one_done, start + Duration::from_secs(9)),
-            Face::Done
-        );
-        assert_eq!(
-            tracker.face(&one_done, start + Duration::from_secs(11)),
-            Face::Running
-        );
-
-        let urgent = board(&[("a", Failed), ("b", Needs), ("c", Running)]);
-        assert_eq!(
-            tracker.face(&urgent, start),
-            Face::Needs,
-            "needs beats failed and the done flash"
-        );
-        let failed = board(&[("a", Failed), ("c", Running)]);
-        assert_eq!(tracker.face(&failed, start), Face::Failed);
     }
 
     #[test]

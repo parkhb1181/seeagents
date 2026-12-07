@@ -1,3 +1,4 @@
+import { Thumbnail } from './MessageImages';
 import { MaskedContent } from './MaskedContent';
 import { IconButton, EmptyState } from './common';
 import { memo, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
@@ -9,12 +10,12 @@ import { phoneMode } from '../lib/phone';
 import { imageForUpload, imageLines, PHONE_MAX_BYTES } from '../lib/attach';
 import { useT, type TKey } from '../i18n';
 import { sessionKey } from '../lib/status';
-import { useSessionMeta } from '../state/app';
+import { useSessionMeta, useSettings } from '../state/app';
 import { fmtTokens } from './ContextRing';
 import { ComposerFooter } from './ComposerFooter';
 import { ModelCard, sessionPick, startChoice } from './ModelCard';
 import { PermissionBar, PermissionLoad, PermissionMenu, useDraftPermissions } from './PermissionModes';
-import type { BoardSession, PaneRef, ShellResp, SlashCommand } from '../types';
+import type { BoardProvider, ChatEvent, BoardSession, PaneRef, ShellResp, SlashCommand } from '../types';
 import { Menu, type MenuItem } from './Menu';
 import type { LiveSnapshot } from '../lib/live';
 import { jsonEqual, useLiveSelect, type LiveStore } from '../lib/useLive';
@@ -24,6 +25,7 @@ import { copyText, recallStep, resumeCommand } from '../lib/actions';
 import { canStopTurn, deliveredTo } from '../lib/pane';
 import { PaneAsks } from './Approvals';
 import { useModelCatalog } from './useModelCatalog';
+import { hasRecoveryRow } from '../lib/recoveryStorage';
 import { freshInsert, readDraft, saveDraft, type DraftImage } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 import { SessionAgents, type OpenAgent } from './AgentsButton';
@@ -42,6 +44,9 @@ export interface Outbox {
   add: (text: string, recordText: string) => number;
   /** It went through, to session `key` (a new branch has its own). */
   sent: (id: number, key: string) => void;
+  receipt?: (id: number) => NonNullable<Parameters<typeof api.sendPrompt>[0]['receipt']> | undefined;
+  uncertain?: (id: number) => void;
+  interrupt?: () => void;
   discard: (id: number) => void;
   /** It did not: keep it on screen, marked, with `retry` behind the Retry button. */
   failed: (id: number, msg: string, retry: () => void) => void;
@@ -102,7 +107,7 @@ const COMPOSER_MAX = 132;
 
 export const SessionComposer = memo(function SessionComposer({
   session,
-  activeRun,
+  activeRun, onPanel, onNative, events, handoff, handoffBusy,
   title,
   outbox,
   onSwitch,
@@ -116,6 +121,11 @@ export const SessionComposer = memo(function SessionComposer({
 }: {
   session: BoardSession;
   activeRun: boolean;
+  events?: ChatEvent[];
+  handoff?: (provider: BoardProvider) => Promise<void>;
+  handoffBusy?: boolean;
+  onPanel?: (panel: 'review' | 'terminal') => void;
+  onNative?: (command: string) => void;
   title: string;
   outbox: Outbox;
   /** Show another session in this pane (a conversation brought over as a new branch). */
@@ -195,7 +205,7 @@ export const SessionComposer = memo(function SessionComposer({
 
   const managed = Boolean(session.managed) || activeRun;
   const liveRunning = useLiveSelect(feed, selRunning);
-  const running = canStopTurn(managed, session.status, liveRunning);
+  const running = canStopTurn(managed, session.root_status ?? session.status, liveRunning);
   const needs = session.status === 'needs';
   // Another program has the session open: messages go to it (Codex queue, or pasted
   // into the Claude window) unless the user chose to branch off here.
@@ -242,7 +252,8 @@ export const SessionComposer = memo(function SessionComposer({
   }, [text]);
 
   // Refresh when opening the picker: an ACP session may advertise commands later.
-  const wantCommands = slashQuery !== null;
+  const localSessionsOnly = useSettings().settings.privacy.localSessionsOnly;
+  const wantCommands = text.startsWith('/');
   useEffect(() => {
     setCommands(null);
     if (!wantCommands || !phoneActive || !phoneReady) return;
@@ -252,16 +263,24 @@ export const SessionComposer = memo(function SessionComposer({
       () => { if (active) setCommands([]); },
     );
     return () => { active = false; };
-  }, [wantCommands, phoneActive, phoneReady, session.provider, session.cwd, session.id]);
-  const appNames = ['model', 'effort', 'new', 'stop'];
-  if (session.provider === 'claude') appNames.push('fork');
+  }, [wantCommands, phoneActive, phoneReady, session.provider, session.cwd, session.id, localSessionsOnly]);
+  const appNames = ['model', 'effort', 'new', 'stop', 'pwd', 'rename', 'context', 'recap'];
+  if (handoff) appNames.push('handoff');
+  if (session.provider !== 'antigravity') appNames.push('fork');
+  const canCompact = !onPhone && managed && session.provider !== 'antigravity';
+  if (!onPhone) {
+    appNames.push('review', 'diff', 'terminal');
+    if (session.provider === 'codex') appNames.push('goal');
+    if (canCompact) appNames.push('compact');
+  }
   const localCommands: SlashCommand[] = appNames.map(name => ({ name, kind: 'app', scope: 'app', description: '', insert: '' }));
+  const catalog = [...localCommands, ...(commands ?? []).filter(c => !appNames.includes(c.name) &&
+    c.kind !== 'app' && (!onPhone || c.kind !== 'native'))];
   const shown =
     slashQuery === null
       ? []
-      : [...localCommands, ...(commands ?? []).filter(c => c.kind !== 'app' || !appNames.includes(c.name))]
-          .filter((c) => c.name.toLowerCase().includes(slashQuery))
-          .slice(0, 50);
+      : catalog
+          .filter((c) => c.name.toLowerCase().includes(slashQuery));
   const activeSlash = Math.min(slashAt, shown.length - 1);
   useEffect(() => setSlashAt(0), [slashQuery]);
   useEffect(() => {
@@ -339,6 +358,18 @@ export const SessionComposer = memo(function SessionComposer({
       return;
     }
     if (override === undefined && shellBusy) return;
+    if (override === undefined && !newNext && raw.startsWith('/')) {
+      const match = /^\/([^\s]+)(?:\s+([\s\S]*))?$/.exec(raw);
+      if (match) {
+        const [, name, args = ''] = match;
+        const action = catalog.find(c => c.name === name);
+        if (action?.kind === 'app' || action?.kind === 'native') {
+          pick(action, args);
+          return;
+        }
+        if (!commands) return;
+      }
+    }
     if (newNext && override === undefined) {
       startNew();
       return;
@@ -357,7 +388,9 @@ export const SessionComposer = memo(function SessionComposer({
     recall.current = -1;
     // Antigravity can hand the prompt to the clipboard. Keep the original draft
     // until the server confirms delivery, including any attached images.
-    const mayNeedPaste = session.provider === 'antigravity';
+    const receipt = outbox.receipt?.(pendingId);
+    const localCopyMissing = Boolean(receipt && !hasRecoveryRow(key, receipt.id));
+    const holdDraft = session.provider === 'antigravity' || localCopyMissing;
     const submittedMenu = menuDraft.current;
     const clearSubmitted = () => {
       if (override !== undefined) return;
@@ -374,7 +407,7 @@ export const SessionComposer = memo(function SessionComposer({
       setRuns((current) => (current.length ? current : runs));
       setImages((current) => (current.length ? current : images));
     };
-    if (!mayNeedPaste) clearSubmitted();
+    if (!holdDraft) clearSubmitted();
     if (override === undefined) setForkNext(false);
     setNotice(null);
     const deliver = (): void => {
@@ -385,18 +418,18 @@ export const SessionComposer = memo(function SessionComposer({
       sendLock.current = true;
       setBusy(true);
       api
-        .sendPrompt(payload)
+        .sendPrompt({ ...payload, ...(!onPhone && receipt ? { receipt } : {}) })
         .then((r) => {
           if (!r.ok) throw new Error(r.hint || t('composer.focusFail'));
           const target = deliveredTo(session, r);
           if (!target) {
             outbox.discard(pendingId);
             // Any agent can end up handed to its app (no CLI found): give the cleared draft back.
-            if (override === undefined && !mayNeedPaste) restoreSubmitted();
+            if (override === undefined && !holdDraft) restoreSubmitted();
             setNotice({ tone: 'ok', text: t('composer.manualPaste') });
             return;
           }
-          if (mayNeedPaste) clearSubmitted();
+          if (holdDraft) clearSubmitted();
           // Transfer the pending message before switching: the source pane
           // can unmount and the target must show it from its very first render.
           outbox.sent(pendingId, sessionKey(target));
@@ -419,8 +452,9 @@ export const SessionComposer = memo(function SessionComposer({
         .catch((e: unknown) => {
           fail(e);
           // The failed message (with Retry) holds it now, as for the other agents.
-          if (mayNeedPaste) clearSubmitted();
-          outbox.failed(pendingId, e instanceof Error ? e.message : String(e), deliver);
+          if (holdDraft && !localCopyMissing) clearSubmitted();
+          if (receipt && outbox.uncertain) outbox.uncertain(pendingId);
+          else outbox.failed(pendingId, e instanceof Error ? e.message : String(e), deliver);
         })
         .finally(() => { sendLock.current = false; setBusy(false); });
     };
@@ -465,15 +499,84 @@ export const SessionComposer = memo(function SessionComposer({
     stopLock.current = true;
     setStopping(true);
     api.stopRun(session.provider, session.id).then(
-      (r) => setNotice(r.ok ? { tone: 'ok', text: r.stopped ? t('composer.stopped') : t('composer.notRunning') } : { tone: 'error', text: t('composer.stopFailed') }),
+      (r) => { if (r.ok && r.stopped) outbox.interrupt?.(); setNotice(r.ok ? { tone: 'ok', text: r.stopped ? t('composer.stopped') : t('composer.notRunning') } : { tone: 'error', text: t('composer.stopFailed') }); },
       fail,
     ).finally(() => { stopLock.current = false; setStopping(false); refreshBoard(); });
   };
 
-  const pick = (c: SlashCommand) => {
-    if (c.kind === 'app') {
+  const pick = (c: SlashCommand, args = '') => {
+    if (c.kind === 'native') {
+      if (!onPhone) onNative?.('/' + c.name + (args ? ' ' + args : ''));
       finishMenu();
-      if (c.name === 'model' || c.name === 'effort') setCardOpen((n) => n + 1);
+      return;
+    }
+    if (c.kind === 'app') {
+      if (c.name === 'rename') {
+        if (!args.trim()) { finishMenu('/rename '); input.current?.focus(); return; }
+        const title = args.trim();
+        update(key, { title });
+        finishMenu();
+        setNotice({ tone: 'ok', text: title });
+        return;
+      }
+      if (c.name === 'handoff') {
+        const target = args.trim().toLowerCase().replace(/^gemini$/, 'antigravity');
+        if (!args.trim()) {
+          finishMenu('/handoff ');
+          setNotice({ tone: 'ok', text: t('composer.handoffUsage') });
+          input.current?.focus();
+          return;
+        }
+        if (!handoff || handoffBusy || !['codex', 'claude', 'antigravity'].includes(target) || target === session.provider) {
+          setNotice({ tone: 'error', text: t(handoffBusy ? 'composer.handoffBusy' : 'composer.handoffUsage') });
+          return;
+        }
+        if (sendLock.current) return;
+        sendLock.current = true;
+        setBusy(true);
+        void handoff(target as BoardProvider).then(() => finishMenu(), fail)
+          .finally(() => { sendLock.current = false; setBusy(false); });
+        return;
+      }
+      if (c.name === 'goal') {
+        if (sendLock.current) return;
+        const action = args.trim();
+        if (action === 'edit') {
+          api.codexGoal(session.id, { action: 'get' }).then(r => {
+            finishMenu('/goal ' + (r.goal?.objective || ''));
+            input.current?.focus();
+          }, fail);
+          return;
+        }
+        const command = action === '' ? { action: 'get' as const } :
+          action === 'pause' || action === 'resume' || action === 'clear' ? { action } as const :
+          { action: 'set' as const, objective: action };
+        sendLock.current = true;
+        setBusy(true);
+        api.codexGoal(session.id, command).then(r => {
+          finishMenu();
+          setNotice({ tone: 'ok', text: r.goal?.objective ? [r.goal.status, r.goal.objective].filter(Boolean).join(' · ') : t('composer.goalEmpty') });
+        }, fail).finally(() => { sendLock.current = false; setBusy(false); });
+        return;
+      }
+      finishMenu();
+      if (c.name === 'pwd') setNotice({ tone: 'ok', text: session.cwd || t('composer.folderUnknown') });
+      else if (c.name === 'context') {
+        const ctx = session.context;
+        setNotice({ tone: 'ok', text: ctx && ctx.window > 0 ? t('ctx.ring', {
+          pct: Math.round(100 * ctx.used / ctx.window), used: fmtTokens(ctx.used), size: fmtTokens(ctx.window),
+        }) : t('ctx.unknown') });
+      } else if (c.name === 'recap') {
+        const recent = events ?? [];
+        const request = [...recent].reverse().find(event => event.kind === 'user')?.text.replace(/\s+/g, ' ').slice(0, 180);
+        const files = new Set(recent.filter(event => event.kind === 'diff' && event.file).map(event => event.file));
+        setNotice({ tone: 'ok', text: [request, t('composer.recapCounts', {
+          files: files.size, errors: recent.filter(event => event.failed).length,
+        })].filter(Boolean).join(' · ') });
+      } else if (c.name === 'diff' || c.name === 'review') onPanel?.('review');
+      else if (c.name === 'terminal') onPanel?.('terminal');
+      else if (c.name === 'compact') compactNow();
+      else if (c.name === 'model' || c.name === 'effort') setCardOpen((n) => n + 1);
       else if (c.name === 'new') beginNew();
       else if (c.name === 'stop') stop();
       else if (c.name === 'fork') {
@@ -556,7 +659,6 @@ export const SessionComposer = memo(function SessionComposer({
     });
   };
   const resume = resumeCommand(session.provider, session.id);
-  const canCompact = !onPhone && managed && session.provider !== 'antigravity';
   const compactNow = () => {
     if (compactLock.current || compacting || running || needs) return;
     compactLock.current = true;
@@ -575,7 +677,7 @@ export const SessionComposer = memo(function SessionComposer({
     { key: 'slash', label: t('composer.plusCommands'), shortcut: '/', disabled: locked, onSelect: () => prefill('/') },
     ...(onPhone ? [] : [{ key: 'bash', label: t('composer.plusShell'), shortcut: '!', disabled: locked, onSelect: () => prefill('!') }]),
     ...(list ? [{ key: 'model', label: t('composer.plusModel'), shortcut: 'm', onSelect: () => setCardOpen((n) => n + 1) }] : []),
-    ...(session.provider === 'claude'
+    ...(session.provider !== 'antigravity'
       ? [{ key: 'fork', label: forkNext ? t('composer.forkOff') : t('composer.plusFork'), shortcut: 'b', disabled: locked, onSelect: () => { setNewNext(false); setForkNext((v) => !v); input.current?.focus(); } }]
       : []),
     ...(canCompact
@@ -588,7 +690,7 @@ export const SessionComposer = memo(function SessionComposer({
   ];
 
   const scopeLabel = (c: SlashCommand) =>
-    c.scope === 'session' ? t('composer.scopeSession') : c.scope === 'project' ? t('composer.scopeProject') : c.scope === 'user' ? t('composer.scopeUser') : t('composer.scopeApp');
+    c.kind === 'native' ? 'CLI' : c.scope === 'session' ? t('composer.scopeSession') : c.scope === 'project' ? t('composer.scopeProject') : c.scope === 'user' ? t('composer.scopeUser') : t('composer.scopeApp');
   return (
     <div className="composer">
       <div className="composer-context">
@@ -660,7 +762,8 @@ export const SessionComposer = memo(function SessionComposer({
           <ul className="attach-strip" aria-label={t('composer.attach')}>
             {images.map((img) => !img.path ? <li key={img.id} className="attach-pending" aria-busy="true" /> : (
               <li key={img.id}>
-                <img src={img.preview} alt={t('composer.imageAlt')} />
+                {img.preview ? <img src={img.preview} alt={t('composer.imageAlt')} /> :
+                  <Thumbnail name={img.path.split(/[\\/]/).at(-1)!} index={images.indexOf(img)} />}
                 <button
                   type="button"
                   className="attach-remove"
@@ -741,9 +844,14 @@ export const SessionComposer = memo(function SessionComposer({
           disabled={locked}
           aria-label={t('composer.label', { title })}
           placeholder={
-            !phoneReady ? t('phoneApp.connectToSend') : bash ? t('composer.phBash') : locked ? t('composer.phLocked') : session.status === 'running' ? t('composer.phQueue') : t('composer.phIdle')
+            !phoneReady ? t('phoneApp.connectToSend') : bash ? t('composer.phBash') : locked ? t('composer.phLocked') : running ? t('composer.phQueue') : t('composer.phIdle')
           }
-          onChange={(e) => { recall.current = -1; setText(bash ? `!${e.target.value}` : e.target.value); }}
+          onChange={(e) => {
+            recall.current = -1;
+            const next = bash ? `!${e.target.value}` : e.target.value;
+            saveDraft(key, next, images);
+            setText(next);
+          }}
           onKeyDown={onKeyDown}
           onPaste={(e) => {
             const files = Array.from(e.clipboardData.files).filter((f) => f.type.startsWith('image/'));
@@ -785,7 +893,7 @@ export const SessionComposer = memo(function SessionComposer({
         ) : (
           <IconButton
             className="icon-act btn-send"
-            label={session.status === 'running' ? t('composer.queueSend') : t('composer.send')}
+            label={running ? t('composer.queueSend') : t('composer.send')}
             disabled={locked || busy || (newNext && !draftPermission.ready) || attaching > 0 || (shellBusy && !bash) || ((!text.trim() || text.trim() === '!') && images.length === 0)}
             onClick={() => send()}
           >

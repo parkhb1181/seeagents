@@ -5,8 +5,8 @@
 //! Git runs with every way a repository could make it start another program turned
 //! off (external diff, textconv, fsmonitor), no pager, no optional locks, and a timeout.
 
-use serde::Serialize;
 use crate::platform::Hidden;
+use serde::Serialize;
 use std::{path::Path, time::Duration};
 
 /// Largest diff sent (bytes); the rest is cut and flagged.

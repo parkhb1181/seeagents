@@ -1,3 +1,4 @@
+import { savedValue, saveValue } from './recoveryStorage';
 /** An image attached to a draft: uploaded once `path` is set; `preview` is its data URL. */
 export interface DraftImage {
   id: number;
@@ -10,7 +11,7 @@ export interface ComposerDraft {
   images: DraftImage[];
 }
 
-// Kept in memory (not sessionStorage): image previews are data URLs, too large for its quota.
+// Keep full previews only while the window is open. Uploaded files can be read again by name.
 const drafts = new Map<string, ComposerDraft>();
 
 /**
@@ -18,15 +19,26 @@ const drafts = new Map<string, ComposerDraft>();
  * composer; the draft and its attachments come back when the session is shown again.
  */
 export function readDraft(key: string): ComposerDraft | undefined {
-  return drafts.get(key);
+  const current = drafts.get(key);
+  if (current) return current;
+  const saved = savedValue<ComposerDraft>('draft:' + key);
+  if (saved) drafts.set(key, saved);
+  return saved;
 }
 
 /** Remember the draft of session `key`; an empty one (sent or cleared) is forgotten. */
 export function saveDraft(key: string, text: string, images: DraftImage[]) {
   // An upload still in flight has no path yet: it cannot come back.
   const kept = images.filter((image) => image.path);
-  if (!text && kept.length === 0) drafts.delete(key);
-  else drafts.set(key, { text, images: kept });
+  const slot = 'draft:' + key;
+  if (!text && !kept.length) {
+    if (drafts.delete(key)) saveValue(slot);
+  } else {
+    const old = drafts.get(key);
+    if (old?.text === text && old.images.length === kept.length && kept.every((img,i) => img === old.images[i])) return;
+    drafts.set(key, { text, images: kept });
+    saveValue(slot, { text, images: kept.map(({ id, path }) => ({ id, path, preview: '' })) });
+  }
 }
 
 /**

@@ -1,13 +1,17 @@
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
+import { api } from '../api';
+import type { BoardProvider } from '../types';
 import { MaskedContent } from './MaskedContent';
-import { memo, useContext, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type ReactElement } from 'react';
 import { AuthHelpContext, AuthNotice } from './AuthNotice';
 import { isAuthFailure } from '../lib/authFailure';
 import { useT } from '../i18n';
 import { streamBlocks, type StreamBlocks, type Block } from '../lib/blocks';
 import { after, normalize, REPLY_CORRELATION_MS, replyRecord, sameMessage, segmentKey, type EventCursor, type Pending } from '../lib/live';
-import { NO_STORE, useTypewriter, type LiveReply, type LiveStore } from '../lib/useLive';
+import { NO_STORE, useLiveSelect, useTypewriter, type LiveReply, type LiveStore } from '../lib/useLive';
 import { phoneMode } from '../lib/phone';
-import { RichText } from './ui';
+import { UserMessageContent } from './MessageImages';
 import { Markdown } from './Markdown';
 
 /** One finished paragraph of a streaming reply: rendered once, never again. */
@@ -30,7 +34,7 @@ function PlainTail({ text }: { text: string }) {
  * growing one is plain text until the reply ends. The chunks flow as one `.md` so
  * the swap for the transcript's own block keeps the same layout.
  */
-function LiveReplyView({ reply }: { reply: LiveReply }) {
+function LiveReplyView({ reply, interruptionRecorded }: { reply: LiveReply; interruptionRecorded: boolean }) {
   const { t } = useT();
   const { text, done: turnEnded, awaiting_record, cut, end_reason } = reply.snap;
   const finished = turnEnded || Boolean(awaiting_record);
@@ -54,7 +58,7 @@ function LiveReplyView({ reply }: { reply: LiveReply }) {
       ))}
       {tail.trim() && (typing ? <PlainTail key={`tail:${done.length}`} text={tail} /> : <StreamChunk key={done.length} text={tail} />)}
       {cut && <small className="muted">{t('tx.cut')}</small>}
-      {end_reason === 'interrupted' && <small className="muted">{t('tx.interrupted')}</small>}
+      {end_reason === 'interrupted' && !interruptionRecorded && <small className="muted">{t('tx.interrupted')}</small>}
     </div></MaskedContent>
   );
 }
@@ -65,12 +69,12 @@ function PendingBubble({ p, onRetry, onDiscard }: { p: Pending; onRetry: (id: nu
   return (
     <MaskedContent><div className={`tx-user tx-pending tx-pending-${p.state}`} data-pending-id={p.id}>
       <span className="sr-only">{t('ev.user')}: </span>
-      <RichText text={p.text} />
-      {p.state === 'failed' ? (
+      <UserMessageContent text={p.text} recordText={p.recordText} />
+      {p.state === 'failed' || p.state === 'unconfirmed' ? (
         <span className="tx-pending-fail" role="alert">
-          <span>▲ {t('tx.notSent', { msg: p.error ?? '' })}</span>
+          <span>▲ {p.state === 'unconfirmed' ? t('tx.unconfirmed') : t('tx.notSent', { msg: p.error ?? '' })}</span>
           <button type="button" className="link-btn" onClick={() => onRetry(p.id)}>
-            {t('common.retry')}
+            {t(p.state === 'unconfirmed' ? 'tx.copyDraft' : 'common.retry')}
           </button>
           <button type="button" className="link-btn" onClick={() => onDiscard(p.id)}>
             {t('tx.discard')}
@@ -195,14 +199,66 @@ export function findReplayRecord(reply: LiveReply, blocks: Block[]): string | un
   }
 }
 
+function messageTime(block: Block) {
+  return (block.kind === 'user' || block.kind === 'say') && block.at ? Date.parse(block.at) : NaN;
+}
+
+/** Restart-time file cursors can already point at a much later turn. */
+function recoveredPosition(reply: LiveReply, blocks: Block[]): { record?: string; before?: string } {
+  const { snap, startedAt } = reply;
+  let prompt = -1;
+  let nearest = Infinity;
+  for (const [i, block] of blocks.entries()) {
+    if (block.kind !== 'user') continue;
+    const time = messageTime(block);
+    if (time > startedAt) continue;
+    if (snap.user) {
+      if (!sameMessage(block.text, snap.user.text)) continue;
+      const distance = Number.isFinite(time) ? Math.abs(time - snap.user.at) : Infinity;
+      if (distance > nearest) continue;
+      nearest = distance;
+    } else if (!Number.isFinite(time)) continue;
+    prompt = i;
+  }
+  let digest: string | undefined;
+  let before: string | undefined;
+  let withinTurn = true;
+  for (const [i, block] of blocks.entries()) {
+    if (i > prompt && withinTurn) {
+      if (block.kind === 'user') withinTurn = false;
+      if (!before && (!withinTurn || messageTime(block) > startedAt)) before = block.key;
+    }
+    if (block.kind !== 'say') continue;
+    const fileId = snap.message_id?.startsWith('step:') && block.step_index !== undefined
+      ? `step:${block.step_index}` : block.message_id;
+    if (snap.message_id && fileId && snap.message_id !== fileId) continue;
+    if (snap.turn_id && block.turn_id && snap.turn_id !== block.turn_id) continue;
+    const identified = Boolean(fileId && fileId === snap.message_id);
+    if (!identified && (i <= prompt || !withinTurn)) continue;
+    // A file can outgrow its checkpoint. Its preview proves the saved text is
+    // present up to the last real character before the server's cut marker.
+    if (identified && block.truncated && block.text.endsWith('\n…') && block.text.slice(0, -2).startsWith(snap.text)) {
+      return { record: block.key };
+    }
+    if (block.truncated && block.body_hash) {
+      digest ??= bytesToHex(sha256(snap.text));
+      if (digest === block.body_hash) return { record: block.key };
+    }
+    if (replyRecord(snap.text, [block], false, snap)) return { record: block.key };
+  }
+  return { before };
+}
+
 /**
  * The end of the transcript that follows the live feed: messages being sent and the
  * reply streaming in. The only part that re-renders on each streamed delta; it tells
  * the transcript only whether a reply is on screen.
  */
 export const LiveTail = memo(function LiveTail({
+  children,
   feed,
   blocks,
+  historyUnavailable,
   ready,
   pending,
   shownPending,
@@ -212,6 +268,8 @@ export const LiveTail = memo(function LiveTail({
   onShowing,
   onWaiting,
 }: {
+  children: ReactElement[];
+  historyUnavailable: boolean;
   feed: LiveStore | null;
   /** Every transcript block (not only the ones shown). */
   blocks: Block[];
@@ -231,31 +289,68 @@ export const LiveTail = memo(function LiveTail({
   const replies = useSyncExternalStore(store.subscribe, store.replies, store.replies);
   // Cached blocks are already visible too. Suppress their duplicate live copy,
   // but only confirm/prune a reply once the transcript has actually synced.
-  const matches = useMemo(() => replies.map(reply =>
-    findReplyRecord(reply, blocks, pending.some(p => p.state !== 'failed' && p.at <= reply.startedAt &&
+  const positions = useMemo(() => replies.map(reply => reply.snap.recovered_at === undefined ? undefined :
+    recoveredPosition(reply, blocks)), [replies, blocks]);
+  const matches = useMemo(() => replies.map((reply, i) => positions[i] ? positions[i]?.record :
+    findReplyRecord(reply, blocks, pending.some(p => (p.state === 'sending' || p.state === 'sent') && p.at <= reply.startedAt &&
       (!reply.snap.user || sameMessage(reply.snap.user.text, p.text) &&
         Math.abs(reply.snap.user.at - p.at) < REPLY_CORRELATION_MS)))
-      ?? findReplayRecord(reply, blocks)), [replies, blocks, pending]);
+      ?? findReplayRecord(reply, blocks)), [replies, blocks, pending, positions]);
   useLayoutEffect(() => {
     if (!ready) return;
     for (const [i, record] of matches.entries()) {
       if (record !== replies[i].recorded) store.confirm(replies[i], record);
     }
   }, [store, matches, replies, ready]);
-  const visible = replies.filter((_, i) => !matches[i]);
-  // Merge each pending prompt at its own time, rather than moving all of
-  // them in front of all older, not-yet-recorded live replies.
+  const acknowledged = useRef('');
+  useEffect(() => {
+    if (!ready || phoneMode()) return;
+    const latest = replies.at(-1);
+    if (!latest?.snap.done || !matches.at(-1) || !store.session) return;
+    const { generation, version } = latest.snap;
+    if (!generation) return;
+    const receipt = `${store.session}:${generation}:${version}`;
+    if (acknowledged.current === receipt) return;
+    acknowledged.current = receipt;
+    const [provider, id] = store.session.split(':');
+    void api.acknowledgeReply(provider as BoardProvider, id, generation, version).catch(() => {
+      if (acknowledged.current === receipt) acknowledged.current = '';
+    });
+  }, [store, replies, matches, ready]);
+  const canPlaceRestored = ready || historyUnavailable;
+  const visible = replies.filter((_, i) => !matches[i] && (!positions[i] || canPlaceRestored));
+  const interruptionRecords = useMemo(() => {
+    const byTurn = new Map<string, string>();
+    for (const block of blocks) if (block.kind === 'interrupted' && block.turn_id) byTurn.set(block.turn_id, block.key);
+    return byTurn;
+  }, [blocks]);
   const tail = [
-    ...shownPending.map(p => ({ at: p.at, node: <PendingBubble key={`pending:${p.id}`} p={p} onRetry={onRetry} onDiscard={onDiscard} /> })),
-    ...visible.map(reply => ({ at: reply.startedAt, node: <LiveReplyView key={segmentKey(reply.snap)} reply={reply} /> })),
+    ...shownPending.filter(p => p.state !== 'unconfirmed' || canPlaceRestored).map(p => ({
+      at: p.at,
+      before: p.state === 'unconfirmed' ? blocks.find(b => messageTime(b) > p.at)?.key : undefined,
+      node: <PendingBubble key={`pending:${p.id}`} p={p} onRetry={onRetry} onDiscard={onDiscard} />,
+    })),
+    ...replies.flatMap((reply, i) => {
+      if (matches[i] || positions[i] && !canPlaceRestored) return [];
+      const interruption = reply.snap.turn_id ? interruptionRecords.get(reply.snap.turn_id) : undefined;
+      return [{
+        at: reply.startedAt, before: interruption ?? positions[i]?.before,
+        node: <LiveReplyView key={`reply:${segmentKey(reply.snap)}`} reply={reply} interruptionRecorded={Boolean(interruption)} />,
+      }];
+    }),
   ].sort((a, b) => a.at - b.at);
   const showing = !changesOnly && visible.length > 0;
-  const waiting = visible.some(reply => (reply.snap.done || reply.snap.awaiting_record) && reply.snap.end_reason !== 'interrupted');
+  const turnDone = useLiveSelect(store, snap => snap?.done === true);
+  const waiting = turnDone && visible.some(reply => reply.snap.done && reply.snap.end_reason !== 'interrupted');
   useLayoutEffect(() => onWaiting(waiting), [waiting, onWaiting]);
   useLayoutEffect(() => onShowing(showing), [showing, onShowing]);
-  return (
-    <>
-      {!changesOnly && tail.map(item => item.node)}
-    </>
-  );
+  if (changesOnly || !tail.length) return <>{children}</>;
+  if (!tail.some(item => item.before)) return <>{[...children, ...tail.map(item => item.node)]}</>;
+  const ordered: ReactElement[] = [];
+  for (const row of children) {
+    for (const item of tail) if (item.before === row.key) ordered.push(item.node);
+    ordered.push(row);
+  }
+  for (const item of tail) if (!item.before) ordered.push(item.node);
+  return <>{ordered}</>;
 });

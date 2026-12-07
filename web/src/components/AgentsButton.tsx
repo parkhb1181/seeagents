@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Bot } from 'lucide-react';
 import { popoverPosition } from '../lib/popover';
 import { usePopoverFocus } from './usePopoverFocus';
 import { useT } from '../i18n';
 import { fmtDuration, maskEmails } from '../lib/format';
-import { orderSubagents, providerOfModel, sessionKey } from '../lib/status';
+import { nextNeeds, orderSubagents, providerOfModel, sessionKey } from '../lib/status';
+import { DelegateModelPicker, NewSessionModelPicker } from './DelegateModelPicker';
+import { phoneMode } from '../lib/phone';
 import { useSettings } from '../state/app';
 import type { AgentStatus, BoardSession, PaneRef, SubagentSummary } from '../types';
-import { AnchoredPopover, EmptyState, IconButton } from './common';
+import { AnchoredPopover, EmptyState, IconButton, SegmentedControl } from './common';
 import { ProviderMark, StatusDot } from './ui';
 import './agents.css';
 
@@ -73,7 +75,7 @@ export function AgentList({ agents, onSelect }: {
 }
 
 /** One session's running agents (itself and its subagents): a Bot badge with the count that
- *  opens the same list as the sidebar's agents button. Nothing when nothing runs there. */
+ *  opens the same list as the sidebar's agents button. The session can choose its default delegate even while idle. */
 export function SessionAgents({ session, onOpen, className, placement = 'beside' }: {
   session: BoardSession; onOpen: OpenAgent; className?: string;
   /** `above`: opens upward from a badge at the bottom of a pane. */
@@ -85,11 +87,10 @@ export function SessionAgents({ session, onOpen, className, placement = 'beside'
   const trigger = useRef<HTMLButtonElement>(null);
   const popover = useRef<HTMLDivElement>(null);
   const id = useId();
-  const shown = open && agents.count > 0;
+  const shown = open;
   const close = useCallback(() => setOpen(false), []);
   const returnFocus = useCallback(() => trigger.current?.focus({ preventScroll: true }), []);
   usePopoverFocus(popover, shown, close, { trigger, returnFocus });
-  useEffect(() => { if (!agents.count) setOpen(false); }, [agents.count]);
   // Portaled and fixed: a sidebar row sits inside a scrolling list that would clip it.
   useLayoutEffect(() => {
     const node = popover.current;
@@ -99,29 +100,32 @@ export function SessionAgents({ session, onOpen, className, placement = 'beside'
     const place = () => {
       const size = { width: node.offsetWidth, height: node.scrollHeight + 2 };
       const at = popoverPosition(anchor.getBoundingClientRect(), size, { width: window.innerWidth, height: window.innerHeight }, placement === 'above' ? 'left' : 'right', placement === 'above');
-      Object.assign(node.style, { left: at.left + 'px', top: at.top + 'px', maxHeight: Math.min(360, at.maxHeight) + 'px', visibility: 'visible' });
+      Object.assign(node.style, { left: at.left + 'px', top: at.top + 'px', maxHeight: Math.min(480, at.maxHeight) + 'px', visibility: 'visible' });
     };
     const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(place); };
     place();
     node.focus({ preventScroll: true });
+    const observer = new ResizeObserver(schedule);
+    observer.observe(node);
     window.addEventListener('resize', schedule);
     window.addEventListener('scroll', schedule, true);
     return () => {
+      observer.disconnect();
       cancelAnimationFrame(frame);
       window.removeEventListener('resize', schedule);
       window.removeEventListener('scroll', schedule, true);
     };
   }, [shown, placement]);
-  if (!agents.count) return null;
-  const label = t('agents.session', { n: agents.count });
+  const label = t('agents.session', { n: agents.count }) + (phoneMode() ? '' : ' · ' + t('agents.delegateModel'));
   const list = shown && <div ref={popover} id={id} className="agents-popover session-agents-popover" role="dialog" tabIndex={-1} aria-label={t('agents.sessionTitle')}>
+    {!phoneMode() && <DelegateModelPicker session={sessionKey(session)} />}
     <AgentList agents={agents} onSelect={target => {
       setOpen(false);
       if (trigger.current) onOpen(target, trigger.current);
     }} />
   </div>;
   return <>
-    <IconButton ref={trigger} className={`agents-button session-agents${className ? ` ${className}` : ''}`} data-running="true"
+    <IconButton ref={trigger} className={`agents-button session-agents${className ? ` ${className}` : ''}`} data-running={agents.count > 0}
       aria-expanded={shown} aria-controls={shown ? id : undefined} aria-haspopup="dialog" label={label}
       onMouseDown={e => e.stopPropagation()}
       onDoubleClick={e => e.stopPropagation()}
@@ -133,19 +137,46 @@ export function SessionAgents({ session, onOpen, className, placement = 'beside'
   </>;
 }
 
-export function AgentsButton({ sessions, onOpen }: { sessions: BoardSession[]; onOpen: OpenAgent }) {
+export function AgentsButton({ sessions, onOpen, waiting = [], focusedKey, onRequest }: {
+  sessions: BoardSession[]; onOpen: OpenAgent; waiting?: BoardSession[]; focusedKey?: string | null;
+  onRequest?: (session: PaneRef) => void;
+}) {
   const { t } = useT();
   const [open, setOpen] = useState(false);
+  const [scope, setScope] = useState<'chat' | 'delegate'>('chat');
   const agents = useMemo(() => runningAgents(sessions), [sessions]);
   const trigger = useRef<HTMLButtonElement>(null);
   const id = useId();
+  const { settings: { privacy } } = useSettings();
+  const next = nextNeeds(waiting, focusedKey ?? null);
+  const openRequest = (s: BoardSession) => {
+    setOpen(false);
+    onRequest?.({ provider: s.provider, id: s.id });
+  };
+  const count = t('agents.count', { n: agents.count });
+  const activity = waiting.length ? `${count} · ${t('agents.waiting', { n: waiting.length })}` : count;
   return <AnchoredPopover className="agents-nav" open={open} onClose={() => setOpen(false)}>
     <IconButton ref={trigger} className="agents-button" data-running={agents.count > 0}
       aria-expanded={open} aria-controls={open ? id : undefined} aria-haspopup="dialog"
-      label={t('agents.count', { n: agents.count })} onClick={() => setOpen(v => !v)}>
-      <Bot size={16} aria-hidden="true" /><b className="agents-count">{agents.count}</b>
+      label={activity} title={phoneMode() ? activity : `${t('agents.newSessionModel')} · ${activity}`} onClick={() => setOpen(v => !v)}>
+      <Bot size={18} aria-hidden="true" /><b className="agents-count">{agents.count > 99 ? '99+' : agents.count}</b>
+      {waiting.length > 0 && <span className="agent-waiting-count" aria-hidden="true">{waiting.length > 99 ? '99+' : waiting.length}</span>}
     </IconButton>
     {open && <div id={id} className="agents-popover" role="dialog" tabIndex={-1} aria-label={t('agents.title')}>
+      {!phoneMode() && <>
+        <div className="mc-scope"><SegmentedControl group="radiogroup" label={t('composer.model')} value={scope} onChange={setScope}
+          options={[{ value: 'chat', label: t('agents.chatScope') }, { value: 'delegate', label: t('agents.delegateScope') }]} /></div>
+        {scope === 'chat' ? <NewSessionModelPicker showLabel={false} /> : <DelegateModelPicker showLabel={false} />}
+      </>}
+      {onRequest && next && <section className="agent-queue">
+        <div className="agent-queue-heading"><strong>{t('agents.waiting', { n: waiting.length })}</strong>
+          <button type="button" className="link-btn" onClick={() => openRequest(next)}>{t('agents.next')}</button></div>
+        <ul className="agent-groups">{waiting.map(s => <li key={sessionKey(s)}>
+          <AgentEntry title={maskEmails(s.title || t('sidebar.untitled'), privacy.mask || privacy.redactSecrets)}
+            provider={s.provider} status="needs" elapsed={s.elapsed_seconds} onClick={() => openRequest(s)} />
+        </li>)}</ul>
+      </section>}
+      {waiting.length > 0 && <strong className="agent-queue-heading">{t('agents.count', { n: agents.count })}</strong>}
       <AgentList agents={agents} onSelect={target => {
         setOpen(false);
         if (trigger.current) onOpen(target, trigger.current);

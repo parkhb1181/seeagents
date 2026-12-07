@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { api, ApiError } from '../api';
+import { api, ApiError, MOCK } from '../api';
 import type { BoardProvider } from '../types';
 import { cutAt, replyBoundary, revealStep, segmentKey, type LiveSnapshot } from './live';
 import { phoneWatchReady, phoneMode, phoneRequest, renewPhoneWatch, resetPhoneWatch } from './phone';
@@ -23,17 +23,21 @@ export function createLiveStore(session = '') {
   let snap: LiveSnapshot | null = null;
   let connection: Connection = 'idle';
   let since = Date.now();
+  let lastReceived: number | undefined;
   let replies: LiveReply[] = [];
   let cursor = '';
+  const retiredGenerations: string[] = [];
   let boundary: ReturnType<typeof replyBoundary>;
   let previous = '';
   const subs = new Set<() => void>();
   const notify = () => { for (const fn of subs) fn(); };
   return {
+    session,
     get: () => snap,
     replies: () => replies,
     connection: () => connection,
     connectionSince: () => since,
+    lastReceivedAt: () => lastReceived,
     cursor: () => cursor,
     setConnection(next: Connection) {
       if (next === connection) return;
@@ -45,6 +49,11 @@ export function createLiveStore(session = '') {
       // A reconnect may deliver an older full snapshot. Do not rewind the
       // current segment (especially after the next prompt has started).
       if (snap && snap.generation === next.generation && next.version < snap.version) return;
+      if (next.generation && retiredGenerations.includes(next.generation)) return;
+      if (snap?.generation && next.generation && snap.generation !== next.generation) {
+        retiredGenerations.push(snap.generation);
+        if (retiredGenerations.length > 16) retiredGenerations.shift();
+      }
       const last = replies.at(-1);
       const changed = snap && segmentKey(next) !== segmentKey(snap);
       if (!snap || changed || (!snap.text && !snap.user && next.user)) {
@@ -64,13 +73,14 @@ export function createLiveStore(session = '') {
           replies = [...replies.slice(0, -1), { ...last, snap: next,
             recorded: last.snap.text === next.text ? last.recorded : undefined }];
         } else {
-          replies = [...replies, { snap: next, startedAt: Date.now(), boundary, previous }];
+          replies = [...replies, { snap: next, startedAt: next.recovered_at ?? Date.now(), boundary, previous }];
         }
       }
       if (!changed && !next.text && last && segmentKey(last.snap) === segmentKey(next)) {
         replies = replies.slice(0, -1);
       }
       snap = next;
+      lastReceived = Date.now();
       cursor = eventId;
       notify();
     },
@@ -82,7 +92,7 @@ export function createLiveStore(session = '') {
       else replies.splice(i, 1);
       // The file has a later reply, so it is past every finished one before it: one
       // that still matches no record (interrupted, rewritten) never will.
-      if (record) replies = replies.filter((r, j) => j >= i || !r.snap.done || r.recorded);
+      if (record) replies = replies.filter((r, j) => j >= i || !r.snap.done || r.recorded || r.snap.end_reason === 'interrupted');
       notify();
     },
     subscribe: (fn: () => void) => {
@@ -159,7 +169,7 @@ let phoneRenewal = Promise.resolve();
 let phoneOwner = 0;
 
 /** Own one connection attempt and its retries until the pane sleeps or switches. */
-export function startLiveFollow(store: LiveStore, provider: BoardProvider, id: string, refresh: () => void) {
+export function startLiveFollow(store: LiveStore, provider: BoardProvider, id: string, refresh: () => void, focused = true) {
   const life = new AbortController();
   const phone = phoneMode();
   const owner = phone ? ++phoneOwner : 0;
@@ -167,16 +177,26 @@ export function startLiveFollow(store: LiveStore, provider: BoardProvider, id: s
   let attempt = new AbortController();
   let fails = 0;
   let lastTick = Date.now();
+  let lastFrame = lastTick;
+  let probing = false;
+  let missedProbes = 0;
+  let lastProbe = 0;
+  let pollUntil = 0;
   let first = true;
   let waitingForWatch = false;
+  let reportLoss: ReturnType<typeof setTimeout> | undefined;
+  const clearLoss = () => { clearTimeout(reportLoss); reportLoss = undefined; };
   store.setConnection('connecting');
   const receive = (snap: LiveSnapshot, eventId?: string) => {
     if (life.signal.aborted) return;
+    lastFrame = Date.now();
+    missedProbes = 0;
     const prev = store.get();
     const reconcile = first || !prev || segmentKey(prev) !== segmentKey(snap) || (!prev.done && snap.done) ||
       (!prev.awaiting_record && snap.awaiting_record);
     first = false;
     fails = 0;
+    clearLoss();
     store.set(snap, eventId);
     store.setConnection(!phone || phoneWatchReady() ? 'receiving' : 'disconnected');
     if (reconcile) refresh();
@@ -202,9 +222,15 @@ export function startLiveFollow(store: LiveStore, provider: BoardProvider, id: s
     store.setConnection('disconnected');
   };
   const listen = (event: string, fn: EventListener) => window.addEventListener(event, fn, { signal: life.signal });
-  listen('online', reconnect);
-  listen('pageshow', reconnect);
-  listen('offline', lost);
+  // Wi-Fi status says nothing about the desktop's loopback server.
+  listen('online', () => { if (phone || store.connection() === 'disconnected') reconnect(); });
+  listen('pageshow', (event) => { if ((event as PageTransitionEvent).persisted) reconnect(); });
+  if (phone) listen('offline', lost);
+  const reportFailure = () => {
+    if (phone) return lost();
+    // Give a dropped socket one automatic retry before announcing an outage.
+    if (reportLoss === undefined) reportLoss = setTimeout(lost, 2500);
+  };
   const removeAuth = phone ? () => {} : onNewCredentials(wake);
   if (phone) {
     resetPhoneWatch();
@@ -212,17 +238,54 @@ export function startLiveFollow(store: LiveStore, provider: BoardProvider, id: s
     listen('seeagents:phone-live-ready', wake);
     listen('seeagents:phone-live-lost', lost);
   }
+  // An open socket can keep delivering heartbeats while its last answer frame is
+  // missing. Compare against a separate, finite read before replacing that socket.
+  const checkProgress = async () => {
+    const baseline = store.get();
+    const signal = attempt.signal;
+    if (phone || MOCK || !focused || probing || pollUntil > Date.now()) return;
+    const opening = store.connection() === 'connecting';
+    if (!opening && store.connection() !== 'receiving') return;
+    const interval = opening || baseline?.running ? 5000 : 15_000;
+    if (Date.now() - Math.max(lastFrame, lastProbe) < interval) return;
+    lastProbe = Date.now();
+    probing = true;
+    try {
+      const latest = await api.liveSnapshot(provider, id, signal);
+      missedProbes = 0;
+      const current = store.get();
+      if (signal.aborted || current?.generation !== baseline?.generation) return;
+      if (!opening && current && latest.generation === current.generation && latest.version <= current.version) return;
+      if (opening) pollUntil = Date.now() + 15_000;
+      attempt.abort();
+      receive(latest, `${latest.generation}:${latest.version}`);
+    } catch {
+      // A half-open stream can keep sending transport heartbeats indefinitely.
+      // Require two failed reads with no new snapshot before switching transport.
+      if (signal.aborted || store.get() !== baseline || (!opening && !baseline?.running)) return;
+      if (++missedProbes >= 2) {
+        missedProbes = 0;
+        pollUntil = Date.now() + 15_000;
+        reportFailure();
+        attempt.abort();
+      }
+    } finally {
+      probing = false;
+    }
+  };
   // Timers and sockets can both be frozen across system sleep.
   const clock = setInterval(() => {
     const now = Date.now();
     if (now - lastTick > 20_000) reconnect();
+    else if (now - lastFrame >= 5000) void checkProgress();
     lastTick = now;
   }, 5000);
   void (async () => {
     while (!life.signal.aborted) {
       attempt = new AbortController();
       const signal = attempt.signal;
-      if (!phone) first = true;
+      const snapshotOnly = !focused || Date.now() < pollUntil;
+      if (!phone && !snapshotOnly) first = true;
       let delay = 0;
       try {
         if (phone) {
@@ -239,20 +302,32 @@ export function startLiveFollow(store: LiveStore, provider: BoardProvider, id: s
           await run;
           delay = phoneWatchReady() ? 25_000 : 5000;
         } else {
+          let received = false;
           await api.followLive(provider, id, (s, cursor) => {
-            if (!signal.aborted) receive(s, cursor);
-          }, signal, store.cursor());
-          if (!signal.aborted) lost();
+            if (signal.aborted) return;
+            received = true;
+            receive(s, cursor);
+          }, signal, store.cursor(), snapshotOnly);
+          if (!signal.aborted) {
+            if (snapshotOnly && received) delay = store.get()?.running ? 1200 : 4000;
+            else {
+              pollUntil = Date.now() + 15_000;
+              reportFailure();
+            }
+          }
         }
       } catch (e) {
         if (!signal.aborted) {
           first = true;
           const status = e instanceof Error && 'status' in e ? e.status : 0;
-          store.setConnection(status === 401 ? 'auth' : 'disconnected');
           if (status === 401 || !phone && e instanceof ApiError && (status === 404 || status === 405)) {
-            if (status !== 401) store.setConnection('idle');
+            clearLoss();
+            store.setConnection(status === 401 ? 'auth' : 'idle');
             // Wake on a new ticket, foreground, or explicit reconnect.
             await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+          } else {
+            if (!phone && !snapshotOnly) pollUntil = Date.now() + 15_000;
+            reportFailure();
           }
         }
       }
@@ -265,6 +340,7 @@ export function startLiveFollow(store: LiveStore, provider: BoardProvider, id: s
     attempt.abort();
     removeAuth();
     clearInterval(clock);
+    clearLoss();
     if (phone && typeof document !== 'undefined' && !document.hidden) {
       const stop = phoneRenewal.then(async () => {
         // A new visible pane can replace the watch itself. Do not let a late
@@ -279,13 +355,50 @@ export function startLiveFollow(store: LiveStore, provider: BoardProvider, id: s
   } };
 }
 
-export function useFollowLive(store: LiveStore, provider: BoardProvider, id: string, enabled: boolean, refresh: () => void) {
+function observeWindowFocus(notify: () => void) {
+  window.addEventListener('focus', notify);
+  window.addEventListener('blur', notify);
+  return () => {
+    window.removeEventListener('focus', notify);
+    window.removeEventListener('blur', notify);
+  };
+}
+const windowFocused = () => document.hasFocus();
+
+/** Opening a prior session after a restart has no managed process to follow. */
+export async function restoreDisplayedReply(store: LiveStore, provider: BoardProvider, id: string, signal: AbortSignal) {
+  const baseline = store.get();
+  let backoff = 1000;
+  while (!signal.aborted && store.get() === baseline) {
+    try {
+      const snap = await api.liveSnapshot(provider, id, signal);
+      if (!signal.aborted && store.get() === baseline && snap.done && snap.text) {
+        store.set(snap, `${snap.generation}:${snap.version}`);
+      }
+      return;
+    } catch (error) {
+      if (error instanceof ApiError && error.status >= 400 && error.status < 500) return;
+      await waitForReconnect(signal, backoff);
+      backoff = Math.min(backoff * 2, 15_000);
+    }
+  }
+}
+
+export function useFollowLive(store: LiveStore, provider: BoardProvider, id: string, enabled: boolean, refresh: () => void, focused = true, restore = false) {
+  const activeWindow = useSyncExternalStore(observeWindowFocus, windowFocused, () => false);
+  const stream = phoneMode() || focused && activeWindow;
   const follow = useRef<ReturnType<typeof startLiveFollow> | null>(null);
   useEffect(() => {
+    if (enabled || !restore || phoneMode() || MOCK) return;
+    const ctl = new AbortController();
+    void restoreDisplayedReply(store, provider, id, ctl.signal);
+    return () => ctl.abort();
+  }, [store, provider, id, enabled, restore]);
+  useEffect(() => {
     if (!enabled) return;
-    follow.current = startLiveFollow(store, provider, id, refresh);
+    follow.current = startLiveFollow(store, provider, id, refresh, stream);
     return () => { follow.current?.stop(); follow.current = null; };
-  }, [store, provider, id, enabled, refresh]);
+  }, [store, provider, id, enabled, refresh, stream]);
   return useCallback(() => {
     if (follow.current) follow.current.reconnect();
     else refresh();

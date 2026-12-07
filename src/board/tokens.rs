@@ -203,7 +203,11 @@ fn claude_window(model: &str, used: u64) -> u64 {
         Some(ClaudeFamily::Optional1m) => configured_model_is_1m(),
         None => false,
     };
-    if one_m { CLAUDE_WINDOW_1M } else { CLAUDE_WINDOW }
+    if one_m {
+        CLAUDE_WINDOW_1M
+    } else {
+        CLAUDE_WINDOW
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -219,7 +223,9 @@ fn claude_family(model: &str) -> Option<ClaudeFamily> {
     let model = model.to_ascii_lowercase();
     let mut parts = model.split(['-', '.', '@']);
     let family = parts.find(|p| matches!(*p, "fable" | "opus" | "sonnet" | "haiku"))?;
-    let mut numbers = parts.map_while(|p| p.parse::<u32>().ok()).filter(|n| *n < 100);
+    let mut numbers = parts
+        .map_while(|p| p.parse::<u32>().ok())
+        .filter(|n| *n < 100);
     let major = numbers.next();
     let minor = numbers.next().unwrap_or(0);
     let version = (major?, minor);
@@ -414,7 +420,7 @@ impl FileStats {
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.len() >= needle.len() && haystack.windows(needle.len()).any(|w| w == needle)
+    memchr::memmem::find(haystack, needle).is_some()
 }
 
 // The display parser deliberately caps huge lines. Usage only needs small

@@ -17,7 +17,7 @@ html.mask .mask-reveal[data-revealed='true'] + .tx-stream .md { filter: none; }
 @media (hover: none), (any-pointer: coarse) {
   /* Expand the actual controls so nearby actions never share a hit area. */
   :is(button, select, .input, .search input, .grid-form input:not([type='checkbox'], [type='radio']), summary,
-      [role='option'], .perm-opt, label:has(> input[type='checkbox']),
+      [role='option'], .perm-opt, label:has(> input[type='checkbox']), label.seg:has(> input[type='radio']),
       a.icon-btn, a.btn, a.link-btn, .foot-link, .nav-item, .rail-mark, .brand, .back-link) {
     min-height: 44px !important;
     min-width: 44px !important;

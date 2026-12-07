@@ -45,7 +45,8 @@ it.each(LANGS)('keeps the same compact control slots for every permission combin
       </I18nContext.Provider>);
       expect(html).toMatch(/class="composer-model"><div class="model-card-wrap"><button[^>]*class="foot-pick"/);
       expect(html).toMatch(/<\/div><\/div><div class="composer-permissions"><div class="perm-compact"><button[^>]*class="foot-pick[^\"]*"/);
-      expect(html).toContain(`>${render(<>{label}</>)}</button></div></div><div class="ctx-wrap">`);
+      expect(html).toContain(`<span class="perm-summary">${render(<>{label}</>)}</span>`);
+      expect(html).toContain(`aria-label="${render(<>{t('perm.title')}: {label}</>)}"`);
     }
   }
 });

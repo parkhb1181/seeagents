@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onNewCredentials } from './auth';
 import type { DeepPartial } from '../types';
 
 export interface DelayContext {
@@ -37,6 +38,14 @@ export function deepMerge<T>(base: T, patch: DeepPartial<NoInfer<T>> | undefined
     out[k] = isObject(v) && isObject(out[k]) ? deepMerge(out[k], v) : v;
   }
   return out as T;
+}
+
+/** An HTTP error proves the server answered, even if it could not refresh this view. */
+export function refreshErrorStatus(error: Error) {
+  const status = 'status' in error ? error.status : undefined;
+  if (status === 401) return 'tx.reauth';
+  if (status === 0 || error.name === 'AbortError' || error.name === 'TimeoutError') return 'state.reconnecting';
+  return 'state.refreshFailed';
 }
 
 export interface PollState<T> {
@@ -177,6 +186,7 @@ export function usePoll<T>(fetcher: (signal: AbortSignal) => Promise<T>, interva
     else schedule();
     document.addEventListener('visibilitychange', wake);
     window.addEventListener('online', wake);
+    const removeCredentials = onNewCredentials(wake);
     return () => {
       stopped = true;
       inFlight?.abort();
@@ -184,6 +194,7 @@ export function usePoll<T>(fetcher: (signal: AbortSignal) => Promise<T>, interva
       kick.current = () => {};
       document.removeEventListener('visibilitychange', wake);
       window.removeEventListener('online', wake);
+      removeCredentials();
     };
   }, [enabled, intervalMs, key, hiddenFloor, pauseWhenHidden, deferFirst, retryMs, scope]);
 

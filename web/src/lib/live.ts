@@ -2,11 +2,14 @@
 // sent (until the transcript has them) and the reply streaming in before the
 // transcript file catches up.
 
+import { api } from '../api';
+import { newReceiptId, writeRecoveryRow } from './recoveryStorage';
 import { Lru } from './share';
 import type { Approval, ChatEvent } from '../types';
 
 /** What `GET /api/sessions/{provider}/{id}/live` sends on every change. */
 export interface LiveSnapshot {
+  recovered_at?: number;
   version: number;
   generation?: string;
   turn_id?: string;
@@ -14,6 +17,7 @@ export interface LiveSnapshot {
   end_reason?: 'completed' | 'interrupted';
   cut?: boolean;
   running: boolean;
+  turn_health?: { last_progress_at: number; provider_active: boolean };
   user: { text: string; at: number } | null;
   /** The reply message streaming now (or the last one, with `done`). */
   text: string;
@@ -38,7 +42,7 @@ export function isLiveSnapshot(value: unknown): value is LiveSnapshot {
 
 export const segmentKey = (s: LiveSnapshot) => `${s.generation ?? ''}:${s.turn_id ?? ''}:${s.segment}`;
 
-export type PendingState = 'sending' | 'sent' | 'failed';
+export type PendingState = 'sending' | 'sent' | 'failed' | 'unconfirmed';
 
 export type EventCursor = Pick<ChatEvent, 'offset' | 'index' | 'step_index'>;
 
@@ -92,6 +96,7 @@ export function after(event: EventCursor, cursor: EventCursor): boolean {
 }
 
 export interface Pending {
+  receipt?: string;
   id: number;
   /** Session key (`provider:id`) the message went to. */
   key: string;
@@ -261,7 +266,7 @@ function matchPending(list: Pending[], events: ChatEvent[], key?: string) {
     let cursor = p.cursor;
     for (const event of users) {
       // A newly created/forked session may receive a send before its first page.
-      const newer = cursor ? after(event, cursor) : recordedSince(event, p.at);
+      const newer = cursor ? after(event, cursor) : p.state === 'unconfirmed' ? Date.parse(event.timestamp) >= p.at - 1000 : recordedSince(event, p.at);
       if (!newer || !pendingMatches(event, p)) continue;
       if (consumed.has(event)) {
         // Persist this reservation even after the earlier send is removed,
@@ -279,7 +284,7 @@ function matchPending(list: Pending[], events: ChatEvent[], key?: string) {
       const next = events.find(e => cursor ? after(e, cursor) : recordedSince(e, p.at));
       if (next) matched.set(p.id, `${next.offset}:${next.index}`);
     }
-    if (p.state === 'sent' && matched.has(p.id)) {
+    if ((p.state === 'sent' || p.state === 'unconfirmed') && matched.has(p.id)) {
       changed = true;
       continue;
     }
@@ -302,18 +307,31 @@ export function reconcilePending(list: Pending[], key: string, events: ChatEvent
   return list.length ? matchPending(list, events, key).remaining : list;
 }
 
-/**
- * An in-memory session outbox, independent of a pane's React lifetime. A board
- * refresh, closing/reopening a tab, or a branch delivery must not drop sends.
- * Nothing is written to disk (prompts can contain unredacted secrets).
- */
-export function createPendingOutbox() {
+/** Keep the optimistic view independent of any pane; production sends also have a durable receipt. */
+export function createPendingOutbox(durable = false) {
+  const forgotten = new Lru<string, boolean>(4096);
   let list: Pending[] = [];
   let seq = 0;
   const retries = new Map<number, () => void>();
   const subs = new Set<() => void>();
   const commit = (next: Pending[]) => {
     if (next === list) return;
+    if (durable) {
+      const before = new Map(list.map(p => [p.id, p]));
+      const retained = new Set(next.map(p => p.id));
+      for (const p of next) {
+        if (p.receipt && before.get(p.id) !== p) {
+          writeRecoveryRow(p.key, p.receipt, p);
+          const old = before.get(p.id);
+          if (old && old.key !== p.key) writeRecoveryRow(old.key, p.receipt);
+        }
+      }
+      for (const p of list) if (p.receipt && !retained.has(p.id)) {
+        forgotten.set(p.receipt, true);
+        writeRecoveryRow(p.key, p.receipt);
+        void api.acknowledgeReceipt(p.receipt).catch(() => {});
+      }
+    }
     list = next;
     for (const fn of subs) fn();
   };
@@ -322,13 +340,28 @@ export function createPendingOutbox() {
   };
   return {
     get: () => list,
+    restore(items: Pending[]) {
+      const added: Pending[] = [];
+      const known = new Set(list.map(p => p.receipt));
+      for (const p of items) {
+        if (!p.receipt || forgotten.get(p.receipt) || known.has(p.receipt)) continue;
+        known.add(p.receipt);
+        added.push({ ...p, id: ++seq, state: 'unconfirmed', cursor: p.cursor ?? undefined });
+      }
+      if (added.length) commit([...list,...added].sort((a,b) => a.at - b.at));
+    },
+    interrupt(key: string) {
+      if (list.some(p => p.key === key && p.state === 'sent'))
+        commit(list.map(p => p.key === key && p.state === 'sent' ? { ...p, state: 'unconfirmed' } : p));
+    },
+    uncertain(id: number) { update(id, p => ({ ...p, state: 'unconfirmed' })); },
     subscribe(fn: () => void) {
       subs.add(fn);
       return () => { subs.delete(fn); };
     },
     add(key: string, text: string, recordText: string, displayed: ChatEvent[]) {
       const id = ++seq;
-      commit(addPending(list, { id, key, text, recordText, at: Date.now(), state: 'sending' }, displayed));
+      commit(addPending(list, { id, key, text, recordText, ...(durable ? { receipt: newReceiptId() } : {}), at: Date.now(), state: 'sending' }, displayed));
       return id;
     },
     sent(id: number, key: string) {
@@ -358,7 +391,7 @@ export function createPendingOutbox() {
   };
 }
 
-export const pendingOutbox = createPendingOutbox();
+export const pendingOutbox = createPendingOutbox(true);
 
 type ReplyBlock = { kind: string; key?: string; text?: string; message_id?: string; step_index?: number; turn_id?: string; truncated?: boolean };
 interface MatchOptions {

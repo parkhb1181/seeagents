@@ -493,7 +493,8 @@ fn oem_text(bytes: &[u8]) -> Option<String> {
     let len = i32::try_from(bytes.len()).ok()?;
     // SAFETY: the input pointer and length describe `bytes`; the first call only
     // measures, the second writes at most `wide.len()` units into `wide`.
-    let n = unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    let n =
+        unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
     if n <= 0 {
         return None;
     }

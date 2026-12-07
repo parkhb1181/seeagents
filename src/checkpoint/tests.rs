@@ -236,13 +236,7 @@ async fn no_repo_and_large_untracked_snapshot_is_refused() {
         "large_untracked_file"
     );
     // The reason stays visible (the rewind dialog lists it) until a snapshot works.
-    let failure = || {
-        failures()
-            .lock()
-            .unwrap()
-            .get(&repo.top)
-            .cloned()
-    };
+    let failure = || failures().lock().unwrap().get(&repo.top).cloned();
     assert!(begin(Some(&f.0), "test").await.0.is_none());
     assert!(failure().is_some());
     fs::remove_file(f.0.join("large")).unwrap();

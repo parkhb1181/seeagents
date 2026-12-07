@@ -30,7 +30,7 @@ use tokio::{
 };
 
 const TICKET_TTL: Duration = Duration::from_secs(30);
-const MAX_TERMINALS: usize = 12;
+const MAX_TERMINALS: usize = crate::settings::MAX_PANES;
 const MAX_TICKETS: usize = 64;
 const INPUT_QUEUE: usize = 32;
 const MAX_INPUT_BYTES: usize = 256 * 1024;
@@ -64,6 +64,25 @@ pub fn session_term_id(provider: &str, id: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(format!("{provider}:{id}").as_bytes());
     format!("s-{digest:x}")
+}
+
+/// A native agent PTY is a separate namespace: its input must never reach a shell.
+pub fn native_id(provider: &str, id: &str) -> String {
+    format!("native-{}", session_term_id(provider, id))
+}
+
+pub fn native_open(provider: &str, id: &str) -> bool {
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&native_id(provider, id))
+}
+
+pub fn open_native(id: &str, cwd: &Path, command: CommandBuilder) -> Result<(), String> {
+    open_with_shell(id, cwd, move |pty, _| {
+        pty.spawn_command(command).map_err(|e| e.to_string())
+    })
+    .map(|_| ())
 }
 
 /// A ticket for terminal `term` in `cwd` (single use, 30 s). An open terminal with
@@ -116,6 +135,15 @@ fn attach(ticket: &str) -> Result<Arc<Term>, String> {
         .filter(|v| v.claimed && v.expires > Instant::now())
         .ok_or_else(|| "terminal ticket expired or closed".to_string())?;
     // Lock order: tickets, then registry. Closing the tab cannot race creation.
+    if ticket.term.starts_with("native-") {
+        return registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ticket.term)
+            .filter(|t| t.cwd == ticket.cwd)
+            .cloned()
+            .ok_or_else(|| "Native CLI has exited".into());
+    }
     open(&ticket.term, &ticket.cwd)
 }
 
@@ -391,19 +419,19 @@ fn strip_queries(bytes: &[u8]) -> Vec<u8> {
             while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
                 j += 1;
             }
-            if let Some(&last) = bytes.get(j) {
-                if (0x40..=0x7e).contains(&last) {
-                    let query = match last {
-                        b'n' | b'c' => params == j,
-                        b'p' => &bytes[params..j] == b"$",
-                        _ => false,
-                    };
-                    if !query {
-                        out.extend_from_slice(&bytes[i..=j]);
-                    }
-                    i = j + 1;
-                    continue;
+            if let Some(&last) = bytes.get(j)
+                && (0x40..=0x7e).contains(&last)
+            {
+                let query = match last {
+                    b'n' | b'c' => params == j,
+                    b'p' => &bytes[params..j] == b"$",
+                    _ => false,
+                };
+                if !query {
+                    out.extend_from_slice(&bytes[i..=j]);
                 }
+                i = j + 1;
+                continue;
             }
         }
         out.push(bytes[i]);
@@ -957,16 +985,16 @@ mod tests {
         // The board and the transcript fallback can spell one folder differently; a
         // session terminal must get the same folder either way or its running shell
         // is refused as "terminal folder changed".
-        let mut spellings = vec![
+        let spellings = [
             format!("{}{}", dir.display(), std::path::MAIN_SEPARATOR),
             dir.join(".").display().to_string(),
-        ];
-        #[cfg(windows)]
-        spellings.extend([
+            #[cfg(windows)]
             format!(r"\\?\{}", dir.display()),
+            #[cfg(windows)]
             dir.display().to_string().to_uppercase(),
+            #[cfg(windows)]
             dir.display().to_string().replace('\\', "/"),
-        ]);
+        ];
         for spelling in spellings {
             assert_eq!(checked_dir(&spelling).as_ref(), Some(&dir), "{spelling}");
         }

@@ -1378,7 +1378,9 @@ mod tests {
         let ask = |answer: &str| {
             original_answers(
                 &raw,
-                &[("Which?".to_owned(), answer.to_owned())].into_iter().collect(),
+                &[("Which?".to_owned(), answer.to_owned())]
+                    .into_iter()
+                    .collect(),
             )
             .map(|a| a["Which?"].clone())
         };

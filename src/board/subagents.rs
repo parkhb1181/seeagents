@@ -480,7 +480,7 @@ mod tests {
             .write_all(b"{broken\n{\"type\":\"user\",\"message\":{\"content\":\"\xff\"}}\n")
             .unwrap();
         let pending = summarize();
-        assert_eq!(pending.status, Status::Needs);
+        assert_eq!(pending.status, Status::Running);
         assert_eq!(pending.now_doing, "3 matches");
         assert_eq!((pending.tool_calls, pending.tokens.requests), (2, 1));
 
@@ -609,7 +609,7 @@ mod tests {
                 Writer::Unknown,
                 &unfinished
             ),
-            Status::Running
+            Status::Unknown
         );
         let answered = TailState {
             final_response: true,
@@ -634,14 +634,14 @@ mod tests {
             reported: reported.map(Reported::parse),
             stale_seconds: STALE_SECONDS,
         };
-        // No registry data: the 20 second heuristic.
+        // An ordinary quiet tool waits only on an explicit input signal.
         assert_eq!(
             subagent_status(&open_meta, 10.0, parent(None), &pending),
             Status::Running
         );
         assert_eq!(
             subagent_status(&open_meta, 60.0, parent(None), &pending),
-            Status::Needs
+            Status::Running
         );
         // A busy parent is not asking anything, however long the subagent's tool runs.
         assert_eq!(
@@ -713,7 +713,7 @@ mod tests {
         assert_eq!(first.description, "TODO 조사 [REDACTED]");
         assert_eq!((first.depth, first.finished), (1, false));
         // 400s old, no final answer, parent gone but not yet stale: still running.
-        assert_eq!(first.status, Status::Running);
+        assert_eq!(first.status, Status::Unknown);
         assert!(!first.actively_running);
         assert_eq!(first.tool_calls, 2);
         // One response logged twice: max per field, counted once.
@@ -749,9 +749,9 @@ mod tests {
         assert_eq!(third.status, Status::Done); // end_turn without a meta file
         assert!(!third.actively_running);
 
-        // With a live parent the unfinished one is waiting on its pending tool call.
+        // With a live parent the unfinished tool still runs.
         let live = list_claude_subagents(&session, now, Writer::Alive);
-        assert_eq!(live[0].0.status, Status::Needs);
+        assert_eq!(live[0].0.status, Status::Running);
 
         assert!(!subagent_files(&session).is_empty());
         let _ = std::fs::remove_dir_all(&root);

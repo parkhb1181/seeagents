@@ -66,7 +66,7 @@ pub struct SessionDetail {
     pub last_run_error: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct SendSessionPromptReq {
     pub provider: ProviderKind,
     pub session_id: String,
@@ -114,7 +114,7 @@ fn clean_choice(raw: Option<&str>) -> Option<String> {
 }
 
 /// `--model X --effort Y` (Claude) or `-m X -c model_reasoning_effort="Y"` (Codex).
-fn model_args(
+pub(crate) fn model_args(
     provider: ProviderKind,
     model: Option<&str>,
     effort: Option<&str>,
@@ -942,7 +942,7 @@ fn read_codex_index_titles(path: &Path) -> HashMap<String, String> {
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut titles = HashMap::<String, (Option<DateTime<Utc>>, String)>::new();
-    use crate::board::transcript::{read_line_capped, CappedLine};
+    use crate::board::transcript::{CappedLine, read_line_capped};
     while let Ok(Some(record)) = read_line_capped(&mut reader, &mut line, 1024 * 1024) {
         match record {
             CappedLine::Complete(_) => {}
@@ -968,14 +968,20 @@ fn read_codex_index_titles(path: &Path) -> HashMap<String, String> {
             .and_then(Value::as_str)
             .and_then(|stamp| DateTime::parse_from_rfc3339(stamp).ok())
             .map(|stamp| stamp.with_timezone(&Utc));
-        if titles.get(id).is_none_or(|(previous, _)| updated >= *previous) {
+        if titles
+            .get(id)
+            .is_none_or(|(previous, _)| updated >= *previous)
+        {
             let title = crate::board::format_title(name);
             if !title.is_empty() {
                 titles.insert(id.to_owned(), (updated, title));
             }
         }
     }
-    titles.into_iter().map(|(id, (_, title))| (id, title)).collect()
+    titles
+        .into_iter()
+        .map(|(id, (_, title))| (id, title))
+        .collect()
 }
 
 type CodexTitleIndex = DesktopIndex<HashMap<String, String>>;
@@ -1842,7 +1848,50 @@ pub(crate) fn build_session_deep_link(
     }
 }
 
+const LOCAL_SESSION_REQUIRED: &str = "Local session mode keeps this chat in SeeAgents. Use a SeeAgents-managed session on this computer.";
+
+pub(crate) fn shared_session_command(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "remote-control"
+            | "remote-agent"
+            | "remote"
+            | "rc"
+            | "remote-env"
+            | "cloud"
+            | "web-setup"
+            | "teleport"
+            | "desktop"
+            | "mobile"
+            | "share"
+            | "publish"
+            | "artifact"
+            | "artifacts"
+            | "ultraplan"
+            | "ultrareview"
+            | "design-sync"
+            | "feedback"
+            | "bug"
+    )
+}
+
+fn check_local_prompt(prompt: &str) -> Result<(), String> {
+    let name = prompt
+        .split_whitespace()
+        .next()
+        .and_then(|word| word.strip_prefix('/'));
+    if crate::settings::current().privacy.local_sessions_only
+        && name.is_some_and(shared_session_command)
+    {
+        return Err(LOCAL_SESSION_REQUIRED.into());
+    }
+    Ok(())
+}
+
 pub async fn open_native_app(req: OpenNativeAppReq) -> Result<OpenNativeAppResp, String> {
+    if crate::settings::current().privacy.local_sessions_only {
+        return Err(LOCAL_SESSION_REQUIRED.into());
+    }
     let mut copied_prompt = false;
 
     if let Some(prompt) = req
@@ -2008,6 +2057,9 @@ async fn send_to_live_session(
     req: &SendSessionPromptReq,
     prompt: &str,
 ) -> Result<SendSessionPromptResp, String> {
+    if crate::settings::current().privacy.local_sessions_only {
+        return Err(LOCAL_SESSION_REQUIRED.into());
+    }
     let id = req
         .resume_id
         .as_deref()
@@ -2357,6 +2409,9 @@ async fn queue_codex(
     id: &str,
     prompt: &str,
 ) -> Result<SendSessionPromptResp, String> {
+    if crate::settings::current().privacy.local_sessions_only {
+        return Err(LOCAL_SESSION_REQUIRED.into());
+    }
     try_codex_queue_fallback(
         bin,
         &enriched_path(),
@@ -2544,7 +2599,7 @@ async fn monitor_new_codex(
 
 /// The legacy session list exposes a rollout filename while Codex resumes the
 /// thread named in its metadata. A board/owned session already uses its thread id.
-fn recorded_session_id(provider: ProviderKind, id: &str) -> Result<String, String> {
+pub(crate) fn recorded_session_id(provider: ProviderKind, id: &str) -> Result<String, String> {
     if provider == ProviderKind::Codex
         && let Some((path, _)) = collect_codex_files(Some(id)).next()
     {
@@ -2590,6 +2645,129 @@ fn verified_resume(recorded: String, requested: Option<&str>) -> Result<String, 
     Ok(recorded)
 }
 
+/// Start only the chosen provider executable, with its recorded session and permissions.
+pub async fn native_terminal(provider: ProviderKind, id: &str) -> Result<Value, String> {
+    if crate::settings::current().privacy.local_sessions_only {
+        return Err(LOCAL_SESSION_REQUIRED.into());
+    }
+    if !is_session_id(id) {
+        return Err("Invalid session id".into());
+    }
+    let name = cli_name_for_board(provider);
+    let alias = id.to_owned();
+    let recorded = tokio::task::spawn_blocking(move || recorded_session_id(provider, &alias))
+        .await
+        .map_err(|e| e.to_string())??;
+    let lock = crate::checkpoint::session_lock(provider, &recorded);
+    let _guard = lock.lock().await;
+    crate::conversations::check_writer(provider, &recorded, Some(id))?;
+    let term = crate::terminal::native_id(name, &recorded);
+    let cwd = crate::remote::board_cwd(name, id)
+        .await
+        .and_then(|p| crate::terminal::checked_dir(&p))
+        .ok_or("Session folder is unavailable")?;
+    if !crate::terminal::native_open(name, &recorded) {
+        let id = recorded;
+        let program = tokio::task::spawn_blocking({
+            let id = id.clone();
+            move || {
+                if !owned::owns(provider, &id) {
+                    let owner = crate::board::session_owner(name, &id);
+                    if owner.pid.is_some() || owner.desktop_hosted {
+                        return Err(
+                            "This session is open in another window. Run the command there."
+                                .to_owned(),
+                        );
+                    }
+                }
+                let bin =
+                    find_cli_binary(cli_name(provider)).ok_or("Provider CLI is not installed")?;
+                let native = crate::platform::cli_command(&bin);
+                let native = native.as_std();
+                let mut cmd = portable_pty::CommandBuilder::new(native.get_program());
+                cmd.args(native.get_args());
+                for (k, v) in native.get_envs() {
+                    if let Some(v) = v {
+                        cmd.env(k, v);
+                    } else {
+                        cmd.env_remove(k);
+                    }
+                }
+                cmd.env("PATH", enriched_path());
+                cmd.env("TERM", "xterm-256color");
+                cmd.env("COLORTERM", "truecolor");
+                let picks = perm::get(provider, &id);
+                match provider {
+                    ProviderKind::Codex => {
+                        cmd.arg("resume");
+                        cmd.args(perm::codex_args(&picks, true));
+                        cmd.arg(&id);
+                    }
+                    ProviderKind::Claude => {
+                        if let Some((key, dir)) = crate::profiles::launch_env(provider, Some(&id))?
+                        {
+                            for k in [
+                                "ANTHROPIC_API_KEY",
+                                "ANTHROPIC_AUTH_TOKEN",
+                                "ANTHROPIC_BASE_URL",
+                                "ANTHROPIC_CUSTOM_HEADERS",
+                                "CLAUDE_CODE_USE_BEDROCK",
+                                "CLAUDE_CODE_USE_VERTEX",
+                                "CLAUDE_CODE_USE_FOUNDRY",
+                            ] {
+                                cmd.env_remove(k);
+                            }
+                            cmd.env(key, dir);
+                        }
+                        cmd.env_remove("CLAUDECODE");
+                        cmd.args(perm::cli_args(provider, &picks));
+                        cmd.args(["--resume", &id]);
+                    }
+                    ProviderKind::Antigravity => {
+                        cmd.args(perm::cli_args(provider, &picks));
+                        cmd.arg(format!("--conversation={id}"));
+                    }
+                }
+                Ok(cmd)
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        owned::release_for_cli(provider, &id).await?;
+        let mut program = program;
+        program.cwd(&cwd);
+        let (at, key) = (cwd.clone(), term.clone());
+        tokio::task::spawn_blocking(move || crate::terminal::open_native(&key, &at, program))
+            .await
+            .map_err(|e| e.to_string())??;
+    }
+    Ok(serde_json::json!({ "ticket": crate::terminal::issue(term.clone(), cwd), "term": term }))
+}
+
+/// A goal is an app-server operation. It must never fall through to an ordinary prompt.
+pub async fn codex_goal(id: &str, command: GoalCommand) -> Result<Value, String> {
+    if !is_session_id(id) {
+        return Err("Invalid session id".into());
+    }
+    command.validate()?;
+    let alias = id.to_owned();
+    let recorded =
+        tokio::task::spawn_blocking(move || recorded_session_id(ProviderKind::Codex, &alias))
+            .await
+            .map_err(|e| e.to_string())??;
+    let lock = crate::checkpoint::session_lock(ProviderKind::Codex, &recorded);
+    let _held = lock.lock().await;
+    if !matches!(command, GoalCommand::Get) {
+        crate::conversations::check_writer(ProviderKind::Codex, &recorded, Some(id))?;
+    }
+    if !matches!(command, GoalCommand::Get) && crate::terminal::native_open("codex", &recorded) {
+        return Err("End this session's native CLI before changing its goal in chat".into());
+    }
+    let bin = find_cli_binary("codex").ok_or("Codex CLI not found")?;
+    let cwd = resume_directory(ProviderKind::Codex, id, None).await?;
+    owned::codex::goal(&bin, &recorded, cwd.as_deref(), &command).await
+}
+
 /// Send a follow-up prompt into the exact session. Claude, Antigravity and Codex go to
 /// the process SeeAgents holds for them (`owned`); a Codex thread another program is
 /// writing (Codex Desktop) gets it through `codex queue`. Without an app-server Codex
@@ -2624,6 +2802,13 @@ async fn send_verified(
     req: SendSessionPromptReq,
     legacy: Option<&str>,
 ) -> Result<SendSessionPromptResp, String> {
+    check_local_prompt(&req.prompt)?;
+    crate::conversations::check_writer(req.provider, &req.session_id, legacy)?;
+    if crate::terminal::native_open(cli_name_for_board(req.provider), &req.session_id) {
+        return Err(
+            "The provider CLI is open for this session. End the CLI to send from chat.".into(),
+        );
+    }
     let checkpoint = crate::checkpoint::before_send(&req).await;
     let (provider, session) = (req.provider, req.session_id.clone());
     let picks = session_picks(provider, &session, legacy.unwrap_or(&session));
@@ -2894,6 +3079,7 @@ fn session_directory(raw: Option<&str>) -> Result<PathBuf, String> {
 }
 
 pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessionResp, String> {
+    check_local_prompt(&req.prompt)?;
     let prompt = req.prompt.trim().to_owned();
     if prompt.is_empty() {
         return Err("Prompt is empty".into());
@@ -2907,6 +3093,9 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
         return Err("This agent cannot start on another account yet".into());
     }
 
+    if req.provider == ProviderKind::Codex {
+        GoalCommand::for_new_session(&prompt)?;
+    }
     let mut dir = session_directory(req.cwd.as_deref())?;
     let bin_name = cli_name(req.provider);
     let bin = find_cli_binary(bin_name)
@@ -2925,6 +3114,39 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
         Some(path) => format!("{e}. Worktree created at {}. Retry using that directory and omit the new branch name.", path.display()),
         None => e,
     })
+}
+
+/// Handoffs require a named, managed destination before its first turn. The
+/// legacy CLI fallbacks can start work without returning any usable session id.
+pub(crate) async fn start_handoff(
+    provider: ProviderKind,
+    cwd: &Path,
+    prompt: &str,
+    bind: impl FnOnce(&str) -> Result<(), String> + Send,
+) -> Result<String, String> {
+    let cli = cli_name(provider);
+    let bin = find_cli_binary(cli).ok_or_else(|| format!("'{cli}' CLI not found"))?;
+    let picks = perm::Picks::new();
+    let checkpoint =
+        crate::checkpoint::begin((provider != ProviderKind::Codex).then_some(cwd), prompt).await;
+    let id = match provider {
+        ProviderKind::Codex => {
+            let choice = codex_choice(&None, &None, &None, &picks);
+            owned::codex::start_bound(&bin, cwd, prompt, &choice, &picks, bind).await?
+        }
+        ProviderKind::Antigravity => {
+            let choice = acp_choice(&None, &None, &picks);
+            owned::acp::start_bound(&bin, cwd, prompt, &choice, &picks, bind).await?
+        }
+        ProviderKind::Claude => {
+            let id = uuid::Uuid::new_v4().to_string();
+            bind(&id)?;
+            owned::stream::start_claude(&bin, cwd, &id, prompt, Vec::new(), &picks).await?;
+            id
+        }
+    };
+    checkpoint.finish(provider, &id).await;
+    Ok(id)
 }
 
 async fn start_session_in(
@@ -2950,7 +3172,12 @@ async fn start_session_in(
             let choice = codex_choice(&req.model, &req.effort, &req.fast, &picks);
             match owned::codex::start(bin, &dir, prompt, &choice, &picks).await {
                 Ok(id) => Some(id),
-                Err(e) if owned::codex::unavailable(&e) => None,
+                Err(e)
+                    if owned::codex::unavailable(&e)
+                        && GoalCommand::for_new_session(prompt)?.is_none() =>
+                {
+                    None
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -3108,7 +3335,8 @@ mod tests {
 
     #[test]
     fn codex_session_index_names_are_preferred_and_scoped_to_the_rollout_root() {
-        let dir = std::env::temp_dir().join(format!("seeagents-codex-index-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("seeagents-codex-index-{}", uuid::Uuid::new_v4()));
         let rollout = dir.join("sessions/2026/12/04/rollout.jsonl");
         fs::create_dir_all(rollout.parent().unwrap()).unwrap();
         let db = dir.join("state_5.sqlite");
@@ -3124,9 +3352,18 @@ mod tests {
             "{\"id\":\"index-only\",\"thread_name\":\"Index only\",\"updated_at\":\"2026-12-04T04:00:00Z\"}\n",
             "{\"id\":\"thread\",\"thread_name\":\"unfinished\""
         )).unwrap();
-        assert_eq!(codex_title_for_path(&rollout, "thread").as_deref(), Some("Latest name"));
-        assert_eq!(codex_title_for_path(&rollout, "other").as_deref(), Some("SQLite fallback"));
-        assert_eq!(codex_title_for_path(&rollout, "index-only").as_deref(), Some("Index only"));
+        assert_eq!(
+            codex_title_for_path(&rollout, "thread").as_deref(),
+            Some("Latest name")
+        );
+        assert_eq!(
+            codex_title_for_path(&rollout, "other").as_deref(),
+            Some("SQLite fallback")
+        );
+        assert_eq!(
+            codex_title_for_path(&rollout, "index-only").as_deref(),
+            Some("Index only")
+        );
         assert_eq!(codex_title_for_path(&rollout, "missing"), None);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -3539,6 +3776,9 @@ mod shell_tests {
     }
 }
 
+mod commands;
+pub use commands::GoalCommand;
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct SlashCommand {
     /// What is typed after `/` (or inserted into the prompt).
@@ -3694,11 +3934,29 @@ pub fn slash_commands(provider: ProviderKind, cwd: Option<&str>) -> Vec<SlashCom
         app("new", "Start a new session in this folder"),
         app("stop", "Stop the run started from here"),
     ];
-    if matches!(provider, ProviderKind::Claude) {
+    for (name, description) in [
+        ("pwd", "Show the session folder"),
+        ("rename", "Rename this session in SeeAgents"),
+        ("diff", "Review workspace changes"),
+        ("context", "Show the context window usage"),
+        ("recap", "Summarize the loaded transcript"),
+        ("handoff", "Continue in another provider in the same pane"),
+    ] {
+        out.push(app(name, description));
+    }
+    if provider != ProviderKind::Antigravity {
         out.push(app(
             "fork",
             "Send the next message as a new branch of this conversation",
         ));
+    }
+    out.push(app("review", "Open the workspace changes"));
+    out.push(app("terminal", "Open the session terminal"));
+    if provider == ProviderKind::Codex {
+        out.push(app("goal", "View or update the thread goal"));
+    }
+    if provider != ProviderKind::Antigravity {
+        out.push(app("compact", "Compact this conversation"));
     }
     let home = dirs::home_dir().unwrap_or_default();
     let project = cwd.map(PathBuf::from).filter(|p| p.is_dir());
@@ -3766,12 +4024,30 @@ pub fn slash_commands(provider: ProviderKind, cwd: Option<&str>) -> Vec<SlashCom
     found.sort_by(|a, b| a.name.cmp(&b.name));
     found.truncate(300);
     out.extend(found);
+    out.extend(commands::interactive(provider));
     out
 }
 
 #[cfg(test)]
 mod slash_tests {
     use super::*;
+
+    #[test]
+    fn shared_workspace_commands_are_available_for_every_provider() {
+        for provider in [
+            ProviderKind::Claude,
+            ProviderKind::Codex,
+            ProviderKind::Antigravity,
+        ] {
+            let list = slash_commands(provider, None);
+            for name in ["pwd", "rename", "diff", "context", "recap", "handoff"] {
+                assert!(
+                    list.iter()
+                        .any(|command| command.name == name && command.kind == "app")
+                );
+            }
+        }
+    }
 
     #[test]
     fn lists_project_commands_and_skills_with_descriptions() {
@@ -3797,7 +4073,10 @@ mod slash_tests {
             (ship.description.as_str(), ship.insert.as_str()),
             ("Commit and push", "/git:ship ")
         );
-        let review = list.iter().find(|c| c.name == "review").expect("skill");
+        let review = list
+            .iter()
+            .find(|c| c.name == "review" && c.scope == "project")
+            .expect("project skill");
         assert_eq!((review.kind, review.scope), ("skill", "project"));
         assert_eq!(list[0].kind, "app");
         fs::remove_dir_all(&dir).ok();
@@ -3837,7 +4116,7 @@ mod slash_tests {
             ("Cut a release", "/release ")
         );
         assert!(list.iter().all(|c| c.name != "other"));
-        assert!(list.iter().all(|c| c.name != "fork"));
+        assert!(list.iter().all(|c| c.name != "fork" || c.kind == "native"));
         fs::remove_dir_all(&dir).ok();
     }
 }

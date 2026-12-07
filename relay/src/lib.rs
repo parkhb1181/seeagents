@@ -1044,19 +1044,12 @@ async fn events(
     let guard = SseGuard { relay, slots, key };
     // The receiver is listed first so it is dropped before the guard looks at receiver_count.
     let stream = futures_util::stream::unfold((rx, guard), |(mut rx, guard)| async move {
-        loop {
-            match rx.recv().await {
-                Ok(data) => {
-                    return Some((
-                        Ok::<_, Infallible>(Event::default().data(&*data)),
-                        (rx, guard),
-                    ));
-                }
-                // Reconnect after a gap: the lost frame could be the final reply.
-                Err(broadcast::error::RecvError::Lagged(_))
-                | Err(broadcast::error::RecvError::Closed) => return None,
-            }
-        }
+        // Reconnect after a gap: the lost frame could be the final reply.
+        let data = rx.recv().await.ok()?;
+        Some((
+            Ok::<_, Infallible>(Event::default().data(&*data)),
+            (rx, guard),
+        ))
     });
     let mut res = Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(keepalive))

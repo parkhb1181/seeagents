@@ -158,7 +158,7 @@ Older desktops fall back to the two individual reads. Session transcript, subage
 `/api/sessions/stop`, `/api/approvals/{id}`, `/api/sessions/{provider}/{id}/permission-mode`
 (a session on the board only), `/api/phone/approve` (single-use ticket only),
 `/api/sessions/new` (only an existing board folder, no shell prompts or worktrees),
-and `/api/attachments` (message images only, server-chosen names).
+and `/api/attachments` (message images only, server-chosen names). A paired phone can read a thumbnail at `GET /api/attachments/{name}/preview`.
 
 Never: shell commands, Trash, settings changes, accounts, OAuth, updates, quit,
 windows, phone management.

@@ -35,10 +35,11 @@ pub fn is_placeholder_label(label: &str) -> bool {
 const BACKOFF_BASE_MINUTES: i64 = 15;
 const BACKOFF_MAX_STEP: u32 = 4;
 
-fn backoff() -> &'static std::sync::Mutex<std::collections::HashMap<String, (chrono::DateTime<Utc>, u32)>> {
-    static MAP: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, (chrono::DateTime<Utc>, u32)>>,
-    > = std::sync::OnceLock::new();
+type AccountBackoffs =
+    std::sync::Mutex<std::collections::HashMap<String, (chrono::DateTime<Utc>, u32)>>;
+
+fn backoff() -> &'static AccountBackoffs {
+    static MAP: std::sync::OnceLock<AccountBackoffs> = std::sync::OnceLock::new();
     MAP.get_or_init(Default::default)
 }
 
@@ -49,7 +50,9 @@ fn is_rate_limited(error: &str) -> bool {
 /// When `id` may be asked again after a run of 429s (`None`: now).
 pub fn backoff_until(id: &str, now: chrono::DateTime<Utc>) -> Option<chrono::DateTime<Utc>> {
     let map = backoff().lock().unwrap_or_else(|e| e.into_inner());
-    map.get(id).map(|(until, _)| *until).filter(|until| *until > now)
+    map.get(id)
+        .map(|(until, _)| *until)
+        .filter(|until| *until > now)
 }
 
 fn note_result(id: &str, rate_limited: bool, now: chrono::DateTime<Utc>) {
@@ -58,7 +61,9 @@ fn note_result(id: &str, rate_limited: bool, now: chrono::DateTime<Utc>) {
         map.remove(id);
         return;
     }
-    let step = map.get(id).map_or(1, |(_, s)| (s + 1).min(BACKOFF_MAX_STEP));
+    let step = map
+        .get(id)
+        .map_or(1, |(_, s)| (s + 1).min(BACKOFF_MAX_STEP));
     let wait = chrono::Duration::minutes(BACKOFF_BASE_MINUTES << (step - 1));
     map.insert(id.to_owned(), (now + wait, step));
 }
@@ -152,13 +157,22 @@ mod backoff_tests {
         let id = "backoff-test-account";
         assert!(backoff_until(id, now).is_none());
         note_result(id, true, now);
-        assert_eq!(backoff_until(id, now), Some(now + chrono::Duration::minutes(15)));
+        assert_eq!(
+            backoff_until(id, now),
+            Some(now + chrono::Duration::minutes(15))
+        );
         note_result(id, true, now);
-        assert_eq!(backoff_until(id, now), Some(now + chrono::Duration::minutes(30)));
+        assert_eq!(
+            backoff_until(id, now),
+            Some(now + chrono::Duration::minutes(30))
+        );
         for _ in 0..5 {
             note_result(id, true, now);
         }
-        assert_eq!(backoff_until(id, now), Some(now + chrono::Duration::minutes(120)));
+        assert_eq!(
+            backoff_until(id, now),
+            Some(now + chrono::Duration::minutes(120))
+        );
         assert!(backoff_until(id, now + chrono::Duration::minutes(121)).is_none());
         note_result(id, false, now);
         assert!(backoff_until(id, now).is_none());
@@ -166,4 +180,3 @@ mod backoff_tests {
         assert!(!is_rate_limited("Claude API HTTP 401 Unauthorized"));
     }
 }
-

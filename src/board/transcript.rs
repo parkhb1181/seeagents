@@ -146,7 +146,7 @@ static PLAIN_FAILED: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// One conversation event. `kind` is a code, one of
-/// `user` | `assistant` | `command` | `result` | `diff` | `tool`.
+/// `user` | `assistant` | `command` | `result` | `diff` | `tool` | `interrupted`.
 ///
 /// `tool` is a tool run whose arguments are opaque wrapper code: `text` is then the
 /// tool name and the UI supplies the label. No sentence in this struct is built by
@@ -324,7 +324,9 @@ impl Emitter {
     ) {
         // An empty tool result can still complete a call; a web-search start
         // notification may not have its query yet.
-        let allow_empty = web.is_some() || (kind == "result" && !self.tool_use_id.is_empty());
+        let allow_empty = web.is_some()
+            || kind == "interrupted"
+            || (kind == "result" && !self.tool_use_id.is_empty());
         if !allow_empty && text.trim().is_empty() {
             return;
         }
@@ -799,6 +801,16 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
                     }
                     Some("web_search_end") => {
                         emit.codex_web(payload, web_status(payload, "done"));
+                        None
+                    }
+                    Some("turn_aborted") => {
+                        emit.add("interrupted", "", "", false);
+                        if let Some(event) = emit.out.last_mut() {
+                            event.turn_id = payload["turn_id"]
+                                .as_str()
+                                .or(turn_id.as_deref())
+                                .map(str::to_owned);
+                        }
                         None
                     }
                     Some("user_message") => Some("user"),
@@ -2154,6 +2166,19 @@ pub(crate) mod tests {
                 ("result", "edit failed", "", true),
             ]
         );
+    }
+
+    #[test]
+    fn a_recorded_codex_interruption_survives_reopening_the_transcript() {
+        let rows = [
+            json!({"type":"turn_context","payload":{"turn_id":"older"}}),
+            json!({"type":"event_msg","payload":{"type":"turn_aborted","turn_id":"actual","reason":"interrupted"}}),
+            json!({"type":"event_msg","payload":{"type":"task_complete","turn_id":"next"}}),
+        ];
+        let events = json_events(&records(&jsonl(&rows), 0));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "interrupted");
+        assert_eq!(events[0].turn_id.as_deref(), Some("actual"));
     }
 
     #[test]

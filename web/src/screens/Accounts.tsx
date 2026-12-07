@@ -1,5 +1,6 @@
+import { refreshErrorStatus } from '../lib/poll';
 import { useState, type MouseEvent, type ReactNode } from 'react';
-import { ChevronDown, ChevronLeft, ChevronRight, Pencil, Plus, Power, Radio, RefreshCw, RotateCcw, Zap } from 'lucide-react';
+import { BarChart3, ChevronDown, ChevronLeft, ChevronRight, Pencil, Plus, Power, Radio, RefreshCw, RotateCcw, Zap } from 'lucide-react';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
 import { AddAccountDialog, EditAccountDialog } from '../components/AccountDialogs';
@@ -166,7 +167,8 @@ function Fold({ id, title, extra, children }: { id: string; title: string; extra
   );
 }
 
-export function Accounts() {
+export function Accounts({ onUsage }: { onUsage?: () => void }) {
+  const Page = onUsage ? 'section' : 'main';
   const { settings } = useSettings();
   const { t, lang } = useT();
   const dashboard = useDashboard();
@@ -206,7 +208,7 @@ export function Accounts() {
 
   return (
     <div className="app">
-      <main id="main" className="page acct-page">
+      <Page id={onUsage ? undefined : 'main'} className="page acct-page" aria-label={t('acct.title')}>
         <header className="acct-head">
           <a href="#/" className="icon-btn" aria-label={t('nav.workspace')} title={t('nav.workspace')}>
             <ChevronLeft size={18} aria-hidden="true" />
@@ -221,6 +223,9 @@ export function Accounts() {
               {updated}
             </span>
           )}
+          {onUsage && <button type="button" className="icon-btn" aria-label={t('usage.title')} title={t('usage.title')} onClick={onUsage}>
+            <BarChart3 size={16} aria-hidden="true" />
+          </button>}
           {!phoneMode() && <><button
             type="button"
             className="icon-btn"
@@ -241,7 +246,7 @@ export function Accounts() {
             {t('common.failed', { msg: error })}
           </p>
         )}
-        {data && dashboard.error && <p className="banner" role="status">{t('state.reconnecting')}</p>}
+        {data && dashboard.error && <p className="banner" role="status">{t(refreshErrorStatus(dashboard.error))}</p>}
         {!data && dashboard.loading && <Skeleton lines={8} />}
         {!data && dashboard.error && (
           <StateCard tone="error" title={t('state.offlineTitle')} body={t('state.offlineBody')} action={{ label: t('common.retry'), onClick: dashboard.refresh }} />
@@ -342,7 +347,7 @@ export function Accounts() {
             {data.news.fetch_error && <p className="inline-error small">{t('common.failed', { msg: data.news.fetch_error })}</p>}
           </Fold>
         )}
-      </main>
+      </Page>
       {adding && <AddAccountDialog onClose={() => setAdding(false)} />}
       {editingAccount && <EditAccountDialog account={editingAccount} onClose={() => setEditing(null)} />}
     </div>

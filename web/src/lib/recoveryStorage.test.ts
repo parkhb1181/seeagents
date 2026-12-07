@@ -1,0 +1,39 @@
+import { afterEach, expect, it, vi } from 'vitest';
+
+afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
+
+it('restores the draft, uploaded image and unresolved sends after a window restart', async () => {
+  const rows = new Map<string, string>([['seeagents.apiToken', 'fixture-login']]);
+  const storage = {
+    get length() { return rows.size; },
+    key: (i: number) => [...rows.keys()][i],
+    getItem: (k: string) => rows.get(k) ?? null,
+    setItem: (k: string, v: string) => rows.set(k, v),
+    removeItem: (k: string) => rows.delete(k),
+  };
+  vi.stubGlobal('window', {});
+  vi.stubGlobal('localStorage', storage);
+  vi.stubGlobal('location', new URL('http://127.0.0.1:4747'));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({key: btoa('X'.repeat(32))})));
+  const session = 'codex:restart';
+  const draft = '아직 보내지 않은 초안';
+  const body = '전송 확인을 기다리는 메시지';
+  const path = '/tmp/fixture-upload.png';
+  await (await import('./recoveryStorage')).prepareRecovery();
+  (await import('./composerDraft')).saveDraft(session, draft, [{ id: 7, path, preview: 'image-preview' }]);
+  const first = (await import('./live')).createPendingOutbox(true);
+  const id = first.add(session, body, body, []);
+  first.sent(id, session);
+  expect([...rows.values()].join('')).not.toContain(body);
+  expect([...rows.values()].join('')).not.toContain(path);
+  vi.resetModules();
+  const recovery = await import('./recoveryStorage');
+  await recovery.prepareRecovery();
+  expect((await import('./composerDraft')).readDraft(session)).toEqual({ text: draft, images: [{ id: 7, path, preview: '' }] });
+  const reopened = (await import('./live')).createPendingOutbox(true);
+  const saved = recovery.readRecoveryRows<import('./live').Pending>(session);
+  reopened.restore(saved);
+  reopened.restore(saved);
+  expect(reopened.get()).toHaveLength(1);
+  expect(reopened.get()[0]).toMatchObject({ text: body, state: 'unconfirmed' });
+});

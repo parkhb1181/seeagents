@@ -1643,6 +1643,9 @@ async fn read(
                 {
                     *lock(&peer.options) = o.clone();
                 }
+                if is_work(update) {
+                    live::progress(AGY, id);
+                }
                 if prompt == 0 && is_work(update) {
                     if let Some(tool) = s(update, "toolCallId") {
                         let mut w = lock(&peer.wake);
@@ -2242,6 +2245,18 @@ pub async fn start(
     choice: &Choice,
     picks: &crate::sessions::perm::Picks,
 ) -> Result<String, String> {
+    start_bound(bin, cwd, prompt, choice, picks, |_| Ok(())).await
+}
+
+/// Link a provider-issued id to its chat before the first instruction can be delivered.
+pub(crate) async fn start_bound(
+    bin: &Path,
+    cwd: &Path,
+    prompt: &str,
+    choice: &Choice,
+    picks: &crate::sessions::perm::Picks,
+    bind: impl FnOnce(&str) -> Result<(), String> + Send,
+) -> Result<String, String> {
     let reservation = super::make_room(None).await?;
     let (id, mut run) = open(bin, cwd, None, choice, reservation).await?;
     let abandoned = Abandoned(Some(run.pid));
@@ -2250,6 +2265,7 @@ pub async fn start(
         terminate(run.pid).await;
         return Err(e);
     }
+    bind(&id)?;
     let mut owned = OWNED.lock().await;
     queue(&mut run, &id, prompt, 0, choice)?;
     register(&mut owned, &id, run);

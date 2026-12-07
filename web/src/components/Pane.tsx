@@ -1,12 +1,17 @@
+import type { BoardProvider } from '../types';
 import { PALETTE_KEY, type PaneCommand } from './CommandPalette';
 import { RewindDialog, useUndoAvailable } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
 import type { LineNote } from '../lib/diff';
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
-import { ApiError } from '../api';
+import { ConversationHistory } from './ConversationHistory';
+import { isSeedMessage, type Conversation, type ConversationLink } from '../lib/conversations';
+import { api, ApiError } from '../api';
 import { phoneMode } from '../lib/phone';
 import { drawerOpen, setDrawerOpen } from '../lib/terminals';
 import { TerminalDrawer } from './TerminalDrawer';
+import { ReturnRecap } from './ReturnRecap';
+import type { RecapTarget } from '../lib/returnSummary';
 import { LimitBanner } from './LimitBanner';
 import { useT } from '../i18n';
 import { folderOf, sessionKey } from '../lib/status';
@@ -15,7 +20,8 @@ import type { BoardSession, PaneRef } from '../types';
 import type { OpenAgent } from './AgentsButton';
 import { Transcript } from './Transcript';
 import { useSessionEvents } from './sessionEvents';
-import { pendingOutbox } from '../lib/live';
+import { readRecoveryRows, writeRecoveryRow } from '../lib/recoveryStorage';
+import { pendingOutbox, type Pending } from '../lib/live';
 import { useDocumentVisible, useFollowLive, useLiveSelect, useLiveStore } from '../lib/useLive';
 import { shallowEqualProps } from '../lib/share';
 import { Loading, Skeleton, StateCard } from './ui';
@@ -42,6 +48,10 @@ export interface PaneProps {
   index: number;
   count: number;
   focused: boolean;
+  reading?: boolean;
+  conversation?: Conversation;
+  onHandoff?: (link: ConversationLink) => void;
+  requestNavigation?: React.ReactNode;
   showClose: boolean;
   boardReady: boolean;
   refreshBoard: () => void;
@@ -83,6 +93,8 @@ function PaneView({
   index,
   count,
   focused,
+  reading = focused,
+  requestNavigation, conversation, onHandoff,
   showClose,
   boardReady,
   refreshBoard,
@@ -102,10 +114,17 @@ function PaneView({
   const { t } = useT();
   const [changesOnly, setChangesOnly] = useState(false);
   const [review, setReview] = useState(false);
+  const [recapTarget, setRecapTarget] = useState<RecapTarget | null>(null);
+  const revealRecap = (target: RecapTarget) => {
+    setReview(false);
+    setChangesOnly(false);
+    setRecapTarget(target);
+  };
   // Line notes outlive closing the review (the panel itself unmounts).
   const [reviewNotes, setReviewNotes] = useState<Map<string, LineNote>>(() => new Map());
   // The folder's terminal folds out under the conversation; open drawers come back after a reload.
   const [terminal, setTerminalState] = useState(() => drawerOpen(sessionKey(paneRef)));
+  const [native, setNative] = useState('');
   const setTerminal = useCallback((open: boolean) => { setTerminalState(open); setDrawerOpen(sessionKey(paneRef), open); }, [paneRef]);
   useEffect(() => {
     if (!focused || !session || phoneMode()) return;
@@ -136,6 +155,23 @@ function PaneView({
   // Asked again after the rewind dialog closes: a restore there leaves a state to undo.
   const [rewindRevision, setRewindRevision] = useState(0);
   const pending = useSyncExternalStore(pendingOutbox.subscribe, pendingOutbox.get, pendingOutbox.get);
+  useEffect(() => {
+    const abort = new AbortController();
+    const local = readRecoveryRows<Pending>(here);
+    if (phoneMode()) pendingOutbox.restore(local);
+    else void api.recoveryRows(paneRef.provider, paneRef.id, abort.signal)
+      .then(rows => {
+        if (abort.signal.aborted) return;
+        const resolved = new Map(rows.map(row => [row.receipt, row.key]));
+        const hereOrUnknown = local.filter(p => {
+          if (!p.receipt || !resolved.has(p.receipt) || resolved.get(p.receipt) === here) return true;
+          writeRecoveryRow(here, p.receipt);
+          return false;
+        });
+        pendingOutbox.restore([...hereOrUnknown, ...rows]);
+      }).catch(() => { if (!abort.signal.aborted) pendingOutbox.restore(local); });
+    return () => abort.abort();
+  }, [here, paneRef.provider, paneRef.id]);
   const [sendRevision, setSendRevision] = useState(0);
   const pendingHere = useMemo(() => pending.filter((p) => p.key === here), [pending, here]);
   useLayoutEffect(() => {
@@ -156,6 +192,7 @@ function PaneView({
   const { settings, redactApplied } = useSettings();
   const feed = useLiveStore(here, redactApplied ?? settings.privacy.redactSecrets);
   const liveRunning = useLiveSelect(feed, selRunning);
+  const recoveredReply = useLiveSelect(feed, s => Boolean(s?.done && s.text));
   // Pane is keyed by session. Once followed, reopen it on return even if
   // the turn finished while the tab was hidden.
   const followed = useRef(false);
@@ -165,12 +202,16 @@ function PaneView({
   // The phone keeps its layout locally. Opening a past session there does not add
   // it to the desktop board, but its paged transcript is still available by id.
   const recovering = followed.current && !session;
-  const archive = (phone || recovering) && hasTranscript && !session;
+  const archive = (phone || boardReady || recovering) && hasTranscript && !session;
   const state = useSessionEvents(paneRef, focused, phoneActive && (!phone || visible) && hasTranscript && (Boolean(session) || archive), session?.status === 'running' || liveRunning, archive && !recovering);
   const reconnect = useFollowLive(feed, paneRef.provider, paneRef.id,
-    followed.current && visible && phoneActive && phoneReady && (!phone || focused && Boolean(session)), state.refresh);
-  const rewindMessages = useMemo(() => state.events.filter((e) => e.kind === 'user').map((e) => ({ offset: e.offset, text: e.text, at: e.timestamp })), [state.events]);
-  const userTexts = useMemo(() => state.events.filter((e) => e.kind === 'user').map((e) => e.text), [state.events]);
+    followed.current && visible && phoneActive && phoneReady && (!phone || focused && Boolean(session)), state.refresh, focused, visible && Boolean(session || archive));
+  const seed = conversation?.links.at(-1)?.marker;
+  const visibleEvents = useMemo(() => seed ? state.events.filter(e => e.kind !== 'user' || !isSeedMessage(e.text, seed)) : state.events, [seed, state.events]);
+  const displayState = useMemo(() => seed ? { ...state, events: visibleEvents } : state, [state, visibleEvents, seed]);
+  const history = conversation && <ConversationHistory chat={conversation} changesOnly={changesOnly} redact={redactApplied ?? settings.privacy.redactSecrets} />;
+  const rewindMessages = useMemo(() => visibleEvents.filter((e) => e.kind === 'user').map((e) => ({ offset: e.offset, text: e.text, at: e.timestamp })), [visibleEvents]);
+  const userTexts = useMemo(() => visibleEvents.filter((e) => e.kind === 'user').map((e) => e.text), [visibleEvents]);
   const userTextsRef = useRef(userTexts);
   userTextsRef.current = userTexts;
   const getHistory = useCallback(() => userTextsRef.current, []);
@@ -181,6 +222,11 @@ function PaneView({
   useLayoutEffect(() => {
     if (state.synced) pendingOutbox.reconcile(here, state.events);
   }, [here, pendingHere, state.events, state.synced]);
+  const previousStatus = useRef(session?.status);
+  useEffect(() => {
+    if (previousStatus.current !== session?.status && (session?.status === 'failed' || session?.status === 'stopped')) pendingOutbox.interrupt(here);
+    previousStatus.current = session?.status;
+  }, [session?.status, here]);
   const discard = pendingOutbox.discard;
   const outbox = useMemo<Outbox>(
     () => ({
@@ -194,6 +240,12 @@ function PaneView({
         pendingOutbox.sent(id, key);
         state.refresh();
       },
+      receipt: id => {
+        const p = pendingOutbox.get().find(p => p.id === id);
+        return p?.receipt ? { id: p.receipt, at: p.at, text: p.text, cursor: p.cursor } : undefined;
+      },
+      uncertain: pendingOutbox.uncertain,
+      interrupt: () => pendingOutbox.interrupt(here),
       failed: pendingOutbox.failed,
     }),
     [here, state.refresh, discard],
@@ -201,8 +253,10 @@ function PaneView({
   const retry = useCallback((id: number) => {
     setChangesOnly(false);
     setSendRevision(n => n + 1);
-    pendingOutbox.retry(id, eventsRef.current);
-  }, []);
+    const p = pendingOutbox.get().find(p => p.id === id);
+    if (p?.state === 'unconfirmed') toComposer(p.recordText || p.text, 'append');
+    else pendingOutbox.retry(id, eventsRef.current);
+  }, [toComposer]);
   const undoAvailable = useUndoAvailable(
     { provider: paneRef.provider, id: paneRef.id, cwd: session?.cwd ?? null },
     Boolean(session) && hasTranscript && !phone,
@@ -221,6 +275,16 @@ function PaneView({
     openTerminal: canTerminal ? () => setTerminal(true) : undefined,
   }), [paneRef.provider, canTerminal, setTerminal]);
 
+  const childWork = (session?.subagent_counts.running ?? 0) > 0;
+  const rootRunning = liveRunning || (session?.root_status ?? session?.status) === 'running';
+  const handoffBusy = rootRunning || childWork || pendingHere.length > 0 || session?.status === 'needs' || (!session?.managed && state.activeRun);
+  const handoff = !phone && session && onHandoff ? async (target: BoardProvider) => {
+    const link = await api.switchConversation(paneRef, target);
+    if (link.pending) throw new Error(t('handover.pending'));
+    onHandoff(link);
+    onSwitch(link.to);
+    refreshBoard();
+  } : undefined;
   return (
     <AuthHelpContext.Provider value={authHelp}>
     <section
@@ -235,6 +299,7 @@ function PaneView({
     >
       <PaneHeader
         paneRef={paneRef} session={session} getSessions={getSessions} onSwitch={onSwitch}
+        handoffDisabled={handoffBusy} handoff={handoff}
         title={title} n={n} hasTranscript={hasTranscript} archive={archive} onBack={onBack}
         onDragHead={moves && !onBack ? (e) => moves.onDragHead(index, e) : undefined}
         onMove={moves && (canMoveLeft || canMoveRight) ? (dir) => moves.onMove(index, dir) : undefined}
@@ -244,6 +309,8 @@ function PaneView({
         onToggleTerminal={() => setTerminal(!terminal)} onClose={showClose ? () => onClose(index) : undefined}
       />
 
+      {session && hasTranscript && <ReturnRecap session={session} state={state} feed={feed}
+        reading={reading && visible && phoneActive && phoneReady} onReveal={revealRecap} />}
       {session?.limit && !phoneMode() && <LimitBanner session={session} onSwitch={onSwitch} />}
       {session ? (
         <>
@@ -259,8 +326,9 @@ function PaneView({
             {/* Kept mounted under the review, so the reader's place survives it. */}
             <div style={{ display: review ? 'none' : 'contents' }}>
             <Transcript
-              state={state}
-              live={session.status === 'running' || liveRunning}
+              state={displayState} history={history}
+              reveal={recapTarget}
+              live={rootRunning}
               changesOnly={changesOnly}
               pending={pendingHere}
               sendRevision={sendRevision}
@@ -268,11 +336,11 @@ function PaneView({
               reconnect={reconnect}
               onRetry={retry}
               onDiscard={discard}
-              rewind={phoneMode() || session.status === 'running' || session.status === 'needs' || state.activeRun || pendingHere.length > 0 ? undefined : onRewind}
-              onUndoRewind={!undoAvailable || phoneMode() || session.status === 'running' || session.status === 'needs' || state.activeRun || pendingHere.length > 0 ? undefined : () => setRewindTarget(null)}
+              rewind={phoneMode() || handoffBusy ? undefined : onRewind}
+              onUndoRewind={!undoAvailable || phoneMode() || handoffBusy ? undefined : () => setRewindTarget(null)}
               chapters={chapters}
               onChapter={saveChapter}
-              fork={!phone && session.provider !== 'antigravity' && session.status !== 'running' && session.status !== 'needs' && !state.activeRun && !pendingHere.length ? onRewind : undefined}
+              fork={!phone && session.provider !== 'antigravity' && !handoffBusy ? onRewind : undefined}
               prompt={session.status === 'needs' ? undefined : promptActions}
               provider={paneRef.provider}
             />
@@ -281,13 +349,15 @@ function PaneView({
           {rewindTarget !== undefined && <RewindDialog session={session} target={rewindTarget} messages={rewindMessages}
             onClose={() => { setRewindTarget(undefined); setRewindRevision((n) => n + 1); }}
             onBranch={(id) => { setRewindTarget(undefined); if (rewindTarget?.after) onOpenBranch({ provider: session.provider, id }); else onSwitch({ provider: session.provider, id }); }} />}
-          <SessionComposer onAgent={onAgent} phoneActive={phoneActive} phoneReady={phoneReady} session={session} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} refreshBoard={refreshBoard} />
+          {requestNavigation}
+          <SessionComposer events={state.events} handoff={handoff} handoffBusy={handoffBusy} onPanel={panel => { if (panel === 'review') setReview(true); else { setNative(''); setTerminal(true); } }}
+            onNative={command => { setNative(command); setTerminal(true); }} onAgent={onAgent} phoneActive={phoneActive} phoneReady={phoneReady} session={session} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} refreshBoard={refreshBoard} />
           {terminal && !phoneMode() && (
-            <TerminalDrawer pane={paneRef} onCollapse={() => setTerminal(false)} />
+            <TerminalDrawer key={native ? "native" : "shell"} native={native} pane={paneRef} onCollapse={() => setTerminal(false)} />
           )}
         </>
-      ) : archive && (recovering || !(state.error instanceof ApiError && state.error.status === 404)) ? (
-        <Transcript state={state} feed={feed} reconnect={reconnect} live={liveRunning} changesOnly={changesOnly}
+      ) : archive && (recovering || recoveredReply || !(state.error instanceof ApiError && state.error.status === 404)) ? (
+        <Transcript state={displayState} history={history} feed={feed} reconnect={reconnect} live={liveRunning} changesOnly={changesOnly}
           pending={pendingHere} sendRevision={sendRevision} onRetry={retry} onDiscard={discard} chapters={chapters} onChapter={saveChapter} provider={paneRef.provider} />
       ) : (
         <div className="pane-missing">

@@ -8,18 +8,17 @@ session logs and calls each provider's official usage endpoints.
 Visual source of truth: the design canvas files (kept outside this repository)
 (`Split.dc.html` main split workspace, `Single.dc.html`, `Accounts.dc.html`, `Settings.dc.html`, `Tray.dc.html`,
 `Brand.dc.html`, `Legend.dc.html`). They are HTML mockups: read their markup/inline styles and the `renderVals()`
-data for structure, copy and behaviour. Brand SVGs: `..\seeagents-brand\*.svg` next to this repo.
+data for structure, copy and behaviour. Brand SVGs: `web/public/brand/*.svg`.
 `Main.dc.html` (right-rail tree) is an older direction — do not build it.
 
 ## 1. Brand
 
 - Name: **SeeAgents** (one word, capital S and A). Wordmark = "S" + two-eye glyph + "Agents"; the "ee" is always the
   eye glyph, never typed letters. Accessible name of the wordmark is "SeeAgents".
-- Mark: neon-lime rounded square (rx 15/64) with two white eyes (ink outline) looking right. Small (≤24px) variant has
-  bigger eyes, thicker outline, no glint. macOS menu bar uses the monochrome template.
-- **Expressions = status** (tray icon shows the most urgent session):
-  idle (looking right) · running (lids half down) · needs-input (startled + "!") · done (^^) · failed (× ×).
-  SVG geometry: `seeagents-brand/seeagents-tray-states.svg`.
+- Mark: two neon-lime eyes with ink outlines and transparent surroundings, looking right. Small (≤24px) variant has
+  bigger eyes, thicker outline, no glint. The mark keeps the same eyes for every session state, including in the tray.
+  SVG geometry: `web/public/brand/seeagents-mark.svg` and `web/public/brand/seeagents-mark-small.svg`.
+- App launchers and the favicon show only the neon eyes on a solid black background. The source is `web/public/brand/seeagents-launcher.svg`.
 
 ## 2. Design tokens
 
@@ -63,9 +62,9 @@ the wordmark. Radius 8 (controls) / 12 (cards). Touch targets ≥ 32px desktop, 
      Click = open in focused pane. **Drag a row onto a pane** (Claude-desktop style): a name chip follows the
      pointer; nothing is drawn on a pane until the pointer is over it, then only the area the session would take is
      tinted, with one label — centre = whole pane, "Open here"; outer 25% at the left/right = that half,
-     "Split view" (inserts a new pane on that side; hidden at 4 panes). Implement with mouse events, not HTML5 DnD.
+     "Split view" (inserts a new pane on that side; hidden for new panes at the connected-display limit). Implement with mouse events, not HTML5 DnD.
      Keyboard alternative: row context menu / `Ctrl+\` = open focused sidebar row in a new pane.
-   - **Split view**: 1–4 columns, **no gaps**, 1px dividers, each column a full session pane. Focused pane = 4px accent
+   - **Split view**: eight panes on one display, twelve on two, and sixteen on three or more, **no gaps**, 1px dividers, each column a full session pane. Focused pane = 4px accent
      top bar + bold title. Pane header: status dot, "folder · title", ▾ (switch session), diff, terminal, close.
    - **Pane body** (scrolls, sticks to bottom while new events arrive unless the user scrolled up):
      user bubble (right), assistant text (Markdown, GFM), collapsed "Ran N commands ›" groups (expand to list
@@ -111,7 +110,7 @@ accept `lang` ∈ {ko,en,ja,zh-CN} and fall back to `en`.
 
 Real buttons/links, visible focus ring (2px ink + 2px accent offset), `aria-current` on selected nav/pane,
 `role="switch"` toggles, live region announcing status changes politely, all icons-only controls have labels,
-keyboard: `Ctrl+K` search, `Ctrl+\` split, `Ctrl+1..4` focus pane, `Ctrl+W` close pane, `Ctrl+Shift+U` next
+keyboard: `Ctrl+K` search, `Ctrl+\` split, `Ctrl+1..9` focus pane, `Ctrl+W` close pane, `Ctrl+Shift+U` next
 needs-input, `Esc` closes overlays. Respect `prefers-reduced-motion`.
 
 ## 6. API contract (backend ↔ web)
@@ -134,7 +133,7 @@ Settings shape (camelCase JSON):
   defaultView: "split"|"single"|"accounts", trayIcon: "faceAndPercent"|"face"|"percent", clock: "24h"|"12h",
   providers: { codex: bool, claude: bool, antigravity: bool }, credentialVault: bool,
   sessions: { extraClaudeRoots: [str], extraCodexRoots: [str], claudePath: str|null, codexPath: str|null,
-              staleMinutes: 30, doneHideMinutes: 30, boardHours: 24, processProbe: bool, restoreLayout: bool },
+              staleMinutes: 30, doneHideMinutes: 0, boardHours: 720, processProbe: bool, restoreLayout: bool },
   layout: { view: "split"|"single", panes: [ {provider, id} ], focus: 0, sidebarOpen: bool },
   notifications: { needsInput, failed, done, limitLow, bankedExpiry: bool, quietHours: { enabled, start:"22:00", end:"08:00" } },
   refresh: { quota: "adaptive"|60|120|300|900|1800 },
@@ -149,6 +148,6 @@ Security (local API): bind 127.0.0.1 only; reject requests whose `Host` is not `
 
 - `cargo test` + `cargo clippy -- -D warnings` clean; `npm run build` (tsc + vite) clean; web unit tests for
   i18n completeness (every key in every language) and reducers.
-- Windows installer (NSIS `.exe` + `.msi`) builds locally; app starts, tray shows expressions, main window loads,
+- Windows installer (NSIS `.exe` + `.msi`) builds locally; app starts, tray shows the eye icon, main window loads,
   settings persist across restart, autostart toggle works, single instance.
 - No transcript content, tokens or credentials ever leave the machine or appear in logs.

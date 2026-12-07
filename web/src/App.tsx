@@ -110,11 +110,13 @@ function Shell() {
             </div>
           }
         >
-          {route.name === 'accounts' && <Accounts />}
+          {stack && route.name === 'accounts' && <Accounts />}
           {route.name === 'settings' && <Settings />}
           {route.name === 'tray' && <Tray />}
           {route.name === 'mobile' && <Mobile />}
-          {route.name === 'workspace' && (stack ? <PhoneWorkspace openParam={route.open} solo={route.solo} /> : <Workspace key={route.solo ?? 'main'} openParam={route.open} solo={route.solo} />)}
+          {stack && route.name === 'workspace' && <PhoneWorkspace openParam={route.open} solo={route.solo} />}
+          {!stack && (route.name === 'workspace' || route.name === 'accounts') &&
+            <Workspace key={route.solo ?? 'main'} openParam={route.open} solo={route.solo} accountsOpen={route.name === 'accounts'} />}
         </Suspense>
       </PhoneGate>
     </ErrorBoundary>

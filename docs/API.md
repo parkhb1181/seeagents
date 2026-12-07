@@ -35,6 +35,8 @@ Enforced for every request, pages and static files included (`src/security.rs`):
 `POST /api/auth/exchange` takes a browser ticket. `GET /api/terminal/ws` takes a
 separate terminal ticket issued for a session or folder terminal. Both ticket types are single use.
 
+A local guard rejection returns HTTP 401 with `X-SeeAgents-Auth: rejected`. This request did not reach its handler. The UI can retry with a newly issued credential. Provider errors and lost acknowledgements do not carry this marker. Desktop windows can sign in again through the shell. Browser tabs pick up a new one-time ticket when the user runs `seeagents open`.
+
 | Browser sign-in route | Request | Response |
 | --- | --- | --- |
 | `POST /api/auth/ticket` | Bearer token and write header | `{ ticket, expires_in: 60 }` |
@@ -42,7 +44,8 @@ separate terminal ticket issued for a session or folder terminal. Both ticket ty
 
 The desktop shell signs its own window in with `?token=…`. The standalone
 `seeagents open` opens `/?ticket=…` when it can mint a ticket. The web UI removes
-the credential from the URL and stores the token in the origin's `localStorage`.
+the credential from the URL and keeps it in memory and the window's `sessionStorage`.
+A shared copy in the origin's `localStorage` lets other tabs use a fresh sign-in.
 
 Responses that pass the guard also carry `X-Frame-Options: DENY`, `Content-Security-Policy: frame-ancestors 'none'`,
 `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
@@ -81,13 +84,13 @@ Statuses, event kinds and reasons are codes; the UI translates them.
 
 | Where | Values |
 |---|---|
-| session / subagent `status` | `running` `needs` `failed` `stopped` `done` |
+| session / subagent `status` | `running` `needs` `failed` `stopped` `unknown` `done` |
 | `writer` | `alive` `absent` `unknown` |
 | card line `events[].kind` (board) | `message` `command` `result` `file` `add` `remove` `tool` |
 | transcript `events[].kind` (subagent detail) | `user` `assistant` `command` `result` `diff` `tool` |
 | transcript `events[].web.kind` (optional web tool metadata) | `search` `fetch` |
 | transcript `events[].web.status` | `running` `done` `failed` |
-| `needs.source` | `registry` `approval_event` `heuristic` `question_event` `owned` |
+| `needs.source` | `registry` `approval_event` `question_event` `owned` |
 | `needs.kind` | `permission` `question` `unknown` |
 | redaction marker inside any text | the literal `[REDACTED]` (render as a "hidden" chip) |
 
@@ -117,6 +120,13 @@ translated advisor sentences.
 ```
 `platform` is `windows` | `macos` | `linux`; `locale` is the OS UI locale (BCP 47, `en` if unknown).
 
+### `GET /api/diagnostics/responsiveness`
+
+Returns the latest 32 desktop responsiveness transitions retained across restarts. Each
+entry contains a Unix millisecond timestamp `at` and three booleans, `native`,
+`renderer`, and `backend`, indicating which probes had stopped responding for at
+least 15 seconds. An empty array means no transitions have been recorded.
+
 ### `GET /api/settings`
 The full `Settings` object with defaults filled in. Defaults:
 
@@ -130,7 +140,7 @@ The full `Settings` object with defaults filled in. Defaults:
   "externalNotify": { "kind": "off", "url": "" },
   "sessions": {
     "extraClaudeRoots": [], "extraCodexRoots": [], "claudePath": null, "codexPath": null,
-    "staleMinutes": 30, "doneHideMinutes": 30, "boardHours": 24,
+    "staleMinutes": 30, "doneHideMinutes": 0, "boardHours": 720,
     "processProbe": true, "restoreLayout": true, "ownedIdleMinutes": 60, "ownedMax": 8,
     "autoCompact": true, "compactIdleMinutes": 54, "compactMinTokens": 200000
   },
@@ -161,7 +171,7 @@ Body: a partial `Settings` object. Returns the full object after the change.
 |---|---|---|
 | `language` | `system` `ko` `en` `ja` `zh-CN` | default `lang` of advisor text |
 | `theme`, `defaultView`, `trayIcon`, `clock`, `privacy.mask`, `sessions.restoreLayout`, `updates.channel` | see defaults | stored for the UI / shell |
-| `layout.view`, `panes`, `focus`, `sidebarOpen` | `split` or `single`, up to 4 session `{provider,id}` or terminal `{provider:"terminal",id,cwd}` panes, a zero-based index (0 if empty), boolean | saved pane layout |
+| `layout.view`, `panes`, `focus`, `sidebarOpen` | `split` or `single`, up to 16 session `{provider,id}` or terminal `{provider:"terminal",id,cwd}` panes, a zero-based index (0 if empty), boolean | saved pane layout |
 | `layout.rows`, `sizes`, `heights` | arrays of positive integers, omitted when empty | `rows` gives the number of panes per column and sums to the pane count (default one per column). `sizes` has one width per column and `heights` one height per pane. Weights are 1–10000 and default to equal. |
 | `launchAtLogin` | bool | under the desktop app, the app sets the OS login item (macOS and Windows); a standalone server applies it on macOS only (LaunchAgent) |
 | `providers.*` | bool | filters board providers and accepted discovery results. Discovery probes providers before filtering. Bulk refresh skips disabled providers and accounts. Refresh by account ID calls the provider directly. |
@@ -173,8 +183,8 @@ Body: a partial `Settings` object. Returns the full object after the change.
 | `sessions.autoContinueOtherAccount` | Boolean (default false) | Automatically continue managed Claude sessions stopped at a usage limit on another ready account. |
 | `sessions.claudePath` / `codexPath` | absolute path or `null` | CLI used for send / new session; a path that no longer exists falls back to auto-discovery |
 | `sessions.staleMinutes` | 1–1440 | quiet longer than this with no owning process = `stopped` |
-| `sessions.doneHideMinutes` | 0–10080 | hides older done cards except open, pinned, archived, and recently restored sessions. `?all=1` includes hidden done cards within the board window. |
-| `sessions.boardHours` | 1–720 | age window for the board, with the same exceptions |
+| `sessions.doneHideMinutes` | 0–10080 | legacy client field. Completed sessions stay in the recent list for 30 days after their last activity. |
+| `sessions.boardHours` | 1–720 | legacy client field. The recent list uses a fixed 30-day activity window. |
 | `sessions.processProbe` | bool | disables process-table evidence when off. Recent writes can still mark a session running. Direct signals such as Codex approval events, pending owned approvals and Antigravity questions can still produce `needs`. |
 | `sessions.ownedIdleMinutes`, `sessions.ownedMax` | 5–240 min, 1–32 processes | releases idle agent processes and caps how many SeeAgents runs |
 | `sessions.autoCompact`, `sessions.compactIdleMinutes`, `sessions.compactMinTokens` | bool, 5–240 min, 100000–2000000 tokens | automatic compaction of supported owned sessions. With automatic compaction enabled, the idle threshold must be shorter than `ownedIdleMinutes`. |
@@ -214,12 +224,10 @@ Body: a partial `Settings` object. Returns the full object after the change.
 
 ### `GET /api/board[?all=1]`
 Sessions from enabled Claude Code, Codex and Antigravity providers, grouped by status.
-`boardHours` limits the time window. Within it, `all=1` includes completed sessions older
-than `doneHideMinutes`. Sessions in open layout panes, pinned sessions and archived sessions
-can outlast both thresholds. The UI uses the persisted `sessionMeta[provider:id].archived`
-flag (formerly Hide); `archiveUpdatedAt` records the last observed transcript activity.
-New activity clears the flag. Recently restored sessions bypass the thresholds for the
-configured `doneHideMinutes` window (at least one minute).
+The recent list covers the last 30 days of activity for all statuses. Open panes, pinned sessions,
+live registered sessions and manually archived sessions remain addressable beyond that window.
+The UI separates the archive using `sessionMeta[provider:id].archived`. Restoring a session
+explicitly makes it recent for 30 days. `all=1` is accepted for compatibility.
 
 The server returns a cached board immediately and starts a background rebuild if the board
 is at least 0.8 seconds old. A request waits for a build when its `all` setting has no cached
@@ -228,14 +236,14 @@ the cached boards.
 
 ```
 BoardSnapshot {
-  generated_at, counts: { running, needs, failed, stopped, done },
+  generated_at, counts: { running, needs, failed, stopped, unknown, done },
   total_sessions, total_subagents, hidden_done, tokens_are_estimates: true,
   writer_detection: { claude_reliable, codex_reliable, claude_pid_registry, note },
-  groups: { running: [BoardSession], needs: [...], failed: [...], stopped: [...], done: [...] }
+  groups: { running: [BoardSession], needs: [...], failed: [...], stopped: [...], unknown: [...], done: [...] }
 }
 BoardSession {
   id, provider: "claude" | "codex" | "antigravity", title, project, cwd, model, effort,
-  status, actively_running, writer, reported_status, // reported_status: Claude Code's own "busy" | "idle" | …, or null
+  status, root_status, actively_running, writer, reported_status, // reported_status: Claude Code's own "busy" | "idle" | …, or null
   needs: null | { source, kind, tool, command },   // only when status = "needs"
   doing, researching,                       // last card line, whether a lookup is in progress
   events: [ { text, kind, file } ],          // newest 6 card lines
@@ -257,54 +265,36 @@ Card lines: `file` lines carry the edited path in `text` (no prefix); `command` 
 `$ `; `add` / `remove` lines start with `+` / `-`; `tool` lines carry a tool name. Groups are
 sorted newest first.
 
-`actively_running` is the stricter sidebar agent-counter signal. It excludes completed,
-waiting, failed and abandoned turns, even when the board retains a `running` status for
-its recent-write grace period. For native sessions without a confirmed writer,
-only recent, nonterminal transcript activity qualifies. A parent kept visible by
-an active child is not itself counted if its own turn is idle or finished.
+`root_status` describes the main agent. `status` also includes active children.
+`actively_running` counts the main agent when its own turn runs. Explicit approvals and questions appear in `needs`.
+The source is `registry` for a live waiting report, `approval_event` for a Codex request,
+`question_event` for an outstanding question, and `owned` for a request in the app's approval list.
 
-**When is a session `needs`?** (`needs.source` tells which rule fired)
-
-1. `registry`: Claude Code's pid registry (`~/.claude/sessions/<pid>.json`) has a live entry for
-   the session. `busy` is always `running`. A status of `waiting` is `needs`. Any other value
-   (`idle`) with a tool call outstanding and 3 quiet seconds is `needs`.
-2. `approval_event`: Codex recorded an approval request (`exec_approval_request`,
-   `apply_patch_approval_request`, `request_user_input`, …) that has no result yet, quiet for 3 s.
-3. `heuristic`: no direct signal. The outstanding call must be a permission-gated kind
-   (shell, edit, web, MCP; for Codex only when `approval_policy` is not `never`) or a question,
-   the owning process must be alive, and the log quiet for 20 s (3 s for a question). A slow
-   shell command can look the same, so treat this source as "probably".
-4. `question_event`: Antigravity recorded a question waiting for an answer.
-5. `owned`: a session SeeAgents runs itself waits on an approval or question listed in
-   `GET /api/approvals` with `source: "owned"` (Claude `can_use_tool` control requests, Codex
-   app-server approval / `requestUserInput` requests). It overrides the rules above, and the
-   pane answers it in place (`POST /api/approvals/{id}`; also in the live feed's `approvals`).
-
-`needs.tool` / `needs.command` are the tool and its command line or path (redacted), for the
-"Waiting for your input" card.
-
-For Claude and Codex, registry `idle` with a final answer is `done` immediately. Otherwise,
-a write within 180 seconds can be `running` even when the writer is unknown. After that,
-a final answer is `done`, a final runtime error is `failed`, and inactivity past
-`staleMinutes` with a confirmed absent writer is `stopped`.
+App-managed sessions use their provider's turn state. In external Claude and Codex sessions,
+final answers are recognized immediately. Recent activity in unfinished records can indicate work
+for up to 180 seconds. An ambiguous folder match leaves writer ownership unknown.
+A quiet unfinished session without reliable activity evidence shows `unknown`. A confirmed
+absent writer past `staleMinutes` shows `stopped`.
+A live registered Claude session can appear before its transcript is available.
 
 ### History, search and workspace tools
 
 | Route | Request | Result |
 |---|---|---|
-| `GET /api/history` | Optional `q`, `provider` (`claude`, `codex` or `antigravity`), `limit` (default 60, range 1–200) | `{ items: [{ provider, id, title, cwd, folder, updated_at }], total }`. Matches every query word against title, folder, path, ID or provider across main sessions. Newest first, with the total before limiting. |
+| `GET /api/history` | Optional `past=true` (more than 30 days inactive, filtered before limiting), `q`, `provider` (`claude`, `codex` or `antigravity`), `limit` (default 60, range 1–200) | `{ items: [{ provider, id, title, cwd, folder, updated_at }], total }`. Matches every query word against title, folder, path, ID or provider across main sessions. Newest first, with the total before limiting. |
 | `GET /api/search` | `q` (at least two characters), optional `limit` (default 40, range 1–100); filters `provider:claude|codex|antigravity`, `project:<folder>`, `date:today|yesterday|7d|YYYY-MM-DD|YYYY-MM` (date ranges use `A..B`) | `{ hits: [{ provider, id, title, cwd, updated_at, role, snippet, matches }], partial, indexing }`. Searches user and assistant messages in main Claude/Codex/Antigravity transcripts via a local SQLite FTS5 index, skipping subagents and lines over 512 KiB. Each hit groups matches from one session. With filters only, snippets are empty and matches are zero. While `indexing: true`, falls back to the Claude/Codex transcript scan; `partial: true` means the scan ended early, e.g. at its four-second budget. Desktop only. |
 | `GET /api/artifacts` | Optional `days` (default 14, range 1–90), `limit` (default 300, range 1–1000) | Array of `{ path, name, action, exists, provider, session_id, session_title, cwd, at }` for files agents created, edited or deleted. |
 | `GET /api/extensions` | — | Array of installed skills and plugins with `{ agent, kind, name, description, path, enabled, ours }`. |
 | `POST /api/files/open` | `{ path, reveal? }` | Opens an existing path listed by artifacts or extensions, or shows it in the file manager when `reveal: true`. Returns `{ ok: true }` or `400`. |
 | `POST /api/open-url` | `{ url }` | Opens an HTTP(S) address with a host in the default browser. Returns `{ ok: true }` or `400`. |
 | `POST /api/attachments` | `{ data }` with base64 image data or a base64 data URL | Saves a PNG, JPEG, GIF or WebP image (up to 10 MiB decoded) and returns its local `{ path }`. |
+| `GET /api/attachments/{name}/preview` | Server-issued image basename | Returns a JPEG thumbnail as a `{ data }` data URL, or 404 for unavailable attachments. |
 | `GET /api/notices` | Optional `since`, default 0 | `{ notices: [{ seq, at, kind, key, project, title }], last }`. Use `last` as the next cursor. Sequence numbers are per server run. |
 | `GET /api/usage` | Optional `days` (default 30, range 1–120) | Array of `{ day, provider, model, project, input, output, cache_write, cache_read, cost, price_source }` from local logs. `day` is a local date. `cost` is API-equivalent USD or null; `price_source` is `list`, `estimate`, `custom` or null. |
 | `GET /api/ports` | — | Array of listening TCP ports with `{ port, pid, command, cwd, local_only }`. |
 | `GET /api/owned` | — | Array of SeeAgents-managed sessions and processes with `{ provider, session_id, role, state, pid, cwd, started_at, last_used, last_error }`. `started_at` is Unix seconds or null. `last_used` is Unix milliseconds. |
 | `GET /api/models` | — | `{ claude, codex, antigravity }` (Antigravity from `agy models`, cached 10 minutes; a slug ending in a level such as `gemini-4-neon-high` is listed as model `gemini-4-neon` with that effort, and joined again when sent). Each entry has `models`, `efforts`, `fast`, `default_model` and `default_effort`. Each model supplies its `id`, `label`, `efforts` and `fast` tiers. |
-| `GET /api/commands` | Optional `provider` (`codex` selects Codex, default Claude) and project `cwd` | Array of composer slash commands with `{ name, description, kind, scope, insert }`. |
+| `GET /api/commands` | Optional `provider` (`claude`, `codex`, `antigravity`), project `cwd`, and `session_id` for runtime commands | Array of composer slash commands with `{ name, description, kind, scope, insert }`. |
 | `POST /api/pick-folder` | — | Opens the macOS folder picker. Returns `{ path }` with a string or null on cancellation, or `501 no_picker` when unavailable. |
 | `POST /api/app/window` | `{ session: "claude:<id>" }` or `{ session: "codex:<id>" }`, with optional numeric `x` and `y` | Requests a desktop window at the given position when both coordinates are supplied. Returns `{ ok }`, false without an attached shell. |
 
@@ -360,7 +350,13 @@ For `diff`, `file` is the path (Claude edits) or empty with an `apply_patch` bod
 ### `GET /api/sessions/{provider}/{id}/live`
 The loopback SSE stream sends the reply from a managed session as it is written. Use
 `fetch` with the Bearer header. The current snapshot arrives first, followed by updates
-at up to about 20 per second. An unmanaged session yields an empty snapshot.
+at up to five per second. Add `?snapshot=true` for one uncached JSON snapshot.
+The desktop periodically checkpoints the latest provider reply per tracked chat in local encrypted storage, including when the pane is closed. Normal server shutdown flushes pending checkpoints. A forced exit can recover up to the last committed checkpoint.
+After a restart, an unfinished reply has `running=false`, `done=true`, and
+`end_reason="interrupted"`. Once the matching transcript record is visible, the desktop
+sends `POST /api/sessions/{provider}/{id}/live/ack` with its `generation` and `version`.
+A matching acknowledgment clears the saved reply body. An empty session with no saved
+reply yields an empty snapshot.
 
 ```text
 data: {"version":1,"running":true,"user":{"text":"Summarize the tests","at":1000},"text":"","done":false,"segment":1,"approvals":[],"compacting":false,"compacted":null}

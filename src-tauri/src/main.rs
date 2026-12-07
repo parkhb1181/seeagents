@@ -13,6 +13,7 @@
 
 mod face;
 mod notify;
+mod responsiveness;
 mod serve;
 mod shell;
 mod strings;
@@ -81,6 +82,7 @@ async fn follow(app: AppHandle) {
     let mut lang = desktop::language();
     let mut autostart = AutostartState::default();
     let mut shown = None;
+    let mut displays = None;
     let mut tooltip = String::new();
     let mut ticker = tokio::time::interval(POLL_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -89,6 +91,14 @@ async fn follow(app: AppHandle) {
         ticker.tick().await;
         if app.state::<Shell>().is_quitting() {
             return;
+        }
+        if let Some(count) = shell::display_count(&app)
+            && displays != Some(count)
+        {
+            displays = Some(count);
+            for window in app.webview_windows().into_values() {
+                shell::publish_display_count(&window, count);
+            }
         }
         let settings = seeagents::settings::current();
 
@@ -140,13 +150,10 @@ async fn follow(app: AppHandle) {
             }
         }
 
-        let face = tracker.face(&board, now);
         let scale = tray::scale_factor(&app);
-        // Redraw when the expression or the DPI changed.
         let quota = desktop::tray_quota();
         let quota_text = tray::quota_text(quota.as_ref());
         let key = (
-            face,
             (scale * 100.0).round() as u64,
             settings.tray_icon.clone(),
             quota_text.clone(),
@@ -155,7 +162,6 @@ async fn follow(app: AppHandle) {
             shown = Some(key);
             tray::set_display(
                 &app,
-                face,
                 scale,
                 &settings.tray_icon,
                 quota.as_ref(),
@@ -348,6 +354,7 @@ fn start(app: &mut tauri::App) -> Result<(), StartError> {
     shell::create_main(&handle, !started_in_background())
         .map_err(|e| StartError::Other(e.to_string()))?;
 
+    responsiveness::start(&handle);
     tauri::async_runtime::spawn(follow(handle.clone()));
     tauri::async_runtime::spawn(updates::run(handle.clone()));
     // Settings are published by the embedded server after a successful save.
@@ -384,7 +391,7 @@ fn start(app: &mut tauri::App) -> Result<(), StartError> {
     // Tray popover "Quit" arrives through the local API.
     tauri::async_runtime::spawn(async move {
         desktop::quit_requested().await;
-        shell::quit(&handle);
+        shell::quit(&handle, "local_api");
     });
     Ok(())
 }

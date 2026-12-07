@@ -1,9 +1,6 @@
 //! The tray icon: face, tooltip, right-click menu, left-click popover.
 
-use crate::{
-    face::{self, Face},
-    shell, strings, updates,
-};
+use crate::{face, shell, strings, updates};
 use seeagents::i18n::Lang;
 use tauri::{
     AppHandle,
@@ -36,17 +33,10 @@ pub fn scale_factor(app: &AppHandle) -> f64 {
         .unwrap_or(1.0)
 }
 
-fn face_image(face: Face, scale: f64) -> Option<Image<'static>> {
+fn face_image(scale: f64) -> Option<Image<'static>> {
     #[cfg(target_os = "macos")]
-    {
-        // The menu bar gets the monochrome template; the system tints it.
-        let px = face::pixel_size(TRAY_LOGICAL_PX, scale.max(2.0));
-        face::rasterize(&face::template_svg(face), px).map(|rgba| Image::new_owned(rgba, px, px))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        face::render(face, TRAY_LOGICAL_PX, scale).map(|(rgba, px)| Image::new_owned(rgba, px, px))
-    }
+    let scale = scale.max(2.0);
+    face::render(TRAY_LOGICAL_PX, scale).map(|(rgba, px)| Image::new_owned(rgba, px, px))
 }
 
 fn menu(app: &AppHandle, lang: Lang) -> tauri::Result<Menu<tauri::Wry>> {
@@ -73,7 +63,7 @@ pub fn create(app: &AppHandle, lang: Lang) -> tauri::Result<TrayIcon> {
             MENU_OPEN => shell::show_main(app, None),
             MENU_SETTINGS => shell::show_main(app, Some("#/settings")),
             MENU_UPDATE => updates::install_pending(app),
-            MENU_QUIT => shell::quit(app),
+            MENU_QUIT => shell::quit(app, "tray_menu"),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -95,16 +85,8 @@ pub fn create(app: &AppHandle, lang: Lang) -> tauri::Result<TrayIcon> {
                 });
             }
         });
-    if let Some(image) = face_image(Face::Idle, scale_factor(app)) {
-        // macOS draws the menu-bar icon as a template (the system tints it).
-        #[cfg(target_os = "macos")]
-        {
-            builder = builder.icon_templated(image);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            builder = builder.icon(image);
-        }
+    if let Some(image) = face_image(scale_factor(app)) {
+        builder = builder.icon(image);
     }
     builder.build(app)
 }
@@ -157,7 +139,6 @@ pub fn quota_text(quota: Option<&seeagents::desktop::TrayQuota>) -> String {
 
 pub fn set_display(
     app: &AppHandle,
-    face: Face,
     scale: f64,
     mode: &str,
     quota: Option<&seeagents::desktop::TrayQuota>,
@@ -169,19 +150,16 @@ pub fn set_display(
     #[cfg(target_os = "macos")]
     {
         let _ = quota;
-        let image = (mode != "percent")
-            .then(|| face_image(face, scale))
-            .flatten();
-        let _ = tray.set_icon_templated(image);
+        let image = (mode != "percent").then(|| face_image(scale)).flatten();
+        let _ = tray.set_icon(image);
         let _ = tray.set_title((mode != "face").then_some(text));
     }
     #[cfg(not(target_os = "macos"))]
     {
         let image = if mode == "face" {
-            face_image(face, scale)
+            face_image(scale)
         } else {
             face::render_percent(
-                face,
                 mode == "faceAndPercent",
                 quota.map(|q| q.remaining),
                 TRAY_LOGICAL_PX,

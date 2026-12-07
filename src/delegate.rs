@@ -187,11 +187,7 @@ fn depth() -> u32 {
 fn delegated_by_ancestor() -> bool {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing(),
-    );
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
     let mut ancestors = Vec::new();
     let mut next = system
         .process(Pid::from_u32(std::process::id()))
@@ -208,10 +204,13 @@ fn delegated_by_ancestor() -> bool {
         false,
         ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
     );
-    ancestors.iter().filter_map(|pid| system.process(*pid)).any(|p| {
-        let cmd: Vec<_> = p.cmd().iter().map(|a| a.to_string_lossy()).collect();
-        is_delegating_command(&p.name().to_string_lossy(), &cmd)
-    })
+    ancestors
+        .iter()
+        .filter_map(|pid| system.process(*pid))
+        .any(|p| {
+            let cmd: Vec<_> = p.cmd().iter().map(|a| a.to_string_lossy()).collect();
+            is_delegating_command(&p.name().to_string_lossy(), &cmd)
+        })
 }
 
 fn is_delegating_command(name: &str, cmd: &[impl AsRef<str>]) -> bool {
@@ -343,17 +342,155 @@ fn account_quota(accounts: &[AccountRecord], target: Target, identity: &str) -> 
         .reduce(f64::min)
 }
 
+/// Identify the calling chat, even when two sessions share a working directory.
+fn parent_session() -> Option<String> {
+    use crate::sessions::owned::registry;
+    // Multiple threads can share one Codex app-server and its spawn token.
+    if caller() == Some(Target::Codex)
+        && let Ok(id) = std::env::var("CODEX_THREAD_ID")
+        && crate::sessions::is_session_id(&id)
+    {
+        return Some(format!("codex:{id}"));
+    }
+    if let Ok(token) = std::env::var(registry::TOKEN_ENV) {
+        let file = crate::store::default_data_dir().join(registry::FILE);
+        if let Some(rec) = std::fs::read(file)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<registry::Journal>(&raw).ok())
+            .and_then(|j| {
+                j.records.into_iter().find(|r| {
+                    r.role == registry::Role::Session
+                        && r.state.live()
+                        && r.spawn_token.as_deref() == Some(&token)
+                })
+            })
+        {
+            return Some(rec.key);
+        }
+    }
+    let (provider, var) = match caller()? {
+        Target::Codex => ("codex", "CODEX_THREAD_ID"),
+        Target::Claude => ("claude", "CLAUDE_CODE_SESSION_ID"),
+        Target::Agy => return None,
+    };
+    let id = std::env::var(var).ok()?;
+    crate::sessions::is_session_id(&id).then(|| format!("{provider}:{id}"))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DelegateModel<'a> {
+    target: Target,
+    model: &'a str,
+    effort: Option<&'a str>,
+    fast: Option<&'a str>,
+}
+
+fn preferred_model<'a>(
+    settings: &'a crate::settings::Settings,
+    session: Option<&str>,
+) -> Option<DelegateModel<'a>> {
+    let local = session
+        .and_then(|key| settings.extra.get("sessionMeta")?.get(key)?.as_object())
+        .filter(|prefs| {
+            prefs
+                .get("delegateModel")
+                .and_then(Value::as_str)
+                .is_some_and(|v| !v.is_empty())
+        });
+    let prefs = local.unwrap_or(&settings.extra);
+    let value = prefs.get("delegateModel")?.as_str()?;
+    let (provider, model) = value.split_once('/').unwrap_or((value, ""));
+    Some(DelegateModel {
+        target: Target::parse(provider)?,
+        model,
+        effort: prefs.get("delegateEffort").and_then(Value::as_str),
+        fast: prefs.get("delegateFast").and_then(Value::as_str),
+    })
+}
+
+pub(crate) fn agent_limit(settings: &Settings, session: Option<&str>) -> Option<u64> {
+    session
+        .and_then(|s| {
+            settings
+                .extra
+                .get("sessionMeta")?
+                .get(s)?
+                .get("agentLimit")?
+                .as_u64()
+        })
+        .or_else(|| settings.extra.get("agentLimit")?.as_u64())
+        .filter(|&n| n > 0 && n <= 32)
+}
+
+/// Every live CLI holds one OS file lock. Process termination returns its slot.
+/// Serialize admission so independent CLI and MCP processes see the same count.
+struct AgentSlot(std::fs::File);
+
+impl Drop for AgentSlot {
+    fn drop(&mut self) {
+        // A concurrently forked child may briefly hold a duplicate descriptor
+        // before exec. Release this run's lease as soon as the run ends.
+        let _ = self.0.unlock();
+    }
+}
+
+fn reserve_agent(dir: &Path, session: &str, limit: Option<u64>) -> io::Result<AgentSlot> {
+    use sha2::{Digest, Sha256};
+    use std::fs::{File, OpenOptions, TryLockError};
+    let dir = dir
+        .join("agent-slots")
+        .join(format!("{:x}", Sha256::digest(session)));
+    std::fs::create_dir_all(&dir)?;
+    let open = |path: PathBuf| {
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+    };
+    let gate = open(dir.join("admission.lock"))?;
+    gate.lock()?;
+    let mut free: Option<File> = None;
+    let mut active = 0;
+    for entry in std::fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("slot") {
+            continue;
+        }
+        let file = open(path)?;
+        match file.try_lock() {
+            Ok(()) if free.is_none() => free = Some(file),
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => active += 1,
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    if let Some(max) = limit
+        && active >= max
+    {
+        return Err(io::Error::other(format!(
+            "This session already has {active} delegated agents running (limit {max}). Try again when one finishes."
+        )));
+    }
+    if let Some(file) = free {
+        return Ok(AgentSlot(file));
+    }
+    let file = open(dir.join(format!("{}.slot", uuid::Uuid::new_v4())))?;
+    file.lock()?;
+    Ok(AgentSlot(file))
+}
+
 pub async fn route(caller: Option<Target>) -> Result<(Target, String), String> {
     let saved = Store::load().snapshot().await;
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    choose_target(
-        caller,
-        &saved,
-        &crate::settings::from_stored(&saved.settings),
-        &cwd,
-    )
-    .await
-    .map(|(target, why, _)| (target, why))
+    let settings = crate::settings::from_stored(&saved.settings);
+    if let Some(model) = preferred_model(&settings, parent_session().as_deref()) {
+        return Ok((model.target, "default delegation model".into()));
+    }
+    choose_target(caller, &saved, &settings, &cwd)
+        .await
+        .map(|(target, why, _)| (target, why))
 }
 
 async fn choose_target(
@@ -711,13 +848,23 @@ fn delegate_input(
     resume: Option<&str>,
     write: bool,
     prompt: String,
+    preference: Option<DelegateModel<'_>>,
 ) -> String {
+    let pick = preference.filter(|p| p.target == target);
+    let fast = pick.and_then(|p| p.fast);
+    let readonly_claude = target == Target::Claude && !write;
+    let model_args = crate::sessions::model_args(
+        target.provider(),
+        pick.map(|p| p.model),
+        pick.and_then(|p| p.effort),
+        if readonly_claude { None } else { fast },
+    );
     match target {
         Target::Codex => {
             cmd.arg("exec");
             if let Some(id) = resume {
+                cmd.arg("resume").args(model_args);
                 cmd.args([
-                    "resume",
                     "--skip-git-repo-check",
                     "--json",
                     "-c",
@@ -727,6 +874,7 @@ fn delegate_input(
                     "-",
                 ]);
             } else {
+                cmd.args(model_args);
                 cmd.args([
                     "--skip-git-repo-check",
                     "--json",
@@ -741,7 +889,8 @@ fn delegate_input(
             }
         }
         Target::Claude => {
-            cmd.args(["-p", "--output-format", "json", "--permission-mode"]);
+            cmd.args(model_args)
+                .args(["-p", "--output-format", "json", "--permission-mode"]);
             if write {
                 cmd.arg("acceptEdits");
             } else {
@@ -755,7 +904,11 @@ fn delegate_input(
                     "--disallowedTools=mcp__*",
                     "--strict-mcp-config",
                     "--setting-sources=user",
-                    r#"--settings={"disableAllHooks":true}"#,
+                    if fast == Some("fast") {
+                        r#"--settings={"disableAllHooks":true,"fastMode":true}"#
+                    } else {
+                        r#"--settings={"disableAllHooks":true}"#
+                    },
                 ]);
             }
             if let Some(id) = resume {
@@ -763,7 +916,7 @@ fn delegate_input(
             }
         }
         Target::Agy => {
-            cmd.args([
+            cmd.args(model_args).args([
                 "--input-format",
                 "stream-json",
                 "--output-format",
@@ -966,20 +1119,32 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
         return Err("already running as a delegated agent; delegating again is not allowed".into());
     }
     let cwd = canonical_cwd(&req.cwd)?;
-    if !req.write
-        && let Some(target) = req.to.filter(|t| !t.enforces_read_only())
-    {
+    let saved = Store::load().snapshot().await;
+    let settings = crate::settings::from_stored(&saved.settings);
+    let parent = parent_session();
+    let _slot = parent
+        .as_deref()
+        .map(|id| {
+            reserve_agent(
+                &crate::store::default_data_dir(),
+                id,
+                agent_limit(&settings, Some(id)),
+            )
+        })
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let preference = preferred_model(&settings, parent.as_deref());
+    let (target, reason, measured_subscription) = match (req.to, preference) {
+        (Some(t), _) => (t, format!("{} was asked for", t.name()), false),
+        (None, Some(p)) => (p.target, "default delegation model".into(), false),
+        (None, None) => choose_target(caller(), &saved, &settings, &cwd).await?,
+    };
+    if !req.write && !target.enforces_read_only() {
         return Err(format!(
-            "{} cannot be limited to read-only from the command line; pass --write (write: true) to let it edit files, or pick codex or claude",
+            "{} requires write access. Select a read-only capable delegation model or explicitly allow edits.",
             target.name()
         ));
     }
-    let saved = Store::load().snapshot().await;
-    let settings = crate::settings::from_stored(&saved.settings);
-    let (target, reason, measured_subscription) = match req.to {
-        Some(t) => (t, format!("{} was asked for", t.name()), false),
-        None => choose_target(caller(), &saved, &settings, &cwd).await?,
-    };
     let bin =
         binary(target, &settings).ok_or_else(|| format!("`{}` is not installed", target.bin()))?;
     let resume = if req.fresh {
@@ -996,6 +1161,9 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .env_remove(crate::sessions::owned::registry::OWNED_ENV);
+    if target == Target::Claude && settings.privacy.local_sessions_only {
+        cmd.env("CLAUDE_CODE_DISABLE_ARTIFACT", "1");
+    }
     if measured_subscription {
         match target {
             Target::Claude => use_claude_subscription(&mut cmd),
@@ -1011,6 +1179,7 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
         resume.as_deref(),
         req.write,
         brief(&req.task, req.write, req.max_chars),
+        preference,
     );
     // Remember the session as soon as it has an id, not only after success: a caller
     // whose tool timed out and killed this run can then resume it instead of paying
@@ -1110,6 +1279,65 @@ pub fn format_result(r: &DelegateResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_capacity_is_session_scoped_and_released_when_a_run_ends() {
+        let dir = std::env::temp_dir().join(format!("seeagents-capacity-{}", uuid::Uuid::new_v4()));
+        let first = reserve_agent(&dir, "codex:one", None).unwrap();
+        let second = reserve_agent(&dir, "codex:one", Some(2)).unwrap();
+        assert!(reserve_agent(&dir, "codex:one", Some(2)).is_err());
+        drop(reserve_agent(&dir, "codex:two", Some(1)).unwrap());
+        drop(first);
+        assert!(reserve_agent(&dir, "codex:one", Some(1)).is_err());
+        drop(second);
+        drop(reserve_agent(&dir, "codex:one", Some(1)).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn session_default_overrides_global_for_delegation() {
+        let settings = crate::settings::apply_patch(
+            &Default::default(),
+            &serde_json::json!({
+                "delegateModel": "codex/test-model",
+                "delegateEffort": "high",
+                "delegateFast": "priority",
+                "sessionMeta": {"codex:one": {"delegateModel": "claude/sonnet", "delegateFast": "fast"},
+                                "codex:two": {"delegateModel": "auto"},
+                                "codex:three": {"delegateModel": "", "delegateEffort": "low"}}
+            }),
+        )
+        .unwrap();
+        let global = preferred_model(&settings, None);
+        let session = preferred_model(&settings, Some("codex:one"));
+        assert_eq!(preferred_model(&settings, Some("codex:two")), None);
+        assert_eq!(preferred_model(&settings, Some("codex:three")), global);
+        let args_for = |target, resume, pref| {
+            let mut cmd = tokio::process::Command::new("unused");
+            delegate_input(&mut cmd, target, resume, false, "prompt".into(), pref);
+            cmd.as_std()
+                .get_args()
+                .map(|a| a.to_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        for resume in [None, Some("test-session")] {
+            let args = args_for(Target::Codex, resume, global);
+            assert!(args.windows(2).any(|a| a == ["-m", "test-model"]));
+            assert!(args.contains(&r#"model_reasoning_effort="high""#.into()));
+            assert!(args.contains(&r#"service_tier="priority""#.into()));
+            let args = args_for(Target::Claude, resume, session);
+            assert!(args.windows(2).any(|a| a == ["--model", "sonnet"]));
+            assert!(!args.contains(&"--effort".into()));
+            assert_eq!(
+                args.iter().filter(|a| a.starts_with("--settings")).count(),
+                1
+            );
+            assert!(
+                args.contains(&r#"--settings={"disableAllHooks":true,"fastMode":true}"#.into())
+            );
+            assert!(!args_for(Target::Codex, resume, session).contains(&"-m".into()));
+        }
+    }
 
     #[tokio::test]
     async fn parses_codex_events() {
@@ -1211,8 +1439,14 @@ mod tests {
         for target in [Target::Agy, Target::Claude, Target::Codex] {
             for resume in [None, Some("test-session")] {
                 let mut cmd = tokio::process::Command::new("unused");
-                let input =
-                    delegate_input(&mut cmd, target, resume, false, "a private task".into());
+                let input = delegate_input(
+                    &mut cmd,
+                    target,
+                    resume,
+                    false,
+                    "a private task".into(),
+                    None,
+                );
                 let args: Vec<_> = cmd
                     .as_std()
                     .get_args()
@@ -1313,9 +1547,15 @@ mod tests {
                 &exit.to_string(),
             ]);
             assert!(
-                execute(cmd, Target::Agy, String::new(), Duration::from_secs(5), |_| {})
-                    .await
-                    .is_err()
+                execute(
+                    cmd,
+                    Target::Agy,
+                    String::new(),
+                    Duration::from_secs(5),
+                    |_| {}
+                )
+                .await
+                .is_err()
             );
         }
     }
@@ -1335,14 +1575,20 @@ mod tests {
         #[cfg(windows)]
         let cmd = {
             let mut cmd = tokio::process::Command::new("cmd.exe");
-            cmd.raw_arg(format!("/d /c start /b ping -n 60 127.0.0.1 & echo {result}"));
+            cmd.raw_arg(format!(
+                "/d /c start /b ping -n 60 127.0.0.1 & echo {result}"
+            ));
             cmd
         };
         let started = Instant::now();
         let mut ids = Vec::new();
-        let reply = execute(cmd, Target::Claude, String::new(), Duration::from_secs(40), |id| {
-            ids.push(id.to_owned())
-        })
+        let reply = execute(
+            cmd,
+            Target::Claude,
+            String::new(),
+            Duration::from_secs(40),
+            |id| ids.push(id.to_owned()),
+        )
         .await
         .unwrap();
         assert!(started.elapsed() < Duration::from_secs(30));
@@ -1358,9 +1604,12 @@ mod tests {
             .await
             .unwrap();
         let (heard, mut ids) = tokio::sync::mpsc::unbounded_channel();
-        let reading = tokio::spawn(read_reply(read, Target::Codex, MAX_EVENT_BYTES, move |id| {
-            heard.send(id.to_owned()).unwrap()
-        }));
+        let reading = tokio::spawn(read_reply(
+            read,
+            Target::Codex,
+            MAX_EVENT_BYTES,
+            move |id| heard.send(id.to_owned()).unwrap(),
+        ));
         assert_eq!(ids.recv().await.as_deref(), Some("t-1"));
         // The last event ends the read although the writer keeps the stream open.
         write
@@ -1396,9 +1645,18 @@ mod tests {
         assert_eq!(client_target("codex-mcp-client"), Some(Target::Codex));
         assert_eq!(client_target("Antigravity"), Some(Target::Agy));
         assert_eq!(client_target("cursor"), None);
-        assert!(is_delegating_command("seeagents.exe", &["seeagents", "--mcp"]));
-        assert!(is_delegating_command("seeagents", &["/x/seeagents", "delegate", "task"]));
-        assert!(!is_delegating_command("SeeAgents", &["SeeAgents", "--background"]));
+        assert!(is_delegating_command(
+            "seeagents.exe",
+            &["seeagents", "--mcp"]
+        ));
+        assert!(is_delegating_command(
+            "seeagents",
+            &["/x/seeagents", "delegate", "task"]
+        ));
+        assert!(!is_delegating_command(
+            "SeeAgents",
+            &["SeeAgents", "--background"]
+        ));
         assert!(!is_delegating_command("codex", &["codex", "delegate"]));
         // This test process is not running under a delegation.
         assert!(!delegated_by_ancestor());

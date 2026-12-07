@@ -202,6 +202,7 @@ struct Seen {
     state: Option<String>,
     /// Claude wrote model output of the main conversation.
     output: bool,
+    progress: bool,
 }
 
 fn parse_line(cli: Cli, line: &str) -> Seen {
@@ -213,8 +214,23 @@ fn parse_line(cli: Cli, line: &str) -> Seen {
         Cli::Claude => {
             // A subagent's frames never start or end the conversation's turn.
             // Follows Orca (stablyai/orca, MIT): src/main/claude/structured/turns/claude-turn-opening.ts
+            let progress = match v["type"].as_str() {
+                Some("assistant" | "tool_progress") => true,
+                Some("user") => v
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "tool_result")),
+                Some("stream_event") => matches!(
+                    v.pointer("/event/type").and_then(Value::as_str),
+                    Some("content_block_start" | "content_block_delta" | "content_block_stop")
+                ),
+                _ => false,
+            };
             if !live::claude_root(&v) {
-                return Seen::default();
+                return Seen {
+                    progress,
+                    ..Seen::default()
+                };
             }
             match v.get("type").and_then(Value::as_str) {
                 Some("result") => {
@@ -239,10 +255,14 @@ fn parse_line(cli: Cli, line: &str) -> Seen {
                     }
                 }
                 Some("assistant" | "stream_event") => Seen {
+                    progress,
                     output: true,
                     ..Seen::default()
                 },
-                _ => Seen::default(),
+                _ => Seen {
+                    progress,
+                    ..Seen::default()
+                },
             }
         }
         Cli::Agy => {
@@ -396,6 +416,8 @@ struct TurnState {
     own: bool,
     /// Claude's `init` offers `interrupt_cancel_queued_v1`.
     cancel_queued: bool,
+    /// Headless commands reported in this Claude process's init frame.
+    slash_names: Vec<String>,
     /// Our interrupt requests waiting for their receipt.
     interrupts: HashSet<String>,
     /// `cancel_async_message` request id → the message it withdraws.
@@ -421,6 +443,7 @@ impl TurnState {
             pending: VecDeque::from([first]),
             own: false,
             cancel_queued: false,
+            slash_names: Vec::new(),
             interrupts: HashSet::new(),
             withdrawals: HashMap::new(),
             modes: HashMap::new(),
@@ -678,6 +701,14 @@ fn end_process(run: &Owned) {
     run.shutdown.notify_one();
 }
 
+const LOCAL_ARTIFACT_DENY: &str = "--disallowedTools=Artifact";
+
+fn restrict_claude_session(cli: Cli, args: &mut Vec<String>) {
+    if cli == Cli::Claude && crate::settings::current().privacy.local_sessions_only {
+        args.push(LOCAL_ARTIFACT_DENY.to_owned());
+    }
+}
+
 /// Send `prompt` to session `id`, starting (or, with `fork`, branching into a new id;
 /// Claude only) the long-lived process when it is not running yet. `args`: the
 /// model, effort and fast flags (`model_args`); a different set restarts the process.
@@ -687,9 +718,10 @@ pub async fn send(
     cwd: Option<&Path>,
     id: &str,
     prompt: &str,
-    args: Vec<String>,
+    mut args: Vec<String>,
     fork: bool,
 ) -> Result<Sent, String> {
+    restrict_claude_session(cli, &mut args);
     let provider = cli.provider();
     let fork = fork && cli == Cli::Claude;
     let k = key(provider, id);
@@ -757,6 +789,11 @@ pub async fn send(
             }
             end_process(run);
             continue;
+        }
+        if args.iter().any(|arg| arg == LOCAL_ARTIFACT_DENY)
+            && !run.args.iter().any(|arg| arg == LOCAL_ARTIFACT_DENY)
+        {
+            return Err("Local session mode takes effect after the current turn finishes.".into());
         }
         if switch == Switch::Restart {
             return Err("the session must be idle to change permission mode".into());
@@ -1040,6 +1077,7 @@ pub async fn start_claude(
     mut args: Vec<String>,
     picks: &perm::Picks,
 ) -> Result<(), String> {
+    restrict_claude_session(Cli::Claude, &mut args);
     let provider = ProviderKind::Claude;
     let profile = resolve_profile(provider, None, Some(id)).await?;
     let mut owned = OWNED.lock().await;
@@ -1170,6 +1208,9 @@ async fn spawn(
     match cli {
         Cli::Claude => {
             // Claude says itself when a turn runs and when it is idle again.
+            if args.iter().any(|arg| arg == LOCAL_ARTIFACT_DENY) {
+                cmd.env("CLAUDE_CODE_DISABLE_ARTIFACT", "1");
+            }
             cmd.env(SESSION_STATE_EVENTS_ENV, "1");
             cmd.args([
                 "-p",
@@ -1575,6 +1616,8 @@ impl Reader {
                 ev = live::Ev::Interrupted;
             }
             live::apply(provider, &id, ev);
+        } else if seen.progress {
+            live::progress(provider, &id);
         }
         if let Some(state) = &seen.state {
             self.in_turn.with(|t| t.state(state));
@@ -1693,7 +1736,24 @@ impl Reader {
                     c.iter()
                         .any(|x| x.as_str() == Some(INTERRUPT_CANCEL_QUEUED))
                 });
-            self.in_turn.with(|t| t.cancel_queued = can);
+            self.in_turn.with(|t| {
+                t.cancel_queued = can;
+                if let Some(names) = v.get("slash_commands").and_then(Value::as_array) {
+                    t.slash_names = names
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|name| {
+                            !name.is_empty()
+                                && name.len() <= 128
+                                && !name.starts_with('_')
+                                && name
+                                    .chars()
+                                    .all(|c| c.is_alphanumeric() || "-_:.".contains(c))
+                        })
+                        .map(str::to_owned)
+                        .collect();
+                }
+            });
         }
         if let Some(mode) = reported_mode(v) {
             self.claude_mode_changed(id, mode).await;
@@ -2052,6 +2112,28 @@ async fn write_to(k: String, pid: u32, line: String) -> bool {
 }
 
 /// Whether a stream-json process holds this session now.
+pub async fn claude_commands(id: &str) -> Vec<crate::sessions::SlashCommand> {
+    OWNED
+        .lock()
+        .await
+        .get(&key(ProviderKind::Claude, id))
+        .map(|proc| {
+            proc.in_turn.with(|t| {
+                t.slash_names
+                    .iter()
+                    .map(|name| crate::sessions::SlashCommand {
+                        name: name.clone(),
+                        insert: format!("/{name} "),
+                        description: String::new(),
+                        kind: "command",
+                        scope: "session",
+                    })
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
+}
+
 pub async fn holds(provider: ProviderKind, id: &str) -> bool {
     OWNED.lock().await.contains_key(&key(provider, id))
 }
@@ -3056,9 +3138,7 @@ mod tests {
 
     #[test]
     fn claude_reports_its_own_permission_mode_changes() {
-        let status = |mode: &str| {
-            json!({"type":"system","subtype":"status","status":null,"permissionMode":mode})
-        };
+        let status = |mode: &str| json!({"type":"system","subtype":"status","status":null,"permissionMode":mode});
         assert_eq!(reported_mode(&status("default")).as_deref(), Some("manual"));
         assert_eq!(
             reported_mode(&status("acceptEdits")).as_deref(),
@@ -3085,8 +3165,14 @@ mod tests {
         };
         let p = ProviderKind::Claude;
         for (result, reason) in [
-            (r#"{"type":"result","is_error":true,"result":"boom"}"#, "interrupted"),
-            (r#"{"type":"result","is_error":false,"result":"ok"}"#, "completed"),
+            (
+                r#"{"type":"result","is_error":true,"result":"boom"}"#,
+                "interrupted",
+            ),
+            (
+                r#"{"type":"result","is_error":false,"result":"ok"}"#,
+                "completed",
+            ),
         ] {
             let id = new_uuid();
             let mut reader = claude_reader(&id);

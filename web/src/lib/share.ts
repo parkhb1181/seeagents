@@ -119,7 +119,7 @@ export function shareBoard(prev: BoardSnapshot | undefined, next: BoardSnapshot)
   // The groups have already been shared by identity, not by array index.
   for (const status of statuses) {
     const oldGroup = prev.groups[status];
-    if (oldGroup.length === groups[status].length && groups[status].every((s, i) => s === oldGroup[i])) groups[status] = oldGroup;
+    if (oldGroup?.length === groups[status].length && groups[status].every((s, i) => s === oldGroup[i])) groups[status] = oldGroup;
   }
   const stableGroups = statuses.every(status => groups[status] === prev.groups[status]) ? prev.groups : groups;
   const { groups: oldGroups, ...oldRest } = prev;

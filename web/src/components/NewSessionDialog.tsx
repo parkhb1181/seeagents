@@ -13,7 +13,8 @@ import { errText } from './libraryFormat';
 import { FolderField, ModelFields, ProviderField } from './SessionFields';
 import { useModelCatalog } from './useModelCatalog';
 import { startChoice } from './ModelCard';
-import { useSessionMeta } from '../state/app';
+import { newSessionDefaults } from '../lib/newSessionDefaults';
+import { useSessionMeta, useSettings } from '../state/app';
 import { sessionKey } from '../lib/status';
 
 /** "새로 만들기": start a new Claude Code / Codex session in a folder with a first message. */
@@ -21,7 +22,7 @@ export function NewSessionDialog({
   folders,
   onClose,
   onOpen,
-  initialProvider = 'claude',
+  initialProvider,
 }: {
   folders: string[];
   onClose: () => void;
@@ -33,15 +34,16 @@ export function NewSessionDialog({
   const { t } = useT();
   const models = useModelCatalog('mount');
   const { update: updateMeta } = useSessionMeta();
-  const [provider, setProvider] = useState<BoardProvider>(initialProvider);
+  const { settings } = useSettings();
+  const [initial] = useState(() => newSessionDefaults(settings, initialProvider));
+  const [provider, setProvider] = useState(initial.provider);
+  const [choice, setChoice] = useState(initial.choice);
   const [cwd, setCwd] = useState(folders[0] ?? '');
   // The board may still be loading when the dialog opens.
   useEffect(() => {
     if (!cwd && folders[0]) setCwd(folders[0]);
   }, [cwd, folders]);
   const [prompt, setPrompt] = useState('');
-  const [model, setModel] = useState('');
-  const [effort, setEffort] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [started, setStarted] = useState(false);
@@ -84,15 +86,14 @@ export function NewSessionDialog({
         target = result.path;
         if (result.setup.run.length || result.copied.length || result.skipped.length || result.setup.error) return;
       }
+      const chosen = startChoice(choice);
       const r = await api.newSession({
         provider, cwd: target || null, prompt,
-        ...(model ? { model } : {}),
-        ...(effort ? { effort } : {}),
+        ...chosen,
         permission: permission.picks,
         ...(account ? { account } : {}),
       });
       // The chips and the next messages keep what the session was started with.
-      const chosen = startChoice({ model, effort });
       if (r.session_id && chosen) updateMeta(sessionKey({ provider, id: r.session_id }), chosen);
       if (r.session_id && onOpen) {
         onOpen({ provider, id: r.session_id });
@@ -114,7 +115,7 @@ export function NewSessionDialog({
         </>
       ) : (
         <div className="form-stack">
-          <ProviderField options={['claude', 'codex', 'antigravity'] as const} value={provider} onChange={(p) => { if (busy || p === provider) return; setProvider(p); setAccount(null); setModel(''); setEffort(''); permission.reset(p); }} />
+          <ProviderField options={['claude', 'codex', 'antigravity'] as const} value={provider} onChange={(p) => { if (busy || p === provider) return; setProvider(p); setAccount(null); setChoice(newSessionDefaults(settings, p).choice); permission.reset(p); }} />
           {readyList === undefined && <p className="muted small">{t('common.loading')}</p>}
           {!phoneMode() && provider === 'claude' && readyList?.length === 0 && <p className="muted small">{t('profile.newSessionHint')}</p>}
           {!phoneMode() && <AccountField ready={readyAccounts} value={account} onChange={setAccount} />}
@@ -133,7 +134,8 @@ export function NewSessionDialog({
               }}
             />
           </label>
-          <ModelFields models={models} provider={provider} model={model} effort={effort} onChange={(n) => { if (n.model !== undefined) setModel(n.model); if (n.effort !== undefined) setEffort(n.effort); }} />
+          <ModelFields models={models} provider={provider} {...choice}
+            onChange={change => setChoice(prev => ({ ...prev, ...change }))} />
           <div className="field">
             <span>{t('perm.title')}</span>
             {permission.axes ? (

@@ -22,7 +22,7 @@ const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 export function TerminalPanel({
   connect,
   connKey,
-  resume,
+  resume, nativeCommand,
   actions,
   label,
   onState,
@@ -33,6 +33,7 @@ export function TerminalPanel({
   connKey: string;
   /** The session whose CLI "Resume here" types in. */
   resume?: PaneRef;
+  nativeCommand?: string;
   /** Extra header buttons (collapse, close). */
   actions?: ReactNode;
   /** Shown before the connection state. */
@@ -194,6 +195,11 @@ export function TerminalPanel({
         </span>
         <span id={hintId} className="small muted">{t('a11y.terminalFocus')}</span>
         <span className="grow" />
+        {nativeCommand && <Button type="button" small disabled={state !== 'open'} onClick={() => {
+          if (!/^\/[a-z0-9:_-]+(?: [^\x00-\x1f\x7f]*)?$/i.test(nativeCommand) || sock.current?.readyState !== WebSocket.OPEN) return;
+          sock.current.send(JSON.stringify({ t: 'in', d: nativeCommand }));
+          terminal.current?.focus();
+        }}>{nativeCommand}</Button>}
         {resume && (
           <Button type="button" small disabled={state !== 'open'} onClick={resumeHere}>
             {t('terminal.resume')}

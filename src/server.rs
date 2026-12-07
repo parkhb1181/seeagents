@@ -158,6 +158,7 @@ pub struct ServerHandle {
     shutdown: Option<watch::Sender<bool>>,
     serve_task: Option<JoinHandle<()>>,
     background: Vec<JoinHandle<()>>,
+    checkpoints: Arc<crate::chat_recovery::ReplyCheckpoints>,
 }
 
 impl std::fmt::Debug for ServerHandle {
@@ -269,6 +270,8 @@ impl ServerHandle {
         if let Err(error) = phone {
             tracing::warn!(%error, "phone shutdown failed");
         }
+        let checkpoints = self.checkpoints.clone();
+        let _ = tokio::task::spawn_blocking(move || checkpoints.flush()).await;
         let mut released = self.lease.released.subscribe();
         drop(self);
         // HTTP handlers, OAuth callbacks and crash recovery can outlive the listener.
@@ -306,6 +309,7 @@ struct AppState {
     notifier: Arc<Notifier>,
     updater: Arc<updater::UpdateManager>,
     guard: security::Guard,
+    checkpoints: Arc<crate::chat_recovery::ReplyCheckpoints>,
     /// Phone access over the LAN (off until the user asks for a QR; docs/MOBILE.md).
     remote: Arc<remote::Remote>,
     port: u16,
@@ -512,6 +516,9 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         notifier: Arc::new(Notifier::persistent(data_dir.join("alerts-sent.json"))),
         updater: Arc::new(updater::UpdateManager::new()),
         guard: security::Guard::for_addr(addr, api_token.as_str()),
+        checkpoints: Arc::new(crate::chat_recovery::ReplyCheckpoints::new(
+            crate::chat_recovery::Journal::new(&data_dir, api_token.as_str()),
+        )),
         remote: remote::Remote::new(&data_dir),
         port,
         data_dir: data_dir.clone(),
@@ -533,7 +540,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         owned::registry::mark_reconciled();
     }
     crate::profiles::init(&state.data_dir);
-    let background = if opts.background_tasks {
+    let mut background = if opts.background_tasks {
         spawn_background(&state, Arc::clone(&lease))
     } else {
         Vec::new()
@@ -576,6 +583,9 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         ))
         .layer(axum::Extension(Closing(closing_rx)));
     // Phone requests are checked against an allow-list, then served by this same router.
+    state
+        .remote
+        .set_local_only(state.store.settings().await.privacy.local_sessions_only);
     state.remote.attach(app.clone(), addr, static_dir);
 
     let serve_task = tokio::spawn(async move {
@@ -610,6 +620,24 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         warm_board_cache();
     }
 
+    // Independent of optional account refresh jobs and WebView subscriptions.
+    background.push(tokio::spawn(owned::live::monitor_turns()));
+    let checkpoints = state.checkpoints.clone();
+    let checkpoint_lease = lease.clone();
+    background.push(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if checkpoints.has_sessions() {
+                let checkpoints = checkpoints.clone();
+                let lease = checkpoint_lease.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _lease = lease;
+                    checkpoints.flush();
+                })
+                .await;
+            }
+        }
+    }));
     let port_file = data_dir.join(PORT_FILE);
     write_port_file(&port_file, addr);
     tracing::info!(
@@ -632,6 +660,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         shutdown: Some(closing_tx),
         serve_task: Some(serve_task),
         background,
+        checkpoints: state.checkpoints.clone(),
     })
 }
 
@@ -822,6 +851,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
     let api = Router::new()
         .route("/health", get(health))
         .route("/meta", get(get_meta))
+        .route("/diagnostics/responsiveness", get(get_responsiveness))
         .route("/settings", get(get_settings).patch(patch_settings))
         .route("/dashboard", get(get_dashboard))
         .route("/cook", get(get_cook_order))
@@ -866,11 +896,17 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
                 crate::attachments::MAX_BYTES / 3 * 4 + 64 * 1024,
             )),
         )
+        .route("/attachments/{name}/preview", get(get_attachment_preview))
         .route("/schedules", get(get_schedules).post(post_schedule))
         .route("/schedules/{id}", put(put_schedule).delete(delete_schedule))
         .route("/schedules/{id}/enabled", post(post_schedule_enabled))
         .route("/schedules/{id}/run", post(post_schedule_run))
         .route("/models", get(get_models))
+        .route(
+            "/sessions/{provider}/{id}/native-terminal",
+            post(post_native_terminal),
+        )
+        .route("/sessions/codex/{id}/goal", post(post_codex_goal))
         .route("/permission-modes", get(get_permission_modes))
         .route(
             "/sessions/{provider}/{id}/permission-mode",
@@ -882,8 +918,12 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
             get(get_subagent_events),
         )
         .route("/sessions/{provider}/{id}/events", get(get_session_events))
-        .route("/sessions/{provider}/{id}/open-folder", post(post_open_session_folder))
+        .route(
+            "/sessions/{provider}/{id}/open-folder",
+            post(post_open_session_folder),
+        )
         .route("/sessions/{provider}/{id}/live", get(get_session_live))
+        .route("/sessions/{provider}/{id}/live/ack", post(ack_live_reply))
         .route(
             "/sessions/{provider}/{id}/compact",
             post(post_session_compact),
@@ -925,11 +965,19 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/sessions/open", post(post_open_native_app))
         .route("/sessions/focus", post(post_focus_session))
         .route("/sessions/send", post(post_send_session_prompt))
+        .route("/chat-recovery/key", get(recovery_key))
+        .route(
+            "/chat-recovery/session/{provider}/{id}",
+            get(recovery_pending),
+        )
+        .route("/chat-recovery/receipt/{id}", delete(recovery_ack))
         .route("/sessions/stop", post(post_stop_session_run))
         .route("/sessions/trash", post(post_trash_session))
         .route("/sessions/shell", post(post_session_shell))
         .route("/sessions/new", post(post_start_new_session))
         .route("/sessions/handoff", post(post_session_handoff))
+        .route("/conversations", get(get_conversations))
+        .route("/conversations/switch", post(switch_conversation))
         .route("/profiles", get(get_profiles))
         .route("/profiles/{id}", post(post_profile))
         .route("/pick-folder", post(post_pick_folder))
@@ -1085,6 +1133,11 @@ fn board_settings_changed(old: &Settings, new: &Settings) -> bool {
 /// settings snapshot itself is replaced under the store lock (`patch_settings`).
 async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings) {
     crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
+    if old.privacy.local_sessions_only != new.privacy.local_sessions_only {
+        state
+            .remote
+            .set_local_only(state.store.settings().await.privacy.local_sessions_only);
+    }
     if old.privacy.redact_secrets != new.privacy.redact_secrets {
         board::clear_caches();
     }
@@ -1199,6 +1252,10 @@ fn platform_code() -> &'static str {
     } else {
         "linux"
     }
+}
+
+async fn get_responsiveness(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(crate::responsiveness::recent(&state.data_dir))
 }
 
 /// `GET /api/meta`: what the UI needs before it can render anything.
@@ -2268,12 +2325,19 @@ async fn get_commands(Query(q): Query<CommandsQuery>) -> impl IntoResponse {
         tokio::task::spawn_blocking(move || sessions::slash_commands(provider, q.cwd.as_deref()))
             .await
             .unwrap_or_default();
-    if provider == ProviderKind::Antigravity
-        && let Some(id) = q.session_id.filter(|id| sessions::is_session_id(id))
-    {
-        let advertised = sessions::owned::acp::commands(&id).await;
-        let names: std::collections::HashSet<_> = list.iter().map(|c| c.name.clone()).collect();
-        list.extend(advertised.into_iter().filter(|c| !names.contains(&c.name)));
+    if let Some(id) = q.session_id.filter(|id| sessions::is_session_id(id)) {
+        let advertised = match provider {
+            ProviderKind::Claude => sessions::owned::stream::claude_commands(&id).await,
+            ProviderKind::Antigravity => sessions::owned::acp::commands(&id).await,
+            ProviderKind::Codex => Vec::new(),
+        };
+        let names: std::collections::HashSet<_> =
+            advertised.iter().map(|c| c.name.as_str()).collect();
+        list.retain(|c| c.kind == "app" || !names.contains(c.name.as_str()));
+        list.extend(advertised);
+    }
+    if settings::current().privacy.local_sessions_only {
+        list.retain(|c| c.kind != "native" && !sessions::shared_session_command(&c.name));
     }
     Json(list)
 }
@@ -2391,6 +2455,32 @@ async fn post_open_file(Json(req): Json<OpenFileReq>) -> axum::response::Respons
 struct AttachmentReq {
     /// base64 (a `data:` URL prefix is fine).
     data: String,
+}
+
+async fn get_attachment_preview(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> axum::response::Response {
+    static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let dir = state.data_dir.join("attachments");
+    let permit = DECODERS
+        .acquire()
+        .await
+        .expect("preview semaphore stays open");
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::attachments::preview(&dir, &name)
+    })
+    .await
+    {
+        Ok(Some(data)) => (
+            [("cache-control", "no-store")],
+            Json(serde_json::json!({ "data": data })),
+        )
+            .into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 /// Save an image to hand to an agent; answers its path.
@@ -2563,6 +2653,8 @@ async fn post_schedule_run(Path(id): Path<String>) -> axum::response::Response {
 
 #[derive(Deserialize)]
 struct HistoryQuery {
+    #[serde(default)]
+    past: bool,
     q: Option<String>,
     provider: Option<String>,
     limit: Option<usize>,
@@ -2571,10 +2663,12 @@ struct HistoryQuery {
 /// Every past session on this computer (not only the board's window), newest first.
 async fn get_history(Query(q): Query<HistoryQuery>) -> impl IntoResponse {
     let query = q.q.unwrap_or_default();
-    let provider = q.provider.filter(|p| matches!(p.as_str(), "claude" | "codex" | "antigravity"));
+    let provider = q
+        .provider
+        .filter(|p| matches!(p.as_str(), "claude" | "codex" | "antigravity"));
     let limit = q.limit.unwrap_or(60);
     let page = tokio::task::spawn_blocking(move || {
-        crate::board::history::history(&query, provider.as_deref(), limit)
+        crate::board::history::history(&query, provider.as_deref(), limit, q.past)
     })
     .await
     .unwrap_or(crate::board::history::HistoryPage {
@@ -2656,16 +2750,144 @@ async fn post_open_native_app(Json(req): Json<sessions::OpenNativeAppReq>) -> im
     }
 }
 
-async fn post_send_session_prompt(
-    Json(req): Json<sessions::SendSessionPromptReq>,
+#[derive(Deserialize)]
+struct ComposerSend {
+    #[serde(flatten)]
+    prompt: sessions::SendSessionPromptReq,
+    receipt: Option<crate::chat_recovery::Receipt>,
+}
+
+fn recovery(state: &AppState) -> crate::chat_recovery::Journal {
+    crate::chat_recovery::Journal::new(&state.data_dir, state.guard.token())
+}
+
+async fn recovery_key(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let key = crate::chat_recovery::key(state.guard.token(), b"seeagents-browser-drafts-v1");
+    (
+        [("cache-control", "no-store")],
+        Json(serde_json::json!({"key":crate::phone_crypto::b64(&key)})),
+    )
+}
+
+async fn recovery_pending(
+    State(state): State<Arc<AppState>>,
+    Path((provider, id)): Path<(String, String)>,
 ) -> impl IntoResponse {
-    match sessions::send_prompt_to_session(req).await {
-        Ok(resp) => Json(resp).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+    let journal = recovery(&state);
+    match tokio::task::spawn_blocking(move || journal.pending(&format!("{provider}:{id}"))).await {
+        Ok(Ok(list)) => ([("cache-control", "no-store")], Json(list)).into_response(),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn recovery_ack(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<uuid::Uuid>,
+) -> impl IntoResponse {
+    let journal = recovery(&state);
+    match tokio::task::spawn_blocking(move || journal.acknowledge(id)).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+async fn send_tracked_prompt(
+    state: &AppState,
+    req: sessions::SendSessionPromptReq,
+) -> std::result::Result<sessions::SendSessionPromptResp, String> {
+    let provider = req.provider;
+    let session = req.session_id.clone();
+    if owned::owns(provider, &session) {
+        state.checkpoints.track(provider, &session);
+    }
+    let response = sessions::send_prompt_to_session(req).await?;
+    let target = response.session_id.as_deref().unwrap_or(&session);
+    if response.auto_sent && owned::owns(provider, target) {
+        state.checkpoints.track(provider, target);
+    }
+    Ok(response)
+}
+
+async fn post_send_session_prompt(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ComposerSend>,
+) -> axum::response::Response {
+    use crate::chat_recovery::Claim;
+    let json = |code, body| (code, Json(body)).into_response();
+    let error = |code, msg: &str| json(code, serde_json::json!({"error":msg}));
+    let prompt = req.prompt;
+    let Some(receipt) = req.receipt else {
+        return match send_tracked_prompt(&state, prompt).await {
+            Ok(resp) => Json(resp).into_response(),
+            Err(e) => error(StatusCode::BAD_REQUEST, &e),
+        };
+    };
+    if !sessions::is_session_id(&prompt.session_id) || prompt.prompt.trim().is_empty() {
+        return error(StatusCode::BAD_REQUEST, "invalid message");
+    }
+    let journal = recovery(&state);
+    let id = receipt.id;
+    let session = format!(
+        "{}:{}",
+        match prompt.provider {
+            ProviderKind::Claude => "claude",
+            ProviderKind::Codex => "codex",
+            ProviderKind::Antigravity => "antigravity",
+        },
+        prompt.session_id
+    );
+    let claimed = tokio::task::spawn_blocking(move || {
+        let result = journal.claim(&receipt, &session, &prompt);
+        (result, journal, session, prompt)
+    })
+    .await;
+    let Ok((claim, journal, session, prompt)) = claimed else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "recovery storage unavailable",
+        );
+    };
+    match claim {
+        Ok(Claim::Unconfirmed) => return error(StatusCode::CONFLICT, "delivery not confirmed"),
+        Ok(Claim::Previous(code, body)) => {
+            return json(
+                StatusCode::from_u16(code).unwrap_or(StatusCode::CONFLICT),
+                body,
+            );
+        }
+        Err(_) => return error(StatusCode::CONFLICT, "could not reserve message receipt"),
+        Ok(Claim::New) => {}
+    }
+    // A disconnected WebView must not cancel recording the provider's receipt.
+    let task = tokio::spawn(async move {
+        let (code, body, target) = match send_tracked_prompt(&state, prompt).await {
+            Ok(r) => {
+                let target = r
+                    .session_id
+                    .as_ref()
+                    .map(|id| format!("{}:{id}", session.split_once(':').unwrap().0))
+                    .unwrap_or(session);
+                (StatusCode::OK, serde_json::json!(r), target)
+            }
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({"error":e}),
+                session,
+            ),
+        };
+        let saved = tokio::task::spawn_blocking(move || {
+            journal
+                .finish(id, &target, code.as_u16(), &body)
+                .map(|_| body)
+        })
+        .await
+        .ok()?
+        .ok()?;
+        Some((code, saved))
+    });
+    match task.await {
+        Ok(Some((code, body))) => json(code, body),
+        _ => error(StatusCode::SERVICE_UNAVAILABLE, "delivery not confirmed"),
     }
 }
 
@@ -2688,7 +2910,10 @@ struct TrashSessionReq {
 }
 
 /// Move a session's transcript to the OS Trash (restorable there).
-async fn post_trash_session(Json(req): Json<TrashSessionReq>) -> impl IntoResponse {
+async fn post_trash_session(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TrashSessionReq>,
+) -> impl IntoResponse {
     let (provider, id) = (req.provider.clone(), req.id.clone());
     let kind = parse_provider(&provider);
     let repo = match kind {
@@ -2710,6 +2935,9 @@ async fn post_trash_session(Json(req): Json<TrashSessionReq>) -> impl IntoRespon
             if let (Some(p), Some(repo)) = (kind, repo) {
                 crate::checkpoint::forget(&repo, p, &id).await;
             }
+            let checkpoints = state.checkpoints.clone();
+            let key = format!("{provider}:{id}");
+            let _ = tokio::task::spawn_blocking(move || checkpoints.forget(&key)).await;
             forget_board_session(&provider, &id);
             Json(serde_json::json!({ "ok": true, "moved": moved.len() })).into_response()
         }
@@ -2776,6 +3004,28 @@ async fn post_rewind(
     }
 }
 
+async fn post_native_terminal(
+    Path((provider, id)): Path<(String, String)>,
+) -> axum::response::Response {
+    let Some(provider) = parse_provider(&provider) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match sessions::native_terminal(provider, &id).await {
+        Ok(reply) => Json(reply).into_response(),
+        Err(e) => error_json(StatusCode::CONFLICT, "cli_unavailable", e),
+    }
+}
+
+async fn post_codex_goal(
+    Path(id): Path<String>,
+    Json(command): Json<sessions::GoalCommand>,
+) -> axum::response::Response {
+    match sessions::codex_goal(&id, command).await {
+        Ok(result) => Json(result).into_response(),
+        Err(e) => error_json(StatusCode::CONFLICT, "goal_failed", e),
+    }
+}
+
 /// Summarise (compact) a session SeeAgents runs, now.
 async fn post_session_compact(
     Path((provider, id)): Path<(String, String)>,
@@ -2834,7 +3084,17 @@ async fn post_start_new_session(
         )
             .into_response();
     }
-    match sessions::start_new_session(req).await {
+    // Keep admission and tracking together if the caller disconnects mid-launch.
+    match tokio::spawn(async move {
+        let resp = sessions::start_new_session(req).await?;
+        if let Some(id) = &resp.session_id {
+            state.checkpoints.track(resp.provider, id);
+        }
+        Ok::<_, String>(resp)
+    })
+    .await
+    .unwrap_or_else(|_| Err("Session launch interrupted".into()))
+    {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -2850,6 +3110,30 @@ fn bad_request(e: String) -> axum::response::Response {
         Json(serde_json::json!({ "error": e })),
     )
         .into_response()
+}
+
+async fn get_conversations(State(state): State<Arc<AppState>>) -> axum::response::Response {
+    let dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || crate::conversations::list(&dir)).await {
+        Ok(Ok(list)) => Json(list).into_response(),
+        Ok(Err(e)) => bad_request(e),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn switch_conversation(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<crate::conversations::SwitchReq>,
+) -> axum::response::Response {
+    // A WebView reload must not cancel an in-flight transition between prepare and commit.
+    match tokio::spawn(crate::conversations::switch(state.data_dir.clone(), req)).await {
+        Ok(Ok(link)) => {
+            invalidate_board_cache();
+            Json(link).into_response()
+        }
+        Ok(Err(e)) => bad_request(e),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 /// `POST /api/sessions/handoff`: continue a session stopped at a limit on another
@@ -3065,6 +3349,7 @@ impl BoardAccess {
             .iter()
             .chain(&groups.needs)
             .chain(&groups.failed)
+            .chain(&groups.unknown)
             .chain(&groups.stopped)
             .chain(&groups.done)
         {
@@ -3188,7 +3473,9 @@ fn board_without_sessions(body: &[u8], removed: &[(String, String)]) -> Option<B
                     && session["id"].as_str() == Some(id.as_str())
             });
             if gone {
-                subagents += session["subagents"].as_array().map_or(0, |a| a.len() as u64);
+                subagents += session["subagents"]
+                    .as_array()
+                    .map_or(0, |a| a.len() as u64);
             }
             !gone
         });
@@ -3274,16 +3561,14 @@ where
             // Invalidated meanwhile: still at least as new as the cached board, so
             // publish it, but without trashed sessions and marked for another rebuild.
             let up_to_date = cache.generation == generation;
-            if !up_to_date
-                && let Some(body) = board_without_sessions(&board.body, &cache.forgotten)
+            if !up_to_date && let Some(body) = board_without_sessions(&board.body, &cache.forgotten)
             {
                 board.body = body;
             }
             cache.last[index] = Some((Instant::now(), board.clone()));
             cache.stale[index] = !up_to_date;
-            let pending = (0..2).any(|i| {
-                cache.stale[i] && (cache.last[i].is_some() || cache.building[i])
-            });
+            let pending =
+                (0..2).any(|i| cache.stale[i] && (cache.last[i].is_some() || cache.building[i]));
             if up_to_date && !pending {
                 cache.forgotten.clear();
             }
@@ -3424,7 +3709,7 @@ async fn get_board(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         Json(serde_json::json!({ "error": e })),
                     )
-                        .into_response()
+                        .into_response();
                 }
             }
         }
@@ -3629,11 +3914,19 @@ async fn post_open_session_folder(
     }
     let cwd = crate::remote::board_cwd(&provider.to_ascii_lowercase(), &id).await;
     let Some(path) = cwd.as_deref().and_then(crate::terminal::checked_dir) else {
-        return error_json(StatusCode::NOT_FOUND, "not_found", "session folder not found");
+        return error_json(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "session folder not found",
+        );
     };
     match tokio::task::spawn_blocking(move || open::that_detached(path)).await {
         Ok(Ok(())) => Json(serde_json::json!({"ok": true})).into_response(),
-        _ => error_json(StatusCode::INTERNAL_SERVER_ERROR, "open_failed", "could not open folder"),
+        _ => error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "open_failed",
+            "could not open folder",
+        ),
     }
 }
 
@@ -3758,37 +4051,122 @@ async fn get_session_diff(
 #[derive(Clone)]
 struct Closing(tokio::sync::watch::Receiver<bool>);
 
+#[derive(serde::Deserialize)]
+struct LiveQuery {
+    #[serde(default)]
+    snapshot: bool,
+}
+
+pub(crate) fn public_live_snapshot(mut snap: owned::live::Snapshot) -> owned::live::Snapshot {
+    if board::redact::is_enabled() {
+        redact_live_text(&mut snap);
+    }
+    snap
+}
+
+#[derive(Deserialize)]
+struct ReplyAck {
+    generation: uuid::Uuid,
+    version: u64,
+}
+
+async fn ack_live_reply(
+    State(state): State<Arc<AppState>>,
+    Path((provider, id)): Path<(String, String)>,
+    Json(ack): Json<ReplyAck>,
+) -> axum::response::Response {
+    if parse_provider(&provider).is_none() || !sessions::is_session_id(&id) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let journal = recovery(&state);
+    match tokio::task::spawn_blocking(move || {
+        journal.acknowledge_reply(&format!("{provider}:{id}"), ack.generation, ack.version)
+    })
+    .await
+    {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+async fn recoverable_snapshot(
+    journal: &crate::chat_recovery::Journal,
+    session: &str,
+    snap: owned::live::Snapshot,
+) -> owned::live::Snapshot {
+    let snap = public_live_snapshot(snap);
+    if snap.version != 0 && snap.text.is_empty() {
+        return snap;
+    }
+    let journal = journal.clone();
+    let session = session.to_owned();
+    let observed = chrono::Utc::now().timestamp_micros();
+    let fallback = snap.clone();
+    match tokio::task::spawn_blocking(move || {
+        if snap.version == 0 {
+            if let Some(saved) = journal.restore_reply(&session)? {
+                return Ok(public_live_snapshot(saved));
+            }
+        } else {
+            journal.save_reply(&session, &snap, observed)?;
+        }
+        Ok::<_, String>(snap)
+    })
+    .await
+    {
+        Ok(Ok(snap)) => snap,
+        _ => {
+            tracing::warn!("Live reply journal unavailable");
+            fallback
+        }
+    }
+}
+
 /// `GET /api/sessions/{provider}/{id}/live`: Server-Sent Events, one `live::Snapshot`
-/// JSON per change of an owned session (the current one first), at most ~20 a second.
+/// JSON per change of an owned session (the current one first), at most five a second.
 /// Not a session of ours: the snapshot just stays empty, so the pane can keep waiting.
 async fn get_session_live(
+    State(state): State<Arc<AppState>>,
     axum::Extension(Closing(closing)): axum::Extension<Closing>,
     Path((provider, id)): Path<(String, String)>,
+    Query(query): Query<LiveQuery>,
 ) -> axum::response::Response {
     use crate::sessions::owned::live;
     use axum::response::sse::{Event, KeepAlive, Sse};
+    let session = format!("{provider}:{id}");
+    let journal = recovery(&state);
     let Some(provider) = parse_provider(&provider) else {
         return error_json(StatusCode::NOT_FOUND, "not_found", "No such provider.");
     };
     if !sessions::is_session_id(&id) {
         return error_json(StatusCode::BAD_REQUEST, "bad_id", "Invalid session id.");
     }
+    if owned::owns(provider, &id) {
+        state.checkpoints.track(provider, &id);
+    }
     let rx = live::subscribe(provider, &id);
+    if query.snapshot {
+        let current = rx.borrow().clone();
+        let snap = recoverable_snapshot(&journal, &session, current).await;
+        return (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(snap),
+        )
+            .into_response();
+    }
     let stream = futures_util::stream::unfold(
-        (rx, closing, true),
-        |(mut rx, mut closing, first)| async move {
+        (rx, closing, true, journal, session),
+        |(mut rx, mut closing, first, journal, session)| async move {
             if !first {
                 tokio::select! {
                     changed = rx.changed() => changed.ok()?,
                     _ = closing.wait_for(|c| *c) => return None,
                 }
                 // Coalesce a burst of deltas into one frame.
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            let mut snap = rx.borrow_and_update().clone();
-            if board::redact::is_enabled() {
-                redact_live_text(&mut snap);
-            }
+            let current = rx.borrow_and_update().clone();
+            let snap = recoverable_snapshot(&journal, &session, current).await;
             // Always send the current full state, even if Last-Event-ID matches:
             // the previous connection may have ended inside its final frame.
             let event = Event::default()
@@ -3797,7 +4175,7 @@ async fn get_session_live(
                 .unwrap_or_default();
             Some((
                 Ok::<_, std::convert::Infallible>(event),
-                (rx, closing, false),
+                (rx, closing, false, journal, session),
             ))
         },
     );
@@ -3813,7 +4191,9 @@ pub(crate) fn redact_live_text(snap: &mut owned::live::Snapshot) {
     if let Some(user) = &mut snap.user {
         user.text = board::redact::redact_always(&user.text);
     }
-    if snap.running && !snap.done {
+    if !snap.message_complete
+        && ((snap.running && !snap.done) || snap.end_reason == Some("interrupted"))
+    {
         let end = snap
             .text
             .char_indices()
@@ -4269,6 +4649,13 @@ mod tests {
                 done["version"]
             )
         );
+        let single = authed(&server)
+            .get(format!("{path}?snapshot=true"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(single.headers()["cache-control"], "no-store");
+        assert_eq!(json_of(single).await, done);
         // An open feed does not hold up shutdown.
         let drain_feed = async { while resp.chunk().await.unwrap().is_some() {} };
         // Measure the feed independently of unrelated fake processes in this test binary.
@@ -4590,6 +4977,7 @@ mod tests {
             .iter_mut()
             .chain(&mut groups.needs)
             .chain(&mut groups.failed)
+            .chain(&mut groups.unknown)
             .chain(&mut groups.stopped)
             .chain(&mut groups.done)
             .find(|s| s.id == "fixture")
@@ -4614,8 +5002,16 @@ mod tests {
     #[tokio::test]
     async fn open_session_folder_is_local_only_and_requires_a_recorded_directory() {
         let missing = || Path(("claude".to_owned(), "missing-archive-fixture".to_owned()));
-        assert_eq!(post_open_session_folder(missing(), Some(Extension(security::InProcess))).await.status(), StatusCode::FORBIDDEN);
-        assert_eq!(post_open_session_folder(missing(), None).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            post_open_session_folder(missing(), Some(Extension(security::InProcess)))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post_open_session_folder(missing(), None).await.status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[test]

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { EMPTY_LAYOUT, besideIndex, columnsOf, MAX_PANES, layoutReducer, normalizeLayout, paneKey, phoneLayout, startsWithoutLayout, type LayoutAction } from './layout';
+import { EMPTY_LAYOUT, besideIndex, columnsOf, MAX_SAVED_PANES, PANES_PER_DISPLAY, reduceLayout, scaleSizes, normalizeLayout, paneKey, phoneLayout, startsWithoutLayout, type LayoutAction } from './layout';
 import type { LayoutState, PaneRef } from '../types';
 
+const layoutReducer = reduceLayout.bind(null, PANES_PER_DISPLAY);
 const ref = (id: string, provider: PaneRef['provider'] = 'claude'): PaneRef => ({ provider, id });
 const ids = (s: LayoutState) => s.panes.map((p) => p.id);
 const run = (state: LayoutState, ...actions: LayoutAction[]) => actions.reduce(layoutReducer, state);
@@ -70,10 +71,10 @@ describe('split (drop on "Split right" / Ctrl+\\)', () => {
     expect(s.focus).toBe(1);
   });
 
-  it('never exceeds the maximum of four panes', () => {
+  it('honors a four-pane limit when requested by the caller', () => {
     const full = withPanes(['a', 'b', 'c', 'd'], 2);
     const s = run(full, { type: 'split', index: 3, ref: ref('x') });
-    expect(MAX_PANES).toBe(4);
+    expect(PANES_PER_DISPLAY).toBe(4);
     expect(s).toBe(full);
   });
 
@@ -172,7 +173,7 @@ describe('view, sidebar and restore', () => {
     expect(run(s, { type: 'sidebar', open: true }).sidebarOpen).toBe(true);
   });
 
-  it('restores a saved layout, dropping duplicates, junk and overflow', () => {
+  it('restores a saved layout, dropping duplicates and junk', () => {
     const saved = {
       view: 'single',
       focus: 9,
@@ -180,10 +181,33 @@ describe('view, sidebar and restore', () => {
       panes: [ref('a'), ref('a'), { provider: 'nope', id: 'z' }, { provider: 'codex', id: '' }, null, ref('b'), ref('c'), ref('d'), ref('e')],
     } as unknown as LayoutState;
     const s = run(EMPTY_LAYOUT, { type: 'restore', layout: saved });
-    expect(ids(s)).toEqual(['a', 'b', 'c', 'd']);
-    expect(s.focus).toBe(3);
+    expect(ids(s)).toEqual(['a', 'b', 'c', 'd', 'e']);
+    expect(s.focus).toBe(4);
     expect(s.view).toBe('single');
     expect(s.sidebarOpen).toBe(false);
+  });
+
+  it('preserves larger layouts on unplug and restores room to split on reconnect', () => {
+    const source = withPanes(Array.from({ length: 8 }, (_, i) => String(i)), 7);
+    const restored = run(EMPTY_LAYOUT, { type: 'restore', layout: source });
+    const add: LayoutAction = { type: 'split', index: 7, ref: ref('new') };
+    expect(restored).toEqual(source);
+    expect(reduceLayout(4, restored, add)).toBe(restored);
+    expect(reduceLayout(8, restored, add)).toBe(restored);
+    const moved = reduceLayout(4, restored, { type: 'split', index: 7, ref: ref('0') });
+    expect(moved.panes).toHaveLength(8);
+    expect(ids(moved).at(-1)).toBe('0');
+    expect(reduceLayout(12, moved, add).panes).toHaveLength(9);
+  });
+
+  it('caps saved layouts at sixteen and allows resizing a full row', () => {
+    const source = withPanes(Array.from({ length: 17 }, (_, i) => String(i)), 16);
+    const restored = normalizeLayout(source);
+    expect(restored.panes).toHaveLength(MAX_SAVED_PANES);
+    expect(restored.focus).toBe(15);
+    const sizes = scaleSizes([900, 350, ...Array(14).fill(625)]);
+    expect(sizes[0]).toBeGreaterThan(sizes[1]);
+    expect(sizes.reduce((a, b) => a + b)).toBe(10000);
   });
 
   it('falls back to an empty split layout for missing input', () => {
@@ -213,7 +237,7 @@ describe('invariants', () => {
         { type: 'focus', index },
       ];
       s = layoutReducer(s, actions[next(actions.length)]);
-      expect(s.panes.length).toBeLessThanOrEqual(MAX_PANES);
+      expect(s.panes.length).toBeLessThanOrEqual(PANES_PER_DISPLAY);
       expect(unique(s)).toBe(true);
       expect(s.focus).toBeGreaterThanOrEqual(0);
       expect(s.focus).toBeLessThanOrEqual(Math.max(0, s.panes.length - 1));

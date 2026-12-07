@@ -158,10 +158,7 @@ async fn filters_off(dir: &Path) -> Result<Vec<String>, String> {
     const FRESH: Duration = Duration::from_secs(2);
     type Cache = HashMap<PathBuf, (std::time::Instant, Vec<String>)>;
     static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
-    if let Some((at, off)) = CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(dir)
+    if let Some((at, off)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(dir)
         && at.elapsed() < FRESH
     {
         return Ok(off.clone());

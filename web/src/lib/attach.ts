@@ -62,3 +62,15 @@ export async function imageForUpload(file: Blob, maxBytes: number): Promise<stri
 export function imageLines(paths: string[]): string {
   return paths.map((p) => `[Attached image: ${p}]`).join('\n');
 }
+
+/** Extract only the attachment lines issued by SeeAgents, including Windows paths. */
+export function messageAttachments(text: string) {
+  const names: string[] = [];
+  const body: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^\[Attached image: [^\r\n]*[\\/]attachments[\\/]([a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}\.(?:jpg|png|gif|webp))\]$/.exec(line.trim());
+    if (match) names.push(match[1]);
+    else body.push(line);
+  }
+  return { text: names.length ? body.join('\n').trimEnd() : text, names };
+}

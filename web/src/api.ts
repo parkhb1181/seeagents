@@ -1,3 +1,7 @@
+import { requestDeadline } from './lib/requestDeadline';
+import type { ConversationLink } from './lib/conversations';
+import type { PaneRef } from './types';
+import type { Pending } from './lib/live';
 import type { CheckpointListing, CheckpointPreview, RewindInput, RewindResult } from './lib/checkpoints';
 import type { PermCatalog, PermPicks, PermState } from './lib/perm';
 import type {
@@ -49,7 +53,7 @@ import type {
 } from './types';
 import type { Lang } from './lib/format';
 import { phoneMode, phoneRequest } from './lib/phone';
-import { currentToken } from './lib/auth';
+import { fetchLocalApi } from './lib/auth';
 import { forgetNewestPages, observeNewestPage, isLiveSnapshot, sseFrames, type LiveSnapshot } from './lib/live';
 import { Lru } from './lib/share';
 import { earlierCursor } from './lib/blocks';
@@ -72,8 +76,9 @@ export class ApiError extends Error {
 }
 
 function responseError(status: number, body: unknown): ApiError {
-  const err = body as { error?: unknown; field?: unknown } | null | undefined;
-  return new ApiError(status, typeof err?.error === 'string' ? err.error : `HTTP ${status}`,
+  const err = body as { error?: unknown; field?: unknown; message?: unknown } | null | undefined;
+  const detail = (err?.error === 'cli_unavailable' || err?.error === 'goal_failed') && typeof err.message === 'string' && err.message;
+  return new ApiError(status, detail || (typeof err?.error === 'string' ? err.error : `HTTP ${status}`),
     typeof err?.field === 'string' ? err.field : undefined, body);
 }
 
@@ -133,14 +138,12 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
   // Every state-changing request carries this header; the backend rejects cross-site posts without it.
   if (method !== 'GET') headers['X-SeeAgents'] = '1';
   // This user's API token: other accounts on the computer can reach loopback too.
-  const token = currentToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
   // Ask whether the remembered answer is still current; the server answers 304 if so.
   const last = remember ? remembered.get(path) : undefined;
   if (last?.etag) headers['If-None-Match'] = last.etag;
   let res: Response;
   try {
-    res = await fetch(path, {
+    res = await fetchLocalApi(path, {
       method,
       headers,
       signal: init.signal,
@@ -172,41 +175,42 @@ const enc = encodeURIComponent;
  * aborts or the stream ends. Read with fetch, not EventSource, so it can carry the
  * token header. Resolves when the stream closes; rejects on HTTP or network errors.
  */
-async function followLive(provider: BoardProvider, id: string, onSnap: (s: LiveSnapshot, eventId?: string) => void, signal: AbortSignal, lastEventId?: string): Promise<void> {
+async function followLive(provider: BoardProvider, id: string, onSnap: (s: LiveSnapshot, eventId?: string) => void, signal: AbortSignal, lastEventId?: string, snapshotOnly = false): Promise<void> {
   if (MOCK) {
     const { mockLive } = await import('./mock/server');
-    return mockLive(provider, id, onSnap, signal);
+    return mockLive(provider, id, onSnap, signal, snapshotOnly);
+  }
+  if (snapshotOnly) {
+    const snap = await api.liveSnapshot(provider, id, signal);
+    if (!signal.aborted) onSnap(snap, `${snap.generation}:${snap.version}`);
+    return;
   }
   const headers: Record<string, string> = { Accept: 'text/event-stream' };
-  const token = currentToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
   if (lastEventId) headers['Last-Event-ID'] = lastEventId;
-  const idle = new AbortController();
-  const connection = AbortSignal.any([signal, idle.signal]);
   // Includes opening the response. Server comments arrive at least every 15s.
-  const expire = () => idle.abort();
-  let deadline = setTimeout(expire, 40_000);
+  const deadline = requestDeadline(signal, 40_000);
   try {
-    const res = await fetch(`/api/sessions/${enc(provider)}/${enc(id)}/live`, { headers, signal: connection, cache: 'no-store' });
+    const res = await fetchLocalApi(`/api/sessions/${enc(provider)}/${enc(id)}/live`, { headers, signal: deadline.signal, cache: 'no-store' });
     if (!res.ok || !res.body) throw new ApiError(res.status, `HTTP ${res.status}`);
-    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
     let buf = '';
     for (;;) {
       const { value, done } = await reader.read();
       if (done) return;
-      clearTimeout(deadline);
-      deadline = setTimeout(expire, 40_000);
-      const frames = sseFrames(buf + value);
+      deadline.renew();
+      const frames = sseFrames(buf + decoder.decode(value, { stream: true }));
       buf = frames.rest;
       for (const [i, data] of frames.data.entries()) {
         let snap: unknown;
         try { snap = JSON.parse(data); } catch { continue; }
-        if (isLiveSnapshot(snap)) onSnap(snap, frames.ids[i]);
+        if (isLiveSnapshot(snap)) {
+          onSnap(snap, frames.ids[i]);
+        }
       }
     }
   } finally {
-    clearTimeout(deadline);
-    idle.abort();
+    deadline.close();
   }
 }
 const post = <T>(path: string, body?: unknown) => request<T>(path, { method: 'POST', body });
@@ -216,6 +220,7 @@ let eventsRouteMissing = false;
 let phoneBoardMissing = false;
 
 export const api = {
+  getResponsiveness: () => request<unknown[]>('/api/diagnostics/responsiveness', { signal: AbortSignal.timeout(2000) }),
   // ── workspace ──
   openSessionFolder: (provider: string, id: string) =>
     post<{ ok: boolean }>(`/api/sessions/${enc(provider)}/${enc(id)}/open-folder`),
@@ -242,11 +247,15 @@ export const api = {
     return { ...result, approvals };
   },
   /** Past sessions of any age, newest first, matching every word of `q`. */
-  getHistory: (q: string, limit = 60) => request<HistoryPage>(`/api/history?q=${enc(q)}&limit=${limit}`),
+  getHistory: (q: string, limit = 60, past = false) => request<HistoryPage>(`/api/history?q=${enc(q)}&limit=${limit}${past ? '&past=true' : ''}`),
   // ── library: search, artifacts, skills and plugins, schedules ──
   search: (q: string, limit = 40) => request<SearchPage>(`/api/search?q=${enc(q)}&limit=${limit}`),
   getArtifacts: (days = 14) => request<Artifact[]>(`/api/artifacts?days=${days}`),
   getExtensions: () => request<Extension[]>('/api/extensions'),
+  nativeTerminal: (provider: string, id: string) =>
+    post<{ ticket: string; term: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/native-terminal`),
+  codexGoal: (id: string, command: { action: 'get' | 'pause' | 'resume' | 'clear' } | { action: 'set'; objective: string }) =>
+    post<{ goal?: { objective?: string; status?: string } | null }>(`/api/sessions/codex/${enc(id)}/goal`, command),
   terminalTicket: (provider: string, id: string) =>
     post<{ ticket: string; term?: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/terminal`),
   /** A terminal tab of its own in `cwd` (the same `id` attaches to the same shell again). */
@@ -268,8 +277,9 @@ export const api = {
     post<{ url: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/pr`, { title, body }),
   getReview: (provider: string, id: string, area: ReviewArea = 'all') =>
     request<ReviewResp>(`/api/sessions/${enc(provider)}/${enc(id)}/diff${area === 'all' ? '' : `?area=${area}`}`),
-  getUsage: (days: number) => request<UsageRow[]>(`/api/usage?days=${days}`),
+  getUsage: (days: number, signal?: AbortSignal) => request<UsageRow[]>(`/api/usage?days=${days}`, { signal }),
   getPorts: (signal = AbortSignal.timeout(30_000)) => request<Listening[]>('/api/ports', { signal }),
+  attachmentPreview: (name: string, signal?: AbortSignal) => request<{ data: string }>(`/api/attachments/${enc(name)}/preview`, { signal }),
   attachImage: (data: string) => post<{ path: string }>('/api/attachments', { data }),
   getNotices: (since: number, signal?: AbortSignal) => request<NoticesPage>(`/api/notices?since=${since}`, { signal }),
   openUrl: (url: string) => post<{ ok: boolean }>('/api/open-url', { url }),
@@ -339,7 +349,8 @@ export const api = {
     const parts: string[] = [];
     let start = 0;
     for (;;) {
-      const part = await request<{ text: string; next: number | null }>(`${base}&start=${start}`, { signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) });
+      const deadline = requestDeadline(signal, 30_000);
+      const part = await request<{ text: string; next: number | null }>(`${base}&start=${start}`, { signal: deadline.signal }).finally(deadline.close);
       if (typeof part.text !== 'string') throw new Error('Invalid message body');
       parts.push(part.text);
       if (part.next === null) return parts.join('');
@@ -360,7 +371,12 @@ export const api = {
     request<SlashCommand[]>(`/api/commands?provider=${enc(provider)}&cwd=${enc(cwd ?? '')}${sessionId ? `&session_id=${enc(sessionId)}` : ''}`),
   runShell: (cwd: string | null | undefined, command: string) =>
     post<ShellResp>('/api/sessions/shell', { cwd, command }),
+  recoveryRows: (provider: BoardProvider, id: string, signal?: AbortSignal) =>
+    request<Pending[]>(`/api/chat-recovery/session/${enc(provider)}/${enc(id)}`, { signal }),
+  acknowledgeReceipt: (id: string) => phoneMode() ? Promise.resolve() :
+    request<void>(`/api/chat-recovery/receipt/${enc(id)}`, { method: 'DELETE' }),
   sendPrompt: (payload: {
+    receipt?: { id: string; text: string; at: number; cursor?: Pending['cursor'] };
     provider: BoardProvider;
     session_id: string;
     cwd?: string | null;
@@ -373,12 +389,24 @@ export const api = {
     /** Claude: continue as a new branch of the conversation. */
     fork?: boolean;
   }) =>
-    post<SendSessionPromptResp>('/api/sessions/send', {
-      ...payload,
-      resume_id: payload.session_id,
-      auto_send: true,
+    request<SendSessionPromptResp>('/api/sessions/send', {
+      method: 'POST',
+      signal: AbortSignal.timeout(90_000),
+      body: { ...payload, resume_id: payload.session_id, auto_send: true },
     }),
   followLive,
+  acknowledgeReply: (provider: BoardProvider, id: string, generation: string, version: number) =>
+    post<void>(`/api/sessions/${enc(provider)}/${enc(id)}/live/ack`, { generation, version }),
+  async liveSnapshot(provider: BoardProvider, id: string, signal: AbortSignal) {
+    const deadline = requestDeadline(signal, 5000);
+    try {
+      const snap = await request<unknown>(`/api/sessions/${enc(provider)}/${enc(id)}/live?snapshot=true`, { signal: deadline.signal });
+      if (!isLiveSnapshot(snap)) throw new Error('Invalid live snapshot');
+      return snap;
+    } finally {
+      deadline.close();
+    }
+  },
   /** Move a session's transcript to the OS Trash (restorable there). */
   trashSession: (provider: BoardProvider, id: string) =>
     post<{ ok: boolean; moved: number }>('/api/sessions/trash', { provider, id }),
@@ -401,6 +429,8 @@ export const api = {
       payload,
     ),
   /** Continue a session stopped at a limit on another account (next ready one when `account` is absent). */
+  conversationLinks: (signal?: AbortSignal) => request<ConversationLink[]>('/api/conversations', { signal, remember: true }),
+  switchConversation: (source: PaneRef, target: BoardProvider) => post<ConversationLink>('/api/conversations/switch', { source, target }),
   handoffSession: (payload: { provider: BoardProvider; session_id: string; account?: string }) =>
     post<HandoffResp>('/api/sessions/handoff', payload),
   getProfiles: () => request<AccountProfile[]>('/api/profiles'),

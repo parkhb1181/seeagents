@@ -1,13 +1,13 @@
 //! Every past Claude Code / Codex / Antigravity session on this computer, not only the ones the
-//! board shows (`sessions.boardHours`). Read lightly: only the first records of a
+//! board shows from the last 30 days. Read lightly: only the first records of a
 //! transcript (id, folder, first request), memoized on (size, mtime), so the full
 //! history can be listed and searched without parsing whole transcripts. Claude
 //! title metadata is scanned once and then incrementally as the file grows.
 
 use super::redact::{redact, summary};
 use super::{
-    LogKind, Parsed, Roots, apply_record, provider_title, renamed_title, folder_name, jsonl_files_until,
-    transcript_title,
+    LogKind, Parsed, Roots, apply_record, folder_name, jsonl_files_until, provider_title,
+    renamed_title, transcript_title,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -143,7 +143,11 @@ pub(crate) fn light(roots: &Roots, kind: LogKind, path: &Path) -> Option<Light> 
 
 fn cached_light(kind: LogKind, path: &Path) -> Option<Light> {
     let meta = std::fs::metadata(path).ok()?;
-    let signature = (meta.len(), meta.modified().ok(), super::tokens::file_identity(&meta));
+    let signature = (
+        meta.len(),
+        meta.modified().ok(),
+        super::tokens::file_identity(&meta),
+    );
     if let Some((len, modified, identity, cached)) =
         light_cache().lock().ok().and_then(|g| g.get(path).cloned())
         && (len, modified, identity) == signature
@@ -155,7 +159,10 @@ fn cached_light(kind: LogKind, path: &Path) -> Option<Light> {
         if guard.len() > 20_000 {
             guard.clear();
         }
-        guard.insert(path.to_path_buf(), (signature.0, signature.1, signature.2, read.clone()));
+        guard.insert(
+            path.to_path_buf(),
+            (signature.0, signature.1, signature.2, read.clone()),
+        );
     }
     read
 }
@@ -226,6 +233,16 @@ pub fn history_from(
     provider: Option<&str>,
     limit: usize,
 ) -> HistoryPage {
+    history_in_window(roots, query, provider, limit, None)
+}
+
+fn history_in_window(
+    roots: &Roots,
+    query: &str,
+    provider: Option<&str>,
+    limit: usize,
+    older_than: Option<chrono::DateTime<chrono::Utc>>,
+) -> HistoryPage {
     let words: Vec<String> = query
         .split_whitespace()
         .map(str::to_lowercase)
@@ -236,6 +253,15 @@ pub fn history_from(
     let mut total = 0usize;
     let mut ids = HashSet::new();
     let mut consider = |mut item: HistoryItem| {
+        if older_than.is_some_and(|cutoff| {
+            roots
+                .keep
+                .contains(&format!("{}:{}", item.provider, item.id))
+                || chrono::DateTime::parse_from_rfc3339(&item.updated_at)
+                    .is_ok_and(|at| at >= cutoff)
+        }) {
+            return;
+        }
         item.cwd = redact(&item.cwd);
         item.folder = item.folder.map(|f| redact(&f));
         if !matches(&item, &words) {
@@ -268,7 +294,8 @@ pub fn history_from(
         consider(HistoryItem {
             provider: name,
             folder: folder_name(&light.cwd),
-            title: renamed_title(roots, name, &light.id).unwrap_or_else(|| summary(&light.title, 120)),
+            title: renamed_title(roots, name, &light.id)
+                .unwrap_or_else(|| summary(&light.title, 120)),
             cwd: light.cwd,
             id: light.id,
             updated_at: chrono::DateTime::<chrono::Utc>::from(modified).to_rfc3339(),
@@ -283,9 +310,16 @@ pub fn history_from(
 }
 
 /// `GET /api/history`
-pub fn history(query: &str, provider: Option<&str>, limit: usize) -> HistoryPage {
+pub fn history(query: &str, provider: Option<&str>, limit: usize, past: bool) -> HistoryPage {
     let settings = crate::settings::current();
-    history_from(&Roots::from_settings(&settings), query, provider, limit)
+    let roots = Roots::from_settings(&settings);
+    if past {
+        let cutoff = chrono::Utc::now()
+            - chrono::Duration::days(i64::from(super::status::RECENT_SESSION_DAYS));
+        history_in_window(&roots, query, provider, limit, Some(cutoff))
+    } else {
+        history_from(&roots, query, provider, limit)
+    }
 }
 
 #[cfg(test)]
@@ -317,6 +351,44 @@ mod tests {
         let result = history_from(&roots, "real prompt", None, 20);
         assert_eq!(result.total, 1);
         assert_eq!(result.items[0].id, "large-meta");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn past_view_filters_before_limiting_and_a_new_write_returns_the_session_to_recent() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("seeagents-month-{}", uuid::Uuid::new_v4()));
+        let roots = Roots {
+            claude_projects: Some(dir.clone()),
+            desktop_titles: false,
+            ..Roots::default()
+        };
+        let now = SystemTime::now();
+        let cutoff = now - Duration::from_secs(30 * 86400);
+        for (id, age) in [("boundary", 30), ("past", 31), ("recent", 29)] {
+            let path = dir.join("project").join(format!("{id}.jsonl"));
+            write(
+                &path,
+                &[serde_json::json!({"type":"user","cwd":"/demo","message":{"content":"hello"}})],
+            );
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age * 86400))
+                .unwrap();
+        }
+        let list = || history_in_window(&roots, "", None, 1, Some(cutoff.into()));
+        let page = list();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].id, "past");
+        File::options()
+            .write(true)
+            .open(dir.join("project/past.jsonl"))
+            .unwrap()
+            .set_modified(now)
+            .unwrap();
+        assert_eq!(list().total, 0);
         fs::remove_dir_all(dir).unwrap();
     }
 

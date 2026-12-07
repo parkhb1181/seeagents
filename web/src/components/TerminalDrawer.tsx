@@ -29,18 +29,21 @@ function savedHeight(): number {
  * The session folder's terminal, folded out under the conversation (which stays
  * visible). Folding it away keeps the shell running; the × ends it.
  */
-export function TerminalDrawer({ pane, onCollapse }: { pane: PaneRef; onCollapse: () => void }) {
+export function TerminalDrawer({ pane, native, onCollapse }: { pane: PaneRef; native?: string; onCollapse: () => void }) {
   const { t } = useT();
   const [height, setHeight] = useState(savedHeight);
   const termId = useRef<string | null>(null);
   const box = useRef<HTMLDivElement>(null);
+  const nativeMode = Boolean(native);
+  const [connectError, setConnectError] = useState('');
   const connect = useCallback(
     () =>
-      api.terminalTicket(pane.provider, pane.id).then((r) => {
+      (nativeMode ? api.nativeTerminal(pane.provider, pane.id) : api.terminalTicket(pane.provider, pane.id)).then((r) => {
+        setConnectError('');
         if (r.term) termId.current = r.term;
         return r;
-      }),
-    [pane.provider, pane.id],
+      }).catch(error => { setConnectError(error instanceof Error ? error.message : String(error)); throw error; }),
+    [pane.provider, pane.id, nativeMode],
   );
   useEffect(() => {
     try {
@@ -84,6 +87,7 @@ export function TerminalDrawer({ pane, onCollapse }: { pane: PaneRef; onCollapse
     setEnding(true);
     setEndError(null);
     try {
+      if (nativeMode && !termId.current) { onCollapse(); return; }
       await api.closeTerminal(termId.current ?? sessionTermId(pane.provider, pane.id));
       onCollapse();
     } catch (error) {
@@ -137,6 +141,7 @@ export function TerminalDrawer({ pane, onCollapse }: { pane: PaneRef; onCollapse
         onPointerDown={onGrip}
         onKeyDown={onGripKey}
       />
+      {connectError && <InlineError>{connectError}</InlineError>}
       {endError && <InlineError as="div">
         {endError} <Button type="button" small onClick={end}>{t('common.retry')}</Button>
       </InlineError>}
@@ -144,7 +149,7 @@ export function TerminalDrawer({ pane, onCollapse }: { pane: PaneRef; onCollapse
         <TerminalPanel
           connect={connect}
           connKey={`${pane.provider}:${pane.id}`}
-          resume={pane}
+          nativeCommand={native} resume={native ? undefined : pane}
           actions={
             <>
               <IconButton label={t('terminal.collapse')} onClick={onCollapse}>

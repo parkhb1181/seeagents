@@ -1,7 +1,7 @@
 import { SegmentedControl } from './common';
 import { useEffect, useRef, useState } from 'react';
 import { Menu } from './Menu';
-import { Check } from 'lucide-react';
+import { Check, Shield, ShieldAlert } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
 import type { BoardProvider } from '../types';
@@ -104,7 +104,7 @@ export function PermissionPicker({
               onChange={id => onPick(axis.id, id)}
               options={axis.options.map(o => ({
                 value: o.id, label: optionLabel(t, provider, o),
-                title: optionTitle(t, provider, o), className: `perm-opt perm-${o.level}`,
+                title: optionTitle(t, provider, o), className: provider === 'codex' && o.level === 'danger' ? 'perm-opt perm-neutral' : `perm-opt perm-${o.level}`,
               }))} />
             {current === null && (
               <span className="perm-config muted" title={t('perm.fromConfigHint')}>
@@ -215,15 +215,21 @@ export function PermissionMenu({ provider, axes, picks, onPick, disabled, ready 
     const option = axis.options.find(o => o.id === currentOption(axis, picks));
     return option ? optionLabel(t, provider, option) : t('perm.fromConfig');
   }).join(' · ');
-  const danger = axes.some(axis => axis.options.some(o => o.id === currentOption(axis, picks) && o.level === 'danger'));
+  const elevated = axes.some(axis => axis.options.some(o => o.id === currentOption(axis, picks) && o.level === 'danger'));
+  const danger = provider !== 'codex' && elevated;
+  const Icon = elevated ? ShieldAlert : Shield;
+  const label = ready ? `${t('perm.title')}: ${summary}` : t('perm.title');
   return (
     <div className="perm-compact">
-      <button type="button" className={`foot-pick${danger ? ' perm-danger-text' : ''}`} title={t('perm.title')} aria-label={`${t('perm.title')}: ${summary}`}
-        disabled={disabled} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(v => !v)}>{ready ? summary : t('perm.title')}</button>
+      <button type="button" className={`foot-pick${danger ? ' perm-danger-text' : ''}`} title={label} aria-label={label}
+        disabled={disabled} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(v => !v)}>
+        <Icon className="perm-summary-icon" size={15} aria-hidden="true" />
+        <span className="perm-summary">{ready ? summary : t('perm.title')}</span>
+      </button>
       {open && !disabled && <Menu label={t('perm.title')} up align="right" onClose={() => setOpen(false)}
         items={axes.flatMap((axis, i) => axis.options.map((o, j) => {
           const current = currentOption(axis, picks) === o.id;
-          return { key: `${axis.id}:${o.id}`, separator: i > 0 && j === 0, heading: axes.length > 1 && j === 0 ? axisLabel(t, provider, axis) : undefined, current, danger: o.level === 'danger',
+          return { key: `${axis.id}:${o.id}`, separator: i > 0 && j === 0, heading: axes.length > 1 && j === 0 ? axisLabel(t, provider, axis) : undefined, current, danger: provider !== 'codex' && o.level === 'danger',
             label: <><span className="perm-menu-text">
               <span>{optionLabel(t, provider, o)}</span>
               {o.level === 'danger' && <small>{optionTitle(t, provider, o)}</small>}

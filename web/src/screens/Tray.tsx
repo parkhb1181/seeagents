@@ -5,7 +5,7 @@ import { api } from '../api';
 import { Mark, QuotaBar, Skeleton, StatusDot, Wordmark } from '../components/ui';
 import { useT } from '../i18n';
 import { fmtDate, modelName, fmtPercent, fmtRelative, overallQuota, pickWindows, rankedAccounts } from '../lib/format';
-import { allSessions, byUrgency, countStatuses, expressionFor, folderOf, sessionKey } from '../lib/status';
+import { allSessions, byUrgency, countStatuses, folderOf, sessionKey } from '../lib/status';
 import { useData, useSettings } from '../state/app';
 
 /** The tray lives in its own small window; links target the named main window. */
@@ -58,7 +58,7 @@ export function Tray() {
   return (
     <div className="tray">
       <header className="tray-head">
-        <Mark size={24} expression={expressionFor(sessions)} />
+        <Mark size={24} />
         <Wordmark />
         {overall !== null && <span className="muted small">{t('tray.overall', { pct: overall })}</span>}
         <span className="grow" />

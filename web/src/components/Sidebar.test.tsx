@@ -42,7 +42,7 @@ describe('sidebar archive section', () => {
 });
 
 describe('sidebar footer agent control', () => {
-  it.each([true, false])('renders the agent badge alongside accounts, usage and settings (open=%s)', open => {
+  it.each([true, false])('renders one account entry after the agent badge (open=%s)', open => {
     const sessions = allSessions(buildBoard());
     const count = runningAgents(sessions).count;
     const html = renderToStaticMarkup(<Sidebar open={open} narrow={false} onToggle={vi.fn()} sessions={sessions} loading={false}
@@ -50,13 +50,19 @@ describe('sidebar footer agent control', () => {
       searchRef={{ current: null }} onOpen={vi.fn()} onOpenNew={vi.fn()} onOpenWindow={vi.fn()}
       onDragStart={vi.fn()} libraryView={null} onNewSession={vi.fn()} onPalette={vi.fn()} onAgent={vi.fn()} onLibrary={vi.fn()} />);
     expect(html.match(/class="icon-btn agents-button"/g)).toHaveLength(1);
-    const foot = html.slice(html.indexOf(open ? 'class="foot-row"' : 'class="rail-foot"'));
+    expect(html.match(/class="wordmark"/g) ?? []).toHaveLength(open ? 1 : 0);
+    expect(html.match(/class="mark"/g) ?? []).toHaveLength(open ? 0 : 1);
+    const foot = html.slice(html.indexOf(open ? 'class="sidebar-foot"' : 'class="rail-foot"'));
     expect(foot).toContain('class="icon-btn agents-button"');
     expect(foot).toContain(`class="agents-count">${count}</b>`);
-    expect(foot).toContain('href="#/accounts"');
-    expect(foot).toContain(`aria-label="${translate('en', 'usage.title')}"`);
+    expect(foot.match(/href="#\/accounts"/g)).toHaveLength(1);
+    expect(foot.indexOf('agents-button')).toBeLessThan(foot.indexOf('href="#/accounts"'));
+    expect(foot).not.toContain(`aria-label="${translate('en', 'usage.title')}"`);
     expect(foot).toContain('href="#/settings"');
+    if (!open) expect(html).toMatch(/class="side-rail"[^>]*><a[^>]*class="rail-mark"[\s\S]*?<\/a><button[^>]*aria-expanded="false"/);
     if (open) {
+      const actions = foot.indexOf('class="foot-row"');
+      expect(foot.slice(actions)).toMatch(/class="foot-row"><div class="agents-nav/);
       const nav = html.match(/<ul class="sidebar-nav">[\s\S]*?<\/ul>/)?.[0];
       expect(nav).toBeDefined();
       expect(nav).not.toContain('agents-button');

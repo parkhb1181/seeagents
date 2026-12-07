@@ -1,7 +1,7 @@
 //! Status classification ported from agent-board (`sessions.py`, `data.py`),
-//! extended with a fifth state: `needs` (waiting for the user).
+//! extended with input waits and unconfirmed activity.
 //!
-//! States: `running` | `needs` | `failed` | `stopped` | `done`.
+//! States: `running` | `needs` | `failed` | `stopped` | `unknown` | `done`.
 
 use super::redact::{redact, summary};
 use super::transcript::{json_events, text_content};
@@ -16,14 +16,11 @@ pub const ACTIVE_SECONDS: f64 = 180.0;
 pub const STALE_SECONDS: f64 = 30.0 * 60.0;
 /// Registry/stdout logs: written within this window means running.
 pub const RECENT_SECONDS: f64 = 90.0;
-/// Done cards are hidden after this long.
-pub const DONE_VISIBLE_SECONDS: f64 = 30.0 * 60.0;
-/// Sessions older than this are not discovered at all.
-pub const EXPIRE_SECONDS: f64 = 24.0 * 60.0 * 60.0;
+/// After 30 days without activity, ordinary sessions move to Past sessions.
+pub const RECENT_SESSION_DAYS: u32 = 30;
+pub const EXPIRE_SECONDS: f64 = RECENT_SESSION_DAYS as f64 * 86400.0;
 /// Quiet time before a direct signal (registry status, approval event, a question) counts as "needs input".
 pub const NEEDS_QUIET_REGISTRY_SECONDS: f64 = 3.0;
-/// Quiet time before a permission-gated call with no direct signal counts as "needs input".
-pub const NEEDS_QUIET_HEURISTIC_SECONDS: f64 = 20.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -32,15 +29,17 @@ pub enum Status {
     Needs,
     Failed,
     Stopped,
+    Unknown,
     Done,
 }
 
 impl Status {
-    pub const ALL: [Status; 5] = [
+    pub const ALL: [Status; 6] = [
         Status::Running,
         Status::Needs,
         Status::Failed,
         Status::Stopped,
+        Status::Unknown,
         Status::Done,
     ];
 
@@ -50,6 +49,7 @@ impl Status {
             Status::Needs => "needs",
             Status::Failed => "failed",
             Status::Stopped => "stopped",
+            Status::Unknown => "unknown",
             Status::Done => "done",
         }
     }
@@ -265,6 +265,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
     let mut ended_with_error = false;
     let mut limit: Option<Option<chrono::DateTime<chrono::Utc>>> = None;
     let mut aborted = false;
+    let mut turn_id: Option<&str> = None;
     let mut outstanding: Vec<Outstanding> = Vec::new();
     // Codex `approval_policy: never` means a pending call can not be waiting for approval.
     let mut approvals_off = false;
@@ -279,6 +280,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
     for (offset, record) in items {
         if gap.is_some_and(|start| *offset >= start) {
             gap = None;
+            turn_id = None;
             outstanding.clear();
             approvals.clear();
         }
@@ -292,6 +294,12 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
             }
             ("event_msg", Some(payload)) => match str_of(payload, "type") {
                 "task_complete" | "turn_complete" => {
+                    if turn_id
+                        .zip(payload.get("turn_id").and_then(Value::as_str))
+                        .is_some_and(|(current, ended)| current != ended)
+                    {
+                        continue;
+                    }
                     aborted = false;
                     final_response = true;
                     ended_with_error = false;
@@ -309,6 +317,7 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
                     ended_with_error = false;
                 }
                 "task_started" | "turn_started" => {
+                    turn_id = payload.get("turn_id").and_then(Value::as_str);
                     aborted = false;
                     final_response = false;
                     ended_with_error = false;
@@ -327,6 +336,12 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
                 }
                 "agent_reasoning" => final_response = false,
                 "turn_aborted" => {
+                    if turn_id
+                        .zip(payload.get("turn_id").and_then(Value::as_str))
+                        .is_some_and(|(current, ended)| current != ended)
+                    {
+                        continue;
+                    }
                     aborted = true;
                     ended_with_error = false;
                     final_response = false;
@@ -462,7 +477,10 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
                     ended_with_error = false;
                     // Esc in Claude Code ends the turn with this marker and nothing else.
                     let interrupted = |text: &str| text.starts_with("[Request interrupted by user");
-                    if message.get("content").and_then(Value::as_str).is_some_and(interrupted)
+                    if message
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(interrupted)
                         || blocks.iter().any(|block| {
                             str_of(block, "type") == "text" && interrupted(str_of(block, "text"))
                         })
@@ -620,8 +638,6 @@ pub enum NeedsSource {
     Registry,
     /// Codex recorded an approval request.
     ApprovalEvent,
-    /// No direct signal: a permission-gated call has been quiet for a while.
-    Heuristic,
     /// Antigravity's last step is an `ask_question` call nobody has answered yet.
     QuestionEvent,
     /// A session SeeAgents runs waits on an approval or question listed in SeeAgents.
@@ -654,65 +670,30 @@ impl<'a> Probe<'a> {
 
 /// Is the agent waiting for the user (a permission prompt or a question)?
 ///
-/// 1. Claude Code's pid registry, when it has a live entry for the session:
-///    `busy` is never "needs"; `waiting` always is; anything else (`idle`) is "needs"
-///    when a tool call is outstanding and the log has been quiet for 3 seconds.
-/// 2. Codex: an unanswered approval-request event, quiet for 3 seconds.
-/// 3. No direct signal: the outstanding call must be a permission-gated kind (or a
-///    question), the owning process must be known alive, and the log quiet for 20
-///    seconds (3 for a question). Known false positive of this last rule: a slow
-///    shell command looks the same from the log alone.
+/// A waiting registry entry, unanswered approval or explicit question identifies
+/// user input. An outstanding ordinary tool can stay quiet for its entire run.
 pub fn needs_input(probe: &Probe) -> Option<NeedsSource> {
     let tail = probe.tail;
-    if tail.final_response
-        || tail.aborted
-        || tail.ended_with_error
-        || probe.writer == Writer::Absent
-    {
+    if probe.writer == Writer::Absent {
         return None;
     }
-    let quiet = probe.age_seconds;
-    match probe.reported {
-        Some(Reported::Busy) => return None,
-        Some(Reported::Waiting) => return Some(NeedsSource::Registry),
-        Some(Reported::Idle | Reported::Other) => {
-            return (tail.pending_tool_call && quiet >= NEEDS_QUIET_REGISTRY_SECONDS)
-                .then_some(NeedsSource::Registry);
-        }
-        None => {}
+    if probe.reported == Some(Reported::Waiting) {
+        return Some(NeedsSource::Registry);
     }
-    if tail.approval_requested && quiet >= NEEDS_QUIET_REGISTRY_SECONDS {
+    if tail.final_response || tail.aborted || tail.ended_with_error {
+        return None;
+    }
+    if tail.approval_requested {
         return Some(NeedsSource::ApprovalEvent);
     }
-    if probe.writer != Writer::Alive || !tail.pending_tool_call {
-        return None;
+    if tail.pending_question {
+        return Some(NeedsSource::QuestionEvent);
     }
-    if tail.pending_question && quiet >= NEEDS_QUIET_REGISTRY_SECONDS {
-        return Some(NeedsSource::Heuristic);
-    }
-    (tail.pending_gated && quiet >= NEEDS_QUIET_HEURISTIC_SECONDS).then_some(NeedsSource::Heuristic)
+    None
 }
 
-/// Classify a native session (Claude Code JSONL / Codex rollout).
-///
-/// In order:
-/// - waiting for the user (see [`needs_input`]): needs
-/// - the registry says busy: running
-/// - the registry says idle and the turn has a final answer: done
-/// - the turn ended in an error and the registry says idle, the error is a usage
-///   limit, or no process owns the session: failed
-/// - written within 180s: running
-/// - live writer and the turn is not finished: running
-/// - final response: done
-/// - the runtime reported an error as the last record: failed
-/// - unreliable process snapshot: running (never stopped)
-/// - quiet for longer than `stale_seconds` with no writer: stopped
-/// - otherwise: running
-///
-/// Deviation from agent-board: there a writer meant "has the file open", so a writer
-/// always won. Here a writer means "the owning process is alive", which stays true
-/// while an interactive session idles after its answer, so a finished turn is `done`
-/// even when the process is still alive.
+/// Runtime reports and completed turns precede filesystem activity. A recent
+/// unfinished transcript is evidence of activity even between process scans.
 pub fn classify(probe: &Probe) -> Status {
     let (age_seconds, writer, tail) = (probe.age_seconds, probe.writer, probe.tail);
     if tail.aborted {
@@ -723,49 +704,37 @@ pub fn classify(probe: &Probe) -> Status {
     }
     match probe.reported {
         Some(Reported::Busy) => return Status::Running,
-        Some(Reported::Idle) if tail.final_response => return Status::Done,
+        Some(Reported::Idle) if !tail.ended_with_error => return Status::Done,
         Some(Reported::Idle) if tail.ended_with_error => return Status::Failed,
         _ => {}
     }
     // Nothing will retry a turn stopped by a usage limit or whose process is gone.
-    if tail.ended_with_error && (tail.limit.is_some() || writer == Writer::Absent) {
-        return Status::Failed;
+    if tail.ended_with_error {
+        return if tail.limit.is_none() && writer != Writer::Absent && age_seconds <= ACTIVE_SECONDS
+        {
+            Status::Unknown
+        } else {
+            Status::Failed
+        };
     }
-    if age_seconds <= ACTIVE_SECONDS {
+    if tail.final_response {
+        return Status::Done;
+    }
+    if age_seconds <= ACTIVE_SECONDS.min(probe.stale_seconds) {
         return Status::Running;
     }
     if writer == Writer::Alive && !tail.final_response && !tail.ended_with_error {
         return Status::Running;
     }
-    if tail.final_response {
-        return Status::Done;
-    }
-    if tail.ended_with_error {
-        return Status::Failed;
-    }
-    if writer == Writer::Unknown {
-        return Status::Running;
-    }
-    if age_seconds > probe.stale_seconds {
+    if writer == Writer::Absent && age_seconds > probe.stale_seconds {
         return Status::Stopped;
     }
-    Status::Running
+    Status::Unknown
 }
 
-/// A stricter predicate for the running-agent counter. Board cards deliberately
-/// remain "running" during a recent-write grace period and when writer detection
-/// is unreliable; neither is evidence that a completed or stale turn is active.
-pub fn actively_running(status: Status, probe: &Probe) -> bool {
+/// Use the same verdict for cards and their running-agent counter.
+pub fn actively_running(status: Status, _probe: &Probe) -> bool {
     status == Status::Running
-        && !probe.tail.final_response
-        && !probe.tail.ended_with_error
-        && !probe.tail.aborted
-        && !probe.tail.approval_requested
-        && !matches!(probe.reported, Some(Reported::Idle | Reported::Waiting))
-        // Without a live writer, only recent activity is evidence of work,
-        // not the longer stopped-status grace period.
-        && (probe.writer == Writer::Alive
-            || probe.age_seconds <= probe.stale_seconds.min(ACTIVE_SECONDS))
 }
 
 /// [`classify`] with no registry data and the default stale threshold.
@@ -973,8 +942,8 @@ mod tests {
             let tail = tail_state(&items(rows));
             assert!(!tail.final_response);
             for (age, expected) in [
-                (STALE_SECONDS - 1.0, Status::Running),
-                (STALE_SECONDS, Status::Running),
+                (STALE_SECONDS - 1.0, Status::Unknown),
+                (STALE_SECONDS, Status::Unknown),
                 (STALE_SECONDS + 1.0, Status::Stopped),
             ] {
                 assert_eq!(classify_native(age, Writer::Absent, &tail), expected);
@@ -982,7 +951,7 @@ mod tests {
                 // An unreliable snapshot must never produce `stopped`.
                 assert_eq!(
                     classify_native(age, Writer::Unknown, &tail),
-                    Status::Running
+                    Status::Unknown
                 );
             }
         }
@@ -1049,10 +1018,10 @@ mod tests {
             final_response: true,
             ..Default::default()
         };
-        assert_eq!(classify_native(0.0, Writer::Absent, &done), Status::Running);
+        assert_eq!(classify_native(0.0, Writer::Absent, &done), Status::Done);
         assert_eq!(
             classify_native(ACTIVE_SECONDS, Writer::Absent, &done),
-            Status::Running
+            Status::Done
         );
         assert_eq!(
             classify_native(ACTIVE_SECONDS + 1.0, Writer::Absent, &done),
@@ -1084,16 +1053,20 @@ mod tests {
             ended_with_error: true,
             ..Default::default()
         };
-        for tail in [&done, &approval, &error] {
+        for (tail, status) in [
+            (&done, Status::Done),
+            (&approval, Status::Needs),
+            (&error, Status::Unknown),
+        ] {
             let probe = Probe::new(1.0, Writer::Unknown, tail);
-            assert_eq!(classify(&probe), Status::Running);
+            assert_eq!(classify(&probe), status);
             assert!(!actively_running(classify(&probe), &probe));
         }
         let old = Probe::new(STALE_SECONDS + 1.0, Writer::Unknown, &open);
-        assert_eq!(classify(&old), Status::Running);
+        assert_eq!(classify(&old), Status::Unknown);
         assert!(!actively_running(classify(&old), &old));
         let quiet = Probe::new(ACTIVE_SECONDS + 1.0, Writer::Absent, &open);
-        assert_eq!(classify(&quiet), Status::Running);
+        assert_eq!(classify(&quiet), Status::Unknown);
         assert!(!actively_running(classify(&quiet), &quiet));
         let long_running = Probe {
             writer: Writer::Alive,
@@ -1196,119 +1169,33 @@ mod tests {
     // Path 1: Claude Code's pid registry status.
     #[test]
     fn needs_input_from_registry_status() {
-        let tail = claude_pending("Bash", json!({"command":"deploy --prod"}));
-        // idle (or any non-busy value) + pending call + 3 quiet seconds.
-        assert_eq!(
-            classify(&probe(2.0, Writer::Alive, &tail, Some("idle"))),
-            Status::Running
-        );
-        assert_eq!(
-            classify(&probe(3.0, Writer::Alive, &tail, Some("idle"))),
-            Status::Needs
-        );
-        assert_eq!(
-            needs_input(&probe(3.0, Writer::Alive, &tail, Some("idle"))),
-            Some(NeedsSource::Registry)
-        );
-        assert_eq!(
-            classify(&probe(900.0, Writer::Alive, &tail, Some("something-new"))),
-            Status::Needs
-        );
-        // busy always means running, however long the tool has been quiet.
-        for age in [0.0, 30.0, 900.0, 7200.0] {
-            assert_eq!(
-                classify(&probe(age, Writer::Alive, &tail, Some("busy"))),
-                Status::Running
-            );
-            assert_eq!(
-                needs_input(&probe(age, Writer::Alive, &tail, Some("busy"))),
-                None
-            );
+        let tail = claude_pending("Bash", json!({"command":"build"}));
+        for age in [0.0, 20.0, 900.0] {
+            for (report, expected) in [
+                ("waiting", Status::Needs),
+                ("busy", Status::Running),
+                ("idle", Status::Done),
+                ("other", Status::Running),
+            ] {
+                assert_eq!(
+                    classify(&probe(age, Writer::Alive, &tail, Some(report))),
+                    expected
+                );
+            }
         }
-        // An explicit waiting status needs no quiet period and no particular tool.
-        assert_eq!(
-            classify(&probe(0.0, Writer::Alive, &tail, Some("waiting"))),
-            Status::Needs
-        );
-
-        // With registry data the tool kind does not matter: a non-gated call + idle is still "needs".
-        let read = claude_pending("Read", json!({"file_path":"src/lib.rs"}));
-        assert_eq!(
-            classify(&probe(10.0, Writer::Alive, &read, Some("idle"))),
-            Status::Needs
-        );
-        assert_eq!(
-            classify(&probe(10.0, Writer::Alive, &read, Some("busy"))),
-            Status::Running
-        );
-
-        // idle with nothing outstanding is not "needs"; with a final answer it is done at once.
-        let quiet = TailState::default();
-        assert_eq!(
-            classify(&probe(10.0, Writer::Alive, &quiet, Some("idle"))),
-            Status::Running
-        );
-        let done = TailState {
-            final_response: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            classify(&probe(1.0, Writer::Alive, &done, Some("idle"))),
-            Status::Done
-        );
-        assert_eq!(
-            classify(&probe(1.0, Writer::Alive, &done, Some("busy"))),
-            Status::Running
-        );
     }
 
-    // Path 2: no registry data.
     #[test]
-    fn needs_input_without_registry_requires_gated_call_and_20_quiet_seconds() {
-        let bash = claude_pending("Bash", json!({"command":"rm -rf build"}));
-        assert_eq!(classify_native(8.0, Writer::Alive, &bash), Status::Running);
-        assert_eq!(
-            classify_native(NEEDS_QUIET_HEURISTIC_SECONDS - 0.1, Writer::Alive, &bash),
-            Status::Running
-        );
-        assert_eq!(
-            classify_native(NEEDS_QUIET_HEURISTIC_SECONDS, Writer::Alive, &bash),
-            Status::Needs
-        );
-        assert_eq!(
-            needs_input(&Probe::new(600.0, Writer::Alive, &bash)),
-            Some(NeedsSource::Heuristic)
-        );
-        // The owning process must be known alive.
-        assert_eq!(
-            classify_native(600.0, Writer::Unknown, &bash),
-            Status::Running
-        );
-        assert_eq!(
-            classify_native(600.0, Writer::Absent, &bash),
-            Status::Running
-        );
-        assert_eq!(
-            classify_native(STALE_SECONDS + 1.0, Writer::Absent, &bash),
-            Status::Stopped
-        );
-
-        // Tools that never ask (a long Read, a subagent that writes elsewhere) stay running.
-        for tool in ["Read", "Task", "Grep", "never_seen_before"] {
-            let tail = claude_pending(tool, json!({"file_path":"x"}));
-            assert!(tail.pending_tool_call && !tail.pending_gated);
-            assert_eq!(
-                classify_native(600.0, Writer::Alive, &tail),
-                Status::Running,
-                "{tool}"
-            );
+    fn quiet_tools_only_wait_for_an_explicit_question_or_approval() {
+        for tool in ["Bash", "Edit", "Read", "Task", "mcp__tool"] {
+            let tail = claude_pending(tool, json!({"command":"build"}));
+            for age in [0.0, 20.0, 120.0, 600.0] {
+                assert_eq!(classify_native(age, Writer::Alive, &tail), Status::Running);
+                assert!(needs_input(&Probe::new(age, Writer::Alive, &tail)).is_none());
+            }
         }
-
-        // A question to the user needs only the short quiet period.
         let ask = claude_pending("AskUserQuestion", json!({"questions":[]}));
-        assert!(ask.pending_question);
-        assert_eq!(classify_native(2.0, Writer::Alive, &ask), Status::Running);
-        assert_eq!(classify_native(3.0, Writer::Alive, &ask), Status::Needs);
+        assert_eq!(classify_native(0.0, Writer::Alive, &ask), Status::Needs);
     }
 
     // Path 3: Codex approval policy and approval-request events.
@@ -1325,7 +1212,7 @@ mod tests {
             Status::Running
         );
 
-        // on-request: the 20 second heuristic applies.
+        // A policy permitting approvals does not itself request approval.
         let on_request = tail_state(&items(vec![policy("on-request"), call.clone()]));
         assert!(on_request.pending_gated);
         assert_eq!(
@@ -1334,7 +1221,7 @@ mod tests {
         );
         assert_eq!(
             classify_native(20.0, Writer::Alive, &on_request),
-            Status::Needs
+            Status::Running
         );
 
         // An approval-request event is a direct signal: 3 quiet seconds, writer alive or unknown.
@@ -1344,7 +1231,7 @@ mod tests {
         assert!(asked.approval_requested);
         assert_eq!(asked.pending_tool, "exec_command");
         assert_eq!(asked.pending_hint, "npm publish --token [REDACTED]");
-        assert_eq!(classify_native(2.0, Writer::Alive, &asked), Status::Running);
+        assert_eq!(classify_native(2.0, Writer::Alive, &asked), Status::Needs);
         assert_eq!(classify_native(3.0, Writer::Alive, &asked), Status::Needs);
         assert_eq!(classify_native(3.0, Writer::Unknown, &asked), Status::Needs);
         assert_eq!(
@@ -1353,7 +1240,7 @@ mod tests {
         );
         assert_eq!(
             classify_native(600.0, Writer::Absent, &asked),
-            Status::Running
+            Status::Unknown
         );
 
         // Answered: the tool started, or its output arrived, or the turn ended.
@@ -1370,10 +1257,24 @@ mod tests {
     }
 
     #[test]
+    fn previous_turn_cannot_end_a_new_turn() {
+        for end in ["task_complete", "turn_aborted"] {
+            let event = |kind, id| json!({"type":"event_msg","payload":{"type":kind,"turn_id":id}});
+            let recent = items(vec![
+                event("task_started", "a"),
+                event("task_started", "b"),
+                event(end, "a"),
+            ]);
+            let tail = tail_state(&recent);
+            assert!(!tail.aborted && !tail.final_response);
+        }
+    }
+
+    #[test]
     fn stale_threshold_comes_from_the_probe() {
         let tail = TailState::default();
         let mut p = Probe::new(700.0, Writer::Absent, &tail);
-        assert_eq!(classify(&p), Status::Running);
+        assert_eq!(classify(&p), Status::Unknown);
         p.stale_seconds = 600.0;
         assert_eq!(classify(&p), Status::Stopped);
     }
@@ -1401,7 +1302,10 @@ mod tests {
             {"type":"text","text":"[Request interrupted by user for tool use]"}]}});
         let tail = tail_state(&items(vec![call.clone(), interrupted.clone()]));
         assert!(tail.aborted && !tail.pending_tool_call);
-        assert_eq!(classify_native(600.0, Writer::Alive, &tail), Status::Stopped);
+        assert_eq!(
+            classify_native(600.0, Writer::Alive, &tail),
+            Status::Stopped
+        );
         let streaming = json!({"type":"user","message":{"content":[
             {"type":"text","text":"[Request interrupted by user]"}]}});
         assert!(tail_state(&items(vec![streaming])).aborted);
@@ -1421,19 +1325,18 @@ mod tests {
         // A live process may still retry; a gone one never will.
         assert_eq!(
             classify_native(60.0, Writer::Unknown, &tail),
-            Status::Running
+            Status::Unknown
         );
-        assert_eq!(
-            classify_native(60.0, Writer::Absent, &tail),
-            Status::Failed
-        );
+        assert_eq!(classify_native(60.0, Writer::Absent, &tail), Status::Failed);
         let idle = Probe {
             reported: Some(Reported::Idle),
             ..Probe::new(60.0, Writer::Alive, &tail)
         };
         assert_eq!(classify(&idle), Status::Failed);
         // A usage limit is not retried within the grace period.
-        let limited = tail_state(&items(vec![json!({"type":"event_msg","timestamp":"2026-01-02T10:00:00Z","payload":{"type":"error","message":"You've hit your usage limit. Try again in 2 hours."}})]));
+        let limited = tail_state(&items(vec![
+            json!({"type":"event_msg","timestamp":"2026-01-02T10:00:00Z","payload":{"type":"error","message":"You've hit your usage limit. Try again in 2 hours."}}),
+        ]));
         assert!(limited.limit.is_some());
         assert_eq!(
             classify_native(10.0, Writer::Alive, &limited),

@@ -2,15 +2,17 @@ import { InlineError, LoadingMessage, Button, IconButton } from './common';
 import type { RewindTarget } from '../lib/checkpoints';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { ArrowDown, Bookmark, X, ChevronDown, Pencil } from 'lucide-react';
-import { useT } from '../i18n';
+import { useT, type TKey } from '../i18n';
+import { commandKind } from '../lib/commandSummary';
 import { buildBlocksIncremental, type Block } from '../lib/blocks';
 import { projectPending, type Pending } from '../lib/live';
-import { NO_STORE, type LiveStore } from '../lib/useLive';
+import { NO_STORE, useLiveSelect, type LiveStore } from '../lib/useLive';
 import { ApiError } from '../api';
 import { phoneMode } from '../lib/phone';
 import type { ChatEvent, ProviderKind } from '../types';
 import { Skeleton } from './ui';
-import { BlockView, TranscriptProviderContext, type PromptActions } from './TranscriptBlocks';
+import type { RecapTarget } from '../lib/returnSummary';
+import { RecapTargetContext, ActivityGroup, transcriptRows, BlockView, TranscriptProviderContext, type PromptActions } from './TranscriptBlocks';
 import type { SessionEventsState } from './sessionEvents';
 import { LiveTail } from './LiveTail';
 import { followsScroll, nearBottom, readScrollGeometry, scrollLayoutChanged, scrollToEnd } from '../lib/transcriptScroll';
@@ -20,6 +22,20 @@ import './provider-transcript.css';
 const noop = () => {};
 const NO_PENDING: Pending[] = [];
 
+/** Only use unfinished work at the tail of the current transcript. */
+function activityLabel(block: Block | undefined, event: ChatEvent | undefined, replying: boolean): TKey {
+  if (block?.kind === 'web') {
+    const active = block.items.slice().reverse().find(item => item.status === 'running');
+    if (active) return active.kind === 'search' ? 'tx.activity.webSearch' : 'tx.activity.webFetch';
+  }
+  if (block?.kind === 'commands') {
+    const active = block.items.slice().reverse().find(item => item.result === null);
+    if (active) return `tx.activity.${commandKind(active.cmd)}`;
+  }
+  if (block?.kind === 'tool' && event?.kind === 'tool') return 'tx.activity.tool';
+  return replying ? 'tx.replying' : 'tx.activity.thinking';
+}
+
 function ConnectionStatus({ feed, state, reconnect, waiting }: {
   feed: LiveStore | null; state: SessionEventsState; reconnect: () => void; waiting: boolean;
 }) {
@@ -28,9 +44,19 @@ function ConnectionStatus({ feed, state, reconnect, waiting }: {
   const connection = useSyncExternalStore(store.subscribe, store.connection, store.connection);
   const auth = connection === 'auth' || state.error instanceof ApiError && state.error.status === 401;
   const fileMissing = state.error instanceof ApiError && state.error.status === 404;
-  const lost = connection === 'disconnected' || Boolean(state.error && !fileMissing);
+  const historyFailed = Boolean(state.error && !fileMissing && !auth);
+  const lost = connection === 'disconnected';
   const outage = connection === 'disconnected' ? store.connectionSince() : undefined;
   const [elapsed, setElapsed] = useState(false);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!lost) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [lost]);
+  const lastReceived = store.lastReceivedAt();
+  const sinceLastFrame = lastReceived === undefined ? undefined : Math.max(0, Math.floor((now - lastReceived) / 1000));
   const long = elapsed || outage !== undefined && Date.now() - outage >= 10_000;
   useEffect(() => {
     setElapsed(false);
@@ -39,12 +65,12 @@ function ConnectionStatus({ feed, state, reconnect, waiting }: {
     const timer = setTimeout(() => setElapsed(true), remaining);
     return () => clearTimeout(timer);
   }, [lost, waiting, outage]);
-  const message = auth ? (phoneMode() ? 'phoneApp.revoked' : 'tx.reauth') : lost ? 'tx.disconnected' : waiting ? 'tx.awaitingRecord' :
+  const message = auth ? (phoneMode() ? 'phoneApp.revoked' : 'tx.reauth') : lost ? 'tx.disconnected' : historyFailed ? 'tx.historyUnavailable' : waiting ? 'tx.awaitingRecord' :
     connection === 'connecting' ? 'tx.connecting' : null;
   return <div className="tx-connection">
-    <span role="status" title={message ? t(message) : undefined}>{message ? t(message) : ''}</span>
+    <span role="status" title={message ? t(message) : undefined}>{lost && !auth && sinceLastFrame !== undefined ? t('tx.recoveringSince', { n: sinceLastFrame }) : message ? t(message) : ''}</span>
     {(auth || long && lost) && <button type="button" className="link-btn" onClick={reconnect}>{t('tx.reconnect')}</button>}
-    {(auth || long && (lost || waiting)) && <button type="button" className="link-btn" onClick={state.refresh}>{t('tx.reloadHistory')}</button>}
+    {(auth || historyFailed || long && (lost || waiting)) && <button type="button" className="link-btn" onClick={state.refresh}>{t('tx.reloadHistory')}</button>}
   </div>;
 }
 
@@ -52,6 +78,7 @@ export const Transcript = memo(function Transcript({
   state,
   live,
   changesOnly,
+  reveal = null, history,
   pending: outbox = NO_PENDING,
   sendRevision = 0,
   feed = null,
@@ -70,6 +97,8 @@ export const Transcript = memo(function Transcript({
   /** Session is running: show the "following live" marker. */
   live: boolean;
   changesOnly: boolean;
+  reveal?: RecapTarget | null;
+  history?: React.ReactNode;
   /** This session's sent messages the transcript does not show yet. */
   pending?: Pending[];
   /** A local send or retry explicitly returns the reader to the latest message. */
@@ -89,7 +118,8 @@ export const Transcript = memo(function Transcript({
   /** Whose session this is: the transcript takes on that app's look. */
   provider?: ProviderKind;
 }) {
-  const { t } = useT();
+  const { t, lang } = useT();
+  const health = useLiveSelect(feed, snap => snap?.turn_health);
   const box = useRef<HTMLDivElement>(null);
   const inner = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -103,7 +133,7 @@ export const Transcript = memo(function Transcript({
   // block, not a page that was fetched but has not been rendered yet.
   const { visible: pending, records } = useMemo(() => projectPending(outbox, state.events), [outbox, state.events]);
   // The outbox covers the gap before the live feed or board reports a running turn.
-  const working = live || pending.some(p => p.state !== 'failed');
+  const working = live || pending.some(p => p.state === 'sending' || p.state === 'sent');
 
   const previousBlocks = useRef<{ events: ChatEvent[]; blocks: Block[] }>({ events: [], blocks: [] });
   const allBlocks = useMemo(() => {
@@ -115,6 +145,8 @@ export const Transcript = memo(function Transcript({
     () => (changesOnly ? allBlocks.filter((b) => b.kind === 'files') : allBlocks),
     [allBlocks, changesOnly],
   );
+
+  const rows = useMemo(() => changesOnly ? blocks : transcriptRows(blocks), [blocks, changesOnly]);
 
   const pin = useCallback(() => {
     const el = box.current;
@@ -291,6 +323,20 @@ export const Transcript = memo(function Transcript({
     }
   }, [jump, blocks, changesOnly, state.older, state.hasOlder, state.loadEarlier, state.synced, state.loading]);
 
+  useLayoutEffect(() => {
+    if (!reveal || changesOnly) return;
+    const group = inner.current?.querySelector<HTMLElement>(`[data-block-key="${CSS.escape(reveal.block)}"]:not(.tx-activity)`);
+    if (!group) return;
+    const target = (reveal.item ? group.querySelector<HTMLElement>(`[data-recap-item="${CSS.escape(reveal.item)}"]`) :
+      reveal.file ? group.querySelector<HTMLElement>(`[data-recap-file="${CSS.escape(reveal.file)}"]`) : null) ?? group;
+    stick.current = false;
+    setFollowing(false);
+    target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: 'center' });
+    recordScroll();
+  }, [reveal, changesOnly, recordScroll]);
+
   let lastUser = -1;
   if (pending.length === 0 && !showing) for (let i = blocks.length - 1; i >= 0 && lastUser < 0; i--) if (blocks[i].kind === 'user') lastUser = i;
   const empty = !state.loading && blocks.length === 0 && pending.length === 0 && !showing;
@@ -320,6 +366,7 @@ export const Transcript = memo(function Transcript({
       <EarlierScrollAnchor box={box} inner={inner} stick={stick} revision={state.earlierRevision} onRestored={recordScroll}>
       <div ref={box} className="tx" data-following={following} onScroll={onScroll} tabIndex={0} role="log" aria-label={t('tx.label')} aria-live="off">
         <div ref={inner} className="tx-inner">
+          {history}
           {onUndoRewind && !changesOnly && <button className="link-btn small rewind-undo" onClick={onUndoRewind}>{t('rewind.undo')}</button>}
           {state.hasOlder && (
             <Button type="button" small className="tx-earlier" disabled={state.older === 'loading'} aria-busy={state.older === 'loading'} aria-live="polite" onClick={loadEarlier}>
@@ -341,22 +388,28 @@ export const Transcript = memo(function Transcript({
               </button>
             </InlineError>
           )}
-          {empty && !state.error && (changesOnly || !state.hasOlder) && <p className="muted">{changesOnly ? t(state.hasOlder ? 'tx.noLoadedChanges' : 'tx.noChanges') : t(onChapter ? 'tx.emptyBookmark' : 'tx.empty')}</p>}
-          {blocks.map((b, i) => (
-            <BlockView key={b.key} block={b} readMore={state.readMore} actions={i === lastUser ? prompt : undefined} rewind={rewind} fork={fork} chapterName={chapters?.[b.key]} onChapter={onChapter} webActive={b.kind === 'web' && (live || state.activeRun)} />
-          ))}
-          <LiveTail
-            feed={feed}
-            blocks={allBlocks}
-            ready={state.synced}
-            pending={outbox}
-            shownPending={pending}
-            changesOnly={changesOnly}
-            onWaiting={setWaiting}
-            onRetry={onRetry}
-            onDiscard={onDiscard}
-            onShowing={setShowing}
-          />
+          {empty && !history && !state.error && (changesOnly || !state.hasOlder) && <p className="muted">{changesOnly ? t(state.hasOlder ? 'tx.noLoadedChanges' : 'tx.noChanges') : t(onChapter ? 'tx.emptyBookmark' : 'tx.empty')}</p>}
+          <RecapTargetContext.Provider value={reveal}>
+            <LiveTail
+              feed={feed}
+              blocks={allBlocks}
+              ready={state.synced}
+              historyUnavailable={Boolean(state.error)}
+              pending={outbox}
+              shownPending={pending}
+              changesOnly={changesOnly}
+              onWaiting={setWaiting}
+              onRetry={onRetry}
+              onDiscard={onDiscard}
+              onShowing={setShowing}
+            >
+              {rows.map(b => Array.isArray(b) ? (
+                <ActivityGroup key={b[0].key} blocks={b} active={live || state.activeRun} />
+              ) : (
+                <BlockView key={b.key} block={b} readMore={state.readMore} actions={b === blocks[lastUser] ? prompt : undefined} rewind={rewind} fork={fork} chapterName={chapters?.[b.key]} onChapter={onChapter} webActive={b.kind === 'web' && (live || state.activeRun)} />
+              ))}
+            </LiveTail>
+          </RecapTargetContext.Provider>
           {working && !changesOnly && (
             <span className="tx-live" role="status">
               <span className="typing" aria-hidden="true">
@@ -364,7 +417,10 @@ export const Transcript = memo(function Transcript({
                 <span />
                 <span />
               </span>
-              <span className="sr-only">{t('tx.following')}</span>
+              <span>{health ? t(health.provider_active ? 'tx.quietActive' : 'tx.quietUnverified', {
+                time: new Date(health.last_progress_at).toLocaleTimeString(lang, { hour: '2-digit', minute: '2-digit' }),
+              }) : t(pending.some(p => p.state === 'sending' || p.state === 'sent') ? 'tx.activity.thinking'
+                : activityLabel(blocks.at(-1), state.events.at(-1), showing && !waiting))}</span>
             </span>
           )}
         </div>

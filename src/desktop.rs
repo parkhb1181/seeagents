@@ -98,6 +98,7 @@ pub enum SessionState {
     Failed,
     Running,
     Stopped,
+    Unknown,
     Done,
 }
 
@@ -107,6 +108,7 @@ impl From<Status> for SessionState {
             Status::Needs => SessionState::Needs,
             Status::Failed => SessionState::Failed,
             Status::Running => SessionState::Running,
+            Status::Unknown => SessionState::Unknown,
             Status::Stopped => SessionState::Stopped,
             Status::Done => SessionState::Done,
         }
@@ -161,6 +163,7 @@ struct RawGroups {
     running: Vec<RawSession>,
     needs: Vec<RawSession>,
     failed: Vec<RawSession>,
+    unknown: Vec<RawSession>,
     stopped: Vec<RawSession>,
     done: Vec<RawSession>,
 }
@@ -197,6 +200,7 @@ pub fn brief_from_board_json(body: &[u8]) -> Option<BoardBrief> {
         (SessionState::Failed, raw.groups.failed),
         (SessionState::Running, raw.groups.running),
         (SessionState::Stopped, raw.groups.stopped),
+        (SessionState::Unknown, raw.groups.unknown),
         (SessionState::Done, raw.groups.done),
     ];
     let sessions = groups

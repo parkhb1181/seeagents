@@ -1,3 +1,6 @@
+import openaiMark from '../assets/providers/openai.svg';
+import claudeMark from '../assets/providers/claude.svg';
+import geminiMark from '../assets/providers/gemini.svg';
 import { IconButton, InlineError, Button } from './common';
 import { useEffect, useLayoutEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
@@ -6,85 +9,15 @@ import { copyText } from '../lib/actions';
 import { useT, type TKey } from '../i18n';
 import { splitRedacted } from '../lib/blocks';
 import { fmtPercent, quotaLevel } from '../lib/format';
-import type { Expression } from '../lib/status';
 import type { AgentStatus } from '../types';
 
 const INK = '#111111';
 const ACCENT = '#B6FF00';
 
-/** The mark: neon rounded square with two eyes. The expression mirrors the most urgent session. */
-export function Mark({ size = 22, expression = 'idle' }: { size?: number; expression?: Expression }) {
-  const small = size <= 24;
-  let face: ReactNode;
-  if (expression === 'running') {
-    face = (
-      <>
-        <circle cx="20" cy="33" r="11" fill="#FFFFFF" stroke={INK} strokeWidth={small ? 4.4 : 3.4} />
-        <circle cx="44" cy="33" r="11" fill="#FFFFFF" stroke={INK} strokeWidth={small ? 4.4 : 3.4} />
-        <circle cx="22.5" cy="36" r="4.6" fill={INK} />
-        <circle cx="46.5" cy="36" r="4.6" fill={INK} />
-        <path d="M9 31A11 11 0 0 1 31 31Z" fill={INK} />
-        <path d="M33 31A11 11 0 0 1 55 31Z" fill={INK} />
-      </>
-    );
-  } else if (expression === 'needs') {
-    face = (
-      <>
-        <rect x="30.7" y="4.5" width="2.6" height="7.5" rx="1.3" fill={INK} />
-        <circle cx="32" cy="15.2" r="1.5" fill={INK} />
-        <circle cx="19.5" cy="36" r="12.2" fill="#FFFFFF" stroke={INK} strokeWidth={small ? 4.4 : 3.4} />
-        <circle cx="44.5" cy="36" r="12.2" fill="#FFFFFF" stroke={INK} strokeWidth={small ? 4.4 : 3.4} />
-        <circle cx="19.5" cy="36" r="3.3" fill={INK} />
-        <circle cx="44.5" cy="36" r="3.3" fill={INK} />
-      </>
-    );
-  } else if (expression === 'done') {
-    face = (
-      <path
-        d="M10 37C12.8 27 25.2 27 28 37M36 37C38.8 27 51.2 27 54 37"
-        fill="none"
-        stroke={INK}
-        strokeWidth="4.8"
-        strokeLinecap="round"
-      />
-    );
-  } else if (expression === 'failed') {
-    face = (
-      <path
-        d="M13 26L26 39M26 26L13 39M38 26L51 39M51 26L38 39"
-        fill="none"
-        stroke={INK}
-        strokeWidth="4.8"
-        strokeLinecap="round"
-      />
-    );
-  } else if (small) {
-    face = (
-      <>
-        <circle cx="19.5" cy="32" r="12.5" fill="#FFFFFF" stroke={INK} strokeWidth="4.6" />
-        <circle cx="44.5" cy="32" r="12.5" fill="#FFFFFF" stroke={INK} strokeWidth="4.6" />
-        <circle cx="23.5" cy="32" r="6.2" fill={INK} />
-        <circle cx="48.5" cy="32" r="6.2" fill={INK} />
-      </>
-    );
-  } else {
-    face = (
-      <>
-        <circle cx="20" cy="33" r="11" fill="#FFFFFF" stroke={INK} strokeWidth="3.4" />
-        <circle cx="44" cy="33" r="11" fill="#FFFFFF" stroke={INK} strokeWidth="3.4" />
-        <circle cx="23.6" cy="32" r="5" fill={INK} />
-        <circle cx="47.6" cy="32" r="5" fill={INK} />
-        <circle cx="25.2" cy="30.3" r="1.5" fill="#FFFFFF" />
-        <circle cx="49.2" cy="30.3" r="1.5" fill="#FFFFFF" />
-      </>
-    );
-  }
-  return (
-    <svg aria-hidden="true" className="mark" width={size} height={size} viewBox="0 0 64 64">
-      <rect width="64" height="64" rx={small ? 14 : 15} fill={ACCENT} />
-      {face}
-    </svg>
-  );
+/** The brand mark uses the same eyes for every session state. */
+export function Mark({ size = 22 }: { size?: number }) {
+  const src = size <= 24 ? '/brand/seeagents-mark-small.svg' : '/brand/seeagents-mark.svg';
+  return <img className="mark" src={src} width={size} height={size} alt="" draggable={false} />;
 }
 
 /** "S" + two-eye glyph + "Agents". The "ee" is always the glyph; the accessible name is "SeeAgents". */
@@ -93,10 +26,10 @@ export function Wordmark({ size = 15 }: { size?: number }) {
     <span role="img" aria-label="SeeAgents" className="wordmark" style={{ fontSize: size }}>
       <span aria-hidden="true">S</span>
       <svg aria-hidden="true" viewBox="0 0 49 26" height="0.72em" width="1.36em">
-        <circle cx="12" cy="13" r="10" fill="#FFFFFF" stroke="currentColor" strokeWidth="3" />
-        <circle cx="37" cy="13" r="10" fill="#FFFFFF" stroke="currentColor" strokeWidth="3" />
-        <circle cx="15.5" cy="12.2" r="4.6" fill={INK} />
-        <circle cx="40.5" cy="12.2" r="4.6" fill={INK} />
+        <circle cx="12" cy="13" r="10" fill={ACCENT} stroke={INK} strokeWidth="3" />
+        <circle cx="37" cy="13" r="10" fill={ACCENT} stroke={INK} strokeWidth="3" />
+        <circle cx="14.2" cy="13" r="3.9" fill={INK} />
+        <circle cx="39.2" cy="13" r="3.9" fill={INK} />
       </svg>
       <span aria-hidden="true">Agents</span>
     </span>
@@ -142,51 +75,18 @@ export function AgentMark({
   );
 }
 
+/** Antigravity is the provider name used for Gemini sessions. */
+export function ProviderMark({ provider, size = 13, title }: { provider: string; size?: number; title?: string }) {
+  const src = provider === 'codex' ? openaiMark : provider === 'claude' ? claudeMark : geminiMark;
+  return <img className={`prov-mark prov-${provider}`} src={src} width={size} height={size}
+    alt={title ?? ''} title={title} draggable={false} />;
+}
+
 /**
  * One circle per state, told apart by colour and by shape:
  * needs (amber, filled, slow blink) · failed (red, filled) · running (lime, filled, pulse)
  * · done and not yet seen (blue, filled) · done and seen (grey ring) · stopped (grey ring + centre dot).
  */
-/**
- * Which agent runs a session: a small glyph in that service's colour (shapes are our
- * own, not company logos). Claude a clay spark, Codex a terminal prompt (`>_`),
- * Antigravity a blue four-point star.
- */
-export function ProviderMark({ provider, size = 13, title }: { provider: string; size?: number; title?: string }) {
-  const body =
-    provider === 'claude' ? (
-      <g stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
-        <line x1="6" y1="1.2" x2="6" y2="10.8" />
-        <line x1="1.2" y1="6" x2="10.8" y2="6" />
-        <line x1="2.6" y1="2.6" x2="9.4" y2="9.4" />
-        <line x1="2.6" y1="9.4" x2="9.4" y2="2.6" />
-      </g>
-    ) : provider === 'codex' ? (
-      // A terminal prompt `>_` in a rounded square: Codex is a command-line agent.
-      <g fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round">
-        <rect x="0.9" y="1.6" width="10.2" height="8.8" rx="2.2" strokeWidth="1.1" />
-        <path d="M3.3 4.4 5.2 6 3.3 7.6" strokeWidth="1.3" />
-        <line x1="6.4" y1="7.7" x2="8.8" y2="7.7" strokeWidth="1.3" />
-      </g>
-    ) : (
-      <path d="M6 0.8C6.5 4 8 5.5 11.2 6 8 6.5 6.5 8 6 11.2 5.5 8 4 6.5 0.8 6 4 5.5 5.5 4 6 0.8Z" fill="currentColor" />
-    );
-  return (
-    <svg
-      className={`prov-mark prov-${provider}`}
-      width={size}
-      height={size}
-      viewBox="0 0 12 12"
-      role={title ? 'img' : undefined}
-      aria-label={title}
-      aria-hidden={title ? undefined : true}
-    >
-      {title && <title>{title}</title>}
-      {body}
-    </svg>
-  );
-}
-
 export function StatusDot({
   status,
   size = 9,
@@ -233,6 +133,9 @@ export function StatusDot({
         <circle cx="6" cy="6" r="3.9" fill="none" stroke="currentColor" strokeWidth="1.5" />
       </svg>
     );
+  }
+  if (status === 'unknown') {
+    return <svg {...common}><circle cx="6" cy="6" r="3.9" fill="none" stroke="currentColor" strokeDasharray="2 2" /></svg>;
   }
   if (status === 'stopped') {
     return (

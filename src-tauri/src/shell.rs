@@ -12,7 +12,7 @@ use std::{
 };
 use tauri::{
     AppHandle, Manager, PhysicalPosition, PhysicalSize, Theme, Url, WebviewUrl, WebviewWindow,
-    webview::{NewWindowResponse, WebviewWindowBuilder},
+    webview::{NewWindowResponse, PageLoadEvent, WebviewWindowBuilder},
     window::Color,
 };
 
@@ -152,14 +152,38 @@ pub fn sync_theme(app: &AppHandle) {
     }
 }
 
+/// The native shell can count displays without asking for browser permissions.
+pub fn display_count(app: &AppHandle) -> Option<usize> {
+    app.available_monitors()
+        .ok()
+        .map(|monitors| monitors.len())
+        .filter(|&n| n > 0)
+}
+
+pub fn publish_display_count(window: &WebviewWindow, count: usize) {
+    let _ = window.eval(format!(
+        "window.__seeagentsDisplayCount = {count}; window.dispatchEvent(new Event('seeagents-displays'));"
+    ));
+}
+
 /// All desktop windows start with the saved theme before their first frame.
 fn build_window(
     builder: WebviewWindowBuilder<'_, tauri::Wry, AppHandle>,
     app: &AppHandle,
     port: u16,
+    label: &str,
 ) -> tauri::Result<WebviewWindow> {
     let theme = current_theme();
-    let window = guard_navigation(builder.theme(theme), app, port).build()?;
+    let window = guard_navigation(builder.theme(theme), app, port, label)
+        .on_page_load(|window, payload| {
+            if payload.event() == PageLoadEvent::Finished {
+                crate::responsiveness::page_loaded(window.app_handle(), window.label());
+                if let Some(count) = display_count(window.app_handle()) {
+                    publish_display_count(&window, count);
+                }
+            }
+        })
+        .build()?;
     // A settings change may have arrived while the window was being created,
     // before it was registered for sync_theme's iteration.
     if current_theme() != theme {
@@ -173,15 +197,36 @@ fn guard_navigation<'a>(
     builder: WebviewWindowBuilder<'a, tauri::Wry, AppHandle>,
     app: &AppHandle,
     port: u16,
+    label: &str,
 ) -> WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
     let for_new_window = app.clone();
+    let for_sign_in = app.clone();
+    let label = label.to_owned();
     builder
+        .initialization_script("window.__seeagentsNativeSignIn = true;")
         // Match the web app's initial dark palette before its theme preference loads.
         .background_color(Color(0x26, 0x26, 0x24, 0xff))
         // Let the page see dropped files as HTML drop events (image attachments):
         // on Windows the native handler would swallow them. No Tauri drop events are used.
         .disable_drag_drop_handler()
         .on_navigation(move |url| {
+            // Re-open only this trusted WebView, using the same sign-in path as
+            // launch. The destination always comes from our own Shell.
+            if is_own_url(url, port) && url.path() == "/__seeagents/reauth" {
+                let app = for_sign_in.clone();
+                let label = label.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(window) = app.get_webview_window(&label)
+                        && let Ok(current) = window.url()
+                        && is_own_url(&current, port)
+                        && let Ok(destination) =
+                            app.state::<Shell>().ui_url(&hash_of(&current)).parse()
+                    {
+                        let _ = window.navigate(destination);
+                    }
+                });
+                return false;
+            }
             if is_own_url(url, port) || url.as_str() == "about:blank" {
                 return true;
             }
@@ -235,7 +280,7 @@ pub fn create_main(app: &AppHandle, show: bool) -> tauri::Result<WebviewWindow> 
         .visible(false);
     // The window-state plugin restores the saved size and position while the window is
     // still hidden, so it never jumps.
-    let window = build_window(builder, app, shell.port)?;
+    let window = build_window(builder, app, shell.port, MAIN)?;
     if show {
         window.show()?;
         let _ = window.set_focus();
@@ -279,17 +324,17 @@ fn drop_position((x, y): (f64, f64), width: f64, work: (f64, f64, f64, f64)) -> 
 pub fn open_session_window(app: &AppHandle, session: &str, at: Option<(f64, f64)>) {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let label = format!("session-{n}");
     let shell = app.state::<Shell>();
     let encoded: String = url::form_urlencoded::byte_serialize(session.as_bytes()).collect();
     let Ok(url) = shell.ui_url(&format!("#/?solo={encoded}")).parse::<Url>() else {
         return;
     };
     let (width, height) = (900.0, 720.0);
-    let mut builder =
-        WebviewWindowBuilder::new(app, format!("session-{n}"), WebviewUrl::External(url))
-            .title("SeeAgents")
-            .inner_size(width, height)
-            .min_inner_size(520.0, 420.0);
+    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
+        .title("SeeAgents")
+        .inner_size(width, height)
+        .min_inner_size(520.0, 420.0);
     builder = match at {
         // Centre the top bar under the pointer, where the session was dropped.
         Some((x, y)) => {
@@ -320,7 +365,7 @@ pub fn open_session_window(app: &AppHandle, session: &str, at: Option<(f64, f64)
         }
         None => builder.center(),
     };
-    match build_window(builder, app, shell.port) {
+    match build_window(builder, app, shell.port, &label) {
         Ok(window) => {
             let _ = window.set_focus();
         }
@@ -457,7 +502,7 @@ fn create_popover(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .skip_taskbar(true)
         .shadow(true)
         .visible(false);
-    build_window(builder, app, shell.port)
+    build_window(builder, app, shell.port, POPOVER)
 }
 
 pub fn hide_popover(app: &AppHandle) {
@@ -582,11 +627,12 @@ pub fn is_quitting(app: &AppHandle) -> bool {
 }
 
 /// Quit for good: tray menu, tray popover button, or an update that needs a restart.
-pub fn quit(app: &AppHandle) {
+pub fn quit(app: &AppHandle, source: &'static str) {
     let shell = app.state::<Shell>();
     if shell.quitting.swap(true, Ordering::SeqCst) {
         return;
     }
+    tracing::info!(source, "Desktop quit requested");
     let server = shell.take_server();
     let stopped = Arc::clone(&shell.stopped);
     let app = app.clone();

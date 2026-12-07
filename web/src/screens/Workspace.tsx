@@ -1,3 +1,6 @@
+import { useNarrowScreen } from '../lib/phoneViewport';
+import { conversationMap, type ConversationLink } from '../lib/conversations';
+import { usePoll, refreshErrorStatus } from '../lib/poll';
 import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties, type ReactNode, type MouseEvent as ReactMouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { DISMISS_MENUS } from '../components/Menu';
@@ -16,16 +19,17 @@ import { ApprovalsBar, initialPhoneNotices, NoticesBar } from '../components/Pho
 import { shownInPane } from '../lib/approvals';
 import type { LibraryView } from '../components/LibraryNav';
 // Library pages and the new-session dialog open on demand: not in the first bundle.
+const Accounts = lazy(() => import('./Accounts').then(m => ({ default: m.Accounts })));
 const LibraryPanel = lazy(() => import('../components/Library').then((m) => ({ default: m.LibraryPanel })));
 const NewSessionDialog = lazy(() => import('../components/Library').then((m) => ({ default: m.NewSessionDialog })));
+import { usePaneLimit } from '../lib/displayPanes';
 import { phoneMode } from '../lib/phone';
 import { Splitter, drawnSizes } from '../components/Splitter';
 import { Mark, Skeleton, StateCard } from '../components/ui';
 import { useT } from '../i18n';
-import { EMPTY_LAYOUT, MAX_PANES, besideIndex, columnsOf, layoutReducer, paneKey, phoneLayout, startsWithoutLayout, type LayoutAction, type SplitSide } from '../lib/layout';
-import { parseOpenKey, soloHash } from '../lib/route';
+import { EMPTY_LAYOUT, besideIndex, columnsOf, reduceLayout, paneKey, phoneLayout, startsWithoutLayout, type LayoutAction, type SplitSide } from '../lib/layout';
+import { parseHash, parseOpenKey, soloHash } from '../lib/route';
 import { api, ApiError } from '../api';
-import { onNewCredentials } from '../lib/auth';
 import { allSessions, byUrgency, folderOf, isUnseen, nextNeeds, sessionKey } from '../lib/status';
 import { useData, useSessionMeta, useSettings } from '../state/app';
 import type { AgentStatus, Approval, BoardProvider, BoardSession, LayoutPane, NoticesPage, PaneRef } from '../types';
@@ -98,18 +102,25 @@ function Onboarding() {
 
 let workspacePainted = false;
 
-export function Workspace({ openParam, solo = null }: { openParam: string | null; solo?: string | null }) {
+export function Workspace({ openParam, solo = null, accountsOpen = false }: { openParam: string | null; solo?: string | null; accountsOpen?: boolean }) {
   const { t } = useT();
   const { board, dashboard } = useData();
   const { settings, loaded, patch, saveError } = useSettings();
-  const [narrow, setNarrow] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 760px)').matches);
-  useEffect(() => {
-    const media = window.matchMedia('(max-width: 760px)');
-    const sync = () => setNarrow(media.matches);
-    media.addEventListener('change', sync);
-    return () => media.removeEventListener('change', sync);
-  }, []);
-  const [layout, dispatch] = useReducer(layoutReducer, EMPTY_LAYOUT);
+  const narrow = useNarrowScreen();
+  const phone = phoneMode();
+  const handoffs = usePoll(api.conversationLinks, 15_000, { enabled: !phone, pauseWhenHidden: true });
+  const conversations = useMemo(() => conversationMap(handoffs.data ?? []), [handoffs.data]);
+  const linksRef = useRef<ConversationLink[]>([]);
+  linksRef.current = handoffs.data ?? [];
+  const recordHandoff = useCallback((link: ConversationLink) => {
+    const links = linksRef.current.filter(l => sessionKey(l.from) !== sessionKey(link.from)).concat(link);
+    linksRef.current = links;
+    handoffs.set(links);
+    handoffs.refresh();
+  }, [handoffs.set, handoffs.refresh]);
+  const paneLimit = usePaneLimit(phone);
+  const reducer = useMemo(() => reduceLayout.bind(null, paneLimit), [paneLimit]);
+  const [layout, dispatch] = useReducer(reducer, EMPTY_LAYOUT);
   const [terminalStates, setTerminalStates] = useState<Record<string, TerminalState>>({});
   const reportTerminal = useCallback((id: string, state: TerminalState) => setTerminalStates((prev) => prev[id] === state ? prev : { ...prev, [id]: state }), []);
   const [restored, setRestored] = useState(false);
@@ -144,8 +155,16 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     setAgentTarget(null);
     agentTrigger.current?.focus({ preventScroll: true });
   }, []);
-  const [libraryView, setLibraryView] = useState<LibraryView | null>(null);
-  const [newSession, setNewSession] = useState<{ provider: BoardProvider; tab: boolean } | null>(null);
+  const [selectedLibrary, selectLibrary] = useState<LibraryView | null>(null);
+  const libraryView = accountsOpen ? 'accounts' : selectedLibrary;
+  const setLibraryView = useCallback((next: LibraryView | null) => {
+    if (parseHash(location.hash).name === 'accounts') location.hash = '#/';
+    selectLibrary(next);
+  }, []);
+  useEffect(() => {
+    if (restored && accountsOpen && narrow) dispatch({ type: 'sidebar', open: false });
+  }, [accountsOpen, narrow, restored]);
+  const [newSession, setNewSession] = useState<{ provider?: BoardProvider; tab: boolean } | null>(null);
   const [palette, setPalette] = useState(false);
   const [announce, setAnnounce] = useState('');
   const [keysHelp, setKeysHelp] = useState(false);
@@ -178,8 +197,12 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   const titled = useRef(new WeakMap<BoardSession, BoardSession>());
   const sessions = useMemo(
     () =>
-      allSessions(board.data).map((s) => {
-        const title = meta[sessionKey(s)]?.title?.trim();
+      allSessions(board.data).filter(s => {
+        const chat = conversations.get(sessionKey(s));
+        return !chat || sessionKey(chat.head) === sessionKey(s);
+      }).map((s) => {
+        const chat = conversations.get(sessionKey(s));
+        const title = meta[sessionKey(s)]?.title?.trim() || (chat && (meta[sessionKey(chat.root)]?.title?.trim() || chat.title));
         if (!title) return s;
         const kept = titled.current.get(s);
         if (kept && kept.title === title) return kept;
@@ -187,12 +210,10 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         titled.current.set(s, copy);
         return copy;
       }),
-    [board.data, meta],
+    [board.data, meta, conversations],
   );
   const activeSessions = useMemo(() => sessions.filter(s => !meta[sessionKey(s)]?.archived), [sessions, meta]);
-  const phone = phoneMode();
   const needsLogin = !phone && board.error instanceof ApiError && board.error.status === 401;
-  useEffect(() => phone ? undefined : onNewCredentials(board.refresh), [phone, board.refresh]);
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
   const getSessions = useCallback(() => sessionsRef.current, []);
@@ -367,6 +388,15 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     },
     [expectArrival],
   );
+  const [queueKey, setQueueKey] = useState<string | null>(null);
+  const openRequest = useCallback((ref: PaneRef) => {
+    setQueueKey(sessionKey(ref));
+    open(ref);
+  }, [open]);
+  useEffect(() => {
+    if (queueKey && (libraryView || focusedKey !== queueKey)) setQueueKey(null);
+  }, [queueKey, libraryView, focusedKey]);
+  const nextRequest = queueKey ? nextNeeds(activeSessions.filter(s => sessionKey(s) !== queueKey), null) : null;
   const openNew = useCallback(
     (ref: PaneRef, side?: SplitSide) => {
       setLibraryView(null);
@@ -393,12 +423,12 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     const existing = layout.panes.findIndex((p) => paneKey(p) === paneKey(ref));
     if (existing >= 0) {
       dispatch({ type: 'focus', index: existing });
-    } else if (layout.panes.length < MAX_PANES) {
+    } else if (layout.panes.length < paneLimit) {
       if (!isTerminal(ref)) expectArrival(ref);
       dispatch({ type: 'split', index: focus, ref, side: 'right' });
     }
     if (window.matchMedia('(max-width: 760px)').matches) dispatch({ type: 'sidebar', open: false });
-  }, [layout.panes, focus, expectArrival]);
+  }, [layout.panes, focus, expectArrival, paneLimit]);
 
   /** A window of its own for one session: the desktop app opens it; a browser opens a tab. */
   const openInWindow = useCallback((ref: PaneRef, x?: number, y?: number) => {
@@ -407,7 +437,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   }, []);
 
   const [blockedLink, setBlockedLink] = useState<PaneRef | null>(null);
-  const fullOfTerminals = layout.panes.length >= MAX_PANES && layout.panes.every(isTerminal);
+  const fullOfTerminals = layout.panes.length >= paneLimit && layout.panes.every(isTerminal);
   useEffect(() => {
     if (!restored || !openParam) return;
     let active = true;
@@ -434,9 +464,9 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
   }, [restored, openParam, fullOfTerminals, openInWindow]);
 
   const openBranch = useCallback((next: PaneRef) => {
-    if (layout.panes.length < MAX_PANES || layout.panes.some(p => paneKey(p) === paneKey(next))) addTab(next);
+    if (layout.panes.length < paneLimit || layout.panes.some(p => paneKey(p) === paneKey(next))) addTab(next);
     else openInWindow(next);
-  }, [layout.panes, addTab, openInWindow]);
+  }, [layout.panes, addTab, openInWindow, paneLimit]);
 
   // Moving a pane's DOM to another slot resets its scroll boxes: note them first.
   const keepScroll = useCallback(() => {
@@ -498,13 +528,13 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     const hit = dropTargetAt(rects, x, y, {
       self,
       // Moving an open pane does not count against the limit.
-      canSplit: panes.length < MAX_PANES || self >= 0,
+      canSplit: panes.length < paneLimit || self >= 0,
       // A terminal tab is never closed by a drop; it can only trade places.
       canReplace: (i) => self >= 0 || !isTerminal(panes[i]),
     });
     const rect = hit && rects.find((r) => r.index === hit.index);
     return hit && rect ? { ...hit, rect } : null;
-  }, []);
+  }, [paneLimit]);
 
   /** Draw (or hide) the drop preview: the area the dragged item would take, and what happens. */
   const paintHit = useCallback((hit: Hit | null) => {
@@ -667,7 +697,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
         const fromRow = active?.dataset?.sessionKey ? byKey.get(active.dataset.sessionKey) : undefined;
         const candidate = fromRow ?? byUrgency(activeSessions).find((s) => !paneNumbers.has(sessionKey(s)));
         if (candidate) openNew({ provider: candidate.provider, id: candidate.id });
-      } else if (/^[1-4]$/.test(e.key) && !e.shiftKey) {
+      } else if (/^[1-9]$/.test(e.key) && !e.shiftKey) {
         const index = Number(e.key) - 1;
         if (index < layout.panes.length) {
           e.preventDefault();
@@ -686,20 +716,28 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       } else if (key === 'u' && e.shiftKey) {
         e.preventDefault();
         const next = nextNeeds(activeSessions, focusedKey);
-        if (next) open({ provider: next.provider, id: next.id });
+        if (next) openRequest({ provider: next.provider, id: next.id });
         else setAnnounce(t('state.noNeeds'));
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [byKey, activeSessions, paneNumbers, layout.panes.length, focus, focusedKey, open, openNew, endDrag, openInWindow, t, palette, showPalette, libraryView]);
+  }, [byKey, activeSessions, paneNumbers, layout.panes.length, focus, focusedKey, open, openRequest, openNew, endDrag, openInWindow, t, palette, showPalette, libraryView]);
 
   const focusPane = useCallback((index: number) => dispatch({ type: 'focus', index }), []);
   const closePane = useCallback((index: number) => dispatch({ type: 'close', index }), []);
   const closeTrashed = useCallback((ref: PaneRef) => dispatch({ type: 'closeRef', ref }), []);
   const switchPane = useCallback((index: number, next: PaneRef) => { expectArrival(next); dispatch({ type: 'replace', index, ref: next }); }, [expectArrival]);
+  useEffect(() => {
+    if (!restored || !conversations.size) return;
+    const index = layout.panes.findIndex(pane => {
+      const chat = conversations.get(paneKey(pane));
+      return chat && sessionKey(chat.head) !== paneKey(pane);
+    });
+    if (index >= 0) switchPane(index, conversations.get(paneKey(layout.panes[index]))!.head);
+  }, [restored, layout.panes, conversations, switchPane]);
   const toggleSidebar = useCallback(() => dispatch({ type: 'sidebar' }), []);
-  const showNewSession = useCallback(() => setNewSession({ provider: 'claude', tab: false }), []);
+  const showNewSession = useCallback(() => setNewSession({ tab: false }), []);
   const tabMove = useCallback((from: number, to: number) => rearrange({ type: 'move', from, to }), [rearrange]);
   const tabFocus = (index: number) => { setLibraryView(null); focusPane(index); };
   const showLibrary = useCallback((v: LibraryView) => {
@@ -707,9 +745,9 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     if (window.matchMedia('(max-width: 760px)').matches) dispatch({ type: 'sidebar', open: false });
   }, []);
   const toggleLibrary = useCallback((v: LibraryView) => {
-    setLibraryView((cur) => (cur === v ? null : v));
+    setLibraryView(libraryView === v ? null : v);
     if (window.matchMedia('(max-width: 760px)').matches) dispatch({ type: 'sidebar', open: false });
-  }, []);
+  }, [libraryView, setLibraryView]);
 
   const count = layout.panes.length;
   // A splitter drag moves the panes' flex directly and commits on release (see Splitter).
@@ -728,11 +766,16 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
       <Pane
         key={paneKey(ref)}
         paneRef={ref}
+        conversation={conversations.get(paneKey(ref))}
+        onHandoff={recordHandoff}
         session={session}
         getSessions={getSessions}
         index={index}
         count={count}
         focused={index === focus}
+        reading={index === focus && !libraryView && !(narrow && layout.sidebarOpen)}
+        requestNavigation={queueKey === paneKey(ref) && nextRequest ?
+          <button type="button" className="link-btn agent-queue-next" onClick={() => openRequest({ provider: nextRequest.provider, id: nextRequest.id })}>{t('agents.next')}</button> : undefined}
         showClose
         refreshBoard={refreshBoard}
         boardReady={Boolean(board.data) && !(arriving.has(paneKey(ref)) && !session)}
@@ -844,7 +887,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
     <div className={`app${drag ? ' dragging' : ''}`}>
       {board.error && (board.data || needsLogin && count > 0) && (
         <p className="banner" role="status">
-          {t(needsLogin ? 'tx.reauth' : 'state.reconnecting')}
+          {t(refreshErrorStatus(board.error))}
         </p>
       )}
       {/* On a phone the session list covers the main pane: answers go above everything. */}
@@ -862,17 +905,19 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
             paneNumbers={paneNumbers}
             focusedKey={focusedKey}
             focusNo={focus + 1}
-            canSplit={count < MAX_PANES}
+            canSplit={count < paneLimit}
             hiddenDone={board.data?.hidden_done ?? 0}
             searchRef={searchRef}
             onOpen={open}
             onOpenNew={openNew}
             onOpenWindow={openInWindow}
             onDragStart={onDragStart}
-            libraryView={libraryView}
+            libraryView={accountsOpen ? null : selectedLibrary}
+            accountsOpen={accountsOpen}
             onNewSession={showNewSession}
             onPalette={showPalette}
             onAgent={openAgent}
+            onRequest={openRequest}
             onLibrary={toggleLibrary}
             onTrashed={closeTrashed}
           />
@@ -881,7 +926,7 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
           {blockedLink && <a className="banner" href={soloHash(blockedLink.provider, blockedLink.id)} target="_blank" rel="noopener"
             onClick={() => setBlockedLink(null)}>{t('sidebar.openWindow')} · {byKey.get(paneKey(blockedLink))?.title ?? blockedLink.id}</a>}
           {!phone && <ApprovalsBar initial={initialApprovals ?? undefined} skip={libraryView ? undefined : (a) => shownInPane(a, (narrow || single) ? { has: key => key === focusedKey } : paneNumbers)} />}
-          {!solo && <TabStrip panelPrefix={slotPrefix} panes={layout.panes} focus={focus} max={MAX_PANES}
+          {!solo && <TabStrip panelPrefix={slotPrefix} panes={layout.panes} focus={focus} max={paneLimit}
             byKey={byKey} terminalStates={terminalStates} sessions={sessions} folders={folders} onFocus={tabFocus}
             onClose={closePane} onMove={tabMove} onNewSession={(provider) => setNewSession({ provider, tab: true })}
             onTerminal={(term) => { if (!phoneMode()) addTab(term); }}
@@ -894,12 +939,12 @@ export function Workspace({ openParam, solo = null }: { openParam: string | null
                 </div>
               }
             >
-              <LibraryPanel
+              {libraryView === 'accounts' ? <Accounts onUsage={() => showLibrary('usage')} /> : <LibraryPanel
                 view={libraryView}
                 folders={folders}
                 onClose={() => setLibraryView(null)}
                 onOpenSession={open}
-              />
+              />}
             </Suspense>
           )}
           <div ref={panesRef} className="panes" style={libraryView ? { display: 'none' } : undefined}>{main}</div>

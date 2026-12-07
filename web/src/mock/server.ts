@@ -68,7 +68,10 @@ const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // Mock live view: a send streams a canned reply in uneven bursts, and the transcript
 // picks up the message and the reply a little later, like a real session file.
 const extra = new Map<string, ChatEvent[]>();
-const turns = new Map<string, { prompt: string; at: number }>();
+const snapshots = new Map<string, LiveSnapshot>();
+const empty: LiveSnapshot = { version: 0, running: false, user: null, text: '', done: false, segment: 0 };
+const subscribers = new Map<string, Set<(s: LiveSnapshot) => void>>();
+const replies = new Map<string, Promise<void>>();
 const REPLY =
   'Sure — here is the plan.\n\n1. Read the transcript poller and find where it waits.\n2. Stream the reply while it is written, so nothing jumps.\n\n```ts\nconst live = useLiveFeed(ref, enabled);\n```\n\nThat keeps the view **smooth** while the file catches up.';
 
@@ -78,31 +81,41 @@ function appendExtra(key: string, kind: string, text: string) {
   extra.set(key, list);
 }
 
-export async function mockLive(provider: string, id: string, onSnap: (s: LiveSnapshot) => void, signal: AbortSignal): Promise<void> {
-  const key = `${provider}:${id}`;
-  let version = 0;
-  let seen = 0;
-  const snap = (p: Partial<LiveSnapshot>) => onSnap({ version: ++version, running: false, user: null, text: '', done: false, segment: 0, ...p });
-  snap({});
-  while (!signal.aborted) {
-    await delay(200);
-    const turn = turns.get(key);
-    if (!turn || turn.at === seen) continue;
-    seen = turn.at;
-    const user = { text: turn.prompt, at: turn.at };
-    const tag = turn.prompt.match(/seeagents-draft-[a-z0-9-]+/)?.[0];
-    const reply = tag ? '```' + tag + '\nImprove review workflow\n\nAdd staging controls and diff comparison.\n```' : REPLY;
-    setTimeout(() => appendExtra(key, 'user', turn.prompt), 900);
-    await delay(700);
-    let i = 0;
-    while (i < reply.length && !signal.aborted) {
-      i = Math.min(reply.length, i + 4 + Math.floor(Math.random() * 40));
-      snap({ running: true, user, text: reply.slice(0, i), segment: 1 });
-      await delay(80 + Math.random() * 260);
-    }
-    snap({ running: false, user, text: reply, done: true, segment: 1 });
-    setTimeout(() => appendExtra(key, 'assistant', reply), 1200);
+async function mockReply(key: string, prompt: string, at: number) {
+  const user = { text: prompt, at };
+  const segment = (snapshots.get(key)?.segment ?? 0) + 1;
+  const publish = (text: string, done: boolean) => {
+    const next = { text, done, running: !done, user, segment, version: (snapshots.get(key)?.version ?? 0) + 1 };
+    snapshots.set(key, next);
+    for (const observer of subscribers.get(key) ?? []) observer(next);
+  };
+  const tag = prompt.match(/seeagents-draft-[a-z0-9-]+/)?.[0];
+  const reply = tag ? '```' + tag + '\nImprove review workflow\n\nAdd staging controls and diff comparison.\n```' : REPLY;
+  publish('', false);
+  setTimeout(() => appendExtra(key, 'user', prompt), 900);
+  await delay(700);
+  let i = 0;
+  while (i < reply.length) {
+    i = Math.min(reply.length, i + 4 + Math.floor(Math.random() * 40));
+    publish(reply.slice(0, i), false);
+    await delay(80 + Math.random() * 260);
   }
+  publish(reply, true);
+  await delay(1200);
+  appendExtra(key, 'assistant', reply);
+}
+
+export async function mockLive(provider: string, id: string, onSnap: (s: LiveSnapshot) => void, signal: AbortSignal, snapshotOnly = false): Promise<void> {
+  if (signal.aborted) return;
+  const key = `${provider}:${id}`;
+  onSnap(snapshots.get(key) ?? empty);
+  if (snapshotOnly || signal.aborted) return;
+  const listeners = subscribers.get(key) ?? new Set();
+  subscribers.set(key, listeners);
+  listeners.add(onSnap);
+  await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+  listeners.delete(onSnap);
+  if (!listeners.size) subscribers.delete(key);
 }
 const notFound = () => new ApiError(404, 'not found');
 const permPicks = new Map<string, Record<string, string>>();
@@ -126,6 +139,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
   const dashboard = () => buildDashboard(accounts, lang);
   const data = (body ?? {}) as Record<string, unknown>;
 
+  if (path === '/api/diagnostics/responsiveness') return [];
   if (seg[0] === 'usage') {
     if (EMPTY) return [];
     const days = Math.min(120, Math.max(1, Number(q.get('days') ?? 30)));
@@ -210,7 +224,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
       { provider: 'codex', id: 'old-2222', title: 'Add dark mode to settings', cwd: '/demo/web', folder: 'web', updated_at: new Date(Date.now() - 9 * day).toISOString() },
       { provider: 'claude', id: 'old-3333', title: 'Write release notes for 0.9', cwd: '/demo/docs', folder: 'docs', updated_at: new Date(Date.now() - 40 * day).toISOString() },
     ];
-    const items = all.filter((i) => words.every((w) => `${i.title} ${i.folder} ${i.cwd} ${i.provider}`.toLowerCase().includes(w)));
+    const items = all.filter(i => q.get('past') !== 'true' || Date.parse(i.updated_at) < Date.now() - 30 * day).filter((i) => words.every((w) => `${i.title} ${i.folder} ${i.cwd} ${i.provider}`.toLowerCase().includes(w)));
     return { items, total: items.length };
   }
   if (seg[0] === 'board') {
@@ -363,7 +377,11 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
       const running = m.session.status === 'running';
       m.session.managed = true;
       m.lastActivityAt = Date.now();
-      turns.set(`${m.session.provider}:${m.session.id}`, { prompt: String(data.prompt), at: Date.now() });
+      const key = `${m.session.provider}:${m.session.id}`;
+      const at = Date.now();
+      const queued = (replies.get(key) ?? Promise.resolve()).then(() => mockReply(key, String(data.prompt), at));
+      replies.set(key, queued);
+      void queued.finally(() => { if (replies.get(key) === queued) replies.delete(key); });
       return { ok: true, mode: running ? 'native_cli_queued' : 'native_cli', target: 'mock', auto_sent: true, hint: null };
     }
     if (seg[1] === 'stop') return { ok: true, stopped: true };

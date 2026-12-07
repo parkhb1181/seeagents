@@ -8,10 +8,10 @@ import type {
   SubagentSummary,
 } from '../types';
 
-export const STATUSES: AgentStatus[] = ['needs', 'running', 'failed', 'stopped', 'done'];
+export const STATUSES: AgentStatus[] = ['needs', 'running', 'failed', 'stopped', 'unknown', 'done'];
 
 /** Most urgent first — drives the tray expression and the tray list order. */
-export const URGENCY: AgentStatus[] = ['needs', 'failed', 'running', 'stopped', 'done'];
+export const URGENCY: AgentStatus[] = ['needs', 'failed', 'running', 'stopped', 'unknown', 'done'];
 
 export type GroupId = 'needs' | 'running' | 'attention' | 'done';
 export const GROUP_ORDER: GroupId[] = ['needs', 'running', 'attention', 'done'];
@@ -26,7 +26,7 @@ export const sessionKey = (s: PaneRef) => `${s.provider}:${s.id}`;
 export function groupOf(status: AgentStatus): GroupId {
   if (status === 'needs') return 'needs';
   if (status === 'running') return 'running';
-  if (status === 'failed' || status === 'stopped') return 'attention';
+  if (status === 'failed' || status === 'stopped' || status === 'unknown') return 'attention';
   return 'done';
 }
 
@@ -74,7 +74,7 @@ export function groupSessions(sessions: BoardSession[], query = ''): SessionGrou
   }
   // Within "attention", failures come before stalls; otherwise newest first.
   buckets.attention.sort((a, b) =>
-    a.status === b.status ? byRecent(a, b) : a.status === 'failed' ? -1 : 1,
+    Number(b.status === 'failed') - Number(a.status === 'failed') || byRecent(a, b),
   );
   for (const id of ['needs', 'running', 'done'] as const) buckets[id].sort(byRecent);
   return GROUP_ORDER.map((id) => ({ id, sessions: buckets[id] })).filter((g) => g.sessions.length > 0);
@@ -82,7 +82,7 @@ export function groupSessions(sessions: BoardSession[], query = ''): SessionGrou
 
 export function countStatuses(items: { status: AgentStatus }[]): StatusCounts {
   const c: StatusCounts = { running: 0, needs: 0, failed: 0, stopped: 0, done: 0 };
-  for (const it of items) c[it.status] += 1;
+  for (const it of items) c[it.status] = (c[it.status] ?? 0) + 1;
   return c;
 }
 
@@ -94,7 +94,7 @@ export function expressionFor(sessions: { status: AgentStatus }[]): Expression {
   if (c.needs) return 'needs';
   if (c.failed) return 'failed';
   if (c.running) return 'running';
-  if (c.done && !c.stopped) return 'done';
+  if (c.done && !c.stopped && !c.unknown) return 'done';
   return 'idle';
 }
 
@@ -241,7 +241,7 @@ export function tallySubagents(subs: Pick<SubagentSummary, 'status'>[]): Subagen
     if (s.status === 'running') out.running += 1;
     else if (s.status === 'needs') out.needs += 1;
     else if (s.status === 'failed') out.failed += 1;
-    else out.done += 1;
+    else if (s.status !== 'unknown') out.done += 1;
   }
   return out;
 }

@@ -19,9 +19,11 @@ tower-http = { version = "0.6", features = ["fs"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+memchr = "2"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 sha2 = "0.10"
 rand = "0.8"
 url = "2"
@@ -49,9 +51,13 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 portable-pty = "0.9"
 
 # Bringing the terminal / app window that owns a session to the front (POST /api/sessions/focus)
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Threading",
     "Win32_System_JobObjects",

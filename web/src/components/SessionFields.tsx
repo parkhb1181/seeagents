@@ -2,7 +2,7 @@ import { SegmentedControl, InlineError, Button } from './common';
 import { useMemo, useState } from 'react';
 import { api } from '../api';
 import { useSettings } from '../state/app';
-import { effortLabel } from './ModelCard';
+import { ModelCard, type ModelPick } from './ModelCard';
 import { phoneMode } from '../lib/phone';
 import { useT } from '../i18n';
 import type { BoardProvider, ModelsResp } from '../types';
@@ -58,65 +58,28 @@ export function ModelFields({
   provider,
   model,
   effort,
+  fast,
   onChange,
 }: {
   models: ModelsResp | null;
   provider: BoardProvider;
   model: string;
   effort: string;
-  onChange: (next: { model?: string; effort?: string }) => void;
+  fast?: string;
+  onChange: (next: Partial<ModelPick>) => void;
 }) {
-  const { t } = useT();
   const list = models?.[provider];
   if (!list) return null;
-  // A model's own levels (Antigravity, Codex), else the provider's.
-  const picked = list.models.find((m) => m.id === model);
-  const efforts = picked?.efforts.length ? picked.efforts : list.efforts;
-  return (
-    <div className="field-row">
-      <label className="field">
-        <span>{t('library.model')}</span>
-        <select
-          className="input"
-          value={model}
-          onChange={(e) => {
-            // A level the new model does not have goes back to the default.
-            const next = list.models.find((m) => m.id === e.target.value);
-            const keep = !effort || !next?.efforts.length || next.efforts.includes(effort);
-            onChange({ model: e.target.value, ...(keep ? {} : { effort: '' }) });
-          }}
-        >
-          <option value="">{t('library.defaultModel')}</option>
-          {list.models.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.label}
-            </option>
-          ))}
-        </select>
-      </label>
-      {efforts.length > 0 && (
-        <label className="field">
-          <span>{t('library.effort')}</span>
-          <select className="input" value={effort} onChange={(e) => onChange({ effort: e.target.value })}>
-            <option value="">{t('library.defaultModel')}</option>
-            {efforts.map((x) => (
-              <option key={x} value={x}>
-                {effortLabel(t, x)}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
-    </div>
-  );
+  const chosen = { model, effort, fast: fast || '' };
+  return <ModelCard inline includeDefault showFast={fast !== undefined} list={list} chosen={chosen}
+    current={{ ...chosen, model: model || list.default_model || '', effort: effort || list.default_effort || '' }}
+    onChange={onChange} onReset={() => onChange({ model: '', effort: '', ...(fast === undefined ? {} : { fast: '' }) })} />;
 }
 
-const AGENT_NAMES: Record<BoardProvider, string> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
+export const agentNames: Record<BoardProvider, string> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
 
-export function ProviderField<P extends BoardProvider>({ value, onChange, options }: { value: P; onChange: (p: P) => void; options: readonly P[] }) {
+export function ProviderField<P extends BoardProvider>({ value, onChange, options }: { value: P | null; onChange: (p: P) => void; options: readonly P[] }) {
   const { t } = useT();
-  return (
-    <SegmentedControl label={t('library.agentLabel')} value={value} onChange={onChange}
-      options={options.map(p => ({ value: p, label: <><ProviderMark provider={p} /> {AGENT_NAMES[p]}</> }))} />
-  );
+  return <div className="mc-providers"><SegmentedControl group="radiogroup" label={t('library.agentLabel')} value={value} onChange={onChange}
+    options={options.map(p => ({ value: p, label: <><ProviderMark provider={p} size={16} /> {agentNames[p]}</> }))} /></div>;
 }

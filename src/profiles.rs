@@ -207,7 +207,9 @@ pub fn drop_login(id: &str) {
 
 /// The email a CLI home is signed in to, when it has a login.
 pub fn login_email(dir: &Path) -> Option<String> {
-    has_claude_login(dir).then(|| claude_login_email(dir)).flatten()
+    has_claude_login(dir)
+        .then(|| claude_login_email(dir))
+        .flatten()
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct ProfileView {

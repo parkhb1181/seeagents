@@ -1,12 +1,10 @@
-import { IconButton } from './common';
 import type { ReactNode } from 'react';
-import { BarChart3, Gauge, Settings as Gear, Zap } from 'lucide-react';
+import { Gauge, Settings as Gear, Zap } from 'lucide-react';
 import { useT } from '../i18n';
 import { dateFormat, fmtPercent, fmtTime, maskEmails, quotaLevel, rankedAccounts, secondsUntil, type Lang } from '../lib/format';
 import { percentLeft, headlineWindow, windowLabel } from '../lib/quota';
 import { QuotaRing, useWindowNames } from './QuotaRing';
 import { useDashboard, useSettings } from '../state/app';
-import { phoneMode } from '../lib/phone';
 import type { PublicAccount } from '../types';
 import { ProviderMark } from './ui';
 
@@ -26,8 +24,8 @@ function footName(a: PublicAccount, all: PublicAccount[]): string {
   return twins.length > 1 && a.label?.trim() ? a.label.trim() : base;
 }
 
-/** Bottom of the sidebar: a small ring per account for its plan-wide limit (% left), then the agent, account, usage and settings controls. */
-export function SidebarFoot({ compact, usageOn, onUsage, agents }: { compact: boolean; usageOn: boolean; onUsage: () => void; agents?: ReactNode }) {
+/** Bottom of the sidebar: a small ring per account for its plan-wide limit (% left), then the default agent, account and settings controls. */
+export function SidebarFoot({ compact, accountsOpen, agents }: { compact: boolean; accountsOpen: boolean; agents?: ReactNode }) {
   const { t, lang } = useT();
   const dashboard = useDashboard();
   const { settings } = useSettings();
@@ -43,25 +41,13 @@ export function SidebarFoot({ compact, usageOn, onUsage, agents }: { compact: bo
     .filter((v): v is number => typeof v === 'number')
     .sort((x, y) => x - y)[0];
   const railLevel = quotaLevel(lowest);
-  // The usage page lives here (not in the top menu): it belongs with the limits.
-  const usage = (
-    <IconButton
-      className={usageOn ? 'on' : undefined}
-      label={t('usage.title')}
-      aria-pressed={usageOn}
-      onClick={onUsage}
-    >
-      <BarChart3 size={16} aria-hidden="true" />
-    </IconButton>
-  );
   if (compact) {
     return (
       <div className="rail-foot">
         {agents}
-        <a href="#/accounts" className={`icon-btn rail-gauge lv-${railLevel}`} aria-label={t('nav.accounts')} title={t('nav.accounts')}>
+        <a href="#/accounts" aria-current={accountsOpen ? 'page' : undefined} className={`icon-btn rail-gauge lv-${railLevel}`} aria-label={t('nav.accounts')} title={t('nav.accounts')}>
           <Gauge size={16} aria-hidden="true" />
         </a>
-        {!phoneMode() && usage}
         <a href="#/settings" className="icon-btn" aria-label={t('nav.settings')} title={t('nav.settings')}>
           <Gear size={16} aria-hidden="true" />
         </a>
@@ -108,12 +94,11 @@ export function SidebarFoot({ compact, usageOn, onUsage, agents }: { compact: bo
       )}
       <div className="foot-row">
         {agents}
-        <a href="#/accounts" className="foot-link" title={t('nav.accounts')}>
+        <a href="#/accounts" aria-current={accountsOpen ? 'page' : undefined} className="foot-link" title={t('nav.accounts')}>
           <Gauge size={15} aria-hidden="true" />
           <span>{t('nav.accounts')}</span>
           {more > 0 && <span className="foot-more">+{more}</span>}
         </a>
-        {!phoneMode() && usage}
         <a href="#/settings" className="icon-btn" aria-label={t('nav.settings')} title={t('nav.settings')}>
           <Gear size={16} aria-hidden="true" />
         </a>

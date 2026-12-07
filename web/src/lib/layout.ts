@@ -1,10 +1,11 @@
 import type { LayoutPane, LayoutState } from '../types';
 
-export const MAX_PANES = 4;
+export const PANES_PER_DISPLAY = 4;
+export const MAX_SAVED_PANES = 16;
 /** Pane widths (and heights) are integer weights; a full row (column) adds up to this. */
 export const SIZE_TOTAL = 10000;
 /** No pane gets narrower (or shorter) than this share. */
-export const MIN_SIZE = 1200;
+export const minSize = (count: number) => Math.min(1200, Math.floor(SIZE_TOTAL / (2 * count)));
 
 export const EMPTY_LAYOUT: LayoutState = { view: 'split', panes: [], focus: 0, sidebarOpen: true };
 
@@ -50,13 +51,13 @@ export function validSizes(sizes: unknown, count: number): number[] | null {
   return scaleSizes(sizes as number[]);
 }
 
-/** Scale weights to add up to SIZE_TOTAL, each at least MIN_SIZE (when that fits). */
+/** Scale weights to add up to SIZE_TOTAL, leaving every pane room to resize. */
 export function scaleSizes(sizes: number[]): number[] {
   const count = sizes.length;
   if (count === 0) return [];
   const sum = sizes.reduce((a, b) => a + Math.max(0, b), 0) || count;
   let out = sizes.map((n) => (Math.max(0, n) / sum) * SIZE_TOTAL);
-  const floor = MIN_SIZE * count <= SIZE_TOTAL ? MIN_SIZE : SIZE_TOTAL / count;
+  const floor = minSize(count);
   // Raise narrow panes to the floor, taking the space from the wide ones.
   for (let pass = 0; pass < count; pass++) {
     const low = out.filter((n) => n < floor).length;
@@ -200,7 +201,7 @@ function findInGrid(grid: Grid, ref: LayoutPane): { col: number; row: number } |
   return null;
 }
 
-/** Drop malformed entries and duplicates, cap at MAX_PANES, clamp focus. */
+/** Drop malformed entries and duplicates, cap at the storage limit regardless of connected displays, clamp focus. */
 export function normalizeLayout(input: Partial<LayoutState> | null | undefined): LayoutState {
   const panes: LayoutPane[] = [];
   const raw = Array.isArray(input?.panes) ? input.panes : [];
@@ -210,7 +211,7 @@ export function normalizeLayout(input: Partial<LayoutState> | null | undefined):
       if (typeof (p as { cwd?: unknown }).cwd !== 'string' || !(p as { cwd: string }).cwd) continue;
     } else if (p.provider !== 'claude' && p.provider !== 'codex' && p.provider !== 'antigravity') continue;
     if (indexOf(panes, p) >= 0) continue;
-    if (panes.length >= MAX_PANES) break;
+    if (panes.length >= MAX_SAVED_PANES) break;
     panes.push(pick(p));
   }
   const base: LayoutState = {
@@ -254,7 +255,7 @@ export function startsWithoutLayout(restoreLayout: boolean): boolean {
   return first && !restoreLayout;
 }
 
-export function layoutReducer(state: LayoutState, action: LayoutAction): LayoutState {
+export function reduceLayout(paneLimit: number, state: LayoutState, action: LayoutAction): LayoutState {
   const last = Math.max(0, state.panes.length - 1);
   switch (action.type) {
     case 'open': {
@@ -265,7 +266,7 @@ export function layoutReducer(state: LayoutState, action: LayoutAction): LayoutS
       // A sidebar click is not an explicit terminal close. Keep terminal tabs
       // alive when opening a conversation from the list.
       if (state.panes[focus].provider === 'terminal') {
-        if (state.panes.length < MAX_PANES) return layoutReducer(state, { type: 'split', index: focus, ref: action.ref });
+        if (state.panes.length < paneLimit) return reduceLayout(paneLimit, state, { type: 'split', index: focus, ref: action.ref });
         focus = state.panes.findIndex((p) => p.provider !== 'terminal');
         if (focus < 0) return state;
       }
@@ -293,7 +294,7 @@ export function layoutReducer(state: LayoutState, action: LayoutAction): LayoutS
       if (same(target, action.ref)) return state.focus === i ? state : { ...state, focus: i };
       const moving = indexOf(state.panes, action.ref) >= 0;
       // Moving an open pane does not count against the limit.
-      if (!moving && state.panes.length >= MAX_PANES) return state;
+      if (!moving && state.panes.length >= paneLimit) return state;
       const grid = toGrid(state);
       if (moving) removeFromGrid(grid, action.ref);
       const cell = findInGrid(grid, target);
@@ -334,7 +335,7 @@ export function layoutReducer(state: LayoutState, action: LayoutAction): LayoutS
     }
     case 'closeRef': {
       const index = indexOf(state.panes, action.ref);
-      return index < 0 ? state : layoutReducer(state, { type: 'close', index });
+      return index < 0 ? state : reduceLayout(paneLimit, state, { type: 'close', index });
     }
     case 'move': {
       const n = state.panes.length;

@@ -1,3 +1,4 @@
+import { requestDeadline } from '../lib/requestDeadline';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { phoneMode } from '../lib/phone';
 import { cachePhoneConversation, readPhoneConversation, clearPhoneSnapshots } from '../lib/phoneCache';
@@ -27,6 +28,8 @@ export interface SessionEventsState {
   loadEarlier: () => void;
   readMore?: (key: string) => void;
   refresh: () => void;
+  verifyVisit?: () => number;
+  verifiedThrough?: number;
 }
 
 /** The last events of recently viewed sessions: switching back paints at once, then refreshes. */
@@ -120,21 +123,23 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
     setOlder('idle');
   }, [phone, reading]);
   const [missing, setMissing] = useState(false);
-  const verify = useRef(false);
+  const requested = useRef(0);
+  const verified = useRef(0);
+  const [verifiedThrough, setVerifiedThrough] = useState(0);
   const poll = usePoll(async (signal) => {
-    const fresh = verify.current;
-    verify.current = false;
+    const request = requested.current;
+    const fresh = request > verified.current;
     const read = (before?: number) => api.getSessionEvents(provider, id, before, signal, fresh && before === undefined);
     const newest = await read();
     // A stale phone cache must not hold the newest page behind up to four
     // sequential relay reads. Older history remains available through the pager.
     const page = phone ? newest : await fillEventGap(newest, historyRef.current.events.at(-1)?.offset, read);
-    return { page, readUnder: redact };
+    return { page, readUnder: redact, request };
   }, interval, {
     key: `${key}|${redact}`,
     enabled: reading && !(stopOnMissing && missing),
     pauseWhenHidden: phone,
-    share: (prev, next) => prev?.page === next.page && prev.readUnder === next.readUnder ? prev : next,
+    share: (prev, next) => prev?.page === next.page && prev.readUnder === next.readUnder && prev.request === next.request ? prev : next,
     // A hidden window only keeps a slow heartbeat.
     hiddenFloor: 60_000,
   });
@@ -145,17 +150,25 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
   }, [poll.error, stopOnMissing]);
   const page = poll.data?.readUnder === redact ? poll.data.page : undefined;
   const newestApplied = useRef<typeof page>(undefined);
+  const [appliedUnder, setAppliedUnder] = useState<boolean>();
   useEffect(() => {
-    if (!page || newestApplied.current === page) return;
+    if (!page) return;
+    const request = poll.data?.request ?? 0;
+    if (request > verified.current) {
+      verified.current = request;
+      setVerifiedThrough(request);
+    }
+    if (newestApplied.current === page) return;
     const firstPage = newestApplied.current === undefined;
     newestApplied.current = page;
     const prior = historyRef.current;
     const next = applyNewestPage(prior, page, phone && firstPage);
     commitHistory(next);
+    setAppliedUnder(redact);
     if (prior.events[0] && next.events[0] && next.events[0].offset < prior.events[0].offset) {
       setEarlierRevision(n => n + 1);
     }
-  }, [page, phone, commitHistory]);
+  }, [page, poll.data?.request, phone, redact, commitHistory]);
 
   const loadEarlier = useCallback(() => {
     const before = historyRef.current.cursor;
@@ -164,7 +177,8 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
     const ctl = new AbortController();
     paging.current = ctl;
     setOlder('loading');
-    api.getSessionEvents(provider, id, before, AbortSignal.any([ctl.signal, AbortSignal.timeout(30_000)])).then(
+    const deadline = requestDeadline(ctl.signal, 30_000);
+    api.getSessionEvents(provider, id, before, deadline.signal).then(
       (page) => {
         if (ctl.signal.aborted || generation !== readGeneration.current) return;
         try {
@@ -183,6 +197,7 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
         if (!ctl.signal.aborted && generation === readGeneration.current) setOlder('error');
       },
     ).finally(() => {
+      deadline.close();
       if (paging.current === ctl) paging.current = null;
     });
   }, [provider, id, commitHistory, reading]);
@@ -251,11 +266,12 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
   }) : events, [events, bodies, revision]);
 
   const refresh = useCallback(() => {
-    verify.current = true;
+    const request = ++requested.current;
     if (stopOnMissing) setMissing(false);
     poll.refresh();
+    return request;
   }, [poll.refresh, stopOnMissing]);
-  const synced = page !== undefined;
+  const synced = page !== undefined && appliedUnder === redact;
   return useMemo(
     () => ({
       events: displayed,
@@ -269,9 +285,11 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
       partial,
       activeRun,
       synced,
+      verifiedThrough,
+      verifyVisit: refresh,
       loadEarlier,
       refresh,
     }),
-    [displayed, readMore, hasOlder, cursor, earlierRevision, older, poll.loading, poll.error, partial, activeRun, synced, loadEarlier, refresh],
+    [displayed, readMore, hasOlder, cursor, earlierRevision, older, poll.loading, poll.error, partial, activeRun, synced, verifiedThrough, loadEarlier, refresh],
   );
 }

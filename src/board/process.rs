@@ -159,14 +159,11 @@ pub struct SessionProbe<'a> {
     pub kind: LogKind,
     pub session_id: &'a str,
     pub cwd: &'a str,
-    /// Last write, seconds since the Unix epoch.
-    pub modified: u64,
 }
 
 /// Decide for every session whether a live writer owns it.
 ///
-/// With N single-session processes in a cwd, only the N most recently written
-/// sessions of that kind in that cwd are attributed (a process writes one session).
+/// A cwd match is decisive only when both the process and session are unique.
 pub fn attribute_writers(sessions: &[SessionProbe], snapshot: &ProcessSnapshot) -> Vec<Writer> {
     let mut writers = vec![Writer::Absent; sessions.len()];
     let registry_pids: Vec<u32> = snapshot
@@ -200,19 +197,28 @@ pub fn attribute_writers(sessions: &[SessionProbe], snapshot: &ProcessSnapshot) 
             *pool.entry((process.kind, normalize_path(cwd))).or_default() += 1;
         }
     }
-    let mut order: Vec<usize> = (0..sessions.len()).collect();
-    order.sort_by(|a, b| sessions[*b].modified.cmp(&sessions[*a].modified));
-    for i in order {
-        let session = &sessions[i];
-        if attributed[i] || session.cwd.is_empty() {
-            continue;
+    let mut candidates: HashMap<(LogKind, String), Vec<usize>> = HashMap::new();
+    for (index, session) in sessions.iter().enumerate() {
+        if !attributed[index] && !session.cwd.is_empty() {
+            candidates
+                .entry((session.kind, normalize_path(session.cwd)))
+                .or_default()
+                .push(index);
         }
-        if let Some(left) = pool.get_mut(&(session.kind, normalize_path(session.cwd)))
-            && *left > 0
-        {
-            *left -= 1;
-            writers[i] = Writer::Alive;
-            attributed[i] = true;
+    }
+    for (key, indices) in candidates {
+        if let Some(count) = pool.get(&key) {
+            // A folder can contain old sessions as well as the active one.
+            // Only a single candidate and a single process give a unique match.
+            let writer = if indices.len() == 1 && *count == 1 {
+                Writer::Alive
+            } else {
+                Writer::Unknown
+            };
+            for index in indices {
+                writers[index] = writer;
+                attributed[index] = true;
+            }
         }
     }
 
@@ -413,7 +419,10 @@ fn probe() -> ProcessSnapshot {
         snapshot.claude_registry_present = registry.is_dir();
         snapshot.claude_sessions = read_claude_registry(&registry, &live);
     }
-    for home in crate::profiles::homes() {
+    let configured = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    for home in configured.into_iter().chain(crate::profiles::homes()) {
         let registry = home.join("sessions");
         snapshot.claude_registry_present |= registry.is_dir();
         for (id, entry) in read_claude_registry(&registry, &live) {
@@ -618,19 +627,16 @@ mod tests {
                 kind: LogKind::Claude,
                 session_id: "live",
                 cwd: "/work/a",
-                modified: 5,
             },
             SessionProbe {
                 kind: LogKind::Claude,
                 session_id: "dead",
                 cwd: "/work/a",
-                modified: 9,
             },
             SessionProbe {
                 kind: LogKind::Claude,
                 session_id: "other",
                 cwd: "/work/a",
-                modified: 7,
             },
         ];
         // pid 10 is explained by the registry, so it is not reused for a cwd match.
@@ -641,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn cwd_match_attributes_only_as_many_sessions_as_processes() {
+    fn ambiguous_cwd_cannot_identify_the_writer() {
         let mut snapshot = ProcessSnapshot::reliable_empty();
         snapshot
             .processes
@@ -654,30 +660,31 @@ mod tests {
                 kind: LogKind::Codex,
                 session_id: "old",
                 cwd: "/work/proj",
-                modified: 10,
             },
             SessionProbe {
                 kind: LogKind::Codex,
                 session_id: "new",
                 cwd: "/work/proj",
-                modified: 20,
             },
             SessionProbe {
                 kind: LogKind::Codex,
                 session_id: "elsewhere",
                 cwd: "/work/other",
-                modified: 30,
             },
             SessionProbe {
                 kind: LogKind::Claude,
                 session_id: "c",
                 cwd: "/work/proj",
-                modified: 1,
             },
         ];
         assert_eq!(
             attribute_writers(&sessions, &snapshot),
-            [Writer::Absent, Writer::Alive, Writer::Absent, Writer::Alive]
+            [
+                Writer::Unknown,
+                Writer::Unknown,
+                Writer::Absent,
+                Writer::Alive
+            ]
         );
     }
 
@@ -692,19 +699,16 @@ mod tests {
                 kind: LogKind::Codex,
                 session_id: "a",
                 cwd: "/work/proj",
-                modified: 2,
             },
             SessionProbe {
                 kind: LogKind::Codex,
                 session_id: "b",
                 cwd: "/work/none",
-                modified: 1,
             },
             SessionProbe {
                 kind: LogKind::Claude,
                 session_id: "c",
                 cwd: "",
-                modified: 1,
             },
         ];
         assert_eq!(
@@ -723,7 +727,6 @@ mod tests {
             kind: LogKind::Codex,
             session_id: "a",
             cwd: "/work/proj",
-            modified: 2,
         }];
         assert_eq!(attribute_writers(&sessions, &snapshot), [Writer::Unknown]);
     }
@@ -738,7 +741,6 @@ mod tests {
             kind: LogKind::Claude,
             session_id: "dead",
             cwd: "/work/proj",
-            modified: 2,
         }];
         assert_eq!(attribute_writers(&sessions, &snapshot), [Writer::Unknown]);
         snapshot.claude_registry_present = true;

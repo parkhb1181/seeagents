@@ -1193,6 +1193,13 @@ mod tests {
         conn: Connection,
     }
 
+    impl Fixture {
+        fn cleanup(self) {
+            drop(self.conn);
+            fs::remove_dir_all(self.dir).unwrap();
+        }
+    }
+
     fn fixture(name: &str) -> Fixture {
         let dir = tmp(name);
         let claude = dir.join("claude");
@@ -1222,7 +1229,7 @@ mod tests {
             &antigravity::transcript_path(&agy, id),
             &[
                 json!({"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Plan the quarterly roadmap"}),
-                json!({"type":"PLANNER_RESPONSE","content":"Roadmap drafted with milestones","tool_calls":[{"name":"read_file","args":{"Path":"/work/planning/roadmap.md"}}]}),
+                json!({"type":"PLANNER_RESPONSE","content":"Roadmap drafted with milestones","tool_calls":[{"name":"read_file","args":{"Path":dir.join("planning").join("roadmap.md")}}]}),
             ],
         );
         let roots = Roots {
@@ -1263,7 +1270,7 @@ mod tests {
             })
             .is_empty()
         );
-        fs::remove_dir_all(&f.dir).ok();
+        f.cleanup();
     }
 
     #[test]
@@ -1292,7 +1299,7 @@ mod tests {
         assert!(find(&f, "theme.css").is_empty());
         assert!(find(&f, "secret env").is_empty());
         assert!(find(&f, " ").is_empty());
-        fs::remove_dir_all(&f.dir).ok();
+        f.cleanup();
     }
 
     #[test]
@@ -1304,7 +1311,7 @@ mod tests {
         );
         pass(&mut f);
         assert!(find(&f, "orphaned agent").is_empty());
-        fs::remove_dir_all(&f.dir).ok();
+        f.cleanup();
     }
 
     #[test]
@@ -1328,7 +1335,7 @@ mod tests {
                 .hits
                 .is_empty()
         );
-        fs::remove_dir_all(&f.dir).ok();
+        f.cleanup();
     }
 
     #[test]
@@ -1357,7 +1364,7 @@ mod tests {
         fs::remove_file(&file).unwrap();
         assert_eq!(pass(&mut f).removed, 1);
         assert!(find(&f, "invoice").is_empty());
-        fs::remove_dir_all(&f.dir).ok();
+        f.cleanup();
     }
 
     #[test]
@@ -1372,7 +1379,7 @@ mod tests {
         pass(&mut f);
         let hit = &find(&f, "deploy with")[0];
         assert!(!hit.snippet.contains("abcdefghijklmnop"), "{}", hit.snippet);
-        fs::remove_dir_all(&f.dir).ok();
+        f.cleanup();
     }
 
     #[test]
@@ -1410,7 +1417,7 @@ mod tests {
         fs::remove_file(copy).unwrap();
         pass(&mut f);
         assert_eq!(find(&f, "provider:claude project:billing").len(), 1);
-        fs::remove_dir_all(&f.dir).unwrap();
+        f.cleanup();
     }
 
     #[test]
@@ -1431,7 +1438,7 @@ mod tests {
                 "{q}"
             );
         }
-        fs::remove_dir_all(&f.dir).ok();
+        f.cleanup();
     }
 
     #[test]
@@ -1455,7 +1462,7 @@ mod tests {
         assert_eq!(hit.len(), 1);
         assert_eq!(hit[0].matches, 1);
         assert_eq!(find(&f, "quar\0terly").len(), 1);
-        fs::remove_dir_all(&f.dir).ok();
+        f.cleanup();
     }
 
     #[test]
@@ -1498,6 +1505,6 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
-        fs::remove_dir_all(&f.dir).ok();
+        f.cleanup();
     }
 }

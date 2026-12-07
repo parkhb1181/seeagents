@@ -133,13 +133,11 @@ fn default_claude_email() -> Option<String> {
     claude_login_email(&home).or_else(|| claude_login_email(&home.join(".claude")))
 }
 pub(crate) fn has_claude_login(dir: &Path) -> bool {
-    if dir.join(".credentials.json").is_file() {
-        return true;
-    }
+    let has_file = dir.join(".credentials.json").is_file();
     #[cfg(all(target_os = "macos", not(test)))]
-    {
+    if !has_file {
         let hash = format!("{:x}", Sha256::digest(dir.as_os_str().as_encoded_bytes()));
-        std::process::Command::new("/usr/bin/security")
+        return std::process::Command::new("/usr/bin/security")
             .args([
                 "find-generic-password",
                 "-s",
@@ -149,10 +147,9 @@ pub(crate) fn has_claude_login(dir: &Path) -> bool {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .is_ok_and(|s| s.success())
+            .is_ok_and(|s| s.success());
     }
-    #[cfg(any(not(target_os = "macos"), test))]
-    false
+    has_file
 }
 pub(crate) fn command(dir: &Path, args: &str) -> String {
     let d = dir.display().to_string();

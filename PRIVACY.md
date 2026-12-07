@@ -39,6 +39,7 @@ setting on:
 
 Conversation content, prompts and file contents leave this computer only through something you start or turn on:
 
+- **Session messages and handoffs** go to the selected agent through its provider. Switching agents sends a summary of recent conversation context to the new provider. Local session mode blocks SeeAgents phone access, external notifications and opening sessions in provider apps. Model requests remain subject to the provider’s retention policy.
 - **Delegation** (`seeagents delegate`, the delegation skill or MCP tool) hands the task text to the other
   provider's official CLI, which sends it to that provider like any session you run yourself.
 - **Phone access**: a paired phone reads and sends session content. Over the relay it is end-to-end encrypted
@@ -47,7 +48,7 @@ Conversation content, prompts and file contents leave this computer only through
 - **External notifications** (ntfy or a webhook) send what you chose in Settings, such as session titles and
   projects.
 
-Login tokens, emails and file paths are never sent anywhere except a token to its own provider.
+SeeAgents sends a provider login token only to the provider that issued it. Prompts, handoff context and notifications can contain project paths or other details you include.
 
 ## What it stores
 
@@ -56,7 +57,9 @@ settings, connected-account records (OAuth tokens you added through SeeAgents, f
 macOS/Linux), the local conversation-text search index (`search.db`, permission 0600 on macOS/Linux),
 and error logs. The index contains user/assistant message text for enabled transcript folders, updates locally
 in the background, and applies the current secret-redaction setting when displaying search results. Logs contain error types and code locations only — never conversation text,
-tokens or emails. Delete the folder to remove everything.
+tokens or emails.
+
+For chat recovery, `chat-recovery.sqlite3` records send receipts and the last saved reply. Pending message and reply bodies are encrypted. `conversation-links.json` associates the provider session IDs that make up a continued chat. The web UI also keeps local drafts so it can restore an unfinished message after a restart. Provider-managed transcripts remain in the provider’s own log folders.
 
 ## Local API
 

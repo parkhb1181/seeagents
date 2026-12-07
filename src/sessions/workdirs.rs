@@ -456,7 +456,10 @@ mod tests {
         fs::create_dir_all(&project).unwrap();
         let file = project.join("session.jsonl");
         let cwd = f.0.home.join("Claude/scratch-workspaces/removed");
-        let bad = cwd.join("../outside");
+        let bad = without_verbatim_prefix(cwd.clone())
+            .join("..")
+            .join("outside");
+        assert!(bad.components().any(|c| c == Component::ParentDir));
         let mut log = File::create(&file).unwrap();
         writeln!(log, "{}", json!({"type":"user","cwd":cwd})).unwrap();
         writeln!(

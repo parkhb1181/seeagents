@@ -779,6 +779,7 @@ mod tests {
         run(&dir, &["config", "user.email", "test@invalid"]);
         run(&dir, &["config", "commit.gpgSign", "false"]);
         run(&dir, &["config", "core.hooksPath", ".git/no-hooks"]);
+        run(&dir, &["config", "core.autocrlf", "false"]);
         dir
     }
 
@@ -862,7 +863,7 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "ONE\n").unwrap();
         std::fs::write(dir.join("sub/b.txt"), "TWO\n").unwrap();
         std::fs::write(dir.join("sub/new.txt"), "new\n").unwrap();
-        std::fs::write(dir.join("*"), "star\n").unwrap();
+        std::fs::write(dir.join("[ab].txt"), "literal\n").unwrap();
 
         // A path that is not a change is refused; a wildcard name is taken literally.
         assert_eq!(
@@ -871,11 +872,11 @@ mod tests {
                 .unwrap_err(),
             "not_changed"
         );
-        files_dir(&dir, Action::Stage, &["*".into()], None)
+        files_dir(&dir, Action::Stage, &["[ab].txt".into()], None)
             .await
             .unwrap();
-        assert_eq!(staged_names(&dir).await, "*\n");
-        files_dir(&dir, Action::Unstage, &["*".into()], None)
+        assert_eq!(staged_names(&dir).await, "[ab].txt\n");
+        files_dir(&dir, Action::Unstage, &["[ab].txt".into()], None)
             .await
             .unwrap();
         assert_eq!(staged_names(&dir).await, "");

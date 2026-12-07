@@ -505,7 +505,7 @@ pub fn close_all() -> Vec<tokio::sync::watch::Receiver<bool>> {
 }
 
 /// Ids of the terminals running now.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn open_ids() -> Vec<String> {
     let mut ids: Vec<_> = registry()
         .lock()

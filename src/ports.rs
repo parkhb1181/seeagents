@@ -26,6 +26,7 @@ pub struct Listening {
 }
 
 /// `lsof -Fpcn` output: `p<pid>`, `c<command>`, then one `n<addr>:<port>` per socket.
+#[cfg(any(not(windows), test))]
 pub fn parse_lsof(text: &str) -> Vec<(u32, String, String, u16)> {
     let mut out = Vec::new();
     let (mut pid, mut cmd) = (0u32, String::new());

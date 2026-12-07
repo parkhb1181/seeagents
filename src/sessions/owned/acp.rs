@@ -2318,7 +2318,7 @@ pub async fn holds(id: &str) -> bool {
 /// Stop the turn of an owned conversation: `session/cancel`, waiting messages dropped,
 /// waiting asks answered `cancelled`; the process is ended if the turn does not end
 /// within a few seconds. `false` when it is not ours.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub async fn stop(id: &str) -> bool {
     stop_result(id).await == super::StopResult::Stopped
 }

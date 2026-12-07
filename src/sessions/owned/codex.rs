@@ -2149,7 +2149,7 @@ pub(crate) async fn start_bound(
 /// the stopped turn ends. `false` when nothing of ours runs or Codex refused (the
 /// error is noted on the thread and the queue kept).
 /// Follows Orca (stablyai/orca, MIT): src/main/native-chat/agent-session-journal/queued-messages/queued-message-pause.ts
-#[cfg(test)]
+#[cfg(all(test, unix))]
 async fn stop(thread: &str) -> bool {
     stop_result(thread).await == super::StopResult::Stopped
 }

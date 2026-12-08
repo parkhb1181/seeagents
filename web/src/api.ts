@@ -77,7 +77,9 @@ export class ApiError extends Error {
 
 function responseError(status: number, body: unknown): ApiError {
   const err = body as { error?: unknown; field?: unknown; message?: unknown } | null | undefined;
-  const detail = (err?.error === 'cli_unavailable' || err?.error === 'goal_failed') && typeof err.message === 'string' && err.message;
+  const showDetail = typeof err?.error === 'string' &&
+    ['cli_unavailable', 'goal_failed', 'trash_failed', 'session_still_running'].includes(err.error);
+  const detail = showDetail && typeof err?.message === 'string' && err.message;
   return new ApiError(status, detail || (typeof err?.error === 'string' ? err.error : `HTTP ${status}`),
     typeof err?.field === 'string' ? err.field : undefined, body);
 }
@@ -134,7 +136,8 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
     }
   }
   const headers: Record<string, string> = { Accept: 'application/json' };
-  if (init.body !== undefined) headers['Content-Type'] = 'application/json';
+  const binary = init.body instanceof Blob ? init.body : undefined;
+  if (init.body !== undefined) headers['Content-Type'] = binary ? 'application/octet-stream' : 'application/json';
   // Every state-changing request carries this header; the backend rejects cross-site posts without it.
   if (method !== 'GET') headers['X-SeeAgents'] = '1';
   // This user's API token: other accounts on the computer can reach loopback too.
@@ -148,7 +151,7 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
       headers,
       signal: init.signal,
       keepalive: init.keepalive,
-      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      body: binary ?? (init.body === undefined ? undefined : JSON.stringify(init.body)),
       // Remembered answers are revalidated by hand, never served from the HTTP cache.
       ...(remember ? { cache: 'no-store' as RequestCache } : {}),
     });
@@ -247,7 +250,9 @@ export const api = {
     return { ...result, approvals };
   },
   /** Past sessions of any age, newest first, matching every word of `q`. */
-  getHistory: (q: string, limit = 60, past = false) => request<HistoryPage>(`/api/history?q=${enc(q)}&limit=${limit}${past ? '&past=true' : ''}`),
+  getHistory: (q: string, limit = 60, past = false, folder?: string, exclude?: string[], hideAgentRuns = false) =>
+    exclude?.length ? post<HistoryPage>('/api/history', { q, limit, past, folder, exclude, hide_agent_runs: hideAgentRuns }) :
+      request<HistoryPage>(`/api/history?q=${enc(q)}&limit=${limit}${past ? '&past=true' : ''}${hideAgentRuns ? '&hide_agent_runs=true' : ''}${folder ? '&folder=' + enc(folder) : ''}`),
   // ── library: search, artifacts, skills and plugins, schedules ──
   search: (q: string, limit = 40) => request<SearchPage>(`/api/search?q=${enc(q)}&limit=${limit}`),
   getArtifacts: (days = 14) => request<Artifact[]>(`/api/artifacts?days=${days}`),
@@ -280,6 +285,7 @@ export const api = {
   getUsage: (days: number, signal?: AbortSignal) => request<UsageRow[]>(`/api/usage?days=${days}`, { signal }),
   getPorts: (signal = AbortSignal.timeout(30_000)) => request<Listening[]>('/api/ports', { signal }),
   attachmentPreview: (name: string, signal?: AbortSignal) => request<{ data: string }>(`/api/attachments/${enc(name)}/preview`, { signal }),
+  attachFile: (file: File) => request<{ path: string }>(`/api/attachments/file?name=${enc(file.name)}`, { method: 'POST', body: file }),
   attachImage: (data: string) => post<{ path: string }>('/api/attachments', { data }),
   getNotices: (since: number, signal?: AbortSignal) => request<NoticesPage>(`/api/notices?since=${since}`, { signal }),
   openUrl: (url: string) => post<{ ok: boolean }>('/api/open-url', { url }),

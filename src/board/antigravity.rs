@@ -1,6 +1,6 @@
 //! Antigravity (Google's agent app and `agy` CLI) conversations on the board.
 //!
-//! Strictly read-only over `~/.gemini/antigravity`: the conversation list comes from
+//! Discovery is read-only over `~/.gemini/antigravity`: the conversation list comes from
 //! `conversation_summaries.db` (opened read-only), the steps from
 //! `brain/<id>/.system_generated/logs/transcript.jsonl`. When the database cannot be
 //! read, the brain folders are scanned instead. Every string that leaves is redacted.
@@ -72,6 +72,36 @@ pub fn transcript_of(roots: &Roots, id: &str) -> Option<PathBuf> {
         .iter()
         .map(|root| transcript_path(root, id))
         .find(|path| path.is_file())
+}
+
+/// The board merges app and CLI copies with the same id. Only their exported
+/// transcripts belong to this action; the native databases and artifacts stay put.
+pub(super) fn trash_transcripts(roots: &Roots, id: &str) -> Result<Vec<PathBuf>, String> {
+    if !is_safe_id(id) {
+        return Err("invalid session id".into());
+    }
+    let mut targets = Vec::new();
+    for root in &roots.antigravity {
+        let path = transcript_path(root, id);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.to_string()),
+            Ok(metadata) if !metadata.is_file() => return Err("invalid transcript file".into()),
+            Ok(_) => {}
+        }
+        let actual = path.canonicalize().map_err(|e| e.to_string())?;
+        let root = root.canonicalize().map_err(|e| e.to_string())?;
+        if actual != transcript_path(&root, id) {
+            return Err("session transcript path was redirected".into());
+        }
+        if !targets.contains(&actual) {
+            targets.push(actual);
+        }
+    }
+    if targets.is_empty() {
+        return Err("session transcript not found".into());
+    }
+    Ok(targets)
 }
 
 fn db_bool(value: rusqlite::types::ValueRef<'_>) -> bool {
@@ -952,6 +982,7 @@ pub(super) fn board_sessions(
             subagents,
             subagent_counts,
             orphan_subagent: false,
+            non_interactive: false,
             managed: crate::sessions::owns_session(
                 crate::models::ProviderKind::Antigravity,
                 &conversation.id,
@@ -1242,6 +1273,69 @@ mod tests {
     use serde_json::json;
     use std::io::Write;
     use std::time::Duration;
+
+    #[test]
+    fn trash_removes_only_the_selected_transcripts_and_restoring_brings_the_card_back() {
+        let (base, mut roots) = temp_root("trash");
+        let app = roots.antigravity[0].clone();
+        let cli = base.join("antigravity-cli");
+        roots.antigravity.push(cli.clone());
+        let rows = [user(1, "selected session")];
+        let a = write_transcript(&app, "selected", &rows, 30);
+        let b = write_transcript(&cli, "selected", &rows, 30);
+        let other = write_transcript(&app, "other", &[user(1, "other session")], 30);
+        create_db(&app, &[("selected", "Selected", IDLE, "", false)]);
+        let artifact = app.join("brain/selected/plan.md");
+        std::fs::write(&artifact, "keep").unwrap();
+        let trash = base.join("trash");
+        let listed = || history_items(&roots).iter().any(|s| s.id == "selected");
+        assert!(listed());
+        let moved = super::super::trash_session_from(&roots, PROVIDER, "selected", &trash).unwrap();
+        assert_eq!(moved.len(), 2);
+        assert_ne!(moved[0], moved[1]);
+        assert!(!a.exists() && !b.exists() && !listed());
+        assert!(
+            other.is_file()
+                && artifact.is_file()
+                && app.join("conversation_summaries.db").is_file()
+        );
+        assert!(
+            board_sessions(&roots, SystemTime::now())
+                .0
+                .iter()
+                .all(|(s, _)| s.id != "selected")
+        );
+        assert!(super::super::trash_session_from(&roots, PROVIDER, "selected", &trash).is_err());
+        std::fs::rename(&moved[0], &a).unwrap();
+        assert!(listed());
+        assert!(
+            board_sessions(&roots, SystemTime::now())
+                .0
+                .iter()
+                .any(|(s, _)| s.id == "selected")
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trash_rejects_redirected_paths_before_moving_any_copy() {
+        let (base, mut roots) = temp_root("trash-link");
+        let app = roots.antigravity[0].clone();
+        let cli = base.join("cli");
+        let a = write_transcript(&app, "selected", &[user(1, "keep")], 5);
+        let other = write_transcript(&cli, "other", &[user(1, "keep")], 5);
+        std::os::unix::fs::symlink(cli.join("brain/other"), cli.join("brain/selected")).unwrap();
+        roots.antigravity.push(cli);
+        for id in ["selected", "../other"] {
+            assert!(
+                super::super::trash_session_from(&roots, PROVIDER, id, &base.join("trash"))
+                    .is_err()
+            );
+        }
+        assert!(a.is_file() && other.is_file());
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     fn write_transcript(root: &Path, id: &str, rows: &[Value], age_seconds: u64) -> PathBuf {
         let path = transcript_path(root, id);

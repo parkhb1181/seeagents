@@ -25,7 +25,7 @@ import { pendingOutbox, type Pending } from '../lib/live';
 import { useDocumentVisible, useFollowLive, useLiveSelect, useLiveStore } from '../lib/useLive';
 import { shallowEqualProps } from '../lib/share';
 import { Loading, Skeleton, StateCard } from './ui';
-import { phoneHasTranscript } from '../lib/pane';
+import { handoffBlockReason, phoneHasTranscript } from '../lib/pane';
 import { SessionComposer, type Outbox, type ComposerInsert, selRunning } from './SessionComposer';
 import { PaneHeader } from './PaneHeader';
 import { AuthHelpContext, type AuthHelp } from './AuthNotice';
@@ -125,6 +125,15 @@ function PaneView({
   // The folder's terminal folds out under the conversation; open drawers come back after a reload.
   const [terminal, setTerminalState] = useState(() => drawerOpen(sessionKey(paneRef)));
   const [native, setNative] = useState('');
+  const [nativeAck, setNativeAck] = useState<{ sent: () => void; closed: () => void } | null>(null);
+  useEffect(() => {
+    if (!nativeAck) return;
+    if (!terminal || !native || !session) {
+      nativeAck.closed();
+      setNativeAck(null);
+    }
+    return () => nativeAck.closed();
+  }, [nativeAck, terminal, native, Boolean(session)]);
   const setTerminal = useCallback((open: boolean) => { setTerminalState(open); setDrawerOpen(sessionKey(paneRef), open); }, [paneRef]);
   useEffect(() => {
     if (!focused || !session || phoneMode()) return;
@@ -231,10 +240,10 @@ function PaneView({
   const outbox = useMemo<Outbox>(
     () => ({
       discard,
-      add: (text, recordText) => {
+      add: (text, recordText, receiptId) => {
         setChangesOnly(false);
         setSendRevision(n => n + 1);
-        return pendingOutbox.add(here, text, recordText, eventsRef.current);
+        return pendingOutbox.add(here, text, recordText, eventsRef.current, receiptId);
       },
       sent: (id, key) => {
         pendingOutbox.sent(id, key);
@@ -268,6 +277,8 @@ function PaneView({
     : meta[here]?.title || meta[here]?.archiveTitle || t('sidebar.untitled');
   const onReviewInsert = useCallback((text: string) => toComposer(text, 'append'), [toComposer]);
   const focusHere = () => onFocus(index);
+  const fileDrop = useRef<{ enabled: boolean; add: (files: File[], directory: boolean) => void }>(null);
+  const [fileOver, setFileOver] = useState(false);
   // A failed Claude sign-in in the transcript offers this folder's terminal to log in again.
   const canTerminal = Boolean(session) && !phone;
   const authHelp = useMemo<AuthHelp>(() => ({
@@ -277,7 +288,11 @@ function PaneView({
 
   const childWork = (session?.subagent_counts.running ?? 0) > 0;
   const rootRunning = liveRunning || (session?.root_status ?? session?.status) === 'running';
-  const handoffBusy = rootRunning || childWork || pendingHere.length > 0 || session?.status === 'needs' || (!session?.managed && state.activeRun);
+  const blockReason = handoffBlockReason({
+    needsInput: session?.status === 'needs', pendingMessages: pendingHere.length,
+    childRunning: childWork, running: rootRunning || Boolean(!session?.managed && state.activeRun),
+  });
+  const handoffBlocked = blockReason ? t(blockReason) : undefined;
   const handoff = !phone && session && onHandoff ? async (target: BoardProvider) => {
     const link = await api.switchConversation(paneRef, target);
     if (link.pending) throw new Error(t('handover.pending'));
@@ -288,7 +303,32 @@ function PaneView({
   return (
     <AuthHelpContext.Provider value={authHelp}>
     <section
-      className={`pane${focused ? ' focused' : ''}`}
+      className={`pane${focused ? ' focused' : ''}${fileOver ? ' file-over' : ''}`}
+      onDragOver={e => {
+        if (!Array.from(e.dataTransfer.types).includes('Files') || !e.currentTarget.contains(e.target as Node)) return;
+        e.preventDefault();
+        const enabled = Boolean(fileDrop.current?.enabled);
+        e.dataTransfer.dropEffect = enabled ? 'copy' : 'none';
+        if (fileOver !== enabled) setFileOver(enabled);
+      }}
+      onDragLeave={e => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFileOver(false);
+      }}
+      onDrop={e => {
+        if (!Array.from(e.dataTransfer.types).includes('Files') || !e.currentTarget.contains(e.target as Node)) return;
+        e.preventDefault();
+        setFileOver(false);
+        if (!fileDrop.current?.enabled) return;
+        const items = Array.from(e.dataTransfer.items ?? []).filter(item => item.kind === 'file');
+        const files: File[] = [];
+        let directory = false;
+        for (const item of items) {
+          if (item.webkitGetAsEntry?.()?.isDirectory) directory = true;
+          else { const file = item.getAsFile(); if (file) files.push(file); }
+        }
+        focusHere();
+        fileDrop.current.add(files.length || directory ? files : Array.from(e.dataTransfer.files), directory);
+      }}
       aria-label={t('pane.label', { n })}
       aria-current={focused && count > 1 ? 'true' : undefined}
       data-pane={index}
@@ -299,7 +339,8 @@ function PaneView({
     >
       <PaneHeader
         paneRef={paneRef} session={session} getSessions={getSessions} onSwitch={onSwitch}
-        handoffDisabled={handoffBusy} handoff={handoff}
+        onRename={name => update(here, { title: name })}
+        handoffBlocked={handoffBlocked} handoff={handoff}
         title={title} n={n} hasTranscript={hasTranscript} archive={archive} onBack={onBack}
         onDragHead={moves && !onBack ? (e) => moves.onDragHead(index, e) : undefined}
         onMove={moves && (canMoveLeft || canMoveRight) ? (dir) => moves.onMove(index, dir) : undefined}
@@ -336,11 +377,11 @@ function PaneView({
               reconnect={reconnect}
               onRetry={retry}
               onDiscard={discard}
-              rewind={phoneMode() || handoffBusy ? undefined : onRewind}
-              onUndoRewind={!undoAvailable || phoneMode() || handoffBusy ? undefined : () => setRewindTarget(null)}
+              rewind={phoneMode() || handoffBlocked ? undefined : onRewind}
+              onUndoRewind={!undoAvailable || phoneMode() || handoffBlocked ? undefined : () => setRewindTarget(null)}
               chapters={chapters}
               onChapter={saveChapter}
-              fork={!phone && session.provider !== 'antigravity' && !handoffBusy ? onRewind : undefined}
+              fork={!phone && session.provider !== 'antigravity' && !handoffBlocked ? onRewind : undefined}
               prompt={session.status === 'needs' ? undefined : promptActions}
               provider={paneRef.provider}
             />
@@ -350,10 +391,19 @@ function PaneView({
             onClose={() => { setRewindTarget(undefined); setRewindRevision((n) => n + 1); }}
             onBranch={(id) => { setRewindTarget(undefined); if (rewindTarget?.after) onOpenBranch({ provider: session.provider, id }); else onSwitch({ provider: session.provider, id }); }} />}
           {requestNavigation}
-          <SessionComposer events={state.events} handoff={handoff} handoffBusy={handoffBusy} onPanel={panel => { if (panel === 'review') setReview(true); else { setNative(''); setTerminal(true); } }}
-            onNative={command => { setNative(command); setTerminal(true); }} onAgent={onAgent} phoneActive={phoneActive} phoneReady={phoneReady} session={session} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} refreshBoard={refreshBoard} />
+          <SessionComposer fileDrop={fileDrop} events={state.events} handoff={handoff} handoffBlocked={handoffBlocked} queueReady={boardReady && !state.error && phoneReady} onPanel={panel => { if (panel === 'review') setReview(true); else { setNative(''); setTerminal(true); } }}
+            onNative={(command, queued) => {
+              setNative(command);
+              setTerminal(true);
+              if (queued) return new Promise<void>((sent, reject) => {
+                setNativeAck({ sent, closed: () => reject(new Error(t('terminal.closed'))) });
+              });
+            }} onAgent={onAgent} phoneActive={phoneActive} phoneReady={phoneReady} session={session} activeRun={state.activeRun} title={title} outbox={outbox} onSwitch={onSwitch} insert={insert} getHistory={getHistory} feed={feed} refreshBoard={refreshBoard} />
           {terminal && !phoneMode() && (
-            <TerminalDrawer key={native ? "native" : "shell"} native={native} pane={paneRef} onCollapse={() => setTerminal(false)} />
+            <TerminalDrawer key={native ? "native" : "shell"} native={native} onQueuedNativeSent={nativeAck ? () => {
+              nativeAck.sent();
+              setNativeAck(null);
+            } : undefined} pane={paneRef} onCollapse={() => setTerminal(false)} />
           )}
         </>
       ) : archive && (recovering || recoveredReply || !(state.error instanceof ApiError && state.error.status === 404)) ? (

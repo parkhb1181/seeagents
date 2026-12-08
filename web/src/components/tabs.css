@@ -118,3 +118,5 @@
 .tab-terminal-dot.open { background: var(--text-2); }
 .tab-terminal-dot.closed { color: var(--status-inactive-mark); border-color: currentColor; }
 .tab-terminal-dot.error { border-color: var(--failed); }
+
+.tab-strip > .tab-arrange { flex: 0 0 auto; margin-inline-start: auto; align-self: center; }

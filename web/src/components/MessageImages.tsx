@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import { useT } from '../i18n';
-import { messageAttachments } from '../lib/attach';
+import { FileText } from 'lucide-react';
+import { attachedFilename, messageAttachments } from '../lib/attach';
 import { RichText } from './ui';
 
 export function Thumbnail({ name, index }: { name: string; index: number }) {
@@ -36,6 +37,6 @@ export function UserMessageContent({ text, recordText }: { text: string; recordT
   const names = recordText && recordText !== text ? messageAttachments(recordText).names : parsed.names;
   return <>{parsed.text && <RichText text={parsed.text} />}
     {names.length > 0 && <span className="tx-thumbnails">{names.map((name, i) =>
-      <Thumbnail key={name + i} name={name} index={i} />)}</span>}
+      attachedFilename(name) ? <span key={name + i} className="tx-file"><FileText size={14} />{attachedFilename(name)}</span> : <Thumbnail key={name + i} name={name} index={i} />)}</span>}
   </>;
 }

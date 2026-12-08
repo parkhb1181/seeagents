@@ -896,7 +896,12 @@ fn merge(base: &mut Value, patch: &Value, defaults: &Value, path: &str) -> Resul
             (Value::Null, None) => {
                 base_map.remove(key);
             }
-            (Value::Object(_), None) if field == "sessionMeta" => {
+            (Value::Object(_), None)
+                if matches!(
+                    field.as_str(),
+                    "sessionMeta" | "sidebarFolders" | "pinnedFolders"
+                ) =>
+            {
                 merge_session_meta(base_map.entry(key.clone()).or_insert(Value::Null), value);
             }
             // Unknown key: kept as is at the top level (forward compatibility); serde
@@ -1060,6 +1065,41 @@ pub fn set_current(settings: Settings) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sidebar_folder_choices_merge_and_restore_by_exact_path() {
+        let a = apply_patch(
+            &Settings::default(),
+            &json!({"sidebarFolders":{"project:/a/web":"archived"}}),
+        )
+        .unwrap();
+        let b = apply_patch(&a, &json!({"sidebarFolders":{"project:/b/web":"hidden"}})).unwrap();
+        let c = apply_patch(&b, &json!({"sidebarFolders":{"project:/a/web":null}})).unwrap();
+        assert_eq!(
+            c.to_value()["sidebarFolders"],
+            json!({"project:/b/web":"hidden"})
+        );
+    }
+
+    #[test]
+    fn folder_pins_merge_across_windows_and_survive_settings_round_trip() {
+        let first = apply_patch(
+            &Settings::default(),
+            &json!({"pinnedFolders":{"project:/a/web":10}}),
+        )
+        .unwrap();
+        let both = apply_patch(&first, &json!({"pinnedFolders":{"project:/b/web":20}})).unwrap();
+        let loaded: Settings = serde_json::from_value(both.to_value()).unwrap();
+        assert_eq!(
+            loaded.to_value()["pinnedFolders"],
+            json!({"project:/a/web":10,"project:/b/web":20})
+        );
+        let one = apply_patch(&loaded, &json!({"pinnedFolders":{"project:/a/web":null}})).unwrap();
+        assert_eq!(
+            one.to_value()["pinnedFolders"],
+            json!({"project:/b/web":20})
+        );
+    }
+
     #[test]
     fn only_expandable_home_prefixes_are_valid() {
         for path in ["~", "~/bin", "~\\bin"] {

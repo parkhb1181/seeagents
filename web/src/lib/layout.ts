@@ -27,6 +27,7 @@ export type LayoutAction =
   /** Pane `from` and pane `to` trade places (drag a pane header onto another pane, or
    *  Move left/right); the grid of slots and their sizes stay, focus follows the moved pane. */
   | { type: 'swap'; from: number; to: number }
+  | { type: 'arrange'; portrait: boolean }
   | { type: 'focus'; index: number }
   | { type: 'view'; view: LayoutState['view'] }
   | { type: 'sidebar'; open?: boolean }
@@ -363,6 +364,18 @@ export function reduceLayout(paneLimit: number, state: LayoutState, action: Layo
         return state;
       }
       return { ...state, focus: action.index };
+    }
+    case 'arrange': {
+      const count = state.panes.length;
+      if (count < 2) return state;
+      const longSide = Math.ceil(Math.sqrt(count));
+      const columns = action.portrait ? Math.ceil(count / longSide) : longSide;
+      const rows = Array.from({ length: columns }, (_, i) =>
+        Math.floor(count / columns) + Number(i < count % columns));
+      if (state.view === 'split' && !state.sizes && !state.heights &&
+          rows.every((n, i) => n === (state.rows?.[i] ?? 1))) return state;
+      const { sizes: _sizes, heights: _heights, rows: _rows, ...rest } = state;
+      return rows.some(n => n > 1) ? { ...rest, view: 'split', rows } : { ...rest, view: 'split' };
     }
     case 'view':
       return state.view === action.view ? state : { ...state, view: action.view };

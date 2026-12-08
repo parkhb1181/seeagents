@@ -36,7 +36,7 @@ describe('pane header', () => {
 
   it('shows the icon buttons inline when the width is unknown or wide', () => {
     const html = renderToStaticMarkup(<PaneHeader
-      paneRef={{ provider: 'claude', id: 'x' }} session={undefined} getSessions={() => []} onSwitch={vi.fn()}
+      paneRef={{ provider: 'claude', id: 'x' }} session={undefined} getSessions={() => []} onSwitch={vi.fn()} onRename={vi.fn()}
       title="x" n={1} hasTranscript archive={false} changesOnly={false} review={false} terminal={false}
       onToggleChanges={vi.fn()} onToggleReview={vi.fn()} onToggleTerminal={vi.fn()} />);
     expect(html).toContain('class="pane-head"');

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { imageForUpload, PHONE_MAX_BYTES } from './attach';
+import { attachedFilename, attachmentLines, messageAttachments, imageForUpload, PHONE_MAX_BYTES } from './attach';
 import { seal } from './phone';
 
 const jpeg = (bytes: number) => 'data:image/jpeg;base64,' + 'A'.repeat(Math.ceil(bytes / 3) * 4);
@@ -38,4 +38,14 @@ describe('phone image uploads', () => {
     expect(await imageForUpload(file, PHONE_MAX_BYTES)).toBe(smaller);
     expect(toDataURL).toHaveBeenCalledTimes(2);
   });
+});
+
+it('restores mixed image and document markers, including Windows paths and Unicode labels', () => {
+  const id = '20d002a2-e6a8-44c5-b9b1-b57b02ee42fb';
+  const image = '/tmp/attachments/' + id + '.png';
+  const doc = 'C:\\tmp\\attachments\\' + id + '--한글 name.xlsx';
+  expect(attachedFilename(doc)).toBe('한글 name.xlsx');
+  const markers = attachmentLines([doc, image]);
+  expect(markers.startsWith('[Attached file: ')).toBe(true);
+  expect(messageAttachments('hello\n' + markers)).toEqual({ text: 'hello', names: [id + '--한글 name.xlsx', id + '.png'] });
 });

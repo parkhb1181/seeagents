@@ -1,7 +1,7 @@
-//! Images attached to a message (from the desktop composer or a phone): saved under
+//! Files attached to a message (from the desktop composer or a phone): saved under
 //! `<data dir>/attachments/<random>.<ext>` and handed to the agent as a file path.
 //!
-//! Only PNG / JPEG / GIF / WebP, checked by their first bytes (not the name or the claimed
+//! Image previews accept PNG / JPEG / GIF / WebP, checked by their first bytes (not the claimed
 //! type), at most 10 MB, file mode 0600, server-chosen names. Files older than seven days
 //! are removed at start-up.
 
@@ -16,7 +16,7 @@ use std::{
 pub const MAX_BYTES: usize = 10 * 1024 * 1024;
 const KEEP_FOR: Duration = Duration::from_secs(7 * 86_400);
 
-/// Only prune the exact kind of basename this server issues (`<uuid v4>.<ext>`).
+/// Only preview the exact kind of image basename this server issues (`<uuid v4>.<ext>`).
 pub fn attachment_name(path: &Path) -> bool {
     if path.components().count() != 1 || path.file_name() != Some(path.as_os_str()) {
         return false;
@@ -56,7 +56,8 @@ pub fn init(data_dir: &Path) {
     let cutoff = SystemTime::now() - KEEP_FOR;
     for e in entries.flatten() {
         // `DirEntry::metadata` does not follow links: only our own old files go.
-        if attachment_name(Path::new(&e.file_name()))
+        if (attachment_name(Path::new(&e.file_name()))
+            || e.file_name().to_str().is_some_and(document_name))
             && e.metadata()
                 .is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|t| t < cutoff))
         {
@@ -135,6 +136,37 @@ pub fn preview(dir: &Path, name: &str) -> Option<String> {
     ))
 }
 
+fn document_name(name: &str) -> bool {
+    name.split_once("--").is_some_and(|(id, label)| {
+        !label.is_empty()
+            && uuid::Uuid::parse_str(id)
+                .is_ok_and(|u| u.get_version_num() == 4 && u.to_string() == id)
+    })
+}
+
+/// Keep a recognizable basename for the agent while choosing a unique location.
+pub fn save_document(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    if bytes.len() > MAX_BYTES {
+        return Err("too_big".into());
+    }
+    let mut label = String::new();
+    for c in name.chars() {
+        if label.len() + c.len_utf8() > 200 {
+            break;
+        }
+        label.push(if c.is_control() || r#"<>:"/\|?*[]"#.contains(c) {
+            '_'
+        } else {
+            c
+        });
+    }
+    let label = label.trim().trim_end_matches('.');
+    if label.is_empty() {
+        return Err("invalid_filename".into());
+    }
+    write_attachment(dir, format!("{}--{label}", uuid::Uuid::new_v4()), bytes)
+}
+
 /// Save base64 image data; returns the absolute path.
 pub fn save_in(dir: &Path, data_b64: &str) -> Result<PathBuf, String> {
     let raw = data_b64.trim();
@@ -150,9 +182,13 @@ pub fn save_in(dir: &Path, data_b64: &str) -> Result<PathBuf, String> {
         return Err("too_big".into());
     }
     let ext = image_kind(&bytes).ok_or("not_an_image")?;
+    write_attachment(dir, format!("{}.{ext}", uuid::Uuid::new_v4()), &bytes)
+}
+
+fn write_attachment(dir: &Path, name: String, bytes: &[u8]) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let dir = real_dir(dir).map_err(|e| e.to_string())?;
-    let path = dir.join(format!("{}.{ext}", uuid::Uuid::new_v4()));
+    let path = dir.join(name);
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -161,7 +197,7 @@ pub fn save_in(dir: &Path, data_b64: &str) -> Result<PathBuf, String> {
         opts.mode(0o600);
     }
     let mut file: File = opts.open(&path).map_err(|e| e.to_string())?;
-    if let Err(e) = file.write_all(&bytes) {
+    if let Err(e) = file.write_all(bytes) {
         drop(file);
         let _ = fs::remove_file(&path);
         return Err(e.to_string());
@@ -229,9 +265,16 @@ mod tests {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let dir = root.join("attachments");
         let image = save_in(&dir, PNG_1PX).unwrap();
+        let document = save_document(&dir, "문서/보고서.pdf", b"pdf data").unwrap();
+        assert_eq!(document.parent(), Some(dir.as_path()));
+        let name = document.file_name().unwrap().to_str().unwrap();
+        assert!(name.ends_with("--문서_보고서.pdf"));
+        assert!(document_name(name));
+        assert!(preview(&dir, name).is_none());
+        assert_eq!(fs::read(&document).unwrap(), b"pdf data");
         let unrelated = dir.join("notes.png");
         File::create(&unrelated).unwrap();
-        for path in [&image, &unrelated] {
+        for path in [&image, &document, &unrelated] {
             File::options()
                 .write(true)
                 .open(path)
@@ -242,6 +285,7 @@ mod tests {
         init(&root);
         assert!(unrelated.is_file());
         assert!(!image.exists());
+        assert!(!document.exists());
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -58,6 +58,11 @@ export function saveValue(name: string, value?: unknown): void {
   } catch { /* Retain the in-memory copy when WebView storage is full. */ }
 }
 
+export function recoveryRowPrefix(session: string): string | undefined {
+  const s = slot('pending:' + session);
+  return s && s.name + ':';
+}
+
 /** Store each send separately so two windows cannot overwrite each other's rows. */
 export function writeRecoveryRow(session: string, receipt: string, value?: unknown) {
   const s = slot('pending:' + session);

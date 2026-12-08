@@ -313,6 +313,8 @@ pub struct BoardSession {
     pub subagent_counts: StatusCounts,
     /// True for a Codex subagent rollout whose parent session is not on the board.
     pub orphan_subagent: bool,
+    /// The rollout was started by Codex exec, including manually invoked scripts.
+    pub non_interactive: bool,
     /// SeeAgents runs this session itself: messages go straight in, never through
     /// another app's window.
     pub managed: bool,
@@ -538,6 +540,7 @@ struct Parsed {
     timestamp: String,
     /// Codex: this rollout belongs to a subagent thread.
     codex_subagent: bool,
+    non_interactive: bool,
     codex_parent: String,
     codex_agent_label: String,
     lines: Vec<EventLine>,
@@ -645,6 +648,7 @@ fn apply_record(parsed: &mut Parsed, kind: LogKind, record: &Value) {
                     set_if_present(&mut parsed.model, str_field(payload, "model"));
                     set_if_present(&mut parsed.timestamp, str_field(payload, "timestamp"));
                     let source = payload.get("source");
+                    parsed.non_interactive |= source.and_then(Value::as_str) == Some("exec");
                     let from_source = source.and_then(|s| s.get("subagent"));
                     if str_field(payload, "thread_source") == "subagent" || from_source.is_some() {
                         parsed.codex_subagent = true;
@@ -754,22 +758,25 @@ fn disambiguate_titles(sessions: &mut [&mut BoardSession], lines: &HashMap<Strin
         }
     }
     for members in same.values().filter(|m| m.len() > 1) {
-        let hints: Vec<Option<String>> = members
+        // Count a line once per session, even when its prompt repeats a header.
+        let prompts: Vec<_> = members
             .iter()
-            .map(|&i| {
-                let own = lines.get(&format!("{}:{}", sessions[i].provider, sessions[i].id))?;
-                own.iter()
-                    .skip(1)
-                    .find(|line| {
-                        members.iter().filter(|&&j| j != i).all(|&j| {
-                            lines
-                                .get(&format!("{}:{}", sessions[j].provider, sessions[j].id))
-                                .is_none_or(|other| !other.contains(line))
-                        })
-                    })
-                    .cloned()
-            })
+            .map(|&i| &lines[&format!("{}:{}", sessions[i].provider, sessions[i].id)])
             .collect();
+        let mut counts = HashMap::new();
+        for prompt in &prompts {
+            let unique: HashSet<&str> = prompt.iter().map(String::as_str).collect();
+            for line in unique {
+                *counts.entry(line).or_insert(0usize) += 1;
+            }
+        }
+        let hints = prompts.iter().map(|prompt| {
+            prompt
+                .iter()
+                .skip(1)
+                .find(|line| counts.get(line.as_str()) == Some(&1))
+                .cloned()
+        });
         for (&i, hint) in members.iter().zip(hints) {
             if let Some(hint) = hint {
                 let prefix = summary(&sessions[i].title, 32);
@@ -1276,6 +1283,7 @@ fn registered_card(
         subagents: Vec::new(),
         subagent_counts: Default::default(),
         orphan_subagent: false,
+        non_interactive: false,
         managed,
         limit: None,
     }
@@ -1533,6 +1541,7 @@ fn build_board_recording(
             subagents: children,
             subagent_counts,
             orphan_subagent: candidate.parsed.codex_subagent,
+            non_interactive: parsed.non_interactive,
             managed,
             limit: (status == Status::Failed)
                 .then(|| {
@@ -2134,10 +2143,8 @@ fn trash_targets(
     session_id: &str,
     expected: Option<&Path>,
 ) -> Result<Vec<PathBuf>, String> {
-    // Antigravity keeps more than the transcript (database rows, artifacts): its
-    // conversations are managed in the app, never moved from here.
     if provider == antigravity::PROVIDER {
-        return Err("Antigravity conversations can only be removed in Antigravity".into());
+        return antigravity::trash_transcripts(roots, session_id);
     }
     let (_, path) = session_file(roots, provider, session_id).ok_or("session not found")?;
     if expected.is_some_and(|previous| previous != path) {
@@ -2159,9 +2166,11 @@ fn trash_selected(
     trash: &Path,
     expected: Option<&Path>,
 ) -> Result<Vec<PathBuf>, String> {
-    let targets = trash_targets(roots, provider, session_id, expected)?;
+    trash_to_directory(trash_targets(roots, provider, session_id, expected)?, trash)
+}
+
+fn trash_to_directory(targets: Vec<PathBuf>, trash: &Path) -> Result<Vec<PathBuf>, String> {
     std::fs::create_dir_all(trash).map_err(|e| e.to_string())?;
-    let mut moved: Vec<(PathBuf, PathBuf, Option<PathBuf>)> = Vec::new();
     let info_dir = if cfg!(target_os = "linux") && trash.file_name().is_some_and(|n| n == "files") {
         trash.parent().map(|p| p.join("info"))
     } else {
@@ -2170,58 +2179,65 @@ fn trash_selected(
     if let Some(dir) = &info_dir {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    for src in targets {
-        let result = (|| -> std::io::Result<(PathBuf, Option<PathBuf>)> {
-            let name = src
-                .file_name()
-                .ok_or(std::io::ErrorKind::InvalidInput)?
-                .to_string_lossy();
-            let mut n = 0;
-            loop {
-                let name = if n == 0 {
-                    name.to_string()
-                } else {
-                    format!("{name}.{n}")
-                };
-                let dest = trash.join(&name);
-                let info = info_dir
-                    .as_ref()
-                    .map(|dir| dir.join(format!("{name}.trashinfo")));
-                n += 1;
-                if dest.exists() {
+    move_trash_targets(targets, |src| {
+        let name = src
+            .file_name()
+            .ok_or(std::io::ErrorKind::InvalidInput)?
+            .to_string_lossy();
+        let mut n = 0;
+        loop {
+            let name = if n == 0 {
+                name.to_string()
+            } else {
+                format!("{name}.{n}")
+            };
+            let dest = trash.join(&name);
+            let info = info_dir
+                .as_ref()
+                .map(|dir| dir.join(format!("{name}.trashinfo")));
+            n += 1;
+            if dest.exists() {
+                continue;
+            }
+            if let Some(info) = &info {
+                let encoded = trash_info(src)?;
+                use std::io::Write;
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(info)
+                {
+                    Ok(mut file) => {
+                        if let Err(error) = file.write_all(encoded.as_bytes()) {
+                            let _ = std::fs::remove_file(info);
+                            return Err(error);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            if let Err(error) = trash_rename(src, &dest) {
+                if let Some(info) = &info {
+                    let _ = std::fs::remove_file(info);
+                }
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
                     continue;
                 }
-                if let Some(info) = &info {
-                    let encoded = trash_info(&src)?;
-                    use std::io::Write;
-                    match std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(info)
-                    {
-                        Ok(mut file) => {
-                            if let Err(error) = file.write_all(encoded.as_bytes()) {
-                                let _ = std::fs::remove_file(info);
-                                return Err(error);
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                        Err(e) => return Err(e),
-                    }
-                }
-                if let Err(error) = trash_rename(&src, &dest) {
-                    if let Some(info) = &info {
-                        let _ = std::fs::remove_file(info);
-                    }
-                    if error.kind() == std::io::ErrorKind::AlreadyExists {
-                        continue;
-                    }
-                    return Err(error);
-                }
-                return Ok((dest, info));
+                return Err(error);
             }
-        })();
-        match result {
+            return Ok((dest, info));
+        }
+    })
+}
+
+fn move_trash_targets(
+    targets: Vec<PathBuf>,
+    mut move_one: impl FnMut(&Path) -> std::io::Result<(PathBuf, Option<PathBuf>)>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut moved: Vec<(PathBuf, PathBuf, Option<PathBuf>)> = Vec::new();
+    for src in targets {
+        match move_one(&src) {
             Ok((dest, info)) => moved.push((src, dest, info)),
             Err(e) => {
                 let mut error = format!("could not move to Trash: {e}");
@@ -2286,8 +2302,18 @@ pub(crate) fn trash_dir() -> Option<PathBuf> {
     }
 }
 
-/// `POST /api/sessions/trash`
-pub fn trash_session(provider: &str, session_id: &str) -> Result<Vec<PathBuf>, String> {
+pub(crate) struct SessionTrash {
+    roots: Roots,
+    provider: String,
+    id: String,
+    targets: Vec<PathBuf>,
+}
+
+/// Resolve the target before the server closes any owned process.
+pub(crate) fn prepare_session_trash(
+    provider: &str,
+    session_id: &str,
+) -> Result<SessionTrash, String> {
     let settings = crate::settings::current();
     let expected = (provider == "codex")
         .then(|| {
@@ -2300,20 +2326,55 @@ pub fn trash_session(provider: &str, session_id: &str) -> Result<Vec<PathBuf>, S
         })
         .flatten();
     let roots = Roots::from_settings(&settings);
-    // Windows has no Trash folder to move into: the Recycle Bin goes through the shell.
-    #[cfg(windows)]
-    {
-        let targets = trash_targets(&roots, provider, session_id, expected.as_deref())?;
-        let result = recycle(&targets);
-        clear_caches();
-        result.map_err(|e| format!("could not move to Trash: {e}"))?;
-        Ok(targets)
+    let targets = trash_targets(&roots, provider, session_id, expected.as_deref())?;
+    Ok(SessionTrash {
+        roots,
+        provider: provider.to_owned(),
+        id: session_id.to_owned(),
+        targets,
+    })
+}
+
+impl SessionTrash {
+    pub(crate) fn apply(self) -> Result<Vec<PathBuf>, String> {
+        if trash_targets(&self.roots, &self.provider, &self.id, None)? != self.targets {
+            return Err("session transcript changed; refresh the board".into());
+        }
+        #[cfg(windows)]
+        {
+            let result = recycle(&self.targets);
+            clear_caches();
+            result.map_err(|e| format!("could not move to Trash: {e}"))?;
+            Ok(self.targets)
+        }
+        #[cfg(not(windows))]
+        {
+            #[cfg(target_os = "macos")]
+            if self.provider == antigravity::PROVIDER {
+                // All exports are named transcript.jsonl. Let Finder record their
+                // original locations so Put Back can restore the right session.
+                use objc2_foundation::{NSFileManager, NSURL};
+                return move_trash_targets(self.targets, |src| {
+                    let url = NSURL::from_file_path(src).ok_or(std::io::ErrorKind::InvalidInput)?;
+                    let mut dest = None;
+                    NSFileManager::defaultManager()
+                        .trashItemAtURL_resultingItemURL_error(&url, Some(&mut dest))
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    let path = dest.and_then(|url| url.to_file_path()).ok_or_else(|| {
+                        std::io::Error::other("system Trash returned no destination")
+                    })?;
+                    Ok((path, None))
+                });
+            }
+            let trash = trash_dir().ok_or("no Trash folder on this system")?;
+            trash_to_directory(self.targets, &trash)
+        }
     }
-    #[cfg(not(windows))]
-    {
-        let trash = trash_dir().ok_or("no Trash folder on this system")?;
-        trash_selected(&roots, provider, session_id, &trash, expected.as_deref())
-    }
+}
+
+/// Move the local session transcript to the system Trash.
+pub fn trash_session(provider: &str, session_id: &str) -> Result<Vec<PathBuf>, String> {
+    prepare_session_trash(provider, session_id)?.apply()
 }
 
 /// Send files and folders to the Recycle Bin in one shell operation, never deleting
@@ -3841,6 +3902,23 @@ mod tests {
             subagent_events_from(&roots, "codex", "parent", "child", now, &snapshot).unwrap();
         assert_eq!(detail.summary.unwrap().status, status);
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn exec_is_read_from_the_threads_own_header() {
+        for (source, expected) in [("exec", true), ("cli", false), ("vscode", false)] {
+            let mut parsed = Parsed::default();
+            for (id, mode) in [("this-thread", source), ("inherited", "exec")] {
+                apply_record(
+                    &mut parsed,
+                    LogKind::Codex,
+                    &json!({"type":"session_meta",
+                    "payload":{"id":id,"source":mode,"thread_source":"user"}}),
+                );
+            }
+            assert_eq!(parsed.non_interactive, expected);
+            assert!(!parsed.codex_subagent);
+        }
     }
 
     #[test]

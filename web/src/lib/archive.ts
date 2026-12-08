@@ -1,11 +1,12 @@
 import type { AgentStatus, BoardSession, PaneRef, SessionMeta } from '../types';
-import { sessionKey } from './status';
+import { projectKey, sessionKey } from './status';
 
-export type ArchiveSession = PaneRef & { title?: string; updated_at?: string; status?: AgentStatus };
+export type ArchiveSession = PaneRef & { cwd?: string | null; project?: string | null; folder?: string | null; title?: string; updated_at?: string; status?: AgentStatus };
 
 export function archiveChange(session: ArchiveSession): SessionMeta {
   return {
     archived: true,
+    archiveFolder: projectKey(session.cwd ?? null, session.project || session.folder || session.provider),
     pinned: false,
     archiveUpdatedAt: session.updated_at || new Date().toISOString(),
     archiveTitle: session.title || session.id,

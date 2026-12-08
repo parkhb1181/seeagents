@@ -97,7 +97,7 @@ it('badges each session composer footer with only its own running agents, and no
     canMoveUp={false} canMoveDown={false} directionalSplit={false} dropBefore={false} dragging={false} subsOpen={false}
     actions={rowActions} />);
   const header = (s: BoardSession) => render(<PaneHeader paneRef={s} session={s} getSessions={() => [s]}
-    onSwitch={vi.fn()} title={s.title} n={1} hasTranscript archive={false} changesOnly={false} review={false}
+    onSwitch={vi.fn()} onRename={vi.fn()} title={s.title} n={1} hasTranscript archive={false} changesOnly={false} review={false}
     terminal={false} onToggleChanges={vi.fn()} onToggleReview={vi.fn()} onToggleTerminal={vi.fn()} />);
   const running = { ...active, status: 'running' as const, actively_running: true };
   const stopped = { ...idle, subagents: [{ ...child, status: 'stopped' as const }] };

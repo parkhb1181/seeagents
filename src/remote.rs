@@ -508,6 +508,8 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
                 | "commands" | "approvals" | "notices" | "permission-modes",
             ],
         ) => true,
+        // The same history read with folder filters in the request body.
+        ("POST", ["api", "history"]) => true,
         // A fixed read-only snapshot; no caller-supplied subroutes.
         ("GET", ["api", "phone", "board"]) => query.is_none(),
         // The worktree list of a board folder (checked in `dispatch`); no changes.
@@ -2575,6 +2577,7 @@ mod tests {
             ("POST", "/api/approvals/x-1"),
             ("GET", "/api/approvals"),
             ("GET", "/api/history?q=a&limit=5"),
+            ("POST", "/api/history"),
             ("GET", "/api/notices?since=3"),
             ("GET", "/api/sessions/claude/abc-1/diff"),
             ("POST", "/api/attachments"),

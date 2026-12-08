@@ -117,6 +117,7 @@ export async function mockLive(provider: string, id: string, onSnap: (s: LiveSna
   listeners.delete(onSnap);
   if (!listeners.size) subscribers.delete(key);
 }
+const attachmentImages = new Map<string, string>();
 const notFound = () => new ApiError(404, 'not found');
 const permPicks = new Map<string, Record<string, string>>();
 const permOpt = (id: string, level: 'safe' | 'caution' | 'danger') => ({ id, label: id, description: id, level });
@@ -139,6 +140,19 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
   const dashboard = () => buildDashboard(accounts, lang);
   const data = (body ?? {}) as Record<string, unknown>;
 
+  if (seg[0] === 'attachments') {
+    if (method === 'POST' && seg[1] === 'file') {
+      return { path: '/demo/attachments/' + crypto.randomUUID() + '--' + q.get('name') };
+    }
+    if (method === 'POST' && !seg[1]) {
+      const preview = String(data.data);
+      const name = crypto.randomUUID() + '.' + (/^data:image\/(png|gif|webp);/.exec(preview)?.[1] ?? 'jpg');
+      attachmentImages.set(name, preview);
+      return { path: '/demo/attachments/' + name };
+    }
+    if (method === 'GET' && seg[2] === 'preview' && attachmentImages.has(seg[1])) return { data: attachmentImages.get(seg[1]) };
+    throw notFound();
+  }
   if (path === '/api/diagnostics/responsiveness') return [];
   if (seg[0] === 'usage') {
     if (EMPTY) return [];
@@ -217,14 +231,15 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
   }
   if (seg[0] === 'terminal' && method === 'DELETE') return { closed: true };
   if (seg[0] === 'history') {
-    const words = (q.get('q') ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+    const words = String(data.q ?? q.get('q') ?? '').toLowerCase().split(/\s+/).filter(Boolean);
+    const excluded = new Set(Array.isArray(data.exclude) ? data.exclude : []);
     const day = 86_400_000;
     const all = [
       { provider: 'claude', id: 'old-1111', title: 'Migrate the billing tables', cwd: '/demo/billing', folder: 'billing', updated_at: new Date(Date.now() - 3 * day).toISOString() },
       { provider: 'codex', id: 'old-2222', title: 'Add dark mode to settings', cwd: '/demo/web', folder: 'web', updated_at: new Date(Date.now() - 9 * day).toISOString() },
       { provider: 'claude', id: 'old-3333', title: 'Write release notes for 0.9', cwd: '/demo/docs', folder: 'docs', updated_at: new Date(Date.now() - 40 * day).toISOString() },
     ];
-    const items = all.filter(i => q.get('past') !== 'true' || Date.parse(i.updated_at) < Date.now() - 30 * day).filter((i) => words.every((w) => `${i.title} ${i.folder} ${i.cwd} ${i.provider}`.toLowerCase().includes(w)));
+    const items = all.filter(i => !excluded.has('project:' + i.cwd)).filter(i => !q.get('folder') || q.get('folder') === 'project:' + i.cwd).filter(i => (!data.past && q.get('past') !== 'true') || Date.parse(i.updated_at) < Date.now() - 30 * day).filter((i) => words.every((w) => `${i.title} ${i.folder} ${i.cwd} ${i.provider}`.toLowerCase().includes(w)));
     return { items, total: items.length };
   }
   if (seg[0] === 'board') {
@@ -367,6 +382,12 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
   if (seg[0] === 'app') return { ok: true };
   if (seg[0] === 'sessions') {
     if (seg[3] === 'open-folder' && method === 'POST') return { ok: true };
+    if (method === 'POST' && seg[1] === 'trash') {
+      const session = findSession(String(data.provider), String(data.id));
+      if (!session) throw notFound();
+      SESSIONS.splice(SESSIONS.indexOf(session), 1);
+      return { ok: true, moved: 1 };
+    }
     if (seg[1] === 'focus') {
       const m = findSession(String(data.provider), String(data.id));
       return { ok: Boolean(m && m.session.writer === 'alive'), method: 'mock' };
@@ -402,6 +423,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
     if (seg[1] === 'new') return { ok: true, provider: data.provider, cwd: data.cwd ?? '/demo/projects', hint: null };
     const m = findSession(seg[1], seg[2]);
     if (!m) throw notFound();
+    if (seg[3] === 'live' && q.get('snapshot') === 'true') return snapshots.get(m.session.provider + ':' + m.session.id) ?? empty;
     if (seg[3] === 'diff' || seg[3] === 'git') return mockGit(`${seg[1]}:${seg[2]}`, seg[4] || seg[3], (q.get('area') ?? 'all') as ReviewArea, data, m.session.cwd ?? '/demo/projects');
     if (seg[3] === 'subagents') {
       const events = subagentEvents(m, seg[4]);

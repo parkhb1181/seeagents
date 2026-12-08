@@ -17,7 +17,8 @@ Reading never changes these files. SeeAgents writes outside its own folder only 
 setting on:
 
 - **Move to Trash** moves that session's original transcript (and a Claude session's subagent folder) to the
-  system trash; restoring brings it back.
+  system trash. For Antigravity this moves the app and CLI transcript exports for that session. The native
+  conversation database and artifacts stay in place. Restoring the transcript brings it back in SeeAgents.
 - Sessions you start, continue, rewind or fork from SeeAgents run the official `claude` / `codex` / `agy` CLI,
   which writes its own transcript as usual. Rewind restores files from that session's checkpoint.
 - **Automatic cross-model delegation** (off by default) puts a skill file in `~/.claude/skills` and

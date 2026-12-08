@@ -147,7 +147,7 @@ last-seen time (registrations not seen for 90 days are forgotten), and one push 
 ## What a paired phone may call (allow-list)
 
 `GET`: `/api/health`, `/api/meta`, `/api/board`, `/api/dashboard`, `/api/settings`, `/api/models`,
-`/api/history`, `/api/commands`, `/api/approvals`, `/api/sessions/{provider}/{id}/events`,
+`/api/history` (also accepts POST for folder filters), `/api/commands`, `/api/approvals`, `/api/sessions/{provider}/{id}/events`,
 `/api/sessions/{provider}/{id}/subagents/{agent}`, `/api/sessions/{provider}/{id}/diff`, `/api/permission-modes`,
 `/api/sessions/{provider}/{id}/permission-mode`, `/api/sessions/{provider}/{id}/live`.
 `GET /api/phone/board` bundles `/api/board` and `/api/approvals` into one read-only RPC

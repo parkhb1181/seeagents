@@ -51,6 +51,7 @@ pub(crate) struct Light {
     pub(crate) title: String,
     /// Codex subagent rollouts are not sessions of their own.
     pub(crate) subagent: bool,
+    non_interactive: bool,
 }
 
 type LightCache = HashMap<PathBuf, (u64, Option<SystemTime>, Option<(u64, u64)>, Option<Light>)>;
@@ -130,6 +131,7 @@ fn read_light(kind: LogKind, path: &Path) -> Option<Light> {
         cwd: parsed.cwd,
         title,
         subagent: parsed.codex_subagent,
+        non_interactive: parsed.non_interactive,
     })
 }
 
@@ -233,7 +235,7 @@ pub fn history_from(
     provider: Option<&str>,
     limit: usize,
 ) -> HistoryPage {
-    history_in_window(roots, query, provider, limit, None)
+    history_in_window(roots, query, provider, limit, None, false, &|_| true)
 }
 
 fn history_in_window(
@@ -242,6 +244,8 @@ fn history_in_window(
     provider: Option<&str>,
     limit: usize,
     older_than: Option<chrono::DateTime<chrono::Utc>>,
+    hide_agent_runs: bool,
+    include_folder: &dyn Fn(&HistoryItem) -> bool,
 ) -> HistoryPage {
     let words: Vec<String> = query
         .split_whitespace()
@@ -264,7 +268,7 @@ fn history_in_window(
         }
         item.cwd = redact(&item.cwd);
         item.folder = item.folder.map(|f| redact(&f));
-        if !matches(&item, &words) {
+        if !include_folder(&item) || !matches(&item, &words) {
             return;
         }
         total += 1;
@@ -288,7 +292,10 @@ fn history_in_window(
         let Some(light) = light(roots, kind, &path) else {
             continue;
         };
-        if light.subagent || !ids.insert((name, light.id.clone())) {
+        if light.subagent
+            || (hide_agent_runs && light.non_interactive)
+            || !ids.insert((name, light.id.clone()))
+        {
             continue;
         }
         consider(HistoryItem {
@@ -311,15 +318,50 @@ fn history_in_window(
 
 /// `GET /api/history`
 pub fn history(query: &str, provider: Option<&str>, limit: usize, past: bool) -> HistoryPage {
+    history_filtered(query, provider, limit, past, None, &[], false)
+}
+
+/// Apply sidebar folder filters before the history page limit.
+pub fn history_filtered(
+    query: &str,
+    provider: Option<&str>,
+    limit: usize,
+    past: bool,
+    folder: Option<&str>,
+    excluded: &[String],
+    hide_agent_runs: bool,
+) -> HistoryPage {
     let settings = crate::settings::current();
     let roots = Roots::from_settings(&settings);
-    if past {
-        let cutoff = chrono::Utc::now()
-            - chrono::Duration::days(i64::from(super::status::RECENT_SESSION_DAYS));
-        history_in_window(&roots, query, provider, limit, Some(cutoff))
-    } else {
-        history_from(&roots, query, provider, limit)
-    }
+    let cutoff = past.then(|| {
+        chrono::Utc::now() - chrono::Duration::days(i64::from(super::status::RECENT_SESSION_DAYS))
+    });
+    let excluded: HashSet<_> = excluded.iter().map(String::as_str).collect();
+    history_in_window(
+        &roots,
+        query,
+        provider,
+        limit,
+        cutoff,
+        hide_agent_runs,
+        &|item| {
+            if folder.is_none() && excluded.is_empty() {
+                return true;
+            }
+            let key = if item.cwd.is_empty() {
+                format!(
+                    "unknown:{}",
+                    item.folder.as_deref().unwrap_or(item.provider)
+                )
+            } else {
+                format!("project:{}", item.cwd)
+            };
+            if let Some(folder) = folder {
+                return folder == key;
+            }
+            !excluded.contains(key.as_str())
+        },
+    )
 }
 
 #[cfg(test)]
@@ -378,7 +420,7 @@ mod tests {
                 .set_modified(now - Duration::from_secs(age * 86400))
                 .unwrap();
         }
-        let list = || history_in_window(&roots, "", None, 1, Some(cutoff.into()));
+        let list = || history_in_window(&roots, "", None, 1, Some(cutoff.into()), false, &|_| true);
         let page = list();
         assert_eq!(page.total, 1);
         assert_eq!(page.items[0].id, "past");
@@ -407,7 +449,7 @@ mod tests {
         write(
             &codex.join("2020/01/02/rollout-2020-01-02T00-00-00-bbbb-2222.jsonl"),
             &[
-                serde_json::json!({"type":"session_meta","payload":{"id":"bbbb-2222","cwd":"/work/beta"}}),
+                serde_json::json!({"type":"session_meta","payload":{"id":"bbbb-2222","cwd":"/work/beta","source":"exec"}}),
                 serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user",
                     "content":[{"type":"input_text","text":"Add dark mode"}]}}),
             ],
@@ -433,6 +475,10 @@ mod tests {
             !ids.contains(&"cccc-3333"),
             "subagent rollouts are not sessions: {ids:?}"
         );
+
+        let filtered = history_in_window(&roots, "", None, 1, None, true, &|_| true);
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.items[0].id, "aaaa-1111");
 
         let hit = history_from(&roots, "LOGIN alpha", None, 50);
         assert_eq!(hit.total, 1);

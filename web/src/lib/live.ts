@@ -359,9 +359,11 @@ export function createPendingOutbox(durable = false) {
       subs.add(fn);
       return () => { subs.delete(fn); };
     },
-    add(key: string, text: string, recordText: string, displayed: ChatEvent[]) {
+    add(key: string, text: string, recordText: string, displayed: ChatEvent[], receiptId?: string) {
+      const previous = receiptId && list.find(p => p.receipt === receiptId && p.key === key);
+      if (previous) return previous.id;
       const id = ++seq;
-      commit(addPending(list, { id, key, text, recordText, ...(durable ? { receipt: newReceiptId() } : {}), at: Date.now(), state: 'sending' }, displayed));
+      commit(addPending(list, { id, key, text, recordText, ...(durable ? { receipt: receiptId ?? newReceiptId() } : {}), at: Date.now(), state: 'sending' }, displayed));
       return id;
     },
     sent(id: number, key: string) {

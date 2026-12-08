@@ -14,7 +14,7 @@ import type { BoardSession, PaneRef, SessionMeta, SubagentSummary } from '../typ
 import { SubagentTally } from './SubagentTally';
 import type { SplitSide } from '../lib/layout';
 import { Menu } from './Menu';
-import { sessionMenuItems, openSessionFolder } from './SessionMenu';
+import { SessionNameInput, sessionMenuItems, openSessionFolder } from './SessionMenu';
 import { useSessionContextMenu, type MenuAnchor } from './useSessionContextMenu';
 import { archiveChange, restoreArchive } from '../lib/archive';
 import { AgentMark, ProviderMark, StatusDot } from './ui';
@@ -110,6 +110,7 @@ export const SessionRow = memo(function SessionRow({
   directionalSplit,
   dropBefore,
   dragging,
+  hideSubagents = false,
   subsOpen,
   actions,
 }: {
@@ -138,6 +139,7 @@ export const SessionRow = memo(function SessionRow({
   dropBefore: boolean;
   /** This row is being dragged. */
   dragging: boolean;
+  hideSubagents?: boolean;
   subsOpen: boolean;
   actions: RowActions;
 }) {
@@ -165,36 +167,14 @@ export const SessionRow = memo(function SessionRow({
   if (renaming) {
     return (
       <li className="row row-renaming">
-        <form
-          className="rename-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            const value = new FormData(e.currentTarget).get('name');
-            const title = renamedTitle(typeof value === 'string' ? value : '', custom, s.title);
-            if (title !== null) actions.update(key, { title });
-            actions.rename(null);
-          }}
-        >
-          <input
-            name="name"
-            className="input rename-input"
-            defaultValue={m.title?.trim() || s.title}
-            aria-label={t('sidebar.renameLabel')}
-            autoFocus
-            onFocus={(e) => e.currentTarget.select()}
-            onBlur={(e) => e.currentTarget.form?.requestSubmit()}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                e.stopPropagation();
-                actions.rename(null);
-              }
-            }}
-          />
-        </form>
+        <SessionNameInput name={custom || s.title} onSave={value => {
+          const title = renamedTitle(value, custom, s.title);
+          if (title !== null) actions.update(key, { title });
+        }} onClose={() => actions.rename(null)} />
       </li>
     );
   }
-  const subs = hidden ? [] : listedSubagents(s.subagents, s.title, name);
+  const subs = hidden || hideSubagents ? [] : listedSubagents(s.subagents, s.title, name);
   const classes = [
     'row',
     current && 'current',

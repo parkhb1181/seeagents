@@ -86,7 +86,7 @@ describe('session title rows', () => {
   it('keeps the pane header single-line and accessible on desktop and the phone stack', () => {
     for (const onBack of [undefined, vi.fn()]) {
       const html = renderToStaticMarkup(<PaneHeader paneRef={session} session={session} getSessions={() => [session]}
-        onSwitch={vi.fn()} title={session.title + ' · project'} n={1} hasTranscript archive={false}
+        onSwitch={vi.fn()} onRename={vi.fn()} title={session.title + ' · project'} n={1} hasTranscript archive={false}
         changesOnly={false} review={false} terminal={false} onToggleChanges={vi.fn()} onToggleReview={vi.fn()}
         onToggleTerminal={vi.fn()} onBack={onBack} />);
       expect(html).toContain('class="session-label-title">Provider conversation title</span>');

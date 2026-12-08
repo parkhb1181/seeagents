@@ -9,6 +9,26 @@ const run = (state: LayoutState, ...actions: LayoutAction[]) => actions.reduce(l
 const withPanes = (list: string[], focus = 0): LayoutState => ({ ...EMPTY_LAYOUT, panes: list.map((id) => ref(id)), focus });
 const unique = (s: LayoutState) => new Set(s.panes.map(paneKey)).size === s.panes.length;
 
+describe('arrange panes evenly', () => {
+  it.each([false, true])('preserves all panes and focus for every supported count (portrait=%s)', portrait => {
+    for (let n = 2; n <= MAX_SAVED_PANES; n++) {
+      const old = withPanes(Array.from({ length: n }, (_, i) => String(i)), n - 1);
+      const action = { type: 'arrange', portrait } as const;
+      const next = run({ ...old, view: 'single', sizes: [2000, 8000], heights: [3000, 7000] }, action);
+      const rows = columnsOf(next).map(c => c.panes.length);
+      expect(Math.max(...rows) - Math.min(...rows)).toBeLessThanOrEqual(1);
+      expect(next.panes).toBe(old.panes);
+      expect(next.focus).toBe(n - 1);
+      expect(next.view).toBe('split');
+      expect(next.sizes).toBeUndefined();
+      expect(next.heights).toBeUndefined();
+      expect(run(next, action)).toBe(next);
+      if (n === 4) expect(rows).toEqual([2, 2]);
+      if (n === 6) expect(rows).toEqual(portrait ? [3, 3] : [2, 2, 2]);
+    }
+  });
+});
+
 describe('open (sidebar click)', () => {
   it('creates the first pane', () => {
     const s = run(EMPTY_LAYOUT, { type: 'open', ref: ref('a') });

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { deepMerge } from '../lib/poll';
 import { DEFAULT_SETTINGS } from './defaults';
-import { compactMinuteOptions, diagnostics, legacyPhonePreferences, observedThemeUpdate, withoutInvalidField } from './settings';
+import { compactMinuteOptions, diagnostics, legacyPhonePreferences, matchesSetting, observedThemeUpdate, withoutInvalidField } from './settings';
 
 describe('shared theme preference', () => {
   it('follows explicit and system themes saved by another window', () => {
@@ -93,4 +93,11 @@ it('replays an outstanding window patch and removes it only after acknowledgemen
     expect(send).toHaveBeenCalledWith(body);
     expect(data[key]).toBeUndefined();
   } finally { vi.unstubAllGlobals(); }
+});
+
+
+it('matches every search word against each setting and its category', () => {
+  expect(matchesSetting(['기본', '모델'], '세션 · 에이전트', '기본 하위 에이전트 모델')).toBe(true);
+  expect(matchesSetting(['기본', '모델'], '계정 · 제공자', '모델 단가 설정')).toBe(false);
+  expect(matchesSetting(['accounts', 'price'], 'Accounts', 'Model prices')).toBe(true);
 });

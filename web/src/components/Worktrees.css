@@ -40,3 +40,20 @@
 .wt-skipped { padding-inline-start: var(--space-7); overflow-wrap: anywhere; font-size: var(--font-size-control); }
 .project-group h2.wt-folder-head { display: flex; align-items: center; gap: var(--space-3); }
 .project-group h2.wt-folder-head .wt-folder-button { width: auto; flex: 0 0 23px; justify-content: center; }
+
+.project-group .folder-pin[aria-pressed="true"] svg { color: var(--accent-fg); fill: currentColor; }
+
+.sidebar-runs > button, .saved-folder {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  padding: var(--space-2) var(--space-4);
+  color: var(--text-2);
+  font-size: var(--font-size-control);
+}
+.sidebar-runs > button { background: transparent; border: 0; cursor: pointer; text-align: start; }
+.sidebar-runs > button:hover { color: inherit; background: var(--chrome-hover); }
+.sidebar-runs .group-chev { margin-inline-start: auto; }
+.sidebar-runs > button[aria-expanded=true] .group-chev { transform: rotate(90deg); }
+.saved-folder > span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: start; }

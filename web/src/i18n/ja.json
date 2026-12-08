@@ -1,5 +1,13 @@
 {
-  "handover": {"switch": "{name} で続ける", "continues": "{name} で継続", "pending": "セッションを引き継いでいます…"},
+  "handover": {
+    "switch": "{name} で続ける",
+    "continues": "{name} で継続",
+    "pending": "セッションを引き継いでいます…",
+    "input": "応答後に切り替えられます",
+    "messages": "保留中のメッセージの処理後に切り替えられます",
+    "child": "サブエージェントの完了後に切り替えられます",
+    "running": "実行中の作業の完了後に切り替えられます"
+  },
   "a11y": {
     "terminalFocus": "F6 で端末入力と操作バーを切り替えます。",
     "showContent": "この内容を表示",
@@ -54,6 +62,17 @@
   },
   "top": {},
   "sidebar": {
+    "agentRunsHidden": "エージェントのセッションは非表示です。",
+    "hideAgentRuns": "エージェントのセッションを隠す",
+    "showAgentRuns": "エージェントのセッションを表示",
+    "agentRuns": "エージェント・CLI 実行",
+    "moreRows": "さらに表示",
+    "hiddenFolders": "非表示のフォルダー",
+    "pinFolder": "{title} フォルダーを固定",
+    "unpinFolder": "{title} フォルダーの固定を解除",
+    "hideFolder": "フォルダーを隠す",
+    "archiveFolder": "フォルダーをアーカイブ",
+    "restoreFolder": "一覧に戻す",
     "label": "セッション一覧",
     "search": "セッション検索",
     "empty": "セッションなし",
@@ -99,6 +118,7 @@
     "pinDrop": "ここにドロップして固定",
     "searchAll": "会話の内容から「{q}」を検索",
     "subToggle": "{title} のサブエージェント",
+    "trashAntigravityBody": "「{title}」のローカル記録をゴミ箱に移します。アプリと CLI の両方に同じセッションの記録があれば、両方を移します。Antigravity の元の会話とアーティファクトは保持されます。",
     "trashClaudeBody": "「{title}」の元の会話記録と、サブエージェントの記録があれば一緒にゴミ箱に移します。ゴミ箱から復元できます。"
   },
   "pane": {
@@ -311,11 +331,11 @@
     "fastOff": "高速モードはオフ",
     "reset": "既定に戻す",
     "fastUltra": "超高速モード",
-    "attach": "画像を添付",
-    "attachFailed": "画像を添付できませんでした：{msg}",
-    "imagesSkipped": "画像は6枚まで添付できます。{n}枚をスキップしました。",
+    "attach": "ファイルを添付",
+    "attachFailed": "ファイルを添付できませんでした：{msg}",
+    "imagesSkipped": "ファイルは6個まで添付できます。{n}個を除外しました。",
     "imageAlt": "添付した画像",
-    "removeImage": "画像を外す",
+    "removeImage": "添付を外す",
     "fork": "会話を分岐",
     "forkOff": "現在の会話に送信",
     "takeoverNote": "{app} で開いている会話です。送信するとこの会話を SeeAgents に持ってきて（コピー）続けます。ウィンドウは開きません。",
@@ -323,13 +343,21 @@
     "sendToApp": "代わりに{app}へ送信",
     "takeoverBack": "SeeAgents に持ってくる",
     "broughtOver": "SeeAgents に持ってきて送信しました",
+    "sendNow": "今すぐ送信",
     "queueSend": "キューに追加",
     "plus": "追加",
     "plusCommands": "コマンド",
     "plusShell": "シェルコマンドを実行",
     "plusModel": "モデルと推論の強度",
     "plusFork": "会話の末尾から分岐して送信",
-    "imageUnreadable": "この画像を読み込めませんでした。"
+    "imageUnreadable": "この画像を読み込めませんでした。",
+    "folderDrop": "フォルダー内のファイルを選んでください。",
+    "phoneImages": "スマートフォンからは画像を添付できます。",
+    "fileTooLarge": "{name} は10 MiBを超えています。",
+    "waitingCount": "キュー（{n}件）",
+    "queueClaimed": "実行状況を確認",
+    "queueRemove": "キューから削除",
+    "queueUnsaved": "この端末にキューを保存できませんでした。入力内容は保持されています。"
   },
   "acct": {
     "title": "アカウント・上限",
@@ -476,7 +504,7 @@
     "quotaRefreshDesc": "上限の取得間隔",
     "adaptive": "自動",
     "sessions": "セッション・エージェント",
-    "sessionsDesc": "読み取るログ · 状態の判定基準",
+    "sessionsDesc": "既定モデル · セッション記録 · 状態判定",
     "claudeRoots": "追加の Claude ログフォルダー",
     "claudeRootsDesc": "既定以外の追加フォルダー · カンマ区切り",
     "codexRoots": "追加の Codex ログフォルダー",
@@ -874,6 +902,7 @@
     "endFailed": "シェルを終了できませんでした。もう一度お試しください。{msg}"
   },
   "tabs": {
+    "arrange": "パネルを均等に整列",
     "label": "開いているタブ",
     "add": "タブを追加",
     "close": "{title} を閉じる",

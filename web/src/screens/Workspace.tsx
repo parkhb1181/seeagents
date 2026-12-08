@@ -30,7 +30,7 @@ import { useT } from '../i18n';
 import { EMPTY_LAYOUT, besideIndex, columnsOf, reduceLayout, paneKey, phoneLayout, startsWithoutLayout, type LayoutAction, type SplitSide } from '../lib/layout';
 import { parseHash, parseOpenKey, soloHash } from '../lib/route';
 import { api, ApiError } from '../api';
-import { allSessions, byUrgency, folderOf, isUnseen, nextNeeds, sessionKey } from '../lib/status';
+import { allSessions, byUrgency, folderOf, projectKey, isUnseen, nextNeeds, sessionKey } from '../lib/status';
 import { useData, useSessionMeta, useSettings } from '../state/app';
 import type { AgentStatus, Approval, BoardProvider, BoardSession, LayoutPane, NoticesPage, PaneRef } from '../types';
 
@@ -212,7 +212,8 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       }),
     [board.data, meta, conversations],
   );
-  const activeSessions = useMemo(() => sessions.filter(s => !meta[sessionKey(s)]?.archived), [sessions, meta]);
+  const activeSessions = useMemo(() => sessions.filter(s => !meta[sessionKey(s)]?.archived &&
+    !settings.sidebarFolders?.[projectKey(s.cwd, folderOf(s))]), [sessions, meta, settings.sidebarFolders]);
   const needsLogin = !phone && board.error instanceof ApiError && board.error.status === 401;
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
@@ -928,6 +929,10 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
           {!phone && <ApprovalsBar initial={initialApprovals ?? undefined} skip={libraryView ? undefined : (a) => shownInPane(a, (narrow || single) ? { has: key => key === focusedKey } : paneNumbers)} />}
           {!solo && <TabStrip panelPrefix={slotPrefix} panes={layout.panes} focus={focus} max={paneLimit}
             byKey={byKey} terminalStates={terminalStates} sessions={sessions} folders={folders} onFocus={tabFocus}
+            onArrange={phone || narrow || libraryView ? undefined : () => {
+              const area = panesRef.current;
+              if (area) rearrange({ type: 'arrange', portrait: area.clientHeight > area.clientWidth });
+            }}
             onClose={closePane} onMove={tabMove} onNewSession={(provider) => setNewSession({ provider, tab: true })}
             onTerminal={(term) => { if (!phoneMode()) addTab(term); }}
             onOpenSession={addTab} />}

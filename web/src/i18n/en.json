@@ -1,5 +1,13 @@
 {
-  "handover": {"switch": "Continue with {name}", "continues": "Continued with {name}", "pending": "Switching agents…"},
+  "handover": {
+    "switch": "Continue with {name}",
+    "continues": "Continued with {name}",
+    "pending": "Switching agents…",
+    "input": "Respond to the session to switch agents",
+    "messages": "Waiting for pending messages before switching",
+    "child": "Waiting for subagents before switching",
+    "running": "Waiting for the current run before switching"
+  },
   "a11y": {
     "terminalFocus": "F6 switches between terminal input and controls.",
     "showContent": "Show this content",
@@ -54,6 +62,17 @@
   },
   "top": {},
   "sidebar": {
+    "agentRunsHidden": "Agent sessions are hidden.",
+    "hideAgentRuns": "Hide agent sessions",
+    "showAgentRuns": "Show agent sessions",
+    "agentRuns": "Agent and CLI runs",
+    "moreRows": "Show more",
+    "hiddenFolders": "Hidden folders",
+    "pinFolder": "Pin folder {title}",
+    "unpinFolder": "Unpin folder {title}",
+    "hideFolder": "Hide folder",
+    "archiveFolder": "Archive folder",
+    "restoreFolder": "Show in sidebar",
     "label": "Sessions",
     "search": "Search sessions",
     "empty": "No sessions",
@@ -99,6 +118,7 @@
     "pinDrop": "Drop here to pin",
     "searchAll": "Search conversations for “{q}”",
     "subToggle": "Subagents of {title}",
+    "trashAntigravityBody": "Move the local transcript for “{title}” to Trash, including both app and CLI copies if present. Antigravity keeps its native conversation and artifacts.",
     "trashClaudeBody": "Move the original transcript for “{title}” and any subagent records to Trash. You can restore them from Trash."
   },
   "pane": {
@@ -311,11 +331,11 @@
     "fastOff": "Fast mode off",
     "reset": "Back to default",
     "fastUltra": "Ultra fast mode",
-    "attach": "Attach images",
-    "attachFailed": "Could not attach the image: {msg}",
-    "imagesSkipped": "Up to 6 images can be attached. Skipped {n}.",
+    "attach": "Attach files",
+    "attachFailed": "Could not attach file: {msg}",
+    "imagesSkipped": "Up to 6 files per message. Skipped {n}.",
     "imageAlt": "Attached image",
-    "removeImage": "Remove image",
+    "removeImage": "Remove attachment",
     "fork": "Branch conversation",
     "forkOff": "Send in this conversation",
     "takeoverNote": "Open in {app}. Sending brings this conversation over to SeeAgents (as a copy) and continues it here; no window comes up.",
@@ -323,13 +343,21 @@
     "sendToApp": "Send to {app} instead",
     "takeoverBack": "Bring it to SeeAgents",
     "broughtOver": "Brought over to SeeAgents and sent",
+    "sendNow": "Send now",
     "queueSend": "Add to queue",
     "plus": "Add",
     "plusCommands": "Commands",
     "plusShell": "Run a shell command",
     "plusModel": "Model and reasoning effort",
     "plusFork": "Branch from the end of this conversation",
-    "imageUnreadable": "This image could not be read."
+    "imageUnreadable": "This image could not be read.",
+    "folderDrop": "Drop individual files from the folder.",
+    "phoneImages": "Only images can be attached from a phone.",
+    "fileTooLarge": "{name} exceeds the 10 MiB file limit.",
+    "waitingCount": "Queue ({n})",
+    "queueClaimed": "Check delivery",
+    "queueRemove": "Remove from queue",
+    "queueUnsaved": "Could not save the queue on this device. Your input is still here."
   },
   "acct": {
     "title": "Accounts · limits",
@@ -476,7 +504,7 @@
     "quotaRefreshDesc": "Limit check interval",
     "adaptive": "Automatic",
     "sessions": "Sessions · agents",
-    "sessionsDesc": "Logs to read · status rules",
+    "sessionsDesc": "Default models · session logs · status rules",
     "claudeRoots": "Extra Claude log folders",
     "claudeRootsDesc": "Beyond the default · comma-separated",
     "codexRoots": "Extra Codex log folders",
@@ -874,6 +902,7 @@
     "endFailed": "Couldn’t end the shell. Try again. {msg}"
   },
   "tabs": {
+    "arrange": "Arrange panes evenly",
     "label": "Open tabs",
     "add": "Add tab",
     "close": "Close {title}",

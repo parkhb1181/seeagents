@@ -879,7 +879,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/sessions", get(get_sessions))
         .route("/sessions/{provider}/{id}", get(get_session_detail))
         .route("/board", get(get_board))
-        .route("/history", get(get_history))
+        .route("/history", get(get_history).post(post_history))
         .route("/search", get(get_search))
         .route("/artifacts", get(get_artifacts))
         .route("/extensions", get(get_extensions))
@@ -894,6 +894,12 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
             "/attachments",
             post(post_attachment).layer(axum::extract::DefaultBodyLimit::max(
                 crate::attachments::MAX_BYTES / 3 * 4 + 64 * 1024,
+            )),
+        )
+        .route(
+            "/attachments/file",
+            post(post_file_attachment).layer(axum::extract::DefaultBodyLimit::max(
+                crate::attachments::MAX_BYTES,
             )),
         )
         .route("/attachments/{name}/preview", get(get_attachment_preview))
@@ -2483,6 +2489,28 @@ async fn get_attachment_preview(
     }
 }
 
+#[derive(Deserialize)]
+struct AttachmentFilename {
+    name: String,
+}
+
+async fn post_file_attachment(
+    State(state): State<Arc<AppState>>,
+    Query(file): Query<AttachmentFilename>,
+    body: Bytes,
+) -> axum::response::Response {
+    let dir = state.data_dir.join("attachments");
+    match tokio::task::spawn_blocking(move || {
+        crate::attachments::save_document(&dir, &file.name, &body)
+    })
+    .await
+    {
+        Ok(Ok(path)) => Json(serde_json::json!({ "path": path })).into_response(),
+        Ok(Err(e)) => error_json(StatusCode::BAD_REQUEST, "attachment_failed", e),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 /// Save an image to hand to an agent; answers its path.
 async fn post_attachment(
     State(state): State<Arc<AppState>>,
@@ -2654,6 +2682,11 @@ async fn post_schedule_run(Path(id): Path<String>) -> axum::response::Response {
 #[derive(Deserialize)]
 struct HistoryQuery {
     #[serde(default)]
+    hide_agent_runs: bool,
+    folder: Option<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
     past: bool,
     q: Option<String>,
     provider: Option<String>,
@@ -2662,13 +2695,29 @@ struct HistoryQuery {
 
 /// Every past session on this computer (not only the board's window), newest first.
 async fn get_history(Query(q): Query<HistoryQuery>) -> impl IntoResponse {
+    history_page(q).await
+}
+
+async fn post_history(Json(q): Json<HistoryQuery>) -> impl IntoResponse {
+    history_page(q).await
+}
+
+async fn history_page(q: HistoryQuery) -> impl IntoResponse {
     let query = q.q.unwrap_or_default();
     let provider = q
         .provider
         .filter(|p| matches!(p.as_str(), "claude" | "codex" | "antigravity"));
     let limit = q.limit.unwrap_or(60);
     let page = tokio::task::spawn_blocking(move || {
-        crate::board::history::history(&query, provider.as_deref(), limit, q.past)
+        crate::board::history::history_filtered(
+            &query,
+            provider.as_deref(),
+            limit,
+            q.past,
+            q.folder.as_deref(),
+            &q.exclude,
+            q.hide_agent_runs,
+        )
     })
     .await
     .unwrap_or(crate::board::history::HistoryPage {
@@ -2915,6 +2964,21 @@ async fn post_trash_session(
     Json(req): Json<TrashSessionReq>,
 ) -> impl IntoResponse {
     let (provider, id) = (req.provider.clone(), req.id.clone());
+    let prepared = match tokio::task::spawn_blocking(move || {
+        board::prepare_session_trash(&req.provider, &req.id)
+    })
+    .await
+    {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(e)) => return error_json(StatusCode::BAD_REQUEST, "trash_failed", e),
+        Err(e) => {
+            return error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "trash_failed",
+                e.to_string(),
+            );
+        }
+    };
     let kind = parse_provider(&provider);
     let repo = match kind {
         Some(p) => crate::checkpoint::cleanup_location(p, &id).await,
@@ -2925,9 +2989,13 @@ async fn post_trash_session(
     if let Some(p) = kind
         && !owned::close(p, &id).await
     {
-        tracing::warn!(provider = %provider, "owned session process still running after trash request");
+        return error_json(
+            StatusCode::CONFLICT,
+            "session_still_running",
+            "Could not stop the session before moving its transcript to Trash.",
+        );
     }
-    let result = tokio::task::spawn_blocking(move || board::trash_session(&req.provider, &req.id))
+    let result = tokio::task::spawn_blocking(move || prepared.apply())
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
     match result {
@@ -3458,7 +3526,7 @@ fn forget_board_session(provider: &str, id: &str) {
 fn board_without_sessions(body: &[u8], removed: &[(String, String)]) -> Option<Bytes> {
     let mut board: serde_json::Value = serde_json::from_slice(body).ok()?;
     let (mut sessions, mut subagents) = (0u64, 0u64);
-    for group in ["running", "needs", "failed", "stopped", "done"] {
+    for group in ["running", "needs", "failed", "stopped", "unknown", "done"] {
         let Some(list) = board
             .get_mut("groups")
             .and_then(|groups| groups.get_mut(group))
@@ -5713,7 +5781,7 @@ mod tests {
         ] {
             assert!(board.get(key).is_some(), "missing key {key}");
         }
-        for group in ["running", "needs", "failed", "stopped", "done"] {
+        for group in ["running", "needs", "failed", "stopped", "unknown", "done"] {
             assert!(board["groups"][group].is_array());
             assert!(board["counts"][group].is_u64());
             for session in board["groups"][group].as_array().unwrap() {

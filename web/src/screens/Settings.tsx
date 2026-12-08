@@ -7,7 +7,7 @@ import { PriceEditor, ThresholdEditor } from '../components/QuotaSettings';
 import { AddAccountDialog } from '../components/AccountDialogs';
 import { Mark, Switch } from '../components/ui';
 import { LANGS, LANG_NAMES, useT, type TKey } from '../i18n';
-import { compactMinuteOptions, diagnostics } from '../state/settings';
+import { compactMinuteOptions, diagnostics, matchesSetting } from '../state/settings';
 import { fmtTime } from '../lib/format';
 import { pairingError } from '../lib/pairing';
 import { useDashboard, useSettings } from '../state/app';
@@ -28,8 +28,7 @@ interface Section {
   desc: string;
   note?: string;
   rows: Row[];
-  /** Rendered under the card (the phone QR). */
-  extra?: ReactNode;
+  extra?: { searchText: string; content: ReactNode };
 }
 
 const SECTION_IDS = ['general', 'accounts', 'sessions', 'notify', 'phone', 'privacy', 'shortcuts', 'updates', 'about'] as const;
@@ -363,16 +362,16 @@ export function Settings() {
       id: 'accounts',
       label: t('set.accounts'),
       desc: t('set.accountsDesc'),
-      extra: <PriceEditor prices={s.prices} save={(prices) => patch({ prices })} />,
+      extra: {
+        searchText: [t('quota.prices'), t('quota.priceHelp'), t('quota.model'), t('quota.input'), t('quota.output'), t('quota.cacheWrite'), t('quota.cacheRead')].join(' '),
+        content: <PriceEditor prices={s.prices} save={(prices) => patch({ prices })} />,
+      },
       rows: [
         { kind: 'toggle', label: 'OpenAI Codex', desc: connected('codex'), value: s.providers.codex, set: (v) => patch({ providers: { codex: v } }) },
         { kind: 'toggle', label: 'Anthropic Claude', desc: connected('claude'), value: s.providers.claude, set: (v) => patch({ providers: { claude: v } }) },
         { kind: 'toggle', label: 'Google Antigravity', desc: connected('antigravity'), value: s.providers.antigravity, set: (v) => patch({ providers: { antigravity: v } }) },
         { kind: 'button', label: t('acct.add'), desc: t('set.addDesc'), action: `+ ${t('acct.add')}`, primary: true, onClick: () => setAdding(true) },
         { kind: 'toggle', label: t('set.vault'), desc: t('set.vaultDesc'), value: s.credentialVault, set: (v) => patch({ credentialVault: v }) },
-        { kind: 'newSessionModel', label: t('agents.newSessionModel') },
-        { kind: 'delegateModel', label: t('agents.delegateModel') },
-        { kind: 'toggle', label: t('set.delegate'), desc: t('set.delegateDesc'), value: s.autoDelegate, set: (v) => patch({ autoDelegate: v }) },
         {
           kind: 'select',
           label: t('set.quotaRefresh'),
@@ -388,6 +387,9 @@ export function Settings() {
       label: t('set.sessions'),
       desc: t('set.sessionsDesc'),
       rows: [
+        { kind: 'newSessionModel', label: t('agents.newSessionModel') },
+        { kind: 'delegateModel', label: t('agents.delegateModel') },
+        { kind: 'toggle', label: t('set.delegate'), desc: t('set.delegateDesc'), value: s.autoDelegate, set: (v) => patch({ autoDelegate: v }) },
         {
           kind: 'text',
           label: t('set.claudeRoots'),
@@ -432,7 +434,10 @@ export function Settings() {
       id: 'notify',
       label: t('set.notify'),
       desc: t('set.notifyDesc'),
-      extra: <ThresholdEditor key={s.notifications.limitLowLevels.join(',')} levels={s.notifications.limitLowLevels} save={(limitLowLevels) => patch({ notifications: { limitLowLevels } })} />,
+      extra: {
+        searchText: [t('quota.threshold'), t('quota.thresholdHelp')].join(' '),
+        content: <ThresholdEditor key={s.notifications.limitLowLevels.join(',')} levels={s.notifications.limitLowLevels} save={(limitLowLevels) => patch({ notifications: { limitLowLevels } })} />,
+      },
       rows: [
         { kind: 'toggle', label: t('status.needs'), desc: t('set.nNeedsDesc'), value: s.notifications.needsInput, set: (v) => patch({ notifications: { needsInput: v } }) },
         { kind: 'toggle', label: t('status.failed'), desc: t('set.nFailedDesc'), value: s.notifications.failed, set: (v) => patch({ notifications: { failed: v } }) },
@@ -460,7 +465,7 @@ export function Settings() {
       rows: s.privacy.localSessionsOnly
         ? [{ kind: 'info', label: t('set.localSessionsOnly'), value: t('set.localPhonePaused') }]
         : phoneRows,
-      extra: s.privacy.localSessionsOnly ? undefined : phoneQr,
+      extra: offer && !s.privacy.localSessionsOnly ? { searchText: [t('phone.qrAlt'), t('phone.linkHint'), t('phone.pair'), t('phone.pairDesc')].join(' '), content: phoneQr } : undefined,
     },
     privacy: {
       id: 'privacy',
@@ -533,10 +538,16 @@ export function Settings() {
   }
   const selectedTab = sectionIds.includes(tab) ? tab : 'general';
   const q = query.trim().toLowerCase();
+  const selectSection = (id: SectionId) => { setTab(id); setQuery(''); };
+  const terms = q.split(/\s+/);
   const shown: Section[] = q
     ? sectionIds.map((id) => sections[id])
-        .map((sec) => ({ ...sec, rows: sec.rows.filter((r) => `${r.label} ${r.desc ?? ''} ${sec.label}`.toLowerCase().includes(q)) }))
-        .filter((sec) => sec.rows.length > 0)
+        .map((sec) => {
+          const matches = (text: string) => matchesSetting(terms, sec.label, text);
+          return { ...sec, rows: sec.rows.filter(row => matches(`${row.label} ${row.desc ?? ''}`)),
+            extra: sec.extra && matches(sec.extra.searchText) ? sec.extra : undefined };
+        })
+        .filter((sec) => sec.rows.length > 0 || sec.extra)
     : [sections[selectedTab]];
 
   return (
@@ -551,16 +562,18 @@ export function Settings() {
           </a>
         </div>
         <input className="input" type="search" placeholder={t('set.search')} aria-label={t('set.search')} value={query} onChange={(e) => setQuery(e.target.value)} />
+        <select className="input settings-category" aria-label={t('set.menu')} value={q ? '' : selectedTab}
+          onChange={event => selectSection(event.target.value as SectionId)}>
+          {q && <option value="" disabled>{t('set.menu')}</option>}
+          {sectionIds.map(id => <option key={id} value={id}>{sections[id].label}</option>)}
+        </select>
         <div className="settings-tabs">
           {sectionIds.map((id) => (
             <button
               key={id}
               type="button"
               aria-current={!q && id === selectedTab ? 'page' : undefined}
-              onClick={() => {
-                setTab(id);
-                setQuery('');
-              }}
+              onClick={() => selectSection(id)}
             >
               {sections[id].label}
             </button>
@@ -581,7 +594,7 @@ export function Settings() {
               <h1 id={`sec-${sec.id}`}>{sec.label}</h1>
               {sec.desc && <p className="muted">{sec.desc}</p>}
             </div>
-            <div className="card settings-card">
+            {sec.rows.length > 0 && <div className="card settings-card">
               {sec.rows.map((row, i) => (
                 <div key={`${i}-${row.label}`} className="settings-row">
                   <div className="settings-label">
@@ -591,8 +604,8 @@ export function Settings() {
                   <RowControl row={row} />
                 </div>
               ))}
-            </div>
-            {sec.extra}
+            </div>}
+            {sec.extra?.content}
             {sec.note && <p className="muted settings-note">{sec.note}</p>}
           </section>
         ))}

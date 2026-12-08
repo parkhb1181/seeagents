@@ -1,3 +1,4 @@
+import { folderName } from './terminals';
 import type {
   AgentStatus,
   BoardSession,
@@ -147,8 +148,17 @@ export interface ProjectGroup {
   /** Folder name; empty for the pinned group. */
   title: string;
   sessions: BoardSession[];
+  runs: BoardSession[];
   /** Most urgent status in the group, for its header dot. */
   top: AgentStatus;
+}
+
+export function projectKey(cwd: string | null, label: string) {
+  return cwd ? `project:${cwd}` : `unknown:${label}`;
+}
+
+export function isBackgroundAgentSession(s: BoardSession): boolean {
+  return Boolean(s.non_interactive || s.orphan_subagent) && !s.managed && s.status !== 'needs';
 }
 
 /**
@@ -160,44 +170,74 @@ export function groupByProject(
   sessions: BoardSession[],
   meta: Record<string, SessionMeta> = {},
   query = '',
-): { groups: ProjectGroup[]; archived: BoardSession[] } {
-  const pinned: BoardSession[] = [];
-  const byFolder = new Map<string, BoardSession[]>();
+  folders: Record<string, 'hidden' | 'archived' | null> = {},
+  folderPins: Record<string, number | null> = {},
+  hideAgentRuns = false,
+) {
+  const byFolder = new Map<string, ProjectGroup & { newest: number }>();
   const archived: BoardSession[] = [];
+  const pinned: BoardSession[] = [];
+  const stored = new Map<string, BoardSession[]>();
+  const needle = query.trim().toLowerCase();
   for (const s of sessions) {
     const m = meta[sessionKey(s)];
+    const title = folderOf(s);
+    const key = projectKey(s.cwd, title);
+    const mode = folders[key];
+    if (mode === 'hidden') continue;
+    if (mode === 'archived') {
+      const list = stored.get(key);
+      if (list) list.push(s);
+      else stored.set(key, [s]);
+      continue;
+    }
     if (m?.archived) {
       archived.push(s);
       continue;
     }
-    const title = m?.title?.trim();
-    if (!matchesQuery(title ? { ...s, title } : s, query)) continue;
+    if (needle && ![m?.title?.trim() || s.title, s.project, s.cwd, s.provider, s.model]
+      .some(value => value?.toLowerCase().includes(needle))) continue;
     if (m?.pinned) {
       pinned.push(s);
       continue;
     }
-    const folder = folderOf(s);
-    const list = byFolder.get(folder) ?? [];
-    list.push(s);
-    byFolder.set(folder, list);
+    const isAgentRun = isBackgroundAgentSession(s);
+    if (hideAgentRuns && isAgentRun) continue;
+    let group = byFolder.get(key);
+    if (!group) {
+      group = { key, title, sessions: [], runs: [], top: s.status, newest: 0 };
+      byFolder.set(key, group);
+    }
+    const bucket = isAgentRun ? group.runs : group.sessions;
+    bucket.push(s);
+    if (URGENCY.indexOf(s.status) < URGENCY.indexOf(group.top)) group.top = s.status;
+    group.newest = Math.max(group.newest, Date.parse(s.updated_at) || 0);
   }
-  const rank = (list: BoardSession[]) => Math.min(...list.map((s) => URGENCY.indexOf(s.status)));
-  const newest = (list: BoardSession[]) => Math.max(...list.map((s) => Date.parse(s.updated_at ?? '') || 0));
-  const order = (list: BoardSession[]) =>
-    list.sort((a, b) => URGENCY.indexOf(a.status) - URGENCY.indexOf(b.status) || byRecent(a, b));
-  const groups: ProjectGroup[] = [...byFolder.entries()]
-    .map(([title, list]) => ({ key: `project:${title}`, title, sessions: order(list), top: URGENCY[rank(list)], newest: newest(list) }))
-    .sort((a, b) => {
-      const wait = (g: ProjectGroup) => (g.top === 'needs' || g.top === 'failed' ? 0 : 1);
-      return wait(a) - wait(b) || b.newest - a.newest || a.title.localeCompare(b.title);
-    }).map(({ newest: _, ...group }) => group);
+  for (const [key, pinnedAt] of Object.entries(folderPins)) {
+    if (pinnedAt == null || folders[key] || byFolder.has(key)) continue;
+    const path = key.slice(key.indexOf(':') + 1);
+    if (needle && !path.toLowerCase().includes(needle)) continue;
+    byFolder.set(key, { key, title: folderName(path), sessions: [], runs: [], top: 'unknown', newest: 0 });
+  }
+  const urgent = (s: AgentStatus) => Number(s !== 'needs' && s !== 'failed');
+  const order = (a: BoardSession, b: BoardSession) => URGENCY.indexOf(a.status) - URGENCY.indexOf(b.status) || byRecent(a, b);
+  const groups: ProjectGroup[] = [...byFolder.values()].sort((a, b) => {
+    const first = folderPins[a.key], second = folderPins[b.key];
+    if (first != null && second != null) return first - second || a.key.localeCompare(b.key);
+    if (first != null) return -1;
+    if (second != null) return 1;
+    return urgent(a.top) - urgent(b.top) || b.newest - a.newest || a.title.localeCompare(b.title);
+  });
+  for (const group of groups) {
+    group.sessions.sort(order);
+    group.runs.sort(order);
+  }
   if (pinned.length) {
-    // Pinned sessions keep the order the user dragged them into.
     const place = (s: BoardSession) => meta[sessionKey(s)]?.pinOrder ?? Number.POSITIVE_INFINITY;
-    const list = order(pinned).sort((a, b) => place(a) - place(b));
-    groups.unshift({ key: 'pinned', title: '', sessions: list, top: URGENCY[rank(pinned)] });
+    const top = pinned.reduce((a, s) => URGENCY.indexOf(a) < URGENCY.indexOf(s.status) ? a : s.status, pinned[0].status);
+    groups.unshift({ key: 'pinned', title: '', sessions: pinned.sort((a, b) => place(a) - place(b) || order(a, b)), runs: [], top });
   }
-  return { groups, archived };
+  return { groups, archived, stored };
 }
 
 /**

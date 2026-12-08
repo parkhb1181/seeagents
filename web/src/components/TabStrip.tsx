@@ -3,7 +3,7 @@ import { maskEmails } from '../lib/format';
 import { usePopoverFocus } from './usePopoverFocus';
 import { IconButton, InlineError, EmptyState, Button } from './common';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
-import { ArrowLeft, FolderOpen, History, Plus, Terminal as TerminalIcon, X } from 'lucide-react';
+import { ArrowLeft, FolderOpen, Grid2X2, History, Plus, Terminal as TerminalIcon, X } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
 import { useSessionMeta, useSettings } from '../state/app';
@@ -15,7 +15,7 @@ import { popoverPosition } from '../lib/popover';
 import type { BoardProvider, BoardSession, HistoryItem, LayoutPane, PaneRef, TerminalRef } from '../types';
 import { Dialog, ProviderMark, StatusDot } from './ui';
 import { Menu, MenuItemButton, navigateMenu } from './Menu';
-import { SessionNameDialog, sessionMenuItems, openSessionFolder } from './SessionMenu';
+import { SessionNameInput, sessionMenuItems, openSessionFolder } from './SessionMenu';
 import { useSessionContextMenu, type MenuAnchor } from './useSessionContextMenu';
 import type { ArchiveSession } from '../lib/archive';
 import './tabs.css';
@@ -39,6 +39,7 @@ export interface TabStripProps {
   folders: string[];
   onFocus: (index: number) => void;
   onClose: (index: number) => void;
+  onArrange?: () => void;
   onMove: (from: number, to: number) => void;
   onNewSession: (provider: BoardProvider) => void;
   onTerminal: (term: TerminalRef) => void;
@@ -182,7 +183,9 @@ export function TabStrip(props: TabStripProps) {
               style={x ? { transform: `translateX(${x}px)` } : undefined}
               onPointerDown={(e) => onPointerDown(e, i)}
             >
-              <button
+              {renaming && sessionKey(renaming) === key ? <SessionNameInput
+                name={m.title || renaming.title || ''} onSave={title => update(key, { title })} onClose={() => setRenaming(null)}
+              /> : <button
                 type="button"
                 role="tab"
                 id={props.panelPrefix && `${props.panelPrefix}-${i}-tab`}
@@ -193,6 +196,7 @@ export function TabStrip(props: TabStripProps) {
                 title={isTerminal(p) ? p.cwd : path ? `${maskEmails(title, hideEmails)} · ${path}` : title}
                 aria-description={path}
                 onClick={() => { if (menuAnchor) setMenu(null); if (!suppressClick.current) onFocus(i); }}
+                onDoubleClick={session ? () => setRenaming(session) : undefined}
                 {...(session ? context.bindings(key) : {})}
                 aria-expanded={session ? Boolean(menuAnchor) : undefined}
                 onKeyDown={(e) => {
@@ -215,7 +219,7 @@ export function TabStrip(props: TabStripProps) {
                 )}
                 <SessionLabel title={title} titleClassName="tab-title" />
                 {s && <span className="sr-only">{t(`status.${s.status}`)}</span>}
-              </button>
+              </button>}
               <button type="button" className="tab-close" tabIndex={-1} aria-label={t('tabs.close', { title })} title={isTerminal(p) ? t('tabs.closeTerminal', { name: title }) : t('tabs.close', { title })} onClick={() => onClose(i)}>
                 <X size={12} aria-hidden="true" />
               </button>
@@ -246,7 +250,9 @@ export function TabStrip(props: TabStripProps) {
         </button>
         {adding && <AddMenu {...props} trigger={addTrigger} onDone={() => setAdding(false)} />}
       </div>
-      {renaming && <SessionNameDialog name={meta[sessionKey(renaming)]?.title || renaming.title || ''} onSave={title => update(sessionKey(renaming), { title })} onClose={() => setRenaming(null)} />}
+      {props.onArrange && props.panes.length > 1 && <IconButton className="tab-arrange" label={t('tabs.arrange')} onClick={props.onArrange}>
+        <Grid2X2 size={16} aria-hidden="true" />
+      </IconButton>}
       {folderError && <Dialog title={t('sidebar.openFolder')} onClose={() => setFolderError(null)}><InlineError>{folderError}</InlineError></Dialog>}
     </div>
   );

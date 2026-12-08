@@ -2,9 +2,8 @@ import { useT, type I18n } from '../i18n';
 import { api } from '../api';
 import { archiveChange, restoreArchive, type ArchiveSession } from '../lib/archive';
 import type { SessionMeta } from '../types';
-import { Button } from './common';
+import { useRef } from 'react';
 import type { MenuItem } from './Menu';
-import { Dialog } from './ui';
 
 type Actions = {
   update: (change: SessionMeta) => void;
@@ -34,30 +33,34 @@ export function openSessionFolder(session: ArchiveSession, report: (message: str
   void api.openSessionFolder(session.provider, session.id).catch(e => report(e instanceof Error ? e.message : String(e)));
 }
 
-export function SessionNameDialog({
-  name, onSave, onClose,
-}: {
+export function SessionNameInput({ name, onSave, onClose }: {
   name: string;
   onSave: (name: string) => void;
   onClose: () => void;
 }) {
   const { t } = useT();
-  return (
-    <Dialog title={t('sidebar.rename')} onClose={onClose}>
-      <form onSubmit={e => {
+  const original = useRef(name);
+  const finished = useRef(false);
+  const finish = (input: HTMLInputElement, save: boolean, restoreFocus: boolean) => {
+    if (finished.current) return;
+    finished.current = true;
+    const title = input.value.trim();
+    if (save && title !== original.current.trim()) onSave(title);
+    const parent = input.parentElement;
+    onClose();
+    if (restoreFocus) requestAnimationFrame(() =>
+      parent?.querySelector<HTMLButtonElement>('.row-main, .tab-main, .pane-title')?.focus({ preventScroll: true }));
+  };
+  return <input className="input rename-input" aria-label={t('sidebar.renameLabel')}
+    defaultValue={original.current} autoFocus onFocus={e => e.currentTarget.select()}
+    onPointerDown={e => e.stopPropagation()} onMouseDown={e => e.stopPropagation()}
+    onBlur={e => finish(e.currentTarget, true, false)}
+    onKeyDown={e => {
+      e.stopPropagation();
+      if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+      if (e.key === 'Enter' || e.key === 'Escape') {
         e.preventDefault();
-        onSave(String(new FormData(e.currentTarget).get('name') ?? '').trim());
-        onClose();
-      }}>
-        <label className="field">
-          <span>{t('sidebar.renameLabel')}</span>
-          <input className="input" name="name" data-dialog-initial defaultValue={name} onFocus={e => e.currentTarget.select()} />
-        </label>
-        <div className="btn-row">
-          <Button type="submit">{t('common.save')}</Button>
-          <Button type="button" onClick={onClose}>{t('common.cancel')}</Button>
-        </div>
-      </form>
-    </Dialog>
-  );
+        finish(e.currentTarget, e.key === 'Enter', true);
+      }
+    }} />;
 }

@@ -105,6 +105,7 @@ export interface BoardSession {
   subagents: SubagentSummary[];
   subagent_counts: StatusCounts;
   orphan_subagent: boolean;
+  non_interactive?: boolean;
   /** Stopped on a usage limit (`reset_at` when the error said). */
   limit?: { reset_at: string | null };
   /** Additive, optional: true when the runner of this app is the writer. */
@@ -208,6 +209,10 @@ export interface Settings {
   delegateFast?: string;
   /** Per-session choices made in this app (`provider:id` → meta). Only kept here, never written to transcripts. */
   sessionMeta?: Record<string, SessionMeta>;
+  /** Full folder key → time pinned, for a stable sidebar order across board refreshes. */
+  sidebarHideAgentRuns?: boolean;
+  pinnedFolders?: Record<string, number | null>;
+  sidebarFolders?: Record<string, 'hidden' | 'archived' | null>;
   /** Finishes before this time count as already seen (set on first run, so old sessions start grey). */
   seenBaseline?: string;
   sessions: {
@@ -296,6 +301,7 @@ export interface SessionMeta {
   archiveUpdatedAt?: string;
   /** Fallback label when a session is outside the current board (e.g. on a phone). */
   archiveTitle?: string;
+  archiveFolder?: string;
   archiveStatus?: AgentStatus | '';
   /** Manual or activity-driven restore time, for the recent board's age cutoff. */
   archiveRestoredAt?: string;

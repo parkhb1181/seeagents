@@ -29,7 +29,7 @@ function savedHeight(): number {
  * The session folder's terminal, folded out under the conversation (which stays
  * visible). Folding it away keeps the shell running; the × ends it.
  */
-export function TerminalDrawer({ pane, native, onCollapse }: { pane: PaneRef; native?: string; onCollapse: () => void }) {
+export function TerminalDrawer({ pane, native, onQueuedNativeSent, onCollapse }: { pane: PaneRef; native?: string; onQueuedNativeSent?: () => void; onCollapse: () => void }) {
   const { t } = useT();
   const [height, setHeight] = useState(savedHeight);
   const termId = useRef<string | null>(null);
@@ -149,7 +149,7 @@ export function TerminalDrawer({ pane, native, onCollapse }: { pane: PaneRef; na
         <TerminalPanel
           connect={connect}
           connKey={`${pane.provider}:${pane.id}`}
-          nativeCommand={native} resume={native ? undefined : pane}
+          nativeCommand={native} onQueuedNativeSent={onQueuedNativeSent} resume={native ? undefined : pane}
           actions={
             <>
               <IconButton label={t('terminal.collapse')} onClick={onCollapse}>

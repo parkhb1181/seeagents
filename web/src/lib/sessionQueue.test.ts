@@ -1,0 +1,75 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { changeQueued, dispatchHead, sendQueuedNow, enqueue, queueEntries } from './sessionQueue';
+import type { QueuedWork } from './sessionQueue';
+
+const message = (text: string): QueuedWork => ({ kind: 'message', text, payload: { provider: 'codex', session_id: 'session', prompt: text, cwd: '/tmp' } });
+const command: QueuedWork = { kind: 'command', text: '/compact', args: '', command: { name: 'compact', kind: 'app', scope: 'app', insert: '', description: '' } };
+afterEach(() => vi.unstubAllGlobals());
+
+it('waits for idle and dispatches interleaved messages and commands once in FIFO order', async () => {
+  vi.stubGlobal('navigator', {});
+  const key = 'fifo';
+  for (const item of [message('one'), command, message('two')]) expect(enqueue(key, item, true)).toBe(true);
+  const rows = queueEntries(key);
+  const run = vi.fn(async () => {});
+  await dispatchHead(key, rows[0].id, async () => false, run);
+  await dispatchHead(key, rows[1].id, async () => true, run);
+  expect(run).not.toHaveBeenCalled();
+  for (const row of rows) await Promise.all([1, 2].map(() => dispatchHead(key, row.id, async () => true, run)));
+  expect(run.mock.calls).toHaveLength(3);
+  expect(queueEntries(key)).toEqual([]);
+});
+
+it('retains an interrupted command for explicit retry and allows cancellation of later messages', async () => {
+  vi.stubGlobal('navigator', {});
+  const key = 'interrupted';
+  enqueue(key, command, true);
+  enqueue(key, message('later'), true);
+  const [first, second] = queueEntries(key);
+  await expect(dispatchHead(key, first.id, async () => true, async () => {
+    await changeQueued(key, first.id, true);
+    expect(queueEntries(key)[0].phase).toBe('claimed');
+    await changeQueued(key, second.id);
+    throw Error('disconnected');
+  })).rejects.toThrow('disconnected');
+  const run = vi.fn(async () => {});
+  await dispatchHead(key, first.id, async () => true, run);
+  expect(run).not.toHaveBeenCalled();
+  await changeQueued(key, first.id, true);
+  await dispatchHead(key, first.id, async () => true, run);
+  expect(run).toHaveBeenCalledOnce();
+  expect(queueEntries(key)).toEqual([]);
+});
+
+it('reports a storage failure before the composer clears the draft', () => {
+  expect(enqueue('no-device-key', message('keep me'))).toBe(false);
+});
+
+
+it('sends only the selected message and keeps commands and other messages in place', async () => {
+  vi.stubGlobal('navigator', {});
+  const key = 'send-now';
+  for (const item of [message('one'), command, message('two'), message('three')]) enqueue(key, item, true);
+  const [, slash, selected] = queueEntries(key);
+  const run = vi.fn(async (_entry: QueuedWork) => {});
+  await sendQueuedNow(key, slash.id, () => true, run);
+  await sendQueuedNow(key, selected.id, () => false, run);
+  expect(run).not.toHaveBeenCalled();
+  await Promise.all([1, 2].map(() => sendQueuedNow(key, selected.id, () => true, run)));
+  expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({id: selected.id, ...message('two')}));
+  expect(queueEntries(key).map(entry => entry.text)).toEqual(['one', '/compact', 'three']);
+});
+
+it('claims a message once when manual and automatic sends race', async () => {
+  vi.stubGlobal('navigator', {});
+  const key = 'send-race';
+  enqueue(key, message('one'), true);
+  const [first] = queueEntries(key);
+  const run = vi.fn(async () => {});
+  await Promise.all([
+    dispatchHead(key, first.id, async () => true, run),
+    sendQueuedNow(key, first.id, () => true, run),
+  ]);
+  expect(run).toHaveBeenCalledOnce();
+  expect(queueEntries(key)).toEqual([]);
+});

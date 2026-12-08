@@ -33,7 +33,7 @@ export async function imageForUpload(file: Blob, maxBytes: number): Promise<stri
   try {
     const img = await loadImage(url);
     const big = Math.max(img.naturalWidth, img.naturalHeight) > MAX_SIDE;
-    if (file.size <= maxBytes && !big) return original;
+    if (file.size <= maxBytes && !big && /^image\/(png|jpeg|gif|webp)$/i.test(file.type)) return original;
     let side = Math.min(MAX_SIDE, Math.max(img.naturalWidth, img.naturalHeight));
     for (let quality = 0.85; ; ) {
       const scale = side / Math.max(img.naturalWidth, img.naturalHeight);
@@ -58,18 +58,25 @@ export async function imageForUpload(file: Blob, maxBytes: number): Promise<stri
   }
 }
 
-/** The text that hands saved images to the agent (an absolute path per line). */
-export function imageLines(paths: string[]): string {
-  return paths.map((p) => `[Attached image: ${p}]`).join('\n');
+export const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const uuid = '[a-f\\d]{8}-[a-f\\d]{4}-4[a-f\\d]{3}-[89ab][a-f\\d]{3}-[a-f\\d]{12}';
+const documentPattern = new RegExp('^' + uuid + '--(.+)$');
+const raster = new RegExp('^' + uuid + '\\.(?:jpg|png|gif|webp)$');
+
+export function attachedFilename(path: string): string | undefined {
+  return documentPattern.exec(path.split(/[\\/]/).at(-1) ?? '')?.[1];
 }
 
-/** Extract only the attachment lines issued by SeeAgents, including Windows paths. */
+export function attachmentLines(paths: string[]): string {
+  return paths.map(p => `[Attached ${attachedFilename(p) ? 'file' : 'image'}: ${p}]`).join('\n');
+}
+
 export function messageAttachments(text: string) {
   const names: string[] = [];
   const body: string[] = [];
   for (const line of text.split(/\r?\n/)) {
-    const match = /^\[Attached image: [^\r\n]*[\\/]attachments[\\/]([a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}\.(?:jpg|png|gif|webp))\]$/.exec(line.trim());
-    if (match) names.push(match[1]);
+    const match = /^\[Attached (image|file): [^\r\n]*[\\/]attachments[\\/]([^\\/\r\n]+)\]$/.exec(line.trim());
+    if (match && (match[1] === 'file' ? documentPattern : raster).test(match[2])) names.push(match[2]);
     else body.push(line);
   }
   return { text: names.length ? body.join('\n').trimEnd() : text, names };

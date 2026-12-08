@@ -14,7 +14,8 @@ Open SeeAgents on the computer where you run your agents. It reads their local s
 
 ## Working with sessions
 
-- Drag a session from the sidebar to the edge of an open pane to split it. One display supports up to eight panes, two support twelve, and three or more support sixteen.
+- Drag a session from the sidebar to the edge of an open pane to split it. One display supports up to eight panes, two support twelve, and three or more support sixteen. The grid button at the top right arranges open panes evenly.
+- Click the pin beside a folder to keep it at the top in the order you pinned it. Right-click a project folder to hide or archive it. Restore it from **Hidden folders** or **Archive**. Each folder groups Codex exec runs and unattached subagents under **Agent and CLI runs**.
 - Click the robot at the bottom of the sidebar to see running agents and their subagents. Select one to read its activity. For a session SeeAgents runs, you can answer a pending approval in the app.
 - Type `/` in the message box for the commands available in that session. For example, once the current turn and any queued messages finish, `/handoff claude` starts a Claude session in the same project with context from the conversation. The earlier messages stay in the chat.
 - **Accounts · limits** shows the remaining quota and reset times each provider reports. **Usage** counts tokens from local session logs and estimates what those tokens would cost at API prices.

@@ -2164,6 +2164,9 @@ html.mask .needs-ask:hover {
 }
 /* Accounts screen: one card per account (ring for the plan-wide limit, bars for the rest). */
 .acct-page {
+  /* Keep absolutely positioned accessibility labels inside this scroll container. */
+  position: relative;
+  overscroll-behavior-y: contain;
   gap: var(--space-6);
 }
 .acct-head {
@@ -2540,6 +2543,7 @@ html.mask .needs-ask:hover {
   font-size: var(--font-size-reading);
   font-weight: 700;
 }
+.settings-category { display: none; }
 .settings-tabs {
   display: flex;
   flex-direction: column;
@@ -2573,7 +2577,12 @@ html.mask .needs-ask:hover {
   gap: var(--space-8);
   min-width: 0;
   overflow: auto;
-  padding: var(--space-8) max(var(--space-8), calc((100% - 760px) / 2)) var(--space-11);
+  padding: var(--space-8) var(--space-8) var(--space-11);
+}
+.settings-main > * {
+  width: 100%;
+  max-width: 760px;
+  margin-inline: auto;
 }
 .settings-main > section {
   display: flex;
@@ -2640,10 +2649,16 @@ html.mask .needs-ask:hover {
     border-right: 0;
     border-bottom: 1px solid var(--border);
   }
-  .settings-tabs {
-    flex-direction: row;
-    flex-wrap: wrap;
+  .settings-nav {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: var(--space-3);
+    padding-block: var(--space-3);
   }
+  .settings-brand { grid-column: 1 / -1; }
+  .settings-tabs { display: none; }
+  .settings-category { display: block; }
+  .settings-nav > .input { min-width: 0; width: 100%; }
   .page,
   .settings-main {
     padding-inline: var(--space-5);
@@ -3022,9 +3037,10 @@ body.is-tray {
   border-radius: var(--r-circle);
   background: var(--accent-fg);
 }
-.rename-form {
-  flex: 1 1 auto;
-  padding: var(--space-1) var(--space-2);
+.row > .rename-input, .tab > .rename-input {
+  flex: 1 1 0;
+  min-width: 0;
+  margin-inline: var(--space-2);
 }
 .rename-input {
   width: 100%;
@@ -3089,6 +3105,23 @@ body.is-tray {
 .group-pinned h2 svg {
   flex: 0 0 auto;
   opacity: 0.8;
+}
+.session-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.group h2 button.agent-run-filter {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-sm);
+}
+.group h2 button.agent-run-filter:hover,
+.group h2 button.agent-run-filter[aria-pressed='true'] {
+  background: var(--surface-2);
+  color: var(--text);
 }
 .group-head {
   display: flex;
@@ -5061,11 +5094,49 @@ body.is-tray {
   top: auto;
   bottom: calc(100% + var(--space-2));
 }
-.composer-box.dropping {
-  border-style: dashed;
-  border-color: var(--text);
+.composer-queue {
+  min-width: 0;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-ctl);
   background: var(--surface-2);
+  font-size: var(--font-size-label);
 }
+.composer-send-now { flex: 0 0 auto; align-self: center; color: var(--accent-fg); padding-inline: 4px; font-size: var(--font-size-meta); font-weight: 600; white-space: nowrap; }
+.composer-send-now:hover:enabled { text-decoration: underline; }
+.composer-send-now:disabled { opacity: .5; }
+.composer-queue strong { display: block; color: var(--text); }
+.composer-queue ol {
+  counter-reset: queue;
+  margin: var(--space-2) 0 0;
+  padding: 0;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.composer-queue li {
+  counter-increment: queue;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 40px;
+}
+.composer-queue li + li { border-top: 1px solid var(--border); }
+.composer-queue li::before { content: counter(queue); font-variant-numeric: tabular-nums; color: var(--text-2); }
+.composer-queue .queue-message {
+  flex: 1 1 0;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.composer-queue li button { flex: 0 0 auto; min-height: 32px; }
+.composer-queue li .link-btn { padding-inline: var(--space-2); font-size: var(--font-size-ui); white-space: nowrap; }
+.pane.file-over { outline: 2px dashed var(--accent-fg); outline-offset: -3px; }
+.attach-strip .attach-file { width: auto; max-width: 220px; padding: 0 26px 0 8px; align-content: center; }
+.attach-file > span, .tx-file { display: inline-flex; align-items: center; gap: 6px; overflow-wrap: anywhere; }
+.attach-file svg, .tx-file svg { flex-shrink: 0; }
 .keys-help {
   display: grid;
   gap: var(--space-6);

@@ -4021,6 +4021,7 @@ dependencies = [
  "image",
  "libc",
  "memchr",
+ "objc2-foundation",
  "open",
  "portable-pty",
  "qrcode",

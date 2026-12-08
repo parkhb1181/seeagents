@@ -2,6 +2,11 @@ import type { DeepPartial, Meta, Settings } from '../types';
 
 type Patch = DeepPartial<Settings>;
 
+export function matchesSetting(terms: string[], section: string, text: string): boolean {
+  const searchable = (section + ' ' + text).toLowerCase();
+  return terms.every(term => searchable.includes(term));
+}
+
 /** Another window's saved theme must not override this window's unsaved edits. */
 export function observedThemeUpdate(theme: Settings['theme'], pending: Patch | null, saving: Patch | null): Settings['theme'] | undefined {
   return pending?.theme === undefined && saving?.theme === undefined ? theme : undefined;

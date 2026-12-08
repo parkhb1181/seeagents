@@ -313,9 +313,57 @@ describe('groupByProject', () => {
       s('e', 'done', 'docs'),
     ];
     const { groups, archived } = groupByProject(list, { 'claude:d': { pinned: true }, 'claude:e': { archived: true } });
-    expect(groups.map((g) => g.key)).toEqual(['pinned', 'project:api', 'project:web']);
+    expect(groups.map((g) => g.key)).toEqual(['pinned', 'project:/w/api', 'project:/w/web']);
     expect(groups[2].sessions.map((x) => x.id)).toEqual(['c', 'a']);
     expect(archived.map((x) => x.id)).toEqual(['e']);
+  });
+
+  it('keeps pinned folders in pin order, including folders with only past sessions', () => {
+    const recent = s('recent', 'needs', 'active');
+    const old = s('old', 'done', 'web');
+    const sameName = { ...old, id: 'elsewhere', cwd: '/other/web', status: 'needs' as const };
+    const pins = { 'project:/w/web': 10, 'project:/old/web': 20 };
+    const keys = (folders = {}, q = '') =>
+      groupByProject([recent, sameName, old], {}, q, folders, pins).groups.map(g => g.key);
+    expect(keys().slice(0, 2)).toEqual(['project:/w/web', 'project:/old/web']);
+    expect(keys({ 'project:/w/web': 'hidden', 'project:/old/web': 'archived' })).toHaveLength(2);
+    expect(keys({}, 'absent')).toEqual([]);
+    expect(keys({}, 'active')).toEqual(['project:/w/active']);
+    expect(groupByProject([recent, old], {}, '', {}, { ...pins, 'project:/w/web': null }).groups
+      .map(g => g.key)).toEqual(['project:/old/web', 'project:/w/active', 'project:/w/web']);
+  });
+
+  it('keeps equal folder names separate and respects saved folder choices on the next poll', () => {
+    const a = s('a', 'done', 'web');
+    const b = { ...a, id: 'b', cwd: '/elsewhere/web' };
+    const prefs = { 'project:/w/web': 'hidden', 'project:/elsewhere/web': 'archived' } as const;
+    const result = groupByProject([a, b, { ...a, id: 'new' }], { 'claude:a': { pinned: true } }, '', prefs);
+    expect(result.groups).toEqual([]);
+    expect(result.stored.get('project:/elsewhere/web')).toEqual([b]);
+    expect(groupByProject([a, b]).groups.map(g => g.key).sort()).toEqual(Object.keys(prefs).sort());
+  });
+
+  it('folds exec and unattached agent runs while keeping pinned, managed and waiting sessions reachable', () => {
+    const run = { ...s('exec', 'done', 'web'), non_interactive: true };
+    const orphan = { ...s('child', 'done', 'web'), orphan_subagent: true };
+    const live = { ...run, id: 'managed', managed: true };
+    const waiting = { ...run, id: 'wait', status: 'needs' as const };
+    const { groups } = groupByProject([run, orphan, live, waiting, { ...run, id: 'pin' }], { 'claude:pin': { pinned: true } });
+    expect(groups[0].sessions.map(s => s.id)).toEqual(['pin']);
+    expect(groups[1].runs.map(s => s.id).sort()).toEqual(['child', 'exec']);
+    expect(groups[1].sessions.map(s => s.id)).toEqual(['wait', 'managed']);
+  });
+
+  it('hides run-only folders and matching search results while preserving pins and sessions needing attention', () => {
+    const run = { ...s('exec', 'done', 'generated'), non_interactive: true };
+    const orphan = { ...s('child', 'running', 'generated'), orphan_subagent: true };
+    const keep = { ...s('manual', 'done', 'web') };
+    const sessions = [run, orphan, keep, { ...run, id: 'pin' }, { ...keep, id: 'ask', non_interactive: true, status: 'needs' as const }];
+    const group = (query: string, hide: boolean) => groupByProject(sessions, { 'claude:pin': { pinned: true } }, query, {}, {}, hide).groups;
+    expect(group('', true).map(g => g.key)).toEqual(['pinned', 'project:/w/web']);
+    expect(group('', true).flatMap(g => g.sessions.map(s => s.id))).toEqual(['pin', 'ask', 'manual']);
+    expect(group('child', true)).toEqual([]);
+    expect(group('', false).flatMap(g => g.runs).length).toBe(2);
   });
 
   it('searches the name given in the app', () => {

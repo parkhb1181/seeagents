@@ -14,3 +14,11 @@ export function phoneHasTranscript(provider: BoardProvider): boolean {
 export function canStopTurn(managed: boolean, status: AgentStatus, liveRunning: boolean): boolean {
   return managed && (status === 'running' || liveRunning);
 }
+
+export function handoffBlockReason(state: { needsInput: boolean; pendingMessages: number; childRunning: boolean; running: boolean }) {
+  if (state.needsInput) return 'handover.input';
+  if (state.pendingMessages > 0) return 'handover.messages';
+  if (state.childRunning) return 'handover.child';
+  if (state.running) return 'handover.running';
+  return null;
+}

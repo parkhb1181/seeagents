@@ -1,20 +1,22 @@
 import { IconButton, InlineError, EmptyState, Button } from './common';
 import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
-import { Archive, ChevronRight, CornerDownLeft, Folder, GitBranch, MoreHorizontal, PanelLeft, Pin, Search } from 'lucide-react';
+import { Archive, ChevronRight, CornerDownLeft, EyeOff, Bot, BotOff, MoreHorizontal, PanelLeft, Pin, Search } from 'lucide-react';
 import { useT } from '../i18n';
-import { expressionFor, groupByProject, isUnseen, sessionKey } from '../lib/status';
-import { useBoard, useSessionMeta } from '../state/app';
+import { expressionFor, folderOf, groupByProject, isBackgroundAgentSession, isUnseen, projectKey, sessionKey } from '../lib/status';
+import { useBoard, useSessionMeta, useSettings } from '../state/app';
+import { maskEmails } from '../lib/format';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
-import type { BoardSession, BoardProvider, PaneRef, SessionMeta } from '../types';
+import type { BoardSession, BoardProvider, PaneRef, SessionMeta, Settings } from '../types';
 import { HistorySessionRow, PastSessions } from './History';
 import { Menu } from './Menu';
 import { useSessionContextMenu, type MenuAnchor } from './useSessionContextMenu';
 import { archiveMany, finishedToArchive, selectSession } from '../lib/archive';
 import { SidebarNav, seedSearch, type LibraryView } from './LibraryNav';
 import { WorktreesDialog } from './Worktrees';
-import { Mark, Skeleton, StatusDot, Wordmark, ConfirmDialog, Dialog } from './ui';
+import { Mark, Skeleton, Wordmark, ConfirmDialog, Dialog } from './ui';
 import { AgentsButton, type OpenAgent } from './AgentsButton';
+import { FolderHeading, type ChangeFolder } from './FolderHeading';
 import { SidebarFoot } from './SidebarFoot';
 import type { SplitSide } from '../lib/layout';
 import { SessionRow, type RowActions } from './SessionRow';
@@ -31,6 +33,8 @@ function readSubsOpen(): Set<string> {
   }
 }
 
+const ROW_PAGE = 40;
+const NO_FOLDERS: NonNullable<Settings['sidebarFolders']> = {};
 const NO_META: SessionMeta = {};
 
 export const Sidebar = memo(function Sidebar({
@@ -99,7 +103,24 @@ export const Sidebar = memo(function Sidebar({
   const onPhone = phoneMode() || stack;
   const board = useBoard();
   const deferredQuery = useDeferredValue(query);
-  const { groups, archived } = useMemo(() => groupByProject(sessions, meta, deferredQuery), [sessions, meta, deferredQuery]);
+  const { settings, patch } = useSettings();
+  const folders = settings.sidebarFolders ?? NO_FOLDERS;
+  const changeFolder = useCallback<ChangeFolder>((key, mode) => patch({ sidebarFolders: { [key]: mode } }), [patch]);
+  const hideAgentRuns = settings.sidebarHideAgentRuns === true;
+  const { groups, archived, stored } = useMemo(() => groupByProject(sessions, meta, deferredQuery, folders, settings.pinnedFolders, hideAgentRuns), [sessions, meta, deferredQuery, folders, settings.pinnedFolders, hideAgentRuns]);
+  const storedKeys = useMemo(() => {
+    const entries = Object.entries(folders);
+    return {
+      hidden: entries.filter(([, mode]) => mode === 'hidden').map(([key]) => key).sort(),
+      archived: entries.filter(([, mode]) => mode === 'archived').map(([key]) => key).sort(),
+    };
+  }, [folders]);
+  const [showHidden, setShowHidden] = useState(false);
+  const [limits, setLimits] = useState<Record<string, number>>({});
+  const setLimit = (key: string, n: number) => setLimits(prev => ({ ...prev, [key]: n }));
+  const searching = deferredQuery.trim() !== '';
+  const runLimit = (key: string) => limits[key] ?? (searching ? ROW_PAGE : 0);
+
   const [closed, setClosed] = useState<Set<string>>(() => new Set());
   const [showArchived, setShowArchived] = useState(false);
   const archiveToggleRef = useRef<HTMLButtonElement>(null);
@@ -140,16 +161,31 @@ export const Sidebar = memo(function Sidebar({
   };
   const boardKeys = useMemo(() => new Set(sessions.map(sessionKey)), [sessions]);
   const archivedHistoryKeys = useMemo(() => Object.keys(meta).filter(key => meta[key]?.archived && /^(claude|codex|antigravity):.+$/.test(key) && !boardKeys.has(key)), [meta, boardKeys]);
-  const archivedCount = archived.length + archivedHistoryKeys.length;
+  const olderByFolder = useMemo(() => {
+    const byKey = new Map<string, string[]>();
+    for (const key of archivedHistoryKeys) {
+      const folder = meta[key].archiveFolder ?? '';
+      if (folders[folder] === 'hidden') continue;
+      const bucket = folders[folder] === 'archived' ? folder : '';
+      const list = byKey.get(bucket);
+      if (list) list.push(key); else byKey.set(bucket, [key]);
+    }
+    return byKey;
+  }, [archivedHistoryKeys, folders, meta]);
+  const olderArchived = olderByFolder.get('') ?? [];
+  const archivedCount = archived.length + olderArchived.length + storedKeys.archived.length;
   const historyHide = useMemo(() => new Set([...boardKeys, ...archivedHistoryKeys]), [boardKeys, archivedHistoryKeys]);
-  const finished = useMemo(() => finishedToArchive(sessions, meta), [sessions, meta]);
-  const visibleKeys = useMemo(() => groups.flatMap(g => closed.has(g.key) && deferredQuery.trim() === '' ? [] : g.sessions.map(sessionKey)), [groups, closed, deferredQuery]);
-  const selectedKeys = visibleKeys.filter(key => selected.has(key));
+  const finished = useMemo(() => finishedToArchive(sessions, meta).filter(s =>
+    !folders[projectKey(s.cwd, folderOf(s))] && !(hideAgentRuns && isBackgroundAgentSession(s))), [sessions, meta, folders, hideAgentRuns]);
+  const visibleKeys = useMemo(() => groups.flatMap(g => closed.has(g.key) && !searching ? [] :
+    [...g.sessions, ...g.runs.slice(0, limits[g.key] ?? (searching ? ROW_PAGE : 0))].map(sessionKey)), [groups, closed, searching, limits]);
+  const selectedKeys = useMemo(() => selected.size ? visibleKeys.filter(key => selected.has(key)) : [], [visibleKeys, selected]);
   const selectionData = useRef({ visibleKeys, selected, selectedKeys, sessions, meta });
   selectionData.current = { visibleKeys, selected, selectedKeys, sessions, meta };
   useEffect(() => {
     // Do not archive items that are no longer visible after filtering or a poll.
     setSelected(prev => {
+      if (!prev.size) return prev;
       const next = new Set(visibleKeys.filter(key => prev.has(key)));
       return next.size === prev.size ? prev : next;
     });
@@ -283,8 +319,8 @@ export const Sidebar = memo(function Sidebar({
         paneNo={paneNumbers.size > 1 ? paneNo : undefined}
         renaming={renaming === key}
         menuAnchor={menuOpen ? menu.anchor : undefined}
-        selected={selectedKeys.includes(key)}
-        selectedCount={selectedKeys.includes(key) ? selectedKeys.length : 0}
+        selected={selected.has(key)}
+        selectedCount={selected.has(key) ? selectedKeys.length : 0}
         focusNo={menuOpen ? focusNo : 0}
         canSplit={!stack && menuOpen ? canSplit || paneNo !== undefined : false}
         stack={stack}
@@ -295,10 +331,20 @@ export const Sidebar = memo(function Sidebar({
         canMoveDown={pinZone && menuOpen && pinned.at(-1) !== s}
         dropBefore={pinZone && drop?.kind === 'pin' && drop.before === key && dragKey !== key}
         dragging={dragKey === key}
+        hideSubagents={hideAgentRuns}
         subsOpen={subsOpen.has(key)}
         actions={actions}
       />
     );
+  };
+
+  const renderOlder = (key: string) => {
+    const colon = key.indexOf(':');
+    const provider = key.slice(0, colon) as BoardProvider;
+    const id = key.slice(colon + 1);
+    const m = meta[key];
+    return <HistorySessionRow key={key} stack={stack} item={{ provider, id, title: m.archiveTitle || id, folder: null, cwd: '', updated_at: m.archiveUpdatedAt || '' }}
+      paneNo={paneNumbers.get(key)} onOpen={onOpen} onOpenNew={onOpenNew} />;
   };
 
   const foot = <SidebarFoot compact={!open} accountsOpen={accountsOpen}
@@ -362,25 +408,27 @@ export const Sidebar = memo(function Sidebar({
       )}
 
       <div className={`sidebar-scroll${dragKey ? ' is-dragging' : ''}`}>
+        <section className={`group group-pinned${drop?.kind === 'pin' ? ' drop-on' : ''}`} data-drop="pin">
+          <h2 className="session-list-head">
+            <span className="group-head">
+              {showPinZone && <Pin size={12} aria-hidden="true" />}
+              <span className="group-title">{t(showPinZone ? 'sidebar.pinned' : 'sidebar.label')}</span>
+            </span>
+            <IconButton className="agent-run-filter" label={t('sidebar.hideAgentRuns')}
+              title={t(hideAgentRuns ? 'sidebar.showAgentRuns' : 'sidebar.hideAgentRuns')}
+              aria-pressed={hideAgentRuns} onClick={() => patch({ sidebarHideAgentRuns: !hideAgentRuns })}>
+              {hideAgentRuns ? <BotOff size={16} aria-hidden="true" /> : <Bot size={16} aria-hidden="true" />}
+            </IconButton>
+          </h2>
+          {pinned.length > 0 ? <ul>{pinned.map(s => renderRow(s, true))}</ul>
+            : showPinZone && <p className="pin-drop-hint">{t('sidebar.pinDrop')}</p>}
+        </section>
         {loading && sessions.length === 0 && <Skeleton lines={6} />}
-        {!loading && sessions.length === 0 && <EmptyState className="muted small sidebar-empty">{t('sidebar.empty')}</EmptyState>}
+        {!loading && sessions.length === 0 && !groups.length && <EmptyState className="muted small sidebar-empty">{t('sidebar.empty')}</EmptyState>}
+        {!loading && hideAgentRuns && !groups.length && !trimmed && sessions.some(isBackgroundAgentSession) &&
+          <EmptyState className="muted small sidebar-empty">{t('sidebar.agentRunsHidden')}</EmptyState>}
         {sessions.length > 0 && groups.length === 0 && trimmed !== '' && (
           <EmptyState className="muted small sidebar-empty">{t('sidebar.noMatch', { q: trimmed })}</EmptyState>
-        )}
-        {showPinZone && (
-          <section className={`group group-pinned${drop?.kind === 'pin' ? ' drop-on' : ''}`} data-drop="pin">
-            <h2>
-              <span className="group-head">
-                <Pin size={12} aria-hidden="true" />
-                <span className="group-title">{t('sidebar.pinned')}</span>
-              </span>
-            </h2>
-            {pinned.length > 0 ? (
-              <ul>{pinned.map((s) => renderRow(s, true))}</ul>
-            ) : (
-              <p className="pin-drop-hint">{t('sidebar.pinDrop')}</p>
-            )}
-          </section>
         )}
         <div className={`group-list${drop?.kind === 'unpin' ? ' drop-on' : ''}`} data-drop="unpin">
           {groups.map((g) => {
@@ -388,22 +436,39 @@ export const Sidebar = memo(function Sidebar({
             const collapsed = closed.has(g.key) && trimmed === '';
             return (
               <section key={g.key} className="group project-group">
-                <h2 className="wt-folder-head">
-                  <button type="button" aria-expanded={!collapsed} title={g.sessions[0]?.cwd ?? undefined} onClick={() => toggleGroup(g.key)}>
-                    <Folder size={13} aria-hidden="true" />
-                    <span className="group-title">{g.title}</span>
-                    {(g.top === 'needs' || g.top === 'failed' || g.top === 'running') && <StatusDot status={g.top} size={6} />}
-                    <span className="count">{g.sessions.length}</span>
-                  </button>
-                  {g.sessions[0]?.cwd && <button type="button" className="wt-folder-button" title={t('worktrees.title')} aria-label={t('worktrees.title')} onClick={() => setWorktreeCwd(g.sessions[0].cwd)}><GitBranch size={14} /></button>}
-                </h2>
-                {!collapsed && <ul>{g.sessions.map((s) => renderRow(s))}</ul>}
+                <FolderHeading folderKey={g.key} title={g.title} top={g.top} count={g.sessions.length + g.runs.length}
+                  open={!collapsed} onToggle={() => toggleGroup(g.key)} onChange={changeFolder} onWorktrees={setWorktreeCwd} />
+                {!collapsed && <>
+                  <ul>{g.sessions.map(s => renderRow(s))}</ul>
+                  {settings.pinnedFolders?.[g.key] != null && !g.sessions.length && !g.runs.length && !searching && <PastSessions folder={g.key} active={active} stack={stack}
+                    query="" hide={historyHide} paneNumbers={paneNumbers} onOpen={onOpen} onOpenNew={onOpenNew} />}
+                  {g.runs.length > 0 && <div className="sidebar-runs">
+                    <button type="button" aria-expanded={runLimit(g.key) > 0} onClick={() => setLimit(g.key, runLimit(g.key) ? 0 : ROW_PAGE)}>
+                      <Bot size={13} /><span>{t('sidebar.agentRuns')}</span><span className="count">{g.runs.length}</span>
+                      <ChevronRight size={12} className="group-chev" />
+                    </button>
+                    {runLimit(g.key) > 0 && <>
+                      <ul>{g.runs.slice(0, runLimit(g.key)).map(s => renderRow(s))}</ul>
+                      {g.runs.length > runLimit(g.key) && <button type="button" onClick={() => setLimit(g.key, runLimit(g.key) + ROW_PAGE)}>{t('sidebar.moreRows')}</button>}
+                    </>}
+                  </div>}
+                </>}
               </section>
             );
           })}
         </div>
         {hiddenDone > 0 && <p className="muted small sidebar-empty">{t('sidebar.hiddenDone', { n: hiddenDone })}</p>}
-        <PastSessions active={active} stack={stack} query={query} hide={historyHide} paneNumbers={paneNumbers} onOpen={onOpen} onOpenNew={onOpenNew} />
+        {storedKeys.hidden.length > 0 && <section className="group">
+          <h2><button type="button" aria-expanded={showHidden} onClick={() => setShowHidden(v => !v)}>
+            <EyeOff size={13} /><span className="group-title">{t('sidebar.hiddenFolders')}</span><span className="count">{storedKeys.hidden.length}</span>
+            <ChevronRight size={12} className="group-chev" />
+          </button></h2>
+          {showHidden && storedKeys.hidden.map(key => <div className="saved-folder" key={key}>
+            <span>{maskEmails(key.slice(key.indexOf(':') + 1), settings.privacy.mask || settings.privacy.redactSecrets)}</span>
+            <Button small onClick={() => changeFolder(key, null)}>{t('sidebar.restoreFolder')}</Button>
+          </div>)}
+        </section>}
+        <PastSessions folderModes={folders} onFolderChange={changeFolder} active={active} stack={stack} query={query} hide={historyHide} paneNumbers={paneNumbers} onOpen={onOpen} onOpenNew={onOpenNew} />
         <section className="group group-archived">
           <h2 className="archive-head">
             <button type="button" className="archive-toggle" ref={archiveToggleRef}
@@ -427,18 +492,27 @@ export const Sidebar = memo(function Sidebar({
           </h2>
           {showArchived && (
             archivedCount === 0 ? <EmptyState className="muted small sidebar-empty">{t('sidebar.archiveEmpty')}</EmptyState> :
-              <ul>
-                {archived.map(s => renderRow(s))}
-                {archivedHistoryKeys.map(key => {
-                  const colon = key.indexOf(':');
-                  const provider = key.slice(0, colon) as BoardProvider;
-                  const id = key.slice(colon + 1);
-                  if (!['claude', 'codex', 'antigravity'].includes(provider) || !id) return null;
-                  const m = meta[key];
-                  return <HistorySessionRow key={key} stack={stack} item={{ provider, id, title: m.archiveTitle || id, folder: null, cwd: '', updated_at: m.archiveUpdatedAt || '' }}
-                    paneNo={paneNumbers.get(key)} onOpen={onOpen} onOpenNew={onOpenNew} />;
+              <>
+                {storedKeys.archived.map(key => {
+                  const rows = stored.get(key) ?? [];
+                  const older = olderByFolder.get(key) ?? [];
+                  const total = rows.length + older.length;
+                  const limit = limits['archive:' + key] ?? 0;
+                  const path = key.slice(key.indexOf(':') + 1);
+                  return <section className="project-group" key={key}>
+                    <FolderHeading folderKey={key} title={path} count={total} open={limit > 0} mode="archived"
+                      onToggle={() => setLimit('archive:' + key, limit ? 0 : ROW_PAGE)} onChange={changeFolder} />
+                    {limit > 0 && <>
+                      <ul>{rows.slice(0, limit).map(s => renderRow(s))}{older.slice(0, Math.max(0, limit - rows.length)).map(renderOlder)}</ul>
+                      {total > limit && <Button small onClick={() => setLimit('archive:' + key, limit + ROW_PAGE)}>{t('sidebar.moreRows')}</Button>}
+                      <PastSessions folder={key} active={active} stack={stack} query={query} hide={historyHide} paneNumbers={paneNumbers} onOpen={onOpen} onOpenNew={onOpenNew} />
+                    </>}
+                  </section>;
                 })}
-              </ul>
+                <ul>
+                {archived.map(s => renderRow(s))}
+                {olderArchived.map(renderOlder)}
+              </ul></>
           )}
         </section>
       </div>
@@ -449,7 +523,7 @@ export const Sidebar = memo(function Sidebar({
         <ConfirmDialog title={t('sidebar.trashTitle')} onClose={() => openTrash(null)}
           confirmLabel={t('sidebar.trashConfirm')} onConfirm={confirmTrash}
           busy={trashBusy} busyLabel={t('sidebar.trashMoving')}>
-          <p>{t(trashing.provider === 'claude' ? 'sidebar.trashClaudeBody' : 'sidebar.trashBody', { title: meta[sessionKey(trashing)]?.title?.trim() || trashing.title || t('sidebar.untitled') })}</p>
+          <p>{t(trashing.provider === 'antigravity' ? 'sidebar.trashAntigravityBody' : trashing.provider === 'claude' ? 'sidebar.trashClaudeBody' : 'sidebar.trashBody', { title: meta[sessionKey(trashing)]?.title?.trim() || trashing.title || t('sidebar.untitled') })}</p>
           {trashError && (
             <InlineError>
               {t('common.failed', { msg: trashError })}

@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { X } from 'lucide-react';
+import { Bell, CircleHelp, Download, Keyboard, MessagesSquare, Settings as Gear, Shield, SlidersHorizontal, Smartphone, Users, X } from 'lucide-react';
 import { DelegateModelPicker, NewSessionModelPicker } from '../components/DelegateModelPicker';
 import { api } from '../api';
 import { phoneMode } from '../lib/phone';
 import { PriceEditor, ThresholdEditor } from '../components/QuotaSettings';
 import { AddAccountDialog } from '../components/AccountDialogs';
-import { Mark, Switch } from '../components/ui';
+import { Switch } from '../components/ui';
 import { LANGS, LANG_NAMES, useT, type TKey } from '../i18n';
 import { compactMinuteOptions, diagnostics, matchesSetting } from '../state/settings';
 import { fmtTime } from '../lib/format';
@@ -33,6 +33,8 @@ interface Section {
 
 const SECTION_IDS = ['general', 'accounts', 'sessions', 'notify', 'phone', 'privacy', 'shortcuts', 'updates', 'about'] as const;
 type SectionId = (typeof SECTION_IDS)[number];
+const SECTION_ICONS = { general: SlidersHorizontal, accounts: Users, sessions: MessagesSquare, notify: Bell,
+  phone: Smartphone, privacy: Shield, shortcuts: Keyboard, updates: Download, about: CircleHelp } satisfies Record<SectionId, typeof Bell>;
 
 const splitList = (v: string) => v.split(/[,\n]/).map((s) => s.trim()).filter(Boolean);
 
@@ -537,6 +539,7 @@ export function Settings() {
     sections.privacy.note = undefined;
   }
   const selectedTab = sectionIds.includes(tab) ? tab : 'general';
+  const CategoryIcon = SECTION_ICONS[selectedTab];
   const q = query.trim().toLowerCase();
   const selectSection = (id: SectionId) => { setTab(id); setQuery(''); };
   const terms = q.split(/\s+/);
@@ -554,7 +557,7 @@ export function Settings() {
     <div className="settings">
       <nav className="settings-nav" aria-label={t('set.menu')}>
         <div className="settings-brand">
-          <Mark size={22} />
+          <Gear size={18} aria-hidden="true" />
           <span className="settings-title">{t('nav.settings')}</span>
           <span className="grow" />
           <a href="#/" className="icon-btn" aria-label={t('common.close')} title={t('common.close')}>
@@ -562,22 +565,26 @@ export function Settings() {
           </a>
         </div>
         <input className="input" type="search" placeholder={t('set.search')} aria-label={t('set.search')} value={query} onChange={(e) => setQuery(e.target.value)} />
-        <select className="input settings-category" aria-label={t('set.menu')} value={q ? '' : selectedTab}
-          onChange={event => selectSection(event.target.value as SectionId)}>
-          {q && <option value="" disabled>{t('set.menu')}</option>}
-          {sectionIds.map(id => <option key={id} value={id}>{sections[id].label}</option>)}
-        </select>
+        <div className="settings-category">
+          <CategoryIcon size={15} aria-hidden="true" />
+          <select className="input" aria-label={t('set.menu')} value={q ? '' : selectedTab}
+            onChange={event => selectSection(event.target.value as SectionId)}>
+            {q && <option value="" disabled>{t('set.menu')}</option>}
+            {sectionIds.map(id => <option key={id} value={id}>{sections[id].label}</option>)}
+          </select>
+        </div>
         <div className="settings-tabs">
-          {sectionIds.map((id) => (
-            <button
+          {sectionIds.map((id) => {
+            const Icon = SECTION_ICONS[id];
+            return <button
               key={id}
               type="button"
               aria-current={!q && id === selectedTab ? 'page' : undefined}
               onClick={() => selectSection(id)}
             >
-              {sections[id].label}
-            </button>
-          ))}
+              <Icon size={15} aria-hidden="true" />{sections[id].label}
+            </button>;
+          })}
         </div>
       </nav>
       <main id="main" className="settings-main">

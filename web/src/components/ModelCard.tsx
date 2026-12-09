@@ -83,6 +83,7 @@ export function ModelCard({
   inline = false,
   canReset,
   showFast = true,
+  sessionModel,
   includeDefault = false,
 }: {
   list: ProviderModels;
@@ -98,6 +99,7 @@ export function ModelCard({
   inline?: boolean;
   canReset?: boolean;
   showFast?: boolean;
+  sessionModel?: { id: string; label: string };
   includeDefault?: boolean;
 }) {
   const { t } = useT();
@@ -123,11 +125,16 @@ export function ModelCard({
   };
   const showEffort = Boolean(selectedEffort) || efforts.length > 0;
   const effortName = (e: string) => e ? effortLabel(t, e) : t('composer.modelDefault');
-  const modelName = model?.label ?? (current.model || t('composer.modelDefault'));
-  const modelSummary = showEffort ? `${modelName} · ${effortName(selectedEffort)}` : modelName;
+  const cliModel = list.models.find(m => m.id === list.default_model)?.label || list.default_model;
+  const inherited = sessionModel ? t('composer.sessionModel', { model: sessionModel.label })
+    : cliModel ? t('composer.cliModel', { model: cliModel }) : t('composer.runtimeModel');
+  const modelName = chosen.model ? model?.label || current.model : sessionModel?.label || cliModel || t('composer.runtimeModel');
+  const modelSummary = [chosen.model ? modelName : inherited, selectedEffort && effortName(selectedEffort)].filter(Boolean).join(' · ');
+  const inheritedEffort = list.default_effort && efforts.includes(list.default_effort) ? list.default_effort : '';
+  const effortDefault = inheritedEffort ? t('composer.defaultEffort', { effort: effortName(inheritedEffort) }) : t('composer.runtimeModel');
   const changed = canReset ?? Boolean(chosen.model || chosen.effort || chosen.fast);
   const selectModel = (id: string) => {
-    const nextId = id || list.default_model || '';
+    const nextId = id || sessionModel?.id || list.default_model || '';
     const nextModel = list.models.find(m => m.id === nextId);
     const nextTiers = nextModel?.fast.length ? nextModel.fast : list.fast;
     onChange({
@@ -146,17 +153,17 @@ export function ModelCard({
           <IconButton label={t('composer.reset')} disabled={!changed} onClick={onReset}><RotateCcw size={13} /></IconButton>
         </div>
         <div className="mc-select">
-          <select id={modelInput} className="mc-model" value={includeDefault ? chosen.model : current.model}
+          <select id={modelInput} className="mc-model" value={chosen.model}
             onChange={event => selectModel(event.currentTarget.value)}>
-            {(includeDefault || !current.model) && <option value="">{t('library.defaultModel')}</option>}
-            {current.model && !model && <option value={current.model}>{current.model}</option>}
+            <option value="">{inherited}</option>
+            {chosen.model && !model && <option value={chosen.model}>{chosen.model}</option>}
             {list.models.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
           </select>
           <ChevronDown size={15} aria-hidden="true" />
         </div>
       </div>
       {efforts.length > 0 && <div className="mc-field">
-        <span className="mc-caption">{t('composer.effort')}</span>
+        <span className="mc-caption">{t('composer.effort')}{includeDefault && !chosen.effort && ` · ${effortDefault}`}</span>
         <div className="mc-effort-picker" style={{
           '--effort-steps': stops.length,
           '--step-inset': `${50 / stops.length}%`,
@@ -164,7 +171,7 @@ export function ModelCard({
         } as CSSProperties}>
           <input type="range" className={stopIndex < 0 ? 'mc-slider unselected' : 'mc-slider'}
             min={0} max={stops.length - 1} step={1} value={Math.max(0, stopIndex)}
-            aria-label={t('composer.effort')} aria-valuetext={effortName(displayedEffort)}
+            aria-label={t('composer.effort')} aria-valuetext={displayedEffort ? effortName(displayedEffort) : effortDefault}
             onChange={event => selectStop(Number(event.currentTarget.value))}
             onClick={event => selectStop(Number(event.currentTarget.value))}
             onKeyDown={event => {
@@ -207,7 +214,7 @@ export function ModelCard({
       >
         {tiers.length > 0 && <Zap size={12} className={ultra ? 'fast-on mc-ultra-bolt' : tier ? 'fast-on' : 'fast-off'} aria-hidden="true" />}
         <span className="model-label">{modelName}</span>
-        {showEffort && <span className="model-effort-label">{effortName(selectedEffort)}</span>}
+        {showEffort && selectedEffort && <span className="model-effort-label">{effortName(selectedEffort)}</span>}
       </button>
       {open && controls}
     </AnchoredPopover>

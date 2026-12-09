@@ -24,7 +24,7 @@ function PreferenceCard({ list, chosen, onChange, onReset, canReset }: {
   onReset: () => void; canReset?: boolean;
 }) {
   if (!list) return null;
-  return <ModelCard inline list={list} chosen={chosen} canReset={canReset}
+  return <ModelCard inline includeDefault list={list} chosen={chosen} canReset={canReset}
     current={{ ...chosen, model: chosen.model || list.default_model || '', effort: chosen.effort || list.default_effort || '' }}
     onChange={onChange} onReset={onReset} />;
 }
@@ -55,8 +55,10 @@ export function DelegateModelPicker({ session, showLabel = true }: { session?: s
   const list = isProvider(provider) ? catalog?.[provider] : undefined;
   const selectedProvider = session && !override?.delegateModel ? '' : provider;
   const chosen = { model, effort: prefs.delegateEffort || '', fast: prefs.delegateFast || '' };
+  const globalList = isProvider(global.provider) ? catalog?.[global.provider] : undefined;
+  const globalModel = global.model || globalList?.default_model;
   const globalLabel = isProvider(global.provider)
-    ? [agentNames[global.provider], catalog?.[global.provider]?.models.find(m => m.id === global.model)?.label || global.model].filter(Boolean).join(' · ')
+    ? [agentNames[global.provider], globalList?.models.find(m => m.id === globalModel)?.label || globalModel || t('composer.runtimeModel')].filter(Boolean).join(' · ')
     : t('agents.automatic');
   const save = (provider: string, pick?: ModelPick) => {
     const value = {

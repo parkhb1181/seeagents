@@ -60,7 +60,7 @@
 .tab-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tab-close { display: grid; place-items: center; flex: 0 0 24px; height: 24px; border-radius: var(--r-sm); }
 .tab-close:hover, .tab:not(.active):hover { background: var(--surface-2); color: var(--text); }
-.tab-add-wrap { position: relative; flex: 0 0 auto; margin-bottom: var(--space-2); }
+.tab-add-wrap { display: flex; align-items: center; position: relative; flex: 0 0 auto; margin-bottom: var(--space-2); }
 .menu.tab-menu {
   left: 0;
   width: min(320px, calc(100vw - 16px));
@@ -120,3 +120,5 @@
 .tab-terminal-dot.error { border-color: var(--failed); }
 
 .tab-strip > .tab-arrange { flex: 0 0 auto; margin-inline-start: auto; align-self: center; }
+
+.tab-add-wrap .tab-options { width: 19px; min-width: 19px; }

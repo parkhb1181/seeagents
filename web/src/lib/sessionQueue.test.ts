@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { changeQueued, dispatchHead, sendQueuedNow, enqueue, queueEntries } from './sessionQueue';
+import { canJoinRunningTurn, changeQueued, dispatchHead, sendQueuedNow, enqueue, queueEntries } from './sessionQueue';
 import type { QueuedWork } from './sessionQueue';
 
 const message = (text: string): QueuedWork => ({ kind: 'message', text, payload: { provider: 'codex', session_id: 'session', prompt: text, cwd: '/tmp' } });
@@ -72,4 +72,17 @@ it('claims a message once when manual and automatic sends race', async () => {
   ]);
   expect(run).toHaveBeenCalledOnce();
   expect(queueEntries(key)).toEqual([]);
+});
+
+it('only joins active Codex and Claude turns for ordinary opted-in messages', () => {
+  const base = message('follow up') as Extract<QueuedWork, { kind: 'message' }>;
+  const follow = { ...base, joinTurn: true };
+  expect(canJoinRunningTurn(follow)).toBe(true);
+  expect(canJoinRunningTurn({ ...follow, payload: { ...base.payload, provider: 'claude' } })).toBe(true);
+  for (const other of [base, command, { ...follow, joinTurn: false }, { ...follow, text: '/compact' },
+    { ...follow, payload: { ...base.payload, provider: 'antigravity' as const } },
+    { ...follow, payload: { ...base.payload, route: 'live' as const } },
+    { ...follow, payload: { ...base.payload, fork: true } }]) {
+    expect(canJoinRunningTurn(other)).toBe(false);
+  }
 });

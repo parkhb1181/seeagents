@@ -1,4 +1,25 @@
 {
+  "pinGroups": {
+    "move": "Move to group",
+    "none": "Ungrouped",
+    "create": "New pinned group",
+    "edit": "Edit pinned group",
+    "editNamed": "Edit {name}",
+    "name": "Group name",
+    "remove": "Remove group"
+  },
+  "gpt": {
+    "nativeOpen": "Close the Codex terminal opened in SeeAgents before switching accounts.",
+    "verified": "Account confirmed by Codex · {email}",
+    "use": "Use this token",
+    "active": "In use",
+    "switching": "Switching…",
+    "reconnect": "This login has expired. Reconnect the account.",
+    "unavailable": "No usable login is available. Check the account connection.",
+    "restore": "Use default {provider} login",
+    "scope": "Applies to subsequent requests for this provider in SeeAgents on this computer.",
+    "busy": "Wait for this provider’s active work to finish before switching accounts."
+  },
   "handover": {
     "switch": "Continue with {name}",
     "continues": "Continued with {name}",
@@ -62,6 +83,7 @@
   },
   "top": {},
   "sidebar": {
+    "otherSessions": "Other sessions",
     "agentRunsHidden": "Agent sessions are hidden.",
     "hideAgentRuns": "Hide agent sessions",
     "showAgentRuns": "Show agent sessions",
@@ -256,6 +278,7 @@
     "voiceStop": "Stop dictation",
     "voiceFailed": "Speech recognition unavailable or denied.",
     "label": "Message to {title}",
+    "phJoin": "Add a follow-up",
     "phQueue": "Enter: add to queue",
     "phIdle": "Message · / for commands",
     "phLocked": "Can't send from here",
@@ -284,6 +307,10 @@
     "model": "Model",
     "effort": "Reasoning effort",
     "modelDefault": "Default",
+    "cliModel": "CLI default · {model}",
+    "sessionModel": "Session model · {model}",
+    "runtimeModel": "Selected at runtime",
+    "defaultEffort": "Default · {effort}",
     "effortLevels": {
       "low": "Low",
       "medium": "Medium",
@@ -819,7 +846,8 @@
     },
     "newSession": "New session",
     "firstMessage": "First message",
-    "firstMessagePlaceholder": "What should the agent do? (⌘/Ctrl + Enter to start)",
+    "saveAndStart": "Save and start",
+    "firstMessagePlaceholder": "Write your first message",
     "start": "Start",
     "started": "Started. It shows up in the list as soon as the agent writes its first message.",
     "worktree": "Start in a new Git worktree",
@@ -1021,7 +1049,7 @@
     "composer": "Message box",
     "list": "Session list",
     "help": "Show this list",
-    "send": "Send (adds to the queue while working)",
+    "send": "Send a message",
     "newline": "New line",
     "recall": "Earlier messages (empty box)",
     "stop": "Stop the run (empty box)",

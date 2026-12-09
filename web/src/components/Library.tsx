@@ -11,7 +11,6 @@ import { PluginsView } from './PluginsView';
 
 export type { LibraryView } from './LibraryNav';
 export { ScheduleForm } from './ScheduledView';
-export { NewSessionDialog, slugBranch } from './NewSessionDialog';
 
 /** Main-area page for one library view (the panes come back on close). */
 export function LibraryPanel({

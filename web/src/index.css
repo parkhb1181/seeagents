@@ -16,6 +16,7 @@
   --text: #f5f4ef;
   --text-2: #c2c0b6;
   --text-reading: #e8e6de;
+  --brand-lime: #b6ff00;
   --accent: #adce7d;
   --accent-fg: #b7d693;
   --on-accent: #1f1e1d;
@@ -1961,6 +1962,11 @@ html.mask .needs-ask:hover {
     max-height: 132px;
   }
 }
+.composer-box textarea:placeholder-shown {
+  white-space: nowrap;
+  overflow-x: hidden;
+  text-overflow: ellipsis;
+}
 .composer-box textarea::placeholder,
 .search input::placeholder {
   color: var(--text-2);
@@ -2195,7 +2201,7 @@ html.mask .needs-ask:hover {
 .acct-list {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 460px), 1fr));
-  align-items: start;
+  align-items: stretch;
   gap: var(--space-8) var(--space-6);
   margin: 0;
   /* Room for the rank stickers that stick out over each card's corner. */
@@ -2242,7 +2248,7 @@ html.mask .needs-ask:hover {
   padding-left: 52px;
 }
 .acct-sticker {
-  --rank-neon: #b6ff00;
+  --rank-neon: var(--brand-lime);
   position: absolute;
   top: -16px;
   left: -12px;
@@ -2550,6 +2556,7 @@ html.mask .needs-ask:hover {
   gap: var(--space-1);
 }
 .settings-tabs button {
+  gap: var(--space-4);
   display: flex;
   align-items: center;
   min-height: 38px;
@@ -2657,7 +2664,9 @@ html.mask .needs-ask:hover {
   }
   .settings-brand { grid-column: 1 / -1; }
   .settings-tabs { display: none; }
-  .settings-category { display: block; }
+  .settings-category { display: flex; align-items: center; position: relative; min-width: 0; }
+  .settings-category > svg { position: absolute; left: var(--space-3); pointer-events: none; }
+  .settings-category > select { width: 100%; min-width: 0; padding-left: 34px; }
   .settings-nav > .input { min-width: 0; width: 100%; }
   .page,
   .settings-main {
@@ -5532,3 +5541,72 @@ body.is-tray {
   background: var(--chrome-hover);
   color: var(--text);
 }
+
+.session-list-head .group-head { flex: 1; }
+.group h2.session-list-head > button { flex: 0 0 28px; width: 28px; justify-content: center; }
+.pin-collection { margin-block: 2px; }
+.pin-collection.pin-over { background: var(--surface-2); }
+.pin-collection-head, .pin-collection-toggle, .pin-group-buttons { display: flex; align-items: center; gap: 6px; }
+.pin-collection-toggle { flex: 1; min-width: 0; padding: 5px 2px; text-align: start; }
+.pin-collection-toggle[aria-expanded="true"] > svg:first-child { transform: rotate(90deg); }
+.pin-collection-toggle > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pin-collection-toggle > small { color: var(--muted); }
+.pin-collection > ul { margin-inline-start: 10px; }
+.pin-group-choices, .pin-group-form, .pin-group-form label { display: grid; gap: 8px; }
+.pin-group-buttons { justify-content: flex-end; margin-block-start: 12px; }
+.pin-choice { padding: 8px 10px; border-radius: var(--r-sm); text-align: start; overflow-wrap: anywhere; }
+.pin-choice:hover, .pin-choice[aria-pressed="true"] { background: var(--surface-2); }
+.pin-choice[aria-pressed="true"] { font-weight: 650; }
+.pin-choice[aria-pressed="true"]::before { content: '✓ '; }
+.acct-token { flex: none; padding: 4px 9px; border: 1px solid var(--border); border-radius: var(--r-ctl); font-size: var(--font-size-control); white-space: nowrap; }
+.acct-token:not(:disabled):hover { background: var(--surface-2); }
+.acct-token-action {
+  align-self: flex-end;
+  margin-block-start: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-block-size: 28px;
+  max-inline-size: 100%;
+  padding: 2px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  color: var(--text-2);
+  background: var(--surface);
+  font-size: var(--font-size-control);
+  font-weight: 500;
+}
+.acct-token-action:not(:disabled):hover {
+  background: var(--surface-2);
+  border-color: var(--accent-fg);
+  color: var(--text);
+}
+.acct-token-action[aria-pressed="true"] {
+  padding-inline: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text);
+  opacity: 1;
+}
+.acct-token-action[aria-pressed="true"] svg { color: var(--accent-fg); }
+:root[data-theme="dark"] .acct-token-action[aria-pressed="true"] svg { color: var(--brand-lime); }
+
+.other-sessions-toggle { display: flex; align-items: center; gap: 5px; width: 100%; padding: 6px 2px; text-align: start; color: var(--text-2); font-size: var(--font-size-control); }
+.other-sessions-toggle:hover { color: var(--text); }
+.other-sessions-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
+
+.draft-pane { min-width: 0; min-height: 0; padding: 0; }
+.draft-head, .draft-controls { display: flex; align-items: center; gap: var(--space-3); }
+.draft-head { padding: var(--space-3) var(--space-5); border-bottom: 1px solid var(--border); font-size: var(--font-size-label); }
+.draft-head .icon-btn, .draft-controls > :last-child { margin-inline-start: auto; }
+.draft-space { flex: 1 1 0; }
+.draft-composer { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; margin: var(--space-4); padding: var(--space-3); border: 1px solid var(--border-strong); border-radius: var(--r-card); background: var(--surface); }
+.draft-composer:focus-within { border-color: var(--selected-outline); }
+.draft-settings { flex: 1 1 0; align-self: center; box-sizing: border-box; min-inline-size: 0; min-height: 0; overflow-y: auto; margin: 0; padding: var(--space-5); border: 0; }
+.draft-input { width: 100%; box-sizing: border-box; border: 0; background: transparent; color: var(--text); font: inherit; resize: vertical; min-height: 46px; max-height: 22dvh; padding: var(--space-2); }
+.draft-input:focus-visible { outline: none; }
+.draft-config-btn { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-2); font-size: var(--font-size-control); padding: var(--space-2); border-radius: var(--r-ctl); }
+.draft-config-btn:hover, .draft-config-btn[aria-expanded="true"] { color: var(--text); background: var(--surface-2); }
+.draft-choice { min-width: 0; color: var(--text-2); font-size: var(--font-size-control); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.draft-settings[hidden] { display: none; }

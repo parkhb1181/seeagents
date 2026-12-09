@@ -1,4 +1,25 @@
 {
+  "pinGroups": {
+    "move": "移至分组",
+    "none": "未分组",
+    "create": "新建置顶分组",
+    "edit": "编辑置顶分组",
+    "editNamed": "编辑{name}",
+    "name": "分组名称",
+    "remove": "解散分组"
+  },
+  "gpt": {
+    "nativeOpen": "请先关闭 SeeAgents 中打开的 Codex 终端，再切换账户。",
+    "verified": "Codex 已确认运行账户 · {email}",
+    "use": "使用此令牌",
+    "active": "使用中",
+    "switching": "切换中…",
+    "reconnect": "登录已过期，请重新连接账户。",
+    "unavailable": "没有可用的登录信息，请检查账户连接。",
+    "restore": "使用 {provider} 默认登录",
+    "scope": "应用于此计算机上 SeeAgents 对同一提供商的后续请求。",
+    "busy": "请等待此提供商的任务完成后再切换账户。"
+  },
   "handover": {
     "switch": "使用 {name} 继续",
     "continues": "由 {name} 继续",
@@ -62,6 +83,7 @@
   },
   "top": {},
   "sidebar": {
+    "otherSessions": "其他会话",
     "agentRunsHidden": "已隐藏代理会话。",
     "hideAgentRuns": "隐藏代理会话",
     "showAgentRuns": "显示代理会话",
@@ -256,6 +278,7 @@
     "voiceStop": "停止语音输入",
     "voiceFailed": "语音识别不可用或权限被拒绝。",
     "label": "{title} 输入",
+    "phJoin": "输入补充指令",
     "phQueue": "Enter：加入队列",
     "phIdle": "输入消息 · / 命令",
     "phLocked": "此会话无法输入",
@@ -284,6 +307,10 @@
     "model": "模型",
     "effort": "推理强度",
     "modelDefault": "默认",
+    "cliModel": "CLI 默认 · {model}",
+    "sessionModel": "会话模型 · {model}",
+    "runtimeModel": "运行时自动选择",
+    "defaultEffort": "默认 · {effort}",
     "effortLevels": {
       "low": "低",
       "medium": "中",
@@ -819,7 +846,8 @@
     },
     "newSession": "新会话",
     "firstMessage": "第一条消息",
-    "firstMessagePlaceholder": "要让智能体做什么？（⌘/Ctrl + Enter 开始）",
+    "saveAndStart": "保存并开始",
+    "firstMessagePlaceholder": "输入第一条消息",
     "start": "开始",
     "started": "已开始。智能体写出第一条回复后会出现在列表中。",
     "worktree": "在新的 Git 工作树中启动",
@@ -1021,7 +1049,7 @@
     "composer": "消息输入框",
     "list": "会话列表",
     "help": "显示此列表",
-    "send": "发送 (运行中则加入队列)",
+    "send": "发送消息",
     "newline": "换行",
     "recall": "调出之前的消息 (输入框为空时)",
     "stop": "停止运行 (输入框为空时)",

@@ -1,0 +1,321 @@
+//! Authentication for the Codex process managed by SeeAgents. Each additional login
+//! belongs to Codex itself. Its rollout directories are shared so switching the
+//! login does not fork a thread or copy its conversation.
+pub mod quota;
+use crate::store::{create_private_dir, read_optional, write_private};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use uuid::Uuid;
+
+pub(crate) static NATIVE_LAUNCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static ROOT: OnceLock<PathBuf> = OnceLock::new();
+pub fn init(data: &Path, store: std::sync::Arc<crate::store::Store>, client: reqwest::Client) {
+    quota::init(store, client);
+    let _ = ROOT.set(data.join("gpt-accounts"));
+}
+fn root() -> Result<&'static Path, String> {
+    ROOT.get()
+        .map(PathBuf::as_path)
+        .ok_or_else(|| "GPT accounts are not initialized".into())
+}
+fn primary() -> Result<PathBuf, String> {
+    std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|d| d.join(".codex")))
+        .ok_or_else(|| "Missing Codex home".into())
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Login {
+    workspace: String,
+    email: String,
+}
+fn login(dir: &Path) -> Option<Login> {
+    let auth: Value = serde_json::from_slice(&fs::read(dir.join("auth.json")).ok()?).ok()?;
+    let tokens = auth.get("tokens")?;
+    tokens
+        .get("access_token")?
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    let claims = crate::providers::codex::decode_jwt_claims(tokens.get("id_token")?.as_str()?)?;
+    Some(Login {
+        workspace: tokens.get("account_id")?.as_str()?.to_owned(),
+        email: claims.get("email")?.as_str()?.to_owned(),
+    })
+}
+#[derive(Serialize, Deserialize)]
+struct Selection {
+    id: Uuid,
+    login: Login,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Saved {
+    Profile(Selection),
+    Quota(quota::Target),
+}
+fn selection() -> Result<Option<Saved>, String> {
+    let Some(root) = ROOT.get() else {
+        return Ok(None);
+    };
+    selection_in(root)
+}
+fn cli_root() -> PathBuf {
+    ROOT.get()
+        .cloned()
+        .unwrap_or_else(|| crate::store::default_data_dir().join("gpt-accounts"))
+}
+
+pub(crate) fn selected_workspace() -> Result<Option<String>, String> {
+    Ok(selection_in(&cli_root())?.map(|s| match s {
+        Saved::Quota(q) => q.workspace,
+        Saved::Profile(p) => p.login.workspace,
+    }))
+}
+
+fn selection_in(root: &Path) -> Result<Option<Saved>, String> {
+    read_optional(&root.join("selected.json"))
+        .map_err(|e| e.to_string())?
+        .map(|b| serde_json::from_slice::<Option<Saved>>(&b).map_err(|e| e.to_string()))
+        .transpose()
+        .map(Option::flatten)
+}
+pub fn customized() -> Result<bool, String> {
+    Ok(selection()?.is_some())
+}
+
+#[derive(Serialize)]
+pub struct Entry {
+    id: Uuid,
+    email: String,
+    workspace: String,
+}
+#[derive(Serialize)]
+pub struct Accounts {
+    selected: Option<Uuid>,
+    default_email: Option<String>,
+    accounts: Vec<Entry>,
+}
+pub fn list() -> Result<Accounts, String> {
+    let root = root()?;
+    let mut accounts = Vec::new();
+    if root.exists() {
+        for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                continue;
+            }
+            if let Ok(id) = Uuid::parse_str(&entry.file_name().to_string_lossy())
+                && let Some(l) = login(&entry.path())
+            {
+                accounts.push(Entry {
+                    id,
+                    email: l.email,
+                    workspace: l.workspace,
+                });
+            }
+        }
+    }
+    accounts.sort_by(|a, b| (&a.email, a.id).cmp(&(&b.email, b.id)));
+    Ok(Accounts {
+        selected: selection()?.and_then(|s| match s {
+            Saved::Profile(p) => Some(p.id),
+            Saved::Quota(_) => None,
+        }),
+        default_email: login(&primary()?).map(|l| l.email),
+        accounts,
+    })
+}
+pub fn prepare() -> Result<String, String> {
+    let dir = root()?.join(Uuid::new_v4().to_string());
+    create_private_dir(&dir).map_err(|e| e.to_string())?;
+    share_history(&primary()?, &dir)?;
+    let path = dir.to_string_lossy();
+    Ok(if cfg!(windows) {
+        format!(
+            "$env:CODEX_HOME='{}'; codex -c 'cli_auth_credentials_store=\"file\"' login --device-auth",
+            path.replace('\'', "''")
+        )
+    } else {
+        format!(
+            "CODEX_HOME='{}' codex -c 'cli_auth_credentials_store=\"file\"' login --device-auth",
+            path.replace('\'', r"'\''")
+        )
+    })
+}
+
+pub(crate) fn link(source: &Path, dest: &Path, directory: bool) -> Result<(), String> {
+    if fs::read_link(dest).is_ok_and(|p| p == source) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let result = {
+        let _ = directory;
+        std::os::unix::fs::symlink(source, dest)
+    };
+    #[cfg(windows)]
+    let result = if directory {
+        std::os::windows::fs::symlink_dir(source, dest)
+    } else {
+        std::os::windows::fs::symlink_file(source, dest)
+    };
+    if result.is_err() && fs::read_link(dest).is_ok_and(|p| p == source) {
+        return Ok(());
+    }
+    result.map_err(|e| {
+        format!(
+            "Could not share {} with this GPT login: {e}",
+            source.display()
+        )
+    })
+}
+fn share_history(home: &Path, dir: &Path) -> Result<(), String> {
+    for name in ["sessions", "archived_sessions"] {
+        let source = home.join(name);
+        if !source.is_dir() {
+            create_private_dir(&source).map_err(|e| e.to_string())?;
+        }
+        link(&source, &dir.join(name), true)?;
+    }
+    // Inherit user policy, model choices, tools and instructions from the normal CLI.
+    for (name, directory) in [
+        ("config.toml", false),
+        ("AGENTS.md", false),
+        ("AGENTS.override.md", false),
+        ("rules", true),
+        ("skills", true),
+        ("managed_config.toml", false),
+    ] {
+        link(&home.join(name), &dir.join(name), directory)?;
+    }
+    for (name, directory) in [
+        ("plugins", true),
+        ("hooks.json", false),
+        ("hooks", true),
+        ("prompts", true),
+    ] {
+        let source = home.join(name);
+        let dest = dir.join(name);
+        if source.exists() && !dest.exists() {
+            link(&source, &dest, directory)?;
+        }
+    }
+    Ok(())
+}
+pub fn select(id: Option<Uuid>) -> Result<(), String> {
+    let record = if let Some(id) = id {
+        let dir = root()?.join(id.to_string());
+        let login = login(&dir).ok_or("Finish signing in to this GPT account first")?;
+        share_history(&primary()?, &dir)?;
+        Some(Selection { id, login })
+    } else {
+        None
+    };
+    save(record.map(Saved::Profile))
+}
+fn save(record: Option<Saved>) -> Result<(), String> {
+    write_private(
+        &root()?.join("selected.json"),
+        &serde_json::to_vec(&record).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+pub fn configure(cmd: &mut tokio::process::Command) -> Result<Option<quota::Target>, String> {
+    let Some(saved) = selection()? else {
+        return Ok(None);
+    };
+    let quota = match &saved {
+        Saved::Quota(q) => Some(q.clone()),
+        _ => None,
+    };
+    configure_saved(cmd, root()?, &saved, quota.is_some())?;
+    Ok(quota)
+}
+
+/// Native terminals and the standalone delegate command do not have an app-server
+/// login handshake. Use the selected profile's short-lived access token on disk.
+pub(crate) fn configure_cli(
+    cmd: &mut tokio::process::Command,
+    accounts: &[crate::models::AccountRecord],
+) -> Result<(), String> {
+    let root = cli_root();
+    let Some(saved) = selection_in(&root)? else {
+        return Ok(());
+    };
+    if let Saved::Quota(q) = &saved {
+        let account = accounts
+            .iter()
+            .find(|a| q.matches(a))
+            .ok_or("quota_account_unavailable")?;
+        q.write_cli_login(&root, account)?;
+    }
+    configure_saved(cmd, &root, &saved, false)
+}
+
+pub(crate) async fn native_options() -> Result<tokio::process::Command, String> {
+    let mut options = tokio::process::Command::new("codex");
+    if let Some(saved) = selection()? {
+        if let Saved::Quota(q) = &saved {
+            q.tokens(None, false).await?;
+        }
+        configure_saved(&mut options, root()?, &saved, false)?;
+    }
+    Ok(options)
+}
+
+fn configure_saved(
+    cmd: &mut tokio::process::Command,
+    root: &Path,
+    saved: &Saved,
+    ephemeral: bool,
+) -> Result<(), String> {
+    let home = std::env::var_os("SEEAGENTS_PRIMARY_CODEX_HOME")
+        .map(PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(primary)?;
+    cmd.env("SEEAGENTS_PRIMARY_CODEX_HOME", &home);
+    let dir = match saved {
+        Saved::Quota(q) => {
+            let dir = q.profile_dir(root);
+            create_private_dir(&dir).map_err(|e| e.to_string())?;
+            if home != dir {
+                share_history(&home, &dir)?;
+            }
+            dir
+        }
+        Saved::Profile(s) => {
+            let dir = root.join(s.id.to_string());
+            if login(&dir).as_ref() != Some(&s.login) {
+                return Err("The selected GPT login changed. Choose the account again.".into());
+            }
+            dir
+        }
+    };
+    cmd.env("CODEX_HOME", &dir)
+        .env_remove("CODEX_API_KEY")
+        .env_remove("CODEX_ACCESS_TOKEN")
+        .env_remove("OPENAI_API_KEY")
+        .arg("-c")
+        .arg(if ephemeral {
+            "cli_auth_credentials_store=\"ephemeral\""
+        } else {
+            "cli_auth_credentials_store=\"file\""
+        });
+    // Preserve the default thread index as well as the actual rollout files.
+    let config = fs::read_to_string(home.join("config.toml"))
+        .ok()
+        .and_then(|s| toml::from_str::<toml::Table>(&s).ok());
+    if config.as_ref().and_then(|c| c.get("sqlite_home")).is_none()
+        && std::env::var_os("CODEX_SQLITE_HOME").is_none()
+    {
+        cmd.env("CODEX_SQLITE_HOME", &home);
+        cmd.arg("-c").arg(format!(
+            "sqlite_home={}",
+            serde_json::to_string(&home).map_err(|e| e.to_string())?
+        ));
+    }
+    Ok(())
+}

@@ -1396,6 +1396,7 @@ async fn spawn(
     reservation: registry::Reservation,
 ) -> Result<(Arc<Peer>, u32, String), String> {
     let mut cmd = crate::platform::cli_command(bin);
+    crate::provider_login::configure(&mut cmd, AGY).await?;
     cmd.env("PATH", enriched_path())
         // Orca (stablyai/orca, MIT): antigravity-acp-launch-spec.ts.
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")

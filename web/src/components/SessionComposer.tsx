@@ -3,7 +3,7 @@ import { MaskedContent } from './MaskedContent';
 import { IconButton, EmptyState } from './common';
 import { memo, useEffect, useId, useMemo, useRef, useState, useImperativeHandle, type Ref, type KeyboardEvent } from 'react';
 import { CornerDownLeft, FileText, Plus, Square, SquareArrowOutUpRight, X } from 'lucide-react';
-import { dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, watchQueue, type QueueEntry } from '../lib/sessionQueue';
+import { canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, watchQueue, type QueueEntry } from '../lib/sessionQueue';
 import { api, ApiError, MOCK } from '../api';
 import { approvalsFor } from '../lib/approvals';
 import { VoiceInput } from './VoiceInput';
@@ -372,8 +372,13 @@ export const SessionComposer = memo(function SessionComposer({
     setNotice({ tone: 'error', text: t('composer.queueUnsaved') });
     return false;
   };
+  const acceptsTurnInput = Boolean(session.managed) && (session.provider === 'codex' || session.provider === 'claude')
+    && !compacting && !requestCompact && !stopping && !forkNext && !newNext;
+  const autoFollowUp = acceptsTurnInput && !text.trimStart().startsWith('/') && !bash;
+  const queueAction = queue.length > 0 || (!autoFollowUp && (waitingForTurn || busy));
   const shouldQueue = () => waitingForTurn || busy || sendLock.current || queueEntries(key).length > 0;
-  const send = (override?: string, queued?: Extract<QueueEntry, { kind: 'message' }>, immediate = false) => {
+  const send = (override?: string, queued?: Extract<QueueEntry, { kind: 'message' }>, mode: 'auto' | 'now' | 'wait' = 'auto') => {
+    const immediate = mode === 'now';
     const raw = (override ?? text).trim();
     if ((!raw && (override !== undefined || images.length === 0)) || locked || (override === undefined && attaching > 0)) return;
     if (override === undefined && bash) {
@@ -403,8 +408,8 @@ export const SessionComposer = memo(function SessionComposer({
       ...choice,
       ...((override === undefined && forkNext) || takeOver ? { fork: true } : live ? { route: 'live' as const } : {}),
     };
-    if (!immediate && !queued && shouldQueue()) {
-      if (!saveToQueue({ kind: 'message', text: raw || payload.prompt, payload })) return;
+    if (!immediate && !queued && (mode === 'wait' || shouldQueue())) {
+      if (!saveToQueue({ kind: 'message', text: raw || payload.prompt, payload, joinTurn: mode === 'auto' && acceptsTurnInput })) return;
       if (override === undefined) {
         setText('');
         setImages(() => []);
@@ -737,17 +742,18 @@ export const SessionComposer = memo(function SessionComposer({
       : []),
   ];
 
-  const queueBlocked = !queueReady || locked || busy || shellBusy || waitingForTurn || (newNext && queue[0]?.kind === 'message' && !draftPermission.ready);
+  const head = queue[0];
+  const joinHead = acceptsTurnInput && Boolean(head && canJoinRunningTurn(head));
+  const queueBlocked = !queueReady || locked || busy || shellBusy || (waitingForTurn && !joinHead) || (newNext && queue[0]?.kind === 'message' && !draftPermission.ready);
   const canSendNow = queueReady && !locked && !busy && !compacting && !requestCompact;
-  const dispatch = useRef({ blocked: queueBlocked, canSendNow, send, pick });
-  dispatch.current = { blocked: queueBlocked, canSendNow, send, pick };
+  const dispatch = useRef({ blocked: queueBlocked, joinHead, waitingForTurn, canSendNow, send, pick });
+  dispatch.current = { blocked: queueBlocked, joinHead, waitingForTurn, canSendNow, send, pick };
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const sendWaitingMessage = (id: string) =>
     sendQueuedNow(key, id, () => mounted.current && dispatch.current.canSendNow && !sendLock.current, async entry => {
-      await dispatch.current.send(entry.text, entry, true);
+      await dispatch.current.send(entry.text, entry, 'now');
     }).catch(fail);
-  const head = queue[0];
   useEffect(() => {
     if (!head || head.phase !== 'waiting' || queueBlocked) return;
     let active = true;
@@ -761,9 +767,10 @@ export const SessionComposer = memo(function SessionComposer({
           if (!active || dispatch.current.blocked || sendLock.current) return false;
           try {
             const snap = await api.liveSnapshot(session.provider, session.id, abort.signal);
-            if (snap.running || snap.compacting || snap.approvals?.length) return false;
+            if (snap.compacting || snap.approvals?.length) return false;
+            if (snap.running ? !dispatch.current.joinHead : dispatch.current.waitingForTurn) return false;
           } catch (error) {
-            if (!(error instanceof ApiError && error.status === 404)) return false;
+            if (dispatch.current.waitingForTurn || !(error instanceof ApiError && error.status === 404)) return false;
           }
           return active && !dispatch.current.blocked && !sendLock.current;
         }, async entry => {
@@ -776,7 +783,7 @@ export const SessionComposer = memo(function SessionComposer({
     void check();
     const timer = window.setInterval(check, 2000);
     return () => { active = false; abort.abort(); clearInterval(timer); };
-  }, [head?.id, head?.phase, key, queueBlocked, session.provider, session.id]);
+  }, [head?.id, head?.phase, key, queueBlocked, joinHead, waitingForTurn, session.provider, session.id]);
 
   const scopeLabel = (c: SlashCommand) =>
     c.kind === 'native' ? 'CLI' : c.scope === 'session' ? t('composer.scopeSession') : c.scope === 'project' ? t('composer.scopeProject') : c.scope === 'user' ? t('composer.scopeUser') : t('composer.scopeApp');
@@ -927,7 +934,7 @@ export const SessionComposer = memo(function SessionComposer({
           disabled={locked}
           aria-label={t('composer.label', { title })}
           placeholder={
-            !phoneReady ? t('phoneApp.connectToSend') : bash ? t('composer.phBash') : locked ? t('composer.phLocked') : waitingForTurn || busy || queue.length ? t('composer.phQueue') : t('composer.phIdle')
+            !phoneReady ? t('phoneApp.connectToSend') : bash ? t('composer.phBash') : locked ? t('composer.phLocked') : queueAction ? t('composer.phQueue') : autoFollowUp && running ? t('composer.phJoin') : t('composer.phIdle')
           }
           onChange={(e) => {
             recall.current = -1;
@@ -967,10 +974,10 @@ export const SessionComposer = memo(function SessionComposer({
           </button>
         )}
         {/* Working and nothing typed: the send spot stops the turn (as in the Claude app).
-            Once there is text, it sends again, and the message waits its turn. */}
+            A follow-up can join this turn where the provider supports it. */}
         {(waitingForTurn || busy || queue.length > 0) && !bash && !newNext && !text.trimStart().startsWith('/') && Boolean(text.trim() || images.length) && (
           <button type="button" className="composer-send-now" disabled={!canSendNow || shellBusy || attaching > 0}
-            onClick={() => { if (!sendLock.current) send(undefined, undefined, true); }}>{t('composer.sendNow')}</button>
+            onClick={() => { if (!sendLock.current) send(undefined, undefined, autoFollowUp ? 'wait' : 'now'); }}>{t(autoFollowUp ? 'composer.queueSend' : 'composer.sendNow')}</button>
         )}
         {canStop && (text.trim() || images.length > 0) && <IconButton className="icon-act btn-stop" label={t('composer.stop')} disabled={stopping} onClick={stop}><Square size={14} fill="currentColor" aria-hidden="true" /></IconButton>}
         {canStop && !text.trim() && images.length === 0 ? (
@@ -980,7 +987,7 @@ export const SessionComposer = memo(function SessionComposer({
         ) : (
           <IconButton
             className="icon-act btn-send"
-            label={waitingForTurn || busy || queue.length ? t('composer.queueSend') : t('composer.send')}
+            label={queueAction ? t('composer.queueSend') : t('composer.send')}
             disabled={locked || (busy && (newNext || bash)) || (newNext && !draftPermission.ready) || attaching > 0 || (shellBusy && !bash) || ((!text.trim() || text.trim() === '!') && images.length === 0)}
             onClick={() => send()}
           >
@@ -993,6 +1000,7 @@ export const SessionComposer = memo(function SessionComposer({
         agents={onAgent && <SessionAgents session={session} className="foot-agents" placement="above" onOpen={onAgent} />}
         model={list && <ModelCard
           list={list}
+          sessionModel={session.model ? { id: fromSession.model, label: session.model } : undefined}
           current={{ model, effort, fast: m.fast ?? '' }}
           chosen={{ model: m.model ?? '', effort: m.effort ?? '', fast: m.fast ?? '' }}
           onChange={(next) => update(key, next)}

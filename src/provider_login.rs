@@ -1,0 +1,251 @@
+//! Execution logins for managed Claude and Antigravity sessions. The reference on
+//! disk contains only a dashboard row ID. Codex has its own app-server handshake.
+use crate::models::{AccountRecord, AccountSource, ProviderKind};
+use crate::providers::{antigravity, claude};
+use crate::sessions::owned;
+use crate::store::{Store, create_private_dir, read_optional, write_private};
+use chrono::{TimeZone, Utc};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock, Weak};
+use tokio::sync::{RwLock as AsyncLock, RwLockReadGuard};
+
+struct Source {
+    root: PathBuf,
+    store: Weak<Store>,
+    http: reqwest::Client,
+}
+static SOURCE: RwLock<Option<Source>> = RwLock::new(None);
+static CLAUDE: AsyncLock<()> = AsyncLock::const_new(());
+static AGY: AsyncLock<()> = AsyncLock::const_new(());
+pub fn init(dir: &Path, store: &Arc<Store>, http: &reqwest::Client) {
+    *SOURCE.write().unwrap_or_else(|e| e.into_inner()) = Some(Source {
+        root: dir.join("execution-accounts"),
+        store: Arc::downgrade(store),
+        http: http.clone(),
+    });
+}
+fn name(p: ProviderKind) -> &'static str {
+    match p {
+        ProviderKind::Claude => "claude",
+        ProviderKind::Antigravity => "antigravity",
+        ProviderKind::Codex => "codex",
+    }
+}
+fn lock(p: ProviderKind) -> Option<&'static AsyncLock<()>> {
+    match p {
+        ProviderKind::Claude => Some(&CLAUDE),
+        ProviderKind::Antigravity => Some(&AGY),
+        _ => None,
+    }
+}
+pub async fn reading(p: ProviderKind) -> Option<RwLockReadGuard<'static, ()>> {
+    Some(lock(p)?.read().await)
+}
+fn root() -> Option<PathBuf> {
+    SOURCE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.root.clone())
+}
+fn path(root: &Path, p: ProviderKind) -> PathBuf {
+    root.join(format!("{}.json", name(p)))
+}
+pub fn selection(p: ProviderKind) -> Result<Option<String>, String> {
+    let Some(dir) = root().filter(|_| lock(p).is_some()) else {
+        return Ok(None);
+    };
+    read_optional(&path(&dir, p))
+        .map_err(|e| e.to_string())?
+        .map(|b| serde_json::from_slice::<Option<String>>(&b).map_err(|e| e.to_string()))
+        .transpose()
+        .map(Option::flatten)
+}
+fn native_agy(a: &AccountRecord) -> bool {
+    a.provider == ProviderKind::Antigravity
+        && a.source == AccountSource::LocalAuto
+        && a.id == antigravity::AGY_ACCOUNT_ID
+}
+fn eligible(a: &AccountRecord) -> bool {
+    lock(a.provider).is_some()
+        && a.enabled
+        && a.source != AccountSource::Manual
+        && (native_agy(a)
+            || a.credentials
+                .as_ref()
+                .and_then(|c| c.access_token.as_deref())
+                .is_some_and(|s| !s.is_empty()))
+}
+pub fn status(p: ProviderKind, accounts: &[AccountRecord]) -> Result<Value, String> {
+    let selected = selection(p)?;
+    let visible: Vec<_> = accounts
+        .iter()
+        .filter(|a| a.provider == p && eligible(a) && crate::models::listed_login(a, accounts))
+        .collect();
+    let ids: Vec<_> = visible.iter().map(|a| &a.id).collect();
+    let current = match &selected {
+        Some(id) => accounts.iter().find(|a| a.provider == p && &a.id == id),
+        None => accounts
+            .iter()
+            .find(|a| a.provider == p && native_agy(a) && a.enabled),
+    };
+    // Report the canonical card only for a verified match. An unidentified CLI
+    // must never mark a different login as active just because it is the only one.
+    let active = current
+        .and_then(|a| {
+            visible
+                .iter()
+                .find(|v| v.id == a.id || crate::models::same_login(a, v))
+        })
+        .map(|a| &a.id);
+    Ok(json!({"active":active,"eligible":ids,"customized":selected.is_some()}))
+}
+pub async fn choose(p: ProviderKind, id: Option<&str>) -> Result<(), String> {
+    let _write = lock(p).ok_or("quota_account_unavailable")?.write().await;
+    if let Some(id) = id {
+        credential(p, id).await?;
+    }
+    let dir = root().ok_or("quota_account_unavailable")?;
+    let live: Vec<_> = owned::list()
+        .into_iter()
+        .filter(|r| r.provider == p && r.state.live())
+        .collect();
+    if live.iter().any(|r| {
+        r.state != owned::registry::State::Idle
+            || !owned::owned_idle(p, &r.session_id)
+            || crate::approvals::waiting(name(p), &r.session_id)
+    }) {
+        return Err("quota_account_busy".into());
+    }
+    for r in live {
+        owned::release_for_switch(p, &r.session_id).await?;
+    }
+    write_private(
+        &path(&dir, p),
+        &serde_json::to_vec(&id).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
+}
+async fn credential(p: ProviderKind, id: &str) -> Result<AccountRecord, String> {
+    let (store, http) = SOURCE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|s| Some((s.store.upgrade()?, s.http.clone())))
+        .ok_or("quota_account_unavailable")?;
+    let lock = crate::server::account_sync_lock(id);
+    let _guard = lock.lock().await;
+    let read = || async {
+        store
+            .snapshot()
+            .await
+            .accounts
+            .into_iter()
+            .find(|a| a.provider == p && a.id == id && eligible(a))
+            .ok_or("quota_account_unavailable")
+    };
+    let mut account = read().await?;
+    if native_agy(&account) {
+        return Ok(account);
+    }
+    let now = Utc::now().timestamp();
+    if account
+        .credentials
+        .as_ref()
+        .and_then(|c| c.expires_at)
+        .is_some_and(|e| e < now + 90)
+    {
+        if account.source != AccountSource::OAuth {
+            return Err("quota_account_reconnect".into());
+        }
+        let before = account.clone();
+        match p {
+            ProviderKind::Claude => claude::refresh_oauth_token(&http, &mut account).await,
+            ProviderKind::Antigravity => {
+                antigravity::refresh_google_token(&http, &mut account).await
+            }
+            _ => return Err("quota_account_unavailable".into()),
+        }
+        .map_err(|_| "quota_account_reconnect")?;
+        crate::server::save_account_refresh(&store, &before, account).await?;
+        account = read().await?;
+    }
+    Ok(account)
+}
+pub async fn configure(cmd: &mut tokio::process::Command, p: ProviderKind) -> Result<(), String> {
+    let Some(id) = selection(p)? else {
+        return Ok(());
+    };
+    let account = credential(p, &id).await?;
+    if native_agy(&account) {
+        return Ok(());
+    }
+    let c = account.credentials.ok_or("quota_account_unavailable")?;
+    let token = c.access_token.ok_or("quota_account_unavailable")?;
+    if p == ProviderKind::Claude {
+        for k in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        ] {
+            cmd.env_remove(k);
+        }
+        cmd.env("CLAUDE_CODE_OAUTH_TOKEN", token);
+        return Ok(());
+    }
+    use sha2::{Digest, Sha256};
+    let dir = root()
+        .ok_or("quota_account_unavailable")?
+        .join(format!("agy-{:x}", Sha256::digest(id)));
+    let native = dirs::home_dir()
+        .ok_or("Missing home directory")?
+        .join(".gemini");
+    let gemini = dir.join(".gemini");
+    let cli = gemini.join("antigravity-cli");
+    create_private_dir(&cli).map_err(|e| e.to_string())?;
+    for sub in ["conversations", "brain", "annotations"] {
+        let source = native.join("antigravity-cli").join(sub);
+        if !source.is_dir() {
+            create_private_dir(&source).map_err(|e| e.to_string())?;
+        }
+        crate::gpt_accounts::link(&source, &cli.join(sub), true)?;
+    }
+    for sub in ["settings.json", "GEMINI.md", "skills", "mcp_config.json"] {
+        let src = native.join("antigravity-cli").join(sub);
+        if src.exists() {
+            crate::gpt_accounts::link(&src, &cli.join(sub), src.is_dir())?;
+        }
+    }
+    let expiry = c
+        .expires_at
+        .and_then(|e| Utc.timestamp_opt(e, 0).single())
+        .unwrap_or_else(|| Utc::now() + chrono::Duration::minutes(50));
+    let auth = json!({"auth_method":"consumer","token":{"token_type":"Bearer","access_token":token,"expiry":expiry.to_rfc3339()}});
+    write_private(
+        &cli.join("antigravity-oauth-token"),
+        &serde_json::to_vec(&auth).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    for k in [
+        "AGY_ADC_AUTH",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GEMINI_BASE_URL",
+        "ANTIGRAVITY_APP_DATA_DIR",
+        "ANTIGRAVITY_CONFIG_REL_DIR",
+        "ANTIGRAVITY_CREDENTIAL_SCOPE",
+    ] {
+        cmd.env_remove(k);
+    }
+    cmd.env("HOME", &dir)
+        .env("USERPROFILE", &dir)
+        .env("GEMINI_HOME", &gemini)
+        .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
+    Ok(())
+}

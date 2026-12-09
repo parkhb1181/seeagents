@@ -211,6 +211,8 @@ export interface Settings {
   sessionMeta?: Record<string, SessionMeta>;
   /** Full folder key → time pinned, for a stable sidebar order across board refreshes. */
   sidebarHideAgentRuns?: boolean;
+  sidebarOthersCollapsed?: boolean;
+  pinGroups?: Record<string, { name: string; collapsed?: boolean } | null>;
   pinnedFolders?: Record<string, number | null>;
   sidebarFolders?: Record<string, 'hidden' | 'archived' | null>;
   /** Finishes before this time count as already seen (set on first run, so old sessions start grey). */
@@ -295,6 +297,7 @@ export interface SessionMeta {
   pinned?: boolean;
   /** Place among the pinned sessions (smaller first); unset ones follow by urgency. */
   pinOrder?: number;
+  pinGroup?: string;
   unread?: boolean;
   archived?: boolean;
   /** Last observed transcript activity at archive time; newer writes restore the session. */

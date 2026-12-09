@@ -3,8 +3,16 @@ import type { SlashCommand } from '../types';
 import { newReceiptId, readRecoveryRows, recoveryRowPrefix, writeRecoveryRow } from './recoveryStorage';
 
 export type QueuedWork =
-  | { kind: 'message'; text: string; payload: Parameters<typeof api.sendPrompt>[0] }
+  | { kind: 'message'; text: string; joinTurn?: boolean; payload: Parameters<typeof api.sendPrompt>[0] }
   | { kind: 'command'; text: string; command: SlashCommand; args: string };
+/** Only the managed Codex and Claude transports accept input during a turn.
+ * Existing persisted queue entries and explicit "add to queue" keep waiting. */
+export function canJoinRunningTurn(work: QueuedWork): boolean {
+  return work.kind === 'message' && work.joinTurn === true
+    && (work.payload.provider === 'codex' || work.payload.provider === 'claude')
+    && !work.payload.route && !work.payload.fork && !work.text.trimStart().startsWith('/');
+}
+
 export type QueueEntry = QueuedWork & { id: string; at: number; phase: 'waiting' | 'claimed' };
 
 const listeners = new Map<string, Set<() => void>>();

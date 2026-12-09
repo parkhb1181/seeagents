@@ -39,6 +39,7 @@ export interface RowActions {
   open: (ref: PaneRef) => void;
   openAgent?: OpenAgent;
   openNew: (ref: PaneRef, side?: SplitSide) => void;
+  organizePin?: (key: string) => void;
   movePin: (key: string, step: -1 | 1) => void;
   openWindow: (ref: PaneRef) => void;
   dragStart: (session: BoardSession, e: ReactMouseEvent) => void;
@@ -301,6 +302,7 @@ export const SessionRow = memo(function SessionRow({
                     },
                   ]),
               { ...metadataItems[0], separator: true },
+              ...(pinZone && actions.organizePin ? [{ key: 'organize-pin', label: t('pinGroups.move'), onSelect: () => actions.organizePin?.(key) }] : []),
               ...(pinZone ? [
                 { key: 'move-up', label: t('a11y.movePinUp'), disabled: !canMoveUp, onSelect: () => actions.movePin(key, -1) },
                 { key: 'move-down', label: t('a11y.movePinDown'), disabled: !canMoveDown, onSelect: () => actions.movePin(key, 1) },

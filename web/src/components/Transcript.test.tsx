@@ -238,6 +238,45 @@ it('keeps an optimistic prompt between the older live reply and the new live rep
   expect(html.indexOf('Queued prompt')).toBeLessThan(html.indexOf('New answer'));
 });
 
+it.each(['Next request', 'First request'])('keeps a send-now message in place when the file records %s before the old reply', async next => {
+  const { createLiveStore } = await import('../lib/useLive');
+  const { addPending, observeNewestPage } = await import('../lib/live');
+  const key = 'codex:steer-' + next;
+  const event = (offset: number, kind: string, text: string) => ({
+    offset, index: 0, kind, text, file: '', failed: false, timestamp: '',
+  });
+  const prior = [event(1, 'user', 'First request')];
+  observeNewestPage(key, prior);
+  const feed = createLiveStore(key);
+  const first = { generation: 'stream', turn_id: 'turn', message_id: 'reply-1', version: 1,
+    segment: 1, text: 'Earlier live reply', running: true, done: false, awaiting_record: true,
+    user: { at: 1000, text: 'First request' } };
+  feed.set(first);
+  const at = feed.replies()[0].startedAt + 1;
+  const pending = addPending([], { key, id: 1, text: next, at, state: 'sent' }, prior);
+  const render = (events: typeof prior, sends = pending) => renderToStaticMarkup(
+    <Transcript state={{ ...state, events }} feed={feed} pending={sends} live changesOnly={false} />);
+  const check = (html: string) => {
+    expect(html).toContain('Earlier live reply');
+    expect(html.lastIndexOf(next)).toBeGreaterThan(html.indexOf('Earlier live reply'));
+    expect(html.split(next).length - 1).toBe(next === 'First request' ? 2 : 1);
+  };
+  check(render(prior));
+  // Codex updates the latest sent prompt without starting another reply segment.
+  feed.set({ ...first, version: 2, user: { text: next, at } });
+  const written = [...prior, event(3, 'user', next)];
+  observeNewestPage(key, written);
+  check(render(written));
+  check(render(written, []));
+  feed.set({ ...first, version: 3, segment: 2, message_id: 'reply-2', text: 'Following reply', user: { text: next, at } });
+  const html = render(written, []);
+  check(html);
+  expect(html.indexOf('Following reply')).toBeGreaterThan(html.lastIndexOf(next));
+  const caughtUp = [prior[0], event(2, 'assistant', first.text), written[1], event(4, 'assistant', 'Following reply')];
+  check(render(caughtUp, []));
+  expect(render(caughtUp, []).split(first.text)).toHaveLength(2);
+});
+
 it('renders one bubble per sent prompt while the file catches up with identical consecutive sends', async () => {
   const { addPending, observeNewestPage } = await import('../lib/live');
   const key = 'antigravity:repeat-input';

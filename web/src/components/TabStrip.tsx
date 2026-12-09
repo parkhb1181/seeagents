@@ -3,13 +3,14 @@ import { maskEmails } from '../lib/format';
 import { usePopoverFocus } from './usePopoverFocus';
 import { IconButton, InlineError, EmptyState, Button } from './common';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
-import { ArrowLeft, FolderOpen, Grid2X2, History, Plus, Terminal as TerminalIcon, X } from 'lucide-react';
+import { ArrowLeft, ChevronDown, FolderOpen, Grid2X2, History, Plus, Terminal as TerminalIcon, X } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
 import { useSessionMeta, useSettings } from '../state/app';
 import { phoneMode } from '../lib/phone';
 import { folderOf, sessionKey } from '../lib/status';
 import { folderName, isTerminal, newTerminalRef, type TerminalState } from '../lib/terminals';
+import { isDraftPane } from '../lib/draftPane';
 import { paneKey } from '../lib/layout';
 import { popoverPosition } from '../lib/popover';
 import type { BoardProvider, BoardSession, HistoryItem, LayoutPane, PaneRef, TerminalRef } from '../types';
@@ -41,7 +42,7 @@ export interface TabStripProps {
   onClose: (index: number) => void;
   onArrange?: () => void;
   onMove: (from: number, to: number) => void;
-  onNewSession: (provider: BoardProvider) => void;
+  onNewSession: (provider?: BoardProvider) => void;
   onTerminal: (term: TerminalRef) => void;
   onOpenSession: (ref: PaneRef) => void;
 }
@@ -168,8 +169,8 @@ export function TabStrip(props: TabStripProps) {
           const s = isTerminal(p) ? undefined : byKey.get(paneKey(p));
           const key = paneKey(p);
           const m = meta[key] ?? {};
-          const session: ArchiveSession | null = isTerminal(p) ? null : (s ?? { provider: p.provider, id: p.id, title: m.title || m.archiveTitle });
-          const title = !s && session ? m.title || m.archiveTitle || t('sidebar.untitled') : tabTitle(p, s, t('sidebar.untitled'));
+          const session: ArchiveSession | null = isTerminal(p) || isDraftPane(p) ? null : (s ?? { provider: p.provider, id: p.id, title: m.title || m.archiveTitle });
+          const title = isDraftPane(p) ? t('library.newSession') : !s && session ? m.title || m.archiveTitle || t('sidebar.untitled') : tabTitle(p, s, t('sidebar.untitled'));
           const menuAnchor = menu?.key === key ? menu.anchor : undefined;
           const path = s ? maskEmails(s.cwd || folderOf(s), hideEmails) : undefined;
           const dragging = drag?.from === i;
@@ -214,7 +215,7 @@ export function TabStrip(props: TabStripProps) {
                 ) : (
                   <>
                     {s && <StatusDot status={s.status} size={7} researching={s.researching} />}
-                    <ProviderMark provider={p.provider} size={11} />
+                    {isDraftPane(p) ? <Plus size={12} aria-hidden="true" /> : <ProviderMark provider={p.provider} size={11} />}
                   </>
                 )}
                 <SessionLabel title={title} titleClassName="tab-title" />
@@ -236,18 +237,14 @@ export function TabStrip(props: TabStripProps) {
         })}
       </div>
       <div className="tab-add-wrap">
-        <button
-          type="button"
-          ref={addTrigger}
-          className="tab-add icon-btn"
-          aria-label={t('tabs.add')}
-          title={t('tabs.add')}
-          aria-haspopup="dialog"
-          aria-expanded={adding}
-          onClick={() => setAdding((v) => !v)}
-        >
+        <IconButton className="tab-add" label={t('library.newSession')} disabled={panes.length >= props.max}
+          onClick={() => { setAdding(false); props.onNewSession(); }}>
           <Plus size={16} aria-hidden="true" />
-        </button>
+        </IconButton>
+        <IconButton ref={addTrigger} className="tab-options" label={t('tabs.add')} aria-haspopup="dialog"
+          aria-expanded={adding} onClick={() => setAdding(v => !v)}>
+          <ChevronDown size={13} aria-hidden="true" />
+        </IconButton>
         {adding && <AddMenu {...props} trigger={addTrigger} onDone={() => setAdding(false)} />}
       </div>
       {props.onArrange && props.panes.length > 1 && <IconButton className="tab-arrange" label={t('tabs.arrange')} onClick={props.onArrange}>

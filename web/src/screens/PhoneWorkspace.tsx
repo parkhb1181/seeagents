@@ -14,8 +14,10 @@ import { ApiError } from '../api';
 import { useData, usePhoneApprovals, useSessionMeta, useSettings } from '../state/app';
 import type { PaneRef } from '../types';
 
+import { clearNewSessionDraft, isDraftPane, newDraftPane } from '../lib/draftPane';
+import { newSessionDefaults } from '../lib/newSessionDefaults';
 const Pane = lazy(() => import('../components/Pane').then(m => ({ default: m.Pane })));
-const NewSession = lazy(() => import('../components/NewSessionDialog').then(m => ({ default: m.NewSessionDialog })));
+const NewSession = lazy(() => import('../components/NewSessionDialog').then(m => ({ default: m.NewSessionPane })));
 const noop = () => {};
 const NO_NUMBERS = new Map<string, number>();
 
@@ -28,7 +30,7 @@ const NO_NUMBERS = new Map<string, number>();
 export function PhoneWorkspace({ openParam, solo }: { openParam: string | null; solo?: string | null }) {
   const { t } = useT();
   const { board } = useData();
-  const { loaded, saveError } = useSettings();
+  const { settings, loaded, saveError } = useSettings();
   const { approvals, verified } = usePhoneApprovals();
   const { meta } = useSessionMeta();
   const requested = useMemo(() => parseOpenKey(openParam ?? solo ?? null), [openParam, solo]);
@@ -49,7 +51,6 @@ export function PhoneWorkspace({ openParam, solo }: { openParam: string | null; 
   const folders = useMemo(() => [...new Set(sessions.slice().sort((a, b) =>
     (b.updated_at ?? '').localeCompare(a.updated_at ?? '')).flatMap(s => s.cwd ? [s.cwd] : []))], [sessions]);
   const session = sessions.find(s => sessionKey(s) === selectedKey);
-  const [creating, setCreating] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const lastScreen = useRef(conversation);
   const back = useCallback(() => {
@@ -104,7 +105,7 @@ export function PhoneWorkspace({ openParam, solo }: { openParam: string | null; 
         sessions={sessions} loading={board.loading} paneNumbers={NO_NUMBERS} focusedKey={selectedKey}
         focusNo={1} canSplit={false} hiddenDone={revoked ? 0 : board.data?.hidden_done ?? 0}
         searchRef={searchRef} onOpen={openFromList} onOpenNew={openFromList} onOpenWindow={noop} onDragStart={noop}
-        libraryView={null} onNewSession={() => setCreating(true)} onPalette={noop} onLibrary={noop} />
+        libraryView={null} onNewSession={() => openFromList(newDraftPane(newSessionDefaults(settings).provider))} onPalette={noop} onLibrary={noop} />
       {!conversation && board.error && !board.data && !revoked && <div className="phone-list-status">
         <StateCard tone="error" title={t('state.offlineTitle')} body={t('state.offlineBody')}
           action={{ label: t('common.retry'), onClick: board.refresh }} />
@@ -113,19 +114,17 @@ export function PhoneWorkspace({ openParam, solo }: { openParam: string | null; 
         {(!selected || revoked) && backHeader}
         {selected && !revoked && <div className="panes">
           <Suspense fallback={<div className="phone-loading-chat">{backHeader}<div className="center-state"><Skeleton lines={5} /></div></div>}>
-            <Pane key={selectedKey} paneRef={selected} session={session} getSessions={getSessions}
+            {isDraftPane(selected) ? <NewSession key={selected.id} draftId={selected.id} initialProvider={selected.provider}
+              folders={folders} focused={conversation} enabled={ready} onClose={() => { clearNewSessionDraft(selected.id); back(); }} onOpen={ref => {
+                if (ref.provider !== 'terminal') { openFromList(ref); board.refresh(); }
+              }} /> : <Pane key={selectedKey} paneRef={selected} session={session} getSessions={getSessions}
               index={0} count={1} focused showClose={false}
               boardReady={Boolean(board.data) && !board.loading} refreshBoard={board.refresh}
               onFocus={noop} onClose={back} onSwitch={switchPane} onOpenBranch={openFromList}
-              phoneActive={conversation} phoneReady={ready} onBack={back} />
+              phoneActive={conversation} phoneReady={ready} onBack={back} />}
           </Suspense>
         </div>}
       </main>
-      {creating && <Suspense fallback={<div className="center-state"><Skeleton lines={2} /></div>}>
-        <NewSession folders={folders} onClose={() => setCreating(false)} onOpen={ref => {
-          setCreating(false); openFromList(ref); board.refresh();
-        }} />
-      </Suspense>}
     </div>
   </div>;
 }

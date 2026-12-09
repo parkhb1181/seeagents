@@ -96,7 +96,12 @@ fn merge_choice(applied: &mut Choice, new: &Choice) {
     }
 }
 
+pub(crate) fn verified_email() -> Option<String> {
+    CONN.try_lock().ok()?.as_ref()?.verified_email.clone()
+}
+
 struct Conn {
+    verified_email: Option<String>,
     tx: super::Wire,
     pid: u32,
     generation: u64,
@@ -783,6 +788,24 @@ fn steer_params(thread: &str, turn: &str, prompt: &str) -> Value {
 
 // ---- connection ----
 
+fn confirmed_account<'a>(
+    response: &'a Value,
+    expected: Option<&str>,
+) -> Result<&'a str, CallError> {
+    let actual = response
+        .pointer("/account/email")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && expected.is_none_or(|e| e.eq_ignore_ascii_case(s)));
+    if response.pointer("/account/type").and_then(Value::as_str) == Some("chatgpt")
+        && let Some(email) = actual
+    {
+        return Ok(email);
+    }
+    Err(CallError::Rpc(
+        "Codex did not confirm the selected account. Reconnect it and try again.".into(),
+    ))
+}
+
 /// Start the shared app-server when it is not running.
 async fn ensure(bin: &Path) -> Result<(), String> {
     // Keep the reader handle across handshakes. If its runtime was cancelled,
@@ -813,6 +836,11 @@ async fn ensure(bin: &Path) -> Result<(), String> {
         return Ok(());
     }
     let mut cmd = crate::platform::cli_command(bin);
+    let quota = crate::gpt_accounts::configure(&mut cmd)?;
+    let login = match &quota {
+        Some(q) => Some(q.tokens(None, false).await?),
+        None => None,
+    };
     cmd.env("PATH", enriched_path())
         .env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
@@ -832,7 +860,6 @@ async fn ensure(bin: &Path) -> Result<(), String> {
     let pid = child.id().ok_or("codex app-server exited at once")?;
     let stdin = child.stdin.take().ok_or("no stdin")?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
-    let stderr = child.stderr.take();
     let generation = {
         let mut st = state();
         st.generation += 1;
@@ -848,18 +875,6 @@ async fn ensure(bin: &Path) -> Result<(), String> {
     drop(reservation);
     // One writer, so requests and replies from any task never interleave.
     let tx = super::writer(stdin);
-    let tail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let stderr_task = stderr.map(|err| {
-        let tail = tail.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(err).lines();
-            while let Ok(Some(l)) = lines.next_line().await {
-                if let Ok(mut t) = tail.lock() {
-                    *t = l.chars().take(400).collect();
-                }
-            }
-        })
-    });
     let (initialized, handshake) = oneshot::channel();
     *reader = Some(
         tokio::spawn(read(
@@ -868,25 +883,21 @@ async fn ensure(bin: &Path) -> Result<(), String> {
             stdout,
             tx.clone(),
             child,
-            tail,
-            stderr_task,
+            quota,
         ))
         .abort_handle(),
     );
 
     // Nothing else is sent before the handshake: the lock is held until it is done.
-    let init = call(
-        &tx,
-        "initialize",
-        json!({ "clientInfo": {
-            "name": "seeagents",
-            "title": "SeeAgents",
-            "version": env!("CARGO_PKG_VERSION"),
-        }}),
-        None,
-        Duration::from_secs(30),
-    )
-    .await;
+    let mut client = json!({ "clientInfo": {
+        "name": "seeagents",
+        "title": "SeeAgents",
+        "version": env!("CARGO_PKG_VERSION"),
+    }});
+    if login.is_some() {
+        client["capabilities"] = json!({"experimentalApi": true});
+    }
+    let init = call(&tx, "initialize", client, None, Duration::from_secs(30)).await;
     // `close` gave up on the handshake meanwhile (the app quits): this server is
     // being ended, never kept.
     let init = match init {
@@ -900,6 +911,41 @@ async fn ensure(bin: &Path) -> Result<(), String> {
             .map(|()| value)
             .map_err(|_| CallError::Gone("codex app-server exited".into())),
         Err(e) => Err(e),
+    };
+    let mut verified_email = None;
+    let init = match (init, login) {
+        (Ok(_), Some(login)) => {
+            let mut params = login.params;
+            params["type"] = json!("chatgptAuthTokens");
+            let auth = call(
+                &tx,
+                "account/login/start",
+                params,
+                None,
+                Duration::from_secs(15),
+            )
+            .await
+            .map_err(|_| CallError::Rpc("Codex could not use the selected account".into()));
+            match auth {
+                Ok(_) => {
+                    let read = call(
+                        &tx,
+                        "account/read",
+                        json!({"refreshToken":false}),
+                        None,
+                        Duration::from_secs(15),
+                    )
+                    .await;
+                    read.and_then(|v| {
+                        verified_email =
+                            Some(confirmed_account(&v, login.email.as_deref())?.to_owned());
+                        Ok(v)
+                    })
+                }
+                err => err,
+            }
+        }
+        (result, _) => result,
     };
     if let Err(e) = init {
         let e = String::from(e);
@@ -916,6 +962,7 @@ async fn ensure(bin: &Path) -> Result<(), String> {
     let _ = initialized.send(());
     registry::set_busy(CODEX_SERVER, false);
     *conn = Some(Conn {
+        verified_email,
         tx,
         pid,
         generation,
@@ -1039,9 +1086,20 @@ async fn read(
     stdout: tokio::process::ChildStdout,
     tx: super::Wire,
     mut child: tokio::process::Child,
-    tail: std::sync::Arc<std::sync::Mutex<String>>,
-    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    quota: Option<crate::gpt_accounts::quota::Target>,
 ) {
+    let tail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let stderr_task = child.stderr.take().map(|err| {
+        let tail = tail.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(err).lines();
+            while let Ok(Some(l)) = lines.next_line().await {
+                if let Ok(mut t) = tail.lock() {
+                    *t = l.chars().take(400).collect();
+                }
+            }
+        })
+    });
     let pid = child.id();
     // Bytes, not `lines()`: invalid UTF-8 from the child must not end the reader
     // while the server runs.
@@ -1078,6 +1136,29 @@ async fn read(
         let raw = String::from_utf8_lossy(&buf);
         let frame = classify(raw.trim_end());
         buf.clear();
+        if let Frame::Request { id, method, params } = &frame
+            && method == "account/chatgptAuthTokens/refresh"
+            && let Some(target) = quota.clone()
+        {
+            let id = id.clone();
+            let previous = str_at(params, "/previousAccountId").map(str::to_owned);
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let result = target.tokens(previous.as_deref(), true).await;
+                if state().generation == generation {
+                    let line = match result {
+                        Ok(login) => result_line(&id, login.params),
+                        Err(_) => error_line(
+                            &id,
+                            -32001,
+                            "Reconnect the selected Codex account in SeeAgents",
+                        ),
+                    };
+                    let _ = tx.tx.send((line, None)).await;
+                }
+            });
+            continue;
+        }
         let response = handle_frame(generation, &tx, frame);
         if let Some(line) = response
             && tx.tx.send((line, None)).await.is_err()
@@ -2265,6 +2346,37 @@ async fn wait_for_exit(pid: u32) -> bool {
     .is_ok()
 }
 
+pub(crate) async fn switch_account(id: Option<uuid::Uuid>) -> Result<(), String> {
+    switch_when_idle(|| crate::gpt_accounts::select(id)).await
+}
+
+pub(crate) async fn switch_when_idle(
+    save: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let _launch = crate::gpt_accounts::NATIVE_LAUNCH.lock().await;
+    if crate::terminal::has_native_codex() {
+        return Err("quota_account_native_open".into());
+    }
+    let _ops = OPS.write().await;
+    let busy = {
+        let st = state();
+        !st.asks.is_empty()
+            || !st.pending.is_empty()
+            || !st.late_open.is_empty()
+            || st.threads.iter().any(|(id, t)| {
+                t.active() || t.goal_active || crate::approvals::waiting("codex", id)
+            })
+    };
+    if busy {
+        return Err("Wait for active Codex work to finish before changing the GPT account.".into());
+    }
+    save()?;
+    if CONN.lock().await.is_some() {
+        shutdown().await;
+    }
+    Ok(())
+}
+
 /// Close the shared server only when nothing would be cut off: no send or sweep in
 /// progress, the server done with its handshake, no turn running or starting in any
 /// thread, no message queued and nothing asked. Returns whether it closed.
@@ -2346,6 +2458,17 @@ async fn forget(conn: Option<Conn>) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn runtime_account_must_match_the_selected_login() {
+        let mut response =
+            serde_json::json!({"account":{"type":"chatgpt","email":"Selected@example.invalid"}});
+        assert!(super::confirmed_account(&response, Some("other@example.invalid")).is_err());
+        assert!(super::confirmed_account(&response, Some("selected@example.invalid")).is_ok());
+        response["account"]["type"] = serde_json::json!("apiKey");
+        assert!(super::confirmed_account(&response, None).is_err());
+        assert!(super::confirmed_account(&serde_json::Value::Null, None).is_err());
+    }
+
     use super::*;
 
     #[test]

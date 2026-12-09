@@ -899,7 +899,7 @@ fn merge(base: &mut Value, patch: &Value, defaults: &Value, path: &str) -> Resul
             (Value::Object(_), None)
                 if matches!(
                     field.as_str(),
-                    "sessionMeta" | "sidebarFolders" | "pinnedFolders"
+                    "sessionMeta" | "sidebarFolders" | "pinnedFolders" | "pinGroups"
                 ) =>
             {
                 merge_session_meta(base_map.entry(key.clone()).or_insert(Value::Null), value);

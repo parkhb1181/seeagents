@@ -433,7 +433,10 @@ struct RefreshResp {
     expires_in: Option<i64>,
 }
 
-async fn refresh_oauth_token(client: &Client, account: &mut AccountRecord) -> Result<(), String> {
+pub(crate) async fn refresh_oauth_token(
+    client: &Client,
+    account: &mut AccountRecord,
+) -> Result<(), String> {
     let rt = account
         .credentials
         .as_ref()

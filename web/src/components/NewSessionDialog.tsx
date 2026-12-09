@@ -1,81 +1,124 @@
-import { InlineError, Button } from './common';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { InlineError, Button, IconButton } from './common';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { api } from '../api';
 import { WorktreeSetup } from './Worktrees';
 import type { WorktreeCreated, WorktreeListing } from '../types';
 import { PermissionLoad, PermissionPicker, useDraftPermissions } from './PermissionModes';
 import { phoneMode } from '../lib/phone';
 import { useT, type TKey } from '../i18n';
-import type { BoardProvider, PaneRef } from '../types';
-import { Dialog } from './ui';
+import type { BoardProvider } from '../types';
+import { ArrowUp, CornerDownLeft, Settings2, X } from 'lucide-react';
+import { newTerminalRef } from '../lib/terminals';
+import { readDraft, saveDraft } from '../lib/composerDraft';
+import { clearNewSessionDraft } from '../lib/draftPane';
+import { savedValue, saveValue } from '../lib/recoveryStorage';
+import type { LayoutPane } from '../types';
+import type { PermPicks } from '../lib/perm';
+import type { ModelPick } from './ModelCard';
 import { AccountField, selectedAccount, useReadyAccounts } from './AccountProfile';
 import { errText } from './libraryFormat';
-import { FolderField, ModelFields, ProviderField } from './SessionFields';
+import { agentNames, FolderField, ModelFields, ProviderField } from './SessionFields';
 import { useModelCatalog } from './useModelCatalog';
 import { startChoice } from './ModelCard';
 import { newSessionDefaults } from '../lib/newSessionDefaults';
 import { useSessionMeta, useSettings } from '../state/app';
 import { sessionKey } from '../lib/status';
 
-/** "새로 만들기": start a new Claude Code / Codex session in a folder with a first message. */
-export function NewSessionDialog({
-  folders,
-  onClose,
-  onOpen,
-  initialProvider,
-}: {
+interface DraftOptions {
+  configuring: boolean;
+  permissions: PermPicks;
+  provider: BoardProvider;
+  choice: ModelPick;
+  cwd: string;
+  terminal: boolean;
+  useWorktree: boolean;
+  branch: string;
+  base: string;
+  account: string | null;
+  created: WorktreeCreated | null;
+}
+
+export function NewSessionPane({ draftId, folders, onClose, onOpen, initialProvider, focused, onFocus, style, enabled = true }: {
+  draftId: string;
   folders: string[];
   onClose: () => void;
-  /** Open the new session in a pane right away (when its id is known at once). */
-  onOpen?: (ref: PaneRef) => void;
-  /** Agent picked when the dialog opens (the tab bar's + menu names one). */
-  initialProvider?: BoardProvider;
+  onOpen: (ref: LayoutPane) => void;
+  initialProvider: BoardProvider;
+  focused: boolean;
+  onFocus?: () => void;
+  style?: CSSProperties;
+  enabled?: boolean;
 }) {
   const { t } = useT();
   const models = useModelCatalog('mount');
   const { update: updateMeta } = useSessionMeta();
   const { settings } = useSettings();
-  const [initial] = useState(() => newSessionDefaults(settings, initialProvider));
+  const [saved] = useState(() => savedValue<DraftOptions>('options:' + draftId));
+  const providers = (['claude', 'codex', 'antigravity'] as const).filter(p => settings.providers[p]);
+  const [initial] = useState(() => {
+    const requested = saved?.provider ?? initialProvider;
+    return newSessionDefaults(settings, providers.includes(requested) ? requested : providers[0] ?? requested);
+  });
   const [provider, setProvider] = useState(initial.provider);
-  const [choice, setChoice] = useState(initial.choice);
-  const [cwd, setCwd] = useState(folders[0] ?? '');
-  // The board may still be loading when the dialog opens.
+  const [choice, setChoice] = useState(saved?.provider === initial.provider ? saved.choice : initial.choice);
+  const [cwd, setCwd] = useState(saved?.cwd ?? folders[0] ?? '');
+  const autoFolder = useRef(!saved && !folders.length);
   useEffect(() => {
-    if (!cwd && folders[0]) setCwd(folders[0]);
-  }, [cwd, folders]);
-  const [prompt, setPrompt] = useState('');
+    if (autoFolder.current && folders[0]) { setCwd(folders[0]); autoFolder.current = false; }
+  }, [folders]);
+  const [prompt, setPrompt] = useState(() => readDraft(draftId)?.text ?? '');
+  const input = useRef<HTMLTextAreaElement>(null);
+  const pane = useRef<HTMLElement>(null);
+  const [configuring, setConfiguring] = useState(saved?.configuring ?? true);
+  const [terminal, setTerminal] = useState(!phoneMode() && Boolean(saved?.terminal));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [started, setStarted] = useState(false);
-  const [useWorktree, setUseWorktree] = useState(false);
-  const [branch, setBranch] = useState('');
-  const [base, setBase] = useState('');
+  const [useWorktree, setUseWorktree] = useState(saved?.useWorktree ?? false);
+  const [branch, setBranch] = useState(saved?.branch ?? '');
+  const [base, setBase] = useState(saved?.base ?? '');
   const [repo, setRepo] = useState<WorktreeListing | null>(null);
   const [baseError, setBaseError] = useState('');
-  const [created, setCreated] = useState<WorktreeCreated | null>(null);
-  const [setupRunning, setSetupRunning] = useState(false);
+  const [created, setCreated] = useState<WorktreeCreated | null>(saved?.created ?? null);
+  const [setupRunning, setSetupRunning] = useState(Boolean(saved?.created?.setup_job && !saved.created.setup_job.done));
   useEffect(() => {
-    setRepo(null); setBase(''); setBaseError('');
+    setRepo(null); setBaseError('');
     if (!useWorktree || !cwd || created) return;
     let live = true;
     api.getWorktrees(cwd).then(r => { if (live) setRepo(r); }, e => { if (live) setBaseError(errText(e)); });
     return () => { live = false; };
   }, [cwd, useWorktree, created]);
-  const permission = useDraftPermissions(provider);
-  // A ready account profile (the best one by default); empty = the CLI's default login.
-  const [pickedAccount, setAccount] = useState<string | null>(null);
+  const permission = useDraftPermissions(provider, true, saved?.provider === initial.provider ? saved.permissions : undefined);
+  // An empty override lets the execution server apply the account chosen in Account limits.
+  const [pickedAccount, setAccount] = useState<string | null>(saved?.account ?? '');
   const readyList = useReadyAccounts(provider);
   const readyAccounts = readyList ?? [];
   const account = selectedAccount(readyAccounts, pickedAccount);
   // A branch name from the first words of the message until the user types one.
   const suggested = useMemo(() => slugBranch(prompt), [prompt]);
   const startLock = useRef(false);
+  useEffect(() => {
+    saveValue('options:' + draftId, { configuring, permissions: permission.remembered, provider, choice, cwd, terminal, useWorktree, branch, base, account: pickedAccount, created });
+  }, [draftId, configuring, permission.remembered, provider, choice, cwd, terminal, useWorktree, branch, base, pickedAccount, created]);
+  useEffect(() => {
+    if (focused) (configuring ? pane.current : input.current)?.focus({ preventScroll: true });
+  }, [focused, configuring]);
+  const canStart = enabled && !busy && (terminal ? Boolean(cwd.trim()) : providers.includes(provider)
+    && permission.ready && readyList !== undefined && (configuring || Boolean(prompt.trim())) && (!phoneMode() || folders.includes(cwd))
+    && !setupRunning && (!useWorktree || Boolean(created || repo)));
   const start = async () => {
-    if (startLock.current || busy || !permission.ready || readyList === undefined || !prompt.trim() || (phoneMode() && !folders.includes(cwd)) || setupRunning || (useWorktree && !created && !repo)) return;
+    if (startLock.current || !canStart) return;
     startLock.current = true;
     setBusy(true);
     setError(null);
     try {
+      if (terminal) {
+        const term = newTerminalRef(cwd.trim());
+        await api.folderTerminalTicket(term.id, term.cwd);
+        clearNewSessionDraft(draftId);
+        onOpen(term);
+        return;
+      }
       let target = created?.path || cwd;
       if (useWorktree && !created) {
         const worktree = branch.trim() || suggested;
@@ -84,7 +127,14 @@ export function NewSessionDialog({
         setSetupRunning(Boolean(result.setup_job && !result.setup_job.done));
         // Keep the dialog open for copy results, command approval and output.
         target = result.path;
-        if (result.setup.run.length || result.copied.length || result.skipped.length || result.setup.error) return;
+        if (result.setup.run.length || result.copied.length || result.skipped.length || result.setup.error) {
+          setConfiguring(true);
+          return;
+        }
+      }
+      if (!prompt.trim()) {
+        setConfiguring(false);
+        return;
       }
       const chosen = startChoice(choice);
       const r = await api.newSession({
@@ -95,45 +145,44 @@ export function NewSessionDialog({
       });
       // The chips and the next messages keep what the session was started with.
       if (r.session_id && chosen) updateMeta(sessionKey({ provider, id: r.session_id }), chosen);
-      if (r.session_id && onOpen) {
+      clearNewSessionDraft(draftId);
+      if (r.session_id) {
         onOpen({ provider, id: r.session_id });
-        onClose();
       } else setStarted(true);
     } catch (e) { setError(errText(e)); }
     finally { startLock.current = false; setBusy(false); }
   };
   return (
-    <Dialog title={t('library.newSession')} onClose={onClose} wide>
-      {started ? (
-        <>
-          <p>{t('library.started')}</p>
-          <div className="btn-row">
-            <Button type="button" variant="primary" onClick={onClose}>
-              {t('common.close')}
-            </Button>
-          </div>
-        </>
-      ) : (
-        <div className="form-stack">
-          <ProviderField options={['claude', 'codex', 'antigravity'] as const} value={provider} onChange={(p) => { if (busy || p === provider) return; setProvider(p); setAccount(null); setChoice(newSessionDefaults(settings, p).choice); permission.reset(p); }} />
+    <section ref={pane} tabIndex={-1} className={`pane draft-pane${focused ? ' focused' : ''}`} style={style}
+      aria-label={t('library.newSession')} onKeyDown={e => {
+        if (e.defaultPrevented || e.key !== 'Enter' || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey
+          || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+        const target = e.target;
+        if (!(target instanceof HTMLElement) || !e.currentTarget.contains(target)) return;
+        const button = target.closest('button');
+        if (button && button.tabIndex !== -1) return;
+        if (target instanceof HTMLSelectElement && CSS.supports('selector(select:open)') && target.matches(':open')) return;
+        e.preventDefault();
+        if (!e.repeat) void start();
+      }}
+      onPointerDown={() => { if (!focused) onFocus?.(); }} onFocus={() => { if (!focused) onFocus?.(); }}>
+      <header className="draft-head"><strong>{t('library.newSession')}</strong>
+        <IconButton label={t('common.close')} disabled={busy} onClick={onClose}><X size={16} /></IconButton>
+      </header>
+      {started ? <div className="center-state"><p>{t('library.started')}</p><Button onClick={onClose}>{t('common.close')}</Button></div> : <>
+      {!configuring && <div className="draft-space" />}
+        {(configuring || created) && <fieldset aria-label={t('nav.settings')} className="draft-settings form-stack" hidden={!configuring} disabled={busy}>
+          {!phoneMode() && !created && <label className="check-row">
+            <input type="checkbox" checked={terminal} disabled={Boolean(prompt.trim()) && !terminal}
+              onChange={e => setTerminal(e.target.checked)} />{t('tabs.terminal')}
+          </label>}
+          {!created && <FolderField value={cwd} onChange={path => { autoFolder.current = false; setCwd(path); setBase(''); }}
+            folders={folders} label={t('library.folder')} />}
+          {!terminal && <>
+          <ProviderField options={providers} value={provider} onChange={(p) => { if (busy || p === provider) return; setProvider(p); setAccount(''); setChoice(newSessionDefaults(settings, p).choice); permission.reset(p); }} />
           {readyList === undefined && <p className="muted small">{t('common.loading')}</p>}
           {!phoneMode() && provider === 'claude' && readyList?.length === 0 && <p className="muted small">{t('profile.newSessionHint')}</p>}
           {!phoneMode() && <AccountField ready={readyAccounts} value={account} onChange={setAccount} />}
-          {!created && <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />}
-          <label className="field">
-            <span>{t('library.firstMessage')}</span>
-            <textarea
-              className="input"
-              rows={5}
-              value={prompt}
-              data-dialog-initial
-              placeholder={t('library.firstMessagePlaceholder')}
-              onChange={(e) => setPrompt(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && prompt.trim() && !busy) start();
-              }}
-            />
-          </label>
           <ModelFields models={models} provider={provider} {...choice}
             onChange={change => setChoice(prev => ({ ...prev, ...change }))} />
           <div className="field">
@@ -174,18 +223,27 @@ export function NewSessionDialog({
             {baseError && <InlineError>{baseError}</InlineError>}
           </>}
           {created && <WorktreeSetup cwd={created.path} created={created} onRunning={setSetupRunning} />}
-          {error && <InlineError>{t('common.failed', { msg: WT_ERR[error] ? t(WT_ERR[error]) : error })}</InlineError>}
-          <div className="btn-row">
-            <Button type="button" variant="primary" disabled={busy || !permission.ready || readyList === undefined || (phoneMode() && !folders.includes(cwd)) || setupRunning || !prompt.trim() || (useWorktree && !created && !repo)} onClick={start}>
-              {t(useWorktree && !created && repo?.setup.sources.length ? 'worktrees.create' : 'library.start')}
-            </Button>
-            <Button type="button" onClick={onClose}>
-              {t('common.cancel')}
-            </Button>
-          </div>
+          </>}
+        </fieldset>}
+      <div className="draft-composer">
+        {error && <InlineError>{t('common.failed', { msg: WT_ERR[error] ? t(WT_ERR[error]) : error })}</InlineError>}
+        {!terminal && <textarea ref={input} className="draft-input" rows={2} value={prompt} readOnly={busy}
+          aria-label={t('library.firstMessage')} placeholder={t('library.firstMessagePlaceholder')}
+          onChange={e => { setPrompt(e.target.value); saveDraft(draftId, e.target.value, []); }}
+          />}
+        <div className="draft-controls">
+          {!configuring && <button type="button" className="draft-config-btn" aria-expanded={false}
+            disabled={busy} onClick={() => setConfiguring(true)}>
+            <Settings2 size={15} />{t('nav.settings')}
+          </button>}
+          <span className="draft-choice">{terminal ? t('tabs.terminal') : choice.model || agentNames[provider]}</span>
+          {configuring || terminal ? <Button type="button" small variant="primary" disabled={!canStart} onClick={start}>
+            {t('library.saveAndStart')} <CornerDownLeft size={14} aria-hidden="true" />
+          </Button> :
+            <IconButton className="icon-act" label={t('composer.send')} disabled={!canStart} onClick={start}><ArrowUp size={17} /></IconButton>}
         </div>
-      )}
-    </Dialog>
+      </div></>}
+    </section>
   );
 }
 

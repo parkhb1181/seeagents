@@ -68,7 +68,15 @@ pub fn session_term_id(provider: &str, id: &str) -> String {
 
 /// A native agent PTY is a separate namespace: its input must never reach a shell.
 pub fn native_id(provider: &str, id: &str) -> String {
-    format!("native-{}", session_term_id(provider, id))
+    format!("native-{provider}-{}", session_term_id(provider, id))
+}
+
+pub(crate) fn has_native_codex() -> bool {
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .any(|key| key.starts_with("native-codex-"))
 }
 
 pub fn native_open(provider: &str, id: &str) -> bool {

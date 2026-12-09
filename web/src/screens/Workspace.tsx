@@ -18,10 +18,8 @@ import { ShortcutsDialog, hasWorkspaceModifier, isHelpKey } from '../components/
 import { ApprovalsBar, initialPhoneNotices, NoticesBar } from '../components/Phone';
 import { shownInPane } from '../lib/approvals';
 import type { LibraryView } from '../components/LibraryNav';
-// Library pages and the new-session dialog open on demand: not in the first bundle.
-const Accounts = lazy(() => import('./Accounts').then(m => ({ default: m.Accounts })));
-const LibraryPanel = lazy(() => import('../components/Library').then((m) => ({ default: m.LibraryPanel })));
-const NewSessionDialog = lazy(() => import('../components/Library').then((m) => ({ default: m.NewSessionDialog })));
+import { clearNewSessionDraft, isDraftPane, newDraftPane } from '../lib/draftPane';
+import { newSessionDefaults } from '../lib/newSessionDefaults';
 import { usePaneLimit } from '../lib/displayPanes';
 import { phoneMode } from '../lib/phone';
 import { Splitter, drawnSizes } from '../components/Splitter';
@@ -33,6 +31,10 @@ import { api, ApiError } from '../api';
 import { allSessions, byUrgency, folderOf, projectKey, isUnseen, nextNeeds, sessionKey } from '../lib/status';
 import { useData, useSessionMeta, useSettings } from '../state/app';
 import type { AgentStatus, Approval, BoardProvider, BoardSession, LayoutPane, NoticesPage, PaneRef } from '../types';
+
+const Accounts = lazy(() => import('./Accounts').then(m => ({ default: m.Accounts })));
+const LibraryPanel = lazy(() => import('../components/Library').then((m) => ({ default: m.LibraryPanel })));
+const NewSessionPane = lazy(() => import('../components/NewSessionDialog').then(m => ({ default: m.NewSessionPane })));
 
 interface DragState {
   ref: LayoutPane;
@@ -164,7 +166,6 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   useEffect(() => {
     if (restored && accountsOpen && narrow) dispatch({ type: 'sidebar', open: false });
   }, [accountsOpen, narrow, restored]);
-  const [newSession, setNewSession] = useState<{ provider?: BoardProvider; tab: boolean } | null>(null);
   const [palette, setPalette] = useState(false);
   const [announce, setAnnounce] = useState('');
   const [keysHelp, setKeysHelp] = useState(false);
@@ -310,6 +311,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     const kept = new Set(layout.panes.map(paneKey));
     for (const pane of previousPanes.current) {
       if (kept.has(paneKey(pane)) || phoneMode()) continue;
+      if (isDraftPane(pane)) { clearNewSessionDraft(pane.id); continue; }
       if (isTerminal(pane)) {
         setTerminalStates((prev) => {
           const next = { ...prev };
@@ -361,7 +363,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   const expectArrival = useCallback(
     (ref: PaneRef) => {
       const key = paneKey(ref);
-      if (phoneMode() || byKeyRef.current.has(key)) return;
+      if (isDraftPane(ref) || phoneMode() || byKeyRef.current.has(key)) return;
       setArriving((prev) => new Set(prev).add(key));
       setTimeout(refreshBoard, 700);
       setTimeout(refreshBoard, 2500);
@@ -726,7 +728,9 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   }, [byKey, activeSessions, paneNumbers, layout.panes.length, focus, focusedKey, open, openRequest, openNew, endDrag, openInWindow, t, palette, showPalette, libraryView]);
 
   const focusPane = useCallback((index: number) => dispatch({ type: 'focus', index }), []);
-  const closePane = useCallback((index: number) => dispatch({ type: 'close', index }), []);
+  const closePane = useCallback((index: number) => {
+    dispatch({ type: 'close', index });
+  }, []);
   const closeTrashed = useCallback((ref: PaneRef) => dispatch({ type: 'closeRef', ref }), []);
   const switchPane = useCallback((index: number, next: PaneRef) => { expectArrival(next); dispatch({ type: 'replace', index, ref: next }); }, [expectArrival]);
   useEffect(() => {
@@ -738,7 +742,11 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     if (index >= 0) switchPane(index, conversations.get(paneKey(layout.panes[index]))!.head);
   }, [restored, layout.panes, conversations, switchPane]);
   const toggleSidebar = useCallback(() => dispatch({ type: 'sidebar' }), []);
-  const showNewSession = useCallback(() => setNewSession({ tab: false }), []);
+  const showNewSession = useCallback((provider?: BoardProvider) => {
+    const draft = newDraftPane(newSessionDefaults(settings, provider).provider);
+    if (layout.panes.length < paneLimit) addTab(draft);
+    else open(draft);
+  }, [settings, layout.panes.length, paneLimit, addTab, open]);
   const tabMove = useCallback((from: number, to: number) => rearrange({ type: 'move', from, to }), [rearrange]);
   const tabFocus = (index: number) => { setLibraryView(null); focusPane(index); };
   const showLibrary = useCallback((v: LibraryView) => {
@@ -762,6 +770,17 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         focused={index === focus} onFocus={focusPane} onClose={closePane} onState={reportTerminal} style={style}
         moves={paneMoves} />
     );
+    if (isDraftPane(ref)) return <Suspense fallback={<Skeleton lines={2} />}>
+      <NewSessionPane key={ref.id} draftId={ref.id} folders={folders} initialProvider={ref.provider}
+        focused={index === focus} onFocus={() => focusPane(index)} onClose={() => closePane(index)} style={style}
+        onOpen={next => {
+          // While the launch was in flight its tab may have moved or closed.
+          const at = layoutRef.current.panes.findIndex(p => paneKey(p) === paneKey(ref));
+          if (at < 0) return;
+          if (!isTerminal(next)) expectArrival(next);
+          dispatch({ type: 'replace', index: at, ref: next });
+        }} />
+    </Suspense>;
     const session = byKey.get(paneKey(ref));
     return (
       <Pane
@@ -933,7 +952,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
               const area = panesRef.current;
               if (area) rearrange({ type: 'arrange', portrait: area.clientHeight > area.clientWidth });
             }}
-            onClose={closePane} onMove={tabMove} onNewSession={(provider) => setNewSession({ provider, tab: true })}
+            onClose={closePane} onMove={tabMove} onNewSession={showNewSession}
             onTerminal={(term) => { if (!phoneMode()) addTab(term); }}
             onOpenSession={addTab} />}
           {libraryView && (
@@ -955,11 +974,6 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
           <div ref={panesRef} className="panes" style={libraryView ? { display: 'none' } : undefined}>{main}</div>
         </main>
         {agentTarget && <AgentPanel target={agentTarget} session={byKey.get(sessionKey(agentTarget))} onClose={closeAgent} />}
-        {newSession && (
-          <Suspense fallback={null}>
-            <NewSessionDialog folders={folders} initialProvider={newSession.provider} onOpen={newSession.tab ? addTab : open} onClose={() => setNewSession(null)} />
-          </Suspense>
-        )}
         {palette && !phone && (
           <CommandPalette
             sessions={sessions}
@@ -968,7 +982,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
             canTogglePane={Boolean(focusedSession)}
             canToggleSidebar={!solo}
             onClose={() => setPalette(false)}
-            onNew={(provider) => setNewSession({ provider, tab: false })}
+            onNew={showNewSession}
             onSession={open}
             onSidebar={toggleSidebar}
             onPane={(command) => {

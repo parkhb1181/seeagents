@@ -23,6 +23,11 @@ async fn invoke(args: &[&str], input: &[u8]) -> std::process::Output {
         .current_dir(&home)
         .env("HOME", &home)
         .env("USERPROFILE", &home)
+        // A CLI launched by an agent can inherit profile paths outside the test home.
+        .env_remove("CODEX_HOME")
+        .env_remove("CODEX_SQLITE_HOME")
+        .env_remove("SEEAGENTS_PRIMARY_CODEX_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("SEEAGENTS_DATA_DIR", &home)
         .env("PATH", &home)
         .stdin(Stdio::piped())

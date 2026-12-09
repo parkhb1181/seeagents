@@ -540,6 +540,12 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         owned::registry::mark_reconciled();
     }
     crate::profiles::init(&state.data_dir);
+    crate::provider_login::init(&state.data_dir, &state.store, &state.http);
+    crate::gpt_accounts::init(
+        &state.data_dir,
+        Arc::clone(&state.store),
+        state.http.clone(),
+    );
     let mut background = if opts.background_tasks {
         spawn_background(&state, Arc::clone(&lease))
     } else {
@@ -853,6 +859,15 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/meta", get(get_meta))
         .route("/diagnostics/responsiveness", get(get_responsiveness))
         .route("/settings", get(get_settings).patch(patch_settings))
+        .route("/gpt/accounts", get(gpt_accounts).post(prepare_gpt_account))
+        .route("/gpt/account", axum::routing::put(select_gpt_account))
+        .route("/accounts/codex-selection", get(get_codex_selection))
+        .route("/accounts/{id}/use", post(use_codex_account))
+        .route("/accounts/selections", get(get_selections))
+        .route(
+            "/accounts/{provider}/use-default",
+            post(reset_execution_login),
+        )
         .route("/dashboard", get(get_dashboard))
         .route("/cook", get(get_cook_order))
         .route("/refresh", post(post_refresh_all))
@@ -1077,6 +1092,97 @@ fn error_json(
         Json(serde_json::json!({ "error": code, "message": message.into() })),
     )
         .into_response()
+}
+
+fn gpt_response<T: serde::Serialize>(
+    r: std::result::Result<T, String>,
+) -> axum::response::Response {
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => error_json(StatusCode::CONFLICT, "gpt_account", e),
+    }
+}
+async fn get_codex_selection(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    gpt_response(crate::gpt_accounts::quota::status(
+        &state.store.snapshot().await.accounts,
+    ))
+}
+async fn get_selections(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let a = state.store.snapshot().await.accounts;
+    gpt_response((|| -> std::result::Result<serde_json::Value, String> {
+        Ok(
+            serde_json::json!({"codex":crate::gpt_accounts::quota::status(&a)?,
+        "claude":crate::provider_login::status(ProviderKind::Claude,&a)?,"antigravity":crate::provider_login::status(ProviderKind::Antigravity,&a)?}),
+        )
+    })())
+}
+async fn reset_execution_login(Path(p): Path<ProviderKind>) -> impl IntoResponse {
+    if p == ProviderKind::Codex {
+        gpt_response(owned::codex::switch_account(None).await)
+    } else {
+        gpt_response(crate::provider_login::choose(p, None).await)
+    }
+}
+async fn use_codex_account(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let accounts = state.store.snapshot().await.accounts;
+    let Some(account) = accounts.iter().find(|a| a.id == id) else {
+        return error_json(
+            StatusCode::NOT_FOUND,
+            "gpt_account",
+            "quota_account_unavailable",
+        );
+    };
+    if account.provider != ProviderKind::Codex {
+        return gpt_response(
+            match crate::provider_login::choose(account.provider, Some(&id)).await {
+                Ok(()) => crate::provider_login::status(
+                    account.provider,
+                    &state.store.snapshot().await.accounts,
+                ),
+                Err(e) => Err(e),
+            },
+        );
+    }
+    match crate::gpt_accounts::quota::choose(account).await {
+        Ok(()) => gpt_response(crate::gpt_accounts::quota::status(
+            &state.store.snapshot().await.accounts,
+        )),
+        Err(e) => error_json(StatusCode::CONFLICT, "gpt_account", e),
+    }
+}
+async fn gpt_accounts() -> impl IntoResponse {
+    gpt_response(crate::gpt_accounts::list())
+}
+async fn prepare_gpt_account() -> impl IntoResponse {
+    gpt_response(crate::gpt_accounts::prepare())
+}
+#[derive(serde::Deserialize)]
+struct GptSelection {
+    id: String,
+}
+async fn select_gpt_account(Json(input): Json<GptSelection>) -> impl IntoResponse {
+    let id = if input.id == "default" {
+        None
+    } else {
+        match uuid::Uuid::parse_str(&input.id) {
+            Ok(id) => Some(id),
+            Err(_) => {
+                return error_json(
+                    StatusCode::BAD_REQUEST,
+                    "gpt_account",
+                    "Invalid GPT account",
+                );
+            }
+        }
+    };
+    gpt_response(
+        owned::codex::switch_account(id)
+            .await
+            .and_then(|()| crate::gpt_accounts::list()),
+    )
 }
 
 async fn api_not_found() -> impl IntoResponse {
@@ -1362,7 +1468,7 @@ async fn refresh_all_accounts(state: &AppState) -> bool {
 
 /// One refresh per account at a time: two concurrent syncs of one OAuth login would
 /// spend the same single-use refresh token, and the loser's error would stick.
-fn account_sync_lock(id: &str) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn account_sync_lock(id: &str) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: std::sync::LazyLock<
         std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     > = std::sync::LazyLock::new(Default::default);

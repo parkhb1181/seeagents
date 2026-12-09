@@ -348,7 +348,7 @@ pub fn build_dashboard(
     for acc in store
         .accounts
         .iter()
-        .filter(|a| !is_duplicate_login(a, &store.accounts))
+        .filter(|a| listed_login(a, &store.accounts))
     {
         let mut banked: Vec<BankedResetCredit> = acc
             .api_banked_resets
@@ -974,6 +974,45 @@ mod tests {
         let ids: Vec<&str> = dash.accounts.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(ids, ["claude-oauth", "other-local"]);
         assert_eq!(dash.recommendations.len(), 2);
+    }
+
+    #[test]
+    fn unidentified_agy_usage_only_counts_without_an_identified_gemini_login() {
+        let mut cli = account(crate::providers::antigravity::AGY_ACCOUNT_ID, 50.0, 80, &[]);
+        cli.provider = ProviderKind::Antigravity;
+        cli.source = AccountSource::LocalAuto;
+        let mut first = cli.clone();
+        first.id = "gemini-oauth".into();
+        first.source = AccountSource::OAuth;
+        first.email = Some("first@example.org".into());
+        let mut local = first.clone();
+        local.id = "gemini-local".into();
+        local.source = AccountSource::LocalAuto;
+        let mut store = PersistedStore {
+            accounts: vec![cli, first, local],
+            ..Default::default()
+        };
+        let ids = |s: &PersistedStore| {
+            let dashboard = build_dashboard(s, NewsSnapshot::default(), "en");
+            assert_eq!(dashboard.summary.total_accounts, dashboard.accounts.len());
+            assert_eq!(dashboard.recommendations.len(), dashboard.accounts.len());
+            dashboard
+                .accounts
+                .into_iter()
+                .map(|a| a.id)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(ids(&store), ["gemini-oauth".to_owned()].into());
+        store.accounts[2].email = Some("second@example.org".into());
+        assert_eq!(
+            ids(&store),
+            ["gemini-oauth".to_owned(), "gemini-local".to_owned()].into()
+        );
+        store.accounts[0].email = Some("third@example.org".into());
+        assert_eq!(ids(&store).len(), 3);
+        store.accounts[0].email = None;
+        store.accounts.truncate(1);
+        assert_eq!(ids(&store).len(), 1);
     }
 
     #[test]

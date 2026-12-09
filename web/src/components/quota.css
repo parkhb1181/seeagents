@@ -112,7 +112,7 @@
 .quota-overview {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
-  align-items: center;
+  align-items: start;
   gap: var(--space-5) var(--space-8);
 }
 .quota-headline {

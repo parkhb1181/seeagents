@@ -104,3 +104,22 @@ it('lights the model chip only for a supported ultra-fast tier', () => {
   expect(chip('ultrafast')).toContain('mc-ultra-bolt');
   for (const other of ['', 'priority', 'unavailable']) expect(chip(other)).not.toContain('mc-ultra-bolt');
 });
+
+it('names the inherited model even when another model is explicitly selected', () => {
+  const list = { models: [{ id: 'base', label: 'Base model', efforts: [], fast: [] }],
+    efforts: [], fast: [], default_model: 'base', default_effort: null };
+  const chosen = { model: 'custom', effort: '', fast: '' };
+  const props = { inline: true, list, current: chosen, chosen, onChange() {}, onReset() {} };
+  const html = renderToStaticMarkup(createElement(ModelCard, props));
+  expect(html).toContain('CLI default · Base model');
+  expect(html).toMatch(/value="custom" selected="">custom/);
+  const session = renderToStaticMarkup(createElement(ModelCard, {
+    ...props, sessionModel: { id: 'base', label: 'base-version-2' },
+    chosen: { ...chosen, model: '' }, current: { ...chosen, model: 'base' },
+  }));
+  expect(session).toMatch(/value="" selected="">Session model · base-version-2/);
+  const unknown = renderToStaticMarkup(createElement(ModelCard, {
+    ...props, list: { ...list, default_model: null }, chosen: { ...chosen, model: '' },
+  }));
+  expect(unknown).toMatch(/value="" selected="">Selected at runtime/);
+});

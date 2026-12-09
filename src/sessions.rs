@@ -2666,8 +2666,18 @@ pub async fn native_terminal(provider: ProviderKind, id: &str) -> Result<Value, 
         .await
         .and_then(|p| crate::terminal::checked_dir(&p))
         .ok_or("Session folder is unavailable")?;
+    let _login = if provider == ProviderKind::Codex {
+        Some(crate::gpt_accounts::NATIVE_LAUNCH.lock().await)
+    } else {
+        None
+    };
     if !crate::terminal::native_open(name, &recorded) {
         let id = recorded;
+        let options = if provider == ProviderKind::Codex {
+            Some(crate::gpt_accounts::native_options().await?)
+        } else {
+            None
+        };
         let program = tokio::task::spawn_blocking({
             let id = id.clone();
             move || {
@@ -2686,7 +2696,13 @@ pub async fn native_terminal(provider: ProviderKind, id: &str) -> Result<Value, 
                 let native = native.as_std();
                 let mut cmd = portable_pty::CommandBuilder::new(native.get_program());
                 cmd.args(native.get_args());
-                for (k, v) in native.get_envs() {
+                if let Some(options) = &options {
+                    cmd.args(options.as_std().get_args());
+                }
+                for (k, v) in native
+                    .get_envs()
+                    .chain(options.iter().flat_map(|c| c.as_std().get_envs()))
+                {
                     if let Some(v) = v {
                         cmd.env(k, v);
                     } else {
@@ -2821,6 +2837,7 @@ async fn send_prompt_inner(
     req: SendSessionPromptReq,
     picks: perm::Picks,
 ) -> Result<SendSessionPromptResp, String> {
+    let _login = crate::provider_login::reading(req.provider).await;
     let prompt = req.prompt.trim().to_owned();
     if prompt.is_empty() {
         return Err("Prompt is empty".into());
@@ -2843,7 +2860,11 @@ async fn send_prompt_inner(
     if !req.auto_send {
         return Err("Automatic submission is disabled for this request.".into());
     }
-    if req.route.as_deref() == Some("live") && !req.fork {
+    if req.route.as_deref() == Some("live")
+        && crate::provider_login::selection(req.provider)?.is_none()
+        && !req.fork
+        && !(req.provider == ProviderKind::Codex && crate::gpt_accounts::customized()?)
+    {
         return send_to_live_session(&req, &prompt).await;
     }
 
@@ -2964,14 +2985,18 @@ async fn send_prompt_inner(
                         session_id: (thread != resume_id).then_some(thread),
                     });
                 }
-                Err(e) if is_codex_writer_conflict(&e) && !req.fork => {
+                Err(e)
+                    if is_codex_writer_conflict(&e)
+                        && !req.fork
+                        && !crate::gpt_accounts::customized()? =>
+                {
                     return queue_codex(&bin, cwd, resume_id, &prompt).await;
                 }
                 // No app-server (an older Codex): `codex exec resume` below.
                 Err(e) if owned::codex::unavailable(&e) && req.fork => {
                     return Err("This Codex version cannot fork the thread.".into());
                 }
-                Err(e) if owned::codex::unavailable(&e) => {}
+                Err(e) if owned::codex::unavailable(&e) && !crate::gpt_accounts::customized()? => {}
                 Err(e) => return Err(e),
             }
         }
@@ -2983,6 +3008,12 @@ async fn send_prompt_inner(
         );
         args.extend(perm::codex_args(&picks, true));
         return legacy_codex_resume(&bin, cwd, resume_id, &prompt, args).await;
+    }
+    if crate::provider_login::selection(req.provider)?.is_some() {
+        return Err("The selected account requires its local CLI.".into());
+    }
+    if req.provider == ProviderKind::Codex && crate::gpt_accounts::customized()? {
+        return Err("The selected GPT account requires a local Codex CLI.".into());
     }
     if req.fork {
         return Err("Forking a session requires a CLI that supports it.".into());
@@ -3124,6 +3155,7 @@ pub(crate) async fn start_handoff(
     prompt: &str,
     bind: impl FnOnce(&str) -> Result<(), String> + Send,
 ) -> Result<String, String> {
+    let _login = crate::provider_login::reading(provider).await;
     let cli = cli_name(provider);
     let bin = find_cli_binary(cli).ok_or_else(|| format!("'{cli}' CLI not found"))?;
     let picks = perm::Picks::new();
@@ -3155,10 +3187,16 @@ async fn start_session_in(
     dir: PathBuf,
     prompt: &str,
 ) -> Result<StartNewSessionResp, String> {
+    let _login = crate::provider_login::reading(req.provider).await;
     let dir_str = dir.display().to_string();
     let provider = req.provider;
     let picks = req.permission.clone().unwrap_or_default();
     let account = req.account.clone().filter(|a| !a.is_empty());
+    if let Some(requested) = account.as_deref()
+        && crate::provider_login::selection(provider)?.is_some_and(|selected| selected != requested)
+    {
+        return Err("Choose this session’s account in Account limits first".into());
+    }
     let checkpoint = crate::checkpoint::begin(
         (provider != ProviderKind::Codex).then_some(dir.as_path()),
         prompt,
@@ -3174,6 +3212,7 @@ async fn start_session_in(
                 Ok(id) => Some(id),
                 Err(e)
                     if owned::codex::unavailable(&e)
+                        && !crate::gpt_accounts::customized()?
                         && GoalCommand::for_new_session(prompt)?.is_none() =>
                 {
                     None
@@ -3418,6 +3457,22 @@ pub fn available_models() -> ModelsResp {
     let claude_efforts: Vec<String> = ["low", "medium", "high", "xhigh", "max"]
         .map(str::to_owned)
         .to_vec();
+    let config_dir = |variable, fallback| {
+        std::env::var_os(variable)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(fallback)))
+    };
+    let claude_settings: Option<Value> = config_dir("CLAUDE_CONFIG_DIR", ".claude")
+        .and_then(|p| fs::read(p.join("settings.json")).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let claude_value = |key: &str| {
+        claude_settings
+            .as_ref()?
+            .get(key)?
+            .as_str()
+            .map(str::to_owned)
+    };
     let claude = ProviderModels {
         models: [
             ("fable", "Fable"),
@@ -3439,15 +3494,18 @@ pub fn available_models() -> ModelsResp {
             name: "Fast".into(),
             description: "Faster output, uses more of the plan".into(),
         }],
-        default_model: None,
-        default_effort: None,
+        default_model: std::env::var("ANTHROPIC_MODEL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| claude_value("model")),
+        default_effort: claude_value("effortLevel"),
     };
 
-    let home = dirs::home_dir();
+    let codex_dir = config_dir("CODEX_HOME", ".codex");
     let mut codex_models = Vec::new();
-    if let Some(cache) = home
+    if let Some(cache) = codex_dir
         .as_ref()
-        .and_then(|h| fs::read(h.join(".codex/models_cache.json")).ok())
+        .and_then(|h| fs::read(h.join("models_cache.json")).ok())
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         && let Some(list) = cache.get("models").and_then(Value::as_array)
     {
@@ -3501,15 +3559,20 @@ pub fn available_models() -> ModelsResp {
             });
         }
     }
-    let config = home
-        .as_ref()
-        .and_then(|h| fs::read_to_string(h.join(".codex/config.toml")).ok())
-        .unwrap_or_default();
+    let config = codex_dir
+        .and_then(|p| fs::read_to_string(p.join("config.toml")).ok())
+        .and_then(|s| toml::from_str::<toml::Table>(&s).ok());
     let toml_value = |key: &str| {
-        config.lines().find_map(|line| {
-            let (k, v) = line.split_once('=')?;
-            (k.trim() == key).then(|| v.trim().trim_matches('"').to_owned())
-        })
+        let cfg = config.as_ref()?;
+        let profile = cfg
+            .get("profile")
+            .and_then(|v| v.as_str())
+            .and_then(|name| cfg.get("profiles")?.get(name));
+        profile
+            .and_then(|p| p.get(key))
+            .or_else(|| cfg.get(key))?
+            .as_str()
+            .map(str::to_owned)
     };
     let codex = ProviderModels {
         models: codex_models,

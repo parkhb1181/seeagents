@@ -131,7 +131,7 @@ export const Transcript = memo(function Transcript({
   const [waiting, setWaiting] = useState(false);
   // Replace the optimistic bubble atomically with its own recorded user
   // block, not a page that was fetched but has not been rendered yet.
-  const { visible: pending, records } = useMemo(() => projectPending(outbox, state.events), [outbox, state.events]);
+  const { visible: pending } = useMemo(() => projectPending(outbox, state.events), [outbox, state.events]);
   // The outbox covers the gap before the live feed or board reports a running turn.
   const working = live || pending.some(p => p.state === 'sending' || p.state === 'sent');
 
@@ -183,36 +183,6 @@ export const Transcript = memo(function Transcript({
   }, [blocks, pin]);
   useLayoutEffect(toBottom, [sendRevision, toBottom]);
   useLayoutEffect(pin, [pending.length, showing, working, pin]);
-
-  // Usually the new prompt is already visible at the bottom. If a long live
-  // reply follows it, ensure the prompt itself is visible once per send/retry.
-  // Subsequent streamed deltas must not repeatedly scroll back to this prompt.
-  const lastSend = useRef<{ id: number; at: number } | null>(null);
-  useLayoutEffect(() => {
-    if (changesOnly) return;
-    const newest = outbox.reduce<Pending | undefined>((last, p) =>
-      !last || p.at > last.at || p.at === last.at && p.id > last.id ? p : last, undefined);
-    const previous = lastSend.current;
-    if (!newest || previous && (newest.at < previous.at || newest.at === previous.at && newest.id <= previous.id)) return;
-    const el = box.current;
-    // A fast file write can replace the pending bubble before its first paint.
-    // Scroll to the matching recorded prompt in that case, not the live reply.
-    const record = records.get(newest.id);
-    const target = inner.current?.querySelector<HTMLElement>(
-      record ? `[data-message-key="${record}"]` : `[data-pending-id="${newest.id}"]`);
-    if (!el || !target || !el.clientHeight) return;
-    lastSend.current = { id: newest.id, at: newest.at };
-    const viewport = el.getBoundingClientRect();
-    const prompt = target.getBoundingClientRect();
-    if (prompt.bottom <= viewport.top || prompt.top >= viewport.bottom) {
-      target.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-      const geometry = readScrollGeometry(el);
-      lastScroll.current = geometry;
-      stick.current = nearBottom(geometry);
-      setFollowing(stick.current);
-      setUnseen(0);
-    }
-  }, [outbox, records, changesOnly]);
 
   // Streaming and lazy history layout change the content size. Composer, split
   // panes and the phone keyboard can also change the viewport without changing

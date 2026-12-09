@@ -12,6 +12,7 @@ import { after, normalize, REPLY_CORRELATION_MS, replyRecord, sameMessage, segme
 import { NO_STORE, useLiveSelect, useTypewriter, type LiveReply, type LiveStore } from '../lib/useLive';
 import { phoneMode } from '../lib/phone';
 import { UserMessageContent } from './MessageImages';
+import { liveTableTail } from '../lib/streamTable';
 import { Markdown } from './Markdown';
 
 /** One finished paragraph of a streaming reply: rendered once, never again. */
@@ -31,7 +32,7 @@ function PlainTail({ text }: { text: string }) {
 /**
  * The reply streaming in before the transcript has it, revealed evenly (see
  * `useTypewriter`). Finished paragraphs are separate memoized Markdown chunks; the
- * growing one is plain text until the reply ends. The chunks flow as one `.md` so
+ * growing one uses plain text until it contains a table. The chunks flow as one `.md` so
  * the swap for the transcript's own block keeps the same layout.
  */
 function LiveReplyView({ reply, interruptionRecorded }: { reply: LiveReply; interruptionRecorded: boolean }) {
@@ -48,6 +49,7 @@ function LiveReplyView({ reply, interruptionRecorded }: { reply: LiveReply; inte
   }, [text, visible]);
   const tail = text.slice(chunkStart, visible);
   const typing = !finished || shown.length < text.length;
+  const table = typing ? liveTableTail(text.slice(chunkStart), visible - chunkStart) : undefined;
   const authHelp = useContext(AuthHelpContext);
   if (finished && authHelp?.provider === 'claude' && isAuthFailure(text)) return <AuthNotice raw={text.trim()} />;
   return (
@@ -56,7 +58,7 @@ function LiveReplyView({ reply, interruptionRecorded }: { reply: LiveReply; inte
       {done.map((c, i) => (
         <StreamChunk key={i} text={c} />
       ))}
-      {tail.trim() && (typing ? <PlainTail key={`tail:${done.length}`} text={tail} /> : <StreamChunk key={done.length} text={tail} />)}
+      {tail.trim() && (typing && table === undefined ? <PlainTail key={`tail:${done.length}`} text={tail} /> : <StreamChunk key={done.length} text={table ?? tail} />)}
       {cut && <small className="muted">{t('tx.cut')}</small>}
       {end_reason === 'interrupted' && !interruptionRecorded && <small className="muted">{t('tx.interrupted')}</small>}
     </div></MaskedContent>
@@ -132,21 +134,22 @@ function replyPromptIndex(reply: LiveReply, blocks: Block[], sentAfter: number) 
   return -1;
 }
 
+function replyWindow(reply: LiveReply, blocks: Block[]) {
+  const sentAfter = afterCursor(blocks, reply.boundary.sentAfter);
+  const prompt = replyPromptIndex(reply, blocks, sentAfter);
+  const next = prompt >= 0 ? blocks.findIndex((b, i) => i > prompt && b.kind === 'user') : -1;
+  return { sentAfter, prompt, until: next >= 0 ? next : blocks.length };
+}
+
 /** Keep the file cursor for this particular turn even after a newer prompt arrives. */
-export function findReplyRecord(reply: LiveReply, blocks: Block[], pending: boolean) {
+export function findReplyRecord(reply: LiveReply, blocks: Block[], pending: boolean, window = replyWindow(reply, blocks)) {
   const { snap, boundary } = reply;
   if (reply.recorded) {
     const saved = blocks.find(b => b.key === reply.recorded);
     // The page containing an already verified record may have been paged out.
     if (!saved || replyRecord(snap.text, [saved], false, { ...snap, clipped: phoneMode() })) return reply.recorded;
   }
-  const sentAfter = afterCursor(blocks, boundary.sentAfter);
-  const prompt = replyPromptIndex(reply, blocks, sentAfter);
-  let until = blocks.length;
-  if (prompt >= 0) {
-    const nextPrompt = blocks.findIndex((b, i) => i > prompt && b.kind === 'user');
-    if (nextPrompt >= 0) until = nextPrompt;
-  }
+  const { sentAfter, prompt, until } = window;
   // A snapshot already carrying text can arrive just after its record.
   const tail = cursorIndex(blocks, boundary.tail);
   // The file can already have advanced to the next user message when we
@@ -289,24 +292,28 @@ export const LiveTail = memo(function LiveTail({
   const replies = useSyncExternalStore(store.subscribe, store.replies, store.replies);
   // Cached blocks are already visible too. Suppress their duplicate live copy,
   // but only confirm/prune a reply once the transcript has actually synced.
-  const positions = useMemo(() => replies.map(reply => reply.snap.recovered_at === undefined ? undefined :
-    recoveredPosition(reply, blocks)), [replies, blocks]);
-  const matches = useMemo(() => replies.map((reply, i) => positions[i] ? positions[i]?.record :
-    findReplyRecord(reply, blocks, pending.some(p => (p.state === 'sending' || p.state === 'sent') && p.at <= reply.startedAt &&
+  const positions = useMemo(() => replies.map(reply => {
+    if (reply.snap.recovered_at !== undefined) return recoveredPosition(reply, blocks);
+    const window = replyWindow(reply, blocks);
+    const sending = pending.some(p => (p.state === 'sending' || p.state === 'sent') && p.at <= reply.startedAt &&
       (!reply.snap.user || sameMessage(reply.snap.user.text, p.text) &&
-        Math.abs(reply.snap.user.at - p.at) < REPLY_CORRELATION_MS)))
-      ?? findReplayRecord(reply, blocks)), [replies, blocks, pending, positions]);
+        Math.abs(reply.snap.user.at - p.at) < REPLY_CORRELATION_MS));
+    return {
+      record: findReplyRecord(reply, blocks, sending, window) ?? findReplayRecord(reply, blocks),
+      before: blocks[window.until]?.key,
+    };
+  }), [replies, blocks, pending]);
   useLayoutEffect(() => {
     if (!ready) return;
-    for (const [i, record] of matches.entries()) {
+    for (const [i, { record }] of positions.entries()) {
       if (record !== replies[i].recorded) store.confirm(replies[i], record);
     }
-  }, [store, matches, replies, ready]);
+  }, [store, positions, replies, ready]);
   const acknowledged = useRef('');
   useEffect(() => {
     if (!ready || phoneMode()) return;
     const latest = replies.at(-1);
-    if (!latest?.snap.done || !matches.at(-1) || !store.session) return;
+    if (!latest?.snap.done || !positions.at(-1)?.record || !store.session) return;
     const { generation, version } = latest.snap;
     if (!generation) return;
     const receipt = `${store.session}:${generation}:${version}`;
@@ -316,9 +323,9 @@ export const LiveTail = memo(function LiveTail({
     void api.acknowledgeReply(provider as BoardProvider, id, generation, version).catch(() => {
       if (acknowledged.current === receipt) acknowledged.current = '';
     });
-  }, [store, replies, matches, ready]);
+  }, [store, replies, positions, ready]);
   const canPlaceRestored = ready || historyUnavailable;
-  const visible = replies.filter((_, i) => !matches[i] && (!positions[i] || canPlaceRestored));
+  const visible = replies.filter((reply, i) => !positions[i].record && (reply.snap.recovered_at === undefined || canPlaceRestored));
   const interruptionRecords = useMemo(() => {
     const byTurn = new Map<string, string>();
     for (const block of blocks) if (block.kind === 'interrupted' && block.turn_id) byTurn.set(block.turn_id, block.key);
@@ -331,10 +338,10 @@ export const LiveTail = memo(function LiveTail({
       node: <PendingBubble key={`pending:${p.id}`} p={p} onRetry={onRetry} onDiscard={onDiscard} />,
     })),
     ...replies.flatMap((reply, i) => {
-      if (matches[i] || positions[i] && !canPlaceRestored) return [];
+      if (positions[i].record || reply.snap.recovered_at !== undefined && !canPlaceRestored) return [];
       const interruption = reply.snap.turn_id ? interruptionRecords.get(reply.snap.turn_id) : undefined;
       return [{
-        at: reply.startedAt, before: interruption ?? positions[i]?.before,
+        at: reply.startedAt, before: interruption ?? positions[i].before,
         node: <LiveReplyView key={`reply:${segmentKey(reply.snap)}`} reply={reply} interruptionRecorded={Boolean(interruption)} />,
       }];
     }),

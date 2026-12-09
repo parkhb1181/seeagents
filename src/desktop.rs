@@ -275,14 +275,14 @@ fn select_tray_quota(
     now: chrono::DateTime<chrono::Utc>,
     settings: &crate::Settings,
 ) -> Option<TrayQuota> {
-    use crate::models::is_duplicate_login;
+    use crate::models::listed_login;
     accounts
         .iter()
         .filter(|a| {
             a.enabled
                 && a.last_error.is_none()
                 && settings.provider_enabled(a.provider)
-                && !is_duplicate_login(a, accounts)
+                && listed_login(a, accounts)
         })
         .filter_map(|a| {
             let valid = |w: &&crate::models::QuotaWindow| {

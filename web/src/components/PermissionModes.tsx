@@ -50,13 +50,13 @@ function useCatalog(enabled = true) {
 
 /** A new conversation has no session id yet. Keep its picks in the draft, not
  * in the existing session's permission endpoint. Both creation UIs use this. */
-export function useDraftPermissions(provider: BoardProvider, enabled = true) {
+export function useDraftPermissions(provider: BoardProvider, enabled = true, initialPicks?: PermPicks) {
   const { catalog, failed, retry } = useCatalog(enabled);
-  const [remembered, setRemembered] = useState(() => readPermissionPreference(provider));
+  const [remembered, setRemembered] = useState(() => initialPicks ?? readPermissionPreference(provider));
   const axes = catalog?.[provider];
   const picks = axes ? newSessionPicks(axes, remembered) : {};
   return {
-    axes, picks, ready: axes !== undefined, failed, retry,
+    axes, picks, remembered, ready: axes !== undefined, failed, retry,
     reset: (nextProvider: BoardProvider) => setRemembered(readPermissionPreference(nextProvider)),
     pick: (axis: string, option: string) => {
       if (!axes?.some(a => a.id === axis && a.options.some(o => o.id === option))) return;

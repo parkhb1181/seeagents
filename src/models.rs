@@ -380,7 +380,7 @@ pub struct PersistedStore {
     pub settings: serde_json::Value,
 }
 
-fn same_login(a: &AccountRecord, b: &AccountRecord) -> bool {
+pub(crate) fn same_login(a: &AccountRecord, b: &AccountRecord) -> bool {
     if a.provider != b.provider {
         return false;
     }
@@ -424,4 +424,30 @@ fn superseded_by_agy(acc: &AccountRecord, agy: &AccountRecord) -> bool {
         && agy.id == AGY_ACCOUNT_ID
         && agy.enabled
         && agy.last_error.is_none()
+        && (!has_login_identity(acc) || same_login(acc, agy))
+}
+
+fn has_login_identity(account: &AccountRecord) -> bool {
+    account.email.as_deref().is_some_and(|s| s.contains('@'))
+        || account
+            .credentials
+            .as_ref()
+            .and_then(|c| c.external_account_id.as_deref())
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// An anonymous agy usage report is a fallback when this device has no identified
+/// Gemini login. Keep it in the store for native execution and later discovery.
+pub(crate) fn listed_login(acc: &AccountRecord, all: &[AccountRecord]) -> bool {
+    let anonymous_agy = acc.provider == ProviderKind::Antigravity
+        && acc.id == crate::providers::antigravity::AGY_ACCOUNT_ID
+        && !has_login_identity(acc);
+    !is_duplicate_login(acc, all)
+        && !(anonymous_agy
+            && all.iter().any(|other| {
+                other.provider == ProviderKind::Antigravity
+                    && other.enabled
+                    && other.source != AccountSource::Manual
+                    && has_login_identity(other)
+            }))
 }

@@ -288,7 +288,7 @@ fn alternative<'a>(
             a.enabled
                 && a.last_error.is_none()
                 && a.id != except.id
-                && !crate::models::is_duplicate_login(a, accounts)
+                && crate::models::listed_login(a, accounts)
         })
         .filter_map(|a| {
             let left = a
@@ -349,7 +349,7 @@ pub fn clock_alerts(
     let mut out = Vec::new();
     for acc in accounts
         .iter()
-        .filter(|a| a.enabled && !crate::models::is_duplicate_login(a, accounts))
+        .filter(|a| a.enabled && crate::models::listed_login(a, accounts))
     {
         for w in acc.windows.iter().filter(|w| is_weekly(w) || is_session(w)) {
             let (Some(reset), Some(left)) = (w.resets_at, w.remaining_percent) else {
@@ -473,9 +473,10 @@ pub fn low_alerts(
     if levels.is_empty() {
         return out;
     }
-    for acc in accounts.iter().filter(|a| {
-        a.enabled && a.last_error.is_none() && !crate::models::is_duplicate_login(a, accounts)
-    }) {
+    for acc in accounts
+        .iter()
+        .filter(|a| a.enabled && a.last_error.is_none() && crate::models::listed_login(a, accounts))
+    {
         let paces = crate::pace::paces(acc, now);
         for w in &acc.windows {
             let (Some(reset), Some(left)) = (w.resets_at, w.remaining_percent) else {

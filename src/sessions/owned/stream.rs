@@ -1205,6 +1205,7 @@ async fn spawn(
         }
         cmd.env(var, dir);
     }
+    crate::provider_login::configure(&mut cmd, provider).await?;
     match cli {
         Cli::Claude => {
             // Claude says itself when a turn runs and when it is idle again.

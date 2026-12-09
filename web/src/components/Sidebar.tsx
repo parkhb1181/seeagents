@@ -1,6 +1,6 @@
 import { IconButton, InlineError, EmptyState, Button } from './common';
 import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
-import { Archive, ChevronRight, CornerDownLeft, EyeOff, Bot, BotOff, MoreHorizontal, PanelLeft, Pin, Search } from 'lucide-react';
+import { Archive, ChevronRight, CornerDownLeft, EyeOff, FolderPlus, Folder, Pencil, Bot, BotOff, MoreHorizontal, PanelLeft, Pin, Search } from 'lucide-react';
 import { useT } from '../i18n';
 import { expressionFor, folderOf, groupByProject, isBackgroundAgentSession, isUnseen, projectKey, sessionKey } from '../lib/status';
 import { useBoard, useSessionMeta, useSettings } from '../state/app';
@@ -20,7 +20,10 @@ import { FolderHeading, type ChangeFolder } from './FolderHeading';
 import { SidebarFoot } from './SidebarFoot';
 import type { SplitSide } from '../lib/layout';
 import { SessionRow, type RowActions } from './SessionRow';
+import { groupPins } from '../lib/pinGroups';
 import { usePinnedDrag } from './usePinnedDrag';
+
+import { PinGroupDialog, type PinGroupAction } from './PinGroupDialog';
 
 const SUBS_OPEN_KEY = 'seeagents.sidebar.subsOpen';
 
@@ -35,6 +38,7 @@ function readSubsOpen(): Set<string> {
 
 const ROW_PAGE = 40;
 const NO_FOLDERS: NonNullable<Settings['sidebarFolders']> = {};
+const EMPTY_SESSIONS: BoardSession[] = [];
 const NO_META: SessionMeta = {};
 
 export const Sidebar = memo(function Sidebar({
@@ -92,6 +96,7 @@ export const Sidebar = memo(function Sidebar({
   onTrashed?: (ref: PaneRef) => void;
 }) {
   const { t } = useT();
+  const [pinDialog, setPinDialog] = useState<PinGroupAction | null>(null);
   const [query, setQuery] = useState('');
   const [worktreeCwd, setWorktreeCwd] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ key: string; anchor: MenuAnchor } | null>(null);
@@ -177,8 +182,15 @@ export const Sidebar = memo(function Sidebar({
   const historyHide = useMemo(() => new Set([...boardKeys, ...archivedHistoryKeys]), [boardKeys, archivedHistoryKeys]);
   const finished = useMemo(() => finishedToArchive(sessions, meta).filter(s =>
     !folders[projectKey(s.cwd, folderOf(s))] && !(hideAgentRuns && isBackgroundAgentSession(s))), [sessions, meta, folders, hideAgentRuns]);
-  const visibleKeys = useMemo(() => groups.flatMap(g => closed.has(g.key) && !searching ? [] :
-    [...g.sessions, ...g.runs.slice(0, limits[g.key] ?? (searching ? ROW_PAGE : 0))].map(sessionKey)), [groups, closed, searching, limits]);
+  const otherSessionsOpen = !settings.sidebarOthersCollapsed;
+  const pinned = groups[0]?.key === 'pinned' ? groups[0].sessions : EMPTY_SESSIONS;
+  const { namedGroups, byPinGroup, siblings } = useMemo(() => groupPins(pinned, meta, settings.pinGroups), [pinned, meta, settings.pinGroups]);
+  const visibleKeys = useMemo(() => groups.flatMap(g => {
+    if (g.key === 'pinned') return [...(byPinGroup.get('') ?? []), ...namedGroups.flatMap(({ id, collapsed }) =>
+      searching || !collapsed ? byPinGroup.get(id) ?? [] : [])].map(sessionKey);
+    if (!otherSessionsOpen || (closed.has(g.key) && !searching)) return [];
+    return [...g.sessions, ...g.runs.slice(0, limits[g.key] ?? (searching ? ROW_PAGE : 0))].map(sessionKey);
+  }), [groups, byPinGroup, namedGroups, closed, searching, limits, otherSessionsOpen]);
   const selectedKeys = useMemo(() => selected.size ? visibleKeys.filter(key => selected.has(key)) : [], [visibleKeys, selected]);
   const selectionData = useRef({ visibleKeys, selected, selectedKeys, sessions, meta });
   selectionData.current = { visibleKeys, selected, selectedKeys, sessions, meta };
@@ -257,7 +269,6 @@ export const Sidebar = memo(function Sidebar({
     </IconButton>
   );
 
-  const pinned = groups[0]?.key === 'pinned' ? groups[0].sessions : [];
   const { dragKey, drop, start, movePin } = usePinnedDrag(pinned, sessions, meta, update);
 
   // Pointer resting on a row: its events are read ahead, so opening it paints at once.
@@ -271,6 +282,7 @@ export const Sidebar = memo(function Sidebar({
       },
       openNew: onOpenNew,
       openAgent: onAgent,
+      organizePin: key => setPinDialog({ kind: 'move', key }),
       movePin,
       openWindow: onOpenWindow,
       dragStart: (session, e) => {
@@ -327,8 +339,8 @@ export const Sidebar = memo(function Sidebar({
         splitBelow={!stack && onPhone && Boolean(focusedKey) && key !== focusedKey}
         pinZone={pinZone}
         directionalSplit={!stack && menuOpen && !onPhone && Boolean(focusedKey) && key !== focusedKey}
-        canMoveUp={pinZone && menuOpen && pinned[0] !== s}
-        canMoveDown={pinZone && menuOpen && pinned.at(-1) !== s}
+        canMoveUp={pinZone && menuOpen && siblings.get(key)?.[0] !== s}
+        canMoveDown={pinZone && menuOpen && siblings.get(key)?.at(-1) !== s}
         dropBefore={pinZone && drop?.kind === 'pin' && drop.before === key && dragKey !== key}
         dragging={dragKey === key}
         hideSubagents={hideAgentRuns}
@@ -364,7 +376,7 @@ export const Sidebar = memo(function Sidebar({
     );
   }
 
-  const showPinZone = pinned.length > 0 || (dragKey !== null && !meta[dragKey]?.pinned);
+  const showPinZone = namedGroups.length > 0 || pinned.length > 0 || (dragKey !== null && !meta[dragKey]?.pinned);
   return (
     <nav className="sidebar" aria-label={t('sidebar.label')} hidden={!active} inert={!active}>
       <div className="sidebar-head">
@@ -414,15 +426,35 @@ export const Sidebar = memo(function Sidebar({
               {showPinZone && <Pin size={12} aria-hidden="true" />}
               <span className="group-title">{t(showPinZone ? 'sidebar.pinned' : 'sidebar.label')}</span>
             </span>
+            <IconButton label={t('pinGroups.create')} onClick={() => setPinDialog({ kind: 'create' })}><FolderPlus size={15} /></IconButton>
             <IconButton className="agent-run-filter" label={t('sidebar.hideAgentRuns')}
               title={t(hideAgentRuns ? 'sidebar.showAgentRuns' : 'sidebar.hideAgentRuns')}
               aria-pressed={hideAgentRuns} onClick={() => patch({ sidebarHideAgentRuns: !hideAgentRuns })}>
               {hideAgentRuns ? <BotOff size={16} aria-hidden="true" /> : <Bot size={16} aria-hidden="true" />}
             </IconButton>
           </h2>
-          {pinned.length > 0 ? <ul>{pinned.map(s => renderRow(s, true))}</ul>
-            : showPinZone && <p className="pin-drop-hint">{t('sidebar.pinDrop')}</p>}
+          {byPinGroup.has('') && <ul>{byPinGroup.get('')!.map(s => renderRow(s, true))}</ul>}
+          {namedGroups.map(({ id, name, collapsed }) => {
+            const rows = byPinGroup.get(id) ?? [];
+            if (searching && !rows.length) return null;
+            const expanded = searching || !collapsed;
+            return <div key={id} data-pin-group={id} className={'pin-collection' + (drop?.kind === 'pin' && drop.group === id ? ' pin-over' : '')}>
+              <div className="pin-collection-head">
+                <button type="button" className="pin-collection-toggle" aria-expanded={expanded} onClick={() => patch({ pinGroups: { [id]: { collapsed: !collapsed } } })}>
+                  <ChevronRight size={12} /><Folder size={13} /><span>{name}</span><small>{rows.length}</small>
+                </button>
+                <IconButton label={t('pinGroups.editNamed', { name })} onClick={() => setPinDialog({ kind: 'edit', id })}><Pencil size={12} /></IconButton>
+              </div>
+              {expanded && rows.length > 0 && <ul>{rows.map(s => renderRow(s, true))}</ul>}
+            </div>;
+          })}
+          {!pinned.length && !namedGroups.length && showPinZone && <p className="pin-drop-hint">{t('sidebar.pinDrop')}</p>}
         </section>
+        <button className="other-sessions-toggle" type="button" aria-expanded={otherSessionsOpen} data-drop="unpin"
+          onClick={() => patch({ sidebarOthersCollapsed: otherSessionsOpen })}>
+          <ChevronRight size={14} aria-hidden="true" />{t('sidebar.otherSessions')}
+        </button>
+        {otherSessionsOpen && <>
         {loading && sessions.length === 0 && <Skeleton lines={6} />}
         {!loading && sessions.length === 0 && !groups.length && <EmptyState className="muted small sidebar-empty">{t('sidebar.empty')}</EmptyState>}
         {!loading && hideAgentRuns && !groups.length && !trimmed && sessions.some(isBackgroundAgentSession) &&
@@ -515,8 +547,10 @@ export const Sidebar = memo(function Sidebar({
               </ul></>
           )}
         </section>
+        </>}
       </div>
       {foot}
+      {pinDialog && <PinGroupDialog action={pinDialog} onClose={() => setPinDialog(null)} />}
       {folderError && <Dialog title={t('sidebar.openFolder')} onClose={() => setFolderError(null)}><InlineError>{folderError}</InlineError></Dialog>}
       {worktreeCwd && <WorktreesDialog cwd={worktreeCwd} sessions={sessions} onOpen={onOpen} onClose={() => setWorktreeCwd(null)} />}
       {trashing && (

@@ -291,6 +291,31 @@ pub async fn stop(provider: ProviderKind, id: &str) -> StopResult {
     }
 }
 
+/// Detach under the session-map lock, so a turn or approval that arrived after
+/// the account picker checked the board can never be interrupted by a switch.
+pub(crate) async fn release_for_switch(provider: ProviderKind, id: &str) -> Result<(), String> {
+    let k = key(provider, id);
+    let mut pid = None;
+    if provider == ProviderKind::Antigravity {
+        pid = acp::release(&k).await;
+    }
+    if pid.is_none() {
+        pid = stream::release(&mut *stream::OWNED.lock().await, &k);
+    }
+    if let Some(pid) = pid {
+        terminate(pid).await;
+        if !wait_gone(vec![pid], Duration::from_secs(3))
+            .await
+            .is_empty()
+        {
+            return Err("quota_account_busy".into());
+        }
+    } else if registry::get(&k).is_some_and(|r| r.state.live()) {
+        return Err("quota_account_busy".into());
+    }
+    Ok(())
+}
+
 pub async fn release_for_cli(provider: ProviderKind, id: &str) -> Result<(), String> {
     if provider == ProviderKind::Codex {
         return codex::release_for_cli(id).await;

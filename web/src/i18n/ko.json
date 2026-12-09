@@ -1,4 +1,25 @@
 {
+  "pinGroups": {
+    "move": "묶음으로 이동",
+    "none": "묶음 없음",
+    "create": "고정 묶음 만들기",
+    "edit": "고정 묶음 편집",
+    "editNamed": "{name} 묶음 편집",
+    "name": "묶음 이름",
+    "remove": "묶음 해제"
+  },
+  "gpt": {
+    "nativeOpen": "SeeAgents에서 연 Codex 터미널을 닫은 뒤 계정을 전환하세요.",
+    "verified": "Codex가 확인한 실행 계정 · {email}",
+    "use": "이 토큰 사용",
+    "active": "사용 중",
+    "switching": "전환 중…",
+    "reconnect": "이 계정의 로그인이 만료됐습니다. 계정을 다시 연결하세요.",
+    "unavailable": "실행에 사용할 수 있는 로그인 정보가 없습니다. 계정 연결 상태를 확인하세요.",
+    "restore": "{provider} 기본 로그인 사용",
+    "scope": "이 컴퓨터에서 SeeAgents가 관리하는 같은 제공자의 다음 요청부터 적용됩니다.",
+    "busy": "이 제공자의 진행 중인 작업이 끝나면 계정을 바꿀 수 있습니다."
+  },
   "handover": {
     "switch": "{name}(으)로 이어서 작업",
     "continues": "{name}에서 이어지는 대화",
@@ -62,6 +83,7 @@
   },
   "top": {},
   "sidebar": {
+    "otherSessions": "나머지 세션",
     "agentRunsHidden": "에이전트 세션을 숨긴 상태입니다.",
     "hideAgentRuns": "에이전트 세션 숨기기",
     "showAgentRuns": "에이전트 세션 표시",
@@ -256,6 +278,7 @@
     "voiceStop": "음성 입력 중지",
     "voiceFailed": "음성 입력을 시작할 수 없습니다. 마이크 권한을 확인하거나 메시지를 입력하세요.",
     "label": "{title} 입력",
+    "phJoin": "추가 지시 입력",
     "phQueue": "Enter: 대기열 추가",
     "phIdle": "메시지 입력 · / 명령",
     "phLocked": "이 세션은 입력 불가",
@@ -284,6 +307,10 @@
     "model": "모델",
     "effort": "추론 강도",
     "modelDefault": "기본값",
+    "cliModel": "CLI 기본 · {model}",
+    "sessionModel": "세션 모델 · {model}",
+    "runtimeModel": "실행 시 자동 선택",
+    "defaultEffort": "기본 · {effort}",
     "effortLevels": {
       "low": "낮음",
       "medium": "중간",
@@ -819,7 +846,8 @@
     },
     "newSession": "새 세션",
     "firstMessage": "첫 메시지",
-    "firstMessagePlaceholder": "에이전트에게 무엇을 시킬까요? (⌘/Ctrl + Enter로 시작)",
+    "saveAndStart": "저장하고 시작",
+    "firstMessagePlaceholder": "첫 메시지를 입력하세요",
     "start": "시작",
     "started": "시작했습니다. 에이전트가 첫 답을 쓰면 목록에 나타납니다.",
     "worktree": "새 Git 작업 트리에서 시작",
@@ -1021,7 +1049,7 @@
     "composer": "메시지 입력창",
     "list": "세션 목록",
     "help": "이 목록 보기",
-    "send": "보내기 (작업 중이면 대기열에 추가)",
+    "send": "메시지 보내기",
     "newline": "줄 바꾸기",
     "recall": "이전 메시지 불러오기 (빈 입력창)",
     "stop": "실행 중지 (빈 입력창)",

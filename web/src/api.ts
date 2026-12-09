@@ -222,7 +222,17 @@ const post = <T>(path: string, body?: unknown) => request<T>(path, { method: 'PO
 let eventsRouteMissing = false;
 let phoneBoardMissing = false;
 
+export interface AccountSelection {
+  verified_email?: string | null;
+  active: string | null;
+  eligible: string[];
+  customized: boolean;
+}
+
 export const api = {
+  accountSelections: () => request<Record<ProviderKind, AccountSelection>>('/api/accounts/selections'),
+  useAccount: (id: string) => post<AccountSelection>('/api/accounts/' + enc(id) + '/use'),
+  resetAccount: (provider: ProviderKind) => post('/api/accounts/' + provider + '/use-default'),
   getResponsiveness: () => request<unknown[]>('/api/diagnostics/responsiveness', { signal: AbortSignal.timeout(2000) }),
   // ── workspace ──
   openSessionFolder: (provider: string, id: string) =>

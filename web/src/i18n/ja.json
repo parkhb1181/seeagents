@@ -1,4 +1,25 @@
 {
+  "pinGroups": {
+    "move": "グループに移動",
+    "none": "グループなし",
+    "create": "固定グループを作成",
+    "edit": "固定グループを編集",
+    "editNamed": "{name} を編集",
+    "name": "グループ名",
+    "remove": "グループを解除"
+  },
+  "gpt": {
+    "nativeOpen": "SeeAgents で開いた Codex ターミナルを閉じてからアカウントを切り替えてください。",
+    "verified": "Codex が確認した実行アカウント · {email}",
+    "use": "このトークンを使用",
+    "active": "使用中",
+    "switching": "切り替え中…",
+    "reconnect": "ログインの有効期限が切れました。再接続してください。",
+    "unavailable": "利用できるログイン情報がありません。接続を確認してください。",
+    "restore": "{provider} の既定のログインを使用",
+    "scope": "このコンピューターの SeeAgents で同じプロバイダーへの次のリクエストから適用されます。",
+    "busy": "このプロバイダーの作業が終わると切り替えられます。"
+  },
   "handover": {
     "switch": "{name} で続ける",
     "continues": "{name} で継続",
@@ -62,6 +83,7 @@
   },
   "top": {},
   "sidebar": {
+    "otherSessions": "その他のセッション",
     "agentRunsHidden": "エージェントのセッションは非表示です。",
     "hideAgentRuns": "エージェントのセッションを隠す",
     "showAgentRuns": "エージェントのセッションを表示",
@@ -256,6 +278,7 @@
     "voiceStop": "音声入力を停止",
     "voiceFailed": "音声認識が利用できないか、許可されていません。",
     "label": "{title} への入力",
+    "phJoin": "追加の指示を入力",
     "phQueue": "Enter: キューに追加",
     "phIdle": "メッセージ入力 · / でコマンド",
     "phLocked": "このセッションは入力不可",
@@ -284,6 +307,10 @@
     "model": "モデル",
     "effort": "推論の強度",
     "modelDefault": "既定",
+    "cliModel": "CLI の既定 · {model}",
+    "sessionModel": "セッションのモデル · {model}",
+    "runtimeModel": "実行時に自動選択",
+    "defaultEffort": "既定 · {effort}",
     "effortLevels": {
       "low": "低",
       "medium": "中",
@@ -819,7 +846,8 @@
     },
     "newSession": "新しいセッション",
     "firstMessage": "最初のメッセージ",
-    "firstMessagePlaceholder": "エージェントに何をさせますか？（⌘/Ctrl + Enter で開始）",
+    "saveAndStart": "保存して開始",
+    "firstMessagePlaceholder": "最初のメッセージを入力",
     "start": "開始",
     "started": "開始しました。エージェントが最初の返答を書くと一覧に表示されます。",
     "worktree": "新しい Git ワークツリーで開始",
@@ -1021,7 +1049,7 @@
     "composer": "メッセージ入力欄",
     "list": "セッション一覧",
     "help": "この一覧を表示",
-    "send": "送信 (作業中はキューに追加)",
+    "send": "メッセージを送信",
     "newline": "改行",
     "recall": "前のメッセージを呼び出す (空の入力欄)",
     "stop": "実行を止める (空の入力欄)",

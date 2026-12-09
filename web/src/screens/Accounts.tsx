@@ -1,7 +1,7 @@
 import { refreshErrorStatus } from '../lib/poll';
-import { useState, type MouseEvent, type ReactNode } from 'react';
-import { BarChart3, ChevronDown, ChevronLeft, ChevronRight, Pencil, Plus, Power, Radio, RefreshCw, RotateCcw, Zap } from 'lucide-react';
-import { api } from '../api';
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { BarChart3, Check, ChevronDown, ChevronLeft, ChevronRight, Pencil, Plus, Power, Radio, RefreshCw, RotateCcw, Zap } from 'lucide-react';
+import { api, type AccountSelection } from '../api';
 import { phoneMode } from '../lib/phone';
 import { AddAccountDialog, EditAccountDialog } from '../components/AccountDialogs';
 import { QuotaDetails } from '../components/QuotaDetails';
@@ -10,7 +10,7 @@ import { ProviderMark, Skeleton, StateCard } from '../components/ui';
 import { useT, type TFn, type TKey } from '../i18n';
 import { accountName, fmtDate, fmtPercent, fmtRelative, maskEmail, maskEmails, rankedAccounts } from '../lib/format';
 import { useDashboard, useSettings } from '../state/app';
-import type { BurnRecommendation, PublicAccount, TimelineEvent } from '../types';
+import type { BurnRecommendation, ProviderKind, PublicAccount, TimelineEvent } from '../types';
 
 // Weekly resets are already on every account row; the schedule only lists what is not.
 const TIMELINE_KEYS: Record<string, TKey> = {
@@ -21,7 +21,10 @@ const TIMELINE_KEYS: Record<string, TKey> = {
 
 /** One account as a card: who it is and its actions, then the plan-wide limit as a ring and
  *  every limit as a bar (QuotaDetails), then the extras (banked resets, ranking). */
-function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: BurnRecommendation; onEdit: () => void }) {
+function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
+  account: PublicAccount; rec?: BurnRecommendation; onEdit: () => void;
+  selection?: AccountSelection; switching: string | null; choose: (id: string) => void;
+}) {
   const { t, lang } = useT();
   const { settings } = useSettings();
   const dashboard = useDashboard();
@@ -42,6 +45,8 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
   const rank = account.enabled ? rec?.rank : undefined;
   const rankText = rank ? t('acct.rank', { n: rank }) : '';
   const syncError = error ?? account.last_error;
+  const activeToken = selection?.active === account.id;
+  const eligible = account.enabled && (!selection || selection.eligible.includes(account.id));
   const detailsLabel = t(!phoneMode() && account.provider === 'claude' ? 'acct.profileDetails' : 'acct.details');
   const detailsId = `acct-more-${account.id}`;
   const synced = t('acct.synced', { when: fmtRelative(account.last_synced_at, lang) });
@@ -126,6 +131,7 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
       {open && (
         <div className="acct-more" id={detailsId}>
           <p>{[account.plan, email, synced].filter(Boolean).join(' · ')}</p>
+          {activeToken && selection?.verified_email && <p>{t('gpt.verified', { email: maskEmail(selection.verified_email, settings.privacy.mask) })}</p>}
           {rec?.headline && (
             <p>
               {top && <Zap size={12} aria-hidden="true" className="acct-more-zap" />}
@@ -134,6 +140,14 @@ function AccountRow({ account, rec, onEdit }: { account: PublicAccount; rec?: Bu
           )}
           {!phoneMode() && <ProfileSection account={account} />}
         </div>
+      )}
+      {!phoneMode() && account.source !== 'manual' && (
+        <button type="button" className="acct-token-action" aria-pressed={activeToken}
+          title={t(eligible ? 'gpt.scope' : 'gpt.unavailable')}
+          disabled={!!switching || activeToken || !eligible} onClick={() => choose(account.id)}>
+          {activeToken && <Check size={13} aria-hidden="true" />}
+          {t(switching === account.id ? 'gpt.switching' : activeToken ? 'gpt.active' : 'gpt.use')}
+        </button>
       )}
     </li>
   );
@@ -178,6 +192,42 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
   const [newsBusy, setNewsBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const data = dashboard.data;
+  const [selection, setSelection] = useState<Record<ProviderKind, AccountSelection>>();
+  const [switching, setSwitching] = useState<string | null>(null);
+  const [switchError, setSwitchError] = useState('');
+  const version = useRef(0);
+  const onPhone = phoneMode();
+  const accountKeys = JSON.stringify(data?.accounts.map(a => [a.id, a.enabled, a.last_synced_at]));
+  useEffect(() => {
+    if (onPhone || !accountKeys) return;
+    let live = true;
+    const load = () => {
+      const n = ++version.current;
+      api.accountSelections().then(s => { if (live && n === version.current) setSelection(s); })
+        .catch(() => { /* A card can still request a switch and show the server response. */ });
+    };
+    load();
+    window.addEventListener('focus', load);
+    return () => { live = false; window.removeEventListener('focus', load); };
+  }, [onPhone, accountKeys]);
+  const choose = async (provider: ProviderKind, id: string | null) => {
+    if (switching) return;
+    setSwitching(id ?? 'default');
+    setSwitchError('');
+    try {
+      if (id) await api.useAccount(id);
+      else await api.resetAccount(provider);
+      const next = await api.accountSelections();
+      ++version.current;
+      setSelection(next);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setSwitchError((msg.includes('Wait for active Codex work') || msg.includes('quota_account_busy')) ? t('gpt.busy')
+        : msg.includes('quota_account_native_open') ? t('gpt.nativeOpen')
+        : msg.includes('quota_account_reconnect') ? t('gpt.reconnect')
+        : msg.includes('quota_account_unavailable') ? t('gpt.unavailable') : msg);
+    } finally { setSwitching(null); }
+  };
 
   const syncAll = () => {
     setSyncing(true);
@@ -241,6 +291,11 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
           </button></>}
         </header>
 
+        {switchError && <p className="inline-error" role="alert">{switchError}</p>}
+        {!onPhone && selection && (Object.keys(selection) as ProviderKind[]).filter(p => selection[p].customized).map(p =>
+          <button key={p} type="button" className="acct-token" disabled={!!switching} onClick={() => void choose(p, null)}>
+            {t('gpt.restore', { provider: p === 'antigravity' ? 'Gemini' : p === 'claude' ? 'Claude' : 'Codex' })}
+          </button>)}
         {error && (
           <p className="inline-error" role="alert">
             {t('common.failed', { msg: error })}
@@ -266,7 +321,8 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
           </svg>
           <ul className="acct-list" aria-label={t('acct.title')}>
             {accounts.map((a) => (
-              <AccountRow key={a.id} account={a} rec={recs.get(a.id)} onEdit={() => setEditing(a.id)} />
+              <AccountRow key={a.id} account={a} rec={recs.get(a.id)} onEdit={() => setEditing(a.id)}
+                selection={selection?.[a.provider]} switching={switching} choose={id => void choose(a.provider, id)} />
             ))}
           </ul>
           </>

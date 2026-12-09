@@ -26,6 +26,7 @@ const DOWN = params.get('down') === '1';
 
 let settings: Settings = DEFAULT_SETTINGS;
 let accounts: PublicAccount[] = EMPTY ? [] : buildAccounts();
+const selectedAccounts: Partial<Record<ProviderKind, string>> = {};
 const profileStates = new Map<string, AccountProfile['state']>();
 const firstClaude = accounts.find((a) => a.provider === 'claude');
 if (firstClaude) profileStates.set(firstClaude.id, 'ready');
@@ -140,6 +141,22 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
   const dashboard = () => buildDashboard(accounts, lang);
   const data = (body ?? {}) as Record<string, unknown>;
 
+  const selectionFor = (p: ProviderKind) => ({
+    active: selectedAccounts[p] ?? null,
+    eligible: accounts.filter(a => a.enabled && a.provider === p && a.source !== 'manual').map(a => a.id),
+    customized: !!selectedAccounts[p],
+  });
+  if (path === '/api/accounts/selections') return { codex: selectionFor('codex'), claude: selectionFor('claude'), antigravity: selectionFor('antigravity') };
+  if (method === 'POST' && seg[0] === 'accounts' && seg[2] === 'use') {
+    const a = accounts.find(a => a.id === seg[1]);
+    if (!a || !selectionFor(a.provider).eligible.includes(a.id)) throw new ApiError(409, 'quota_account_unavailable');
+    selectedAccounts[a.provider] = a.id;
+    return selectionFor(a.provider);
+  }
+  if (method === 'POST' && seg[0] === 'accounts' && seg[2] === 'use-default') {
+    delete selectedAccounts[seg[1] as ProviderKind];
+    return {};
+  }
   if (seg[0] === 'attachments') {
     if (method === 'POST' && seg[1] === 'file') {
       return { path: '/demo/attachments/' + crypto.randomUUID() + '--' + q.get('name') };

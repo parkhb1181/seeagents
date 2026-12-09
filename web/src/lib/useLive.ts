@@ -70,7 +70,10 @@ export function createLiveStore(session = '') {
       if (changed) replies = replies.filter(r => !r.recorded);
       if (next.text) {
         if (last && segmentKey(last.snap) === segmentKey(next)) {
-          replies = [...replies.slice(0, -1), { ...last, snap: next,
+          replies = [...replies.slice(0, -1), { ...last,
+            // A steer changes the session's latest user while this same reply is
+            // still streaming. Its original prompt owns its transcript position.
+            snap: { ...next, user: last.snap.user },
             recorded: last.snap.text === next.text ? last.recorded : undefined }];
         } else {
           replies = [...replies, { snap: next, startedAt: next.recovered_at ?? Date.now(), boundary, previous }];

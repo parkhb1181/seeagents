@@ -398,7 +398,9 @@ impl Store {
                 preserve_discovered_fields(&mut account, existing);
                 if unsynced {
                     account.last_synced_at = existing.last_synced_at;
-                    account.last_error.clone_from(&existing.last_error);
+                    if account.last_error.is_none() {
+                        account.last_error.clone_from(&existing.last_error);
+                    }
                 }
             }
             // Discovery syncs a fresh record, so its parser has no cached quota to retain:

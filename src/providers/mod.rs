@@ -116,11 +116,11 @@ pub async fn sync_account(client: &Client, account: &mut AccountRecord) {
 pub async fn discover_local_accounts(
     client: &Client,
     include_keychain: bool,
-    known: &[String],
+    known: &[AccountRecord],
 ) -> Vec<AccountRecord> {
     let settings = crate::settings::current();
     let mut found = Vec::new();
-    let sync_new = |acc: &AccountRecord| !known.contains(&acc.id);
+    let sync_new = |acc: &AccountRecord| !known.iter().any(|saved| saved.id == acc.id);
 
     if settings.provider_enabled(ProviderKind::Codex)
         && let Some(mut acc) = codex::discover_local()
@@ -151,7 +151,7 @@ pub async fn discover_local_accounts(
     }
 
     if settings.provider_enabled(ProviderKind::Claude) {
-        for mut acc in claude::discover_local_all(include_keychain).await {
+        for mut acc in claude::discover_local_all(include_keychain, known).await {
             if sync_new(&acc) {
                 sync_account(client, &mut acc).await;
             }

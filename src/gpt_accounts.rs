@@ -201,29 +201,35 @@ fn windows_fallback(source: &Path, dest: &Path, directory: bool) -> Result<(), S
         return Ok(());
     }
     if directory {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = std::process::Command::new("cmd")
-            .arg("/C")
-            .arg("mklink")
-            .arg("/J")
-            .arg(dest)
-            .arg(source)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| fail(e.to_string()))?;
-        if out.status.success() || already_linked(source, dest) {
-            return Ok(());
-        }
-        return Err(fail(String::from_utf8_lossy(&out.stderr).trim().to_owned()));
+        return match junction::create(source, dest) {
+            Ok(()) => Ok(()),
+            Err(_) if already_linked(source, dest) => Ok(()),
+            Err(e) => Err(fail(e.to_string())),
+        };
     }
-    // A file shared earlier is refreshed; one that is held open stays as it is.
-    if dest.is_file() && fs::remove_file(dest).is_err() {
+    if same_file::is_same_file(source, dest).unwrap_or(false) {
         return Ok(());
     }
-    fs::hard_link(source, dest)
-        .or_else(|_| fs::copy(source, dest).map(|_| ()))
-        .map_err(|e| fail(e.to_string()))
+    // Never copy onto an existing hard link: another launch may already have
+    // installed it, and overwriting it would also truncate the source.
+    let staged = dest.with_file_name(format!(".seeagents-link-{}", Uuid::new_v4()));
+    let install = fs::hard_link(source, &staged)
+        .or_else(|e| {
+            if dest
+                .file_name()
+                .is_some_and(|name| name == ".git-credentials")
+            {
+                return Err(e);
+            }
+            fs::copy(source, &staged).map(|_| ())
+        })
+        .and_then(|()| fs::rename(&staged, dest));
+    let _ = fs::remove_file(staged);
+    match install {
+        Ok(()) => Ok(()),
+        Err(_) if same_file::is_same_file(source, dest).unwrap_or(false) => Ok(()),
+        Err(e) => Err(fail(e.to_string())),
+    }
 }
 fn share_history(home: &Path, dir: &Path) -> Result<(), String> {
     for name in ["sessions", "archived_sessions"] {
@@ -377,6 +383,32 @@ fn configure_saved(
 mod link_tests {
     use super::link;
     use std::fs;
+
+    #[cfg(windows)]
+    #[test]
+    fn shares_without_symlink_rights_and_survives_a_replaced_source_file() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let source = root.join("original folder");
+        let dest = root.join("linked folder");
+        fs::create_dir_all(&source).unwrap();
+        super::windows_fallback(&source, &dest, true).unwrap();
+        super::windows_fallback(&source, &dest, true).unwrap();
+        let cfg = source.join("config.toml");
+        let linked = root.join("linked.toml");
+        fs::write(&cfg, "first").unwrap();
+        super::windows_fallback(&cfg, &linked, false).unwrap();
+        super::windows_fallback(&cfg, &linked, false).unwrap();
+        fs::remove_file(&cfg).unwrap();
+        fs::write(&cfg, "second").unwrap();
+        super::windows_fallback(&cfg, &linked, false).unwrap();
+        assert_eq!(fs::read_to_string(&linked).unwrap(), "second");
+        assert_eq!(
+            fs::read_to_string(dest.join("config.toml")).unwrap(),
+            "second"
+        );
+        junction::delete(&dest).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn shares_folders_and_files_and_is_idempotent() {

@@ -246,7 +246,11 @@ mod tests {
         std::io::BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
             .unwrap();
-        let child_port: u16 = line.trim().parse().unwrap();
+        // Windows' `python3` can be the Microsoft Store alias, which prints nothing.
+        let Ok(child_port) = line.trim().parse::<u16>() else {
+            let _ = child.kill();
+            return; // no working python3 on this machine
+        };
         let found = probe();
         let _ = child.kill();
         assert!(

@@ -752,7 +752,7 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
                     _ => {}
                 }
             }
-            let discovered = discover_enabled(&st, true).await;
+            let discovered = discover_enabled(&st, true, true).await;
             let (added, updated) = merge_discovered(&st, discovered).await;
             tracing::info!(added, updated, "startup login discovery");
             refresh_all_accounts(&st).await;
@@ -767,7 +767,7 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
         tasks.push(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(600)).await;
-                let discovered = discover_enabled(&st, false).await;
+                let discovered = discover_enabled(&st, false, true).await;
                 let known = st.store.snapshot().await;
                 let new: Vec<AccountRecord> = discovered
                     .into_iter()
@@ -1811,40 +1811,21 @@ async fn merge_discovered(state: &AppState, discovered: Vec<AccountRecord>) -> (
 
 /// Local logins, as `POST /api/discover` finds them (provider switches applied;
 /// the OS credential store only when `credentialVault` is on and `keychain` asked).
-async fn discover_enabled(state: &AppState, keychain: bool) -> Vec<AccountRecord> {
+/// `skip_known`: leave the quota of already stored accounts to the periodic refresh
+/// (background discovery); a search the user asked for reads every login.
+async fn discover_enabled(
+    state: &AppState,
+    keychain: bool,
+    skip_known: bool,
+) -> Vec<AccountRecord> {
     let current = settings::current();
     let include_keychain = keychain && current.credential_vault;
-    let enabled = &current.providers;
-    if enabled.codex && enabled.claude && enabled.antigravity {
-        return providers::discover_local_accounts(&state.http, include_keychain).await;
-    }
-
-    let mut accounts = Vec::new();
-    if enabled.codex
-        && let Some(mut acc) = providers::codex::discover_local()
-    {
-        providers::sync_account(&state.http, &mut acc).await;
-        accounts.push(acc);
-    }
-    if enabled.antigravity {
-        if let Some(acc) = providers::antigravity::discover_agy().await {
-            accounts.push(acc);
-        } else if let Some(acc) = providers::antigravity::discover_local_rpc(&state.http).await {
-            accounts.push(acc);
-        } else if include_keychain
-            && let Some(mut acc) = providers::antigravity::discover_keychain().await
-        {
-            providers::sync_account(&state.http, &mut acc).await;
-            accounts.push(acc);
-        }
-    }
-    if enabled.claude {
-        for mut acc in providers::claude::discover_local_all(include_keychain).await {
-            providers::sync_account(&state.http, &mut acc).await;
-            accounts.push(acc);
-        }
-    }
-    accounts
+    let known = if skip_known {
+        state.store.snapshot().await.accounts
+    } else {
+        Vec::new()
+    };
+    providers::discover_local_accounts(&state.http, include_keychain, &known).await
 }
 
 async fn post_discover(
@@ -1861,7 +1842,7 @@ async fn post_discover(
     // `credentialVault` off = never touch the OS credential store; `providers.*` off = skip.
     // The user asked for this search: agy may be asked again after a sign-in.
     providers::antigravity::allow_agy_retry();
-    let discovered = discover_enabled(&state, include_keychain).await;
+    let discovered = discover_enabled(&state, include_keychain, false).await;
     let (added, updated) = merge_discovered(&state, discovered).await;
 
     let persisted = state.store.snapshot().await;
@@ -2225,6 +2206,17 @@ async fn post_oauth_start(
     State(state): State<Arc<AppState>>,
     Json(req): Json<StartOAuthReq>,
 ) -> impl IntoResponse {
+    // Where the official agy CLI is installed it signs in and reads the quota; no new
+    // Google login is made with Antigravity's own OAuth client.
+    if req.provider == ProviderKind::Antigravity && providers::antigravity::agy_installed() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Sign in with the agy CLI (run `agy`), then search for local logins."
+            })),
+        )
+            .into_response();
+    }
     match state
         .oauth
         .start(
@@ -2284,7 +2276,7 @@ async fn get_claude_login(
     };
     let keychain = settings::current().credential_vault;
     let mut found = Vec::new();
-    for mut acc in providers::claude::discover_local_all(keychain).await {
+    for mut acc in providers::claude::discover_local_all(keychain, &[]).await {
         providers::sync_account(&state.http, &mut acc).await;
         found.push(acc);
     }

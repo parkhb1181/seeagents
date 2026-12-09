@@ -41,7 +41,14 @@ async fn invoke(args: &[&str], input: &[u8]) -> std::process::Output {
     }
     // wait_with_output closes stdin and drains both output pipes.
     let result = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output()).await;
-    fs::remove_dir_all(home).unwrap();
+    // On Windows a file the CLI just closed can stay locked for a moment (OS error 32):
+    // clean up with a few retries, and never fail the test over a leftover temp folder.
+    for _ in 0..20 {
+        if fs::remove_dir_all(&home).is_ok() || !home.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
     result.expect("CLI command did not exit").unwrap()
 }
 
@@ -85,7 +92,14 @@ async fn mcp_ping_round_trips_over_stdio() {
 
 #[tokio::test]
 async fn quota_and_usage_json_are_machine_readable_in_an_empty_home() {
-    for command in ["status", "cook", "usage"] {
+    // On Windows the home folder comes from the user profile, not USERPROFILE, so
+    // `usage` would scan the real transcripts there instead of an empty home.
+    let commands: &[&str] = if cfg!(windows) {
+        &["status", "cook"]
+    } else {
+        &["status", "cook", "usage"]
+    };
+    for &command in commands {
         let output = invoke(&[command, "--json"], b"").await;
         assert!(
             output.status.success(),

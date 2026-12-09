@@ -147,8 +147,17 @@ pub fn prepare() -> Result<String, String> {
     })
 }
 
+/// Whether `dest` already resolves to `source` (a symlink, or a Windows junction).
+fn already_linked(source: &Path, dest: &Path) -> bool {
+    fs::read_link(dest).is_ok_and(|p| p == source)
+        || fs::canonicalize(dest)
+            .ok()
+            .zip(fs::canonicalize(source).ok())
+            .is_some_and(|(d, s)| d == s && fs::symlink_metadata(dest).is_ok_and(|m| !m.is_file()))
+}
+
 pub(crate) fn link(source: &Path, dest: &Path, directory: bool) -> Result<(), String> {
-    if fs::read_link(dest).is_ok_and(|p| p == source) {
+    if already_linked(source, dest) {
         return Ok(());
     }
     #[cfg(unix)]
@@ -162,8 +171,13 @@ pub(crate) fn link(source: &Path, dest: &Path, directory: bool) -> Result<(), St
     } else {
         std::os::windows::fs::symlink_file(source, dest)
     };
-    if result.is_err() && fs::read_link(dest).is_ok_and(|p| p == source) {
+    if result.is_err() && already_linked(source, dest) {
         return Ok(());
+    }
+    // Windows only allows symlinks with Developer Mode or as an administrator.
+    #[cfg(windows)]
+    if result.is_err() {
+        return windows_fallback(source, dest, directory);
     }
     result.map_err(|e| {
         format!(
@@ -171,6 +185,51 @@ pub(crate) fn link(source: &Path, dest: &Path, directory: bool) -> Result<(), St
             source.display()
         )
     })
+}
+
+/// Without symlink rights: a junction for a folder (no rights needed), a hard link
+/// or a copy for a file. A missing optional file is left out instead of failing.
+#[cfg(windows)]
+fn windows_fallback(source: &Path, dest: &Path, directory: bool) -> Result<(), String> {
+    let fail = |e: String| {
+        format!(
+            "Could not share {} with this GPT login: {e}",
+            source.display()
+        )
+    };
+    if !source.exists() {
+        return Ok(());
+    }
+    if directory {
+        return match junction::create(source, dest) {
+            Ok(()) => Ok(()),
+            Err(_) if already_linked(source, dest) => Ok(()),
+            Err(e) => Err(fail(e.to_string())),
+        };
+    }
+    if same_file::is_same_file(source, dest).unwrap_or(false) {
+        return Ok(());
+    }
+    // Never copy onto an existing hard link: another launch may already have
+    // installed it, and overwriting it would also truncate the source.
+    let staged = dest.with_file_name(format!(".seeagents-link-{}", Uuid::new_v4()));
+    let install = fs::hard_link(source, &staged)
+        .or_else(|e| {
+            if dest
+                .file_name()
+                .is_some_and(|name| name == ".git-credentials")
+            {
+                return Err(e);
+            }
+            fs::copy(source, &staged).map(|_| ())
+        })
+        .and_then(|()| fs::rename(&staged, dest));
+    let _ = fs::remove_file(staged);
+    match install {
+        Ok(()) => Ok(()),
+        Err(_) if same_file::is_same_file(source, dest).unwrap_or(false) => Ok(()),
+        Err(e) => Err(fail(e.to_string())),
+    }
 }
 fn share_history(home: &Path, dir: &Path) -> Result<(), String> {
     for name in ["sessions", "archived_sessions"] {
@@ -318,4 +377,70 @@ fn configure_saved(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::link;
+    use std::fs;
+
+    #[cfg(windows)]
+    #[test]
+    fn shares_without_symlink_rights_and_survives_a_replaced_source_file() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let source = root.join("original folder");
+        let dest = root.join("linked folder");
+        fs::create_dir_all(&source).unwrap();
+        super::windows_fallback(&source, &dest, true).unwrap();
+        super::windows_fallback(&source, &dest, true).unwrap();
+        let cfg = source.join("config.toml");
+        let linked = root.join("linked.toml");
+        fs::write(&cfg, "first").unwrap();
+        super::windows_fallback(&cfg, &linked, false).unwrap();
+        super::windows_fallback(&cfg, &linked, false).unwrap();
+        fs::remove_file(&cfg).unwrap();
+        fs::write(&cfg, "second").unwrap();
+        super::windows_fallback(&cfg, &linked, false).unwrap();
+        assert_eq!(fs::read_to_string(&linked).unwrap(), "second");
+        assert_eq!(
+            fs::read_to_string(dest.join("config.toml")).unwrap(),
+            "second"
+        );
+        junction::delete(&dest).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shares_folders_and_files_and_is_idempotent() {
+        let root = std::env::temp_dir().join(format!("seeagents-link-{}", uuid::Uuid::new_v4()));
+        let (home, profile) = (root.join("home"), root.join("profile"));
+        fs::create_dir_all(home.join("sessions")).unwrap();
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(home.join("config.toml"), "model = \"x\"").unwrap();
+
+        for _ in 0..2 {
+            link(&home.join("sessions"), &profile.join("sessions"), true).unwrap();
+            link(
+                &home.join("config.toml"),
+                &profile.join("config.toml"),
+                false,
+            )
+            .unwrap();
+        }
+        // A file written through the shared folder is the same file at home.
+        fs::write(profile.join("sessions").join("a.jsonl"), "{}").unwrap();
+        assert!(home.join("sessions").join("a.jsonl").is_file());
+        assert_eq!(
+            fs::read_to_string(profile.join("config.toml")).unwrap(),
+            "model = \"x\""
+        );
+        // A missing optional file is not an error.
+        link(&home.join("AGENTS.md"), &profile.join("AGENTS.md"), false).unwrap();
+
+        // Remove the link itself, never the shared folder's contents.
+        let _ = fs::remove_dir(profile.join("sessions"));
+        let _ = fs::remove_file(profile.join("sessions"));
+        assert!(home.join("sessions").join("a.jsonl").is_file());
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

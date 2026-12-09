@@ -713,6 +713,11 @@ impl AgyFailure {
     }
 }
 
+/// Whether the official `agy` CLI is on this computer (no process is started).
+pub fn agy_installed() -> bool {
+    find_agy().is_some()
+}
+
 fn find_agy() -> Option<PathBuf> {
     crate::settings::current()
         .cli_override("agy")
@@ -1020,6 +1025,17 @@ pub async fn discover_agy() -> Option<AccountRecord> {
 }
 
 async fn sync_agy(account: &mut AccountRecord) -> Result<(), String> {
+    // The stop conditions live in memory and reset when the app restarts. Until the
+    // user refreshes or searches by hand, a stored sign-in prompt or model turn keeps
+    // agy from running again on its own (it could open a sign-in page or bill a turn).
+    if !AGY_DISCOVERY_ASKED.load(Ordering::SeqCst)
+        && let Some(stored) = account
+            .last_error
+            .as_deref()
+            .filter(|e| *e == AGY_LOGIN_ERROR || *e == AGY_MODEL_TURN_ERROR)
+    {
+        return Err(stored.to_owned());
+    }
     let usage = run_agy_usage().await.map_err(|f| f.message())?;
     if let (Some(expected), Some(actual)) = (&account.email, &usage.email)
         && !expected.eq_ignore_ascii_case(actual)

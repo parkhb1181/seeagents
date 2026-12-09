@@ -156,10 +156,18 @@ async fn credential(p: ProviderKind, id: &str) -> Result<AccountRecord, String> 
         .and_then(|c| c.expires_at)
         .is_some_and(|e| e < now + 90)
     {
-        if account.source != AccountSource::OAuth {
-            return Err("quota_account_reconnect".into());
-        }
         let before = account.clone();
+        if account.source != AccountSource::OAuth {
+            // A local Claude Code login: the CLI may have saved a newer token since.
+            if p != ProviderKind::Claude {
+                return Err("quota_account_reconnect".into());
+            }
+            claude::reread_local(&http, &mut account)
+                .await
+                .map_err(|_| "quota_account_reconnect")?;
+            crate::server::save_account_refresh(&store, &before, account).await?;
+            return Ok(read().await?);
+        }
         match p {
             ProviderKind::Claude => claude::refresh_oauth_token(&http, &mut account).await,
             ProviderKind::Antigravity => {
@@ -225,7 +233,14 @@ pub async fn configure(cmd: &mut tokio::process::Command, p: ProviderKind) -> Re
         .expires_at
         .and_then(|e| Utc.timestamp_opt(e, 0).single())
         .unwrap_or_else(|| Utc::now() + chrono::Duration::minutes(50));
-    let auth = json!({"auth_method":"consumer","token":{"token_type":"Bearer","access_token":token,"expiry":expiry.to_rfc3339()}});
+    // With the refresh token agy renews the login itself, so a session longer than
+    // one access token does not lose its sign-in halfway.
+    let mut token_json =
+        json!({"token_type":"Bearer","access_token":token,"expiry":expiry.to_rfc3339()});
+    if let Some(rt) = c.refresh_token.as_deref().filter(|s| !s.is_empty()) {
+        token_json["refresh_token"] = json!(rt);
+    }
+    let auth = json!({"auth_method":"consumer","token":token_json});
     write_private(
         &cli.join("antigravity-oauth-token"),
         &serde_json::to_vec(&auth).map_err(|e| e.to_string())?,
@@ -243,9 +258,33 @@ pub async fn configure(cmd: &mut tokio::process::Command, p: ProviderKind) -> Re
     ] {
         cmd.env_remove(k);
     }
+    keep_user_home_tools(cmd, &dir);
     cmd.env("HOME", &dir)
         .env("USERPROFILE", &dir)
         .env("GEMINI_HOME", &gemini)
         .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
     Ok(())
+}
+
+/// agy runs with a separate home so it picks the selected login. The tools it starts
+/// (git, npm, cargo, ssh) still need the user's own settings and keys from the real
+/// home: point them there, and share the files they look up only under `~`.
+fn keep_user_home_tools(cmd: &mut tokio::process::Command, fake_home: &Path) {
+    let Some(real) = dirs::home_dir() else { return };
+    let set_if_unset = |cmd: &mut tokio::process::Command, key: &str, path: PathBuf| {
+        if std::env::var_os(key).is_none() && path.exists() {
+            cmd.env(key, path);
+        }
+    };
+    set_if_unset(cmd, "GIT_CONFIG_GLOBAL", real.join(".gitconfig"));
+    set_if_unset(cmd, "NPM_CONFIG_USERCONFIG", real.join(".npmrc"));
+    set_if_unset(cmd, "CARGO_HOME", real.join(".cargo"));
+    set_if_unset(cmd, "RUSTUP_HOME", real.join(".rustup"));
+    for (name, directory) in [(".ssh", true), (".git-credentials", false)] {
+        let source = real.join(name);
+        let dest = fake_home.join(name);
+        if source.exists() && !dest.exists() {
+            let _ = crate::gpt_accounts::link(&source, &dest, directory);
+        }
+    }
 }

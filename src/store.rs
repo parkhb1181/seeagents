@@ -391,12 +391,19 @@ impl Store {
         let added;
         if let Some(existing) = staged.accounts.iter_mut().find(|a| a.id == account.id) {
             added = false;
+            // Background discovery leaves known accounts unsynced: keep the last
+            // reading and its status until the periodic refresh replaces them.
+            let unsynced = discovery && account.last_synced_at.is_none();
             if discovery {
                 preserve_discovered_fields(&mut account, existing);
+                if unsynced {
+                    account.last_synced_at = existing.last_synced_at;
+                    account.last_error.clone_from(&existing.last_error);
+                }
             }
             // Discovery syncs a fresh record, so its parser has no cached quota to retain:
             // a failed sync keeps the last known limits instead of wiping them.
-            if account.last_error.is_some() {
+            if account.last_error.is_some() || unsynced {
                 account.windows.clone_from(&existing.windows);
                 account.extra_credits_balance = existing.extra_credits_balance;
                 if account.api_banked_resets.is_empty() {
@@ -631,6 +638,36 @@ mod tests {
         assert_eq!(current.api_banked_resets.len(), 1);
         assert_eq!(current.task_tags, ["mine"]);
         assert_eq!(current.plan.as_deref(), Some("Max"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsynced_rediscovery_keeps_the_last_reading() {
+        let dir = temp_dir("rediscovery-unsynced");
+        let store = Store::load_from(&dir);
+        let saved: AccountRecord = serde_json::from_value(json!({
+            "id": "claude-local-account-a", "provider": "claude", "source": "local_auto",
+            "label": "A", "enabled": true, "last_synced_at": "2026-12-09T10:00:00Z",
+            "last_error": "Claude API HTTP 401 Unauthorized",
+            "windows": [{"id": "w", "label": "Weekly", "remaining_percent": 40.0}]
+        }))
+        .unwrap();
+        store.upsert_account(saved).await.unwrap();
+        // Background discovery: a fresh token, no quota reading.
+        let fresh: AccountRecord = serde_json::from_value(json!({
+            "id": "claude-local-account-a", "provider": "claude", "source": "local_auto",
+            "label": "A", "enabled": true, "credentials": {"access_token": "new"}
+        }))
+        .unwrap();
+        store.merge_discovered_account(fresh).await.unwrap();
+        let current = store.snapshot().await.accounts.remove(0);
+        assert_eq!(current.windows.len(), 1);
+        assert!(current.last_synced_at.is_some());
+        assert!(current.last_error.is_some());
+        assert_eq!(
+            current.credentials.and_then(|c| c.access_token).as_deref(),
+            Some("new")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

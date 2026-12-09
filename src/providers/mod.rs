@@ -43,8 +43,12 @@ fn backoff() -> &'static AccountBackoffs {
     MAP.get_or_init(Default::default)
 }
 
+/// An HTTP 429 status in a sync error: the number on its own, not inside an id or
+/// a byte count such as "14290".
 fn is_rate_limited(error: &str) -> bool {
-    error.contains("429")
+    error
+        .split(|c: char| !c.is_ascii_digit())
+        .any(|token| token == "429")
 }
 
 /// When `id` may be asked again after a run of 429s (`None`: now).
@@ -73,8 +77,13 @@ pub async fn sync_account(client: &Client, account: &mut AccountRecord) {
     if account.source == AccountSource::Manual && account.credentials.is_none() {
         return;
     }
-    // Still backing off after 429s: keep the last reading instead of asking again.
-    if backoff_until(&account.id, Utc::now()).is_some() {
+    // Still backing off after 429s: keep the last reading instead of asking again,
+    // and say so, so that a manual refresh does not look like it succeeded.
+    if let Some(until) = backoff_until(&account.id, Utc::now()) {
+        account.last_error = Some(format!(
+            "Rate limited (HTTP 429). Next check after {}.",
+            until.with_timezone(&chrono::Local).format("%H:%M")
+        ));
         return;
     }
 
@@ -102,35 +111,50 @@ pub async fn sync_account(client: &Client, account: &mut AccountRecord) {
 }
 
 /// Discovers locally signed-in accounts across Codex, Claude, and Antigravity (read-only).
+/// Accounts in `known` are not synced here: the periodic refresh reads their quota, and
+/// a discovered record without a reading keeps the stored limits when merged.
 pub async fn discover_local_accounts(
     client: &Client,
     include_keychain: bool,
+    known: &[String],
 ) -> Vec<AccountRecord> {
     let settings = crate::settings::current();
     let mut found = Vec::new();
+    let sync_new = |acc: &AccountRecord| !known.contains(&acc.id);
 
     if settings.provider_enabled(ProviderKind::Codex)
         && let Some(mut acc) = codex::discover_local()
     {
-        sync_account(client, &mut acc).await;
+        if sync_new(&acc) {
+            sync_account(client, &mut acc).await;
+        }
         found.push(acc);
     }
 
     if settings.provider_enabled(ProviderKind::Antigravity) {
-        // The official `agy` CLI first: no Google token of ours is used.
+        // The official `agy` CLI first: no Google token of ours is used. Where agy is
+        // installed, the Keychain token (refreshed with Antigravity's own OAuth client)
+        // is never used; agy is read once the user searches or refreshes.
         if let Some(acc) = antigravity::discover_agy().await {
             found.push(acc);
         } else if let Some(acc) = antigravity::discover_local_rpc(client).await {
             found.push(acc);
-        } else if include_keychain && let Some(mut acc) = antigravity::discover_keychain().await {
-            sync_account(client, &mut acc).await;
+        } else if include_keychain
+            && !antigravity::agy_installed()
+            && let Some(mut acc) = antigravity::discover_keychain().await
+        {
+            if sync_new(&acc) {
+                sync_account(client, &mut acc).await;
+            }
             found.push(acc);
         }
     }
 
     if settings.provider_enabled(ProviderKind::Claude) {
         for mut acc in claude::discover_local_all(include_keychain).await {
-            sync_account(client, &mut acc).await;
+            if sync_new(&acc) {
+                sync_account(client, &mut acc).await;
+            }
             found.push(acc);
         }
     }
@@ -178,5 +202,7 @@ mod backoff_tests {
         assert!(backoff_until(id, now).is_none());
         assert!(is_rate_limited("Claude API HTTP 429 Too Many Requests"));
         assert!(!is_rate_limited("Claude API HTTP 401 Unauthorized"));
+        assert!(!is_rate_limited("response of 14290 bytes"));
+        assert!(is_rate_limited("agy /usage failed: status 429"));
     }
 }

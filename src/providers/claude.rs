@@ -98,28 +98,71 @@ pub async fn discover_local_all(include_keychain: bool) -> Vec<AccountRecord> {
     found
 }
 
-/// Fresh tokens for a local account from any folder it may be signed in to.
-async fn local_token_candidates(include_keychain: bool) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(token) = local_credentials(include_keychain)
-        .await
-        .and_then(|a| a.credentials)
-        .and_then(|c| c.access_token)
-    {
-        out.push(token);
-    }
+/// Saved Claude Code logins (default folder first, then SeeAgents sign-in folders).
+async fn local_credential_candidates(include_keychain: bool) -> Vec<AccountCredentials> {
+    let mut out: Vec<AccountCredentials> = Vec::new();
+    let mut push = |c: Option<AccountCredentials>| {
+        if let Some(c) = c
+            && c.access_token.is_some()
+            && !out.iter().any(|o| o.access_token == c.access_token)
+        {
+            out.push(c);
+        }
+    };
+    push(
+        local_credentials(include_keychain)
+            .await
+            .and_then(|a| a.credentials),
+    );
     let home = dirs::home_dir();
     for dir in crate::profiles::homes() {
-        if let Some(token) = discover_in(home.as_deref(), Some(&dir), include_keychain)
-            .await
-            .and_then(|a| a.credentials)
-            .and_then(|c| c.access_token)
-            && !out.contains(&token)
-        {
-            out.push(token);
-        }
+        push(
+            discover_in(home.as_deref(), Some(&dir), include_keychain)
+                .await
+                .and_then(|a| a.credentials),
+        );
     }
     out
+}
+
+/// Fresh tokens for a local account from any folder it may be signed in to.
+async fn local_token_candidates(include_keychain: bool) -> Vec<String> {
+    local_credential_candidates(include_keychain)
+        .await
+        .into_iter()
+        .filter_map(|c| c.access_token)
+        .collect()
+}
+
+/// A local login whose token expired: take the newer token Claude Code itself saved
+/// for the same Anthropic account. SeeAgents never refreshes a local login.
+pub(crate) async fn reread_local(
+    client: &Client,
+    account: &mut AccountRecord,
+) -> Result<(), String> {
+    let current = account
+        .credentials
+        .as_ref()
+        .and_then(|c| c.access_token.clone());
+    let vault_allowed = crate::settings::applied().is_some_and(|s| s.credential_vault);
+    let now = Utc::now().timestamp();
+    for fresh in local_credential_candidates(vault_allowed).await {
+        if fresh.access_token == current || fresh.expires_at.is_some_and(|e| e <= now + 60) {
+            continue;
+        }
+        let Some(token) = fresh.access_token.as_deref() else {
+            continue;
+        };
+        if let Ok(profile) = fetch_profile(client, token).await
+            && profile_matches_account(account, &profile)
+            && let Some(creds) = account.credentials.as_mut()
+        {
+            creds.access_token = fresh.access_token;
+            creds.expires_at = fresh.expires_at;
+            return Ok(());
+        }
+    }
+    Err("The Claude login expired. Run Claude Code with this account once, then try again.".into())
 }
 
 fn identify_local(account: &mut AccountRecord, profile: &Value) -> Option<()> {
@@ -210,7 +253,12 @@ async fn discover_in(
             refresh_token: None,
             id_token: None,
             external_account_id: None,
-            expires_at: None,
+            // Claude Code stores milliseconds; SeeAgents never refreshes a local login,
+            // so this only tells when to re-read the CLI's own file.
+            expires_at: oauth
+                .get("expiresAt")
+                .and_then(Value::as_i64)
+                .map(|ms| ms / 1000),
             project_id: None,
         }),
     })

@@ -65,7 +65,10 @@ fn read_local_claude_email(config_dir: &Path, default_home: Option<&Path>) -> Op
 
 /// The default Claude Code login plus every SeeAgents sign-in folder (accounts added
 /// with the official `claude auth login`), each identified by its Anthropic account.
-pub async fn discover_local_all(include_keychain: bool) -> Vec<AccountRecord> {
+pub async fn discover_local_all(
+    include_keychain: bool,
+    known: &[AccountRecord],
+) -> Vec<AccountRecord> {
     let client = super::build_http_client();
     let mut found: Vec<AccountRecord> = Vec::new();
     let mut candidates = Vec::new();
@@ -86,6 +89,14 @@ pub async fn discover_local_all(include_keychain: bool) -> Vec<AccountRecord> {
         else {
             continue;
         };
+        // This exact local credential has already been identified by the provider.
+        // A rotated token still goes through profile verification.
+        if known
+            .iter()
+            .any(|saved| unchanged_local_login(saved, &account))
+        {
+            continue;
+        }
         let Ok(profile) = fetch_profile(&client, &token).await else {
             continue;
         };
@@ -96,6 +107,23 @@ pub async fn discover_local_all(include_keychain: bool) -> Vec<AccountRecord> {
         }
     }
     found
+}
+
+fn unchanged_local_login(saved: &AccountRecord, discovered: &AccountRecord) -> bool {
+    saved.provider == ProviderKind::Claude
+        && saved.source == AccountSource::LocalAuto
+        && saved
+            .credentials
+            .as_ref()
+            .zip(discovered.credentials.as_ref())
+            .is_some_and(|(a, b)| {
+                a.external_account_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty())
+                    && a.access_token.is_some()
+                    && a.access_token == b.access_token
+                    && a.expires_at == b.expires_at
+            })
 }
 
 /// Saved Claude Code logins (default folder first, then SeeAgents sign-in folders).
@@ -125,21 +153,12 @@ async fn local_credential_candidates(include_keychain: bool) -> Vec<AccountCrede
     out
 }
 
-/// Fresh tokens for a local account from any folder it may be signed in to.
-async fn local_token_candidates(include_keychain: bool) -> Vec<String> {
-    local_credential_candidates(include_keychain)
-        .await
-        .into_iter()
-        .filter_map(|c| c.access_token)
-        .collect()
-}
-
 /// A local login whose token expired: take the newer token Claude Code itself saved
 /// for the same Anthropic account. SeeAgents never refreshes a local login.
 pub(crate) async fn reread_local(
     client: &Client,
     account: &mut AccountRecord,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     let current = account
         .credentials
         .as_ref()
@@ -159,7 +178,7 @@ pub(crate) async fn reread_local(
         {
             creds.access_token = fresh.access_token;
             creds.expires_at = fresh.expires_at;
-            return Ok(());
+            return Ok(profile);
         }
     }
     Err("The Claude login expired. Run Claude Code with this account once, then try again.".into())
@@ -354,29 +373,14 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
                 && account.source == AccountSource::LocalAuto
                 && account.last_synced_at.is_some() =>
         {
-            // A just-discovered credential is already current. On a later sync,
-            // only consult Keychain if this process has applied the user's vault setting.
-            let vault_allowed = crate::settings::applied().is_some_and(|s| s.credential_vault);
-            // The login may live in the default folder or in a SeeAgents sign-in folder.
-            let mut matched = None;
-            for fresh in local_token_candidates(vault_allowed).await {
-                if fresh == token {
-                    continue;
-                }
-                if let Ok(profile) = fetch_profile(client, &fresh).await
-                    && profile_matches_account(account, &profile)
-                {
-                    matched = Some((fresh, profile));
-                    break;
-                }
-            }
-            let Some((fresh, profile)) = matched else {
-                return Err(e);
-            };
-            let usage = fetch_usage(client, &fresh).await?;
-            account.credentials.as_mut().unwrap().access_token = Some(fresh);
+            let profile = reread_local(client, account).await.map_err(|_| e)?;
+            let fresh = account
+                .credentials
+                .as_ref()
+                .and_then(|c| c.access_token.as_deref())
+                .ok_or_else(|| "No Claude OAuth token".to_owned())?;
             verified_profile = Some(profile);
-            usage
+            fetch_usage(client, fresh).await?
         }
         Err(e) => return Err(e),
     };
@@ -760,7 +764,8 @@ mod local_tests {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let dir = root.join("profile");
         std::fs::create_dir_all(&dir).unwrap();
-        let credential = json!({"claudeAiOauth":{"accessToken":"fixture"}});
+        let credential =
+            json!({"claudeAiOauth":{"accessToken":"fixture","expiresAt":1900000000123_i64}});
         std::fs::write(dir.join(".credentials.json"), credential.to_string()).unwrap();
         let profile = json!({"oauthAccount":{"emailAddress":"custom-identity"}});
         std::fs::write(dir.join(".claude.json"), profile.to_string()).unwrap();
@@ -769,7 +774,28 @@ mod local_tests {
         let found = discover_in(Some(&root), Some(&dir), false).await.unwrap();
         assert!(found.email.as_deref() == Some("custom-identity"));
         assert_ne!(found.id, "claude-local-default");
+        assert_eq!(found.credentials.unwrap().expires_at, Some(1_900_000_000));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn background_discovery_skips_only_an_already_verified_credential() {
+        let mut local = super::super::test_account(ProviderKind::Claude);
+        local.source = AccountSource::LocalAuto;
+        local.credentials = Some(AccountCredentials {
+            access_token: Some("fixture".into()),
+            external_account_id: Some("verified-id".into()),
+            refresh_token: None,
+            id_token: None,
+            expires_at: Some(1234),
+            project_id: None,
+        });
+        let mut fresh = local.clone();
+        assert!(unchanged_local_login(&local, &fresh));
+        fresh.credentials.as_mut().unwrap().access_token = Some("rotated".into());
+        assert!(!unchanged_local_login(&local, &fresh));
+        local.credentials.as_mut().unwrap().external_account_id = None;
+        assert!(!unchanged_local_login(&local, &local));
     }
 
     #[test]

@@ -1820,15 +1820,8 @@ async fn discover_enabled(
 ) -> Vec<AccountRecord> {
     let current = settings::current();
     let include_keychain = keychain && current.credential_vault;
-    let known: Vec<String> = if skip_known {
-        state
-            .store
-            .snapshot()
-            .await
-            .accounts
-            .into_iter()
-            .map(|a| a.id)
-            .collect()
+    let known = if skip_known {
+        state.store.snapshot().await.accounts
     } else {
         Vec::new()
     };
@@ -2283,7 +2276,7 @@ async fn get_claude_login(
     };
     let keychain = settings::current().credential_vault;
     let mut found = Vec::new();
-    for mut acc in providers::claude::discover_local_all(keychain).await {
+    for mut acc in providers::claude::discover_local_all(keychain, &[]).await {
         providers::sync_account(&state.http, &mut acc).await;
         found.push(acc);
     }

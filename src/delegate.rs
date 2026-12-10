@@ -408,6 +408,18 @@ fn preferred_model<'a>(
     })
 }
 
+/// App context for the parent agent. The delegate command resolves the live picker
+/// preference again at dispatch time, including the model, effort and speed.
+pub(crate) fn routing_instructions(settings: &Settings, session: Option<&str>) -> String {
+    let mut text = String::from(
+        "This session runs in SeeAgents. For an explicit cross-provider subagent request use the seeagents_delegate MCP tool or the seeagents delegate CLI from the current working directory. For example, use seeagents delegate --to claude for a requested Claude worker. If delegation fails, report the error. Only use Orca orchestration when the user explicitly requests Orca.",
+    );
+    if preferred_model(settings, session).is_some() {
+        text.push_str(" This session has a selected subagent provider. For an unspecified subagent use seeagents delegate without --to so the session's selected provider and model are applied.");
+    }
+    text
+}
+
 pub(crate) fn agent_limit(settings: &Settings, session: Option<&str>) -> Option<u64> {
     session
         .and_then(|s| {
@@ -649,7 +661,7 @@ pub fn brief(task: &str, write: bool, max_chars: usize) -> String {
         "Do not edit any files; read and analyse only."
     };
     format!(
-        "You are a sub-agent called by another coding agent. {mode}\n\
+        "You are a SeeAgents sub-agent. Do this task yourself and return your report directly. Do not dispatch another worker or report through Orca orchestration. {mode}\n\
          Read the files you need yourself; do not paste whole files into your answer.\n\
          Finish with a short report (at most about {words} words): the answer or what you did, \
          files you changed with one line each, and anything left open.\n\n\
@@ -1313,6 +1325,8 @@ mod tests {
             }),
         )
         .unwrap();
+        assert!(routing_instructions(&settings, Some("codex:one")).contains("without --to"));
+        assert!(!routing_instructions(&settings, Some("codex:two")).contains("without --to"));
         let global = preferred_model(&settings, None);
         let session = preferred_model(&settings, Some("codex:one"));
         assert_eq!(preferred_model(&settings, Some("codex:two")), None);

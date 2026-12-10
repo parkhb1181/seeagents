@@ -86,3 +86,43 @@ exit 1
         .await
     );
 }
+
+#[tokio::test]
+async fn question_card_sends_the_selected_answer_to_the_original_claude_request() {
+    let fake = FakeClaude::new(
+        r#"
+IFS= read -r first
+echo '{"type":"control_request","request_id":"color-request","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"color-tool","input":{"questions":[{"question":"Which color?","header":"Color","multiSelect":false,"options":[{"label":"Blue","description":"Cool"},{"label":"Red","description":"Warm"}]}]}}}'
+IFS= read -r reply
+printf '%s\n' "$reply" > reply.json
+"#,
+    );
+    let pane = live::subscribe(ProviderKind::Claude, &fake.id);
+    fake.start("Ask about a color").await;
+    wait_for("Claude question card", || {
+        !pane.borrow().approvals.is_empty()
+    })
+    .await;
+    let ask = pane.borrow().approvals[0].clone();
+    let question = &ask.questions.as_ref().unwrap()[0];
+    assert_eq!(question.question, "Which color?");
+    assert_eq!(question.options[1].label, "Red");
+    assert!(!ask.allow_always);
+    assert!(
+        approvals::answer(
+            &ask.id,
+            Reply {
+                decision: Decision::Allow,
+                answers: Some([("Which color?".to_owned(), "Red".to_owned())].into()),
+            }
+        )
+        .await
+    );
+    fake.wait_exit().await;
+    let reply = fake.read_json("reply.json").await;
+    assert_eq!(reply["response"]["request_id"], "color-request");
+    let result = &reply["response"]["response"];
+    assert_eq!(result["toolUseID"], "color-tool");
+    assert_eq!(result["updatedInput"]["answers"]["Which color?"], "Red");
+    assert!(pane.borrow().approvals.is_empty());
+}

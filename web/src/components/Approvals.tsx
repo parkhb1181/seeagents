@@ -1,10 +1,10 @@
 import { MaskedContent } from './MaskedContent';
 import { SegmentButton, Button } from './common';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { api, ApiError } from '../api';
 import { useT } from '../i18n';
 import { isPhoneOrigin } from '../lib/phone';
-import { answersComplete, buildAnswers, canAllowAlways, type Picks, type Typed } from '../lib/approvals';
+import { answersComplete, buildAnswers, canAllowAlways, paneCards, type Picks, type Typed } from '../lib/approvals';
 import type { Approval, ApprovalQuestion } from '../types';
 import { StatusDot } from './ui';
 
@@ -84,6 +84,7 @@ function ApprovalCard({ approval, pane = false, busy, failed, answer }: {
 }) {
   const { t } = useT();
   const { id, questions, detail, project, tool } = approval;
+  useEffect(() => pane ? paneCards.mount(id) : undefined, [pane, id]);
   const title = questions ? t('approvals.asks') : t('approvals.wants', { tool });
   const error = failed && <span className="approval-error" role="alert">{t('approvals.failed')}</span>;
   const description = !questions && (!pane || detail) && (
@@ -159,7 +160,8 @@ export function ApprovalsBar({ skip, initial, remoteList }: { skip?: (a: Approva
     };
   }, [managed]);
   const available = remoteList?.filter(a => !answered.current.has(a.id)) ?? list;
-  const shown = skip ? available.filter((a) => !skip(a)) : available;
+  const mounted = useSyncExternalStore(paneCards.subscribe, paneCards.snapshot, paneCards.snapshot);
+  const shown = skip ? available.filter(a => !mounted.has(a.id) || !skip(a)) : available;
   const missingFailure = [...failed].some(id => !shown.some(a => a.id === id));
   if (shown.length === 0 && !missingFailure) return null;
   return (

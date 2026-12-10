@@ -1794,7 +1794,11 @@ fn apply_owned_asks(board: &mut BoardSnapshot, asks: &[crate::approvals::Approva
             let s = &group[i];
             let Some(ask) = asks
                 .iter()
-                .find(|a| a.provider == s.provider && a.session_id == s.id)
+                .filter(|a| a.provider == s.provider && a.session_id == s.id)
+                .filter(|a| {
+                    s.root_status != Status::Running || a.tool != "request_user_input_async"
+                })
+                .min_by_key(|a| a.tool == "request_user_input_async")
             else {
                 i += 1;
                 continue;

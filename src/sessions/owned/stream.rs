@@ -1208,6 +1208,15 @@ async fn spawn(
     crate::provider_login::configure(&mut cmd, provider).await?;
     match cli {
         Cli::Claude => {
+            let session = fork_to
+                .map(String::as_str)
+                .or(resume)
+                .map(|id| format!("claude:{id}"));
+            cmd.arg("--append-system-prompt")
+                .arg(crate::delegate::routing_instructions(
+                    &crate::settings::current(),
+                    session.as_deref(),
+                ));
             // Claude says itself when a turn runs and when it is idle again.
             if args.iter().any(|arg| arg == LOCAL_ARTIFACT_DENY) {
                 cmd.env("CLAUDE_CODE_DISABLE_ARTIFACT", "1");
@@ -1941,10 +1950,13 @@ fn control_of(v: &Value) -> Option<Control> {
             },
         ),
         Some(s) if SILENT_CONTROLS.contains(&s) => Some(Control::Silent),
-        Some("elicitation") => Some(Control::Reply(success_line(
-            request_id,
-            json!({ "action": "decline" }),
-        ))),
+        Some("elicitation") => {
+            tracing::warn!(provider = "claude", "unsupported elicitation request");
+            Some(Control::Reply(success_line(
+                request_id,
+                json!({ "action": "decline" }),
+            )))
+        }
         other => Some(Control::Reply(error_line(
             request_id,
             &format!(

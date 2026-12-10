@@ -260,6 +260,12 @@ impl Thread {
     }
 }
 
+struct PendingAsk {
+    thread: String,
+    approval_id: String,
+    survives_turn: bool,
+}
+
 #[derive(Default)]
 struct State {
     next_id: u64,
@@ -269,8 +275,8 @@ struct State {
     threads: HashMap<String, Thread>,
     /// Since when the running server holds no thread (the sweep ends it after a while).
     empty_since: Option<Instant>,
-    /// Server request id (as JSON text) → (thread, approval id), while it waits.
-    asks: HashMap<String, (String, String)>,
+    /// Requests still answerable over the current app-server connection, keyed by JSON-RPC id.
+    asks: HashMap<String, PendingAsk>,
     /// File-change items seen starting (item id → what they write), for their approval.
     files: HashMap<String, String>,
     /// `turn/start` requests that timed out (request id → thread, and its
@@ -563,7 +569,11 @@ fn codex_ask(method: &str, params: &Value, file: Option<&str>) -> Option<CodexAs
             Some(CodexAsk {
                 thread,
                 kind: AskKind::Input(ids),
-                tool: "request_user_input",
+                tool: if params.get("isBlocking") == Some(&Value::Bool(false)) {
+                    "request_user_input_async"
+                } else {
+                    "request_user_input"
+                },
                 detail: questions
                     .iter()
                     .map(|q| q.question.clone())
@@ -722,12 +732,13 @@ fn input(prompt: &str) -> Value {
 fn open_params(thread: Option<&str>, cwd: Option<&Path>, choice: &Choice) -> Value {
     let mut p = json!({
         "approvalPolicy": choice.approval.as_deref().unwrap_or("on-request"),
+        "config": { "features.default_mode_request_user_input": true },
     });
     let session = thread.map(|id| format!("codex:{id}"));
     if let Some(limit) =
         crate::delegate::agent_limit(&crate::settings::current(), session.as_deref())
     {
-        p["config"] = json!({ "agents.max_threads": limit });
+        p["config"]["agents.max_threads"] = json!(limit);
     }
     if let Some(r) = &choice.reviewer {
         p["approvalsReviewer"] = json!(r);
@@ -749,7 +760,15 @@ fn open_params(thread: Option<&str>, cwd: Option<&Path>, choice: &Choice) -> Val
 }
 
 fn turn_params(thread: &str, prompt: &str, choice: &Choice) -> Value {
-    let mut p = json!({ "threadId": thread, "input": input(prompt) });
+    let route = crate::delegate::routing_instructions(
+        &crate::settings::current(),
+        Some(&format!("codex:{thread}")),
+    );
+    let mut p = json!({
+        "threadId": thread,
+        "input": input(prompt),
+        "additionalContext": {"seeagents.delegation": {"kind": "application", "value": route}}
+    });
     if let Some(m) = &choice.model {
         p["model"] = json!(m);
     }
@@ -889,14 +908,11 @@ async fn ensure(bin: &Path) -> Result<(), String> {
     );
 
     // Nothing else is sent before the handshake: the lock is held until it is done.
-    let mut client = json!({ "clientInfo": {
+    let client = json!({ "capabilities": {"experimentalApi": true}, "clientInfo": {
         "name": "seeagents",
         "title": "SeeAgents",
         "version": env!("CARGO_PKG_VERSION"),
     }});
-    if login.is_some() {
-        client["capabilities"] = json!({"experimentalApi": true});
-    }
     let init = call(&tx, "initialize", client, None, Duration::from_secs(30)).await;
     // `close` gave up on the handshake meanwhile (the app quits): this server is
     // being ended, never kept.
@@ -1194,7 +1210,10 @@ async fn read(
                     })
                     .collect::<Vec<_>>(),
                 st.pending.drain().map(|(_, w)| w).collect::<Vec<_>>(),
-                st.asks.drain().map(|(_, (_, a))| a).collect::<Vec<_>>(),
+                st.asks
+                    .drain()
+                    .map(|(_, ask)| ask.approval_id)
+                    .collect::<Vec<_>>(),
             )
         }
     };
@@ -1309,6 +1328,12 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                 list_ask(generation, tx, id, ask, &params);
                 return None;
             }
+            if method == "item/tool/requestUserInput" {
+                tracing::warn!(provider = "codex", "unsupported question request");
+            }
+            if method == "mcpServer/elicitation/request" {
+                tracing::warn!(provider = "codex", "unsupported elicitation request");
+            }
             let (reply, note) = answer(&method, &params);
             response = Some(match reply {
                 Ok(v) => result_line(&id, v),
@@ -1322,8 +1347,8 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
             let asked = params
                 .get("requestId")
                 .and_then(|r| state().asks.remove(&r.to_string()));
-            if let Some((_, a)) = asked {
-                crate::approvals::close_owned(&a);
+            if let Some(ask) = asked {
+                crate::approvals::close_owned(&ask.approval_id);
             }
         }
         Frame::Notification { method, params } => match turn_event(&method, &params) {
@@ -1466,7 +1491,7 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                         .map(|(_, w)| w)
                         .collect();
                     drop(st);
-                    clear_asks(&thread);
+                    clear_asks(&thread, true);
                     set_busy(CODEX, &thread, false);
                     registry::remove(&key(CODEX, &thread));
                     live::ended(CODEX, &thread);
@@ -1550,8 +1575,8 @@ fn finish_checked(
     if !current {
         return;
     }
-    // Nothing asked in the turn can be answered after it.
-    clear_asks(thread);
+    // A nonblocking question can still be answered until the server withdraws it.
+    clear_asks(thread, interrupted || error.is_some());
     // A queued message starts next: the thread stays busy.
     if next.is_none() {
         set_busy(CODEX, thread, false);
@@ -1879,12 +1904,25 @@ fn list_ask(generation: u64, tx: &super::Wire, id: Value, ask: CodexAsk, params:
             })
         }),
     );
-    st.asks.insert(id.to_string(), (ask.thread, approval));
+    st.asks.insert(
+        id.to_string(),
+        PendingAsk {
+            thread: ask.thread,
+            approval_id: approval,
+            survives_turn: ask.tool == "request_user_input_async",
+        },
+    );
 }
 
-fn clear_asks(thread: &str) {
-    state().asks.retain(|_, (owner, _)| owner != thread);
-    crate::approvals::clear_owned("codex", Some(thread));
+fn clear_asks(thread: &str, include_async: bool) {
+    let closed: Vec<_> = state()
+        .asks
+        .extract_if(|_, ask| ask.thread == thread && (include_async || !ask.survives_turn))
+        .map(|(_, ask)| ask.approval_id)
+        .collect();
+    for id in closed {
+        crate::approvals::close_owned(&id);
+    }
 }
 
 fn hold_with_cwd(thread: &str, cwd: Option<&Path>) {
@@ -2486,6 +2524,14 @@ mod tests {
         assert_eq!(v["params"]["threadId"], "t1");
         assert_eq!(v["params"]["input"][0]["type"], "text");
         assert_eq!(v["params"]["input"][0]["text"], "a\nb");
+        let route = &v["params"]["additionalContext"]["seeagents.delegation"];
+        assert_eq!(route["kind"], "application");
+        assert!(
+            route["value"]
+                .as_str()
+                .unwrap()
+                .contains("seeagents delegate --to claude")
+        );
         assert!(v["params"].get("model").is_none());
         let n: Value = serde_json::from_str(notification_line("initialized").trim()).unwrap();
         assert_eq!(n, json!({ "method": "initialized" }));
@@ -2520,6 +2566,12 @@ mod tests {
         assert_eq!(r["cwd"], "/w");
         assert!(r.get("model").is_none());
         let s = open_params(None, None, &Choice::default());
+        for p in [&r, &s] {
+            assert_eq!(
+                p["config"]["features.default_mode_request_user_input"],
+                true
+            );
+        }
         assert_eq!(s["approvalPolicy"], "on-request");
         assert_eq!(s["threadSource"], "user");
         assert!(s.get("threadId").is_none());

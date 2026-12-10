@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { answersComplete, approvalsFor, buildAnswers, canAllowAlways, shownInPane } from './approvals';
+import { answersComplete, approvalsFor, buildAnswers, canAllowAlways, paneCards, shownInPane } from './approvals';
 import type { Approval, ApprovalQuestion } from '../types';
 
 const a = (over: Partial<Approval>): Approval => ({
@@ -31,6 +31,16 @@ describe('approvals', () => {
     expect(shownInPane(a({}), open)).toBe(true);
     expect(shownInPane(a({ source: 'hook' }), open)).toBe(false);
     expect(shownInPane(a({ session_id: 's9' }), open)).toBe(false);
+  });
+
+  it('tracks a visible card by request ID until its last pane unmounts', () => {
+    const first = paneCards.mount('ask-1');
+    const second = paneCards.mount('ask-1');
+    expect(paneCards.snapshot().has('ask-2')).toBe(false);
+    first();
+    expect(paneCards.snapshot().has('ask-1')).toBe(true);
+    second();
+    expect(paneCards.snapshot().has('ask-1')).toBe(false);
   });
 
   it('offers session approval only for supported owned tool requests', () => {

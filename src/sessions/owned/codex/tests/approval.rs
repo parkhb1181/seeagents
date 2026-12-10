@@ -126,3 +126,39 @@ async fn completed_turn_releases_unanswered_mcp_approval_for_idle_close() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn an_async_question_remains_answerable_until_resolved() {
+    with_server(async |server| {
+        let thread = "codex-async-question";
+        begin_turn(server, thread).await;
+        let pane = live::subscribe(CODEX, thread);
+        for id in [41, 42, 43] {
+            server.emit(json!({
+                "id": id, "method": "item/tool/requestUserInput",
+                "params": {"threadId":thread, "turnId":"turn-1", "itemId":format!("i{id}"),
+                    "isBlocking": id == 43,
+                    "questions":[{"id":"color","header":"Color","question":"Which color?",
+                        "options":[{"label":"Blue","description":"Cool"},{"label":"Red","description":"Warm"}]}]}
+            })).await;
+        }
+        server.barrier().await;
+        let initial = pane.borrow().approvals.clone();
+        assert_eq!(initial.len(), 3);
+        assert!(initial.iter().all(|a| a.questions.as_ref().unwrap()[0].options.len() == 2));
+        server.emit(json!({"method":"turn/completed","params":{
+            "threadId":thread,"turn":{"id":"turn-1","status":"completed"}}})).await;
+        server.barrier().await;
+        assert_eq!(pane.borrow().approvals.len(), 2);
+        server.emit(json!({"method":"serverRequest/resolved","params":{"threadId":thread,"requestId":42}})).await;
+        server.barrier().await;
+        let pending = pane.borrow().approvals.clone();
+        assert_eq!(pending.len(), 1);
+        assert!(approvals::answer(&pending[0].id, Reply {
+            decision: Decision::Allow,
+            answers: Some([("Which color?".to_owned(),"Blue".to_owned())].into()),
+        }).await);
+        assert_eq!(server.recv().await, json!({"id":41,"result":{"answers":{"color":{"answers":["Blue"]}}}}));
+        assert!(pane.borrow().approvals.is_empty());
+    }).await;
+}

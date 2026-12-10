@@ -226,7 +226,7 @@ export const SessionComposer = memo(function SessionComposer({
   const takeOver = external && session.provider === 'claude' && !toApp;
   const live = external && !takeOver;
   // Only a permission prompt blocks typing: it can only be answered in its own window.
-  const locked = needs || !phoneReady;
+  const locked = (needs && session.needs?.tool !== 'request_user_input_async') || !phoneReady;
   const appKey = writerLabelKey(session.writer_app);
   const app = appKey ? t(appKey) : (session.writer_app as string);
 

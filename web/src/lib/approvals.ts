@@ -16,6 +16,29 @@ export function canAllowAlways(a: Approval): boolean {
   return a.source === 'owned' && a.allow_always === true && !a.questions;
 }
 
+// A pane can be open before its live feed has delivered a particular question.
+let mountedCards: ReadonlyMap<string, number> = new Map();
+const cardListeners = new Set<() => void>();
+export const paneCards = {
+  snapshot: () => mountedCards,
+  subscribe(listener: () => void) {
+    cardListeners.add(listener);
+    return () => { cardListeners.delete(listener); };
+  },
+  mount(id: string) {
+    const change = (delta: number) => {
+      const next = new Map(mountedCards);
+      const count = (next.get(id) ?? 0) + delta;
+      if (count > 0) next.set(id, count);
+      else next.delete(id);
+      mountedCards = next;
+      cardListeners.forEach(listener => listener());
+    };
+    change(1);
+    return () => change(-1);
+  },
+};
+
 /** Whether the global bar leaves this one to the pane that shows its session. */
 export function shownInPane(a: Approval, openKeys: { has: (k: string) => boolean }): boolean {
   return a.source === 'owned' && openKeys.has(`${a.provider}:${a.session_id}`);

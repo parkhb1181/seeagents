@@ -120,6 +120,7 @@ export const Transcript = memo(function Transcript({
 }) {
   const { t, lang } = useT();
   const health = useLiveSelect(feed, snap => snap?.turn_health);
+  const hasQuestion = useLiveSelect(feed, snap => snap?.approvals?.some(a => a.questions?.length) ?? false);
   const box = useRef<HTMLDivElement>(null);
   const inner = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -387,7 +388,7 @@ export const Transcript = memo(function Transcript({
                 <span />
                 <span />
               </span>
-              <span>{health ? t(health.provider_active ? 'tx.quietActive' : 'tx.quietUnverified', {
+              <span>{hasQuestion ? t('approvals.asks') : health ? t(health.provider_active ? 'tx.quietActive' : 'tx.quietUnverified', {
                 time: new Date(health.last_progress_at).toLocaleTimeString(lang, { hour: '2-digit', minute: '2-digit' }),
               }) : t(pending.some(p => p.state === 'sending' || p.state === 'sent') ? 'tx.activity.thinking'
                 : activityLabel(blocks.at(-1), state.events.at(-1), showing && !waiting))}</span>

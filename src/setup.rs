@@ -210,6 +210,9 @@ fn bundled_delegate_skill(bytes: &[u8]) -> bool {
             format!("{:x}", Sha256::digest(bytes)).as_str(),
             "3eeeef341c85057422e4d89e6aab0a487ea4f207c8a67c5af4e43ad64e8b41bd"
                 | "93101a76c80de8fe1bc758b138d914ed1eb6c424c5b32a638a5cb5bcb1520cec"
+                // Before SeeAgents-specific routing (LF and CRLF).
+                | "e4ea432ecef04a496eb4c7e4401b20c9ec96248ded63206689a6ef8655eb5300"
+                | "f102c474e696a98255c3c111b4a7af2d02811f93b047adde3aa0e8be1db414c7"
                 // Before the timeout advice (LF, and CRLF as built from a Windows checkout).
                 | "01bb8c5eed8ce0f5c2e676ceb7262a5a5712f9c4b803c108d1962d4a5b779c9a"
                 | "85a4647483694f47de985701fbbf42ff662ec6192fd0489a6e0a844c7a2fe3bc"

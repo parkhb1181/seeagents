@@ -595,7 +595,18 @@ async fn answer_if_current(
             if !fits {
                 return None;
             }
-            Some((p.answer.take(), owned))
+            let provider = match p.approval.provider.as_str() {
+                "claude" => "claude",
+                "codex" => "codex",
+                "antigravity" => "antigravity",
+                _ => "other",
+            };
+            Some((
+                p.answer.take(),
+                owned,
+                provider,
+                p.approval.questions.is_some(),
+            ))
         })
     };
     let taken = match auto {
@@ -608,17 +619,18 @@ async fn answer_if_current(
         None => claim(),
     };
     match taken {
-        Some((Some(tx), owned)) => {
+        Some((Some(tx), owned, provider, question)) => {
             if tx(reply).await {
                 if owned {
                     close_owned(id);
                 }
                 AnswerResult::Delivered
             } else {
+                tracing::warn!(provider, question, "approval reply delivery failed");
                 AnswerResult::DeliveryFailed
             }
         }
-        Some((None, true)) => AnswerResult::DeliveryFailed,
+        Some((None, true, _, _)) => AnswerResult::DeliveryFailed,
         _ => AnswerResult::NotFound,
     }
 }
@@ -657,6 +669,9 @@ pub fn open_owned(ask: Ask<'_>, respond: Responder) -> String {
         }),
         None => None,
     };
+    if ask.tool == ASK_TOOL && questions.is_none() {
+        tracing::warn!(provider = "claude", "unsupported question form");
+    }
     let raw = ask.detail.unwrap_or_else(|| match &questions {
         Some(q) => q
             .iter()

@@ -1580,6 +1580,7 @@ async fn read(
                         ));
                     }
                     (None, "elicitation/create") => {
+                        tracing::warn!(provider = "antigravity", "unsupported elicitation request");
                         let _ = peer
                             .tx
                             .send(result_line(&id, json!({ "action": "decline" })));

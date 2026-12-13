@@ -2667,16 +2667,21 @@ async fn get_ports() -> impl IntoResponse {
 #[derive(Deserialize)]
 struct UsageQuery {
     days: Option<u64>,
+    #[serde(default)]
+    details: bool,
 }
 
 /// Tokens and API-equivalent cost per day, model and project, from local logs.
 async fn get_usage(Query(q): Query<UsageQuery>) -> impl IntoResponse {
     let days = q.days.unwrap_or(30);
-    Json(
-        tokio::task::spawn_blocking(move || crate::usage::report(days))
-            .await
-            .unwrap_or_default(),
-    )
+    let report = tokio::task::spawn_blocking(move || crate::usage::detailed_report(days))
+        .await
+        .unwrap_or_default();
+    if q.details {
+        Json(report).into_response()
+    } else {
+        Json(report.rows).into_response()
+    }
 }
 
 #[derive(Deserialize)]

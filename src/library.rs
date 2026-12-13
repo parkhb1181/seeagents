@@ -28,20 +28,41 @@ pub(crate) const LINE_CAP: usize = 512 * 1024;
 /// Read JSONL without ever storing more than one capped record. Poll the deadline
 /// between buffer fills, including while discarding the rest of a large attachment.
 pub(crate) fn transcript_lines<R: BufRead>(
+    reader: R,
+    cap: usize,
+    expired: impl FnMut() -> bool,
+) -> impl Iterator<Item = Vec<u8>> {
+    transcript_records(reader, cap, expired).filter_map(Result::ok)
+}
+
+pub(crate) enum RecordError {
+    Oversized,
+    Unreadable,
+}
+
+pub(crate) fn transcript_records<R: BufRead>(
     mut reader: R,
     cap: usize,
     mut expired: impl FnMut() -> bool,
-) -> impl Iterator<Item = Vec<u8>> {
+) -> impl Iterator<Item = Result<Vec<u8>, RecordError>> {
+    let mut done = false;
     std::iter::from_fn(move || {
         let mut line = Vec::new();
         let mut oversized = false;
         loop {
-            if expired() {
+            if done || expired() {
                 return None;
             }
-            let buf = reader.fill_buf().ok()?;
+            let Ok(buf) = reader.fill_buf() else {
+                done = true;
+                return Some(Err(RecordError::Unreadable));
+            };
             if buf.is_empty() {
-                return (!oversized && !line.is_empty()).then_some(line);
+                done = true;
+                if line.is_empty() && !oversized {
+                    return None;
+                }
+                break;
             }
             let newline = buf.iter().position(|&b| b == b'\n');
             let n = newline.unwrap_or(buf.len());
@@ -51,13 +72,14 @@ pub(crate) fn transcript_lines<R: BufRead>(
             }
             reader.consume(n + usize::from(newline.is_some()));
             if newline.is_some() {
-                if !oversized {
-                    return Some(line);
-                }
-                line.clear();
-                oversized = false;
+                break;
             }
         }
+        Some(if oversized {
+            Err(RecordError::Oversized)
+        } else {
+            Ok(line)
+        })
     })
 }
 

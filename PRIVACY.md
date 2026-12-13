@@ -21,6 +21,11 @@ setting on:
   conversation database and artifacts stay in place. Restoring the transcript brings it back in SeeAgents.
 - Sessions you start, continue, rewind or fork from SeeAgents run the official `claude` / `codex` / `agy` CLI,
   which writes its own transcript as usual. Rewind restores files from that session's checkpoint.
+- **Git checkpoints**: before sending a message to a session it runs in a Git repository or rewinding files,
+  SeeAgents tries to snapshot the session folder, including tracked files and untracked files Git doesn't
+  ignore (untracked files over 20 MiB are left out). It stores commits in the project's own `.git` under `refs/seeagents/checkpoints/<provider>/<session>/<n>`.
+  It keeps the latest 50 per session with no time limit. Use **Move to Trash** in SeeAgents to remove the
+  session's checkpoint refs. Cleanup depends on SeeAgents being able to find and update the repository.
 - **Automatic cross-model delegation** (off by default) puts a skill file in `~/.claude/skills` and
   `~/.codex/skills`, and removes it when turned off.
 - **Phone approvals** (off by default) adds a permission hook to `~/.claude/settings.json`, and removes it when
@@ -40,7 +45,12 @@ setting on:
 
 Conversation content, prompts and file contents leave this computer only through something you start or turn on:
 
-- **Session messages and handoffs** go to the selected agent through its provider. Switching agents sends a summary of recent conversation context to the new provider. Local session mode blocks SeeAgents phone access, external notifications and opening sessions in provider apps. Model requests remain subject to the provider’s retention policy.
+- **Session messages and handoffs** go to the selected agent through its provider. Switching agents sends the
+  new provider the working folder path (up to 512 characters) and excerpts from up to 6 recent user requests
+  (1,500 characters each), 3 replies (1,600 each), 12 distinct recently edited file names (240 each) and
+  3 failed tool results (480 each). SeeAgents always masks detected secrets in this handoff context.
+  Local session mode blocks SeeAgents phone access, external notifications and opening sessions in provider
+  apps. Model requests remain subject to the provider’s retention policy.
 - **Delegation** (`seeagents delegate`, the delegation skill or MCP tool) hands the task text to the other
   provider's official CLI, which sends it to that provider like any session you run yourself.
 - **Phone access**: a paired phone reads and sends session content. Over the relay it is end-to-end encrypted
@@ -61,6 +71,12 @@ in the background, and applies the current secret-redaction setting when display
 tokens or emails.
 
 For chat recovery, `chat-recovery.sqlite3` records send receipts and the last saved reply. Pending message and reply bodies are encrypted. `conversation-links.json` associates the provider session IDs that make up a continued chat. The web UI also keeps local drafts so it can restore an unfinished message after a restart. Provider-managed transcripts remain in the provider’s own log folders.
+
+Each scheduled run's prompt is stored as plain text in `schedules.json` in the app data folder until you
+edit the prompt or delete the schedule. Disabling a schedule keeps its prompt.
+
+SeeAgents copies attached files to `attachments/` in the app data folder (up to 10 MiB per file, permission
+0600 on macOS/Linux). At startup, the server removes copies last modified more than seven days ago.
 
 ## Local API
 

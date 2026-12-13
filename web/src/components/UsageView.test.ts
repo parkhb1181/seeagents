@@ -27,10 +27,27 @@ it('shows new tokens even when two large totals round to the same compact label'
   const read = vi.spyOn(poll, 'usePoll');
   try {
     for (const total of [19_031_552_225, 19_032_475_125]) {
-      read.mockReturnValue({ data: [{ ...row, input: total - 90 }], error: null,
+      read.mockReturnValue({ data: { rows: [{ ...row, input: total - 90 }],
+        skipped: { oversized: 0, unparsable: 0, unreadable_files: 0 } }, error: null,
         loading: false, refresh: vi.fn(), set: vi.fn() });
       expect(renderToStaticMarkup(createElement(UsageView))).toContain(`<strong>${total.toLocaleString('en')}</strong>`);
     }
+  } finally {
+    read.mockRestore();
+  }
+});
+
+it('warns only for partial totals, even when no rows could be read', () => {
+  const read = vi.spyOn(poll, 'usePoll');
+  try {
+    const render = (rows: UsageRow[], oversized: number, unparsable: number, unreadable_files: number) => {
+      read.mockReturnValue({ data: { rows, skipped: { oversized, unparsable, unreadable_files } },
+        error: null, loading: false, refresh: vi.fn(), set: vi.fn() });
+      return renderToStaticMarkup(createElement(UsageView));
+    };
+    expect(render([row], 0, 0, 0)).not.toContain('Totals may be incomplete');
+    expect(render([row], 1, 2, 3)).toContain('Totals may be incomplete (6 skipped)');
+    expect(render([], 0, 0, 1)).toContain('Totals may be incomplete (1 skipped)');
   } finally {
     read.mockRestore();
   }

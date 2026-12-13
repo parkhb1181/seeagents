@@ -60,6 +60,13 @@ pub struct Schedule {
     pub last_error: Option<String>,
     #[serde(default)]
     pub runs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claimed_at: Option<DateTime<Utc>>,
+    /// Advance recurring schedules past a failed occurrence without counting a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    failed_attempts: u32,
 }
 
 /// An existing session a schedule continues.
@@ -155,7 +162,7 @@ fn next_at_time<Tz: TimeZone>(
 /// When `s` runs next, counted from its last run (or creation); `None` when it never
 /// will (a one-time schedule that already ran).
 fn next_run_in<Tz: TimeZone>(tz: &Tz, s: &Schedule) -> Option<DateTime<Utc>> {
-    let from = s.last_run.unwrap_or(s.created_at);
+    let from = s.failed_at.or(s.last_run).unwrap_or(s.created_at);
     match &s.when {
         When::Once { at } => s.last_run.is_none().then_some(*at),
         When::Daily { time } => next_at_time(tz, from, parse_time(time)?, None),
@@ -180,7 +187,25 @@ impl Store {
     fn load(data_dir: &Path) -> Store {
         let file = data_dir.join(FILE);
         let (list, load_error) = match Self::read(&file) {
-            Ok(list) => (list, None),
+            Ok(mut list) => {
+                // The agent may have started just before the crash. Never replay
+                // an unacknowledged launch automatically.
+                let mut recovered = false;
+                for s in &mut list {
+                    if let Some(at) = s.claimed_at.take() {
+                        s.last_error = Some("Scheduled run did not start or its start could not be confirmed. Check the session before retrying.".into());
+                        s.failed_at = Some(at);
+                        if matches!(s.when, When::Once { .. }) {
+                            s.enabled = false;
+                        }
+                        recovered = true;
+                    }
+                }
+                if recovered && let Err(error) = persist(&file, &list) {
+                    tracing::error!(%error, "could not persist interrupted schedules");
+                }
+                (list, None)
+            }
             Err(error) => {
                 tracing::error!(%error, "cannot safely load schedules; writes are disabled");
                 (Vec::new(), Some(error.to_string()))
@@ -230,7 +255,7 @@ fn current() -> Option<&'static Store> {
 
 /// Load `<data_dir>/schedules.json` (once per process).
 pub fn init(data_dir: &Path) {
-    let _ = store().set(Store::load(data_dir));
+    store().get_or_init(|| Store::load(data_dir));
 }
 
 fn persist(file: &Path, list: &[Schedule]) -> Result<(), String> {
@@ -256,7 +281,11 @@ fn with<T>(f: impl FnOnce(&mut Vec<Schedule>) -> Result<T, String>) -> Result<T,
 
 fn view(s: &Schedule) -> ScheduleView {
     ScheduleView {
-        next_run: if s.enabled { next_run(s) } else { None },
+        next_run: if s.enabled && s.claimed_at.is_none() {
+            next_run(s)
+        } else {
+            None
+        },
         schedule: s.clone(),
     }
 }
@@ -292,6 +321,7 @@ fn validate(input: &ScheduleInput) -> Result<(), String> {
 pub fn create(input: ScheduleInput) -> Result<ScheduleView, String> {
     validate(&input)?;
     with(|list| {
+        require_future(&input.when)?;
         // The limit banner can be open in several windows. Return the pending
         // continuation rather than enqueueing the same session twice.
         if input.enabled
@@ -327,6 +357,9 @@ pub fn create(input: ScheduleInput) -> Result<ScheduleView, String> {
             last_run: None,
             last_error: None,
             runs: 0,
+            claimed_at: None,
+            failed_at: None,
+            failed_attempts: 0,
         };
         list.push(s.clone());
         Ok(view(&s))
@@ -345,32 +378,43 @@ pub fn update(id: &str, input: ScheduleInput) -> Result<ScheduleView, String> {
         s.model = input.model.filter(|m| !m.trim().is_empty());
         s.effort = input.effort.filter(|e| !e.trim().is_empty());
         s.when = input.when;
-        apply_enabled(s, input.enabled);
+        apply_enabled(s, input.enabled, timing_changed)?;
         s.resume = input.resume;
-        if timing_changed {
-            // A new timing counts from now: editing must not fire it immediately.
-            s.created_at = Utc::now();
-            s.last_run = None;
-        }
         Ok(view(s))
     })
 }
 
-fn apply_enabled(s: &mut Schedule, enabled: bool) {
-    if enabled && !s.enabled {
+fn require_future(when: &When) -> Result<(), String> {
+    if matches!(when, When::Once { at } if *at <= Utc::now()) {
+        return Err("past_time".into());
+    }
+    Ok(())
+}
+
+fn apply_enabled(s: &mut Schedule, enabled: bool, timing_changed: bool) -> Result<(), String> {
+    if s.claimed_at.is_some() {
+        return Err("already_starting".into());
+    }
+    if timing_changed || (enabled && !s.enabled) {
         // Turning it back on does not catch up on runs missed while it was off.
+        require_future(&s.when)?;
         s.created_at = Utc::now();
-        if !matches!(s.when, When::Once { .. }) {
-            s.last_run = None;
+        s.last_run = None;
+        s.failed_at = None;
+        s.failed_attempts = 0;
+        s.last_error = None;
+        if matches!(s.when, When::Once { .. }) {
+            s.runs = 0;
         }
     }
     s.enabled = enabled;
+    Ok(())
 }
 
 pub fn set_enabled(id: &str, enabled: bool) -> Result<ScheduleView, String> {
     with(|list| {
         let s = list.iter_mut().find(|s| s.id == id).ok_or("not_found")?;
-        apply_enabled(s, enabled);
+        apply_enabled(s, enabled, false)?;
         Ok(view(s))
     })
 }
@@ -387,50 +431,79 @@ pub fn delete(id: &str) -> Result<(), String> {
     })
 }
 
-/// Mark `id` as run now (so it is not started twice) and return what to start.
+/// Persist the reservation before launching, without recording a successful start.
 fn claim(id: &str, now: DateTime<Utc>, only_if_due: bool) -> Result<Schedule, String> {
     with(|list| {
         let s = list.iter_mut().find(|s| s.id == id).ok_or("not_found")?;
+        if s.claimed_at.is_some() {
+            return Err("already_starting".into());
+        }
         if only_if_due && !is_due(s, now) {
             return Err("not_due".into());
         }
-        s.last_run = Some(now);
-        s.runs = s.runs.saturating_add(1);
-        s.last_error = None;
-        if matches!(s.when, When::Once { .. }) {
-            s.enabled = false;
-        }
+        s.claimed_at = Some(now);
         Ok(s.clone())
     })
 }
 
-/// Note a failed start. `retry` is the claim time of an automatic run: a one-time
-/// schedule still in that claimed state is armed again a little later.
-fn record_error(id: &str, error: String, retry: Option<DateTime<Utc>>) {
-    let _ = with(|list| {
-        if let Some(s) = list.iter_mut().find(|s| s.id == id) {
+fn finish_start(
+    claim: &Schedule,
+    automatic: bool,
+    result: Result<(), String>,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    with(|list| {
+        let Some(s) = list.iter_mut().find(|s| s.id == claim.id) else {
+            return Ok(());
+        };
+        if s.claimed_at.is_none() || s.claimed_at != claim.claimed_at {
+            return Ok(());
+        }
+        s.claimed_at = None;
+        let once = matches!(s.when, When::Once { .. });
+        if let Err(error) = result {
             s.last_error = Some(error.chars().take(300).collect());
-            if let Some(claimed) = retry
-                && matches!(s.when, When::Once { .. })
-                && !s.enabled
-                && s.last_run == Some(claimed)
-                && s.runs < ONCE_MAX_RUNS
-            {
-                s.when = When::Once {
-                    at: claimed + ChronoDuration::minutes(ONCE_RETRY_MINUTES),
-                };
-                s.last_run = None;
-                s.enabled = true;
+            s.failed_at = Some(now);
+            if once {
+                s.failed_attempts = s.failed_attempts.saturating_add(1);
+                if automatic && s.failed_attempts < ONCE_MAX_RUNS {
+                    s.when = When::Once {
+                        at: now + ChronoDuration::minutes(ONCE_RETRY_MINUTES),
+                    };
+                } else {
+                    s.enabled = false;
+                }
+            }
+        } else {
+            s.last_run = Some(now);
+            s.runs = s.runs.saturating_add(1);
+            s.last_error = None;
+            s.failed_at = None;
+            s.failed_attempts = 0;
+            if once {
+                s.enabled = false;
             }
         }
         Ok(())
-    });
+    })
 }
 
 /// Start a claimed schedule. `automatic`: started by the ticker, so a failed
 /// one-time run is retried.
-async fn start(s: Schedule, automatic: bool) {
-    let retry = s.last_run.filter(|_| automatic);
+async fn start(s: Schedule, automatic: bool) -> Result<(), String> {
+    let result = launch(&s).await;
+    if let Err(error) = &result {
+        tracing::warn!(schedule = %s.id, %error, "scheduled start failed");
+    } else {
+        tracing::info!(schedule = %s.id, "scheduled start confirmed");
+    }
+    let now = Utc::now();
+    tokio::task::spawn_blocking(move || finish_start(&s, automatic, result, now))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+async fn launch(s: &Schedule) -> Result<(), String> {
     if let Some(r) = &s.resume {
         let req = crate::sessions::SendSessionPromptReq {
             provider: s.provider,
@@ -446,7 +519,7 @@ async fn start(s: Schedule, automatic: bool) {
             fork: false,
             resume_at: None,
         };
-        match crate::sessions::send_prompt_to_session(req)
+        return crate::sessions::send_prompt_to_session(req)
             .await
             .and_then(|r| {
                 if r.auto_sent {
@@ -454,14 +527,7 @@ async fn start(s: Schedule, automatic: bool) {
                 } else {
                     Err("Scheduled prompt was not sent".to_owned())
                 }
-            }) {
-            Ok(()) => tracing::info!(schedule = %s.id, "scheduled continue sent"),
-            Err(e) => {
-                tracing::warn!(schedule = %s.id, error = %e, "scheduled continue failed");
-                let _ = tokio::task::spawn_blocking(move || record_error(&s.id, e, retry)).await;
-            }
-        }
-        return;
+            });
     }
     let req = crate::sessions::StartNewSessionReq {
         provider: s.provider,
@@ -475,13 +541,7 @@ async fn start(s: Schedule, automatic: bool) {
         permission: None,
         account: None,
     };
-    match crate::sessions::start_new_session(req).await {
-        Ok(_) => tracing::info!(schedule = %s.id, "scheduled session started"),
-        Err(e) => {
-            tracing::warn!(schedule = %s.id, error = %e, "scheduled session failed");
-            let _ = tokio::task::spawn_blocking(move || record_error(&s.id, e, retry)).await;
-        }
-    }
+    crate::sessions::start_new_session(req).await.map(|_| ())
 }
 
 /// Start `id` now, whatever its timing.
@@ -490,7 +550,7 @@ pub async fn run_now(id: &str) -> Result<ScheduleView, String> {
     let s = tokio::task::spawn_blocking(move || claim(&id, Utc::now(), false))
         .await
         .map_err(|e| e.to_string())??;
-    start(s.clone(), false).await;
+    start(s.clone(), false).await?;
     Ok(tokio::task::spawn_blocking(list)
         .await
         .unwrap_or_default()
@@ -500,7 +560,7 @@ pub async fn run_now(id: &str) -> Result<ScheduleView, String> {
 }
 
 fn is_due(s: &Schedule, now: DateTime<Utc>) -> bool {
-    s.enabled && next_run(s).is_some_and(|n| n <= now)
+    s.enabled && s.claimed_at.is_none() && next_run(s).is_some_and(|n| n <= now)
 }
 
 /// Ids due at `now`.
@@ -528,8 +588,10 @@ pub async fn tick() {
     stream::iter(ids)
         .for_each_concurrent(4, |id| async move {
             let claimed = tokio::task::spawn_blocking(move || claim(&id, Utc::now(), true)).await;
-            if let Ok(Ok(s)) = claimed {
-                start(s, true).await;
+            if let Ok(Ok(s)) = claimed
+                && let Err(error) = start(s, true).await
+            {
+                tracing::error!(%error, "could not record scheduled start");
             }
         })
         .await;
@@ -556,6 +618,9 @@ mod tests {
             last_run: None,
             last_error: None,
             runs: 0,
+            claimed_at: None,
+            failed_at: None,
+            failed_attempts: 0,
         }
     }
 
@@ -665,7 +730,7 @@ mod tests {
     #[test]
     fn due_claim_rechecks_state_and_commits_only_after_persisting() {
         let dir = std::env::temp_dir().join(format!("seeagents-claim-{}", uuid::Uuid::new_v4()));
-        let now = utc("2026-03-01T00:00:00Z");
+        let now = Utc::now() + ChronoDuration::hours(1);
         let s = sched(When::Once { at: now }, now);
         persist(&dir.join(FILE), std::slice::from_ref(&s)).unwrap();
         TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
@@ -687,37 +752,100 @@ mod tests {
         assert!(claim("s", later, true).is_err());
         assert_eq!(list()[0].schedule.runs, 0);
         std::fs::remove_dir(dir.join(FILE)).unwrap();
-        assert_eq!(claim("s", later, false).unwrap().runs, 1);
+        assert_eq!(claim("s", later, false).unwrap().runs, 0);
         assert!(claim("s", later, true).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_claim_survives_restart_without_replay() {
+        let dir = std::env::temp_dir().join(format!("seeagents-crash-{}", uuid::Uuid::new_v4()));
+        let now = Utc::now();
+        persist(&dir.join(FILE), &[sched(When::Once { at: now }, now)]).unwrap();
+        let restart = || TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
+        restart();
+        let pending = claim("s", now, true).unwrap();
+        assert!(pending.enabled);
+        assert!(claim("s", now, false).is_err());
+        for _ in 0..2 {
+            restart();
+            let s = &list()[0].schedule;
+            assert_eq!((s.last_run, s.runs), (None, 0));
+            assert!(s.last_error.as_deref().unwrap().contains("did not start"));
+            assert!(claim("s", now, true).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn once_reenable_and_reschedule_require_future_and_reset_cycle() {
+        let dir = std::env::temp_dir().join(format!("seeagents-cycle-{}", uuid::Uuid::new_v4()));
+        let now = Utc::now();
+        let at = now + ChronoDuration::hours(2);
+        persist(&dir.join(FILE), &[sched(When::Once { at }, now)]).unwrap();
+        TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
+        let early = claim("s", now, false).unwrap();
+        finish_start(&early, false, Ok(()), now).unwrap();
+        let fresh = set_enabled("s", true).unwrap();
+        assert_eq!(fresh.next_run, Some(at));
+        assert_eq!((fresh.schedule.last_run, fresh.schedule.runs), (None, 0));
+        assert!(claim("s", now, true).is_err());
+        let run = claim("s", at, true).unwrap();
+        finish_start(&run, true, Ok(()), at).unwrap();
+        assert!(claim("s", at, true).is_err());
+        assert_eq!(list()[0].schedule.runs, 1);
+        assert!(!list()[0].schedule.enabled);
+        let input = |at| ScheduleInput {
+            name: "new".into(),
+            provider: ProviderKind::Claude,
+            cwd: dir.display().to_string(),
+            prompt: "p".into(),
+            model: None,
+            effort: None,
+            when: When::Once { at },
+            enabled: true,
+            resume: None,
+        };
+        let past = now - ChronoDuration::hours(1);
+        assert_eq!(create(input(past)).unwrap_err(), "past_time");
+        assert_eq!(update("s", input(past)).unwrap_err(), "past_time");
+        with(|list| {
+            list[0].when = When::Once { at: past };
+            list[0].failed_attempts = ONCE_MAX_RUNS;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(set_enabled("s", true).unwrap_err(), "past_time");
+        assert!(!list()[0].schedule.enabled);
+        let edited = update("s", input(at)).unwrap();
+        assert_eq!(edited.next_run, Some(at));
+        assert_eq!(edited.schedule.failed_attempts, 0);
+        assert_eq!(edited.schedule.runs, 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn a_failed_one_time_run_is_retried_a_few_times() {
         let dir = std::env::temp_dir().join(format!("seeagents-retry-{}", uuid::Uuid::new_v4()));
-        let mut now = utc("2026-03-01T00:00:00Z");
+        let mut now = Utc::now() + ChronoDuration::hours(1);
         persist(&dir.join(FILE), &[sched(When::Once { at: now }, now)]).unwrap();
         TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
         for _ in 0..ONCE_MAX_RUNS {
             let s = claim("s", now, true).unwrap();
-            record_error("s", "busy".into(), s.last_run);
+            finish_start(&s, true, Err("busy".into()), now).unwrap();
             now += ChronoDuration::minutes(ONCE_RETRY_MINUTES);
         }
         let s = &list()[0];
-        assert_eq!(s.schedule.runs, ONCE_MAX_RUNS);
+        assert_eq!(s.schedule.failed_attempts, ONCE_MAX_RUNS);
+        assert_eq!((s.schedule.last_run, s.schedule.runs), (None, 0));
         assert!(!s.schedule.enabled, "gives up after the last try");
         assert_eq!(s.schedule.last_error.as_deref(), Some("busy"));
         // A manual "run now" that fails is not retried behind the user's back.
         set_enabled("s", true).unwrap();
-        with(|l| {
-            l[0].runs = 0;
-            l[0].last_run = None;
-            Ok(())
-        })
-        .unwrap();
-        claim("s", now, false).unwrap();
-        record_error("s", "busy".into(), None);
-        assert!(next_run(&list()[0].schedule).is_none());
+        let manual = claim("s", now, false).unwrap();
+        assert_eq!(manual.failed_attempts, 0);
+        finish_start(&manual, false, Err("busy".into()), now).unwrap();
+        assert!(list()[0].next_run.is_none());
         TEST_STORE.with(|c| c.set(None));
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -15,6 +15,12 @@ export function canStopTurn(managed: boolean, status: AgentStatus, liveRunning: 
   return managed && (status === 'running' || liveRunning);
 }
 
+/** Sends still on their way (sending, or sent and not yet in the transcript). Failed and
+ * unconfirmed bubbles offer their own Retry / Remove and do not hold handoff or the queue. */
+export function inFlightMessages(pending: readonly { state: string }[]): number {
+  return pending.filter(p => p.state === 'sending' || p.state === 'sent').length;
+}
+
 export function handoffBlockReason(state: { needsInput: boolean; pendingMessages: number; childRunning: boolean; running: boolean }) {
   if (state.needsInput) return 'handover.input';
   if (state.pendingMessages > 0) return 'handover.messages';

@@ -1,11 +1,11 @@
 import { Thumbnail } from './MessageImages';
 import { MaskedContent } from './MaskedContent';
 import { IconButton, EmptyState } from './common';
-import { memo, useEffect, useId, useMemo, useRef, useState, useImperativeHandle, type Ref, type KeyboardEvent } from 'react';
+import { memo, useEffect, useId, useMemo, useRef, useState, useImperativeHandle, useSyncExternalStore, type Ref, type KeyboardEvent } from 'react';
 import { CornerDownLeft, FileText, Plus, Square, SquareArrowOutUpRight, X } from 'lucide-react';
-import { canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, watchQueue, type QueueEntry } from '../lib/sessionQueue';
-import { api, ApiError, MOCK } from '../api';
-import { approvalsFor } from '../lib/approvals';
+import { canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, watchQueue, type QueueEntry } from '../lib/sessionQueue';
+import { api, ApiError, isNotShared, MOCK } from '../api';
+import { approvalList, approvalsFor, hookAsksFor } from '../lib/approvals';
 import { VoiceInput } from './VoiceInput';
 import { phoneMode } from '../lib/phone';
 import { attachedFilename, imageForUpload, attachmentLines, MAX_FILE_BYTES, PHONE_MAX_BYTES } from '../lib/attach';
@@ -14,14 +14,15 @@ import { sessionKey } from '../lib/status';
 import { useSessionMeta, useSettings } from '../state/app';
 import { fmtTokens } from './ContextRing';
 import { ComposerFooter } from './ComposerFooter';
-import { ModelCard, sessionPick, startChoice } from './ModelCard';
+import { ModelCard, modelLabel, sessionPick, startChoice } from './ModelCard';
 import { PermissionBar, PermissionLoad, PermissionMenu, useDraftPermissions } from './PermissionModes';
 import type { BoardProvider, ChatEvent, BoardSession, PaneRef, ShellResp, SlashCommand } from '../types';
 import { Menu, type MenuItem } from './Menu';
 import type { LiveSnapshot } from '../lib/live';
 import { jsonEqual, useLiveSelect, type LiveStore } from '../lib/useLive';
 import { autosizeStep } from '../lib/autosize';
-import { RichText, StatusDot } from './ui';
+import { ConfirmDialog, RichText, StatusDot } from './ui';
+import { agentNames, handoffTargets } from '../lib/conversations';
 import { copyText, recallStep, resumeCommand } from '../lib/actions';
 import { canStopTurn, deliveredTo } from '../lib/pane';
 import { PaneAsks } from './Approvals';
@@ -30,6 +31,7 @@ import { hasRecoveryRow, prepareRecovery } from '../lib/recoveryStorage';
 import { freshInsert, readDraft, saveDraft, type DraftImage } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 import { SessionAgents, type OpenAgent } from './AgentsButton';
+import { errorText } from '../lib/apiError';
 
 /** Text handed to the composer from elsewhere in the pane; `seq` changes each time. */
 export interface ComposerInsert {
@@ -170,6 +172,8 @@ export const SessionComposer = memo(function SessionComposer({
   };
   const [forkNext, setForkNext] = useState(false);
   const [newNext, setNewNext] = useState(false);
+  // Set by a queued `/fork` or `/new`: only then do queued messages take that mode.
+  const [modeFromQueue, setModeFromQueue] = useState(false);
   const draftPermission = useDraftPermissions(session.provider, phoneActive && phoneReady && newNext);
   const attaching = images.filter(image => !image.path).length;
   const [plusOpen, setPlusOpen] = useState(false);
@@ -229,6 +233,13 @@ export const SessionComposer = memo(function SessionComposer({
   const locked = (needs && session.needs?.tool !== 'request_user_input_async') || !phoneReady;
   const appKey = writerLabelKey(session.writer_app);
   const app = appKey ? t(appKey) : (session.writer_app as string);
+  // Why the box is closed, and what to do about it (a bare "can't send" says neither).
+  // A Claude Code hook request is shown as a card in the pane (not on a phone), so the
+  // box points there instead of at the other app's window.
+  const hookList = useSyncExternalStore(approvalList.subscribe, approvalList.get, approvalList.get);
+  const paneHookAsk = !phoneMode() && hookAsksFor(hookList, session.provider, session.id).length > 0;
+  const lockedReason = asks.length > 0 || paneHookAsk ? t('composer.phLockedAsk')
+    : needs && !session.managed ? t('composer.phLockedWindow', { app }) : needs ? t('composer.phLockedAsk') : t('composer.phLocked');
 
   // A phone cannot run shell commands on the computer (not in its allow-list).
   const onPhone = phoneMode();
@@ -261,7 +272,21 @@ export const SessionComposer = memo(function SessionComposer({
   }, [text]);
 
   // Refresh when opening the picker: an ACP session may advertise commands later.
-  const localSessionsOnly = useSettings().settings.privacy.localSessionsOnly;
+  const { settings: appSettings, patch: patchSettings } = useSettings();
+  const localSessionsOnly = appSettings.privacy.localSessionsOnly;
+  const phoneKey = `${session.provider}:${session.id}`;
+  const phoneShared = (appSettings.phoneSessions ?? []).includes(phoneKey);
+  /** `/phone`: share this session with a paired phone (local session mode), or stop. */
+  const togglePhone = () => {
+    const list = appSettings.phoneSessions ?? [];
+    // The desktop keeps at most 50 shared sessions and only plain ids (settings.rs).
+    if (!phoneShared && (list.length >= 50 || !/^[A-Za-z0-9_-]{1,128}$/.test(session.id))) {
+      setNotice({ tone: 'error', text: t('composer.phoneLimit') });
+      return;
+    }
+    patchSettings({ phoneSessions: phoneShared ? list.filter(k => k !== phoneKey) : [...list, phoneKey] });
+    setNotice({ tone: 'ok', text: t(phoneShared ? 'composer.phoneUnshared' : localSessionsOnly ? 'composer.phoneShared' : 'composer.phoneSharedOpen') });
+  };
   const wantCommands = text.startsWith('/');
   useEffect(() => {
     setCommands(null);
@@ -273,15 +298,22 @@ export const SessionComposer = memo(function SessionComposer({
     );
     return () => { active = false; };
   }, [wantCommands, phoneActive, phoneReady, session.provider, session.cwd, session.id, localSessionsOnly]);
-  const appNames = ['model', 'effort', 'new', 'stop', 'pwd', 'rename', 'context', 'recap'];
+  const handoffTo = handoffTargets(session.provider, appSettings.providers);
+  // Local session mode: a phone reaches only the shared sessions; the desktop refuses a
+  // new one, and a branch (a new, unshared session) could not be read back.
+  const canNew = !(onPhone && localSessionsOnly);
+  const canFork = canNew && session.provider !== 'antigravity';
+  const appNames = ['model', 'effort', ...(canNew ? ['new'] : []), 'stop', 'pwd', 'rename', 'context', 'recap'];
   if (handoff) appNames.push('handoff');
-  if (session.provider !== 'antigravity') appNames.push('fork');
-  const canCompact = !onPhone && managed && session.provider !== 'antigravity';
-  if (!onPhone) {
-    appNames.push('review', 'diff', 'terminal');
-    if (session.provider === 'codex') appNames.push('goal');
-    if (canCompact) appNames.push('compact');
-  }
+  if (canFork) appNames.push('fork');
+  if (!onPhone) appNames.push('phone');
+  // A phone may read the diff, summarise and set a Codex goal (the desktop's phone
+  // allow-list); it has no terminal.
+  const canCompact = managed && session.provider !== 'antigravity';
+  appNames.push('review', 'diff');
+  if (!onPhone) appNames.push('terminal');
+  if (session.provider === 'codex') appNames.push('goal');
+  if (canCompact) appNames.push('compact');
   const localCommands: SlashCommand[] = appNames.map(name => ({ name, kind: 'app', scope: 'app', description: '', insert: '' }));
   const catalog = [...localCommands, ...(commands ?? []).filter(c => !appNames.includes(c.name) &&
     c.kind !== 'app' && (!onPhone || c.kind !== 'native'))];
@@ -289,7 +321,8 @@ export const SessionComposer = memo(function SessionComposer({
     slashQuery === null
       ? []
       : catalog
-          .filter((c) => c.name.toLowerCase().includes(slashQuery));
+          // `/handoff` still runs when typed; the footer's agent marks are the visible way.
+          .filter((c) => c.name !== 'handoff' && c.name.toLowerCase().includes(slashQuery));
   const activeSlash = Math.min(slashAt, shown.length - 1);
   useEffect(() => setSlashAt(0), [slashQuery]);
   useEffect(() => {
@@ -297,7 +330,7 @@ export const SessionComposer = memo(function SessionComposer({
   }, [slashId, activeSlash]);
 
   const fail = (e: unknown) =>
-    setNotice({ tone: 'error', text: t('composer.sendError', { msg: e instanceof Error ? e.message : String(e) }) });
+    setNotice({ tone: 'error', text: isNotShared(e) ? t('phoneApp.notShared') : t('composer.sendError', { msg: errorText(t, e) }) });
 
   const menuDraft = useRef<{ text: string; start: number; end: number } | null>(null);
   const finishMenu = (replacement?: string) => {
@@ -321,7 +354,7 @@ export const SessionComposer = memo(function SessionComposer({
     finishMenu();
     api.runShell(session.cwd, command).then(
       (result) => setRuns((r) => r.map((x) => (x.id === id ? { ...x, result } : x))),
-      (e: unknown) => setRuns((r) => r.map((x) => (x.id === id ? { ...x, error: e instanceof Error ? e.message : String(e) } : x))),
+      (e: unknown) => setRuns((r) => r.map((x) => (x.id === id ? { ...x, error: errorText(t, e) } : x))),
     );
   };
 
@@ -356,7 +389,7 @@ export const SessionComposer = memo(function SessionComposer({
         result => setImages(list => list.map(item => item.id === id ? { id, ...result } : item)),
         (e: unknown) => {
           setImages(list => list.filter(item => item.id !== id));
-          setNotice({ tone: 'error', text: t('composer.attachFailed', { msg: e instanceof Error ? e.message : String(e) }) });
+          setNotice({ tone: 'error', text: t('composer.attachFailed', { msg: errorText(t, e) }) });
         },
       );
     }
@@ -377,8 +410,11 @@ export const SessionComposer = memo(function SessionComposer({
   const autoFollowUp = acceptsTurnInput && !text.trimStart().startsWith('/') && !bash;
   const queueAction = queue.length > 0 || (!autoFollowUp && (waitingForTurn || busy));
   const shouldQueue = () => waitingForTurn || busy || sendLock.current || queueEntries(key).length > 0;
-  const send = (override?: string, queued?: Extract<QueueEntry, { kind: 'message' }>, mode: 'auto' | 'now' | 'wait' = 'auto') => {
+  const send = (override?: string, queued?: Extract<QueueEntry, { kind: 'message' }>, mode: 'auto' | 'now' = 'auto') => {
     const immediate = mode === 'now';
+    // A queued message follows a `/fork` or `/new` queued before it, never a mode the
+    // draft has switched on since (that would send it to another session).
+    const queuedMode = queued && !immediate ? queuedMessageMode({ fork: forkNext, fresh: newNext, fromQueue: modeFromQueue }) : null;
     const raw = (override ?? text).trim();
     if ((!raw && (override !== undefined || images.length === 0)) || locked || (override === undefined && attaching > 0)) return;
     if (override === undefined && bash) {
@@ -399,8 +435,8 @@ export const SessionComposer = memo(function SessionComposer({
         if (!commands) return;
       }
     }
-    if (!immediate && newNext && (override === undefined || queued)) return startNew(queued);
-    const payload: Parameters<typeof api.sendPrompt>[0] = queued ? { ...queued.payload, ...(!immediate && forkNext ? { fork: true, route: undefined } : {}) } : {
+    if (newNext && (queued ? queuedMode === 'new' : override === undefined)) return startNew(queued);
+    const payload: Parameters<typeof api.sendPrompt>[0] = queued ? { ...queued.payload, ...(queuedMode === 'fork' ? { fork: true, route: undefined } : {}) } : {
       provider: session.provider,
       session_id: session.id,
       cwd: session.cwd,
@@ -408,8 +444,8 @@ export const SessionComposer = memo(function SessionComposer({
       ...choice,
       ...((override === undefined && forkNext) || takeOver ? { fork: true } : live ? { route: 'live' as const } : {}),
     };
-    if (!immediate && !queued && (mode === 'wait' || shouldQueue())) {
-      if (!saveToQueue({ kind: 'message', text: raw || payload.prompt, payload, joinTurn: mode === 'auto' && acceptsTurnInput })) return;
+    if (!immediate && !queued && shouldQueue()) {
+      if (!saveToQueue({ kind: 'message', text: raw || payload.prompt, payload, joinTurn: acceptsTurnInput })) return;
       if (override === undefined) {
         setText('');
         setImages(() => []);
@@ -445,7 +481,8 @@ export const SessionComposer = memo(function SessionComposer({
       setImages((current) => (current.length ? current : images));
     };
     if (!holdDraft) clearSubmitted();
-    if (override === undefined || (queued && !immediate)) setForkNext(false);
+    if (override === undefined || queuedMode === 'fork') setForkNext(false);
+    if (queuedMode === 'fork') setModeFromQueue(false);
     setNotice(null);
     let manualPaste = false;
     const deliver = () => {
@@ -489,6 +526,13 @@ export const SessionComposer = memo(function SessionComposer({
           if (done) setNotice({ tone: 'ok', text: done });
         })
         .catch((e: unknown) => {
+          if (e instanceof ApiError && e.status === 413) {
+            if (override === undefined) restoreSubmitted();
+            outbox.failed(pendingId, t('composer.tooLong'), deliver);
+            setNotice({ tone: 'error', text: t('composer.tooLong') });
+            if (queued) throw e;
+            return;
+          }
           fail(e);
           // The failed message (with Retry) holds it now, as for the other agents.
           if (holdDraft && !localCopyMissing) clearSubmitted();
@@ -502,11 +546,12 @@ export const SessionComposer = memo(function SessionComposer({
     });
   };
 
-  const beginNew = () => {
+  const beginNew = (fromQueue = false) => {
     if (!phoneReady) return;
     if (!newNext) draftPermission.reset(session.provider);
     setForkNext(false);
     setNewNext(true);
+    setModeFromQueue(fromQueue);
     setNotice({ tone: 'ok', text: t('composer.newHint') });
     input.current?.focus();
   };
@@ -528,6 +573,7 @@ export const SessionComposer = memo(function SessionComposer({
           setImages((current) => current.filter((image) => !images.includes(image)));
         }
         setNewNext(false);
+        setModeFromQueue(false);
         // Known at once (Claude): show the new conversation here, keeping the chosen model.
         const chosen = startChoice(options);
         if (r.session_id && chosen) update(sessionKey({ provider: session.provider, id: r.session_id }), chosen);
@@ -548,9 +594,17 @@ export const SessionComposer = memo(function SessionComposer({
     ).finally(() => { stopLock.current = false; setStopping(false); refreshBoard(); });
   };
 
+  const [handoffTarget, setHandoffTarget] = useState<BoardProvider | null>(null);
+  const runHandoff = (target: BoardProvider) => {
+    if (!handoff || sendLock.current) return;
+    sendLock.current = true;
+    setBusy(true);
+    return handoff(target).finally(() => { sendLock.current = false; setBusy(false); });
+  };
+
   const pick = (c: SlashCommand, args = '', deferred = false) => {
     const needsArgs = c.kind === 'app' && !args.trim() && ['rename', 'handoff'].includes(c.name);
-    if (!deferred && !needsArgs && (c.kind === 'app' || c.kind === 'native') && c.name !== 'stop' && shouldQueue()) {
+    if (!deferred && !needsArgs && (c.kind === 'app' || c.kind === 'native') && c.name !== 'stop' && c.name !== 'phone' && shouldQueue()) {
       if (!saveToQueue({ kind: 'command', text: '/' + c.name + (args ? ' ' + args : ''), command: c, args })) return;
       finishMenu();
       return;
@@ -573,6 +627,11 @@ export const SessionComposer = memo(function SessionComposer({
         setNotice({ tone: 'ok', text: title });
         return;
       }
+      if (c.name === 'phone') {
+        finish();
+        togglePhone();
+        return;
+      }
       if (c.name === 'handoff') {
         const target = args.trim().toLowerCase().replace(/^gemini$/, 'antigravity');
         if (!args.trim()) {
@@ -581,16 +640,12 @@ export const SessionComposer = memo(function SessionComposer({
           input.current?.focus();
           return;
         }
-        if (!handoff || handoffBlocked || !['codex', 'claude', 'antigravity'].includes(target) || target === session.provider) {
+        if (!handoff || handoffBlocked || !handoffTo.includes(target as BoardProvider)) {
           if (deferred) throw new Error(handoffBlocked ?? t('composer.handoffUsage'));
           setNotice({ tone: 'error', text: handoffBlocked ?? t('composer.handoffUsage') });
           return;
         }
-        if (sendLock.current) return;
-        sendLock.current = true;
-        setBusy(true);
-        return handoff(target as BoardProvider).then(() => finish(), failed)
-          .finally(() => { sendLock.current = false; setBusy(false); });
+        return runHandoff(target as BoardProvider)?.then(() => finish(), failed);
       }
       if (c.name === 'goal') {
         if (sendLock.current) return;
@@ -629,11 +684,12 @@ export const SessionComposer = memo(function SessionComposer({
       else if (c.name === 'terminal') onPanel?.('terminal');
       else if (c.name === 'compact') return compactNow(deferred);
       else if (c.name === 'model' || c.name === 'effort') setCardOpen((n) => n + 1);
-      else if (c.name === 'new') beginNew();
+      else if (c.name === 'new') beginNew(deferred);
       else if (c.name === 'stop') stop();
       else if (c.name === 'fork') {
         setNewNext(false);
         setForkNext(true);
+        setModeFromQueue(deferred);
         input.current?.focus();
       }
       return;
@@ -720,7 +776,7 @@ export const SessionComposer = memo(function SessionComposer({
       () => setNotice({ tone: 'ok', text: t('ctx.started') }),
       (e: unknown) => {
         const msg = e instanceof Error ? e.message : String(e);
-        setNotice({ tone: 'error', text: msg === 'not_compacted' ? t('ctx.notCompacted') : msg });
+        setNotice({ tone: 'error', text: msg === 'not_compacted' ? t('ctx.notCompacted') : errorText(t, e) });
         if (deferred) throw e;
       },
     ).finally(() => { compactLock.current = false; setRequestCompact(false); });
@@ -730,21 +786,27 @@ export const SessionComposer = memo(function SessionComposer({
     { key: 'slash', label: t('composer.plusCommands'), shortcut: '/', disabled: locked, onSelect: () => prefill('/') },
     ...(onPhone ? [] : [{ key: 'bash', label: t('composer.plusShell'), shortcut: '!', disabled: locked, onSelect: () => prefill('!') }]),
     ...(list ? [{ key: 'model', label: t('composer.plusModel'), shortcut: 'm', onSelect: () => setCardOpen((n) => n + 1) }] : []),
-    ...(session.provider !== 'antigravity'
-      ? [{ key: 'fork', label: forkNext ? t('composer.forkOff') : t('composer.plusFork'), shortcut: 'b', disabled: locked, onSelect: () => { setNewNext(false); setForkNext((v) => !v); input.current?.focus(); } }]
+    ...(canFork
+      ? [{ key: 'fork', label: forkNext ? t('composer.forkOff') : t('composer.plusFork'), shortcut: 'b', disabled: locked, onSelect: () => { setNewNext(false); setModeFromQueue(false); setForkNext((v) => !v); input.current?.focus(); } }]
       : []),
     ...(canCompact
       ? [{ key: 'compact', label: t('ctx.compactNow'), shortcut: 'c', disabled: compacting || requestCompact || running || needs, onSelect: () => compactNow() }]
       : []),
-    { key: 'new', separator: true, label: t('composer.new'), shortcut: 'n', disabled: !phoneReady || busy || shellBusy || attaching > 0, onSelect: beginNew },
+    ...(!onPhone
+      ? [{ key: 'phone', label: t(phoneShared ? 'composer.phoneUnshare' : 'composer.phoneShare'), onSelect: togglePhone }]
+      : []),
+    ...(canNew ? [{ key: 'new', separator: true, label: t('composer.new'), shortcut: 'n', disabled: !phoneReady || busy || shellBusy || attaching > 0, onSelect: () => beginNew() }] : []),
     ...(resume && !onPhone
       ? [{ key: 'resume', label: <span className="menu-text">{t('act.copyResume')}</span>, onSelect: () => void copyText(resume).then(() => setNotice({ tone: 'ok', text: t('act.copiedResume') }), () => setNotice({ tone: 'error', text: t('act.copyFailed') })) }]
       : []),
   ];
 
   const head = queue[0];
-  const joinHead = acceptsTurnInput && Boolean(head && canJoinRunningTurn(head));
-  const queueBlocked = !queueReady || locked || busy || shellBusy || (waitingForTurn && !joinHead) || (newNext && queue[0]?.kind === 'message' && !draftPermission.ready);
+  // A draft's own branch / new-session mode does not apply to the queue (see `send`).
+  const queueTakesMode = modeFromQueue && (forkNext || newNext);
+  const joinHead = Boolean(session.managed) && (session.provider === 'codex' || session.provider === 'claude')
+    && !compacting && !requestCompact && !stopping && !queueTakesMode && Boolean(head && canJoinRunningTurn(head));
+  const queueBlocked = !queueReady || locked || busy || shellBusy || (waitingForTurn && !joinHead) || (newNext && modeFromQueue && queue[0]?.kind === 'message' && !draftPermission.ready);
   const canSendNow = queueReady && !locked && !busy && !compacting && !requestCompact;
   const dispatch = useRef({ blocked: queueBlocked, joinHead, waitingForTurn, canSendNow, send, pick });
   dispatch.current = { blocked: queueBlocked, joinHead, waitingForTurn, canSendNow, send, pick };
@@ -754,6 +816,18 @@ export const SessionComposer = memo(function SessionComposer({
     sendQueuedNow(key, id, () => mounted.current && dispatch.current.canSendNow && !sendLock.current, async entry => {
       await dispatch.current.send(entry.text, entry, 'now');
     }).catch(fail);
+  // What the queue waits for, and what "send now" does for an item, in words.
+  const headWait = head ? queueWait({
+    head, executing: queueExecuting(head.id), joinNow: joinHead && running, ready: queueReady, locked, running,
+    pendingMessages: handoffBlocked === t('handover.messages'), childRunning: handoffBlocked === t('handover.child'),
+    waitingForTurn: waitingForTurn || busy || shellBusy,
+  }) : 'next';
+  const sendNowText = (entry: Extract<QueueEntry, { kind: 'message' }>) =>
+    !waitingForTurn ? { label: t('composer.sendNow'), title: t('composer.sendNowTip') }
+      : session.provider === 'antigravity' ? { label: t('composer.sendNow'), title: t('composer.sendNowAgyTip') }
+        : session.managed && canJoinRunningTurn({ ...entry, joinTurn: true })
+          ? { label: t('composer.queueJoinNow'), title: t('composer.queueJoinNowTip') }
+          : { label: t('composer.sendNow'), title: t('composer.sendNowTip') };
   useEffect(() => {
     if (!head || head.phase !== 'waiting' || queueBlocked) return;
     let active = true;
@@ -790,15 +864,17 @@ export const SessionComposer = memo(function SessionComposer({
   return (
     <div className="composer">
       <div className="composer-context">
-        {queue.length > 0 && <div className="composer-queue">
+        {queue.length > 0 && head && <div className="composer-queue">
           <strong>{t('composer.waitingCount', { n: queue.length })}</strong>
+          <small className="queue-status" role="status">{t(`composer.queueWait.${headWait}` as TKey)}</small>
           <ol>{queue.map(entry => <li key={entry.id}>
             <span className="queue-message" title={entry.text}>{entry.text}</span>
-            {entry.kind === 'message' && entry.phase === 'waiting' && (
-              <button type="button" className="link-btn" disabled={!canSendNow} onClick={() => void sendWaitingMessage(entry.id)}>{t('composer.sendNow')}</button>
-            )}
-            {entry.phase === 'claimed' && !queueExecuting(entry.id) && <small>{t('composer.queueClaimed')}</small>}
-            {entry.phase === 'claimed' && !queueExecuting(entry.id) && <button type="button" className="link-btn" onClick={() => void changeQueued(key, entry.id, true)}>{t('common.retry')}</button>}
+            {entry.kind === 'message' && entry.phase === 'waiting' && (() => {
+              const now = sendNowText(entry);
+              return <button type="button" className="link-btn" title={now.title} disabled={!canSendNow} onClick={() => void sendWaitingMessage(entry.id)}>{now.label}</button>;
+            })()}
+            {entry.phase === 'claimed' && !queueExecuting(entry.id) && <small title={t('composer.queueWait.check')}>{t('composer.queueClaimed')}</small>}
+            {entry.phase === 'claimed' && !queueExecuting(entry.id) && <button type="button" className="link-btn" title={t('composer.queueRetryTip')} onClick={() => void changeQueued(key, entry.id, true)}>{t('common.retry')}</button>}
             <IconButton label={t('composer.queueRemove')} disabled={queueExecuting(entry.id)} onClick={() => void changeQueued(key, entry.id)}><X size={12} /></IconButton>
           </li>)}</ol>
         </div>}
@@ -932,9 +1008,10 @@ export const SessionComposer = memo(function SessionComposer({
           rows={1}
           value={bash ? text.slice(1) : text}
           disabled={locked}
+          title={locked && phoneReady ? lockedReason : undefined}
           aria-label={t('composer.label', { title })}
           placeholder={
-            !phoneReady ? t('phoneApp.connectToSend') : bash ? t('composer.phBash') : locked ? t('composer.phLocked') : queueAction ? t('composer.phQueue') : autoFollowUp && running ? t('composer.phJoin') : t('composer.phIdle')
+            !phoneReady ? t('phoneApp.connectToSend') : bash ? t('composer.phBash') : locked ? lockedReason : queueAction ? t('composer.phQueue') : autoFollowUp && running ? t('composer.phJoin') : t('composer.phIdle')
           }
           onChange={(e) => {
             recall.current = -1;
@@ -974,11 +1051,8 @@ export const SessionComposer = memo(function SessionComposer({
           </button>
         )}
         {/* Working and nothing typed: the send spot stops the turn (as in the Claude app).
-            A follow-up can join this turn where the provider supports it. */}
-        {(waitingForTurn || busy || queue.length > 0) && !bash && !newNext && !text.trimStart().startsWith('/') && Boolean(text.trim() || images.length) && (
-          <button type="button" className="composer-send-now" disabled={!canSendNow || shellBusy || attaching > 0}
-            onClick={() => { if (!sendLock.current) send(undefined, undefined, autoFollowUp ? 'wait' : 'now'); }}>{t(autoFollowUp ? 'composer.queueSend' : 'composer.sendNow')}</button>
-        )}
+            While busy, Enter and the send button queue the message (or join the turn where
+            the provider supports it); each queued item has its own "send now". */}
         {canStop && (text.trim() || images.length > 0) && <IconButton className="icon-act btn-stop" label={t('composer.stop')} disabled={stopping} onClick={stop}><Square size={14} fill="currentColor" aria-hidden="true" /></IconButton>}
         {canStop && !text.trim() && images.length === 0 ? (
           <IconButton className="icon-act btn-send btn-stop" label={t('composer.stop')} disabled={stopping} onClick={stop}>
@@ -987,7 +1061,7 @@ export const SessionComposer = memo(function SessionComposer({
         ) : (
           <IconButton
             className="icon-act btn-send"
-            label={queueAction ? t('composer.queueSend') : t('composer.send')}
+            label={queueAction && !locked ? t('composer.queueSend') : t('composer.send')}
             disabled={locked || (busy && (newNext || bash)) || (newNext && !draftPermission.ready) || attaching > 0 || (shellBusy && !bash) || ((!text.trim() || text.trim() === '!') && images.length === 0)}
             onClick={() => send()}
           >
@@ -1000,12 +1074,13 @@ export const SessionComposer = memo(function SessionComposer({
         agents={onAgent && <SessionAgents session={session} className="foot-agents" placement="above" onOpen={onAgent} />}
         model={list && <ModelCard
           list={list}
-          sessionModel={session.model ? { id: fromSession.model, label: session.model } : undefined}
+          sessionModel={session.model ? { id: fromSession.model, label: modelLabel(list, session.provider, session.model), raw: session.model } : undefined}
           current={{ model, effort, fast: m.fast ?? '' }}
           chosen={{ model: m.model ?? '', effort: m.effort ?? '', fast: m.fast ?? '' }}
           onChange={(next) => update(key, next)}
           onReset={() => update(key, { model: '', effort: '', fast: '' })}
           openSignal={cardOpen}
+          handoff={handoff && handoffTo.length > 0 ? { current: session.provider, targets: handoffTo, blocked: handoffBlocked || (waitingForTurn ? t('handover.running') : undefined), onPick: setHandoffTarget } : undefined}
         />}
         permissions={phoneActive && phoneReady && (newNext
           ? draftPermission.axes
@@ -1025,6 +1100,24 @@ export const SessionComposer = memo(function SessionComposer({
                     : '',
               })}
         </p>
+      )}
+      {handoffTarget && (
+        <ConfirmDialog title={t('composer.handoffTitle', { name: agentNames[handoffTarget] })} onClose={() => setHandoffTarget(null)}
+          confirmLabel={t('composer.handoffConfirm')} confirmVariant="primary" busy={busy} busyLabel={t('handover.pending')}
+          onConfirm={() => {
+            const target = handoffTarget;
+            // The turn may have started (or a question come up) while the dialog was open.
+            const blocked = handoffBlocked || (waitingForTurn ? t('handover.running') : undefined);
+            if (blocked) {
+              setHandoffTarget(null);
+              setNotice({ tone: 'error', text: blocked });
+              return;
+            }
+            void runHandoff(target)?.then(() => setHandoffTarget(null), (e: unknown) => { setHandoffTarget(null); fail(e); });
+          }}>
+          <p>{t('composer.handoffBody', { name: agentNames[handoffTarget] })}</p>
+          <p className="muted small">{t('composer.handoffCost', { name: agentNames[handoffTarget] })}</p>
+        </ConfirmDialog>
       )}
       <p className={`composer-notice${notice?.tone === 'error' ? ' inline-error' : ''}`} role="status" aria-live="polite">
         {notice?.text}

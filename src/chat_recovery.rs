@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 pub struct Receipt {
     pub id: uuid::Uuid,
     pub at: i64,
-    pub text: String,
+    pub text: Option<String>,
     pub cursor: Option<Cursor>,
 }
 
@@ -176,7 +176,7 @@ impl Journal {
         let bytes = serde_json::to_vec(request).map_err(failure)?;
         let fingerprint = key(&phone_crypto::b64(&self.key), &bytes);
         let bubble = self.seal(&serde_json::json!({
-            "receipt":id, "at":receipt.at, "text":receipt.text, "recordText":request.prompt,
+            "receipt":id, "at":receipt.at, "text":receipt.text.as_deref().unwrap_or(&request.prompt), "recordText":request.prompt,
             "cursor":receipt.cursor, "key":session
         }))?;
         if db.execute("INSERT INTO sends(id,fingerprint,session,bubble) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO NOTHING",
@@ -391,7 +391,7 @@ mod tests {
         let receipt = Receipt {
             id: uuid::Uuid::new_v4(),
             at: 1,
-            text: "private prompt body".into(),
+            text: None,
             cursor: None,
         };
         let origin = "codex:original";

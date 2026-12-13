@@ -48,6 +48,10 @@
   background: var(--accent);
   color: var(--on-accent);
 }
+.agents-button .agents-count.agents-waiting {
+  background: var(--needs);
+  color: var(--on-accent);
+}
 .agents-popover {
   position: absolute;
   inset: auto auto calc(100% + var(--space-2)) 0;

@@ -156,12 +156,20 @@ Older desktops fall back to the two individual reads. Session transcript, subage
 
 `POST`: `/api/sessions/send` (no `cwd` from the phone: the desktop uses the board's),
 `/api/sessions/stop`, `/api/approvals/{id}`, `/api/sessions/{provider}/{id}/permission-mode`
-(a session on the board only), `/api/phone/approve` (single-use ticket only),
+(a session on the board only), `/api/sessions/{provider}/{id}/compact` and
+`/api/sessions/codex/{id}/goal` (a session on the board only), `/api/phone/approve` (single-use ticket only),
 `/api/sessions/new` (only an existing board folder, no shell prompts or worktrees),
 and `/api/attachments` (message images only, server-chosen names). A paired phone can read a thumbnail at `GET /api/attachments/{name}/preview`.
 
 Never: shell commands, Trash, settings changes, accounts, OAuth, updates, quit,
 windows, phone management.
+
+Local session mode keeps phone access on but scopes it to the sessions shared with
+`/phone` (`phoneSessions`). A route about another session answers
+`403 {"error":"session_not_shared"}`; history, worktrees and new sessions are refused;
+board, approvals, notices and the settings layout are cut to the shared sessions;
+pushes and notice events carry only notices about them. Unsharing a session (or turning
+the mode on) ends a live watch of it at once.
 
 ## Phone live replies, notification rules and multiple computers
 

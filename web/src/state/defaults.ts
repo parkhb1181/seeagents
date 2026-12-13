@@ -3,6 +3,7 @@ import type { Settings } from '../types';
 /** Client-side defaults, used until `/api/settings` answers (and as the base for a partial answer). */
 export const DEFAULT_SETTINGS: Settings = {
   prices: [],
+  phoneSessions: [],
   language: 'system',
   theme: 'system',
   launchAtLogin: false,

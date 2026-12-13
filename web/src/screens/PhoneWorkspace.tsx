@@ -100,8 +100,9 @@ export function PhoneWorkspace({ openParam, solo }: { openParam: string | null; 
     {saveError && <p className="banner inline-error" role="alert">{t('common.failed', { msg: saveError })}</p>}
     {!revoked && (phoneMode() ? <ApprovalsBar remoteList={approvals} /> : <ApprovalsBar />)}
     {phoneMode() && !revoked && <NoticesBar onOpen={openFromList} />}
+    {phoneMode() && !revoked && !conversation && settings.privacy.localSessionsOnly && <p className="banner muted small" role="note">{t('phoneApp.localOnly')}</p>}
     <div className="workspace phone-stack-body">
-      <Sidebar open narrow stack active={!conversation} canCreate={ready} onToggle={noop}
+      <Sidebar open narrow stack active={!conversation} canCreate={ready && !(phoneMode() && settings.privacy.localSessionsOnly)} onToggle={noop}
         sessions={sessions} loading={board.loading} paneNumbers={NO_NUMBERS} focusedKey={selectedKey}
         focusNo={1} canSplit={false} hiddenDone={revoked ? 0 : board.data?.hidden_done ?? 0}
         searchRef={searchRef} onOpen={openFromList} onOpenNew={openFromList} onOpenWindow={noop} onDragStart={noop}

@@ -1,4 +1,4 @@
-export type RouteName = 'workspace' | 'accounts' | 'settings' | 'tray' | 'mobile';
+export type RouteName = 'workspace' | 'accounts' | 'settings' | 'tray' | 'mobile' | 'temporary';
 
 export interface Route {
   name: RouteName;
@@ -15,7 +15,7 @@ export function parseHash(hash: string): Route {
   const params = new URLSearchParams(query);
   const open = params.get('open');
   const solo = params.get('solo');
-  if (name === 'accounts' || name === 'settings' || name === 'tray' || name === 'mobile') return { name, open: null, solo: null };
+  if (name === 'accounts' || name === 'settings' || name === 'tray' || name === 'mobile' || name === 'temporary') return { name, open: null, solo: null };
   return { name: 'workspace', open: open || null, solo: solo || null };
 }
 

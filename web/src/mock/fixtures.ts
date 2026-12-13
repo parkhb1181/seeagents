@@ -521,7 +521,12 @@ function account(
     })),
     earliest_banked_expiry_hours: banked ? 144 : null,
     // No 5-hour window: plans without one (Codex above $100) only have the weekly limit.
-    windows: [
+    // Antigravity reports separate model pools (Gemini vs Claude/GPT) instead of a plan-wide limit.
+    windows: provider === 'antigravity' ? [
+      win(`agy-0-0-gemini-weekly`, 'Gemini Weekly (7d)', week, 7 * 86400, (2 + n) * DAY),
+      win(`agy-0-1-gemini-5h`, 'Gemini Session (5h)', five ?? 100, 5 * 3600, (1 + n * 0.7) * HOUR),
+      win(`agy-1-0-3p-weekly`, 'Claude/GPT Weekly (7d)', 0, 7 * 86400, 3 * DAY),
+    ] : [
       ...(five === null ? [] : [win(`demo-${n}-5h`, '5h', five, 5 * 3600, (1 + n * 0.7) * HOUR)]),
       win(`demo-${n}-week`, 'Weekly', week, 7 * 86400, (2 + n) * DAY),
       ...(provider === "claude" ? [win("seven_day_opus", "Opus Weekly", 23, 7 * 86400, 2 * DAY)] : provider === "codex" ? [win("codex-add-0-s", "Codex Spark Weekly", 44, 7 * 86400, 3 * DAY)] : []),

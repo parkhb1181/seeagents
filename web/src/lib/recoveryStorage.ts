@@ -66,13 +66,14 @@ export function recoveryRowPrefix(session: string): string | undefined {
 /** Store each send separately so two windows cannot overwrite each other's rows. */
 export function writeRecoveryRow(session: string, receipt: string, value?: unknown) {
   const s = slot('pending:' + session);
-  if (!s) return;
+  if (!s) return false;
   const name = s.name + ':' + receipt;
   try {
-    if (value === undefined) { localStorage.removeItem(name); return; }
+    if (value === undefined) { localStorage.removeItem(name); return true; }
     const nonce = nacl.randomBytes(24);
     localStorage.setItem(name, b64(nonce) + '.' + b64(nacl.secretbox(encoder.encode(JSON.stringify(value)), nonce, s.key)));
-  } catch { /* The server commits a second copy before dispatch. */ }
+    return true;
+  } catch { return false; }
 }
 
 export function hasRecoveryRow(session: string, receipt: string): boolean {

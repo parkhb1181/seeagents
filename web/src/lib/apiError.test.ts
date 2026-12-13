@@ -1,0 +1,72 @@
+import { describe, expect, it } from 'vitest';
+import { ApiError, isNotShared } from '../api';
+import { translate, type TFn } from '../i18n';
+import { describeError, errorText, isRawMessage } from './apiError';
+import { scheduleError } from './schedule';
+
+const ko: TFn = (k, p) => translate('ko', k, p);
+const en: TFn = (k, p) => translate('en', k, p);
+
+describe('describeError', () => {
+  it.each([
+    [new ApiError(404, 'not found'), 'apiError.notFound'],
+    [new ApiError(404, 'not_found'), 'apiError.notFound'],
+    [new ApiError(405, 'HTTP 405'), 'apiError.routeMissing'],
+    [new ApiError(401, 'unauthorized'), 'apiError.unauthorized'],
+    [new ApiError(403, 'forbidden'), 'apiError.forbidden'],
+    [new ApiError(409, 'conflict'), 'apiError.conflict'],
+    [new ApiError(413, 'message_too_large'), 'apiError.tooLarge'],
+    [new ApiError(429, 'rate_limited'), 'apiError.rateLimited'],
+    [new ApiError(500, 'HTTP 500'), 'apiError.server'],
+    [new ApiError(503, 'Service Unavailable'), 'apiError.server'],
+    [new ApiError(504, 'HTTP 504'), 'apiError.timeout'],
+    [new ApiError(400, 'bad_folder'), 'apiError.badRequest'],
+    [new ApiError(0, 'Failed to fetch'), 'apiError.network'],
+    [new ApiError(0, 'signal is aborted without reason'), 'apiError.timeout'],
+    [new TypeError('Failed to fetch'), 'apiError.network'],
+    [new DOMException('The user aborted a request.', 'AbortError'), 'apiError.timeout'],
+  ] as const)('%o → %s', (e, key) => {
+    expect(describeError(ko, e).text).toBe(translate('ko', key));
+  });
+
+  it('keeps the raw status and message as detail', () => {
+    expect(describeError(ko, new ApiError(404, 'not found'))).toEqual({ text: translate('ko', 'apiError.notFound'), detail: '404 not found' });
+  });
+
+  it('tells a missing API route apart from a missing item', () => {
+    const route = new ApiError(404, 'not_found', undefined, { error: 'not_found', message: 'No such API route.' });
+    expect(errorText(en, route)).toBe(translate('en', 'apiError.routeMissing'));
+  });
+
+  it('passes through messages the server wrote for people', () => {
+    const msg = 'Sign in with the agy CLI (run `agy`), then search for local logins.';
+    expect(describeError(ko, new ApiError(400, msg))).toEqual({ text: msg, detail: null });
+    expect(describeError(ko, new ApiError(500, 'Claude CLI is not installed.'))).toEqual({ text: 'Claude CLI is not installed.', detail: null });
+    expect(describeError(ko, new Error('boom happened here'))).toEqual({ text: 'boom happened here', detail: null });
+    expect(describeError(ko, 'plain text')).toEqual({ text: 'plain text', detail: null });
+  });
+
+  it('keeps session_not_shared meaningful and isNotShared working', () => {
+    const e = new ApiError(403, 'session_not_shared');
+    expect(isNotShared(e)).toBe(true);
+    expect(errorText(ko, e)).toBe(translate('ko', 'phoneApp.notShared'));
+  });
+
+  it('localizes in every language without leaking the raw code', () => {
+    for (const t of [ko, en]) expect(errorText(t, new ApiError(404, 'not found'))).not.toMatch(/not found$/);
+  });
+
+  it('feeds schedule errors: known codes by name, others localized', () => {
+    expect(scheduleError(ko, new ApiError(400, 'too_many'))).toBe(translate('ko', 'library.err.tooMany'));
+    expect(scheduleError(ko, new ApiError(404, 'not found'))).toBe(translate('ko', 'common.failed', { msg: translate('ko', 'apiError.notFound') }));
+  });
+});
+
+describe('isRawMessage', () => {
+  it.each(['not_found', 'HTTP 502', 'not found', 'Failed to fetch', 'session_still_running', ''])('%s is raw', (m) => {
+    expect(isRawMessage(m)).toBe(true);
+  });
+  it.each(['No such provider.', 'Wait for active Codex work to finish', '저장 공간이 부족합니다'])('%s is a sentence', (m) => {
+    expect(isRawMessage(m)).toBe(false);
+  });
+});

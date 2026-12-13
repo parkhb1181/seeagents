@@ -52,10 +52,12 @@ export function PastSessions({
   const [error, setError] = useState(false);
   const searching = query.trim() !== '';
   const show = open || searching;
+  // Local session mode: a phone may not search past sessions (the desktop refuses it).
+  const refused = phoneMode() && privacy.localSessionsOnly;
 
   const limit = Math.min(PAGE_SIZE + hide.size, HISTORY_LIMIT);
   useEffect(() => {
-    if (!show || !active) return;
+    if (!show || !active || refused) return;
     let live = true;
     const id = setTimeout(
       () => {
@@ -75,7 +77,7 @@ export function PastSessions({
       live = false;
       clearTimeout(id);
     };
-  }, [show, active, query, searching, limit, folder, folderModes, sidebarHideAgentRuns]);
+  }, [show, active, refused, query, searching, limit, folder, folderModes, sidebarHideAgentRuns]);
 
   const visible = (items ?? []).filter(i => !hide.has(sessionKey(i)) && (folder || !folderModes?.[projectKey(i.cwd, i.folder || i.provider)]));
   const rows = visible.slice(0, PAGE_SIZE);
@@ -91,6 +93,7 @@ export function PastSessions({
   const countKnown = fetched === total || excluded === hide.size;
   const count = countKnown ? total - excluded : visible.length;
 
+  if (refused) return null;
   return (
     <section className="group group-history">
       <h2>

@@ -75,6 +75,10 @@ export class ApiError extends Error {
   }
 }
 
+/** A phone in local session mode asked about a session not shared with `/phone`. */
+export const isNotShared = (e: unknown): boolean =>
+  e instanceof ApiError && e.status === 403 && e.message === 'session_not_shared';
+
 function responseError(status: number, body: unknown): ApiError {
   const err = body as { error?: unknown; field?: unknown; message?: unknown } | null | undefined;
   const showDetail = typeof err?.error === 'string' &&
@@ -144,6 +148,12 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
   // Ask whether the remembered answer is still current; the server answers 304 if so.
   const last = remember ? remembered.get(path) : undefined;
   if (last?.etag) headers['If-None-Match'] = last.etag;
+  const json = binary || init.body === undefined ? undefined : JSON.stringify(init.body);
+  // A server rejecting the length can close the socket while fetch is still uploading.
+  // Check the encoded body so the composer can reliably keep an oversized draft.
+  const chatLimit = 8 * 1024 * 1024;
+  if (json && json.length > chatLimit / 3 && ['/api/sessions/send', '/api/sessions/new', '/api/temporary-chat'].includes(path)
+      && new Blob([json]).size > chatLimit) throw new ApiError(413, 'message_too_large');
   let res: Response;
   try {
     res = await fetchLocalApi(path, {
@@ -151,7 +161,7 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
       headers,
       signal: init.signal,
       keepalive: init.keepalive,
-      body: binary ?? (init.body === undefined ? undefined : JSON.stringify(init.body)),
+      body: binary ?? json,
       // Remembered answers are revalidated by hand, never served from the HTTP cache.
       ...(remember ? { cache: 'no-store' as RequestCache } : {}),
     });
@@ -229,7 +239,11 @@ export interface AccountSelection {
   customized: boolean;
 }
 
+export interface TemporaryMessage { role: 'user' | 'assistant'; text: string }
+
 export const api = {
+  temporaryChat: (provider: 'codex' | 'claude', messages: TemporaryMessage[], signal: AbortSignal) =>
+    request<{ text: string }>('/api/temporary-chat', { method: 'POST', body: { provider, messages }, signal }),
   accountSelections: () => request<Record<ProviderKind, AccountSelection>>('/api/accounts/selections'),
   useAccount: (id: string) => post<AccountSelection>('/api/accounts/' + enc(id) + '/use'),
   resetAccount: (provider: ProviderKind) => post('/api/accounts/' + provider + '/use-default'),
@@ -392,7 +406,7 @@ export const api = {
   acknowledgeReceipt: (id: string) => phoneMode() ? Promise.resolve() :
     request<void>(`/api/chat-recovery/receipt/${enc(id)}`, { method: 'DELETE' }),
   sendPrompt: (payload: {
-    receipt?: { id: string; text: string; at: number; cursor?: Pending['cursor'] };
+    receipt?: { id: string; text?: string; at: number; cursor?: Pending['cursor'] };
     provider: BoardProvider;
     session_id: string;
     cwd?: string | null;
@@ -408,7 +422,8 @@ export const api = {
     request<SendSessionPromptResp>('/api/sessions/send', {
       method: 'POST',
       signal: AbortSignal.timeout(90_000),
-      body: { ...payload, resume_id: payload.session_id, auto_send: true },
+      body: { ...payload, receipt: payload.receipt?.text === payload.prompt
+        ? { ...payload.receipt, text: undefined } : payload.receipt, resume_id: payload.session_id, auto_send: true },
     }),
   followLive,
   acknowledgeReply: (provider: BoardProvider, id: string, generation: string, version: number) =>

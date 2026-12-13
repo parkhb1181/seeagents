@@ -13,6 +13,36 @@ export function canJoinRunningTurn(work: QueuedWork): boolean {
     && !work.payload.route && !work.payload.fork && !work.text.trimStart().startsWith('/');
 }
 
+/**
+ * Whether a queued message is sent as a branch or a new session (the composer's
+ * "next message" mode) or as queued. Only a `/fork` or `/new` that itself waited in
+ * the queue applies to the messages behind it; a mode switched on for the draft
+ * must not take over a message that was queued earlier for this session.
+ */
+export function queuedMessageMode(next: { fork: boolean; fresh: boolean; fromQueue: boolean }): 'new' | 'fork' | null {
+  if (!next.fromQueue) return null;
+  return next.fresh ? 'new' : next.fork ? 'fork' : null;
+}
+
+/** What the first queued item is waiting for, in the order the composer checks it. */
+export type QueueWait = 'sending' | 'check' | 'join' | 'locked' | 'offline' | 'pending' | 'child' | 'turn' | 'next';
+
+export function queueWait(state: {
+  head: QueueEntry; executing: boolean; joinNow: boolean; ready: boolean; locked: boolean;
+  running: boolean; pendingMessages: boolean; childRunning: boolean; waitingForTurn: boolean;
+}): QueueWait {
+  if (state.executing) return 'sending';
+  if (state.head.phase === 'claimed') return 'check';
+  if (!state.ready) return 'offline';
+  if (state.locked) return 'locked';
+  if (state.joinNow) return 'join';
+  if (state.running) return 'turn';
+  // A message still on its way holds the queue (failed or unconfirmed ones do not: see inFlightMessages).
+  if (state.pendingMessages) return 'pending';
+  if (state.childRunning) return 'child';
+  return state.waitingForTurn ? 'turn' : 'next';
+}
+
 export type QueueEntry = QueuedWork & { id: string; at: number; phase: 'waiting' | 'claimed' };
 
 const listeners = new Map<string, Set<() => void>>();
@@ -22,7 +52,8 @@ const demo = new Map<string, Map<string, QueueEntry>>();
 
 export function queueEntries(key: string): QueueEntry[] {
   const rows = demo.get(key);
-  const entries = rows ? [...rows.values()] : readRecoveryRows<QueueEntry>('queue:' + key);
+  const entries = rows ? [...rows.values()] : readRecoveryRows<QueueEntry>('queue:' + key)
+    .map(entry => entry.kind === 'message' ? { ...entry, text: entry.text ?? entry.payload.prompt } : entry);
   return entries.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
 }
 
@@ -50,8 +81,8 @@ function store(key: string, id: string, entry?: QueueEntry) {
     else rows.delete(id);
   } else {
     const slot = 'queue:' + key;
-    writeRecoveryRow(slot, id, entry);
-    if (readRecoveryRows<QueueEntry>(slot).find(row => row.id === id)?.phase !== entry?.phase) return false;
+    const stored = entry?.kind === 'message' && entry.text === entry.payload.prompt ? { ...entry, text: undefined } : entry;
+    if (!writeRecoveryRow(slot, id, stored)) return false;
   }
   for (const refresh of listeners.get(key) ?? []) refresh();
   return true;

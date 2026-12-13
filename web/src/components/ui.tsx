@@ -8,6 +8,7 @@ import { Check, Copy, LoaderCircle, X } from 'lucide-react';
 import { copyText } from '../lib/actions';
 import { useT, type TKey } from '../i18n';
 import { splitRedacted } from '../lib/blocks';
+import { describeError } from '../lib/apiError';
 import { fmtPercent, quotaLevel } from '../lib/format';
 import type { AgentStatus } from '../types';
 
@@ -313,8 +314,10 @@ export function Dialog({
   return typeof document === 'undefined' ? dialog : createPortal(dialog, document.body);
 }
 
-export function ConfirmDialog({ title, onClose, confirmLabel, onConfirm, disabled, busy, busyLabel, children }: {
+export function ConfirmDialog({ title, onClose, confirmLabel, onConfirm, disabled, busy, busyLabel, confirmVariant = 'danger', children }: {
   title: string;
+  /** A destructive action by default; `primary` for one that only moves on. */
+  confirmVariant?: 'danger' | 'primary';
   onClose: () => void;
   confirmLabel: string;
   onConfirm: () => void;
@@ -331,7 +334,7 @@ export function ConfirmDialog({ title, onClose, confirmLabel, onConfirm, disable
     <Dialog title={title} onClose={close}>
       {children}
       <div className="btn-row">
-        <Button type="button" variant="danger" disabled={disabled || busy} aria-busy={busy || undefined}
+        <Button type="button" variant={confirmVariant} disabled={disabled || busy} aria-busy={busy || undefined}
           onClick={() => { if (!busy) onConfirm(); }}>
           {busy && <LoaderCircle size={14} className="spin" aria-hidden="true" />}
           {busy ? (busyLabel ?? confirmLabel) : confirmLabel}
@@ -418,15 +421,17 @@ export function SlowSkeleton({ lines = 6 }: { lines?: number }) {
 }
 
 export function ListState({ error, errorKey = 'common.failed', loading, title, body, onRetry, slow }: {
-  error: string | null; errorKey?: TKey; loading: boolean; title: string; body: string;
+  /** A caught error (localized via describeError, raw detail in the tooltip) or ready text. */
+  error: unknown; errorKey?: TKey; loading: boolean; title: string; body: string;
   onRetry?: () => void;
   /** The load reads local logs and can take a while: say so after a few seconds. */
   slow?: boolean;
 }) {
   const { t } = useT();
-  if (error) return (
+  const shown = !error ? null : typeof error === 'string' ? { text: error, detail: null } : describeError(t, error);
+  if (shown) return (
     <InlineError>
-      {t(errorKey, { msg: error })}
+      <span title={shown.detail ? t('apiError.detail', { detail: shown.detail }) : undefined}>{t(errorKey, { msg: shown.text })}</span>
       {onRetry && <> <button type="button" className="link-btn" onClick={onRetry}>{t('common.retry')}</button></>}
     </InlineError>
   );

@@ -38,3 +38,13 @@ it('shows what must finish before handoff, prioritizing user action', () => {
   expect(handoffBlockReason({ ...idle, pendingMessages: 1, running: true })).toBe('handover.messages');
   expect(handoffBlockReason({ ...idle, pendingMessages: 1, needsInput: true })).toBe('handover.input');
 });
+
+it('counts only in-flight sends as pending: a failed bubble does not block handoff or the queue', async () => {
+  const { inFlightMessages } = await import('./pane');
+  const list = [{ state: 'sending' }, { state: 'sent' }, { state: 'failed' }, { state: 'unconfirmed' }];
+  expect(inFlightMessages(list)).toBe(2);
+  const leftover = [{ state: 'failed' }, { state: 'unconfirmed' }];
+  expect(inFlightMessages(leftover)).toBe(0);
+  expect(handoffBlockReason({ needsInput: false, pendingMessages: inFlightMessages(leftover), childRunning: false, running: false })).toBeNull();
+  expect(handoffBlockReason({ needsInput: false, pendingMessages: inFlightMessages([{ state: 'sent' }]), childRunning: false, running: false })).toBe('handover.messages');
+});

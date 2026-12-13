@@ -6,10 +6,12 @@ import { scheduleError, scheduleInput } from '../lib/schedule';
 import { useT } from '../i18n';
 import type { BoardProvider, Schedule, ScheduleWhen } from '../types';
 import { Dialog, ProviderMark, Skeleton, StateCard, Switch, ConfirmDialog } from './ui';
-import { errText, useDateFmt } from './libraryFormat';
+import { useDateFmt } from './libraryFormat';
+import { ErrorMessage } from './ErrorMessage';
 import { folderName } from '../lib/terminals';
 import { FolderField, ModelFields, ProviderField } from './SessionFields';
 import { useModelCatalog } from './useModelCatalog';
+import { useSettings } from '../state/app';
 
 const DAY_KEYS = [
   'library.day.mon',
@@ -39,15 +41,16 @@ export function ScheduledView({ folders }: { folders: string[] }) {
   const { t } = useT();
   const fmt = useDateFmt();
   const [list, setList] = useState<Schedule[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // Caught errors, shown through ErrorMessage (localized, raw detail in the tooltip).
+  const [error, setError] = useState<unknown>(null);
   const [editing, setEditing] = useState<Schedule | 'new' | null>(null);
   const [deleting, setDeleting] = useState<Schedule | null>(null);
-  const [listError, setListError] = useState('');
+  const [listError, setListError] = useState<unknown>(null);
   const pending = useRef(new Set<string>());
   const [running, setRunning] = useState(new Set<string>());
   const load = () => api.getSchedules().then(
-    rows => { setList(rows); setListError(''); },
-    e => setListError(errText(e)),
+    rows => { setList(rows); setListError(null); },
+    (e: unknown) => setListError(e ?? new Error('error')),
   );
   useEffect(() => {
     load();
@@ -55,7 +58,7 @@ export function ScheduledView({ folders }: { folders: string[] }) {
     return () => clearInterval(id);
   }, []);
   const replace = (s: Schedule) => setList((l) => (l ?? []).map((x) => (x.id === s.id ? s : x)));
-  const act = (p: Promise<Schedule>) => p.then(s => { replace(s); setError(null); }, e => setError(errText(e)));
+  const act = (p: Promise<Schedule>) => p.then(s => { replace(s); setError(null); }, (e: unknown) => setError(e ?? new Error('error')));
   const run = async (id: string) => {
     if (pending.current.has(id)) return;
     pending.current.add(id);
@@ -75,9 +78,9 @@ export function ScheduledView({ folders }: { folders: string[] }) {
           <Plus size={14} aria-hidden="true" /> {t('library.newSchedule')}
         </Button>
       </div>
-      {error && <InlineError>{t('common.failed', { msg: error })}</InlineError>}
-      {listError && <InlineError>{t('common.failed', { msg: listError })}</InlineError>}
-      {!list && !listError && <Skeleton lines={4} />}
+      {error != null && <InlineError><ErrorMessage error={error} wrap="common.failed" /></InlineError>}
+      {listError != null && <InlineError><ErrorMessage error={listError} wrap="common.failed" /></InlineError>}
+      {!list && listError == null && <Skeleton lines={4} />}
       {list && list.length === 0 && <StateCard title={t('library.noSchedules')} body={t('library.noSchedulesBody')} />}
       {list && list.length > 0 && (
         <ul className="library-list">
@@ -126,7 +129,7 @@ export function ScheduledView({ folders }: { folders: string[] }) {
           confirmLabel={t('library.delete')}
           onConfirm={() => api.deleteSchedule(deleting.id).then(
             () => { setDeleting(null); setError(null); load(); },
-            e => setError(errText(e)),
+            (e: unknown) => setError(e ?? new Error('error')),
           )}>
           <p>{t('library.deleteBody', { name: deleting.name })}</p>
         </ConfirmDialog>
@@ -155,8 +158,13 @@ export function ScheduleForm({
 }) {
   const { t } = useT();
   const models = useModelCatalog('mount');
+  const { settings } = useSettings();
+  // Agents turned off in Settings are not offered (their sessions are not on the board);
+  // an existing schedule keeps its own.
+  const providers = initial?.resume ? [initial.provider]
+    : (['claude', 'codex', 'antigravity'] as const).filter(p => settings.providers[p] || p === initial?.provider);
   const [name, setName] = useState(initial?.name ?? '');
-  const [provider, setProvider] = useState<BoardProvider>(initial?.provider ?? 'claude');
+  const [provider, setProvider] = useState<BoardProvider>(initial?.provider ?? providers[0] ?? 'claude');
   const [cwd, setCwd] = useState(initial?.cwd ?? folders[0] ?? '');
   const [prompt, setPrompt] = useState(initial?.prompt ?? '');
   const [model, setModel] = useState(initial?.model ?? '');
@@ -206,7 +214,7 @@ export function ScheduleForm({
           <span>{t('library.name')}</span>
           <input className="input" value={name} placeholder={t('library.namePlaceholder')} onChange={(e) => setName(e.target.value)} />
         </label>
-        <ProviderField options={initial?.resume ? [initial.provider] : ['claude', 'codex', 'antigravity'] as const} value={provider} onChange={(p) => { setProvider(p); setModel(''); setEffort(''); }} />
+        <ProviderField options={providers} value={provider} onChange={(p) => { setProvider(p); setModel(''); setEffort(''); }} />
         <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />
         <label className="field">
           <span>{t('library.prompt')}</span>

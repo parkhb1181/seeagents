@@ -465,9 +465,9 @@ export function Settings() {
       desc: t('phone.desc'),
       note: t('phone.note'),
       rows: s.privacy.localSessionsOnly
-        ? [{ kind: 'info', label: t('set.localSessionsOnly'), value: t('set.localPhonePaused') }]
+        ? [{ kind: 'info', label: t('set.localSessionsOnly'), value: `${t('set.localPhonePaused')} · ${t('set.localPhoneShared', { n: s.phoneSessions?.length ?? 0 })}` }, ...phoneRows]
         : phoneRows,
-      extra: offer && !s.privacy.localSessionsOnly ? { searchText: [t('phone.qrAlt'), t('phone.linkHint'), t('phone.pair'), t('phone.pairDesc')].join(' '), content: phoneQr } : undefined,
+      extra: offer ? { searchText: [t('phone.qrAlt'), t('phone.linkHint'), t('phone.pair'), t('phone.pairDesc')].join(' '), content: phoneQr } : undefined,
     },
     privacy: {
       id: 'privacy',
@@ -475,7 +475,7 @@ export function Settings() {
       desc: t('set.privacyDesc'),
       note: t('set.privacyNote'),
       rows: [
-        { kind: 'toggle', label: t('set.localSessionsOnly'), desc: t('set.localSessionsDesc'), value: s.privacy.localSessionsOnly, set: (v) => { setOffer(null); patch({ privacy: { localSessionsOnly: v } }); } },
+        { kind: 'toggle', label: t('set.localSessionsOnly'), desc: t('set.localSessionsDesc'), value: s.privacy.localSessionsOnly, set: (v) => patch({ privacy: { localSessionsOnly: v } }) },
         { kind: 'toggle', label: t('set.mask'), desc: t('set.maskDesc'), value: s.privacy.mask, set: (v) => patch({ privacy: { mask: v } }) },
         { kind: 'toggle', label: t('set.redact'), desc: t('set.redactDesc'), value: s.privacy.redactSecrets, set: (v) => patch({ privacy: { redactSecrets: v } }) },
         { kind: 'toggle', label: t('set.telemetry'), desc: t('set.telemetryDesc'), value: s.privacy.telemetry, set: (v) => patch({ privacy: { telemetry: v } }) },

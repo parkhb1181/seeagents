@@ -293,14 +293,16 @@ fn select_tray_quota(
                     && !w.id.starts_with("claude-limit-")
                     && !w.id.starts_with("seven_day_")
             };
-            let five = a
-                .windows
+            // Antigravity: the model pool that still works, not an exhausted one.
+            let pool = crate::advisor::usable_pool(&a.windows);
+            let five = pool
                 .iter()
+                .copied()
                 .filter(valid)
                 .find(|w| w.window_seconds.is_some_and(|s| s <= 21600));
-            let week = a
-                .windows
+            let week = pool
                 .iter()
+                .copied()
                 .filter(valid)
                 .find(|w| w.window_seconds.is_some_and(|s| s >= 518400));
             let w = five.or(week)?;

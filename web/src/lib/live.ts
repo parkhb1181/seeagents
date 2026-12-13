@@ -115,7 +115,12 @@ export const REPLY_CORRELATION_MS = 2 * 60_000;
 /** Compared from the start: transcripts clip long events, and context may be prepended. */
 const PREFIX = 160;
 
-export const normalize = (s: string) => s.replace(/\s+/g, ' ').trim();
+/** Records drop ANSI sequences and control characters but keep `\t` and `\n`
+ * (src/board/redact.rs `ANSI`, `CONTROL`): drop them from typed text too. */
+const ANSI = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+const CONTROL = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+
+export const normalize = (s: string) => s.replace(ANSI, '').replace(CONTROL, '').replace(/\s+/g, ' ').trim();
 
 /** Whether a transcript user message is the one typed as `typed`. */
 export function sameMessage(transcript: string, typed: string): boolean {

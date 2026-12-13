@@ -1,4 +1,5 @@
-import { memo, useMemo } from 'react';
+import { memo, useMemo, useState } from 'react';
+import { Menu } from './Menu';
 import { usePoll } from '../lib/poll';
 import { shareSnapshot } from '../lib/share';
 import { Radio } from 'lucide-react';
@@ -25,15 +26,27 @@ function getPorts() {
   return inflight;
 }
 
+/** How the header shows `count` ports: wide headers show the first chip and a "+N" for
+ * the rest; compact ones a single chip with the count. The title keeps the space. */
+export function portChips(count: number, compact: boolean): { inline: number; more: number } {
+  if (count === 0) return { inline: 0, more: 0 };
+  if (compact) return count === 1 ? { inline: 1, more: 0 } : { inline: 0, more: count };
+  return { inline: 1, more: count - 1 };
+}
+
 /** Dev servers running in this session's folder: `localhost:5173` links in the pane header. */
-export const PortLinks = memo(function PortLinks({ cwd }: { cwd: string | null | undefined }) {
+export const PortLinks = memo(function PortLinks({ cwd, compact = false }: { cwd: string | null | undefined; compact?: boolean }) {
   const { t } = useT();
+  const [menu, setMenu] = useState(false);
   const poll = usePoll(getPorts, 10_000, { enabled: Boolean(cwd), share: shareSnapshot });
-  const ports = useMemo(() => (poll.data ?? []).filter(p => cwd && inside(p.cwd, cwd)).slice(0, 3), [poll.data, cwd]);
+  const ports = useMemo(() => (poll.data ?? []).filter(p => cwd && inside(p.cwd, cwd)).slice(0, 8), [poll.data, cwd]);
   if (ports.length === 0) return null;
+  const open = (url: string) => api.openUrl(url).catch(() => window.open(url, '_blank', 'noopener,noreferrer'));
+  const { inline, more } = portChips(ports.length, compact);
+  const rest = ports.slice(inline);
   return (
     <span className="port-links">
-      {ports.map((p) => {
+      {ports.slice(0, inline).map((p) => {
         const url = `http://localhost:${p.port}`;
         return (
           <button
@@ -41,12 +54,31 @@ export const PortLinks = memo(function PortLinks({ cwd }: { cwd: string | null |
             type="button"
             className="port-link"
             title={t('pane.portTitle', { command: p.command || '?', url })}
-            onClick={() => api.openUrl(url).catch(() => window.open(url, '_blank', 'noopener,noreferrer'))}
+            onClick={() => open(url)}
           >
             <Radio size={12} aria-hidden="true" />:{p.port}
           </button>
         );
       })}
+      {more > 0 && (
+        <span className="port-more">
+          <button
+            type="button"
+            className="port-link"
+            aria-haspopup="menu"
+            aria-expanded={menu}
+            aria-label={t('pane.portsMore', { n: rest.length })}
+            title={rest.map(p => `localhost:${p.port}`).join(' · ')}
+            onClick={() => setMenu(v => !v)}
+          >
+            {inline === 0 && <Radio size={12} aria-hidden="true" />}{inline === 0 ? rest.length : `+${rest.length}`}
+          </button>
+          {menu && <Menu label={t('pane.portsMore', { n: rest.length })} onClose={() => setMenu(false)} items={rest.map(p => {
+            const url = `http://localhost:${p.port}`;
+            return { key: `${p.pid}:${p.port}`, label: <><code>:{p.port}</code> <span className="muted small">{p.command || '?'}</span></>, onSelect: () => { setMenu(false); void open(url); } };
+          })} />}
+        </span>
+      )}
     </span>
   );
 });

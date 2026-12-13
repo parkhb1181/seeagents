@@ -7,7 +7,7 @@ import { commandKind } from '../lib/commandSummary';
 import { buildBlocksIncremental, type Block } from '../lib/blocks';
 import { projectPending, type Pending } from '../lib/live';
 import { NO_STORE, useLiveSelect, type LiveStore } from '../lib/useLive';
-import { ApiError } from '../api';
+import { ApiError, isNotShared } from '../api';
 import { phoneMode } from '../lib/phone';
 import type { ChatEvent, ProviderKind } from '../types';
 import { Skeleton } from './ui';
@@ -87,7 +87,6 @@ export const Transcript = memo(function Transcript({
   onDiscard = noop,
   prompt,
   rewind,
-  onUndoRewind,
   fork,
   chapters,
   onChapter,
@@ -111,7 +110,6 @@ export const Transcript = memo(function Transcript({
   /** Edit / send again for the last prompt (absent where sending is not possible). */
   prompt?: PromptActions;
   rewind?: (target: RewindTarget) => void;
-  onUndoRewind?: () => void;
   fork?: (target: RewindTarget) => void;
   chapters?: Record<string, string | null>;
   onChapter?: (key: string, name: string | null) => void;
@@ -338,7 +336,6 @@ export const Transcript = memo(function Transcript({
       <div ref={box} className="tx" data-following={following} onScroll={onScroll} tabIndex={0} role="log" aria-label={t('tx.label')} aria-live="off">
         <div ref={inner} className="tx-inner">
           {history}
-          {onUndoRewind && !changesOnly && <button className="link-btn small rewind-undo" onClick={onUndoRewind}>{t('rewind.undo')}</button>}
           {state.hasOlder && (
             <Button type="button" small className="tx-earlier" disabled={state.older === 'loading'} aria-busy={state.older === 'loading'} aria-live="polite" onClick={loadEarlier}>
               {state.older === 'loading' ? t('common.loading') : t('tx.loadEarlier')}
@@ -353,7 +350,7 @@ export const Transcript = memo(function Transcript({
           {state.loading && state.events.length === 0 && <Skeleton lines={5} />}
           {state.error && state.events.length === 0 && !state.loading && (
             <InlineError as="div">
-              {t('tx.error')}{' '}
+              {t(isNotShared(state.error) ? 'phoneApp.notShared' : 'tx.error')}{' '}
               <button type="button" className="link-btn" onClick={state.refresh}>
                 {t('common.retry')}
               </button>

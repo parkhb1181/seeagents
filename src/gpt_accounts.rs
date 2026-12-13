@@ -316,13 +316,18 @@ pub(crate) fn configure_cli(
 
 pub(crate) async fn native_options() -> Result<tokio::process::Command, String> {
     let mut options = tokio::process::Command::new("codex");
+    configure_native(&mut options).await?;
+    Ok(options)
+}
+
+pub(crate) async fn configure_native(options: &mut tokio::process::Command) -> Result<(), String> {
     if let Some(saved) = selection()? {
         if let Saved::Quota(q) = &saved {
             q.tokens(None, false).await?;
         }
-        configure_saved(&mut options, root()?, &saved, false)?;
+        configure_saved(options, root()?, &saved, false)?;
     }
-    Ok(options)
+    Ok(())
 }
 
 fn configure_saved(

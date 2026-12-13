@@ -822,6 +822,26 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
                     emit.add(role, &text, "", false);
                 }
             }
+            // Claude Code records a message the person sent while a turn ran as a
+            // queued command (not a `user` record). Task notifications and messages
+            // from peer agents or a coordinator are not the person's.
+            ("attachment", _)
+                if record.pointer("/attachment/type").and_then(Value::as_str)
+                    == Some("queued_command")
+                    && record
+                        .pointer("/attachment/commandMode")
+                        .and_then(Value::as_str)
+                        == Some("prompt")
+                    && record
+                        .pointer("/attachment/origin/kind")
+                        .is_none_or(|kind| kind == "human") =>
+            {
+                let text = record
+                    .pointer("/attachment/prompt")
+                    .map(text_content)
+                    .unwrap_or_default();
+                emit.add("user", &text, "", false);
+            }
             ("user" | "assistant", _) if !truthy(record.get("isMeta")).is_some() => {
                 let role = if record_type == "user" {
                     "user"
@@ -1957,6 +1977,39 @@ pub(crate) mod tests {
         assert_eq!(events[1].text, "-before\n+after");
         assert_eq!(events[2].timestamp, "2033-05-18T03:31:00Z");
         assert_eq!(events[1].key(), "0:1");
+    }
+
+    #[test]
+    fn claude_mid_turn_prompt_is_a_user_event() {
+        // Claude Code records a message typed while a turn runs as a queued
+        // command attachment, never as a `user` record.
+        let rows = vec![
+            json!({"type": "attachment", "timestamp": "2026-12-10T01:00:00Z",
+                "attachment": {"type": "queued_command", "prompt": "also check the tests", "commandMode": "prompt"}}),
+            json!({"type": "attachment", "timestamp": "2026-12-10T01:00:01Z",
+                "attachment": {"type": "queued_command", "commandMode": "prompt", "origin": {"kind": "human"},
+                    "prompt": [{"type": "text", "text": "and the docs"}, {"type": "image"}]}}),
+            json!({"type": "attachment", "timestamp": "2026-12-10T01:00:02Z",
+                "attachment": {"type": "queued_command", "commandMode": "task-notification", "prompt": "<task-notification>x</task-notification>"}}),
+            json!({"type": "attachment", "timestamp": "2026-12-10T01:00:03Z",
+                "attachment": {"type": "queued_command", "commandMode": "prompt", "origin": {"kind": "peer", "from": "a1"}, "prompt": "peer note"}}),
+            json!({"type": "attachment", "timestamp": "2026-12-10T01:00:04Z",
+                "attachment": {"type": "queued_command", "origin": {"kind": "coordinator"}, "prompt": "coordinator note"}}),
+            json!({"type": "attachment", "timestamp": "2026-12-10T01:00:05Z",
+                "attachment": {"type": "hook_success", "content": "ok"}}),
+        ];
+        let events = json_events(&records(&jsonl(&rows), 0));
+        let users: Vec<_> = events
+            .iter()
+            .map(|e| (e.kind, e.text.as_str(), e.timestamp.as_str()))
+            .collect();
+        assert_eq!(
+            users,
+            [
+                ("user", "also check the tests", "2026-12-10T01:00:00Z"),
+                ("user", "and the docs", "2026-12-10T01:00:01Z"),
+            ]
+        );
     }
 
     #[test]

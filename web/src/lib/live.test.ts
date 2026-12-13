@@ -54,6 +54,16 @@ describe('pending messages', () => {
     expect(reconcilePending(list, K, [...first, event(11, 'go')])).toEqual([]);
   });
 
+  it('acknowledges a send whose control characters the server stripped from the record', () => {
+    // A paste can carry an ETX or an ANSI colour; the transcript record drops both
+    // (src/board/redact.rs `plain_with`), so the typed copy must too.
+    const key = 'codex:control-chars';
+    const old = [event(10, 'old')];
+    observeNewestPage(key, old);
+    const list = addPending([], { ...base, key, id: 1, text: 'first part.\u0003 \u001b[31mred\u001b[0m\rend' }, old);
+    expect(reconcilePending(list, key, [...old, event(20, 'first part. redend')])).toEqual([]);
+  });
+
   it('does not acknowledge a fetched page before the pane actually displays it', () => {
     const key = 'antigravity:fetch-before-commit';
     const previous = [event(10, 'old')];

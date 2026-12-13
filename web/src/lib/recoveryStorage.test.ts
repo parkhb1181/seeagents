@@ -37,3 +37,21 @@ it('restores the draft, uploaded image and unresolved sends after a window resta
   expect(reopened.get()).toHaveLength(1);
   expect(reopened.get()[0]).toMatchObject({ text: body, state: 'unconfirmed' });
 });
+
+it('queues a long Unicode message with one encrypted copy and restores the complete prompt', async () => {
+  const rows = new Map<string, string>([['seeagents.apiToken', 'fixture-login']]);
+  vi.stubGlobal('window', {});
+  vi.stubGlobal('localStorage', {
+    get length() { return rows.size; }, key: (i: number) => [...rows.keys()][i],
+    getItem: (k: string) => rows.get(k) ?? null, removeItem: (k: string) => rows.delete(k),
+    setItem: (k: string, v: string) => { if (v.length > 600_000) throw Error('quota'); rows.set(k,v); },
+  });
+  vi.stubGlobal('location', new URL('http://127.0.0.1:4747'));
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ key: btoa('X'.repeat(32)) })));
+  await (await import('./recoveryStorage')).prepareRecovery();
+  const { enqueue, queueEntries } = await import('./sessionQueue');
+  const text = '가나다🙂\n'.repeat(25_000);
+  const key = 'codex:long-queue';
+  expect(enqueue(key, { kind: 'message', text, payload: { provider: 'codex', session_id: 'long-queue', prompt: text } })).toBeTruthy();
+  expect(queueEntries(key)[0]).toMatchObject({ text, payload: { prompt: text } });
+});

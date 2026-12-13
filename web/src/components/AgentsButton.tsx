@@ -159,8 +159,11 @@ export function AgentsButton({ sessions, onOpen, waiting = [], focusedKey, onReq
     <IconButton ref={trigger} className="agents-button" data-running={agents.count > 0}
       aria-expanded={open} aria-controls={open ? id : undefined} aria-haspopup="dialog"
       label={activity} title={phoneMode() ? activity : `${t('agents.newSessionModel')} · ${activity}`} onClick={() => setOpen(v => !v)}>
-      <Bot size={18} aria-hidden="true" /><b className="agents-count">{agents.count > 99 ? '99+' : agents.count}</b>
-      {waiting.length > 0 && <span className="agent-waiting-count" aria-hidden="true">{waiting.length > 99 ? '99+' : waiting.length}</span>}
+      <Bot size={18} aria-hidden="true" />
+      {/* One badge: requests waiting for an answer come first, else the running count (the label says both). */}
+      {waiting.length > 0
+        ? <b className="agents-count agents-waiting">{waiting.length > 99 ? '99+' : waiting.length}</b>
+        : <b className="agents-count">{agents.count > 99 ? '99+' : agents.count}</b>}
     </IconButton>
     {open && <div id={id} className="agents-popover" role="dialog" tabIndex={-1} aria-label={t('agents.title')}>
       {!phoneMode() && <>

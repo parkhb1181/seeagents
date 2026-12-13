@@ -25,8 +25,11 @@ const FRAME_GAP: Duration = Duration::from_millis(250);
 /// The longest reply text sent; the transcript has the rest once it is written.
 const MAX_TEXT: usize = 96 * 1024;
 
-fn watches() -> &'static Mutex<HashMap<String, JoinHandle<()>>> {
-    static W: OnceLock<Mutex<HashMap<String, JoinHandle<()>>>> = OnceLock::new();
+/// A phone's watch: the session it follows (`provider`, `id`) and its task.
+type Watch = (String, String, JoinHandle<()>);
+
+fn watches() -> &'static Mutex<HashMap<String, Watch>> {
+    static W: OnceLock<Mutex<HashMap<String, Watch>>> = OnceLock::new();
     W.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -46,8 +49,23 @@ pub fn stop(device: &str) {
         .unwrap_or_else(|e| e.into_inner())
         .remove(device)
     {
-        task.abort();
+        task.2.abort();
     }
+}
+
+/// End every watch `keep(device, provider, id)` refuses (a session no longer shared
+/// with phones in local session mode).
+pub fn retain(keep: impl Fn(&str, &str, &str) -> bool) {
+    watches()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|device, (provider, id, task)| {
+            let kept = keep(device, provider, id);
+            if !kept {
+                task.abort();
+            }
+            kept
+        });
 }
 
 /// Start (or renew) `device`'s watch of one session; the current snapshot goes out at
@@ -64,6 +82,7 @@ pub fn watch(
     let device_owned = device.to_owned();
     let provider_name = provider_name.to_owned();
     let id = id.to_owned();
+    let watched = (provider_name.clone(), id.clone());
     let frame = move |seq: u64, mut snap: crate::sessions::owned::live::Snapshot| {
         if crate::board::redact::is_enabled() {
             crate::server::redact_live_text(&mut snap);
@@ -97,9 +116,9 @@ pub fn watch(
         }
     });
     let mut watches = watches().lock().unwrap_or_else(|e| e.into_inner());
-    watches.retain(|_, task| !task.is_finished());
-    if let Some(old) = watches.insert(device.to_owned(), task) {
-        old.abort();
+    watches.retain(|_, (_, _, task)| !task.is_finished());
+    if let Some(old) = watches.insert(device.to_owned(), (watched.0, watched.1, task)) {
+        old.2.abort();
     }
     first
 }
@@ -181,6 +200,42 @@ mod tests {
         assert_eq!(ev.data["snap"]["done"], true);
         stop("p_live_test");
         assert!(!watches().lock().unwrap().contains_key("p_live_test"));
+    }
+
+    #[tokio::test]
+    async fn retain_ends_only_the_watches_of_refused_sessions() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let p = ProviderKind::Claude;
+        watch(
+            tx.clone(),
+            "p_retain_a",
+            p,
+            "claude",
+            "retain-a",
+            "w-a".into(),
+        );
+        watch(tx, "p_retain_b", p, "claude", "retain-b", "w-b".into());
+        while rx.try_recv().is_ok() {}
+        // Other tests' watches run in parallel: refuse only this test's `retain-a`.
+        retain(|device, _, id| device != "p_retain_a" || id != "retain-a");
+        {
+            let w = watches().lock().unwrap();
+            assert!(!w.contains_key("p_retain_a") && w.contains_key("p_retain_b"));
+        }
+        // The ended watch sends nothing more about its session.
+        crate::sessions::owned::live::apply(
+            p,
+            "retain-a",
+            crate::sessions::owned::live::Ev::Append {
+                seg: None,
+                text: "secret".into(),
+            },
+        );
+        tokio::time::sleep(FRAME_GAP * 2).await;
+        while let Ok(ev) = rx.try_recv() {
+            assert_ne!(ev.data["id"], "retain-a");
+        }
+        stop("p_retain_b");
     }
 
     #[tokio::test]

@@ -296,7 +296,9 @@ struct Inner {
     saved: Saved,
     dispatch: Option<Dispatch>,
     closed: bool,
-    local_only: bool,
+    /// Local session mode: `provider:id` of the sessions phones may see (`/phone`).
+    /// `None`: the whole board.
+    scope: Option<Arc<HashSet<String>>>,
     lan_revision: u64,
     lan: Option<Lan>,
     offer: Option<Offer>,
@@ -321,7 +323,6 @@ impl Inner {
 
     fn active(&self, via: Via) -> bool {
         !self.closed
-            && !self.local_only
             && self.saved.enabled
             && match via {
                 Via::Lan => self.saved.lan_http() && self.lan.is_some(),
@@ -409,7 +410,6 @@ pub enum RemoteError {
     BadRelay,
     /// Local-network (plain HTTP) phone access is off and there is no relay.
     LanOff,
-    LocalOnly,
     Storage,
     Closed,
 }
@@ -425,7 +425,6 @@ impl RemoteError {
             RemoteError::Expired => "pairing_code_expired",
             RemoteError::TooManyDevices => "too_many_devices",
             RemoteError::BadRelay => "bad_relay_url",
-            RemoteError::LocalOnly => "local_sessions_only",
             RemoteError::LanOff => "lan_http_off",
         }
     }
@@ -437,7 +436,7 @@ impl RemoteError {
             RemoteError::BadCode | RemoteError::Expired => StatusCode::UNAUTHORIZED,
             RemoteError::TooManyDevices => StatusCode::CONFLICT,
             RemoteError::BadRelay => StatusCode::BAD_REQUEST,
-            RemoteError::LocalOnly | RemoteError::LanOff => StatusCode::CONFLICT,
+            RemoteError::LanOff => StatusCode::CONFLICT,
         }
     }
 
@@ -453,7 +452,6 @@ impl RemoteError {
             RemoteError::Expired => "The pairing QR expired. Make a new one on the computer.",
             RemoteError::TooManyDevices => "Too many phones are paired. Remove one first.",
             RemoteError::BadRelay => "The relay address must start with https://",
-            RemoteError::LocalOnly => "Local session mode is enabled.",
             RemoteError::LanOff => {
                 "Phone access on the local network (plain HTTP) is off. Set a relay, or turn \
                  on local-network access in Settings → Phone."
@@ -560,6 +558,19 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
                 "permission-mode",
             ],
         ) => safe(id),
+        // Summarise a board session now (`/compact`), and a Codex thread's goal
+        // (`/goal`): session actions like a send (a board session only, in `dispatch`).
+        (
+            "POST",
+            [
+                "api",
+                "sessions",
+                "claude" | "codex" | "antigravity",
+                id,
+                "compact",
+            ],
+        ) => safe(id),
+        ("POST", ["api", "sessions", "codex", id, "goal"]) => safe(id),
         ("POST", ["api", "sessions", "send" | "stop" | "new"]) => true,
         // Photos for a message: images only, saved under a server-chosen name.
         ("POST", ["api", "attachments"]) => true,
@@ -568,6 +579,146 @@ pub fn phone_may_call(method: &str, path: &str) -> bool {
         }
         ("POST", ["api", "approvals", id]) => safe(id) && *id != "request",
         _ => false,
+    }
+}
+
+fn shared(scope: &HashSet<String>, provider: &str, id: &str) -> bool {
+    scope.contains(&format!("{provider}:{id}"))
+}
+
+/// An approval waiting on a session shared with the phone.
+fn approval_shared(scope: &HashSet<String>, id: &str) -> bool {
+    crate::approvals::pending()
+        .iter()
+        .any(|a| a.id == id && shared(scope, &a.provider, &a.session_id))
+}
+
+/// Local session mode: refuse what touches a session not shared with `/phone`, and
+/// what reaches beyond sessions (history search, worktrees, new sessions).
+fn scope_refusal(
+    scope: &HashSet<String>,
+    method: &str,
+    path: &str,
+    body: &Value,
+) -> Option<(u16, Value)> {
+    let (route, query) = split_query(path);
+    let parts: Vec<&str> = route.split('/').collect();
+    let pick = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("");
+    let ok = match parts.as_slice() {
+        ["", "api", "history"] | ["", "api", "worktrees"] | ["", "api", "sessions", "new"] => false,
+        ["", "api", "sessions", "send" | "stop"] => {
+            shared(scope, pick("provider"), pick("session_id"))
+        }
+        ["", "api", "sessions", provider, id, ..] => shared(scope, provider, id),
+        ["", "api", "commands"] => {
+            let query: HashMap<String, String> =
+                url::form_urlencoded::parse(query.unwrap_or("").as_bytes())
+                    .into_owned()
+                    .collect();
+            let get = |k: &str| query.get(k).map(String::as_str).unwrap_or("");
+            shared(scope, get("provider"), get("session_id"))
+        }
+        ["", "api", "approvals", id] if method == "POST" => approval_shared(scope, id),
+        ["", "api", "phone", "approve"] => approval_shared(scope, pick("id")),
+        _ => true,
+    };
+    (!ok).then(|| (403, json!({ "error": "session_not_shared" })))
+}
+
+/// Cut a successful answer to the sessions shared with `/phone`.
+fn scope_response(scope: &HashSet<String>, route: &str, value: &mut Value) {
+    fn board(scope: &HashSet<String>, board: &mut Value) {
+        let mut total = 0;
+        let mut subagents = 0;
+        let mut counts = Vec::new();
+        if let Some(groups) = board.get_mut("groups").and_then(Value::as_object_mut) {
+            for (state, rows) in groups.iter_mut() {
+                let Some(rows) = rows.as_array_mut() else {
+                    continue;
+                };
+                rows.retain(|row| {
+                    let get = |k: &str| row.get(k).and_then(Value::as_str).unwrap_or("");
+                    shared(scope, get("provider"), get("id"))
+                });
+                total += rows.len();
+                subagents += rows
+                    .iter()
+                    .filter_map(|row| row.get("subagents").and_then(Value::as_array))
+                    .map(Vec::len)
+                    .sum::<usize>();
+                counts.push((state.clone(), rows.len()));
+            }
+        }
+        if let Some(c) = board.get_mut("counts").and_then(Value::as_object_mut) {
+            for (state, n) in counts {
+                if c.contains_key(&state) {
+                    c.insert(state, json!(n));
+                }
+            }
+        }
+        if board.get("total_sessions").is_some() {
+            board["total_sessions"] = json!(total);
+        }
+        if board.get("total_subagents").is_some() {
+            board["total_subagents"] = json!(subagents);
+        }
+        if board.get("hidden_done").is_some() {
+            board["hidden_done"] = json!(0);
+        }
+    }
+    fn approvals(scope: &HashSet<String>, list: &mut Value) {
+        if let Some(list) = list.as_array_mut() {
+            list.retain(|a| {
+                let get = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("");
+                shared(scope, get("provider"), get("session_id"))
+            });
+        }
+    }
+    match route {
+        "/api/board" => board(scope, value),
+        "/api/phone/board" => {
+            if let Some(b) = value.get_mut("board") {
+                board(scope, b);
+            }
+            if let Some(a) = value.get_mut("approvals") {
+                approvals(scope, a);
+            }
+        }
+        "/api/approvals" => approvals(scope, value),
+        "/api/notices" => {
+            if let Some(list) = value.get_mut("notices") {
+                scope_notices(scope, list);
+            }
+        }
+        "/api/settings" => {
+            if let Some(layout) = value.get_mut("layout")
+                && let Some(panes) = layout.get_mut("panes").and_then(Value::as_array_mut)
+            {
+                let before = panes.len();
+                panes.retain(|p| {
+                    let get = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("");
+                    shared(scope, get("provider"), get("id"))
+                });
+                if panes.len() != before {
+                    layout["focus"] = json!(0);
+                    layout["sizes"] = json!([]);
+                    layout["rows"] = json!([]);
+                    layout["heights"] = json!([]);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Notices about a shared session only (each names its session as `provider:id`).
+fn scope_notices(scope: &HashSet<String>, list: &mut Value) {
+    if let Some(list) = list.as_array_mut() {
+        list.retain(|n| {
+            n.get("key")
+                .and_then(Value::as_str)
+                .is_some_and(|k| scope.contains(k))
+        });
     }
 }
 
@@ -636,7 +787,7 @@ impl Remote {
                 saved,
                 dispatch: None,
                 closed: false,
-                local_only: false,
+                scope: None,
                 lan_revision: 0,
                 lan: None,
                 offer: None,
@@ -685,23 +836,41 @@ impl Remote {
         crate::store::write_private(file, &bytes)
     }
 
-    /// Suspend transports without removing paired devices or their preferences.
-    pub fn set_local_only(self: &Arc<Self>, on: bool) {
+    /// Local session mode on (`Some`): phones keep their connection but see and act on
+    /// only the sessions shared with `/phone`. `None`: the whole board.
+    pub fn set_scope(&self, scope: Option<HashSet<String>>) {
+        let scope = scope.map(Arc::new);
         let mut inner = self.lock();
-        if inner.local_only == on {
+        if inner.scope == scope {
             return;
         }
-        inner.local_only = on;
-        inner.stop_transports();
-        if !on && inner.saved.enabled && inner.dispatch.is_some() {
-            let revision = inner.lan_revision;
-            let me = self.clone();
-            tokio::spawn(async move {
-                if me.enable_at(revision).await.is_err() {
-                    me.ensure_watcher();
-                }
+        inner.scope = scope.clone();
+        let devices: HashSet<String> = inner.saved.devices.iter().map(|d| d.id.clone()).collect();
+        drop(inner);
+        if let Some(scope) = scope {
+            // A live view already open on a session no longer shared ends now, not
+            // when its watch would have run out.
+            crate::phone_live::retain(|device, provider, id| {
+                !devices.contains(device) || shared(&scope, provider, id)
             });
         }
+        // Unshared sessions leave the phone's list at once.
+        self.notify(PhoneEvent {
+            kind: "board",
+            data: Value::Null,
+            push: false,
+            device: None,
+        });
+    }
+
+    /// Whether a paired phone can see this session (always, outside local session mode).
+    pub fn phone_sees(&self, provider: &str, id: &str) -> bool {
+        self.scope()
+            .is_none_or(|scope| shared(&scope, provider, id))
+    }
+
+    fn scope(&self) -> Option<Arc<HashSet<String>>> {
+        self.lock().scope.clone()
     }
 
     /// Called once the local API router exists. Resume configured phone access.
@@ -709,7 +878,7 @@ impl Remote {
         let _ = self.web_dist.set(web_dist);
         let mut inner = self.lock();
         inner.dispatch = Some((router, addr));
-        if inner.saved.enabled && !inner.local_only {
+        if inner.saved.enabled {
             let revision = inner.lan_revision;
             let me = Arc::clone(self);
             tokio::spawn(async move {
@@ -726,7 +895,7 @@ impl Remote {
     pub fn status(&self) -> RemoteStatus {
         let inner = self.lock();
         RemoteStatus {
-            enabled: inner.saved.enabled && !inner.local_only,
+            enabled: inner.saved.enabled,
             error: self.storage_failed.then_some(RemoteError::Storage.code()),
             address: inner.lan.as_ref().map(|lan| lan.addr.to_string()),
             relay_url: inner.saved.relay_url.clone(),
@@ -754,7 +923,7 @@ impl Remote {
 
     pub fn has_devices(&self) -> bool {
         let inner = self.lock();
-        inner.saved.enabled && !inner.local_only && !inner.saved.devices.is_empty()
+        inner.saved.enabled && !inner.saved.devices.is_empty()
     }
 
     /// Turn phone access on: LAN listener (when there is a private address), relay
@@ -767,9 +936,6 @@ impl Remote {
     async fn enable_at(self: &Arc<Self>, revision: u64) -> Result<(), RemoteError> {
         let (lan_on, needs_listener) = {
             let inner = self.lock();
-            if inner.local_only {
-                return Err(RemoteError::LocalOnly);
-            }
             (inner.saved.lan_http(), inner.lan.is_none())
         };
         let lan = if lan_on
@@ -784,9 +950,6 @@ impl Remote {
             let mut inner = self.lock();
             if self.storage_failed {
                 return Err(RemoteError::Storage);
-            }
-            if inner.local_only {
-                return Err(RemoteError::LocalOnly);
             }
             if inner.closed || revision != inner.lan_revision {
                 return Err(RemoteError::Closed);
@@ -845,7 +1008,7 @@ impl Remote {
         let secret: [u8; 32] = pc::random_bytes();
         let expires_at = Utc::now() + chrono::Duration::from_std(OFFER_TTL).unwrap_or_default();
         let mut inner = self.lock();
-        if inner.closed || inner.local_only || !inner.saved.enabled {
+        if inner.closed || !inner.saved.enabled {
             return Err(RemoteError::Closed);
         }
         let fragment = format!("p={}&d={}", pc::b64(&secret), inner.saved.desktop_id);
@@ -911,9 +1074,6 @@ impl Remote {
         };
         let enabled = {
             let mut inner = self.lock();
-            if inner.local_only && url.is_some() {
-                return Err(RemoteError::LocalOnly);
-            }
             let changed = inner.saved.relay_url != url;
             self.update_saved(&mut inner, |s| s.relay_url = url)?;
             if changed && inner.offer.as_ref().is_some_and(|o| o.via == Via::Relay) {
@@ -937,9 +1097,6 @@ impl Remote {
     pub async fn set_lan_http(self: &Arc<Self>, on: bool) -> Result<(), RemoteError> {
         let (enabled, revision) = {
             let mut inner = self.lock();
-            if inner.local_only && on {
-                return Err(RemoteError::LocalOnly);
-            }
             self.update_saved(&mut inner, |s| s.lan_http = Some(on))?;
             inner.lan_revision += 1;
             if !on {
@@ -1320,9 +1477,36 @@ impl Remote {
         ))
     }
 
+    /// In local session mode a phone reaches only the sessions shared with `/phone`:
+    /// anything about another session is refused, and lists are cut to the shared ones.
+    async fn dispatch_phone(
+        &self,
+        device: &str,
+        method: &str,
+        path: &str,
+        body: Value,
+        rid: &str,
+    ) -> (u16, Value) {
+        let Some(scope) = self.scope() else {
+            return self
+                .dispatch_phone_all(device, method, path, body, rid)
+                .await;
+        };
+        if let Some(refused) = scope_refusal(&scope, method, path, &body) {
+            return refused;
+        }
+        let (status, mut value) = self
+            .dispatch_phone_all(device, method, path, body, rid)
+            .await;
+        if status == 200 {
+            scope_response(&scope, split_query(path).0, &mut value);
+        }
+        (status, value)
+    }
+
     /// Routes answered here rather than by the API router: the live feed watch and
     /// lock-screen answers. Everything else goes to [`Self::dispatch`].
-    async fn dispatch_phone(
+    async fn dispatch_phone_all(
         &self,
         device: &str,
         method: &str,
@@ -1416,8 +1600,14 @@ impl Remote {
         }
         let mut path = path.to_owned();
         if method == "POST"
-            && let ["", "api", "sessions", provider, id, "permission-mode"] =
-                route.split('/').collect::<Vec<_>>().as_slice()
+            && let [
+                "",
+                "api",
+                "sessions",
+                provider,
+                id,
+                "permission-mode" | "compact" | "goal",
+            ] = route.split('/').collect::<Vec<_>>().as_slice()
             && self.board_cwd(provider, id).is_none()
         {
             return (404, json!({ "error": "session_not_on_board" }));
@@ -1645,7 +1835,7 @@ impl Remote {
     /// them (push) when a session needs the user, failed or finished.
     fn ensure_watcher(self: &Arc<Self>) {
         let mut inner = self.lock();
-        if inner.closed || inner.local_only || !inner.saved.enabled {
+        if inner.closed || !inner.saved.enabled {
             return;
         }
         if inner.watcher.as_ref().is_some_and(|t| !t.is_finished()) {
@@ -1679,7 +1869,11 @@ impl Remote {
                         device: None,
                     });
                 }
-                let fresh = update.fresh;
+                let mut fresh = update.fresh;
+                if let Some(scope) = me.scope() {
+                    // Local session mode: only notices about sessions shared with `/phone`.
+                    fresh.retain(|n| n.key.as_deref().is_some_and(|k| scope.contains(k)));
+                }
                 if !fresh.is_empty() {
                     // Push only what the user asked for, not while they are at the computer
                     // (unless asked), and not the same session twice within seconds.
@@ -1717,7 +1911,7 @@ impl Remote {
 
     fn restart_relay(self: &Arc<Self>) {
         let mut inner = self.lock();
-        if inner.closed || inner.local_only || !inner.saved.enabled {
+        if inner.closed || !inner.saved.enabled {
             return;
         }
         if let Some(task) = inner.relay.take() {
@@ -1743,7 +1937,7 @@ impl Remote {
         let Some(ip) = ip else { return };
         let revision = {
             let inner = self.lock();
-            if inner.closed || inner.local_only || !inner.saved.enabled || !inner.saved.lan_http() {
+            if inner.closed || !inner.saved.enabled || !inner.saved.lan_http() {
                 return;
             }
             if inner.lan.as_ref().is_some_and(|lan| lan.addr.ip() == ip) {
@@ -2594,6 +2788,10 @@ mod tests {
             ("GET", "/api/sessions/codex/abc/live?stop=1"),
             ("GET", "/api/sessions/antigravity/x/live"),
             ("POST", "/api/phone/approve"),
+            ("POST", "/api/sessions/claude/abc-1/compact"),
+            ("POST", "/api/sessions/codex/abc/compact"),
+            ("POST", "/api/sessions/antigravity/x/compact"),
+            ("POST", "/api/sessions/codex/abc/goal"),
         ] {
             assert!(phone_may_call(m, p), "{m} {p}");
         }
@@ -2650,6 +2848,12 @@ mod tests {
             ("GET", "/api/phone/approve"),
             ("POST", "/api/phone/approve?x=1"),
             ("POST", "/api/phone/other"),
+            ("GET", "/api/sessions/claude/abc/compact"),
+            ("POST", "/api/sessions/claude/abc/compact?x=1"),
+            ("POST", "/api/sessions/gemini/abc/compact"),
+            ("POST", "/api/sessions/claude/abc/goal"),
+            ("POST", "/api/sessions/antigravity/abc/goal"),
+            ("GET", "/api/sessions/codex/abc/goal"),
         ] {
             assert!(!phone_may_call(m, p), "{m} {p}");
         }
@@ -2779,25 +2983,203 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_sessions_suspend_remote_transports_and_preserve_preferences() {
+    async fn local_sessions_keep_phone_access_on_and_scope_it() {
         let remote = Remote::in_memory();
         let offer = remote
             .start_pairing_on(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
             .await
             .unwrap();
         assert!(!offer.url.is_empty());
-        remote.set_local_only(true);
+        remote.set_scope(Some(HashSet::new()));
         let status = remote.status();
-        assert!(!status.enabled && status.address.is_none() && status.offer_expires_at.is_none());
-        assert!(status.lan_http);
-        assert_eq!(remote.enable().await, Err(RemoteError::LocalOnly));
-        assert_eq!(remote.set_lan_http(true).await, Err(RemoteError::LocalOnly));
+        assert!(status.enabled && status.offer_expires_at.is_some());
+        assert!(remote.set_relay(Some("https://example.com".into())).is_ok());
+        assert!(!remote.phone_sees("claude", "abc"));
+        remote.set_scope(Some(HashSet::from(["claude:abc".to_owned()])));
+        assert!(remote.phone_sees("claude", "abc") && !remote.phone_sees("claude", "xyz"));
+        remote.set_scope(None);
+        assert!(remote.phone_sees("claude", "xyz"));
+    }
+
+    #[tokio::test]
+    async fn unsharing_a_session_ends_a_phone_live_view_already_open() {
+        use crate::sessions::owned::live::{self, Ev};
+        let remote = Remote::in_memory();
+        let (a, _) = pair(&remote, &offer_secret(&remote));
+        let (b, _) = pair(&remote, &offer_secret(&remote));
+        let mut rx = remote.events.subscribe();
+        let p = crate::models::ProviderKind::Claude;
+        for (device, id) in [(&a, "scope-live-a"), (&b, "scope-live-b")] {
+            crate::phone_live::watch(remote.events.clone(), device, p, "claude", id, "w".into());
+        }
+        while rx.try_recv().is_ok() {}
+        // Local session mode with only `b` shared: `a`'s open view must stop at once.
+        remote.set_scope(Some(HashSet::from(["claude:scope-live-b".to_owned()])));
+        for id in ["scope-live-a", "scope-live-b"] {
+            live::apply(
+                p,
+                id,
+                Ev::Append {
+                    seg: None,
+                    text: "reply".into(),
+                },
+            );
+        }
+        let mut seen = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Ok(Ok(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            if ev.kind == "live" {
+                seen.push(ev.data["id"].as_str().unwrap_or("").to_owned());
+                if seen.iter().any(|id| id == "scope-live-b") {
+                    break;
+                }
+            }
+        }
+        assert!(seen.iter().any(|id| id == "scope-live-b"), "{seen:?}");
+        assert!(!seen.iter().any(|id| id == "scope-live-a"), "{seen:?}");
+        crate::phone_live::stop(&b);
+    }
+
+    #[tokio::test]
+    async fn local_session_mode_shows_a_phone_only_shared_sessions() {
+        let mut remote = Remote::in_memory();
+        Arc::get_mut(&mut remote).unwrap().board_fixture = Arc::new(crate::server::BoardAccess {
+            sessions: HashMap::from([(
+                "claude".into(),
+                HashMap::from([
+                    ("abc".into(), Some("/fixture/project".into())),
+                    ("xyz".into(), Some("/fixture/project".into())),
+                ]),
+            )]),
+            folders: ["/fixture/project".into()].into_iter().collect(),
+        });
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&sends);
+        let router = Router::new()
+            .route(
+                "/api/board",
+                get(|| async {
+                    Json(json!({
+                        "counts": { "running": 2 },
+                        "total_sessions": 2,
+                        "total_subagents": 3,
+                        "groups": { "running": [
+                            { "provider": "claude", "id": "abc", "subagents": [{}] },
+                            { "provider": "claude", "id": "xyz", "subagents": [{}, {}] },
+                        ] },
+                    }))
+                }),
+            )
+            .route(
+                "/api/notices",
+                get(|| async {
+                    Json(json!({ "notices": [
+                        { "key": "claude:abc" }, { "key": "claude:xyz" }, { "title": "no session" },
+                    ] }))
+                }),
+            )
+            .route("/api/history", get(|| async { Json(json!([])) }))
+            .route(
+                "/api/sessions/claude/{id}/compact",
+                post(|| async { Json(json!({ "ok": true })) }),
+            )
+            .route(
+                "/api/sessions/claude/{id}/events",
+                get(|| async { Json(json!({ "events": [] })) }),
+            )
+            .route(
+                "/api/sessions/send",
+                post(move || {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { Json(json!({ "ok": true })) }
+                }),
+            );
+        remote.lock().dispatch = Some((router, "127.0.0.1:4747".parse().unwrap()));
+        remote.set_scope(Some(HashSet::from(["claude:abc".to_owned()])));
+        let s = offer_secret(&remote);
+        let (id, key) = pair(&remote, &s);
+        let now = Utc::now().timestamp_millis();
+        let call = |rid: &str, method: &str, path: &str, body: Value| {
+            let env = pc::seal_json(
+                &key,
+                &json!({ "ts": now, "rid": rid, "method": method, "path": path, "body": body }),
+            );
+            let remote = Arc::clone(&remote);
+            let id = id.clone();
+            async move {
+                let reply = remote.handle_rpc(&id, &env, Via::Relay).await.unwrap();
+                pc::open_json::<Value>(&key, &reply).unwrap()
+            }
+        };
+        let board = call("b1", "GET", "/api/board", Value::Null).await;
         assert_eq!(
-            remote.set_relay(Some("https://example.com".into())),
-            Err(RemoteError::LocalOnly)
+            board["body"]["groups"]["running"],
+            json!([{ "provider": "claude", "id": "abc", "subagents": [{}] }])
         );
-        remote.set_local_only(false);
-        assert!(remote.status().enabled);
+        assert_eq!(board["body"]["counts"]["running"], 1);
+        assert_eq!(board["body"]["total_sessions"], 1);
+        // Subagents of an unshared session are not counted either.
+        assert_eq!(board["body"]["total_subagents"], 1);
+        let notices = call("n1", "GET", "/api/notices", Value::Null).await;
+        assert_eq!(notices["body"]["notices"], json!([{ "key": "claude:abc" }]));
+
+        let shared = call("e1", "GET", "/api/sessions/claude/abc/events", Value::Null).await;
+        assert_eq!(shared["status"], 200);
+        let other = call("e2", "GET", "/api/sessions/claude/xyz/events", Value::Null).await;
+        assert_eq!(
+            (other["status"].as_u64(), other["body"]["error"].as_str()),
+            (Some(403), Some("session_not_shared"))
+        );
+        assert_eq!(
+            call("h1", "GET", "/api/history", Value::Null).await["status"],
+            403
+        );
+        let new = json!({ "provider": "claude", "cwd": "/fixture/project", "prompt": "hi" });
+        assert_eq!(
+            call("w1", "POST", "/api/sessions/new", new).await["status"],
+            403
+        );
+
+        let to = |sid: &str| json!({ "provider": "claude", "session_id": sid, "prompt": "hi" });
+        assert_eq!(
+            call("s1", "POST", "/api/sessions/send", to("xyz")).await["status"],
+            403
+        );
+        assert_eq!(
+            call("s2", "POST", "/api/sessions/stop", to("xyz")).await["status"],
+            403
+        );
+        assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            call("s3", "POST", "/api/sessions/send", to("abc")).await["status"],
+            200
+        );
+        assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // `/compact`: a shared board session only.
+        let compact = |sid: &str| format!("/api/sessions/claude/{sid}/compact");
+        assert_eq!(
+            call("c1", "POST", &compact("xyz"), json!({})).await["status"],
+            403
+        );
+        assert_eq!(
+            call("c2", "POST", &compact("abc"), json!({})).await["status"],
+            200
+        );
+        remote.set_scope(Some(HashSet::from(["claude:gone".to_owned()])));
+        let gone = call("c3", "POST", &compact("gone"), json!({})).await;
+        assert_eq!(
+            (gone["status"].as_u64(), gone["body"]["error"].as_str()),
+            (Some(404), Some("session_not_on_board"))
+        );
+
+        // Local session mode off: the whole board again.
+        remote.set_scope(None);
+        let board = call("b2", "GET", "/api/board", Value::Null).await;
+        assert_eq!(
+            board["body"]["groups"]["running"].as_array().map(Vec::len),
+            Some(2)
+        );
     }
 
     #[test]

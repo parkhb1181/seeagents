@@ -39,10 +39,32 @@ export const paneCards = {
   },
 };
 
-/** Whether the global bar leaves this one to the pane that shows its session. */
+/** Whether the global bar leaves this one to the pane that shows its session
+ * (owned asks through the live feed, hook asks through `hookAsksFor`). */
 export function shownInPane(a: Approval, openKeys: { has: (k: string) => boolean }): boolean {
-  return a.source === 'owned' && openKeys.has(`${a.provider}:${a.session_id}`);
+  return openKeys.has(`${a.provider}:${a.session_id}`);
 }
+
+/** Claude Code hook requests (not owned) of one session: answerable from its pane too. */
+export function hookAsksFor(list: readonly Approval[] | undefined, provider: string, id: string): Approval[] {
+  return (list ?? []).filter((a) => a.source !== 'owned' && a.provider === provider && a.session_id === id);
+}
+
+// The approvals bar's latest list, so a pane can offer its own session's hook request.
+let latestApprovals: readonly Approval[] = [];
+const listListeners = new Set<() => void>();
+export const approvalList = {
+  get: () => latestApprovals,
+  subscribe(listener: () => void) {
+    listListeners.add(listener);
+    return () => { listListeners.delete(listener); };
+  },
+  set(list: readonly Approval[]) {
+    if (list === latestApprovals || JSON.stringify(list) === JSON.stringify(latestApprovals)) return;
+    latestApprovals = list;
+    listListeners.forEach(listener => listener());
+  },
+};
 
 const typedOf = (q: ApprovalQuestion, typed: Typed) => (q.other ? (typed[q.question] ?? '').trim() : '');
 

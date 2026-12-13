@@ -1,4 +1,18 @@
 {
+  "apiError": {
+    "network": "SeeAgents에 연결하지 못했습니다. 앱이 실행 중인지와 네트워크 연결을 확인하세요.",
+    "timeout": "서버 응답이 너무 늦습니다. 잠시 후 다시 시도하세요.",
+    "unauthorized": "SeeAgents 인증이 만료되었습니다. 앱을 다시 열거나 다시 로그인하세요.",
+    "forbidden": "이 작업을 할 권한이 없습니다.",
+    "notFound": "요청한 항목을 찾을 수 없습니다.",
+    "routeMissing": "지금 실행 중인 SeeAgents 서버 버전은 이 기능을 지원하지 않습니다. SeeAgents를 업데이트하세요.",
+    "conflict": "다른 변경과 충돌했습니다. 새로 고친 뒤 다시 시도하세요.",
+    "tooLarge": "요청이 너무 큽니다.",
+    "rateLimited": "요청이 너무 많습니다. 잠시 후 다시 시도하세요.",
+    "server": "서버에서 오류가 발생했습니다. 잠시 후 다시 시도하세요.",
+    "badRequest": "요청을 처리하지 못했습니다.",
+    "detail": "자세한 정보: {detail}"
+  },
   "pinGroups": {
     "move": "묶음으로 이동",
     "none": "묶음 없음",
@@ -161,6 +175,7 @@
     "missingTitle": "목록에 없는 세션",
     "missingBody": "기록이 이동했거나 표시 기간이 지났을 수 있습니다. 목록에서 다른 세션을 선택하세요.",
     "portTitle": "{command}이(가) {url}에서 실행 중: 열기",
+    "portsMore": "실행 중인 포트 {n}개 더 보기",
     "more": "더 보기"
   },
   "tx": {
@@ -272,7 +287,18 @@
     "waiting": "대기 {n}",
     "failed": "실패 {n}"
   },
+  "temporary": {
+    "placeholder": "임시 메시지 입력",
+    "title": "임시 채팅",
+    "hint": "닫으면 이 대화는 SeeAgents 기록에 남지 않습니다.",
+    "missing": "선택한 에이전트 CLI를 실행할 수 없습니다.",
+    "account": "계정 한도에서 선택한 계정의 로그인을 확인하세요.",
+    "busy": "사용 중인 임시 채팅이 많습니다. 잠시 후 다시 보내세요.",
+    "timeout": "응답 시간이 초과됐습니다. 다시 보내세요.",
+    "failed": "응답을 받지 못했습니다. 입력한 메시지를 다시 보낼 수 있습니다."
+  },
   "composer": {
+    "tooLong": "메시지가 전송 한도를 넘었습니다. 내용을 나눠 보내세요.",
     "resendDraft": "입력창이 사용 중입니다. 준비되면 다시 시도하세요.",
     "voiceStart": "음성 입력 시작",
     "voiceStop": "음성 입력 중지",
@@ -282,6 +308,8 @@
     "phQueue": "Enter: 대기열 추가",
     "phIdle": "메시지 입력 · / 명령",
     "phLocked": "이 세션은 입력 불가",
+    "phLockedAsk": "위 요청에 답하면 다시 입력할 수 있음",
+    "phLockedWindow": "{app}에서 권한 요청에 답하면 입력 가능",
     "send": "전송",
     "stop": "중지",
     "new": "이 폴더에서 새 세션",
@@ -294,7 +322,7 @@
     "notRunning": "실행 중 작업 없음",
     "stopFailed": "실행을 중단하지 못했습니다.",
     "needsTitle": "입력 대기",
-    "needsHelp": "권한 요청 목록에서 답하세요. 요청이 보이지 않으면 원래 앱 창에서 답하세요.",
+    "needsHelp": "이 요청은 SeeAgents에서 답할 수 없습니다. 원래 앱 창에서 답하세요.",
     "needsOwnedHelp": "이 세션의 권한 요청이나 질문이 여기에 표시됩니다.",
     "goWindow": "원래 앱 창으로 이동",
     "liveQueued": "실행 중인 Codex 대화에 넣음",
@@ -346,7 +374,8 @@
       "effort": "다음 메시지부터 추론 강도 변경",
       "new": "이 폴더에서 새 세션 시작",
       "stop": "여기서 시작한 실행 중지",
-      "fork": "현재 대화 끝에서 분기해 다음 메시지 보내기"
+      "fork": "현재 대화 끝에서 분기해 다음 메시지 보내기",
+      "phone": "이 세션을 폰에 공유하거나 공유 끄기"
     },
     "scopeUser": "내 명령",
     "scopeSession": "세션",
@@ -383,8 +412,36 @@
     "fileTooLarge": "{name} 파일이 10 MiB를 초과합니다.",
     "waitingCount": "대기열 {n}건",
     "queueClaimed": "실행 여부 확인",
+    "queueRetryTip": "대화에 이 메시지가 없을 때만 다시 보내세요. 이미 전달됐다면 지우세요.",
+    "queueJoinNow": "지금 합류",
+    "queueJoinNowTip": "순서를 건너뛰고 진행 중인 작업에 이 메시지를 지금 추가합니다.",
+    "sendNowTip": "순서를 건너뛰고 이 메시지를 지금 보냅니다.",
+    "sendNowAgyTip": "지금 Antigravity로 넘깁니다. Antigravity는 진행 중인 작업이 끝난 뒤 처리합니다.",
+    "queueWait": {
+      "sending": "보내는 중…",
+      "check": "1번 항목이 전달됐는지 확인되지 않았습니다. 대화에 없으면 다시 시도하고, 있으면 지우세요.",
+      "join": "진행 중인 작업에 곧 합류합니다.",
+      "locked": "위 요청에 답하면 이어서 보냅니다.",
+      "offline": "연결되면 보냅니다.",
+      "pending": "앞서 보낸 메시지가 대화에 표시된 뒤 보냅니다.",
+      "child": "하위 에이전트 작업이 끝나면 보냅니다.",
+      "turn": "현재 작업이 끝나면 순서대로 보냅니다.",
+      "next": "곧 순서대로 보냅니다."
+    },
     "queueRemove": "대기열에서 빼기",
-    "queueUnsaved": "이 기기에 대기열을 저장하지 못했습니다. 입력 내용은 그대로 있습니다."
+    "queueUnsaved": "이 기기에 대기열을 저장하지 못했습니다. 입력 내용은 그대로 있습니다.",
+    "handoffAgents": "다른 에이전트로 이어가기",
+    "handoffCurrent": "지금 사용 중",
+    "handoffTitle": "{name}(으)로 이어가기",
+    "handoffConfirm": "확인",
+    "handoffBody": "최근 대화 요약(요청 최대 6개, 답변 최대 3개)과 수정한 파일 목록을 새 {name} 세션에 넘깁니다. 전체 대화 기록은 넘어가지 않으며, 비밀값은 가려집니다. 현재 세션은 그대로 남습니다.",
+    "handoffCost": "새 세션이 요약을 읽고 작업 폴더를 확인하는 동안 {name} 사용량(토큰)이 소비될 수 있습니다.",
+    "phoneShared": "이 세션을 폰에 공유했습니다. 로컬 세션 모드에서도 연결된 폰에서 이 세션을 볼 수 있습니다.",
+    "phoneSharedOpen": "이 세션을 폰 공유 목록에 넣었습니다. 지금은 로컬 세션 모드가 꺼져 있어 모든 세션이 폰에 보입니다.",
+    "phoneUnshared": "이 세션의 폰 공유를 껐습니다.",
+    "phoneShare": "폰에 이 세션 공유",
+    "phoneUnshare": "폰 공유 끄기",
+    "phoneLimit": "이 세션은 폰에 공유할 수 없습니다. 공유는 최대 50개까지 가능하니 다른 세션의 공유를 끈 뒤 다시 시도하세요."
   },
   "acct": {
     "title": "계정 · 한도",
@@ -571,8 +628,8 @@
     "quietEnd": "방해 금지 끝 시각",
     "privacy": "개인정보",
     "localSessionsOnly": "로컬 세션 모드",
-    "localSessionsDesc": "Claude, Codex, Gemini 세션을 SeeAgents에서 실행합니다. 휴대폰 연결, 외부 알림, 제공자 앱으로 보내기를 차단합니다. 새로 시작하거나 재개한 Claude 프로세스에서는 아티팩트 게시도 꺼집니다. 모델 요청은 제공자에게 전송되며 회사 계정의 보관·감사 정책이 적용됩니다.",
-    "localPhonePaused": "이 모드가 켜져 있는 동안 휴대폰 연결과 외부 알림이 중지됩니다.",
+    "localSessionsDesc": "Claude, Codex, Gemini 세션을 SeeAgents에서 실행합니다. 외부 알림과 제공자 앱으로 보내기를 차단하고, 연결된 폰에는 /phone으로 공유한 세션만 보입니다. 새로 시작하거나 재개한 Claude 프로세스에서는 아티팩트 게시도 꺼집니다. 모델 요청은 제공자에게 전송되며 회사 계정의 보관·감사 정책이 적용됩니다.",
+    "localPhonePaused": "로컬 세션 모드: 폰 연결은 유지되고, 세션에서 /phone을 입력해 공유한 세션만 폰에 보입니다. 외부 알림은 중지됩니다.",
     "privacyDesc": "데이터는 이 컴퓨터에 보관 · 외부 알림은 켠 경우에만 전송",
     "privacyNote": "세션 목록은 로컬 대화 기록을 읽습니다. 휴지통으로 옮기면 원본 기록 파일도 이동합니다. 한도는 각 서비스의 공식 API에서 조회합니다. 외부 알림을 켜면 프로젝트명과 세션 제목 또는 요청·질문 요약을 보내며, 웹훅에는 세션 ID와 시각도 포함됩니다.",
     "mask": "화면 가리기 모드",
@@ -618,7 +675,8 @@
     "nResetDesc": "5시간·주간 한도가 5% 이하로 남으면 초기화 15분·5분·1분 이내와 초기화 직후에 알립니다.",
     "nEvaporate": "남은 한도 초기화 알림",
     "nEvaporateDesc": "주간 한도가 30% 이상 남은 채 24시간·3시간 뒤 초기화될 때, 5시간 한도가 절반 이상 남은 채 30분 뒤 초기화될 때",
-    "nLimitEmpty": "알림을 받으려면 남은 한도 비율을 추가하세요."
+    "nLimitEmpty": "알림을 받으려면 남은 한도 비율을 추가하세요.",
+    "localPhoneShared": "공유 중인 세션 {n}개"
   },
   "quota": {
     "resetInShort": "리셋까지 {time}",
@@ -658,7 +716,10 @@
     "tightest": "전체 한도 (모든 모델)",
     "ringAria": "{name}: 전체 한도 {label}, {pct}% 남음",
     "extraUsage": "추가 사용량",
-    "byWindow": "한도별 남은 양"
+    "byWindow": "한도별 남은 양",
+    "bestPool": "가장 여유 있는 모델 한도 (모델별로 따로 계산)",
+    "poolRingAria": "{name}: 모델 한도 {label}, {pct}% 남음",
+    "poolExhausted": "{label} 소진"
   },
   "phone": {
     "pushQuietHours": "폰 및 외부 알림에 방해 금지 시간 적용",
@@ -708,7 +769,8 @@
       "noLan": "이 컴퓨터의 로컬 네트워크 주소를 쓸 수 없습니다. Wi-Fi 연결을 확인하거나 중계 서버를 설정하세요.",
       "tooMany": "연결할 수 있는 폰 수를 넘었습니다. 쓰지 않는 폰을 목록에서 지운 뒤 다시 시도하세요.",
       "badRelay": "중계 서버 주소가 올바르지 않습니다. https 주소를 넣으세요.",
-      "expired": "QR이 만료되었습니다. 새 QR을 만드세요."
+      "expired": "QR이 만료되었습니다. 새 QR을 만드세요.",
+      "localOnly": "로컬 세션 모드가 켜져 있어 휴대폰 연결이 막혀 있습니다. 설정 › 개인정보에서 로컬 세션 모드를 끄면 QR이 나옵니다."
     }
   },
   "phoneApp": {
@@ -732,13 +794,16 @@
     "replaceBody": "기존 연결은 유지됩니다. 직접 스캔한 QR이 아니라면 취소하세요.",
     "replaceOk": "새로 연결",
     "installApp": "Android 앱으로 쓰면 더 편합니다. 설치하면 이 연결 그대로 열립니다.",
-    "installAction": "앱 설치 (APK)"
+    "installAction": "앱 설치 (APK)",
+    "notShared": "이 세션은 이 휴대폰에 공유되지 않았습니다. 컴퓨터에서 해당 세션에 /phone을 입력해 공유하세요.",
+    "localOnly": "로컬 세션 모드: /phone으로 공유한 세션만 여기에 표시됩니다."
   },
   "approvals": {
     "title": "권한 요청",
     "wants": "{tool} 실행 권한 요청",
     "allow": "허용",
     "allowAlways": "이 세션에서 항상 허용",
+    "openSession": "세션 열기",
     "deny": "거절",
     "failed": "답을 보내지 못했습니다. 연결을 확인하고 다시 눌러 주세요.",
     "asks": "에이전트가 묻고 있음",
@@ -1161,7 +1226,7 @@
   },
   "rewind": {
     "here": "이 메시지로 되감기",
-    "undo": "파일 복원 취소…",
+    "undo": "파일 복원 되돌리기…",
     "savedState": "저장된 상태",
     "files": "파일 복원",
     "conversation": "이 메시지 직전에서 분기",
@@ -1179,7 +1244,7 @@
     "more": "외 {n}개 파일",
     "busy": "세션이 대기 상태가 될 때까지 기다리세요.",
     "confirm": "실행할 작업 선택",
-    "completed": "파일 {written}개 복원, {removed}개 제거. 복원을 취소하려면 ‘파일 복원 취소’에서 #{n}을 선택하세요.",
+    "completed": "파일 {written}개 복원, {removed}개 제거. 되돌리려면 ⋯ 메뉴의 ‘파일 복원 되돌리기’에서 #{n}을 선택하세요.",
     "failed": "되감기 실패 또는 일부 미완료",
     "openBranch": "새 대화 열기",
     "noUndo": "이 세션에서 취소할 파일 복원이 없습니다.",

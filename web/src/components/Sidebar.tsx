@@ -1,6 +1,6 @@
 import { IconButton, InlineError, EmptyState, Button } from './common';
 import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
-import { Archive, ChevronRight, CornerDownLeft, EyeOff, FolderPlus, Folder, Pencil, Bot, BotOff, MoreHorizontal, PanelLeft, Pin, Search } from 'lucide-react';
+import { MessageCircleDashed, Archive, ChevronRight, CornerDownLeft, EyeOff, FolderPlus, Folder, Pencil, Bot, BotOff, MoreHorizontal, PanelLeft, Pin, Search } from 'lucide-react';
 import { useT } from '../i18n';
 import { expressionFor, folderOf, groupByProject, isBackgroundAgentSession, isUnseen, projectKey, sessionKey } from '../lib/status';
 import { useBoard, useSessionMeta, useSettings } from '../state/app';
@@ -24,6 +24,7 @@ import { groupPins } from '../lib/pinGroups';
 import { usePinnedDrag } from './usePinnedDrag';
 
 import { PinGroupDialog, type PinGroupAction } from './PinGroupDialog';
+import { errorText } from '../lib/apiError';
 
 const SUBS_OPEN_KEY = 'seeagents.sidebar.subsOpen';
 
@@ -161,7 +162,7 @@ export const Sidebar = memo(function Sidebar({
         onTrashed?.({ provider: target.provider, id: target.id });
         board.refresh();
       },
-      (e: unknown) => { if (trashingNow.current === target) setTrashError(e instanceof Error ? e.message : String(e)); },
+      (e: unknown) => { if (trashingNow.current === target) setTrashError(errorText(t, e)); },
     ).finally(() => { trashLock.current = false; setTrashBusy(false); });
   };
   const boardKeys = useMemo(() => new Set(sessions.map(sessionKey)), [sessions]);
@@ -363,6 +364,11 @@ export const Sidebar = memo(function Sidebar({
     agents={onAgent && <AgentsButton sessions={sessions} onOpen={onAgent} focusedKey={focusedKey}
       waiting={sessions.filter(s => s.status === 'needs' && !meta[sessionKey(s)]?.archived)} onRequest={onRequest ?? onOpen} />} />;
 
+  const temporary = !phoneMode() && (settings.providers.codex || settings.providers.claude) && (
+    <a className="icon-btn" href="#/temporary" target="_blank" rel="noopener"
+      aria-label={t('temporary.title')} title={t('temporary.title')}><MessageCircleDashed size={17} /></a>
+  );
+
   if (!open) {
     return (
       <nav className="side-rail" aria-label={t('sidebar.label')}>
@@ -370,6 +376,7 @@ export const Sidebar = memo(function Sidebar({
           <Mark size={22} />
         </a>
         {toggle}
+        {temporary}
         <span className="grow" />
         {foot}
       </nav>
@@ -384,6 +391,7 @@ export const Sidebar = memo(function Sidebar({
           <Wordmark />
         </a>
         <span className="grow" />
+        {temporary}
         {!stack && toggle}
       </div>
       {(onPhone || stack) && <Button type="button" small disabled={!canCreate} onClick={onNewSession}>{t('library.newSession')}</Button>}
@@ -420,7 +428,7 @@ export const Sidebar = memo(function Sidebar({
       )}
 
       <div className={`sidebar-scroll${dragKey ? ' is-dragging' : ''}`}>
-        <section className={`group group-pinned${drop?.kind === 'pin' ? ' drop-on' : ''}`} data-drop="pin">
+        <section className={`group group-pinned${showPinZone ? '' : ' pin-empty'}${drop?.kind === 'pin' ? ' drop-on' : ''}`} data-drop="pin">
           <h2 className="session-list-head">
             <span className="group-head">
               {showPinZone && <Pin size={12} aria-hidden="true" />}

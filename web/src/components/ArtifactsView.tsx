@@ -5,14 +5,14 @@ import { api } from '../api';
 import { useT } from '../i18n';
 import type { Artifact, PaneRef } from '../types';
 import { ProviderMark, ListState } from './ui';
-import { errText, useDateFmt } from './libraryFormat';
+import { useDateFmt } from './libraryFormat';
 import { FileActions } from './FileActions';
 
 export function ArtifactsView({ onOpenSession }: { onOpenSession: (ref: PaneRef) => void }) {
   const { t } = useT();
   const fmt = useDateFmt();
   const [list, setList] = useState<Artifact[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<unknown>(null);
   const [filter, setFilter] = useState('');
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
@@ -21,7 +21,7 @@ export function ArtifactsView({ onOpenSession }: { onOpenSession: (ref: PaneRef)
     setError(null);
     api.getArtifacts(14).then(
       (data) => { if (active) setList(data); },
-      (e) => { if (active) setError(errText(e)); },
+      (e: unknown) => { if (active) setError(e ?? new Error('error')); },
     );
     return () => { active = false; };
   }, [attempt]);

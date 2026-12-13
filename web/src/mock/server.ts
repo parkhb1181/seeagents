@@ -6,6 +6,7 @@ import { mockGit } from './git';
 import type { ReviewArea } from '../types';
 import { deepMerge } from '../lib/poll';
 import type { LiveSnapshot } from '../lib/live';
+import type { ConversationLink } from '../lib/conversations';
 import type { AccountProfile, ChatEvent, DeepPartial, OAuthSessionView, PairingOffer, ProviderKind, PublicAccount, RemoteStatus, Settings } from '../types';
 import {
   DEFAULT_SETTINGS,
@@ -120,6 +121,7 @@ export async function mockLive(provider: string, id: string, onSnap: (s: LiveSna
 }
 const attachmentImages = new Map<string, string>();
 const notFound = () => new ApiError(404, 'not found');
+const conversationLinks: ConversationLink[] = [];
 const permPicks = new Map<string, Record<string, string>>();
 const permOpt = (id: string, level: 'safe' | 'caution' | 'danger') => ({ id, label: id, description: id, level });
 const PERM_CATALOG = {
@@ -140,6 +142,32 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
   const seg = path.replace(/^\/api\//, '').split('/').map(decodeURIComponent);
   const dashboard = () => buildDashboard(accounts, lang);
   const data = (body ?? {}) as Record<string, unknown>;
+
+  if (method === 'POST' && path === '/api/temporary-chat') {
+    return { text: 'Demo reply' };
+  }
+
+  if (seg[0] === 'conversations') {
+    if (method === 'POST' && seg[1] === 'switch') {
+      const from = data.source as { provider: string; id: string };
+      const source = findSession(from.provider, from.id);
+      if (!source) throw notFound();
+      const id = `mock-switch-${Date.now()}`;
+      const target = String(data.target) as typeof source.session.provider;
+      SESSIONS.push({
+        ...source,
+        session: { ...source.session, id, provider: target, title: source.session.title, status: 'running', writer: 'alive', limit: undefined, managed: true, subagents: [] },
+        ageSeconds: 0,
+        base: [{ offset: 0, index: 0, kind: 'user', text: '[SeeAgents handoff demo] Continue the previous work.', file: '', failed: false, timestamp: new Date().toISOString() }],
+        subEvents: {},
+      });
+      const link = { from: { provider: source.session.provider, id: source.session.id }, to: { provider: target, id },
+        title: source.session.title, marker: id, pending: false, started_at: Math.floor(Date.now() / 1000) };
+      conversationLinks.push(link);
+      return link;
+    }
+    return conversationLinks;
+  }
 
   const selectionFor = (p: ProviderKind) => ({
     active: selectedAccounts[p] ?? null,

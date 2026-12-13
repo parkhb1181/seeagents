@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { answersComplete, approvalsFor, buildAnswers, canAllowAlways, paneCards, shownInPane } from './approvals';
+import { answersComplete, approvalList, approvalsFor, buildAnswers, canAllowAlways, hookAsksFor, paneCards, shownInPane } from './approvals';
 import type { Approval, ApprovalQuestion } from '../types';
 
 const a = (over: Partial<Approval>): Approval => ({
@@ -26,11 +26,31 @@ describe('approvals', () => {
     expect(approvalsFor(undefined, 'claude', 's1')).toEqual([]);
   });
 
-  it('leaves owned asks of open sessions to their pane', () => {
+  it('leaves asks of open sessions to their pane (owned and hook)', () => {
     const open = new Set(['claude:s1']);
     expect(shownInPane(a({}), open)).toBe(true);
-    expect(shownInPane(a({ source: 'hook' }), open)).toBe(false);
+    expect(shownInPane(a({ source: 'hook' }), open)).toBe(true);
     expect(shownInPane(a({ session_id: 's9' }), open)).toBe(false);
+    expect(shownInPane(a({ provider: 'codex' }), open)).toBe(false);
+  });
+
+  it('maps hook requests to their session by provider and session id', () => {
+    const list = [a({ id: '1' }), a({ id: '2', source: 'hook' }), a({ id: '3', source: undefined }),
+      a({ id: '4', source: 'hook', session_id: 's2' }), a({ id: '5', source: 'hook', provider: 'codex' })];
+    expect(hookAsksFor(list, 'claude', 's1').map((x) => x.id)).toEqual(['2', '3']);
+    expect(hookAsksFor(list, 'claude', 's3')).toEqual([]);
+  });
+
+  it('publishes the bar list once per change', () => {
+    let calls = 0;
+    const stop = approvalList.subscribe(() => { calls += 1; });
+    approvalList.set([a({ id: 'p1' })]);
+    approvalList.set([a({ id: 'p1' })]);
+    expect(calls).toBe(1);
+    expect(approvalList.get().map((x) => x.id)).toEqual(['p1']);
+    approvalList.set([]);
+    stop();
+    expect(calls).toBe(2);
   });
 
   it('tracks a visible card by request ID until its last pane unmounts', () => {

@@ -1,4 +1,5 @@
 import type { BurnRecommendation, PublicAccount, QuotaWindow } from '../types';
+import { accountHeadline, isScopedWindow, poolKey } from './quota';
 
 export type Lang = 'ko' | 'en' | 'ja' | 'zh-CN';
 
@@ -94,7 +95,14 @@ export function pickWindows(windows: QuotaWindow[]): {
   week: QuotaWindow | null;
 } {
   // Scoped Spark/Opus/Sonnet limits belong in the details, not the main plan columns.
-  const primary = windows.filter((w) => !/^(codex-add-|claude-limit-|agy-m-)/.test(w.id) && !/^seven_day_/.test(w.id));
+  let primary = windows.filter((w) => !/^(codex-add-|claude-limit-|agy-m-)/.test(w.id) && !/^seven_day_/.test(w.id));
+  // Separate model pools (Antigravity's Gemini and Claude/GPT): the columns follow the pool
+  // the account headline shows, rather than mixing a 5h limit of one pool with a weekly of another.
+  const head = accountHeadline(windows);
+  if (head.pooled && head.win && isScopedWindow(head.win)) {
+    const key = poolKey(head.win);
+    primary = primary.filter((w) => poolKey(w) === key);
+  }
   const timed = primary.filter(
     (w): w is QuotaWindow & { window_seconds: number } =>
       w.window_seconds !== null && w.remaining_percent !== null,

@@ -433,6 +433,46 @@ fn confirmed_writes(
     confirmed
 }
 
+/// Antigravity records results without call ids: each `GENERIC` step answers the
+/// next tool call of the preceding `PLANNER_RESPONSE`, in order. A result with an
+/// error, or none at all, keeps the write unconfirmed.
+fn agy_confirmed_writes(
+    v: &Value,
+    pending: &mut std::collections::VecDeque<Option<Change>>,
+) -> Vec<Change> {
+    match v["type"].as_str() {
+        Some("PLANNER_RESPONSE") => {
+            pending.clear();
+            for call in v["tool_calls"].as_array().into_iter().flatten() {
+                let action = match call["name"].as_str() {
+                    Some("write_file") => Some("created"),
+                    Some("edit_file") => Some("edited"),
+                    _ => None,
+                };
+                let args = crate::board::transcript::agy_args(call.get("args"));
+                let path = args
+                    .get("Path")
+                    .and_then(Value::as_str)
+                    .filter(|p| Path::new(p).is_absolute());
+                pending.push_back(action.zip(path).map(|(a, p)| (p.to_owned(), a)));
+            }
+            Vec::new()
+        }
+        Some("GENERIC") => {
+            let failed = v["error"].as_str().is_some_and(|e| !e.is_empty());
+            match pending.pop_front().flatten() {
+                Some(change) if !failed => vec![change],
+                _ => Vec::new(),
+            }
+        }
+        Some("USER_INPUT") => {
+            pending.clear();
+            Vec::new()
+        }
+        _ => Vec::new(),
+    }
+}
+
 #[derive(Default)]
 struct ListedPaths {
     artifacts: HashSet<PathBuf>,
@@ -460,21 +500,32 @@ fn file_writes(path: &Path, modified: SystemTime, cwd: &str) -> Vec<FileWrite> {
         return out;
     };
     let mut pending = HashMap::new();
+    let mut agy_pending = std::collections::VecDeque::new();
     for line in transcript_lines(BufReader::new(file), LINE_CAP, || false) {
         // Only tool calls and their results can matter; skip parsing the rest.
         let mentions = |needle: &[u8]| line.windows(needle.len()).any(|w| w == needle);
-        if !(mentions(b"\"tool_use") || mentions(b"call_id")) {
+        if !(mentions(b"\"tool_use")
+            || mentions(b"call_id")
+            || mentions(b"PLANNER_RESPONSE")
+            || mentions(b"GENERIC")
+            || mentions(b"USER_INPUT"))
+        {
             continue;
         }
         let Ok(v) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
-        let changes = confirmed_writes(&v, cwd, &mut pending);
+        let changes = if v.get("step_index").is_some() {
+            agy_confirmed_writes(&v, &mut agy_pending)
+        } else {
+            confirmed_writes(&v, cwd, &mut pending)
+        };
         if changes.is_empty() {
             continue;
         }
         let (instant, at) = v
             .get("timestamp")
+            .or_else(|| v.get("created_at"))
             .and_then(Value::as_str)
             .and_then(|s| {
                 chrono::DateTime::parse_from_rfc3339(s)
@@ -568,6 +619,56 @@ pub fn artifacts_from(roots: &Roots, days: u64, limit: usize) -> Vec<Artifact> {
                         session_id: info.id.clone(),
                         session_title: summary(&info.title, 80),
                         cwd: info.cwd.clone(),
+                        at: at.clone(),
+                    },
+                ),
+            );
+        }
+    }
+    let mut agy = crate::board::antigravity::transcripts_since(roots, since);
+    agy.sort_by_key(|(_, modified, _)| std::cmp::Reverse(*modified));
+    for (path, modified, cwd) in agy.into_iter().take(400) {
+        // `brain/<id>/.system_generated/logs/transcript.jsonl`
+        let Some(id) = path
+            .ancestors()
+            .nth(3)
+            .and_then(Path::file_name)
+            .map(|n| n.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        let writes = file_writes_cached(&path, modified, &cwd);
+        if writes.is_empty() {
+            continue;
+        }
+        let title = crate::board::antigravity::native_title(&path, &id).unwrap_or_default();
+        for FileWrite {
+            instant,
+            at,
+            path: p,
+            action,
+        } in writes.iter()
+        {
+            if latest.get(p).is_some_and(|(t, _)| t > instant) {
+                continue;
+            }
+            let name = Path::new(p)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.clone());
+            latest.insert(
+                p.clone(),
+                (
+                    *instant,
+                    Artifact {
+                        exists: false,
+                        name,
+                        path: p.clone(),
+                        action,
+                        provider: crate::board::antigravity::PROVIDER,
+                        session_id: id.clone(),
+                        session_title: summary(&title, 80),
+                        cwd: cwd.clone(),
                         at: at.clone(),
                     },
                 ),
@@ -1000,6 +1101,47 @@ mod tests {
         assert!(!theme.path.contains('/'), "{}", theme.path);
         // 03:05Z is later than 10:01+09:00 on the same date.
         assert_eq!(list[0].name, "theme.css");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn antigravity_writes_are_artifacts_once_their_result_succeeds() {
+        let dir = tmp("artifacts-agy");
+        let root = dir.join("antigravity");
+        let work = dir.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let made = work.join("made.rs");
+        fs::write(&made, "x").unwrap();
+        let quoted = |p: &Path| Value::String(Value::String(p.display().to_string()).to_string());
+        let call =
+            |name: &str, p: &Path| serde_json::json!({"name": name, "args": {"Path": quoted(p)}});
+        write(
+            &root.join("brain/agy-1/.system_generated/logs/transcript.jsonl"),
+            &[
+                serde_json::json!({"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT",
+                    "created_at":"2026-01-01T00:00:00Z","content":"<USER_REQUEST>go</USER_REQUEST>"}),
+                serde_json::json!({"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:01:00Z",
+                    "tool_calls":[{"name":"update_focus","args":{}}, call("write_file", &made),
+                        call("edit_file", &work.join("failed.rs"))]}),
+                serde_json::json!({"step_index":2,"type":"GENERIC","created_at":"2026-01-01T00:01:01Z","content":"OK"}),
+                serde_json::json!({"step_index":3,"type":"GENERIC","created_at":"2026-01-01T00:01:02Z","content":"Created"}),
+                serde_json::json!({"step_index":4,"type":"GENERIC","created_at":"2026-01-01T00:01:03Z","content":"","error":"no match"}),
+                serde_json::json!({"step_index":5,"type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:02:00Z",
+                    "tool_calls":[call("edit_file", &work.join("unanswered.rs"))]}),
+            ],
+        );
+        let roots = Roots {
+            antigravity: vec![root],
+            ..Roots::default()
+        };
+        let list = artifacts_from(&roots, 3650, 50);
+        let names: Vec<_> = list.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["made.rs"], "{names:?}");
+        assert_eq!(list[0].provider, "antigravity");
+        assert_eq!(list[0].session_id, "agy-1");
+        assert_eq!(list[0].action, "created");
+        assert_eq!(list[0].at, "2026-01-01T00:01:02Z");
+        assert!(list[0].exists);
         fs::remove_dir_all(&dir).ok();
     }
 

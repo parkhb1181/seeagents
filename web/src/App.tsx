@@ -16,6 +16,7 @@ const PhoneWorkspace = lazy(() => {
   return import('./screens/PhoneWorkspace').then(m => ({ default: m.PhoneWorkspace }));
 });
 const Workspace = lazy(() => import('./screens/Workspace').then(m => ({ default: m.Workspace })));
+const TemporaryChat = lazy(() => import('./components/TemporaryChat').then(m => ({ default: m.TemporaryChat })));
 const Accounts = lazy(() => import('./screens/Accounts').then((m) => ({ default: m.Accounts })));
 const Settings = lazy(() => import('./screens/Settings').then((m) => ({ default: m.Settings })));
 const Mobile = lazy(() => import('./screens/Mobile').then((m) => ({ default: m.Mobile })));
@@ -74,16 +75,17 @@ function Shell() {
 
   useEffect(() => {
     document.body.classList.toggle('is-tray', route.name === 'tray');
-    if (route.name !== 'tray' && !route.solo) window.name = 'seeagents-main';
+    if (route.name !== 'tray' && route.name !== 'temporary' && !route.solo) window.name = 'seeagents-main';
     const titles: Record<RouteName, string> = {
       workspace: 'SeeAgents',
+      temporary: t('temporary.title') + ' · SeeAgents',
       accounts: `${t('acct.title')} · SeeAgents`,
       settings: `${t('nav.settings')} · SeeAgents`,
       tray: 'SeeAgents',
       mobile: `${t('mobile.title')} · SeeAgents`,
     };
     document.title = titles[route.name];
-  }, [route.name, t]);
+  }, [route.name, route.solo, t]);
 
   return (
     <ErrorBoundary title={t('state.crashTitle')} action={t('state.reload')}>
@@ -111,6 +113,8 @@ function Shell() {
           }
         >
           {stack && route.name === 'accounts' && <Accounts />}
+          {route.name === 'temporary' && (isPhoneOrigin() ? <PhoneWorkspace openParam={null} solo={null} />
+            : loaded ? <TemporaryChat /> : <Skeleton lines={3} />)}
           {route.name === 'settings' && <Settings />}
           {route.name === 'tray' && <Tray />}
           {route.name === 'mobile' && <Mobile />}

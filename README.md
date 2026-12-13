@@ -22,9 +22,9 @@ Open SeeAgents on the computer where you run your agents. It reads their local s
 
 ## Local sessions and phone access
 
-Turn on **Local session mode** in Settings to block phone connections, external notifications and opening sessions in provider apps. When you send a prompt, the agent still contacts its model provider. The provider’s account and retention policies still apply. [Privacy](PRIVACY.md)
+Turn on **Local session mode** in Settings to block external notifications and opening sessions in provider apps; a paired phone then sees only the sessions you share by typing `/phone` in them. When you send a prompt, the agent still contacts its model provider. The provider’s account and retention policies still apply. [Privacy](PRIVACY.md)
 
-For phone access, turn local session mode off and pair your phone from **Mobile**. You can connect directly on trusted Wi-Fi or use an HTTPS relay. [Pairing protocol](docs/REMOTE-PROTOCOL.md) · [Relay setup](relay/README.md)
+For phone access, pair your phone from **Mobile**. The connection stays on in local session mode. You can connect directly on trusted Wi-Fi or use an HTTPS relay. [Pairing protocol](docs/REMOTE-PROTOCOL.md) · [Relay setup](relay/README.md)
 
 ## Build from source
 

@@ -1,5 +1,6 @@
 import type { TFn, TKey } from '../i18n';
 import type { ScheduleInput } from '../types';
+import { errorText } from './apiError';
 
 const ERR_KEYS: Record<string, TKey> = {
   bad_prompt: 'library.err.prompt',
@@ -15,7 +16,7 @@ const ERR_KEYS: Record<string, TKey> = {
 export function scheduleError(t: TFn, e: unknown): string {
   const code = e instanceof Error ? e.message : String(e);
   const known = ERR_KEYS[code];
-  return known ? t(known) : t('common.failed', { msg: code });
+  return known ? t(known) : t('common.failed', { msg: errorText(t, e) });
 }
 
 /** A resume target is provider-scoped. Preserve it when editing the schedule. */

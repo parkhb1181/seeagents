@@ -1,7 +1,7 @@
 import { AlertTriangle, Clock } from 'lucide-react';
 import { useT, type TFn } from '../i18n';
 import { accountName, fmtDate, fmtDuration, fmtPercent, fmtRelative, fmtTime, maskEmails, numberFormat, quotaLevel, secondsUntil, type Lang } from '../lib/format';
-import { percentLeft, headlineWindow, windowLabel } from '../lib/quota';
+import { percentLeft, accountHeadline, headlineWindow, isExhausted, windowLabel } from '../lib/quota';
 import { useSettings } from '../state/app';
 import type { PublicAccount, WindowPace } from '../types';
 import { QuotaRing, useWindowNames } from './QuotaRing';
@@ -69,23 +69,33 @@ function resetTexts(iso: string | null, t: TFn, lang: Lang, clock: '12h' | '24h'
   return { resetIn, full, short };
 }
 
-/** The headline of an account: one large ring for the limit that binds first, as % left. */
+/** The headline of an account: one large ring for the limit that binds first, as % left —
+ *  or, for an account made of separate model pools, for the best usable pool. Used-up pools
+ *  stay visible as warning chips under the ring. */
 export function QuotaHeadline({ account, clock, name }: { account: PublicAccount; clock: '12h' | '24h'; name: string }) {
   const { t, lang } = useT();
   const names = useWindowNames();
-  const win = headlineWindow(account.windows);
+  const { win, pooled, exhausted } = accountHeadline(account.windows);
   const pct = percentLeft(win);
   const level = quotaLevel(pct);
   const label = win ? windowLabel(win, names) : t('acct.noData');
   const reset = resetTexts(win?.resets_at ?? null, t, lang, clock);
+  const aria = win && pct != null ? t(pooled ? 'quota.poolRingAria' : 'quota.ringAria', { name, label, pct: Math.round(pct) }) : `${name}: ${t('acct.noData')}`;
   return (
-    <div className={`quota-headline lv-${level}`} role="group" aria-label={win && pct != null ? t('quota.ringAria', { name, label, pct: Math.round(pct) }) : `${name}: ${t('acct.noData')}`}>
+    <div className={`quota-headline lv-${level}`} role="group" aria-label={aria}>
       <QuotaRing pct={pct} size={104} stroke={2.8}>
         <b className="quota-ring-pct" aria-hidden="true">{fmtPercent(pct)}</b>
         <span className="quota-ring-word" aria-hidden="true">{t('quota.leftWord')}</span>
       </QuotaRing>
-      <span className="quota-headline-label" aria-hidden="true" title={t('quota.tightest')}>{label}</span>
+      <span className="quota-headline-label" aria-hidden="true" title={t(pooled ? 'quota.bestPool' : 'quota.tightest')}>{label}</span>
       {win && <span className="quota-headline-reset" title={reset.full}>{reset.short}</span>}
+      {exhausted.map((w) => {
+        const r = resetTexts(w.resets_at, t, lang, clock);
+        return <span key={w.id} className="quota-chip quota-chip-warn" title={r.full}>
+          <AlertTriangle size={12} aria-hidden="true" />
+          {t('quota.poolExhausted', { label: windowLabel(w, names) })}
+        </span>;
+      })}
     </div>
   );
 }
@@ -134,7 +144,7 @@ export function QuotaDetails({ account, clock, pacesOnly = false, compact = fals
         {meter}
         {reset.resetIn != null && <span className="muted small">{reset.full}</span>}
       </>}
-      {compact && pace && depletesBeforeReset(pace) && <span className="quota-pace-warning">
+      {compact && pace && depletesBeforeReset(pace) && !isExhausted(w) && <span className="quota-pace-warning">
         <AlertTriangle size={13} aria-hidden="true" />
         {t('quota.depletesBeforeReset', { when: `${fmtDate(pace.empty_at, lang)} ${fmtTime(pace.empty_at, lang, clock)}` })}
       </span>}

@@ -6,7 +6,7 @@ import { scheduleError, scheduleInput } from '../lib/schedule';
 import { useT } from '../i18n';
 import type { BoardProvider, Schedule, ScheduleWhen } from '../types';
 import { Dialog, ProviderMark, Skeleton, StateCard, Switch, ConfirmDialog } from './ui';
-import { useDateFmt } from './libraryFormat';
+import { errText, useDateFmt } from './libraryFormat';
 import { ErrorMessage } from './ErrorMessage';
 import { folderName } from '../lib/terminals';
 import { FolderField, ModelFields, ProviderField } from './SessionFields';
@@ -37,6 +37,10 @@ function whenText(w: ScheduleWhen, t: ReturnType<typeof useT>['t'], fmt: Intl.Da
   }
 }
 
+function pastOnce(when: ScheduleWhen) {
+  return when.kind === 'once' && !(Date.parse(when.at) > Date.now());
+}
+
 export function ScheduledView({ folders }: { folders: string[] }) {
   const { t } = useT();
   const fmt = useDateFmt();
@@ -59,6 +63,13 @@ export function ScheduledView({ folders }: { folders: string[] }) {
   }, []);
   const replace = (s: Schedule) => setList((l) => (l ?? []).map((x) => (x.id === s.id ? s : x)));
   const act = (p: Promise<Schedule>) => p.then(s => { replace(s); setError(null); }, (e: unknown) => setError(e ?? new Error('error')));
+  const toggle = (s: Schedule, on: boolean) => {
+    if (on && pastOnce(s.when)) {
+      setEditing({ ...s, enabled: true });
+      return;
+    }
+    void act(api.setScheduleEnabled(s.id, on));
+  };
   const run = async (id: string) => {
     if (pending.current.has(id)) return;
     pending.current.add(id);
@@ -91,7 +102,7 @@ export function ScheduledView({ folders }: { folders: string[] }) {
                 <span className="library-title">{s.name}</span>
                 <span className="muted small">{whenText(s.when, t, fmt)}</span>
                 <span className="grow" />
-                <Switch checked={s.enabled} label={`${t('library.enabled')} · ${s.name}`} onChange={(on) => act(api.setScheduleEnabled(s.id, on))} />
+                <Switch checked={s.enabled} label={`${t('library.enabled')} · ${s.name}`} onChange={(on) => toggle(s, on)} />
                 <IconButton label={`${t('library.runNow')} · ${s.name}`} title={t('library.runNow')} disabled={running.has(s.id)} onClick={() => void run(s.id)}>
                   <Play size={14} aria-hidden="true" />
                 </IconButton>
@@ -119,6 +130,7 @@ export function ScheduledView({ folders }: { folders: string[] }) {
           folders={folders}
           onClose={() => setEditing(null)}
           onSaved={() => {
+            setError(null);
             setEditing(null);
             load();
           }}
@@ -199,11 +211,20 @@ export function ScheduleForm({
     when: when(),
     enabled: true,
   }, initial);
+  const expired = input !== null && pastOnce(input.when);
   const save = () => {
     if (!input) return;
+    if (pastOnce(input.when)) {
+      setError(t('library.err.future'));
+      return;
+    }
     setBusy(true);
-    (initial ? api.updateSchedule(initial.id, input) : api.createSchedule(input)).then(onSaved, (e) => {
-      setError(scheduleError(t, e));
+    const rescheduled = initial?.when.kind === 'once' && input.when.kind === 'once'
+      && Date.parse(initial.when.at) !== Date.parse(input.when.at)
+      && (initial.last_run || initial.last_error);
+    const payload = rescheduled ? { ...input, enabled: true } : input;
+    (initial ? api.updateSchedule(initial.id, payload) : api.createSchedule(payload)).then(onSaved, (e) => {
+      setError(errText(e) === 'past_time' ? t('library.err.future') : scheduleError(t, e));
       setBusy(false);
     });
   };
@@ -226,8 +247,9 @@ export function ScheduleForm({
         {kind === 'once' && (
           <label className="field">
             <span>{t('library.at')}</span>
-            <input className="input" type="datetime-local" required aria-invalid={!input} value={at} onChange={(e) => setAt(e.target.value)} />
+            <input className="input" type="datetime-local" required aria-invalid={!input || expired} value={at} onChange={(e) => { setAt(e.target.value); setError(null); }} />
             {!input && <InlineError as="span">{t('library.err.time')}</InlineError>}
+            {expired && <InlineError as="span">{t('library.err.future')}</InlineError>}
           </label>
         )}
         {kind === 'weekly' && (
@@ -256,9 +278,9 @@ export function ScheduleForm({
             <input className="input" type="number" min={1} max={168} value={hours} onChange={(e) => setHours(Number(e.target.value) || 1)} />
           </label>
         )}
-        {error && <InlineError>{error}</InlineError>}
+        {error && !expired && <InlineError>{error}</InlineError>}
         <div className="btn-row">
-          <Button type="button" variant="primary" disabled={busy || !input || !prompt.trim() || !cwd.trim()} onClick={save}>
+          <Button type="button" variant="primary" disabled={busy || !input || expired || !prompt.trim() || !cwd.trim()} onClick={save}>
             {t('common.save')}
           </Button>
           <Button type="button" onClick={onClose}>

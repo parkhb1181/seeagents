@@ -29,6 +29,27 @@ use std::{
 
 const LINE_CAP: usize = 4 * 1024 * 1024;
 
+#[derive(Default, Serialize)]
+pub struct UsageReport {
+    pub rows: Vec<UsageRow>,
+    pub skipped: Skipped,
+}
+
+#[derive(Default, Serialize, Debug, PartialEq)]
+pub struct Skipped {
+    oversized: usize,
+    unparsable: usize,
+    unreadable_files: usize,
+}
+
+impl Skipped {
+    fn merge(&mut self, other: &Self) {
+        self.oversized += other.oversized;
+        self.unparsable += other.unparsable;
+        self.unreadable_files += other.unreadable_files;
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct UsageRow {
     /// Local date `YYYY-MM-DD`.
@@ -258,21 +279,33 @@ fn add(acc: &mut HashMap<Key, [u64; 4]>, key: Key, t: [u64; 4]) {
 }
 
 fn scan(src: Src, path: &Path, modified: SystemTime, usage: &mut FileUsage) {
+    use crate::library::{RecordError, transcript_records};
+    let Ok(file) = File::open(path) else {
+        usage.skipped.unreadable_files += 1;
+        return;
+    };
+    let records = transcript_records(BufReader::new(file), LINE_CAP, || false).filter_map(|line| {
+        match line {
+            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                Ok(value) => return Some(value),
+                Err(_) => usage.skipped.unparsable += 1,
+            },
+            Err(RecordError::Oversized) => usage.skipped.oversized += 1,
+            Err(RecordError::Unreadable) => usage.skipped.unreadable_files += 1,
+        }
+        None
+    });
     let kind = match src {
         Src::Log(kind) => kind,
-        Src::Antigravity => return scan_agy(path, modified, &mut usage.rows),
+        Src::Antigravity => return scan_agy(records, modified, &mut usage.rows),
     };
-    let Ok(file) = File::open(path) else { return };
     let mut cwd = String::new();
     // Claude: (message id, request id) → (day, model, max per field).
     let mut responses: HashMap<(String, String), (String, String, [u64; 4])> = HashMap::new();
     // Codex: running model and the last cumulative totals.
     let mut codex_model = String::from("codex");
     let mut last = [0u64; 4];
-    for line in crate::library::transcript_lines(BufReader::new(file), LINE_CAP, || false) {
-        let Ok(v) = serde_json::from_slice::<Value>(&line) else {
-            continue;
-        };
+    for v in records {
         if cwd.is_empty() {
             if let Some(c) = v.get("cwd").and_then(Value::as_str) {
                 cwd = c.to_owned();
@@ -370,12 +403,12 @@ fn scan(src: Src, path: &Path, modified: SystemTime, usage: &mut FileUsage) {
 }
 
 /// Antigravity: every `PLANNER_RESPONSE` is one request with its own token counts.
-fn scan_agy(path: &Path, modified: SystemTime, acc: &mut HashMap<Key, [u64; 4]>) {
-    let Ok(file) = File::open(path) else { return };
-    for line in crate::library::transcript_lines(BufReader::new(file), LINE_CAP, || false) {
-        let Ok(v) = serde_json::from_slice::<Value>(&line) else {
-            continue;
-        };
+fn scan_agy(
+    records: impl Iterator<Item = Value>,
+    modified: SystemTime,
+    acc: &mut HashMap<Key, [u64; 4]>,
+) {
+    for v in records {
         if v.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
             continue;
         }
@@ -427,6 +460,7 @@ fn agy_files(
 type ResponseId = (String, String);
 #[derive(Default)]
 struct FileUsage {
+    skipped: Skipped,
     responses: HashMap<ResponseId, (Key, [u64; 4])>,
     rows: HashMap<Key, [u64; 4]>,
 }
@@ -448,6 +482,9 @@ fn scan_cached(kind: Src, path: &Path, modified: SystemTime) -> Arc<FileUsage> {
     let mut usage = FileUsage::default();
     scan(kind, path, modified, &mut usage);
     let rows = Arc::new(usage);
+    if rows.skipped.unreadable_files > 0 {
+        return rows;
+    }
     if let Ok(mut c) = cache.lock() {
         if c.len() > 20_000 {
             c.clear();
@@ -459,14 +496,15 @@ fn scan_cached(kind: Src, path: &Path, modified: SystemTime) -> Arc<FileUsage> {
 
 /// Usage over the last `days` days, newest day first.
 pub fn report_from(roots: &Roots, days: u64) -> Vec<UsageRow> {
-    report_priced(roots, days, &crate::settings::current().prices)
+    report_priced(roots, days, &crate::settings::current().prices).rows
 }
 
 fn report_priced(
     roots: &Roots,
     days: u64,
     overrides: &[crate::settings::PriceOverride],
-) -> Vec<UsageRow> {
+) -> UsageReport {
+    let mut skipped = Skipped::default();
     let days = days.clamp(1, 120);
     let today = Local::now().date_naive();
     let first_day = today - chrono::Days::new(days - 1);
@@ -498,6 +536,7 @@ fn report_priced(
             continue;
         }
         let usage = scan_cached(Src::Log(kind), &path, modified);
+        skipped.merge(&usage.skipped);
         for (id, (key, tokens)) in &usage.responses {
             // Older records may lack the request ID; keep unrelated projects distinct.
             let project = id.1.is_empty().then(|| key.3.clone());
@@ -520,7 +559,9 @@ fn report_priced(
         }
     }
     for (path, modified, cwd) in agy_files(roots, first_day) {
-        for (key, tokens) in &scan_cached(Src::Antigravity, &path, modified).rows {
+        let usage = scan_cached(Src::Antigravity, &path, modified);
+        skipped.merge(&usage.skipped);
+        for (key, tokens) in &usage.rows {
             if in_range(key) {
                 let mut key = key.clone();
                 if !cwd.is_empty() {
@@ -566,10 +607,14 @@ fn report_priced(
         })
         .collect();
     rows.sort_by(|a, b| b.day.cmp(&a.day).then(b.input.cmp(&a.input)));
-    rows
+    UsageReport { rows, skipped }
 }
 
-/// `GET /api/usage?days=`
+pub fn detailed_report(days: u64) -> UsageReport {
+    let settings = crate::settings::current();
+    report_priced(&Roots::from_settings(&settings), days, &settings.prices)
+}
+
 pub fn report(days: u64) -> Vec<UsageRow> {
     report_from(&Roots::from_settings(&crate::settings::current()), days)
 }
@@ -653,6 +698,32 @@ mod tests {
     }
 
     #[test]
+    fn usage_counts_skips_and_preserves_good_records_across_cached_scans() {
+        let dir = std::env::temp_dir().join(format!("seeagents-usage-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("claude/-w/s1.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let good = r#"{"type":"assistant","message":{"id":"a","usage":{"input_tokens":42}}}"#;
+        let big = "x".repeat(LINE_CAP + 1);
+        fs::write(&path, format!("broken\n{big}\n{good}\n{big}")).unwrap();
+        let roots = Roots {
+            claude_projects: Some(dir.join("claude")),
+            ..Roots::default()
+        };
+        for _ in 0..2 {
+            let report = report_priced(&roots, 7, &[]);
+            assert_eq!(report.rows.len(), 1);
+            assert_eq!(report.rows[0].input, 42);
+            assert_eq!(report.skipped.oversized, 2);
+            assert_eq!(report.skipped.unparsable, 1);
+            assert_eq!(report.skipped.unreadable_files, 0);
+        }
+        // Simulate a file disappearing between discovery and open.
+        let missing = scan_cached(Src::Antigravity, &dir.join("missing"), SystemTime::now());
+        assert_eq!(missing.skipped.unreadable_files, 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn antigravity_transcripts_are_counted() {
         let dir =
             std::env::temp_dir().join(format!("seeagents-usage-agy-{}", uuid::Uuid::new_v4()));
@@ -669,7 +740,7 @@ mod tests {
             antigravity: vec![dir.clone()],
             ..Roots::default()
         };
-        let rows = report_priced(&roots, 7, &[]);
+        let rows = report_priced(&roots, 7, &[]).rows;
         assert_eq!(rows.len(), 1);
         let r = &rows[0];
         assert_eq!(

@@ -1187,9 +1187,12 @@
 .pane-head.tight > .pane-status { display: none; }
 .pane-title-wrap {
   position: relative;
-  min-width: 0;
+  /* The title keeps room first: ports and status shrink (and ellipsize) before it does. */
+  min-width: min(150px, 45%);
   flex: 1 1 120px;
 }
+.pane-head > .port-links,
+.pane-head > .pane-status { flex-shrink: 4; }
 .pane-title {
   display: flex;
   align-items: center;
@@ -1933,7 +1936,9 @@ html.mask .needs-ask:hover {
   border-radius: var(--r-composer);
   gap: var(--space-2);
   padding: var(--space-2) var(--space-3);
-  flex-wrap: wrap;
+  /* One row at any pane width: the text box shrinks, the buttons never drop below it. */
+  flex-wrap: nowrap;
+  min-width: 0;
 }
 .composer-box:focus-within {
   outline: 2px solid var(--focus-ring);
@@ -3537,6 +3542,16 @@ body.is-tray {
 }
 .model-card { display: grid; gap: 12px; text-align: start; color: var(--text); }
 .mc-field { display: grid; min-width: 0; gap: 5px; }
+.mc-agents { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+.mc-agent {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 0; padding: 5px 6px;
+  border: 1px solid var(--border); border-radius: 7px; background: transparent; color: var(--text-2);
+  font: inherit; font-size: var(--font-size-meta); cursor: pointer;
+}
+.mc-agent span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mc-agent:hover:not(:disabled) { color: var(--text); background: var(--chrome-hover); }
+.mc-agent.on { color: var(--text); border-color: var(--text-2); cursor: default; }
+.mc-agent:disabled:not(.on) { opacity: .45; cursor: not-allowed; }
 .mc-heading { display: flex; align-items: center; justify-content: space-between; }
 .mc-heading .icon-btn { width: 22px; height: 22px; }
 .mc-caption, .mc-heading > label { color: var(--text-2); font-size: var(--font-size-meta); font-weight: 550; }
@@ -3769,6 +3784,22 @@ body.is-tray {
   font-weight: 600;
   color: var(--needs);
 }
+.approval-open {
+  margin-inline-start: var(--space-4);
+  font-weight: 500;
+}
+/* A hook request of the pane's own session, answered above its composer. */
+.pane-hook-asks {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  max-height: 45%;
+  overflow: auto;
+  padding: var(--space-4) max(var(--space-5), calc((100% - var(--read-width)) / 2)) 0;
+}
+/* The composer's "answer in the original window" card would contradict it. */
+.pane:has(.pane-hook-asks) .composer .needs-card:not(.pane-ask) { display: none; }
 .approval-detail {
   text-overflow: ellipsis;
   font-size: var(--font-size-control);
@@ -4015,7 +4046,11 @@ body.is-tray {
   align-items: center;
   gap: var(--space-4);
   padding: var(--space-6) var(--space-7) var(--space-4);
+  /* Same column as the body below, so toolbar buttons line up with the close button. */
+  max-width: 920px;
+  width: 100%;
 }
+.library:has(> .usage-body) > .library-head { max-width: 1200px; }
 .library-head h1 {
   margin: 0;
   font-size: var(--font-size-heading);
@@ -4347,6 +4382,7 @@ body.is-tray {
   min-width: 0;
   overflow: hidden;
 }
+.port-more { position: relative; display: inline-flex; }
 .port-link {
   display: inline-flex;
   align-items: center;
@@ -5111,10 +5147,11 @@ body.is-tray {
   background: var(--surface-2);
   font-size: var(--font-size-label);
 }
-.composer-send-now { flex: 0 0 auto; align-self: center; color: var(--accent-fg); padding-inline: 4px; font-size: var(--font-size-meta); font-weight: 600; white-space: nowrap; }
-.composer-send-now:hover:enabled { text-decoration: underline; }
-.composer-send-now:disabled { opacity: .5; }
 .composer-queue strong { display: block; color: var(--text); }
+.composer-queue .queue-status { display: block; margin-top: var(--space-1); color: var(--text-2); font-size: var(--font-size-meta); overflow-wrap: anywhere; }
+.composer-queue li small { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Badges in the message box give way to the text box at narrow widths. */
+.composer-box .bash-badge { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .composer-queue ol {
   counter-reset: queue;
   margin: var(--space-2) 0 0;
@@ -5245,7 +5282,6 @@ body.is-tray {
 }
 
 /* Turn rewind: plain confirmation, with a scrollable list of affected files. */
-.rewind-undo { align-self: flex-end; }
 .rewind-choice { display: flex; gap: var(--space-4); align-items: center; flex-wrap: wrap; margin: var(--space-5) 0; }
 .rewind-choice textarea, .rewind-choice select {
   width: 100%;
@@ -5593,6 +5629,8 @@ body.is-tray {
 
 .other-sessions-toggle { display: flex; align-items: center; gap: 5px; width: 100%; padding: 6px 2px; text-align: start; color: var(--text-2); font-size: var(--font-size-control); }
 .other-sessions-toggle:hover { color: var(--text); }
+/* Nothing pinned: the list heading and "Other sessions" read as one block, not two. */
+.group-pinned.pin-empty:not(.drop-on) + .other-sessions-toggle { margin-top: calc(-1 * var(--space-5)); }
 .other-sessions-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
 
 .draft-pane { min-width: 0; min-height: 0; padding: 0; }
@@ -5610,3 +5648,14 @@ body.is-tray {
 .draft-choice { min-width: 0; color: var(--text-2); font-size: var(--font-size-control); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .draft-settings[hidden] { display: none; }
+
+.temporary-chat { display: flex; flex-direction: column; gap: var(--space-3); height: 100dvh; min-height: 0; width: min(100%, 900px); margin-inline: auto; padding: var(--space-4); box-sizing: border-box; }
+.temporary-chat h1 { margin: 0; font-size: var(--font-size-title); }
+.temporary-head, .temporary-input { display: flex; align-items: center; gap: var(--space-3); }
+.temporary-head { flex-wrap: wrap; }
+.temporary-head select { width: auto; }
+.temporary-history { display: flex; flex: 1; min-height: 0; flex-direction: column; gap: var(--space-4); overflow-y: auto; overflow-wrap: anywhere; padding: var(--space-2); }
+.temporary-user { align-self: flex-end; max-width: 90%; white-space: pre-wrap; border-radius: var(--r-card); background: var(--surface-2); padding: var(--space-3); }
+/* Styled as the session composer's message box (`.composer-box`). */
+.temporary-input { flex-shrink: 0; align-items: flex-end; gap: var(--space-2); }
+.temporary-input textarea { max-height: 22dvh; }

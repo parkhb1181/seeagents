@@ -206,3 +206,13 @@
   gap: var(--space-4);
   overflow-wrap: anywhere;
 }
+.quota-chip.quota-chip-warn {
+  justify-content: center;
+  overflow-wrap: normal;
+  word-break: keep-all;
+  text-align: center;
+  color: var(--failed);
+  background: color-mix(in srgb, var(--failed) 12%, var(--surface));
+  font-weight: 600;
+}
+.foot-quota .foot-warn { flex: none; color: var(--failed); }

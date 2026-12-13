@@ -3,15 +3,14 @@ import { api } from '../api';
 import { useT } from '../i18n';
 import type { Extension } from '../types';
 import { ProviderMark, ListState } from './ui';
-import { errText } from './libraryFormat';
 import { FileActions } from './FileActions';
 
 export function PluginsView() {
   const { t } = useT();
   const [list, setList] = useState<Extension[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<unknown>(null);
   useEffect(() => {
-    api.getExtensions().then(setList, (e) => setError(errText(e)));
+    api.getExtensions().then(setList, (e: unknown) => setError(e ?? new Error('error')));
   }, []);
   if (error || !list?.length) return (
     <ListState error={error} loading={!list} title={t('library.noPlugins')} body={t('library.noPluginsBody')} />

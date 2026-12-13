@@ -19,6 +19,11 @@ export interface Conversation {
 
 export const agentNames: Record<BoardProvider, string> = { codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' };
 
+/** Agents a conversation can move to: only those turned on in Settings (a turned-off one is not on the board). */
+export function handoffTargets(current: BoardProvider, enabled: Partial<Record<BoardProvider, boolean>>): BoardProvider[] {
+  return (Object.keys(agentNames) as BoardProvider[]).filter(p => p !== current && enabled[p]);
+}
+
 /** Resolve any historical segment to its chat, including links returned out of order. */
 export function conversationMap(links: readonly ConversationLink[]): Map<string, Conversation> {
   const next = new Map(links.filter(link => !link.pending).map(l => [sessionKey(l.from), l]));

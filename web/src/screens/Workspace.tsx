@@ -19,7 +19,10 @@ import { ApprovalsBar, initialPhoneNotices, NoticesBar } from '../components/Pho
 import { shownInPane } from '../lib/approvals';
 import type { LibraryView } from '../components/LibraryNav';
 import { clearNewSessionDraft, isDraftPane, newDraftPane } from '../lib/draftPane';
-import { newSessionDefaults } from '../lib/newSessionDefaults';
+import { focusedFolder, newSessionDefaults } from '../lib/newSessionDefaults';
+import { columnsThatFit, visibleColumns } from '../lib/paneWindow';
+import { maskEmails } from '../lib/format';
+import type { ApprovalOrigin } from '../components/Approvals';
 import { usePaneLimit } from '../lib/displayPanes';
 import { phoneMode } from '../lib/phone';
 import { Splitter, drawnSizes } from '../components/Splitter';
@@ -171,6 +174,8 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   const [keysHelp, setKeysHelp] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const panesRef = useRef<HTMLDivElement>(null);
+  const [panesWidth, setPanesWidth] = useState(0);
+  const windowStart = useRef(0);
   const ghostRef = useRef<HTMLDivElement>(null);
   // The drop preview is moved through these refs, never through React state:
   // pointer moves over the panes do not render anything.
@@ -249,6 +254,21 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       else if (cell.bottom > col.bottom) column.scrollTop += cell.bottom - col.bottom;
     }
   }, [focus, layout.panes, layout.sidebarOpen, narrow, libraryView, restored, board.loading, dashboard.loading, initialApprovals, initialNotices, startupExpired]);
+
+  // The split's width, for the columns that fit. The element mounts after the startup skeleton.
+  const sizing = useRef<{ el: HTMLElement; observer: ResizeObserver } | null>(null);
+  useLayoutEffect(() => {
+    const el = panesRef.current;
+    if (!el || sizing.current?.el === el || typeof ResizeObserver === 'undefined') return;
+    sizing.current?.observer.disconnect();
+    // Hidden (a library view is open): keep the last width.
+    const measure = () => { if (el.clientWidth > 0) setPanesWidth(el.clientWidth); };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    sizing.current = { el, observer };
+  });
+  useEffect(() => () => sizing.current?.observer.disconnect(), []);
 
   // Looking at a finished session in the focused pane marks it seen (blue dot → grey ring).
   // Keyed on the finish time only, so "Mark as unread" on the open session sticks.
@@ -391,6 +411,12 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     },
     [expectArrival],
   );
+  const approvalOrigin = useCallback((a: Approval): ApprovalOrigin | undefined => {
+    const s = byKeyRef.current.get(`${a.provider}:${a.session_id}`);
+    if (!s) return undefined;
+    const mask = settings.privacy.mask || settings.privacy.redactSecrets;
+    return { title: maskEmails(s.title || t('sidebar.untitled'), mask), open: () => open({ provider: s.provider, id: s.id }) };
+  }, [open, t, settings.privacy.mask, settings.privacy.redactSecrets]);
   const [queueKey, setQueueKey] = useState<string | null>(null);
   const openRequest = useCallback((ref: PaneRef) => {
     setQueueKey(sessionKey(ref));
@@ -742,11 +768,17 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     if (index >= 0) switchPane(index, conversations.get(paneKey(layout.panes[index]))!.head);
   }, [restored, layout.panes, conversations, switchPane]);
   const toggleSidebar = useCallback(() => dispatch({ type: 'sidebar' }), []);
-  const showNewSession = useCallback((provider?: BoardProvider) => {
-    const draft = newDraftPane(newSessionDefaults(settings, provider).provider);
+  // A new session starts in the folder of the session in view (see NewSessionPane).
+  const draftFolders = useRef(new Map<string, string>());
+  const showNewSession = useCallback((provider?: BoardProvider | unknown) => {
+    // Buttons may pass their click event: only a provider name picks the agent.
+    const explicit = typeof provider === 'string' ? provider as BoardProvider : undefined;
+    const draft = newDraftPane(newSessionDefaults(settings, explicit).provider);
+    const cwd = focusedFolder(focusedRef, focusedSession);
+    if (cwd) draftFolders.current.set(draft.id, cwd);
     if (layout.panes.length < paneLimit) addTab(draft);
     else open(draft);
-  }, [settings, layout.panes.length, paneLimit, addTab, open]);
+  }, [settings, layout.panes.length, paneLimit, addTab, open, focusedRef, focusedSession]);
   const tabMove = useCallback((from: number, to: number) => rearrange({ type: 'move', from, to }), [rearrange]);
   const tabFocus = (index: number) => { setLibraryView(null); focusPane(index); };
   const showLibrary = useCallback((v: LibraryView) => {
@@ -771,7 +803,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         moves={paneMoves} />
     );
     if (isDraftPane(ref)) return <Suspense fallback={<Skeleton lines={2} />}>
-      <NewSessionPane key={ref.id} draftId={ref.id} folders={folders} initialProvider={ref.provider}
+      <NewSessionPane key={ref.id} draftId={ref.id} folders={folders} initialCwd={draftFolders.current.get(ref.id)} initialProvider={ref.provider}
         focused={index === focus} onFocus={() => focusPane(index)} onClose={() => closePane(index)} style={style}
         onOpen={next => {
           // While the launch was in flight its tab may have moved or closed.
@@ -814,6 +846,12 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
 
   const single = layout.view === 'single';
   const slotPrefix = useId();
+  // Too narrow for every column: show the ones that fit around the focused one (no sideways scroll).
+  const focusCol = columns.findIndex((c) => focus >= c.start && focus < c.start + c.panes.length);
+  const fit = single || narrow || phone ? Infinity : columnsThatFit(panesWidth);
+  const shownCols = visibleColumns(columns.length, fit, focusCol, windowStart.current);
+  windowStart.current = shownCols.start;
+  const colHidden = (c: number) => c < shownCols.start || c >= shownCols.end;
   let main;
   if (count === 0 && !board.data && board.loading) {
     main = (
@@ -873,14 +911,14 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
           key={`col-${paneKey(col.panes[0])}`}
           className="pane-col"
           style={{
-            display: single && (focus < col.start || focus >= col.start + col.panes.length) ? 'none' : undefined,
+            display: (single && (focus < col.start || focus >= col.start + col.panes.length)) || (!single && colHidden(c)) ? 'none' : undefined,
             flex: !single && columns.length > 1 ? `${sizes[c]} 1 0` : undefined,
           }}
         >
           {cells}
         </div>
       );
-      return single || c === 0
+      return single || c === 0 || colHidden(c) || c === shownCols.start
         ? [column]
         : [
             <Splitter
@@ -945,7 +983,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         <main id="main" className="panes-wrap" inert={!solo && narrow && layout.sidebarOpen}>
           {blockedLink && <a className="banner" href={soloHash(blockedLink.provider, blockedLink.id)} target="_blank" rel="noopener"
             onClick={() => setBlockedLink(null)}>{t('sidebar.openWindow')} · {byKey.get(paneKey(blockedLink))?.title ?? blockedLink.id}</a>}
-          {!phone && <ApprovalsBar initial={initialApprovals ?? undefined} skip={libraryView ? undefined : (a) => shownInPane(a, (narrow || single) ? { has: key => key === focusedKey } : paneNumbers)} />}
+          {!phone && <ApprovalsBar initial={initialApprovals ?? undefined} origin={approvalOrigin} skip={libraryView ? undefined : (a) => shownInPane(a, (narrow || single) ? { has: key => key === focusedKey } : paneNumbers)} />}
           {!solo && <TabStrip panelPrefix={slotPrefix} panes={layout.panes} focus={focus} max={paneLimit}
             byKey={byKey} terminalStates={terminalStates} sessions={sessions} folders={folders} onFocus={tabFocus}
             onArrange={phone || narrow || libraryView ? undefined : () => {

@@ -1,4 +1,5 @@
 import { refreshErrorStatus } from '../lib/poll';
+import { errorText } from '../lib/apiError';
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { BarChart3, Check, ChevronDown, ChevronLeft, ChevronRight, Pencil, Plus, Power, Radio, RefreshCw, RotateCcw, Zap } from 'lucide-react';
 import { api, type AccountSelection } from '../api';
@@ -56,7 +57,7 @@ function AccountRow({ account, rec, onEdit, selection, switching, choose }: {
     setError(null);
     api
       .refreshOne(account.id, lang)
-      .then(dashboard.set, (e: unknown) => setError(e instanceof Error ? e.message : String(e)))
+      .then(dashboard.set, (e: unknown) => setError(errorText(t, e)))
       .finally(() => setBusy(false));
   };
   // A click on the card's header opens the details; its buttons keep their own action.
@@ -225,7 +226,7 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
       setSwitchError((msg.includes('Wait for active Codex work') || msg.includes('quota_account_busy')) ? t('gpt.busy')
         : msg.includes('quota_account_native_open') ? t('gpt.nativeOpen')
         : msg.includes('quota_account_reconnect') ? t('gpt.reconnect')
-        : msg.includes('quota_account_unavailable') ? t('gpt.unavailable') : msg);
+        : msg.includes('quota_account_unavailable') ? t('gpt.unavailable') : errorText(t, e));
     } finally { setSwitching(null); }
   };
 
@@ -234,7 +235,7 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
     setError(null);
     api
       .refreshAll(lang)
-      .then(dashboard.set, (e: unknown) => setError(e instanceof Error ? e.message : String(e)))
+      .then(dashboard.set, (e: unknown) => setError(errorText(t, e)))
       .finally(() => setSyncing(false));
   };
   const refreshNews = () => {
@@ -242,7 +243,7 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
     setError(null);
     api
       .refreshNews()
-      .then(dashboard.refresh, (e: unknown) => setError(e instanceof Error ? e.message : String(e)))
+      .then(dashboard.refresh, (e: unknown) => setError(errorText(t, e)))
       .finally(() => setNewsBusy(false));
   };
 

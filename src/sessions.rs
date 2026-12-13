@@ -1526,35 +1526,64 @@ fn parse_claude_file(path: &Path, mtime: SystemTime, detail_mode: bool) -> Optio
 }
 
 // ============================================================
-// 3. Antigravity (~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl)
+// 3. Antigravity (~/.gemini/antigravity{,-cli}/brain/<id>/.system_generated/logs/transcript.jsonl)
 // ============================================================
 
+/// `brain` folders of the Antigravity app and of its CLI `agy` (the conversations
+/// SeeAgents runs itself): the same layout, separate data (see `board::Roots`).
+fn antigravity_brains() -> Vec<PathBuf> {
+    dirs::home_dir()
+        .map(|home| {
+            ["antigravity", "antigravity-cli"]
+                .map(|root| home.join(".gemini").join(root).join("brain"))
+                .to_vec()
+        })
+        .unwrap_or_default()
+}
+
+fn antigravity_transcript(brain: &Path, id: &str) -> PathBuf {
+    brain.join(id).join(".system_generated/logs/transcript.jsonl")
+}
+
 fn collect_antigravity_files() -> Vec<(String, PathBuf, SystemTime)> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
-    let root = home.join(".gemini/antigravity/brain");
-    let Ok(entries) = fs::read_dir(&root) else {
-        return Vec::new();
-    };
+    collect_antigravity_files_in(&antigravity_brains())
+}
+
+fn collect_antigravity_files_in(brains: &[PathBuf]) -> Vec<(String, PathBuf, SystemTime)> {
     let mut items = Vec::new();
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Some(id) = dir.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+    let mut seen = std::collections::HashSet::new();
+    for root in brains {
+        let Ok(entries) = fs::read_dir(root) else {
             continue;
         };
-        let transcript = dir.join(".system_generated/logs/transcript.jsonl");
-        if let Ok(meta) = fs::metadata(&transcript)
-            && let Ok(mtime) = meta.modified()
-        {
-            items.push((id, transcript, mtime));
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let Some(id) = dir.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            let transcript = antigravity_transcript(root, &id);
+            if let Ok(meta) = fs::metadata(&transcript)
+                && let Ok(mtime) = meta.modified()
+                && seen.insert(id.clone())
+            {
+                items.push((id, transcript, mtime));
+            }
         }
     }
     items.sort_by_key(|a| std::cmp::Reverse(a.2));
     items
+}
+
+/// The transcript of conversation `id` in the first `brain` folder that has it.
+fn find_antigravity_file(brains: &[PathBuf], id: &str) -> Option<(PathBuf, SystemTime)> {
+    brains.iter().find_map(|brain| {
+        let path = antigravity_transcript(brain, id);
+        let mtime = fs::metadata(&path).ok()?.modified().ok()?;
+        Some((path, mtime))
+    })
 }
 
 fn parse_antigravity_file(
@@ -1778,12 +1807,7 @@ pub fn get_session_detail(provider: ProviderKind, id: &str) -> Option<SessionDet
             parse_claude_file(&path, mtime, true)
         }
         ProviderKind::Antigravity => {
-            let home = dirs::home_dir()?;
-            let path = home
-                .join(".gemini/antigravity/brain")
-                .join(id)
-                .join(".system_generated/logs/transcript.jsonl");
-            let mtime = fs::metadata(&path).ok()?.modified().ok()?;
+            let (path, mtime) = find_antigravity_file(&antigravity_brains(), id)?;
             parse_antigravity_file(id, &path, mtime, true)
         }
     }?;
@@ -2332,7 +2356,7 @@ pub(crate) async fn kill_process_tree(pid: u32) {
 }
 
 /// Drain through EOF while retaining at most the prefix that can be returned.
-async fn read_capped(
+pub(crate) async fn read_capped(
     mut reader: impl tokio::io::AsyncRead + Unpin,
     limit: usize,
 ) -> std::io::Result<(Vec<u8>, bool)> {
@@ -2368,7 +2392,7 @@ fn codex_exec_command(bin: &Path, cwd: Option<&Path>) -> tokio::process::Command
     cmd.env("PATH", enriched_path())
         .env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -2455,12 +2479,13 @@ async fn legacy_codex_resume(
     prompt: &str,
     args: Vec<String>,
 ) -> Result<SendSessionPromptResp, String> {
+    use tokio::io::AsyncWriteExt;
     let key = format!("codex:{id}");
     let (sender, receiver) = tokio::sync::mpsc::channel(1);
     let mut cmd = codex_exec_command(bin, cwd);
     cmd.args(["exec", "resume", "--skip-git-repo-check"])
         .args(args)
-        .args(["--", id, prompt]);
+        .args(["--", id, "-"]);
     // Spawn and publish its stop channel under the same lock. A second sender can
     // queue only after the first has a child. No shared PID is signalled.
     let child = {
@@ -2487,12 +2512,20 @@ async fn legacy_codex_resume(
     let stderr = child.stderr.take().expect("piped stderr");
     let monitor = tokio::spawn(async move {
         let output = tokio::spawn(read_capped(stderr, 64 * 1024));
-        let status = wait_for_legacy(&mut child, receiver).await;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let (status, written) = tokio::join!(wait_for_legacy(&mut child, receiver), async {
+            let result = stdin.write_all(prompt.as_bytes()).await;
+            drop(stdin);
+            result
+        });
         let output = finish_pipe(output).await;
         let result = async {
             let (status, stopped) = status.map_err(|e| e.to_string())?;
             let bytes = output.map_err(|e| e.to_string())?.0;
             let stderr = String::from_utf8_lossy(&bytes);
+            if status.success() && !stopped {
+                written.map_err(|e| e.to_string())?;
+            }
             if status.success() || stopped {
                 return Ok(codex_delivery("native_cli"));
             }
@@ -2555,6 +2588,7 @@ async fn remember_new_codex(
 
 async fn monitor_new_codex(
     mut child: tokio::process::Child,
+    prompt: String,
     dir: PathBuf,
     picks: perm::Picks,
 ) -> Result<(), String> {
@@ -2562,7 +2596,18 @@ async fn monitor_new_codex(
     let stdout = child.stdout.take().expect("piped stdout");
     let errors = tokio::spawn(read_capped(stderr, 64 * 1024));
     let mut events = tokio::spawn(remember_new_codex(stdout, picks));
-    let status = child.wait().await;
+    use tokio::io::AsyncWriteExt;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let (status, written) = tokio::join!(child.wait(), async move {
+        stdin.write_all(prompt.as_bytes()).await
+    });
+    let status = status.and_then(|s| {
+        if s.success() {
+            written.map(|_| s)
+        } else {
+            Ok(s)
+        }
+    });
     let (errors, id) = tokio::join!(finish_pipe(errors), async {
         match tokio::time::timeout(std::time::Duration::from_secs(2), &mut events).await {
             Ok(result) => result.ok().flatten(),
@@ -2671,12 +2716,18 @@ pub async fn native_terminal(provider: ProviderKind, id: &str) -> Result<Value, 
     } else {
         None
     };
+    // Claude and Antigravity: the execution login chosen in Account limits, as the
+    // session's managed process runs on it (`owned::stream`, `owned::acp`).
+    let _selected = crate::provider_login::reading(provider).await;
     if !crate::terminal::native_open(name, &recorded) {
+        let legacy = id.to_owned();
         let id = recorded;
         let options = if provider == ProviderKind::Codex {
             Some(crate::gpt_accounts::native_options().await?)
         } else {
-            None
+            let mut login = tokio::process::Command::new("seeagents-login-env");
+            crate::provider_login::configure(&mut login, provider).await?;
+            Some(login)
         };
         let program = tokio::task::spawn_blocking({
             let id = id.clone();
@@ -2712,7 +2763,8 @@ pub async fn native_terminal(provider: ProviderKind, id: &str) -> Result<Value, 
                 cmd.env("PATH", enriched_path());
                 cmd.env("TERM", "xterm-256color");
                 cmd.env("COLORTERM", "truecolor");
-                let picks = perm::get(provider, &id);
+                // As a message from chat would run (`send_verified`).
+                let picks = session_picks(provider, &id, &legacy);
                 match provider {
                     ProviderKind::Codex => {
                         cmd.arg("resume");
@@ -3118,6 +3170,9 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
     if let Some(p) = &req.permission {
         perm::clean(req.provider, p)?;
     }
+    // Like a handoff: no new session for an agent turned off in Settings.
+    handoff_target_enabled(&crate::settings::current(), req.provider)
+        .map_err(|_| format!("{} is turned off in Settings", req.provider.display_name()))?;
     if req.account.as_deref().is_some_and(|a| !a.is_empty())
         && !crate::profiles::supported(req.provider)
     {
@@ -3147,6 +3202,21 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
     })
 }
 
+/// A provider switched off in settings (`providers.*`) is never started for a handoff.
+fn handoff_target_enabled(
+    settings: &crate::settings::Settings,
+    provider: ProviderKind,
+) -> Result<(), String> {
+    if settings.provider_enabled(provider) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} is turned off in Settings; turn it on to hand off to it",
+            provider.display_name()
+        ))
+    }
+}
+
 /// Handoffs require a named, managed destination before its first turn. The
 /// legacy CLI fallbacks can start work without returning any usable session id.
 pub(crate) async fn start_handoff(
@@ -3155,8 +3225,10 @@ pub(crate) async fn start_handoff(
     prompt: &str,
     bind: impl FnOnce(&str) -> Result<(), String> + Send,
 ) -> Result<String, String> {
+    handoff_target_enabled(&crate::settings::current(), provider)?;
     let _login = crate::provider_login::reading(provider).await;
     let cli = cli_name(provider);
+    // `find_cli_binary` honours `sessions.<cli>Path` before discovery.
     let bin = find_cli_binary(cli).ok_or_else(|| format!("'{cli}' CLI not found"))?;
     let picks = perm::Picks::new();
     let checkpoint =
@@ -3285,9 +3357,10 @@ async fn start_session_in(
             req.fast.as_deref(),
         ))
         .args(perm::cli_args(provider, &picks))
-        .args(["--", prompt]);
+        .args(["--", "-"]);
     let monitor = tokio::spawn(monitor_new_codex(
         spawn_legacy(&mut cmd)?,
+        prompt.to_owned(),
         dir.clone(),
         picks,
     ));
@@ -4316,5 +4389,56 @@ mod session_id_tests {
             send_prompt_to_session(req).await.unwrap_err(),
             "Invalid session id"
         );
+    }
+}
+
+#[cfg(test)]
+mod antigravity_listing_tests {
+    use super::*;
+
+    #[test]
+    fn app_and_cli_conversations_are_both_listed() {
+        let base =
+            std::env::temp_dir().join(format!("seeagents-agy-brains-{}", uuid::Uuid::new_v4()));
+        let (app, cli) = (base.join("app/brain"), base.join("cli/brain"));
+        for (brain, id) in [(&app, "app-conv"), (&cli, "cli-conv")] {
+            let path = antigravity_transcript(brain, id);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "{}\n").unwrap();
+        }
+        let brains = [app.clone(), cli.clone()];
+        let mut ids: Vec<String> = collect_antigravity_files_in(&brains)
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["app-conv", "cli-conv"]);
+        assert_eq!(
+            find_antigravity_file(&brains, "cli-conv").map(|(p, _)| p),
+            Some(antigravity_transcript(&cli, "cli-conv"))
+        );
+        assert!(find_antigravity_file(&brains, "missing").is_none());
+        fs::remove_dir_all(base).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod handoff_target_tests {
+    use super::*;
+
+    #[test]
+    fn a_disabled_provider_is_refused_as_handoff_target() {
+        let mut settings = crate::settings::Settings::default();
+        for provider in [
+            ProviderKind::Claude,
+            ProviderKind::Codex,
+            ProviderKind::Antigravity,
+        ] {
+            assert!(handoff_target_enabled(&settings, provider).is_ok());
+        }
+        settings.providers.codex = false;
+        let err = handoff_target_enabled(&settings, ProviderKind::Codex).unwrap_err();
+        assert!(err.contains("turned off"), "{err}");
+        assert!(handoff_target_enabled(&settings, ProviderKind::Claude).is_ok());
     }
 }

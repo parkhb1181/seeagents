@@ -25,10 +25,13 @@ import { pendingOutbox, type Pending } from '../lib/live';
 import { useDocumentVisible, useFollowLive, useLiveSelect, useLiveStore } from '../lib/useLive';
 import { shallowEqualProps } from '../lib/share';
 import { Loading, Skeleton, StateCard } from './ui';
-import { handoffBlockReason, phoneHasTranscript } from '../lib/pane';
+import { handoffBlockReason, inFlightMessages, phoneHasTranscript } from '../lib/pane';
 import { SessionComposer, type Outbox, type ComposerInsert, selRunning } from './SessionComposer';
 import { PaneHeader } from './PaneHeader';
 import { AuthHelpContext, type AuthHelp } from './AuthNotice';
+import { PaneAsks } from './Approvals';
+import { approvalList, hookAsksFor } from '../lib/approvals';
+import { lastUserAt, turnStartedAt } from '../lib/turnElapsed';
 
 const ReviewPanel = lazy(() => import('./Review').then((m) => ({ default: m.ReviewPanel })));
 
@@ -266,6 +269,23 @@ function PaneView({
     if (p?.state === 'unconfirmed') toComposer(p.recordText || p.text, 'append');
     else pendingOutbox.retry(id, eventsRef.current);
   }, [toComposer]);
+  // The running turn's clock: the last user message, or when this client saw the turn start.
+  const [runningSince, setRunningSince] = useState<number | null>(null);
+  const seenStatus = useRef(session?.status);
+  useEffect(() => {
+    const before = seenStatus.current;
+    seenStatus.current = session?.status;
+    if (session?.status !== 'running') setRunningSince(null);
+    else if (before !== undefined && before !== 'running') setRunningSince(Date.now());
+  }, [session?.status]);
+  const userAt = useMemo(() => lastUserAt(state.events, pendingHere), [state.events, pendingHere]);
+  const turnStart = useMemo(() => session?.status === 'running'
+    ? turnStartedAt({ userAt, runningSince, sessionStart: session.started_at, now: Date.now() }) : null,
+  [session?.status, session?.started_at, userAt, runningSince]);
+  // Claude Code hook requests of this session (listed by the approvals bar) are answered here.
+  const approvals = useSyncExternalStore(approvalList.subscribe, approvalList.get, approvalList.get);
+  const hookAsks = useMemo(() => phone || !session ? [] : hookAsksFor(approvals, paneRef.provider, paneRef.id),
+    [approvals, phone, Boolean(session), paneRef.provider, paneRef.id]);
   const undoAvailable = useUndoAvailable(
     { provider: paneRef.provider, id: paneRef.id, cwd: session?.cwd ?? null },
     Boolean(session) && hasTranscript && !phone,
@@ -289,7 +309,7 @@ function PaneView({
   const childWork = (session?.subagent_counts.running ?? 0) > 0;
   const rootRunning = liveRunning || (session?.root_status ?? session?.status) === 'running';
   const blockReason = handoffBlockReason({
-    needsInput: session?.status === 'needs', pendingMessages: pendingHere.length,
+    needsInput: session?.status === 'needs', pendingMessages: inFlightMessages(pendingHere),
     childRunning: childWork, running: rootRunning || Boolean(!session?.managed && state.activeRun),
   });
   const handoffBlocked = blockReason ? t(blockReason) : undefined;
@@ -348,6 +368,8 @@ function PaneView({
         changesOnly={changesOnly} review={review} terminal={terminal}
         onToggleChanges={() => setChangesOnly(v => !v)} onToggleReview={() => setReview(v => !v)}
         onToggleTerminal={() => setTerminal(!terminal)} onClose={showClose ? () => onClose(index) : undefined}
+        turnStartedAt={turnStart}
+        onUndoRestore={session && undoAvailable && !phone ? { disabled: Boolean(handoffBlocked), onSelect: () => setRewindTarget(null) } : undefined}
       />
 
       {session && hasTranscript && <ReturnRecap session={session} state={state} feed={feed}
@@ -378,7 +400,6 @@ function PaneView({
               onRetry={retry}
               onDiscard={discard}
               rewind={phoneMode() || handoffBlocked ? undefined : onRewind}
-              onUndoRewind={!undoAvailable || phoneMode() || handoffBlocked ? undefined : () => setRewindTarget(null)}
               chapters={chapters}
               onChapter={saveChapter}
               fork={!phone && session.provider !== 'antigravity' && !handoffBlocked ? onRewind : undefined}
@@ -390,6 +411,9 @@ function PaneView({
           {rewindTarget !== undefined && <RewindDialog session={session} target={rewindTarget} messages={rewindMessages}
             onClose={() => { setRewindTarget(undefined); setRewindRevision((n) => n + 1); }}
             onBranch={(id) => { setRewindTarget(undefined); if (rewindTarget?.after) onOpenBranch({ provider: session.provider, id }); else onSwitch({ provider: session.provider, id }); }} />}
+          {hookAsks.length > 0 && <div className="pane-hook-asks">
+            <PaneAsks asks={hookAsks} onFailure={() => undefined} />
+          </div>}
           {requestNavigation}
           <SessionComposer fileDrop={fileDrop} events={state.events} handoff={handoff} handoffBlocked={handoffBlocked} queueReady={boardReady && !state.error && phoneReady} onPanel={panel => { if (panel === 'review') setReview(true); else { setNative(''); setTerminal(true); } }}
             onNative={(command, queued) => {
@@ -412,7 +436,7 @@ function PaneView({
       ) : (
         <div className="pane-missing">
           {boardReady || (archive && state.error instanceof ApiError && state.error.status === 404) ? (
-            <StateCard title={t('pane.missingTitle')} body={t('pane.missingBody')} action={{ label: t('pane.close', { n }), onClick: () => onClose(index) }} />
+            <StateCard title={t('pane.missingTitle')} body={t(phone && settings.privacy.localSessionsOnly ? 'phoneApp.notShared' : 'pane.missingBody')} action={{ label: t('pane.close', { n }), onClick: () => onClose(index) }} />
           ) : (
             <Loading />
           )}

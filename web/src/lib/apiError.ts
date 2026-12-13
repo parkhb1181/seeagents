@@ -1,0 +1,79 @@
+import type { TFn, TKey } from '../i18n';
+
+export interface ErrorDescription {
+  /** What to show: a localized sentence, or the server's own message when it wrote one. */
+  text: string;
+  /** The raw status and message behind a localized `text` (for a tooltip), else null. */
+  detail: string | null;
+}
+
+/** Generic transport words that say nothing a user can act on. */
+const GENERIC = new Set([
+  'not found', 'forbidden', 'unauthorized', 'bad request', 'internal server error', 'conflict',
+  'network error', 'failed to fetch', 'load failed', 'service unavailable', 'bad gateway', 'gateway timeout',
+  'too many requests', 'payload too large',
+]);
+
+/** Codes whose meaning the UI already has a sentence for. */
+const KNOWN: Record<string, TKey> = {
+  session_not_shared: 'phoneApp.notShared',
+};
+
+/**
+ * A message the server did not write for people: an error code ("not_found",
+ * "session_not_found"), "HTTP 502", a browser fetch failure or a bare HTTP reason phrase.
+ * Anything else (a sentence such as "Sign in with the agy CLI (run `agy`) …") is shown as is.
+ */
+export function isRawMessage(message: string): boolean {
+  const m = message.trim();
+  if (!m) return true;
+  if (/^[a-z][a-z0-9]*(?:[_.-][a-z0-9]+)*$/.test(m)) return true;
+  if (/^HTTP \d{3}\b/.test(m)) return true;
+  if (/^NetworkError\b/.test(m)) return true;
+  if (/\b(?:aborted|timed? ?out|timeout)\b/i.test(m) && m.length < 80) return true;
+  return GENERIC.has(m.toLowerCase().replace(/[.!]$/, ''));
+}
+
+function statusKey(status: number, message: string, body: unknown): TKey {
+  const timeout = /\b(?:abort(?:ed)?|timed? ?out|timeout)\b/i.test(message);
+  if (status === 0) return timeout ? 'apiError.timeout' : 'apiError.network';
+  if (status === 401) return 'apiError.unauthorized';
+  if (status === 403) return 'apiError.forbidden';
+  if (status === 404 || status === 405) {
+    const said = (body as { message?: unknown } | null | undefined)?.message;
+    return status === 405 || said === 'No such API route.' ? 'apiError.routeMissing' : 'apiError.notFound';
+  }
+  if (status === 408 || status === 504) return 'apiError.timeout';
+  if (status === 409) return 'apiError.conflict';
+  if (status === 413) return 'apiError.tooLarge';
+  if (status === 429) return 'apiError.rateLimited';
+  if (status >= 500) return 'apiError.server';
+  return 'apiError.badRequest';
+}
+
+/**
+ * Turn a failed request into words for the UI. HTTP statuses, error codes and network
+ * failures become a localized sentence, with the raw status and message kept in `detail`;
+ * a message the server already wrote for people passes through untouched.
+ */
+export function describeError(t: TFn, e: unknown): ErrorDescription {
+  const message = e instanceof Error ? e.message : String(e ?? '');
+  const status = typeof (e as { status?: unknown } | null)?.status === 'number' ? (e as { status: number }).status : null;
+  const name = e instanceof Error ? e.name : '';
+  const known = KNOWN[message.trim()];
+  if (known) return { text: t(known), detail: status == null ? message : `${status} ${message}` };
+  if (name === 'AbortError' || name === 'TimeoutError') return { text: t('apiError.timeout'), detail: message || name };
+  if (status === null) {
+    // Not from the API (a TypeError from fetch, a thrown string…): only translate obvious transport failures.
+    if (/^(?:failed to fetch|load failed|network ?error\b)/i.test(message)) return { text: t('apiError.network'), detail: message };
+    return { text: message, detail: null };
+  }
+  if (!isRawMessage(message)) return { text: message, detail: null };
+  const body = (e as { details?: unknown }).details;
+  return { text: t(statusKey(status, message, body)), detail: status ? `${status} ${message}` : message };
+}
+
+/** describeError() as one line of text (detail dropped). */
+export function errorText(t: TFn, e: unknown): string {
+  return describeError(t, e).text;
+}

@@ -239,10 +239,16 @@ fn guard_navigation<'a>(
                 // show it in the main window instead of a second one.
                 let app = for_new_window.clone();
                 let hash = hash_of(&url);
-                tauri::async_runtime::spawn(async move {
-                    hide_popover(&app);
-                    show_main(&app, Some(&hash));
-                });
+                if hash == "#/temporary" {
+                    tauri::async_runtime::spawn_blocking(move || {
+                        build_session_window(&app, "#/temporary", None);
+                    });
+                } else {
+                    tauri::async_runtime::spawn(async move {
+                        hide_popover(&app);
+                        show_main(&app, Some(&hash));
+                    });
+                }
             } else {
                 open_external(&url);
             }
@@ -322,12 +328,16 @@ fn drop_position((x, y): (f64, f64), width: f64, work: (f64, f64, f64, f64)) -> 
 /// A window that shows one session (dragged out of the main window). Each gets its
 /// own label; its layout is never saved, so it cannot disturb the main window's.
 pub fn open_session_window(app: &AppHandle, session: &str, at: Option<(f64, f64)>) {
+    let encoded: String = url::form_urlencoded::byte_serialize(session.as_bytes()).collect();
+    build_session_window(app, &format!("#/?solo={encoded}"), at);
+}
+
+fn build_session_window(app: &AppHandle, hash: &str, at: Option<(f64, f64)>) {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let label = format!("session-{n}");
     let shell = app.state::<Shell>();
-    let encoded: String = url::form_urlencoded::byte_serialize(session.as_bytes()).collect();
-    let Ok(url) = shell.ui_url(&format!("#/?solo={encoded}")).parse::<Url>() else {
+    let Ok(url) = shell.ui_url(hash).parse::<Url>() else {
         return;
     };
     let (width, height) = (900.0, 720.0);

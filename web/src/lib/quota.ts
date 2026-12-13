@@ -23,14 +23,104 @@ export function isOverallWindow(w: Pick<QuotaWindow, 'id' | 'label'>): boolean {
 }
 
 /**
- * The limit an account's ring shows: the plan-wide limit (5h or weekly, all models) with the
- * least left, so the ring tracks total usage rather than one model. Accounts that report only
- * model-scoped limits fall back to the scoped limit with the least left. Ties go to the one
- * that resets later, since it blocks for longer. Credit balances and windows without a
- * reading are skipped.
+ * The pool a limit belongs to. Plan-wide limits ("Session (5h)", "Weekly (7d)") share the
+ * pool `''`; a model-scoped one ("Opus Weekly", "Codex Spark Session", "Gemini Weekly (7d)",
+ * "Claude/GPT Session (5h)") belongs to its model ("opus", "gemini", "claude/gpt"); a bare
+ * model id ("gemini-3-pro") is a pool of its own. Credit balances belong to none (null).
  */
+/** A limit scoped to a model by its label: "Opus Weekly", "Gemini Session (5h)". */
+export function isScopedWindow(w: Pick<QuotaWindow, 'id' | 'label'>): boolean {
+  return !isCreditWindow(w) && !isOverallWindow(w) && SCOPED.test(w.label.trim().replace(/\s*\((?:5h|7d)\)$/i, ''));
+}
+
+const SCOPED = /^(.+?)\s+(?:session|weekly)$/i;
+
+export function poolKey(w: Pick<QuotaWindow, 'id' | 'label'>): string | null {
+  if (isCreditWindow(w)) return null;
+  if (isOverallWindow(w)) return '';
+  const label = w.label.trim().replace(/\s*\((?:5h|7d)\)$/i, '');
+  const scoped = label.match(SCOPED);
+  return (scoped ? scoped[1] : label).toLowerCase();
+}
+
+export interface QuotaPool {
+  key: string;
+  /** Limits of the pool that have a reading. */
+  windows: QuotaWindow[];
+  /** The limit of the pool with the least left: the pool is as usable as this one. */
+  binding: QuotaWindow;
+}
+
+/** Limits with a reading grouped by pool, in the order the provider reported them. */
+export function quotaPools(windows: QuotaWindow[]): QuotaPool[] {
+  const pools = new Map<string, QuotaWindow[]>();
+  for (const w of windows) {
+    const key = poolKey(w);
+    if (key === null || percentLeft(w) === null) continue;
+    pools.set(key, [...(pools.get(key) ?? []), w]);
+  }
+  return [...pools].map(([key, ws]) => ({ key, windows: ws, binding: leastLeft(ws) as QuotaWindow }));
+}
+
+/** Below this share left a limit reads "0%": nothing can run on it until it resets. */
+const EXHAUSTED_BELOW = 0.5;
+
+export function isExhausted(w: QuotaWindow): boolean {
+  const left = percentLeft(w);
+  return left !== null && left < EXHAUSTED_BELOW;
+}
+
+export interface AccountHeadline {
+  /** The limit the ring shows, or null when nothing has a reading. */
+  win: QuotaWindow | null;
+  /**
+   * False: `win` is the plan-wide limit that binds first (every model counts against it).
+   * True: the account has only separate model pools (Antigravity's Gemini and Claude/GPT),
+   * and `win` is the binding limit of the pool with the most left.
+   */
+  pooled: boolean;
+  /** Binding limits of other pools that are used up, shown as warnings next to the ring. */
+  exhausted: QuotaWindow[];
+}
+
+/**
+ * What one number for an account should say.
+ *
+ * - With a plan-wide limit (Claude, Codex), the ring shows the plan-wide limit with the least
+ *   left: it caps every model, so a model limit ("Opus", "Fable", "Codex Spark") never
+ *   replaces it, but a used-up model limit is listed in `exhausted`.
+ * - Without one (Antigravity: Gemini vs Claude/GPT pools, or bare per-model buckets), the
+ *   pools are independent, so the ring shows the best usable pool — the pool whose own
+ *   binding limit has the most left — and every other used-up pool goes to `exhausted`.
+ *   The account reads 0% only when every pool is used up.
+ *
+ * Ties go to the limit that resets later. Credit balances and limits without a reading are
+ * skipped.
+ */
+export function accountHeadline(windows: QuotaWindow[]): AccountHeadline {
+  const pools = quotaPools(windows);
+  const plan = pools.find((p) => p.key === '');
+  let win: QuotaWindow | null = null;
+  if (plan) win = plan.binding;
+  else {
+    let bestLeft = -Infinity;
+    for (const p of pools) {
+      const left = percentLeft(p.binding) as number;
+      if (left > bestLeft || (left === bestLeft && win && resetMs(p.binding) > resetMs(win))) {
+        win = p.binding;
+        bestLeft = left;
+      }
+    }
+  }
+  const exhausted = pools
+    .filter((p) => p.key !== '' && !p.windows.includes(win as QuotaWindow) && isExhausted(p.binding))
+    .map((p) => p.binding);
+  return { win, pooled: !plan && win !== null, exhausted };
+}
+
+/** The limit an account's ring shows; see accountHeadline(). */
 export function headlineWindow(windows: QuotaWindow[]): QuotaWindow | null {
-  return leastLeft(windows.filter(isOverallWindow)) ?? leastLeft(windows);
+  return accountHeadline(windows).win;
 }
 
 function leastLeft(windows: QuotaWindow[]): QuotaWindow | null {

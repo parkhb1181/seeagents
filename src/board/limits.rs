@@ -6,7 +6,7 @@
 //! - Codex: `You've hit your usage limit. … try again in 2 days 3 hours 5 minutes.`,
 //!   `… Try again at 3:05 PM.`
 
-use chrono::{DateTime, Duration, FixedOffset, Local, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, Local, NaiveTime, TimeZone, Utc};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -28,10 +28,11 @@ pub fn limit_reset_in<Tz: TimeZone>(
     static EPOCH: OnceLock<Regex> = OnceLock::new();
     static AT_TIME: OnceLock<Regex> = OnceLock::new();
     static IN_DUR: OnceLock<Regex> = OnceLock::new();
+    static ON_DATE: OnceLock<Regex> = OnceLock::new();
     let lower = text.to_lowercase();
     if !re(
         &IS_LIMIT,
-        r"usage limit|limit reached|hit your (usage )?limit|out of (extra )?usage",
+        r"usage limit|limit reached|hit your (?:[\w-]+ ){0,2}limit|out of (extra )?usage",
     )
     .is_match(&lower)
     {
@@ -57,19 +58,59 @@ pub fn limit_reset_in<Tz: TimeZone>(
             return Some(now.checked_add_signed(total));
         }
     }
+    // Past today both agents name the day: Codex `try again at Dec 2nd, 2026 3:05 PM`,
+    // Claude `resets Dec 3, 9am (Asia/Seoul)` or `resets Dec 3 at 10am`.
+    if let Some(c) = re(
+        &ON_DATE,
+        r"(?i)(?:resets?|try again at)\s+(?:on\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:(\d{4}),?\s+)?(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([^)]+)\))?",
+    )
+    .captures(text)
+    {
+        // A matched date that does not exist is still a limit, reset unknown.
+        let at = (|| {
+            let month = [
+                "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+            ]
+            .iter()
+            .position(|m| c[1].eq_ignore_ascii_case(m))? as u32
+                + 1;
+            let day: u32 = c[2].parse().ok()?;
+            let time = wall_time(&c[4], c.get(5), c.get(6))?;
+            let zone = c.get(7).map(|z| z.as_str().trim());
+            let local_year = now.with_timezone(tz).year();
+            let resolve = |year: i32| -> Option<DateTime<Utc>> {
+                let wall = chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_time(time);
+                match zone {
+                    Some(zone) => zoned(zone, wall, now),
+                    None => tz
+                        .from_local_datetime(&wall)
+                        .earliest()
+                        .map(|at| at.with_timezone(&Utc)),
+                }
+            };
+            match c.get(3).and_then(|y| y.as_str().parse::<i32>().ok()) {
+                Some(year) => resolve(year),
+                // A date without a year that is well past belongs to next year.
+                None => resolve(local_year).and_then(|at| {
+                    if at < now - Duration::days(1) {
+                        resolve(local_year + 1)
+                    } else {
+                        Some(at)
+                    }
+                }),
+            }
+        })();
+        return Some(at);
+    }
     if let Some(c) = re(
         &AT_TIME,
         r"(?i)(?:resets?|try again at)\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([^)]+)\))?",
     )
     .captures(text)
     {
-        let mut hour: u32 = c[1].parse().ok()?;
-        let minute: u32 = c.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-        if let Some(period) = c.get(3) {
-            if period.as_str().eq_ignore_ascii_case("pm") && hour < 12 {hour += 12;}
-            if period.as_str().eq_ignore_ascii_case("am") && hour == 12 {hour = 0;}
-        }
-        let time = NaiveTime::from_hms_opt(hour, minute, 0)?;
+        let Some(time) = wall_time(&c[1], c.get(2), c.get(3)) else {
+            return Some(None);
+        };
         if let Some(zone) = c.get(4) {
             return Some(named_reset(zone.as_str().trim(), time, now));
         }
@@ -87,17 +128,57 @@ pub fn limit_reset_in<Tz: TimeZone>(
     Some(None)
 }
 
-// Resolve wall times against both offsets around a clock change. Round-tripping
-// rejects nonexistent spring times and keeps both occurrences of a repeated hour.
-fn named_reset(zone: &str, time: NaiveTime, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    if zone.len() > 128
-        || !zone.split('/').all(|part| {
+/// `3`, `05`, `pm` -> 15:05.
+fn wall_time(
+    hour: &str,
+    minute: Option<regex::Match<'_>>,
+    period: Option<regex::Match<'_>>,
+) -> Option<NaiveTime> {
+    let mut hour: u32 = hour.parse().ok()?;
+    let minute: u32 = minute.and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+    if let Some(period) = period {
+        if period.as_str().eq_ignore_ascii_case("pm") && hour < 12 {
+            hour += 12;
+        }
+        if period.as_str().eq_ignore_ascii_case("am") && hour == 12 {
+            hour = 0;
+        }
+    }
+    NaiveTime::from_hms_opt(hour, minute, 0)
+}
+
+/// A wall time on a known date in a named zone (the offset in effect at that moment).
+fn zoned(zone: &str, wall: chrono::NaiveDateTime, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if !valid_zone_name(zone) {
+        return None;
+    }
+    let guess = zone_offset(zone, now)?
+        .from_local_datetime(&wall)
+        .single()?
+        .with_timezone(&Utc);
+    let offset = zone_offset(zone, guess)?;
+    Some(
+        offset
+            .from_local_datetime(&wall)
+            .single()?
+            .with_timezone(&Utc),
+    )
+}
+
+fn valid_zone_name(zone: &str) -> bool {
+    zone.len() <= 128
+        && zone.split('/').all(|part| {
             !part.is_empty()
                 && part
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
         })
-    {
+}
+
+// Resolve wall times against both offsets around a clock change. Round-tripping
+// rejects nonexistent spring times and keeps both occurrences of a repeated hour.
+fn named_reset(zone: &str, time: NaiveTime, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if !valid_zone_name(zone) {
         return None;
     }
     let current = zone_offset(zone, now)?;
@@ -264,6 +345,71 @@ mod tests {
         assert_eq!(
             limit_reset_in(&seoul, "Usage limit reached for this model.", now),
             Some(None)
+        );
+    }
+
+    #[test]
+    fn reads_a_reset_with_a_date() {
+        let seoul = FixedOffset::east_opt(9 * 3600).unwrap();
+        let now = utc("2026-11-30T05:00:00Z"); // 14:00 in Seoul
+        // Codex names the date once the reset is not today.
+        assert_eq!(
+            limit_reset_in(
+                &seoul,
+                "You've hit your usage limit. Upgrade to Pro, or try again at Dec 2nd, 2026 3:05 PM.",
+                now
+            ),
+            Some(Some(utc("2026-12-02T06:05:00Z")))
+        );
+        // Claude's weekly limit names the day as well.
+        assert_eq!(
+            limit_reset_in(
+                &Utc,
+                "You've hit your weekly limit · resets Dec 3, 9am (Asia/Seoul)",
+                now
+            ),
+            Some(Some(utc("2026-12-03T00:00:00Z")))
+        );
+        assert_eq!(
+            limit_reset_in(&seoul, "Weekly limit reached ∙ resets Dec 3 at 10am", now),
+            Some(Some(utc("2026-12-03T01:00:00Z")))
+        );
+        // No year: a date already past is next year's.
+        assert_eq!(
+            limit_reset_in(
+                &seoul,
+                "Weekly limit reached ∙ resets Jan 2, 10am",
+                utc("2026-12-30T05:00:00Z")
+            ),
+            Some(Some(utc("2027-01-02T01:00:00Z")))
+        );
+        assert_eq!(
+            limit_reset_in(&seoul, "usage limit reached, resets Feb 31, 10am", now),
+            Some(None)
+        );
+        assert_eq!(
+            limit_reset_in(&seoul, "usage limit reached, resets 25:00", now),
+            Some(None)
+        );
+        // Claude names the window that ran out.
+        assert_eq!(
+            limit_reset_in(&seoul, "You've hit your 5-hour limit · resets 3pm", now),
+            Some(Some(utc("2026-11-30T06:00:00Z")))
+        );
+        assert_eq!(
+            limit_reset_in(
+                &Utc,
+                "You've hit your Fable limit · resets 10am (Asia/Seoul). Switch to another model to continue.",
+                now
+            ),
+            Some(Some(utc("2026-12-01T01:00:00Z")))
+        );
+        assert_eq!(
+            limit_reset(
+                "Failed to authenticate: this login reached its time limit and cannot be renewed.",
+                now
+            ),
+            None
         );
     }
 

@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { api, ApiError } from '../api';
 import { useT } from '../i18n';
 import { isPhoneOrigin } from '../lib/phone';
-import { answersComplete, buildAnswers, canAllowAlways, paneCards, type Picks, type Typed } from '../lib/approvals';
+import { answersComplete, approvalList, buildAnswers, canAllowAlways, paneCards, type Picks, type Typed } from '../lib/approvals';
 import type { Approval, ApprovalQuestion } from '../types';
 import { StatusDot } from './ui';
 
@@ -61,7 +61,8 @@ function useApprovalAnswer(source: AnswerSource) {
         await new Promise(resolve => setTimeout(resolve, 800));
         await sendAnswer(id, decision, answers);
       });
-      if (isPhoneOrigin()) window.dispatchEvent(new Event(CHANGED));
+      // The bar reloads at once: an answer from a pane must not reappear there until the next poll.
+      if (isPhoneOrigin() || 'paneRequests' in source) window.dispatchEvent(new Event(CHANGED));
       // A live pane hides the answered request itself: its feed may never send the
       // update that drops it, and a card left locked could not be answered again.
       if ('paneRequests' in source) setDone(prev => new Set(prev).add(id));
@@ -79,8 +80,11 @@ function useApprovalAnswer(source: AnswerSource) {
   return { answer, blocked, failed, setFailed, done };
 }
 
-function ApprovalCard({ approval, pane = false, busy, failed, answer }: {
-  approval: Approval; pane?: boolean; busy: boolean; failed: boolean; answer: Answer;
+/** Where a bar card came from: its session's title, and a way to open it. */
+export interface ApprovalOrigin { title: string; open: () => void }
+
+function ApprovalCard({ approval, pane = false, busy, failed, answer, origin }: {
+  approval: Approval; pane?: boolean; busy: boolean; failed: boolean; answer: Answer; origin?: ApprovalOrigin;
 }) {
   const { t } = useT();
   const { id, questions, detail, project, tool } = approval;
@@ -110,7 +114,7 @@ function ApprovalCard({ approval, pane = false, busy, failed, answer }: {
     </div>
   );
   if (pane) return (
-    <div className="needs-card pane-ask" role="group" aria-label={title}>
+    <div className={`needs-card pane-ask${approval.source === 'owned' ? '' : ' hook-ask'}`} role="group" aria-label={title}>
       <span className="needs-title"><StatusDot status="needs" /> {title}</span>
       {description}{actions}{error}
     </div>
@@ -118,7 +122,10 @@ function ApprovalCard({ approval, pane = false, busy, failed, answer }: {
   return (
     <div className="approval">
       <div className="approval-text">
-        <span className="approval-title">{project ? `${project} · ` : ''}{title}</span>
+        <span className="approval-title">
+          {project ? `${project} · ` : ''}{origin ? <>{origin.title} · </> : null}{title}
+          {origin && <button type="button" className="link-btn approval-open" onClick={origin.open}>{t('approvals.openSession')}</button>}
+        </span>
         {description}{error}
       </div>
       {actions}
@@ -137,7 +144,11 @@ export function PaneAsks({ asks, onFailure }: { asks: Approval[]; onFailure: () 
  * Permission requests waiting for an answer, with Allow / Deny (desktop and phone).
  * `skip`: asks a pane already shows (owned sessions open on the desktop).
  */
-export function ApprovalsBar({ skip, initial, remoteList }: { skip?: (a: Approval) => boolean; initial?: Approval[]; remoteList?: Approval[] } = {}) {
+export function ApprovalsBar({ skip, initial, remoteList, origin }: {
+  skip?: (a: Approval) => boolean; initial?: Approval[]; remoteList?: Approval[];
+  /** The session a request belongs to, when it is on the board (desktop). */
+  origin?: (a: Approval) => ApprovalOrigin | undefined;
+} = {}) {
   const { t } = useT();
   const [list, setList] = useState<Approval[]>(initial ?? []);
   const answered = useRef(new Set<string>());
@@ -160,6 +171,7 @@ export function ApprovalsBar({ skip, initial, remoteList }: { skip?: (a: Approva
     };
   }, [managed]);
   const available = remoteList?.filter(a => !answered.current.has(a.id)) ?? list;
+  useEffect(() => { if (!managed) approvalList.set(list); }, [managed, list]);
   const mounted = useSyncExternalStore(paneCards.subscribe, paneCards.snapshot, paneCards.snapshot);
   const shown = skip ? available.filter(a => !mounted.has(a.id) || !skip(a)) : available;
   const missingFailure = [...failed].some(id => !shown.some(a => a.id === id));
@@ -168,7 +180,7 @@ export function ApprovalsBar({ skip, initial, remoteList }: { skip?: (a: Approva
     <section className="approvals" aria-label={t('approvals.title')}>
       {missingFailure && <div className="approval-error" role="alert">{t('approvals.failed')} <button type="button" className="link-btn" onClick={() => setFailed(prev => new Set([...prev].filter(id => shown.some(a => a.id === id))))}>{t('common.close')}</button></div>}
       {shown.map((a) => (
-        <ApprovalCard key={a.id} approval={a} busy={blocked.has(a.id)} failed={failed.has(a.id)} answer={answer} />
+        <ApprovalCard key={a.id} approval={a} busy={blocked.has(a.id)} failed={failed.has(a.id)} answer={answer} origin={origin?.(a)} />
       ))}
     </section>
   );

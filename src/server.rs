@@ -591,7 +591,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     // Phone requests are checked against an allow-list, then served by this same router.
     state
         .remote
-        .set_local_only(state.store.settings().await.privacy.local_sessions_only);
+        .set_scope(phone_scope(&state.store.settings().await));
     state.remote.attach(app.clone(), addr, static_dir);
 
     let serve_task = tokio::spawn(async move {
@@ -985,7 +985,11 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/terminal/{id}", axum::routing::delete(delete_terminal))
         .route("/sessions/open", post(post_open_native_app))
         .route("/sessions/focus", post(post_focus_session))
-        .route("/sessions/send", post(post_send_session_prompt))
+        .route(
+            "/sessions/send",
+            post(post_send_session_prompt)
+                .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
         .route("/chat-recovery/key", get(recovery_key))
         .route(
             "/chat-recovery/session/{provider}/{id}",
@@ -995,7 +999,16 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         .route("/sessions/stop", post(post_stop_session_run))
         .route("/sessions/trash", post(post_trash_session))
         .route("/sessions/shell", post(post_session_shell))
-        .route("/sessions/new", post(post_start_new_session))
+        .route(
+            "/sessions/new",
+            post(post_start_new_session)
+                .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route(
+            "/temporary-chat",
+            post(crate::temporary_chat::reply)
+                .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
         .route("/sessions/handoff", post(post_session_handoff))
         .route("/conversations", get(get_conversations))
         .route("/conversations/switch", post(switch_conversation))
@@ -1241,14 +1254,21 @@ fn board_settings_changed(old: &Settings, new: &Settings) -> bool {
         || old.extra.get("sessionMeta") != new.extra.get("sessionMeta")
 }
 
+/// Local session mode: phones reach only the sessions shared with `/phone`.
+fn phone_scope(s: &Settings) -> Option<std::collections::HashSet<String>> {
+    s.privacy
+        .local_sessions_only
+        .then(|| s.phone_sessions.iter().cloned().collect())
+}
+
 /// Things that have to happen outside the store when a setting changes. The live
 /// settings snapshot itself is replaced under the store lock (`patch_settings`).
 async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings) {
     crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
-    if old.privacy.local_sessions_only != new.privacy.local_sessions_only {
-        state
-            .remote
-            .set_local_only(state.store.settings().await.privacy.local_sessions_only);
+    if old.privacy.local_sessions_only != new.privacy.local_sessions_only
+        || old.phone_sessions != new.phone_sessions
+    {
+        state.remote.set_scope(phone_scope(new));
     }
     if old.privacy.redact_secrets != new.privacy.redact_secrets {
         board::clear_caches();
@@ -1590,7 +1610,9 @@ async fn post_approval_request(
     State(state): State<Arc<AppState>>,
     Json(req): Json<crate::approvals::HookRequest>,
 ) -> impl IntoResponse {
-    let has_phone = state.remote.has_devices() && settings::current().phone_approvals;
+    let has_phone = state.remote.has_devices()
+        && settings::current().phone_approvals
+        && state.remote.phone_sees(&req.provider, &req.session_id);
     let (reply, _) = crate::approvals::request(req, has_phone).await;
     Json(serde_json::json!({ "decision": reply.decision, "answers": reply.answers }))
 }
@@ -2420,10 +2442,10 @@ struct CommandsQuery {
 
 /// What `/` offers in the composer for one agent and folder.
 async fn get_commands(Query(q): Query<CommandsQuery>) -> impl IntoResponse {
-    let provider = match q.provider.as_deref() {
-        Some("codex") => ProviderKind::Codex,
-        Some("antigravity") => ProviderKind::Antigravity,
-        _ => ProviderKind::Claude,
+    // No provider: Claude (older clients). An unknown one gets no commands, not Claude's.
+    let Some(provider) = q.provider.as_deref().map_or(Some(ProviderKind::Claude), parse_provider)
+    else {
+        return Json(Vec::new());
     };
     let mut list =
         tokio::task::spawn_blocking(move || sessions::slash_commands(provider, q.cwd.as_deref()))
@@ -2921,7 +2943,7 @@ async fn recovery_pending(
     Path((provider, id)): Path<(String, String)>,
 ) -> impl IntoResponse {
     let journal = recovery(&state);
-    match tokio::task::spawn_blocking(move || journal.pending(&format!("{provider}:{id}"))).await {
+    match tokio::task::spawn_blocking(move || journal.pending(&format!("{}:{id}", provider.to_ascii_lowercase()))).await {
         Ok(Ok(list)) => ([("cache-control", "no-store")], Json(list)).into_response(),
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -4299,7 +4321,8 @@ async fn get_session_live(
 ) -> axum::response::Response {
     use crate::sessions::owned::live;
     use axum::response::sse::{Event, KeepAlive, Sse};
-    let session = format!("{provider}:{id}");
+    // The journal keys sessions by the lowercase provider (`parse_provider` accepts any case).
+    let session = format!("{}:{id}", provider.to_ascii_lowercase());
     let journal = recovery(&state);
     let Some(provider) = parse_provider(&provider) else {
         return error_json(StatusCode::NOT_FOUND, "not_found", "No such provider.");

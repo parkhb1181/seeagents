@@ -1,7 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it } from 'vitest';
-import { fromSlug, ModelCard, modelEfforts, sessionPick, startChoice } from './ModelCard';
+import { fromSlug, ModelCard, modelEfforts, modelLabel, sessionPick, startChoice } from './ModelCard';
 
 it('displays an unfamiliar effort returned by the provider', () => {
   const pick = { model: 'm', effort: 'custom-effort', fast: '' };
@@ -122,4 +122,32 @@ it('names the inherited model even when another model is explicitly selected', (
     ...props, list: { ...list, default_model: null }, chosen: { ...chosen, model: '' },
   }));
   expect(unknown).toMatch(/value="" selected="">Selected at runtime/);
+});
+
+it('names a reported model by its picker label, keeping the version a Claude id carries', () => {
+  const claude = {
+    models: [{ id: 'opus', label: 'Opus', efforts: [], fast: [] }, { id: 'haiku', label: 'Haiku', efforts: [], fast: [] }],
+    efforts: ['low', 'high'], fast: [], default_model: null, default_effort: null,
+  };
+  expect(modelLabel(claude, 'claude', 'claude-opus-5-5')).toBe('Opus 5.5');
+  expect(modelLabel(claude, 'claude', 'claude-haiku-4-5-20251001')).toBe('Haiku 4.5');
+  expect(modelLabel(claude, 'claude', 'opus')).toBe('Opus');
+  expect(modelLabel(claude, 'claude', 'claude-mystery-1')).toBe('claude-mystery-1');
+  expect(modelLabel(null, 'claude', 'claude-opus-5-5')).toBe('claude-opus-5-5');
+  const codex = { models: [{ id: 'gpt-5.5', label: 'GPT-5.5', efforts: ['high'], fast: [] }], efforts: [], fast: [], default_model: null, default_effort: null };
+  expect(modelLabel(codex, 'codex', 'gpt-5.5')).toBe('GPT-5.5');
+  const agy = { models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['high'], fast: [] }], efforts: [], fast: [], default_model: null, default_effort: null };
+  expect(modelLabel(agy, 'antigravity', 'gemini-4-neon-high')).toBe('Gemini 4 Neon');
+});
+
+it('shows the readable session model and effort on the chip, the raw id in its tooltip', () => {
+  const list = { models: [{ id: 'opus', label: 'Opus', efforts: [], fast: [] }], efforts: ['low', 'high'], fast: [], default_model: null, default_effort: null };
+  const html = renderToStaticMarkup(createElement(ModelCard, {
+    list, current: { model: 'opus', effort: 'high', fast: '' }, chosen: { model: '', effort: '', fast: '' },
+    sessionModel: { id: 'opus', label: modelLabel(list, 'claude', 'claude-opus-5-5'), raw: 'claude-opus-5-5' },
+    onChange() {}, onReset() {},
+  }));
+  expect(html).toContain('<span class="model-label">Opus 5.5</span>');
+  expect(html).toContain('model-effort-label');
+  expect(html).toMatch(/title="[^"]*claude-opus-5-5"/);
 });

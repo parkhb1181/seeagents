@@ -389,7 +389,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
     if (!result.board) throw new ApiError(503, 'board_unavailable');
     return result.board;
   }, phone ? 30_000 : 1500, {
-    enabled: canRead, share: shareBoard, initial: phone && canRead ? readPhoneBoard : undefined, pauseWhenHidden: phone, retryMs: phone ? 2000 : undefined,
+    enabled: canRead && route !== 'temporary', share: shareBoard, initial: phone && canRead ? readPhoneBoard : undefined, pauseWhenHidden: phone, retryMs: phone ? 2000 : undefined,
   });
   const cachePrivacy = useRef<{ previous: boolean | null; blocked?: BoardSnapshot }>({ previous: null });
   useEffect(() => {
@@ -409,7 +409,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
   }, [phone, canRead, board.data, board.error, board.refresh, redactApplied, phoneBoardVerified]);
   const dashboard = usePoll((signal) => api.getDashboard(lang, signal), dashboardMs, {
     key: lang, share: shareSnapshot, pauseWhenHidden: phone,
-    enabled: canRead && (!phone || (loaded && (!board.loading || route !== 'workspace'))),
+    enabled: canRead && route !== 'temporary' && (!phone || (loaded && (!board.loading || route !== 'workspace'))),
   });
   // Run once for the application, not once per row or pane. This also migrates
   // existing hidden sessions when their first board snapshot arrives.

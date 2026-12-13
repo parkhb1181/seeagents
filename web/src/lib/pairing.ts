@@ -8,6 +8,7 @@ const PAIRING_ERRORS: Record<string, TKey> = {
   too_many_devices: 'phone.errors.tooMany',
   bad_relay_url: 'phone.errors.badRelay',
   pairing_code_expired: 'phone.errors.expired',
+  local_sessions_only: 'phone.errors.localOnly',
 };
 
 /** "Phone access could not start: …" with a known code put in words. */

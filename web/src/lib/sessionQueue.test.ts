@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { canJoinRunningTurn, changeQueued, dispatchHead, sendQueuedNow, enqueue, queueEntries } from './sessionQueue';
+import { canJoinRunningTurn, changeQueued, dispatchHead, sendQueuedNow, enqueue, queueEntries, queuedMessageMode, queueWait } from './sessionQueue';
+import type { QueueEntry } from './sessionQueue';
 import type { QueuedWork } from './sessionQueue';
 
 const message = (text: string): QueuedWork => ({ kind: 'message', text, payload: { provider: 'codex', session_id: 'session', prompt: text, cwd: '/tmp' } });
@@ -85,4 +86,30 @@ it('only joins active Codex and Claude turns for ordinary opted-in messages', ()
     { ...follow, payload: { ...base.payload, fork: true } }]) {
     expect(canJoinRunningTurn(other)).toBe(false);
   }
+});
+
+it('sends a queued message to its own session unless a queued /fork or /new came first', () => {
+  // Regression: a branch / new-session mode switched on for the draft took over the
+  // message queued earlier, which then went to another session (and used up the mode).
+  expect(queuedMessageMode({ fork: true, fresh: false, fromQueue: false })).toBeNull();
+  expect(queuedMessageMode({ fork: false, fresh: true, fromQueue: false })).toBeNull();
+  expect(queuedMessageMode({ fork: true, fresh: false, fromQueue: true })).toBe('fork');
+  expect(queuedMessageMode({ fork: false, fresh: true, fromQueue: true })).toBe('new');
+  expect(queuedMessageMode({ fork: false, fresh: false, fromQueue: true })).toBeNull();
+});
+
+it('names what the first queued item is waiting for', () => {
+  const head = { ...message('one'), id: 'a', at: 1, phase: 'waiting' } as QueueEntry;
+  const idle = { head, executing: false, joinNow: false, ready: true, locked: false, running: false, pendingMessages: false, childRunning: false, waitingForTurn: false };
+  expect(queueWait(idle)).toBe('next');
+  expect(queueWait({ ...idle, running: true, waitingForTurn: true })).toBe('turn');
+  expect(queueWait({ ...idle, running: true, waitingForTurn: true, joinNow: true })).toBe('join');
+  // A failed or unconfirmed message in the transcript holds the queue: say so.
+  expect(queueWait({ ...idle, pendingMessages: true, waitingForTurn: true })).toBe('pending');
+  expect(queueWait({ ...idle, running: true, pendingMessages: true, waitingForTurn: true })).toBe('turn');
+  expect(queueWait({ ...idle, childRunning: true, waitingForTurn: true })).toBe('child');
+  expect(queueWait({ ...idle, locked: true, running: true })).toBe('locked');
+  expect(queueWait({ ...idle, ready: false })).toBe('offline');
+  expect(queueWait({ ...idle, head: { ...head, phase: 'claimed' } })).toBe('check');
+  expect(queueWait({ ...idle, head: { ...head, phase: 'claimed' }, executing: true })).toBe('sending');
 });

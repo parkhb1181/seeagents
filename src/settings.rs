@@ -58,6 +58,9 @@ pub struct Settings {
     /// The user's API prices for the usage report (`$` per million tokens), by model
     /// prefix. They win over the built-in table.
     pub prices: Vec<PriceOverride>,
+    /// `provider:id` of the sessions a paired phone may see while local session mode is
+    /// on (`/phone` in a session). Ignored when the mode is off: phones see the board.
+    pub phone_sessions: Vec<String>,
     /// Top-level keys this build does not know. Kept and returned untouched.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -86,6 +89,7 @@ impl Default for Settings {
             privacy: PrivacySettings::default(),
             updates: UpdateSettings::default(),
             prices: Vec::new(),
+            phone_sessions: Vec::new(),
             extra: Map::new(),
         }
     }
@@ -411,6 +415,20 @@ pub struct PriceOverride {
 }
 
 const MAX_PRICES: usize = 40;
+const MAX_PHONE_SESSIONS: usize = 50;
+
+/// `claude|codex|antigravity:<id>`, the key `/phone` shares a session under.
+pub fn phone_session_key(key: &str) -> bool {
+    let Some((provider, id)) = key.split_once(':') else {
+        return false;
+    };
+    matches!(provider, "claude" | "codex" | "antigravity")
+        && !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 
 /// A rejected value: `field` is the camelCase JSON path (`sessions.staleMinutes`),
 /// `code` a stable machine-readable reason, `message` a short English explanation.
@@ -669,6 +687,22 @@ impl Settings {
                 "too_many",
                 format!("at most {MAX_PRICES} prices"),
             ));
+        }
+        if self.phone_sessions.len() > MAX_PHONE_SESSIONS {
+            return Err(FieldError::new(
+                "phoneSessions",
+                "too_many",
+                format!("at most {MAX_PHONE_SESSIONS} sessions"),
+            ));
+        }
+        for (i, key) in self.phone_sessions.iter().enumerate() {
+            if !phone_session_key(key) {
+                return Err(FieldError::new(
+                    format!("phoneSessions[{i}]"),
+                    "invalid",
+                    "must be provider:session-id",
+                ));
+            }
         }
         for (i, p) in self.prices.iter().enumerate() {
             let model = p.model.trim();
@@ -1232,6 +1266,7 @@ mod tests {
                 "providers": { "codex": true, "claude": true, "antigravity": true },
                 "credentialVault": true, "autoDelegate": false, "phoneApprovals": false,
                 "phoneNotify": { "needs": true, "approvals": true, "failed": true, "done": false, "whenActive": false, "quietHours": true, "mutedProjects": [] },
+                "phoneSessions": [],
                 "externalNotify": { "kind": "off", "url": "" },
                 "sessions": {
                     "extraClaudeRoots": [], "extraCodexRoots": [], "claudePath": null, "codexPath": null,
@@ -1571,6 +1606,18 @@ mod tests {
         for junk in [json!(null), json!("x"), json!([]), json!(7)] {
             assert_eq!(from_stored(&junk), Settings::default());
         }
+    }
+
+    #[test]
+    fn phone_sessions_take_only_session_keys() {
+        let s = Settings::default();
+        let ok = apply_patch(&s, &json!({ "phoneSessions": ["claude:abc-1", "codex:x_2"] })).unwrap();
+        assert_eq!(ok.phone_sessions, ["claude:abc-1", "codex:x_2"]);
+        for bad in ["abc", "terminal:abc", "claude:", "claude:a/b", "claude:a b"] {
+            assert!(apply_patch(&s, &json!({ "phoneSessions": [bad] })).is_err(), "{bad}");
+        }
+        let many: Vec<String> = (0..51).map(|i| format!("claude:s{i}")).collect();
+        assert!(apply_patch(&s, &json!({ "phoneSessions": many })).is_err());
     }
 
     #[test]

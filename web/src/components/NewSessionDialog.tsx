@@ -1,6 +1,6 @@
 import { InlineError, Button, IconButton } from './common';
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { api } from '../api';
+import { api, ApiError } from '../api';
 import { WorktreeSetup } from './Worktrees';
 import type { WorktreeCreated, WorktreeListing } from '../types';
 import { PermissionLoad, PermissionPicker, useDraftPermissions } from './PermissionModes';
@@ -20,7 +20,7 @@ import { errText } from './libraryFormat';
 import { agentNames, FolderField, ModelFields, ProviderField } from './SessionFields';
 import { useModelCatalog } from './useModelCatalog';
 import { startChoice } from './ModelCard';
-import { newSessionDefaults } from '../lib/newSessionDefaults';
+import { initialFolder, newSessionDefaults } from '../lib/newSessionDefaults';
 import { useSessionMeta, useSettings } from '../state/app';
 import { sessionKey } from '../lib/status';
 
@@ -38,9 +38,11 @@ interface DraftOptions {
   created: WorktreeCreated | null;
 }
 
-export function NewSessionPane({ draftId, folders, onClose, onOpen, initialProvider, focused, onFocus, style, enabled = true }: {
+export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, initialProvider, focused, onFocus, style, enabled = true }: {
   draftId: string;
   folders: string[];
+  /** The folder of the session in view when this draft was opened (first choice for a new draft). */
+  initialCwd?: string | null;
   onClose: () => void;
   onOpen: (ref: LayoutPane) => void;
   initialProvider: BoardProvider;
@@ -61,8 +63,8 @@ export function NewSessionPane({ draftId, folders, onClose, onOpen, initialProvi
   });
   const [provider, setProvider] = useState(initial.provider);
   const [choice, setChoice] = useState(saved?.provider === initial.provider ? saved.choice : initial.choice);
-  const [cwd, setCwd] = useState(saved?.cwd ?? folders[0] ?? '');
-  const autoFolder = useRef(!saved && !folders.length);
+  const [cwd, setCwd] = useState(() => initialFolder(saved?.cwd, initialCwd, folders));
+  const autoFolder = useRef(!saved && !initialCwd?.trim() && !folders.length);
   useEffect(() => {
     if (autoFolder.current && folders[0]) { setCwd(folders[0]); autoFolder.current = false; }
   }, [folders]);
@@ -149,7 +151,7 @@ export function NewSessionPane({ draftId, folders, onClose, onOpen, initialProvi
       if (r.session_id) {
         onOpen({ provider, id: r.session_id });
       } else setStarted(true);
-    } catch (e) { setError(errText(e)); }
+    } catch (e) { setError(e instanceof ApiError && e.status === 413 ? t('composer.tooLong') : errText(e)); }
     finally { startLock.current = false; setBusy(false); }
   };
   return (

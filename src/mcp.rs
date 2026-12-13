@@ -722,7 +722,7 @@ async fn handle_mcp_request(req: Value, id: Value) -> Value {
                     },
                     {
                         "name": "seeagents_delegate",
-                        "description": "Hand one self-contained task (review, second opinion, independent subtask) to another company's coding agent (Codex or Claude Code) with the user's own login, and get back only its short final answer. Auto picks the agent with the most quota left. Pass file paths, not file contents.",
+                        "description": "Hand one self-contained task (review, second opinion, independent subtask) to another company's coding agent (Codex or Claude Code; Antigravity as `agy` with write:true only) with the user's own login, and get back only its short final answer. Auto picks Codex or Claude by the most quota left. Pass file paths, not file contents.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {

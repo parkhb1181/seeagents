@@ -54,7 +54,10 @@ describe('sidebar footer agent control', () => {
     expect(html.match(/class="mark"/g) ?? []).toHaveLength(open ? 0 : 1);
     const foot = html.slice(html.indexOf(open ? 'class="sidebar-foot"' : 'class="rail-foot"'));
     expect(foot).toContain('class="icon-btn agents-button"');
-    expect(foot).toContain(`class="agents-count">${count}</b>`);
+    // One badge: the requests waiting for an answer when there are any, else the running count.
+    expect(foot.match(/class="agents-count[^"]*"/g)).toHaveLength(1);
+    expect(foot).toContain(`aria-label="${translate('en', 'agents.count', { n: count })}`);
+    expect(foot).toMatch(/class="agents-count agents-waiting">\d+<\/b>/);
     expect(foot.match(/href="#\/accounts"/g)).toHaveLength(1);
     expect(foot.indexOf('agents-button')).toBeLessThan(foot.indexOf('href="#/accounts"'));
     expect(foot).not.toContain(`aria-label="${translate('en', 'usage.title')}"`);

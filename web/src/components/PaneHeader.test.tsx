@@ -43,3 +43,22 @@ describe('pane header', () => {
     expect(html).toContain(`aria-label="${translate('en', 'pane.changes')}"`);
   });
 });
+
+describe('pane header running clock and ports', () => {
+  it('hides the clock when the turn start is unknown and shows the turn time otherwise', async () => {
+    const { RunningElapsed } = await import('./PaneHeader');
+    expect(renderToStaticMarkup(<RunningElapsed startedAt={null} />)).toBe('');
+    const html = renderToStaticMarkup(<RunningElapsed startedAt={Date.now() - 3 * 60_000} />);
+    expect(html).toMatch(/3/);
+    expect(html).not.toMatch(/19/);
+  });
+
+  it('collapses port chips before the title has to give way', async () => {
+    const { portChips } = await import('./PortLinks');
+    expect(portChips(0, false)).toEqual({ inline: 0, more: 0 });
+    expect(portChips(1, false)).toEqual({ inline: 1, more: 0 });
+    expect(portChips(3, false)).toEqual({ inline: 1, more: 2 });
+    expect(portChips(1, true)).toEqual({ inline: 1, more: 0 });
+    expect(portChips(2, true)).toEqual({ inline: 0, more: 2 });
+  });
+});

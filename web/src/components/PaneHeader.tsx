@@ -1,4 +1,4 @@
-import { agentNames } from '../lib/conversations';
+import { agentNames, handoffTargets } from '../lib/conversations';
 import { SessionNameInput } from './SessionMenu';
 import { SessionLabel } from './SessionLabel';
 import { IconButton } from './common';
@@ -15,6 +15,7 @@ import { Menu, type MenuItem } from './Menu';
 import { StatusDot } from './ui';
 import { copyText, resumeCommand } from '../lib/actions';
 import { useFocusWindow, type Notice } from './useFocusWindow';
+import { errorText } from '../lib/apiError';
 
 /** The pane header's ⋯ menu: copy the session's id, resume command, folder and title. */
 function paneCopyItems(
@@ -76,21 +77,22 @@ function useWidth(ref: RefObject<HTMLElement | null>): number {
   return width;
 }
 
-/** The elapsed display is the sole consumer of the running session clock.
- * Keep it ticking without waking the composer and transcript on every poll. */
-function RunningElapsed({ startedAt, fallback }: { startedAt: string | null; fallback: number }) {
+/** The elapsed display is the sole consumer of the running turn's clock.
+ * Keep it ticking without waking the composer and transcript on every poll.
+ * `startedAt`: the current turn's start (ms); unknown hides the clock rather than show the session's age. */
+export function RunningElapsed({ startedAt }: { startedAt: number | null }) {
   const { lang } = useT();
   const [now, setNow] = useState(Date.now);
-  const start = startedAt ? Date.parse(startedAt) : NaN;
   useEffect(() => {
-    if (!Number.isFinite(start)) return;
+    if (startedAt === null) return;
     const tick = () => { if (!document.hidden) setNow(Date.now()); };
     tick();
     const id = setInterval(tick, 1000);
     document.addEventListener('visibilitychange', tick);
     return () => { clearInterval(id); document.removeEventListener('visibilitychange', tick); };
-  }, [start]);
-  return <> · {fmtDuration(Number.isFinite(start) ? (now - start) / 1000 : fallback, lang)}</>;
+  }, [startedAt]);
+  if (startedAt === null) return null;
+  return <> · {fmtDuration(Math.max(0, (now - startedAt) / 1000), lang)}</>;
 }
 
 interface PaneHeaderProps {
@@ -119,6 +121,10 @@ interface PaneHeaderProps {
   onMove?: (dir: -1 | 1) => void;
   canMoveLeft?: boolean;
   canMoveRight?: boolean;
+  /** Start (ms) of the running turn; null hides the clock. */
+  turnStartedAt?: number | null;
+  /** A file restore of this session can be undone (opens the rewind dialog's undo). */
+  onUndoRestore?: { disabled: boolean; onSelect: () => void };
 }
 
 /** Controls in the header keep their own clicks; the title button and the bare header drag. */
@@ -132,10 +138,10 @@ export function startsHeaderDrag(target: EventTarget | null): boolean {
 export function PaneHeader({
   paneRef, session, getSessions, onSwitch, onRename, handoff, handoffBlocked, title, n, hasTranscript, archive,
   changesOnly, review, terminal, onToggleChanges, onToggleReview, onToggleTerminal, onClose, onBack,
-  onDragHead, onMove, canMoveLeft = false, canMoveRight = false,
+  onDragHead, onMove, canMoveLeft = false, canMoveRight = false, turnStartedAt = null, onUndoRestore,
 }: PaneHeaderProps) {
   const { t } = useT();
-  const { settings: { privacy } } = useSettings();
+  const { settings: { privacy, providers } } = useSettings();
   const hideEmails = privacy.mask || privacy.redactSecrets;
   const name = session ? session.title || t('sidebar.untitled') : title;
   const path = session ? maskEmails(session.cwd || folderOf(session), hideEmails) : undefined;
@@ -174,7 +180,7 @@ export function PaneHeader({
   const viewItems = compact ? paneViewItems(viewActions, t) : [];
   const moreItems = [{ key: 'rename', label: t('sidebar.rename'), onSelect: beginRename }, ...viewItems, ...copyItems.map((item, i) => (i === 0 && viewItems.length ? { ...item, separator: true } : item))];
   if (handoff) {
-    const targets = (Object.keys(agentNames) as PaneRef['provider'][]).filter(target => target !== paneRef.provider);
+    const targets = handoffTargets(paneRef.provider, providers);
     for (const target of targets) {
       moreItems.push({ key: 'handoff-' + target, label: t('handover.switch', { name: agentNames[target] }),
         heading: target === targets[0] ? handoffBlocked : undefined,
@@ -182,10 +188,13 @@ export function PaneHeader({
           if (switching.current) return;
           switching.current = true;
           setChanging(true);
-          void handoff(target).catch(error => setNotice({ tone: 'error', text: String(error instanceof Error ? error.message : error) }))
+          void handoff(target).catch(error => setNotice({ tone: 'error', text: errorText(t, error) }))
             .finally(() => { switching.current = false; setChanging(false); });
         } });
     }
+  }
+  if (onUndoRestore) {
+    moreItems.push({ key: 'undo-restore', label: t('rewind.undo'), separator: true, disabled: onUndoRestore.disabled, onSelect: onUndoRestore.onSelect });
   }
   if (onMove) {
     moreItems.push(
@@ -252,13 +261,13 @@ export function PaneHeader({
             />
           )}
         </div>
-        {session && !mobile && <PortLinks cwd={session.cwd} />}
+        {session && !mobile && width >= PANE_HEAD_TIGHT && <PortLinks cwd={session.cwd} compact={compact} />}
         {session && (
           <span className={`pane-status st-${session.status}`}>
             {session.root_status && session.status === 'running' && session.root_status !== 'running'
               ? t('status.childWork', { status: t(`status.${session.root_status}`), n: session.subagent_counts.running })
               : t(`status.${session.status}`)}
-            {session.status === 'running' && <RunningElapsed startedAt={session.started_at} fallback={session.elapsed_seconds} />}
+            {session.status === 'running' && <RunningElapsed startedAt={turnStartedAt} />}
           </span>
         )}
         {!compact && (

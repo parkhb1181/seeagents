@@ -29,10 +29,10 @@ describe('headlineWindow', () => {
     expect(headlineWindow([win('five_hour', 'Session (5h)', 10), week, fable])?.id).toBe('five_hour');
   });
 
-  it('falls back to model limits when no plan-wide limit has a reading', () => {
+  it('falls back to the best model pool when no plan-wide limit has a reading', () => {
     const gemini = win('agy-0-0-gemini-5h', 'Gemini Session (5h)', 70);
     const other = win('agy-0-1-3p-weekly', 'Claude/GPT Weekly (7d)', 25);
-    expect(headlineWindow([gemini, other])).toBe(other);
+    expect(headlineWindow([gemini, other])).toBe(gemini);
     expect(headlineWindow([win('seven_day', 'Weekly (7d)', null), gemini])).toBe(gemini);
   });
 

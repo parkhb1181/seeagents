@@ -60,6 +60,7 @@ mod sessions;
 pub mod settings;
 mod setup;
 mod store;
+mod temporary_chat;
 mod terminal;
 mod updater;
 mod usage;

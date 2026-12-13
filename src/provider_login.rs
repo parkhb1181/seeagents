@@ -229,6 +229,7 @@ pub async fn configure(cmd: &mut tokio::process::Command, p: ProviderKind) -> Re
             crate::gpt_accounts::link(&src, &cli.join(sub), src.is_dir())?;
         }
     }
+    share_agy_config(&native, &gemini)?;
     let expiry = c
         .expires_at
         .and_then(|e| Utc.timestamp_opt(e, 0).single())
@@ -266,6 +267,31 @@ pub async fn configure(cmd: &mut tokio::process::Command, p: ProviderKind) -> Re
     Ok(())
 }
 
+/// agy reads the user's own setup from `~/.gemini/config` (skills, MCP servers,
+/// plugins, rules, hooks, workflows, permission settings in `config.json`) and the
+/// global rules beside it (`~/.gemini/GEMINI.md`, `AGENTS.md`). A selected login's
+/// home shares them, so a session on another account keeps the same tools.
+fn share_agy_config(native: &Path, gemini: &Path) -> Result<(), String> {
+    let config = native.join("config");
+    if config.is_dir() {
+        let dest = gemini.join("config");
+        // A home made before sharing can hold a config agy created for itself.
+        if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_dir()) {
+            let aside = gemini.join(format!("config.local-{}", uuid::Uuid::new_v4().simple()));
+            std::fs::rename(&dest, &aside).map_err(|e| e.to_string())?;
+        }
+        crate::gpt_accounts::link(&config, &dest, true)?;
+    }
+    for name in ["GEMINI.md", "AGENTS.md"] {
+        let src = native.join(name);
+        let dest = gemini.join(name);
+        if src.is_file() && std::fs::symlink_metadata(&dest).is_err() {
+            crate::gpt_accounts::link(&src, &dest, false)?;
+        }
+    }
+    Ok(())
+}
+
 /// agy runs with a separate home so it picks the selected login. The tools it starts
 /// (git, npm, cargo, ssh) still need the user's own settings and keys from the real
 /// home: point them there, and share the files they look up only under `~`.
@@ -286,5 +312,40 @@ fn keep_user_home_tools(cmd: &mut tokio::process::Command, fake_home: &Path) {
         if source.exists() && !dest.exists() {
             let _ = crate::gpt_accounts::link(&source, &dest, directory);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::share_agy_config;
+    use std::fs;
+
+    #[test]
+    fn a_selected_agy_login_keeps_the_users_skills_mcp_and_rules() {
+        let root = std::env::temp_dir().join(format!("seeagents-agy-{}", uuid::Uuid::new_v4()));
+        let (native, gemini) = (root.join("native"), root.join("fake/.gemini"));
+        fs::create_dir_all(native.join("config/skills/review")).unwrap();
+        fs::write(native.join("config/mcp_config.json"), "{}").unwrap();
+        fs::write(native.join("GEMINI.md"), "rules").unwrap();
+        // agy made its own empty config in a home created before sharing.
+        fs::create_dir_all(gemini.join("config")).unwrap();
+        for _ in 0..2 {
+            share_agy_config(&native, &gemini).unwrap();
+        }
+        assert!(gemini.join("config/skills/review").is_dir());
+        assert!(gemini.join("config/mcp_config.json").is_file());
+        assert_eq!(
+            fs::read_to_string(gemini.join("GEMINI.md")).unwrap(),
+            "rules"
+        );
+        assert!(!gemini.join("AGENTS.md").exists());
+        // The earlier folder is set aside, not deleted.
+        let aside = fs::read_dir(&gemini)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("config.local-"))
+            .count();
+        assert_eq!(aside, 1);
+        fs::remove_dir_all(&root).unwrap();
     }
 }

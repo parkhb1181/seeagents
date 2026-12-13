@@ -8,6 +8,7 @@ describe('parseHash', () => {
     expect(parseHash('#/accounts')).toEqual({ name: 'accounts', open: null, solo: null });
     expect(parseHash('#/settings')).toEqual({ name: 'settings', open: null, solo: null });
     expect(parseHash('#/tray')).toEqual({ name: 'tray', open: null, solo: null });
+    expect(parseHash('#/temporary')).toEqual({ name: 'temporary', open: null, solo: null });
     expect(parseHash('#/nope')).toEqual({ name: 'workspace', open: null, solo: null });
   });
 

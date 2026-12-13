@@ -144,8 +144,8 @@ pub async fn handoff(store: &Store, req: HandoffReq) -> Result<HandoffResp, Stri
     let provider = req.provider;
     let (provider_s, id) = (provider_name(provider), req.session_id.clone());
     let (events, cwd, marker) = tokio::task::spawn_blocking(move || {
-        if crate::sessions::owns_session(ProviderKind::Claude, &id)
-            && !crate::sessions::owned::owned_idle(ProviderKind::Claude, &id)
+        if crate::sessions::owns_session(provider, &id)
+            && !crate::sessions::owned::owned_idle(provider, &id)
         {
             return Err("The session is still running");
         }

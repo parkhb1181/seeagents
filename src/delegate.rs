@@ -525,7 +525,11 @@ async fn choose_target(
             .any(|a| a.enabled && a.provider == target.provider() && !a.windows.is_empty());
         let identity = match target {
             Target::Codex if has_quota => {
-                crate::gpt_accounts::selected_workspace()?.or_else(codex_identity)
+                // An unreadable selection only loses the quota hint, not the delegation.
+                crate::gpt_accounts::selected_workspace()
+                    .ok()
+                    .flatten()
+                    .or_else(codex_identity)
             }
             Target::Claude if has_quota => claude_identity(&bin, cwd).await,
             _ => None,

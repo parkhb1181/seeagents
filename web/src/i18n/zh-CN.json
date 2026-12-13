@@ -1,4 +1,18 @@
 {
+  "apiError": {
+    "network": "无法连接 SeeAgents。请确认应用正在运行并检查网络连接。",
+    "timeout": "服务器响应时间过长。请稍后重试。",
+    "unauthorized": "SeeAgents 登录已过期。请重新打开应用或重新登录。",
+    "forbidden": "你没有执行此操作的权限。",
+    "notFound": "未找到请求的项目。",
+    "routeMissing": "当前运行的 SeeAgents 服务器版本不支持此功能。请更新 SeeAgents。",
+    "conflict": "与其他更改冲突。请刷新后重试。",
+    "tooLarge": "请求过大。",
+    "rateLimited": "请求过多。请稍后重试。",
+    "server": "服务器出错。请稍后重试。",
+    "badRequest": "无法处理该请求。",
+    "detail": "详细信息：{detail}"
+  },
   "pinGroups": {
     "move": "移至分组",
     "none": "未分组",
@@ -161,6 +175,7 @@
     "missingTitle": "会话不在列表中",
     "missingBody": "已结束较久或日志已移动 · 请选择其他会话",
     "portTitle": "{command} 正在 {url} 运行：打开",
+    "portsMore": "显示另外 {n} 个运行中的端口",
     "more": "更多操作"
   },
   "tx": {
@@ -272,7 +287,18 @@
     "waiting": "等待 {n}",
     "failed": "失败 {n}"
   },
+  "temporary": {
+    "placeholder": "输入临时消息",
+    "title": "临时聊天",
+    "hint": "关闭后，此对话不会保留在 SeeAgents 历史记录中。",
+    "missing": "无法启动所选智能体的 CLI。",
+    "account": "请在账户额度中检查所选登录。",
+    "busy": "临时聊天正忙，请稍后重试。",
+    "timeout": "请求超时，请重试。",
+    "failed": "未收到回复。可以重新发送消息。"
+  },
   "composer": {
+    "tooLong": "消息超过发送上限，请分段发送。",
     "resendDraft": "输入框正忙，请在准备就绪后重试。",
     "voiceStart": "开始语音输入",
     "voiceStop": "停止语音输入",
@@ -282,6 +308,8 @@
     "phQueue": "Enter：加入队列",
     "phIdle": "输入消息 · / 命令",
     "phLocked": "此会话无法输入",
+    "phLockedAsk": "回复上方请求后即可再次输入",
+    "phLockedWindow": "在{app}中回复权限请求后可输入",
     "send": "发送",
     "stop": "停止",
     "new": "在此文件夹新建会话",
@@ -294,7 +322,7 @@
     "notRunning": "无运行中任务",
     "stopFailed": "无法停止运行。",
     "needsTitle": "等待输入",
-    "needsHelp": "请在权限请求列表中回应。如果找不到请求，请回到原应用窗口回应。",
+    "needsHelp": "无法在 SeeAgents 中回应此请求。请回到原应用窗口回应。",
     "needsOwnedHelp": "正在等待你在 SeeAgents 中直接回答",
     "goWindow": "切换到原应用窗口",
     "liveQueued": "已加入正在运行的 Codex 对话",
@@ -346,7 +374,8 @@
       "effort": "从下一条消息起调整推理强度",
       "new": "在此文件夹新建会话",
       "stop": "停止从这里启动的运行",
-      "fork": "从当前对话末尾创建分支，并在分支中发送下一条消息"
+      "fork": "从当前对话末尾创建分支，并在分支中发送下一条消息",
+      "phone": "将此会话共享到手机，或停止共享"
     },
     "scopeUser": "我的",
     "scopeSession": "会话",
@@ -383,8 +412,36 @@
     "fileTooLarge": "{name} 超过 10 MiB。",
     "waitingCount": "队列（{n}）",
     "queueClaimed": "确认执行状态",
+    "queueRetryTip": "仅当对话中没有这条消息时才重新发送；如果已送达，请删除。",
+    "queueJoinNow": "立即加入",
+    "queueJoinNowTip": "跳过队列，立即把这条消息加入正在进行的任务。",
+    "sendNowTip": "跳过队列，立即发送这条消息。",
+    "sendNowAgyTip": "立即交给 Antigravity。Antigravity 会在当前任务结束后处理。",
+    "queueWait": {
+      "sending": "正在发送…",
+      "check": "无法确认第 1 项是否已送达。如果对话中没有，请重试；如果已有，请删除。",
+      "join": "即将加入正在进行的任务。",
+      "locked": "回复上方请求后继续发送。",
+      "offline": "连接后发送。",
+      "pending": "等已发送的消息出现在对话中后再发送。",
+      "child": "子代理完成后发送。",
+      "turn": "当前任务结束后按顺序发送。",
+      "next": "即将按顺序发送。"
+    },
     "queueRemove": "从队列移除",
-    "queueUnsaved": "无法在此设备上保存队列。输入内容已保留。"
+    "queueUnsaved": "无法在此设备上保存队列。输入内容已保留。",
+    "handoffAgents": "换个代理继续",
+    "handoffCurrent": "正在使用",
+    "handoffTitle": "在 {name} 中继续",
+    "handoffConfirm": "确认",
+    "handoffBody": "最近对话的摘要（最多 6 条请求、3 条回复）和已修改文件列表会交给新的 {name} 会话。不会发送完整对话记录，密钥等信息会被遮盖。当前会话保持不变。",
+    "handoffCost": "新会话读取摘要并检查工作文件夹时，可能会消耗 {name} 的用量（token）。",
+    "phoneShared": "已将此会话共享到手机。即使在本地会话模式下，已连接的手机也能看到它。",
+    "phoneSharedOpen": "已将此会话加入手机共享列表。本地会话模式当前关闭，手机现在可以看到所有会话。",
+    "phoneUnshared": "已停止向手机共享此会话。",
+    "phoneShare": "将此会话共享到手机",
+    "phoneUnshare": "停止共享到手机",
+    "phoneLimit": "无法将此会话共享到手机。最多可共享 50 个会话，请先停止共享其他会话后再试。"
   },
   "acct": {
     "title": "账号 · 额度",
@@ -571,8 +628,8 @@
     "quietEnd": "勿扰结束时间",
     "privacy": "隐私",
     "localSessionsOnly": "本地会话模式",
-    "localSessionsDesc": "在 SeeAgents 中运行 Claude、Codex 和 Gemini 会话。暂停手机连接和外部通知，阻止转移到服务商应用。新启动或恢复的 Claude 进程也会关闭产物发布。模型请求会发送给服务商，并受组织的保留和审计政策约束。",
-    "localPhonePaused": "此模式开启时，手机连接和外部通知已暂停。",
+    "localSessionsDesc": "在 SeeAgents 中运行 Claude、Codex 和 Gemini 会话。阻止外部通知和发送到提供方应用；已连接的手机只能看到用 /phone 共享的会话。新启动或恢复的 Claude 进程也会关闭工件发布。模型请求仍会发送给提供方，并适用公司账号的保留和审计政策。",
+    "localPhonePaused": "本地会话模式：手机保持连接，只能看到你在会话中输入 /phone 共享的会话。外部通知已暂停。",
     "privacyDesc": "数据保存在本机 · 仅在开启外部通知时发送",
     "privacyNote": "会话列表读取本机的对话记录。将会话移到回收站时，原始记录文件也会移入回收站。额度通过各服务的官方 API 查询。外部通知包含项目名称，以及会话标题、权限请求摘要或问题摘要。Webhook 还会包含会话 ID 和通知时间。",
     "mask": "屏幕遮挡模式",
@@ -618,7 +675,8 @@
     "nResetDesc": "当 5 小时或每周额度剩余不超过 5% 时，在距重置 15 分钟、5 分钟和 1 分钟以内及重置后提醒。",
     "nEvaporate": "剩余额度重置提醒",
     "nEvaporateDesc": "每周额度剩余 30% 以上且将在 24 或 3 小时后重置时；5 小时额度剩余一半以上且将在 30 分钟后重置时",
-    "nLimitEmpty": "请先设置剩余额度的提醒阈值。"
+    "nLimitEmpty": "请先设置剩余额度的提醒阈值。",
+    "localPhoneShared": "已共享 {n} 个会话"
   },
   "quota": {
     "resetInShort": "距重置 {time}",
@@ -658,7 +716,10 @@
     "tightest": "总体限额（所有模型）",
     "ringAria": "{name}：总体限额 {label}，剩余 {pct}%",
     "extraUsage": "额外用量",
-    "byWindow": "各限额剩余"
+    "byWindow": "各限额剩余",
+    "bestPool": "剩余最多的模型限额（按模型分别计算）",
+    "poolRingAria": "{name}：模型限额 {label}，剩余 {pct}%",
+    "poolExhausted": "{label} 已用完"
   },
   "phone": {
     "pushQuietHours": "手机和外部通知遵守免打扰时段",
@@ -708,7 +769,8 @@
       "noLan": "无法使用本机的局域网地址。请检查 Wi-Fi 连接，或设置中继服务器。",
       "tooMany": "已配对的手机数量已达上限。请先移除不再使用的手机，然后重试。",
       "badRelay": "中继服务器地址无效。请输入 https 地址。",
-      "expired": "二维码已过期。请生成新的二维码。"
+      "expired": "二维码已过期。请生成新的二维码。",
+      "localOnly": "本地会话模式已开启，手机连接被阻止。在“设置 › 隐私”中关闭本地会话模式后即可显示二维码。"
     }
   },
   "phoneApp": {
@@ -732,13 +794,16 @@
     "replaceBody": "保留现有连接。如果不是您亲自扫描的二维码，请取消。",
     "replaceOk": "连接",
     "installApp": "使用 Android 应用更方便。安装后会以当前连接打开。",
-    "installAction": "安装应用 (APK)"
+    "installAction": "安装应用 (APK)",
+    "notShared": "此会话未与这部手机共享。请在电脑上于该会话中输入 /phone 进行共享。",
+    "localOnly": "本地会话模式：此处仅显示通过 /phone 共享的会话。"
   },
   "approvals": {
     "title": "权限请求",
     "wants": "请求允许执行 {tool}",
     "allow": "允许",
     "allowAlways": "在此会话中始终允许",
+    "openSession": "打开会话",
     "deny": "拒绝",
     "failed": "未能发送答复。请检查连接后重试。",
     "asks": "智能体在提问",
@@ -1179,7 +1244,7 @@
     "more": "另有 {n} 个文件",
     "busy": "请等待会话空闲。",
     "confirm": "选择操作",
-    "completed": "已还原 {written} 个文件，移除 {removed} 个。要撤销，请在“撤销文件还原”中选择 #{n}。",
+    "completed": "已还原 {written} 个文件，移除 {removed} 个。要撤销，请在 ⋯ 菜单的“撤销文件还原”中选择 #{n}。",
     "failed": "回退失败或未完全完成",
     "openBranch": "打开新对话",
     "noUndo": "此会话中没有可撤销的文件还原操作。",

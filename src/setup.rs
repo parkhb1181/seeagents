@@ -216,6 +216,9 @@ fn bundled_delegate_skill(bytes: &[u8]) -> bool {
                 // Before the timeout advice (LF, and CRLF as built from a Windows checkout).
                 | "01bb8c5eed8ce0f5c2e676ceb7262a5a5712f9c4b803c108d1962d4a5b779c9a"
                 | "85a4647483694f47de985701fbbf42ff662ec6192fd0489a6e0a844c7a2fe3bc"
+                // 1.1.0, before the routing and `status` corrections (LF and CRLF).
+                | "cebd81e648d0426864d46282be0e35912d60c510cb8ec02731a2040354ee3bdc"
+                | "a73512f900aa7aabe20bbca6c8a10de33f81866d125042c6a61a90b4724cc0c1"
         )
 }
 

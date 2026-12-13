@@ -2,7 +2,9 @@ import { AnchoredPopover, IconButton, SegmentedControl } from './common';
 import { useEffect, useId, useState, type CSSProperties } from 'react';
 import { ChevronDown, RotateCcw, Zap } from 'lucide-react';
 import { useT, type TFn, type TKey } from '../i18n';
-import type { FastTier, ProviderModels } from '../types';
+import type { BoardProvider, FastTier, ProviderModels } from '../types';
+import { ProviderMark } from './ui';
+import { agentNames } from '../lib/conversations';
 
 function isUltraFast(tier: FastTier): boolean {
   return /ultra/i.test(tier.id) || /ultra/i.test(tier.name);
@@ -42,6 +44,29 @@ export function sessionPick(list: ProviderModels | null, provider: string, model
     if (alias) return { model: alias.id, effort: raw.effort };
   }
   return raw;
+}
+
+/**
+ * A model id as people read it: the picker's label when the list knows the model
+ * (`gpt-5.5` → "GPT-5.5", Antigravity's `gemini-4-neon-high` → "Gemini 4 Neon"), and for
+ * a full Claude id the alias's label with the version the id names
+ * (`claude-opus-5-5` → "Opus 5.5"). Anything else stays as reported.
+ */
+export function modelLabel(list: ProviderModels | null, provider: string, raw: string | null | undefined): string {
+  const id = raw ?? '';
+  if (!list || !id) return id;
+  const exact = list.models.find((m) => m.id === id);
+  if (exact) return exact.label || id;
+  const listed = list.models.find((m) => m.id === sessionPick(list, provider, id, null).model);
+  if (!listed?.label) return id;
+  if (provider === 'claude' && !/\d/.test(listed.label)) {
+    const words = id.toLowerCase().split(/[-_.\s]+/);
+    const at = words.indexOf(listed.id.toLowerCase());
+    // Version parts follow the alias; a date stamp (`20251001`) does not count.
+    const version = at < 0 ? [] : words.slice(at + 1).filter((w) => /^\d{1,2}$/.test(w));
+    if (version.length) return `${listed.label} ${version.join('.')}`;
+  }
+  return listed.label;
 }
 
 /**
@@ -85,6 +110,7 @@ export function ModelCard({
   showFast = true,
   sessionModel,
   includeDefault = false,
+  handoff,
 }: {
   list: ProviderModels;
   /** What will be used: chosen values, else the session's, else the CLI default. */
@@ -99,8 +125,11 @@ export function ModelCard({
   inline?: boolean;
   canReset?: boolean;
   showFast?: boolean;
-  sessionModel?: { id: string; label: string };
+  /** The model the session reports: `id` as listed, `label` to show, `raw` as reported. */
+  sessionModel?: { id: string; label: string; raw?: string };
   includeDefault?: boolean;
+  /** Continue in another agent: its mark asks before a new session starts. */
+  handoff?: { current: BoardProvider; targets: BoardProvider[]; blocked?: string; onPick: (target: BoardProvider) => void };
 }) {
   const { t } = useT();
   const [open, setOpen] = useState(false);
@@ -130,6 +159,9 @@ export function ModelCard({
     : cliModel ? t('composer.cliModel', { model: cliModel }) : t('composer.runtimeModel');
   const modelName = chosen.model ? model?.label || current.model : sessionModel?.label || cliModel || t('composer.runtimeModel');
   const modelSummary = [chosen.model ? modelName : inherited, selectedEffort && effortName(selectedEffort)].filter(Boolean).join(' · ');
+  // The chip shows the readable name; the exact id stays in its tooltip.
+  const modelId = chosen.model ? current.model : sessionModel?.raw || sessionModel?.id || list.default_model || '';
+  const chipTitle = modelId && modelId !== modelName ? `${modelSummary}\n${modelId}` : modelSummary;
   const inheritedEffort = list.default_effort && efforts.includes(list.default_effort) ? list.default_effort : '';
   const effortDefault = inheritedEffort ? t('composer.defaultEffort', { effort: effortName(inheritedEffort) }) : t('composer.runtimeModel');
   const changed = canReset ?? Boolean(chosen.model || chosen.effort || chosen.fast);
@@ -147,6 +179,22 @@ export function ModelCard({
   const controls = (
     <div className={inline ? 'model-card model-card-inline' : 'model-card'} role={inline ? 'group' : 'dialog'}
       tabIndex={-1} aria-label={t('composer.model')}>
+      {handoff && <div className="mc-field">
+        <span className="mc-caption">{t('composer.handoffAgents')}</span>
+        <div className="mc-agents" role="group" aria-label={t('composer.handoffAgents')}>
+          {(Object.keys(agentNames) as BoardProvider[]).filter(p => p === handoff.current || handoff.targets.includes(p)).map(target => {
+            const here = target === handoff.current;
+            return <button key={target} type="button" className={here ? 'mc-agent on' : 'mc-agent'}
+              aria-pressed={here} disabled={here || Boolean(handoff.blocked)}
+              title={here ? t('composer.handoffCurrent') : handoff.blocked ?? t('handover.switch', { name: agentNames[target] })}
+              onClick={() => { setOpen(false); handoff.onPick(target); }}>
+              <ProviderMark provider={target} size={14} />
+              <span>{agentNames[target]}</span>
+            </button>;
+          })}
+        </div>
+        {handoff.blocked && <span className="mc-caption muted">{handoff.blocked}</span>}
+      </div>}
       <div className="mc-field">
         <div className="mc-heading">
           <label htmlFor={modelInput}>{t('composer.model')}</label>
@@ -206,7 +254,7 @@ export function ModelCard({
         className="foot-pick"
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={modelSummary}
+        title={chipTitle}
         aria-label={tier ? `${modelSummary} · ${t(ultra ? 'composer.fastUltra' : 'composer.fast')}` : modelSummary}
         onClick={() => {
           setOpen((v) => !v);

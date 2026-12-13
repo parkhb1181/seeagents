@@ -188,6 +188,8 @@ export interface PriceOverride { model: string; input: number; output: number; c
 
 export interface Settings {
   prices: PriceOverride[];
+  /** `provider:id` of the sessions a phone may see in local session mode (`/phone`). */
+  phoneSessions: string[];
   language: LangSetting;
   theme: ThemeSetting;
   launchAtLogin: boolean;

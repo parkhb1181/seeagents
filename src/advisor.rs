@@ -62,15 +62,53 @@ fn remaining(w: &QuotaWindow) -> Option<f64> {
     w.remaining_percent.filter(|p| (0.0..=100.0).contains(p))
 }
 
+/// Antigravity reports separate model pools (`agy-<pool>-<bucket>-…`: Gemini, Claude/GPT),
+/// each with its own limits. An exhausted pool must not make the account look empty
+/// while another still works: keep the windows of the pool with the most left in its
+/// tightest window. Other accounts keep every window.
+pub(crate) fn usable_pool(windows: &[QuotaWindow]) -> Vec<&QuotaWindow> {
+    fn pool(w: &QuotaWindow) -> Option<&str> {
+        let rest = w.id.strip_prefix("agy-")?;
+        let (group, rest) = rest.split_once('-')?;
+        (group.bytes().all(|b| b.is_ascii_digit())
+            && rest.split('-').next().is_some_and(|b| b.bytes().all(|c| c.is_ascii_digit())))
+        .then_some(group)
+    }
+    let mut groups: Vec<&str> = windows.iter().filter_map(pool).collect();
+    groups.dedup();
+    groups.sort_unstable();
+    groups.dedup();
+    if groups.len() < 2 {
+        return windows.iter().collect();
+    }
+    let tightest = |g: &str| {
+        windows
+            .iter()
+            .filter(|w| pool(w) == Some(g))
+            .filter_map(remaining)
+            .fold(f64::INFINITY, f64::min)
+    };
+    let best = groups
+        .iter()
+        .copied()
+        .max_by(|a, b| tightest(a).total_cmp(&tightest(b)))
+        .unwrap_or(groups[0]);
+    windows
+        .iter()
+        .filter(|w| pool(w).is_none_or(|g| g == best))
+        .collect()
+}
+
 fn find_primary_windows(windows: &[QuotaWindow]) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
-    let session = windows.iter().filter(|w| primary_window(w)).find(|w| {
+    let windows = usable_pool(windows);
+    let session = windows.iter().copied().filter(|w| primary_window(w)).find(|w| {
         let l = w.label.to_lowercase();
         l == "session"
             || l.contains("5h")
             || l.contains("session")
             || w.window_seconds == Some(18000)
     });
-    let weekly = windows.iter().filter(|w| primary_window(w)).find(|w| {
+    let weekly = windows.iter().copied().filter(|w| primary_window(w)).find(|w| {
         let l = w.label.to_lowercase();
         l == "weekly"
             || l.contains("weekly")
@@ -954,6 +992,31 @@ mod tests {
             enabled: true,
             credentials: None,
         }
+    }
+
+    #[test]
+    fn an_exhausted_antigravity_pool_does_not_hide_the_working_one() {
+        let w = |id: &str, secs: u64, left: f64| QuotaWindow {
+            id: id.into(),
+            label: id.into(),
+            remaining_percent: Some(left),
+            used_percent: Some(100.0 - left),
+            window_seconds: Some(secs),
+            resets_at: None,
+            extra_note: None,
+        };
+        let windows = vec![
+            w("agy-0-0-gemini-weekly", 604800, 34.0),
+            w("agy-0-1-gemini-5h", 18000, 100.0),
+            w("agy-1-0-3p-weekly", 604800, 0.0),
+        ];
+        let (session, weekly) = find_primary_windows(&windows);
+        assert_eq!(session.map(|w| w.id.as_str()), Some("agy-0-1-gemini-5h"));
+        assert_eq!(weekly.map(|w| w.id.as_str()), Some("agy-0-0-gemini-weekly"));
+        // Only one pool, or a non-pooled account: every window counts as before.
+        let claude = vec![w("five_hour", 18000, 10.0), w("seven_day", 604800, 0.0)];
+        assert_eq!(usable_pool(&claude).len(), 2);
+        assert_eq!(usable_pool(&windows[..2]).len(), 2);
     }
 
     #[test]

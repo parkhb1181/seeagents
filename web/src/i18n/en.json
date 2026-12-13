@@ -1,4 +1,18 @@
 {
+  "apiError": {
+    "network": "Could not reach SeeAgents. Check that it is running and that you are connected.",
+    "timeout": "The server took too long to answer. Try again in a moment.",
+    "unauthorized": "Your sign-in to SeeAgents has expired. Reopen the app or sign in again.",
+    "forbidden": "You do not have permission to do this.",
+    "notFound": "The requested item was not found.",
+    "routeMissing": "This version of the SeeAgents server does not support this feature. Update SeeAgents.",
+    "conflict": "This conflicts with another change. Refresh and try again.",
+    "tooLarge": "The request is too large.",
+    "rateLimited": "Too many requests. Try again in a moment.",
+    "server": "The server ran into an error. Try again in a moment.",
+    "badRequest": "The request could not be processed.",
+    "detail": "Details: {detail}"
+  },
   "pinGroups": {
     "move": "Move to group",
     "none": "Ungrouped",
@@ -161,6 +175,7 @@
     "missingTitle": "Session not in list",
     "missingBody": "Ended a while ago or log moved · pick another session",
     "portTitle": "{command} is serving {url}: open",
+    "portsMore": "Show {n} more running ports",
     "more": "More actions"
   },
   "tx": {
@@ -272,7 +287,18 @@
     "waiting": "{n} waiting",
     "failed": "{n} failed"
   },
+  "temporary": {
+    "placeholder": "Message this temporary chat",
+    "title": "Temporary chat",
+    "hint": "Closing this chat removes it from SeeAgents history.",
+    "missing": "The selected agent CLI could not be started.",
+    "account": "Check the selected login in Account limits.",
+    "busy": "Too many temporary chats are running. Try again shortly.",
+    "timeout": "The request timed out. Try sending again.",
+    "failed": "No reply received. Your message is ready to retry."
+  },
   "composer": {
+    "tooLong": "This message exceeds the delivery limit. Split it into smaller messages.",
     "resendDraft": "The composer is busy. Try again when it is ready.",
     "voiceStart": "Start dictation",
     "voiceStop": "Stop dictation",
@@ -282,6 +308,8 @@
     "phQueue": "Enter: add to queue",
     "phIdle": "Message · / for commands",
     "phLocked": "Can't send from here",
+    "phLockedAsk": "Answer the request above to type again",
+    "phLockedWindow": "Answer the permission request in {app} to type",
     "send": "Send",
     "stop": "Stop",
     "new": "New session in this folder",
@@ -294,7 +322,7 @@
     "notRunning": "Nothing running",
     "stopFailed": "Could not stop the run.",
     "needsTitle": "Awaiting input",
-    "needsHelp": "Respond in the permission requests list. If the request is missing, answer in the original app window.",
+    "needsHelp": "This request can’t be answered from SeeAgents. Answer it in the original app window.",
     "needsOwnedHelp": "Waiting for an answer you can give here in SeeAgents",
     "goWindow": "Go to original app window",
     "liveQueued": "Queued into the running Codex conversation",
@@ -346,7 +374,8 @@
       "effort": "Change reasoning effort starting with the next message",
       "new": "Start a new session in this folder",
       "stop": "Stop the run started from here",
-      "fork": "Send the next message in a branch from the end of this conversation"
+      "fork": "Send the next message in a branch from the end of this conversation",
+      "phone": "Share this session with your phone, or stop"
     },
     "scopeUser": "Yours",
     "scopeSession": "Session",
@@ -383,8 +412,36 @@
     "fileTooLarge": "{name} exceeds the 10 MiB file limit.",
     "waitingCount": "Queue ({n})",
     "queueClaimed": "Check delivery",
+    "queueRetryTip": "Send again only if this message is not in the conversation. Remove it if it arrived.",
+    "queueJoinNow": "Join now",
+    "queueJoinNowTip": "Skips the queue and adds this message to the running turn now.",
+    "sendNowTip": "Skips the queue and sends this message now.",
+    "sendNowAgyTip": "Hands it to Antigravity now. Antigravity runs it after the current turn ends.",
+    "queueWait": {
+      "sending": "Sending…",
+      "check": "Couldn't confirm item 1 was delivered. Retry it if it isn't in the conversation; remove it if it is.",
+      "join": "Joining the running turn.",
+      "locked": "Continues after the request above is answered.",
+      "offline": "Sends once connected.",
+      "pending": "Waits until the message already sent shows in the conversation.",
+      "child": "Sends when the subagents finish.",
+      "turn": "Sends in order when the current turn ends.",
+      "next": "Sending in order shortly."
+    },
     "queueRemove": "Remove from queue",
-    "queueUnsaved": "Could not save the queue on this device. Your input is still here."
+    "queueUnsaved": "Could not save the queue on this device. Your input is still here.",
+    "handoffAgents": "Continue in another agent",
+    "handoffCurrent": "In use now",
+    "handoffTitle": "Continue in {name}",
+    "handoffConfirm": "Confirm",
+    "handoffBody": "A summary of the recent conversation (up to 6 requests and 3 replies) and the list of changed files goes to a new {name} session. The full history is not sent, and secrets are masked. This session stays as it is.",
+    "handoffCost": "The new session may use {name} quota (tokens) while it reads the summary and checks the working folder.",
+    "phoneShared": "Shared this session with your phone. A paired phone can see it even in local session mode.",
+    "phoneSharedOpen": "Added this session to the phone list. Local session mode is off, so the phone sees every session now.",
+    "phoneUnshared": "Stopped sharing this session with your phone.",
+    "phoneShare": "Share this session with phone",
+    "phoneUnshare": "Stop sharing with phone",
+    "phoneLimit": "This session can't be shared with the phone. Up to 50 sessions can be shared; stop sharing another one and try again."
   },
   "acct": {
     "title": "Accounts · limits",
@@ -571,8 +628,8 @@
     "quietEnd": "Quiet hours end",
     "privacy": "Privacy",
     "localSessionsOnly": "Local session mode",
-    "localSessionsDesc": "Run Claude, Codex and Gemini sessions in SeeAgents. Pauses phone access and external notifications and blocks transfer to provider apps. New or resumed Claude processes also disable artifact publishing. Model requests reach the provider and remain subject to your organization’s retention and audit policies.",
-    "localPhonePaused": "Phone access and external notifications are paused while this mode is on.",
+    "localSessionsDesc": "Runs Claude, Codex and Gemini sessions in SeeAgents. Blocks external notifications and sending to provider apps; a paired phone sees only sessions shared with /phone. Newly started or resumed Claude processes also turn off artifact publishing. Model requests still go to the provider and your company account's retention and audit policies apply.",
+    "localPhonePaused": "Local session mode: the phone stays connected and sees only sessions you share by typing /phone in them. External notifications are paused.",
     "privacyDesc": "Data stays on this computer · external notifications are sent only when turned on",
     "privacyNote": "The session list reads local transcripts. Moving a session to Trash moves the original file. Quota checks use each provider’s official API. External notifications send project names and session titles or request summaries, including questions. Webhooks also include session IDs and times.",
     "mask": "Screen-safe mode",
@@ -618,7 +675,8 @@
     "nResetDesc": "When a 5-hour or weekly quota has 5% or less left, notify within 15, 5 and 1 minute of reset, and just after it resets.",
     "nEvaporate": "Unused quota reset reminder",
     "nEvaporateDesc": "A weekly limit with 30% or more left resets in 24 or 3 hours; a 5h limit with half or more left resets in 30 minutes",
-    "nLimitEmpty": "Add a remaining-quota threshold to receive alerts."
+    "nLimitEmpty": "Add a remaining-quota threshold to receive alerts.",
+    "localPhoneShared": "{n} shared sessions"
   },
   "quota": {
     "resetInShort": "Reset in {time}",
@@ -658,7 +716,10 @@
     "tightest": "Overall limit (all models)",
     "ringAria": "{name}: overall limit {label}, {pct}% left",
     "extraUsage": "Extra usage",
-    "byWindow": "Remaining per limit"
+    "byWindow": "Remaining per limit",
+    "bestPool": "Model limit with the most left (counted per model)",
+    "poolRingAria": "{name}: model limit {label}, {pct}% left",
+    "poolExhausted": "{label} used up"
   },
   "phone": {
     "pushQuietHours": "Respect quiet hours for phone and external notifications",
@@ -708,7 +769,8 @@
       "noLan": "This computer’s local network address is not available. Check the Wi-Fi connection or set a relay server.",
       "tooMany": "Too many phones are paired. Remove one you no longer use, then try again.",
       "badRelay": "The relay address is not valid. Enter an https address.",
-      "expired": "The QR code expired. Make a new one."
+      "expired": "The QR code expired. Make a new one.",
+      "localOnly": "Local session mode is on, which blocks phone connections. Turn off Local session mode in Settings › Privacy to show the QR code."
     }
   },
   "phoneApp": {
@@ -732,13 +794,16 @@
     "replaceBody": "The existing connection is kept. Cancel unless you scanned this QR yourself.",
     "replaceOk": "Connect",
     "installApp": "The Android app is handier. Once installed it opens with this connection.",
-    "installAction": "Install app (APK)"
+    "installAction": "Install app (APK)",
+    "notShared": "This session is not shared with this phone. On the computer, type /phone in it to share it.",
+    "localOnly": "Local session mode: only sessions shared with /phone appear here."
   },
   "approvals": {
     "title": "Permission requests",
     "wants": "Permission requested to run {tool}",
     "allow": "Allow",
     "allowAlways": "Always allow in this session",
+    "openSession": "Open session",
     "deny": "Deny",
     "failed": "Could not send the answer. Check the connection and try again.",
     "asks": "An agent is asking you",
@@ -1179,7 +1244,7 @@
     "more": "{n} more files",
     "busy": "Wait until the session is idle.",
     "confirm": "Select an action",
-    "completed": "Restored {written}, removed {removed}. To undo, choose #{n} in “Undo file restore”.",
+    "completed": "Restored {written}, removed {removed}. To undo, choose #{n} in ⋯ menu › “Undo file restore”.",
     "failed": "Rewind failed or incomplete",
     "openBranch": "Open new conversation",
     "noUndo": "There’s no file restore to undo in this session.",

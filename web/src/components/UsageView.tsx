@@ -146,7 +146,10 @@ function UsageStatistics() {
   const { data, error, refresh } = usePoll(signal => api.getUsage(days, signal), 30_000, {
     key: JSON.stringify([days, pricesApplied]), pauseWhenHidden: true, share: shareSnapshot,
   });
-  const rows = data ?? null;
+  const rows = data?.rows ?? null;
+  const skipped = data?.skipped;
+  const count = skipped ? skipped.oversized + skipped.unparsable + skipped.unreadable_files : 0;
+  const notice = count > 0 ? t('usage.partial', { n: count }) : '';
   const money = useMemo(() => new Intl.NumberFormat(lang, { style: 'currency', currency: 'USD', maximumFractionDigits: 2 }), [lang]);
   const byDay = useMemo(() => dailyTokens(rows, days), [rows, days]);
 
@@ -170,7 +173,7 @@ function UsageStatistics() {
     const body = rows.map((r) =>
       [csvText(r.day), csvText(r.provider), csvText(r.model), csvText(r.project), r.input, r.output, r.cache_write, r.cache_read, r.cost?.toFixed(4) ?? '', r.price_source ?? ''].join(','),
     );
-    const blob = new Blob([[head, ...body].join('\n')], { type: 'text/csv' });
+    const blob = new Blob([notice ? `# ${notice}\n` : '', [head, ...body].join('\n')], { type: 'text/csv' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = `seeagents-usage-${days}d.csv`;
@@ -192,6 +195,7 @@ function UsageStatistics() {
         </div>
       </header>
       {error && <InlineError>{t('common.failed', { msg: error.message })} <button type="button" className="link-btn" onClick={refresh}>{t('common.retry')}</button></InlineError>}
+      {notice && <p role="status" className="small">{notice}</p>}
       {!rows && !error && <SlowSkeleton lines={6} />}
       {rows && (!rows.length ? <StateCard title={t('usage.empty')} body={t('usage.emptyBody')} /> : <>
         <div className="usage-tiles">

@@ -23,7 +23,7 @@
 use super::registry::{self, CODEX_SERVER, Record, Role};
 use super::{clear_error, key, live, set_busy, set_error, terminate};
 use crate::models::ProviderKind;
-use crate::sessions::{enriched_path, run_tracker};
+use crate::sessions::{StartFailed, enriched_path, run_tracker};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -119,6 +119,20 @@ enum CallError {
     /// The server released the thread while this turn request was pending.
     ThreadClosed,
     Congested,
+}
+
+/// Only a request Codex answered (or never received) certainly did not start a turn.
+impl From<CallError> for StartFailed {
+    fn from(e: CallError) -> StartFailed {
+        let uncertain = matches!(
+            e,
+            CallError::Timeout(_) | CallError::Gone(_) | CallError::ThreadClosed
+        );
+        StartFailed {
+            message: e.into(),
+            uncertain,
+        }
+    }
 }
 
 impl From<CallError> for String {
@@ -2021,6 +2035,11 @@ fn plan(t: &Thread, choice: &Choice) -> Plan {
 /// Start a turn, join the running one with `turn/steer`, or queue the message
 /// behind it.
 async fn turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), String> {
+    try_turn(thread, prompt, choice).await.map_err(String::from)
+}
+
+/// `turn`, telling a refused message from one Codex may still have taken.
+async fn try_turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), StartFailed> {
     clear_error(CODEX, thread);
     let plan = {
         let mut st = state();
@@ -2080,7 +2099,7 @@ async fn start_turn(
     choice: &Choice,
     show: bool,
     reserved: bool,
-) -> Result<(), String> {
+) -> Result<(), StartFailed> {
     if show {
         live::sent(CODEX, thread, prompt);
     }
@@ -2145,7 +2164,10 @@ async fn start_turn(
             }
             set_error(CODEX, thread, &e);
             start_queued(thread, next);
-            Err(e)
+            Err(StartFailed {
+                message: e,
+                uncertain: !refused,
+            })
         }
     }
 }
@@ -2230,7 +2252,9 @@ pub async fn start(
     choice: &Choice,
     picks: &crate::sessions::perm::Picks,
 ) -> Result<String, String> {
-    start_bound(bin, cwd, prompt, choice, picks, |_| Ok(())).await
+    start_bound(bin, cwd, prompt, choice, picks, |_| Ok(()))
+        .await
+        .map_err(String::from)
 }
 
 /// Link a provider-issued id to its chat before the first instruction can be delivered.
@@ -2241,7 +2265,7 @@ pub(crate) async fn start_bound(
     choice: &Choice,
     picks: &crate::sessions::perm::Picks,
     bind: impl FnOnce(&str) -> Result<(), String> + Send,
-) -> Result<String, String> {
+) -> Result<String, StartFailed> {
     let _ops = OPS.read().await;
     ensure(bin).await?;
     let mut params = open_params(None, Some(cwd), choice);
@@ -2258,7 +2282,7 @@ pub(crate) async fn start_bound(
     if let Some(command) = crate::sessions::GoalCommand::for_new_session(prompt)? {
         request_goal(&id, &command).await?;
     } else {
-        turn(&id, prompt, choice).await?;
+        try_turn(&id, prompt, choice).await?;
     }
     Ok(id)
 }

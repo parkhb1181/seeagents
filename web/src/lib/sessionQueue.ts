@@ -144,3 +144,36 @@ export function sendQueuedNow(key: string, id: string, ready: () => boolean, run
   return dispatchQueued(key, id, ready, entries => entries.find((entry): entry is QueuedMessage =>
     entry.id === id && entry.kind === 'message'), run, true);
 }
+
+/**
+ * A queued item rewritten for the session a conversation was handed to: messages go
+ * to the new session in the same folder, without the old agent's model, effort, speed
+ * or route (they meant nothing to the new agent).
+ */
+export function handedOff(work: QueuedWork, to: { provider: QueuedMessage['payload']['provider']; id: string }, cwd?: string | null): QueuedWork {
+  if (work.kind !== 'message') return work;
+  return { ...work, payload: { provider: to.provider, session_id: to.id, cwd: cwd ?? work.payload.cwd, prompt: work.payload.prompt } };
+}
+
+/**
+ * After a handoff: move the items still waiting in one session's queue to another's,
+ * in order, behind anything already waiting there. An item being sent (or claimed and
+ * not yet confirmed) stays where it is, so nothing is sent twice.
+ */
+export async function moveQueued(from: string, to: string, change: (work: QueuedWork) => QueuedWork) {
+  if (demo.has(from) && !demo.has(to)) demo.set(to, new Map());
+  let moved = 0;
+  for (const entry of queueEntries(from)) {
+    if (entry.phase !== 'waiting' || active.has(entry.id)) continue;
+    await exclusive(from, entry.id, async () => {
+      const current = queueEntries(from).find(row => row.id === entry.id);
+      if (current?.phase !== 'waiting' || active.has(current.id)) return;
+      const { id, at: _at, phase: _phase, ...work } = current;
+      if (enqueue(to, change(work as QueuedWork), demo.has(to))) {
+        store(from, id);
+        moved++;
+      }
+    });
+  }
+  return moved;
+}

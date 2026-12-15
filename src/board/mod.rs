@@ -1458,16 +1458,18 @@ fn build_board_recording(
         let root_status = if let Some(session) = owned {
             if session.state != crate::sessions::owned::registry::State::Idle {
                 Status::Running
-            } else if session.last_error.is_some() {
-                Status::Failed
             } else {
-                match crate::sessions::owned::live::end_reason(provider_kind, &parsed.id) {
-                    Some("interrupted") => Status::Stopped,
-                    Some("completed") => Status::Done,
-                    _ if parsed.tail.ended_with_error => Status::Failed,
-                    _ if parsed.tail.final_response => Status::Done,
-                    _ => Status::Stopped,
-                }
+                status::managed_end(
+                    session.last_error.is_some(),
+                    crate::sessions::owned::live::end_reason(provider_kind, &parsed.id),
+                )
+                .unwrap_or(if parsed.tail.ended_with_error {
+                    Status::Failed
+                } else if parsed.tail.final_response {
+                    Status::Done
+                } else {
+                    Status::Stopped
+                })
             }
         } else {
             classify(&probe)

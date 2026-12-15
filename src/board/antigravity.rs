@@ -761,6 +761,17 @@ fn classify(conversation: &Conversation, scan: &Scan, busy: bool) -> Status {
     }
 }
 
+/// An idle conversation SeeAgents holds: how its last turn ended, the same way as a
+/// managed Claude or Codex session, with the transcript's own failure (`logged`: an
+/// ERROR_MESSAGE record, a killed run) over a turn the runtime saw complete.
+fn owned_end(turn_failed: bool, end_reason: Option<&str>, logged: bool) -> Status {
+    match super::status::managed_end(turn_failed, end_reason) {
+        Some(Status::Done) | None if logged => Status::Failed,
+        Some(status) => status,
+        None => Status::Done,
+    }
+}
+
 /// Only explicit Antigravity quota notices; capacity failures and ordinary
 /// token/turn limits are not subscription quotas. Prefer a recorded reset time
 /// over guessing a window from a model name.
@@ -891,12 +902,16 @@ pub(super) fn board_sessions(
             // Actual owned pending questions are overlaid by apply_owned_asks.
             if owned_turn {
                 Status::Running
-            } else if conversation.summary.as_ref().is_some_and(|s| s.killed)
-                || scan.last_kind == "ERROR_MESSAGE"
-            {
-                Status::Failed
             } else {
-                Status::Done
+                owned_end(
+                    crate::sessions::owned::acp::turn_failed(&conversation.id),
+                    crate::sessions::owned::live::end_reason(
+                        crate::models::ProviderKind::Antigravity,
+                        &conversation.id,
+                    ),
+                    conversation.summary.as_ref().is_some_and(|s| s.killed)
+                        || scan.last_kind == "ERROR_MESSAGE",
+                )
             }
         } else {
             classify(&conversation, &scan, own_busy)
@@ -1250,6 +1265,22 @@ pub(super) fn subagent_detail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_idle_held_conversation_ends_like_a_managed_claude_or_codex_one() {
+        // A stop, or a refusal / max_tokens with no ERROR_MESSAGE record, is not done.
+        assert_eq!(
+            owned_end(false, Some("interrupted"), false),
+            Status::Stopped
+        );
+        assert_eq!(owned_end(true, Some("interrupted"), false), Status::Failed);
+        assert_eq!(owned_end(false, Some("completed"), false), Status::Done);
+        assert_eq!(owned_end(false, None, false), Status::Done);
+        // The transcript's own failure still shows.
+        assert_eq!(owned_end(false, Some("completed"), true), Status::Failed);
+        assert_eq!(owned_end(false, None, true), Status::Failed);
+        assert_eq!(owned_end(false, Some("interrupted"), true), Status::Stopped);
+    }
 
     #[test]
     fn agy_quota_notices_use_the_recorded_reset_time() {

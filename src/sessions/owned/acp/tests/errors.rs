@@ -52,6 +52,38 @@ result(prompt["id"], {"stopReason": "end_turn"})
 }
 
 #[tokio::test]
+async fn a_refused_turn_is_failed_and_the_next_message_clears_it() {
+    let fake = FakeAgy::new(
+        r#"
+prompt = recv()
+result(prompt["id"], {"stopReason": "refusal"})
+next_prompt = recv()
+record("next", next_prompt)
+wait_signal("finish")
+result(next_prompt["id"], {"stopReason": "end_turn"})
+"#,
+    );
+    let live = live::subscribe(AGY, &fake.id);
+    let id = fake.start("hello").await.unwrap();
+    wait_until(|| live.borrow().done).await;
+    // No ERROR_MESSAGE record: what the runtime saw has to make it failed.
+    assert!(turn_failed(&id));
+    assert_eq!(live::end_reason(AGY, &id), Some("interrupted"));
+    assert_eq!(
+        crate::board::status::managed_end(turn_failed(&id), live::end_reason(AGY, &id)),
+        Some(crate::board::status::Status::Failed)
+    );
+
+    fake.send("again").await.unwrap();
+    fake.record("next").await;
+    assert!(!turn_failed(&id));
+    fake.signal("finish");
+    wait_until(|| live.borrow().done && live::end_reason(AGY, &id) == Some("completed")).await;
+    assert!(!turn_failed(&id));
+    fake.close().await;
+}
+
+#[tokio::test]
 async fn process_exit_during_a_prompt_releases_its_session_and_approval() {
     let fake = FakeAgy::new(
         r#"

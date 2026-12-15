@@ -62,6 +62,28 @@ function writerLabelKey(app: string | null | undefined): TKey | null {
   return null;
 }
 
+/**
+ * What `/phone` says it did. With local session mode off the phone sees every session,
+ * so leaving the share list does not hide this one.
+ */
+export function phoneNotice(wasShared: boolean, localSessionsOnly: boolean): TKey {
+  if (wasShared) return localSessionsOnly ? 'composer.phoneUnshared' : 'composer.phoneUnsharedOpen';
+  return localSessionsOnly ? 'composer.phoneShared' : 'composer.phoneSharedOpen';
+}
+
+/** `/phone`: saves the new share list; says what it did only once the desktop has it, and a failed save puts the old list back. */
+export function sharePhone({ list, key, shared, localSessionsOnly, save, patch, done, failed }: {
+  list: string[]; key: string; shared: boolean; localSessionsOnly: boolean;
+  save: (partial: { phoneSessions: string[] }) => Promise<void>;
+  patch: (partial: { phoneSessions: string[] }) => void;
+  done: (text: TKey) => void; failed: (e: unknown) => void;
+}) {
+  return save({ phoneSessions: shared ? list.filter(k => k !== key) : [...list, key] }).then(
+    () => done(phoneNotice(shared, localSessionsOnly)),
+    (e: unknown) => { patch({ phoneSessions: list }); failed(e); },
+  );
+}
+
 /** One `!command` run, kept above the composer and sent along with the next message. */
 interface ShellRun {
   id: number;
@@ -130,7 +152,8 @@ export const SessionComposer = memo(function SessionComposer({
   fileDrop?: Ref<{ enabled: boolean; add: (files: File[], directory: boolean) => void }>;
   activeRun: boolean;
   events?: ChatEvent[];
-  handoff?: (provider: BoardProvider) => Promise<void>;
+  /** Hands the conversation to another agent; resolves to the session it continues in. */
+  handoff?: (provider: BoardProvider) => Promise<PaneRef | void>;
   handoffBlocked?: string;
   onPanel?: (panel: 'review' | 'terminal') => void;
   onNative?: (command: string, queued: boolean) => void | Promise<void>;
@@ -275,7 +298,7 @@ export const SessionComposer = memo(function SessionComposer({
   }, [text]);
 
   // Refresh when opening the picker: an ACP session may advertise commands later.
-  const { settings: appSettings, patch: patchSettings } = useSettings();
+  const { settings: appSettings, patch: patchSettings, save: saveSettings } = useSettings();
   const localSessionsOnly = appSettings.privacy.localSessionsOnly;
   const phoneKey = `${session.provider}:${session.id}`;
   const phoneShared = (appSettings.phoneSessions ?? []).includes(phoneKey);
@@ -287,8 +310,9 @@ export const SessionComposer = memo(function SessionComposer({
       setNotice({ tone: 'error', text: t('composer.phoneLimit') });
       return;
     }
-    patchSettings({ phoneSessions: phoneShared ? list.filter(k => k !== phoneKey) : [...list, phoneKey] });
-    setNotice({ tone: 'ok', text: t(phoneShared ? 'composer.phoneUnshared' : localSessionsOnly ? 'composer.phoneShared' : 'composer.phoneSharedOpen') });
+    void sharePhone({ list, key: phoneKey, shared: phoneShared, localSessionsOnly, save: saveSettings, patch: patchSettings,
+      done: (text) => setNotice({ tone: 'ok', text: t(text) }),
+      failed: (e) => setNotice({ tone: 'error', text: t('set.saveError', { msg: errorText(t, e) }) }) });
   };
   const wantCommands = text.startsWith('/');
   useEffect(() => {
@@ -607,7 +631,8 @@ export const SessionComposer = memo(function SessionComposer({
     if (!handoff || sendLock.current) return;
     sendLock.current = true;
     setBusy(true);
-    return handoff(target).finally(() => { sendLock.current = false; setBusy(false); });
+    // `handoff` also moves what was queued behind it to the new session.
+    return handoff(target).then(() => undefined).finally(() => { sendLock.current = false; setBusy(false); });
   };
 
   const pick = (c: SlashCommand, args = '', deferred = false) => {

@@ -1326,6 +1326,18 @@ pub(super) struct Session {
 static OWNED: LazyLock<tokio::sync::Mutex<HashMap<String, Session>>> =
     LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
 
+/// Sessions whose last turn failed (an error, `refusal`, `max_tokens`, ...), not
+/// stopped by the user: the board shows them failed, not done. Cleared when the
+/// next message is queued. `last_error` alone cannot tell, as a model choice agy
+/// did not take is shown there too.
+static FAILED_TURNS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// The last turn of this held conversation failed (see [`FAILED_TURNS`]).
+pub fn turn_failed(id: &str) -> bool {
+    lock(&FAILED_TURNS).contains(&key(AGY, id))
+}
+
 /// Metadata from the held conversation only; no process is started to discover it.
 pub fn context(id: &str) -> Option<crate::board::tokens::ContextUse> {
     let owned = OWNED.try_lock().ok()?;
@@ -1716,6 +1728,7 @@ async fn read(
         return;
     }
     owned.remove(&k);
+    lock(&FAILED_TURNS).remove(&k);
     // Never registered (it lost a concurrent load), or the session went to another
     // process since (the stream-json fallback): its state is not this one's.
     if lock(run_tracker()).pids.get(&k) != Some(&pid) {
@@ -2094,6 +2107,7 @@ fn finish_turn(peer: &Peer, id: &str, turns: &AtomicUsize, failure: Option<Strin
         && !cancelled
     {
         set_error(AGY, id, &msg);
+        lock(&FAILED_TURNS).insert(key(AGY, id));
     }
     if !peer.woke() && !crate::approvals::waiting("antigravity", id) {
         live::apply(
@@ -2149,6 +2163,7 @@ fn queue(
         .try_reserve()
         .map_err(|_| "Antigravity message queue is full or closed")?;
     clear_error(AGY, id);
+    lock(&FAILED_TURNS).remove(&key(AGY, id));
     // A model choice agy did not take stays visible.
     if let Some(n) = run.note.take() {
         set_error(AGY, id, &n);

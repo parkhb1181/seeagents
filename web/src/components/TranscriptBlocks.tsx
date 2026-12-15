@@ -41,10 +41,10 @@ function CommandRow({ item }: { item: CommandItem }) {
   const { t } = useT();
   const target = useContext(RecapTargetContext);
   const [open, setOpen] = useReveal(target?.item === item.key ? target : null);
-  const shape = item.result === null ? '…' : item.failed ? '▲' : '✓';
-  const state = item.result === null ? t('tx.cmdRunning') : item.failed ? t('status.failed') : t('tx.cmdOk');
+  const shape = item.stopped ? '■' : item.result === null ? '…' : item.failed ? '▲' : '✓';
+  const state = item.stopped ? t('tx.cmdStopped') : item.result === null ? t('tx.cmdRunning') : item.failed ? t('status.failed') : t('tx.cmdOk');
   return (
-    <li data-recap-item={item.key} className={item.failed ? 'ev-failed' : undefined}>
+    <li data-recap-item={item.key} className={item.failed ? 'ev-failed' : item.stopped ? 'ev-stopped' : undefined}>
       <div className="tx-cmd-line">
         <button type="button" className="tx-cmd-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
           {open ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
@@ -84,6 +84,7 @@ const CommandGroup = memo(function CommandGroup({ block, expanded = false }: { b
   const target = useContext(RecapTargetContext);
   const [open, setOpen] = useReveal(target?.block === block.key ? target : null);
   const failed = block.items.some((i) => i.failed);
+  const stopped = !failed && block.items.some((i) => i.stopped);
   const style = summaryStyle(useContext(TranscriptProviderContext));
   const counts = commandCounts(block.items);
   const kinds = counts.map(([k]) => t(`tx.cmdKind_${k}`)).join(', ');
@@ -96,7 +97,8 @@ const CommandGroup = memo(function CommandGroup({ block, expanded = false }: { b
     <div className="tx-cmds" data-block-key={block.key}>
       {!expanded && <button type="button" className="tx-cmds-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         {label}
-        {failed && <span className="st-failed"> ▲ {t('status.failed')}</span>} <span aria-hidden="true">{open ? '⌄' : '›'}</span>
+        {failed && <span className="st-failed"> ▲ {t('status.failed')}</span>}
+        {stopped && <span className="st-stopped"> ■ {t('tx.cmdStopped')}</span>} <span aria-hidden="true">{open ? '⌄' : '›'}</span>
       </button>}
       {(expanded || open) && (
         <MaskedContent><ul className="tx-cmd-list">
@@ -185,11 +187,13 @@ export function ActivityGroup({ blocks, active }: { blocks: Block[]; active: boo
   }, [blocks]);
   const failed = blocks.some(b => b.kind === 'commands' && b.items.some(i => i.failed) ||
     b.kind === 'web' && b.items.some(i => i.status === 'failed'));
+  const stopped = !failed && blocks.some(b => b.kind === 'commands' && b.items.some(i => i.stopped));
   return <div className="tx-cmds tx-activity" data-block-key={blocks[0].key}>
     <button type="button" className="tx-cmds-toggle" aria-expanded={open} onClick={() => setOpen(v => !v)}>
       {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
       {t('tx.activityCount', { n: count })}
       {failed && <span className="st-failed"> ▲ {t('status.failed')}</span>}
+      {stopped && <span className="st-stopped"> ■ {t('tx.cmdStopped')}</span>}
     </button>
     {open && <div className="tx-activity-items">{details.map(({ block: b, count }) =>
       b.kind === 'commands' ? <CommandGroup key={b.key} block={b} /> :

@@ -37,6 +37,8 @@ interface SettingsCtx {
   saveError: string | null;
   /** Optimistic deep-merge; network writes are debounced and coalesced. */
   patch: (partial: DeepPartial<Settings>) => void;
+  /** `patch`, saved at once: settles with that save (a failed one is still retried later). */
+  save: (partial: DeepPartial<Settings>) => Promise<void>;
   /**
    * `privacy.redactSecrets` as the server applies it (it redacts what it sends);
    * null without a settings server. Lags `settings` until a change is saved.
@@ -51,6 +53,7 @@ const SettingsContext = createContext<SettingsCtx>({
   loaded: false,
   saveError: null,
   patch: () => {},
+  save: async () => {},
   redactApplied: null,
   pricesApplied: DEFAULT_SETTINGS.prices,
 });
@@ -125,6 +128,8 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const confirmed = useRef(settings);
   const saving = useRef<DeepPartial<Settings> | null>(null);
+  /** Callers of `save` waiting for the pending patch to be saved. */
+  const waiters = useRef<{ resolve: () => void; reject: (e: unknown) => void }[]>([]);
   /** Saves that failed in a row (network or server down): spaces out the retries. */
   const failures = useRef(0);
   const journal = useRef<string | null>(null);
@@ -268,6 +273,8 @@ export function AppProviders({ children }: { children: ReactNode }) {
     }
     if (!body || saving.current) return;
     if (store.current === 'local' || store.current === 'phone') {
+      const settle = waiters.current;
+      waiters.current = [];
       const phone = store.current === 'phone';
       const next = deepMerge(phone ? phoneOverrides.current : confirmed.current, body);
       try {
@@ -276,8 +283,10 @@ export function AppProviders({ children }: { children: ReactNode }) {
         confirmed.current = deepMerge(confirmed.current, body);
         pending.current = null;
         setSaveError(null);
+        for (const w of settle) w.resolve();
       } catch (e) {
         setSaveError(e instanceof Error ? e.message : String(e));
+        for (const w of settle) w.reject(e);
       }
       return;
     }
@@ -287,6 +296,8 @@ export function AppProviders({ children }: { children: ReactNode }) {
     }
     pending.current = null;
     saving.current = body;
+    const settle = waiters.current;
+    waiters.current = [];
     let flushRemaining = true;
     let retryIn = 0;
     // The backend merges session metadata by key. Send only this window's patch,
@@ -309,6 +320,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
         setRedactApplied(confirmed.current.privacy.redactSecrets);
         setPricesApplied(p => structuralShare(p, confirmed.current.prices));
         setSaveError(null);
+        for (const w of settle) w.resolve();
       },
       (e: unknown) => {
         if (e instanceof ApiError && e.status === 400) {
@@ -322,6 +334,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
           retryIn = Math.min(60_000, 2000 * 2 ** failures.current++);
         }
         setSaveError(e instanceof Error ? e.message : String(e));
+        for (const w of settle) w.reject(e);
       },
     ).finally(() => {
       saving.current = null;
@@ -343,6 +356,11 @@ export function AppProviders({ children }: { children: ReactNode }) {
     },
     [flush],
   );
+  const save = useCallback((partial: DeepPartial<Settings>) => new Promise<void>((resolve, reject) => {
+    waiters.current.push({ resolve, reject });
+    patch(partial);
+    if (store.current === 'remote') flush();
+  }), [patch, flush]);
 
   useEffect(() => {
     const onHide = () => flush(true);
@@ -421,8 +439,8 @@ export function AppProviders({ children }: { children: ReactNode }) {
 
   const phoneState = useMemo(() => ({ approvals: phoneApprovals, verified: phoneBoardVerified }), [phoneApprovals, phoneBoardVerified]);
   const settingsValue = useMemo(
-    () => ({ settings, meta, loaded, saveError, patch, redactApplied, pricesApplied }),
-    [settings, meta, loaded, saveError, patch, redactApplied, pricesApplied],
+    () => ({ settings, meta, loaded, saveError, patch, save, redactApplied, pricesApplied }),
+    [settings, meta, loaded, saveError, patch, save, redactApplied, pricesApplied],
   );
 
   return (

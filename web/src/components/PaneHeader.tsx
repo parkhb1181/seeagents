@@ -99,7 +99,7 @@ interface PaneHeaderProps {
   paneRef: PaneRef;
   session: BoardSession | undefined;
   getSessions: () => BoardSession[];
-  handoff?: (target: PaneRef['provider']) => Promise<void>;
+  handoff?: (target: PaneRef['provider']) => Promise<unknown>;
   handoffBlocked?: string;
   onSwitch: (ref: PaneRef) => void;
   onRename: (name: string) => void;

@@ -241,6 +241,7 @@
     "quietActive": "代理运行中 · 最后活动 {time}",
     "quietUnverified": "进度待确认 · 最后活动 {time}",
     "replying": "正在回复",
+    "cmdStopped": "已中断",
     "cmdRunning": "运行中",
     "cmdOk": "完成",
     "newCount": "{n} 条新内容",
@@ -439,6 +440,7 @@
     "phoneShared": "已将此会话共享到手机。即使在本地会话模式下，已连接的手机也能看到它。",
     "phoneSharedOpen": "已将此会话加入手机共享列表。本地会话模式当前关闭，手机现在可以看到所有会话。",
     "phoneUnshared": "已停止向手机共享此会话。",
+    "phoneUnsharedOpen": "已将此会话移出手机共享列表。但本地会话模式当前关闭，手机仍能看到所有会话。",
     "phoneShare": "将此会话共享到手机",
     "phoneUnshare": "停止共享到手机",
     "phoneLimit": "无法将此会话共享到手机。最多可共享 50 个会话，请先停止共享其他会话后再试。"

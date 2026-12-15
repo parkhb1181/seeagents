@@ -673,6 +673,70 @@ fn clean_snippet(raw: &str, max_chars: usize) -> String {
     }
 }
 
+/// A `!` shell command attached to a message (Claude Code's own format, also used by
+/// the composer): the command, its output and whether it exited non-zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShellRun {
+    pub command: String,
+    pub output: String,
+    pub failed: bool,
+}
+
+/// Split the `<bash-input>` / `<bash-stdout>` / `<bash-stderr>` / `(exit code N)` blocks
+/// out of a user text: the shell runs in order, and the person's own words around them.
+pub(crate) fn split_shell_runs(text: &str) -> (Vec<ShellRun>, String) {
+    fn take<'a>(s: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
+        let open = format!("<{name}>");
+        let close = format!("</{name}>");
+        let body = s.trim_start().strip_prefix(open.as_str())?;
+        let end = body.find(close.as_str())?;
+        Some((&body[..end], &body[end + close.len()..]))
+    }
+    let unescape = |s: &str| {
+        s.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&amp;", "&")
+    };
+    let mut runs = Vec::new();
+    let mut words = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<bash-input>") {
+        words.push_str(&rest[..start]);
+        let Some((command, mut after)) = take(&rest[start..], "bash-input") else {
+            words.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let mut output = Vec::new();
+        for name in ["bash-stdout", "bash-stderr"] {
+            if let Some((body, next)) = take(after, name) {
+                if !body.trim().is_empty() {
+                    output.push(unescape(body.trim()));
+                }
+                after = next;
+            }
+        }
+        let mut failed = false;
+        let trimmed = after.trim_start();
+        if let Some(code) = trimmed.strip_prefix("(exit code ")
+            && let Some(end) = code.find(')')
+        {
+            failed = code[..end].trim() != "0";
+            after = &code[end + 1..];
+        }
+        runs.push(ShellRun {
+            command: unescape(command.trim()),
+            output: output.join("\n"),
+            failed,
+        });
+        rest = after;
+    }
+    words.push_str(rest);
+    (runs, words.trim().to_owned())
+}
+
 /// Claude Code records a stop as user text ("[Request interrupted by user for tool
 /// use]"), sometimes followed by the person's next message in the same record. Returns
 /// the person's own words after the marker (empty for a bare stop), or `None` when the
@@ -713,7 +777,6 @@ fn is_boilerplate_user_text(s: &str) -> bool {
         || t.starts_with("<command-message>")
         || t.starts_with("<system-reminder>")
         || t.starts_with("<artifact-content-authored-by-others")
-        || t.starts_with("<bash-input>")
         || t.starts_with("This session is being continued from a previous conversation")
         || t.starts_with("<task-notification>")
         || t.starts_with("<send_user_message_question_reply>")
@@ -739,7 +802,12 @@ fn strip_tag_block(input: &str, open_prefix: &str, close_tag: &str) -> String {
 }
 
 fn strip_user_request_tags(raw: &str) -> String {
-    let mut s = raw.trim().to_owned();
+    // `!` shell runs attached to a message are not the person's words.
+    let mut s = if raw.contains("<bash-input>") {
+        split_shell_runs(raw).1
+    } else {
+        raw.trim().to_owned()
+    };
     if let Some(start) = s.find("<USER_REQUEST>") {
         let after = &s[start + "<USER_REQUEST>".len()..];
         if let Some(end) = after.find("</USER_REQUEST>") {
@@ -3234,6 +3302,35 @@ fn handoff_target_enabled(
     }
 }
 
+/// A start that failed. `uncertain`: no answer said whether the provider took the
+/// first prompt (it may still run); otherwise the prompt was certainly not taken.
+#[derive(Debug)]
+pub(crate) struct StartFailed {
+    pub message: String,
+    pub uncertain: bool,
+}
+
+impl From<String> for StartFailed {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            uncertain: false,
+        }
+    }
+}
+
+impl From<&str> for StartFailed {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl From<StartFailed> for String {
+    fn from(e: StartFailed) -> String {
+        e.message
+    }
+}
+
 /// Handoffs require a named, managed destination before its first turn. The
 /// legacy CLI fallbacks can start work without returning any usable session id.
 pub(crate) async fn start_handoff(
@@ -3241,7 +3338,7 @@ pub(crate) async fn start_handoff(
     cwd: &Path,
     prompt: &str,
     bind: impl FnOnce(&str) -> Result<(), String> + Send,
-) -> Result<String, String> {
+) -> Result<String, StartFailed> {
     handoff_target_enabled(&crate::settings::current(), provider)?;
     let _login = crate::provider_login::reading(provider).await;
     let cli = cli_name(provider);

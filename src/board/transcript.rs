@@ -821,10 +821,45 @@ fn claude_result_text(text: &str) -> String {
     s.trim().to_owned()
 }
 
+/// Question tools whose result is the person's answer.
+const QUESTION_TOOLS: [&str; 2] = ["AskUserQuestion", "request_user_input"];
+
+/// The person's answer in a question tool's result, as they would have typed it:
+/// Claude's `"question"="answer"` list or Codex's `{"answers":{id:{"answers":[..]}}}`.
+fn question_answer(text: &str) -> Option<String> {
+    let mut picked: Vec<String> = Vec::new();
+    if let Ok(value) = serde_json::from_str::<Value>(text.trim()) {
+        if let Some(map) = value.get("answers").and_then(Value::as_object) {
+            for entry in map.values() {
+                let list = entry.get("answers").unwrap_or(entry);
+                match list {
+                    Value::Array(items) => {
+                        picked.extend(items.iter().filter_map(Value::as_str).map(str::to_owned))
+                    }
+                    Value::String(one) => picked.push(one.clone()),
+                    _ => {}
+                }
+            }
+        }
+    } else if let Some(rest) = text.split_once("answered your question").map(|(_, r)| r) {
+        static PAIR: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r#""((?:[^"\\]|\\.)*)"="((?:[^"\\]|\\.)*)""#).unwrap());
+        picked.extend(PAIR.captures_iter(rest).map(|c| c[2].to_owned()));
+    }
+    let picked: Vec<_> = picked
+        .into_iter()
+        .map(|a| a.trim().to_owned())
+        .filter(|a| !a.is_empty())
+        .collect();
+    (!picked.is_empty()).then(|| picked.join("\n"))
+}
+
 fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> {
     let mut events: Vec<ChatEvent> = Vec::new();
     let mut turn_id = None;
     let mut previous_mirror: Option<(&str, String)> = None;
+    // Calls of a question tool: their result is shown as the person's answer.
+    let mut questions: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (offset, record) in items {
         let mut emit = Emitter {
             full_assistant,
@@ -881,6 +916,9 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
                             .get("arguments")
                             .or_else(|| payload.get("input"))
                             .unwrap_or(&empty);
+                        if QUESTION_TOOLS.contains(&name) && !emit.tool_use_id.is_empty() {
+                            questions.insert(emit.tool_use_id.clone());
+                        }
                         emit.tool(name, args);
                     }
                     "function_call_output" | "custom_tool_call_output" => {
@@ -893,12 +931,19 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
                             other => (other.to_string(), result_text_value(other)),
                         };
                         let (text, refused) = codex_result_text(&text);
-                        emit.add(
-                            "result",
-                            &text,
-                            "",
-                            refused || codex_failed(&raw, 0) || CODEX_FAILED.is_match(&output),
-                        );
+                        if questions.remove(&emit.tool_use_id)
+                            && let Some(answer) = question_answer(&output)
+                        {
+                            emit.add("result", "", "", false);
+                            emit.add("user", &answer, "", false);
+                        } else {
+                            emit.add(
+                                "result",
+                                &text,
+                                "",
+                                refused || codex_failed(&raw, 0) || CODEX_FAILED.is_match(&output),
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -1001,6 +1046,11 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
                                         .to_owned();
                                     let name =
                                         block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                    if QUESTION_TOOLS.contains(&name)
+                                        && !emit.tool_use_id.is_empty()
+                                    {
+                                        questions.insert(emit.tool_use_id.clone());
+                                    }
                                     let empty = Value::Object(Default::default());
                                     emit.tool(name, block.get("input").unwrap_or(&empty));
                                 }
@@ -1025,7 +1075,19 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
                                                     | "web_fetch_tool_result_error"
                                             )
                                         );
-                                    emit.add("result", &text, "", failed);
+                                    match questions
+                                        .remove(&emit.tool_use_id)
+                                        .then(|| question_answer(&text))
+                                        .flatten()
+                                        .filter(|_| !failed)
+                                    {
+                                        // The person's answer to the agent's question.
+                                        Some(answer) => {
+                                            emit.add("result", "", "", false);
+                                            emit.add("user", &answer, "", false);
+                                        }
+                                        None => emit.add("result", &text, "", failed),
+                                    }
                                 }
                                 _ => {}
                             }
@@ -2267,6 +2329,26 @@ pub(crate) mod tests {
             ),
             ("Open the site\nscript timed out".to_owned(), true)
         );
+    }
+
+    #[test]
+    fn answers_to_agent_questions_are_the_persons_messages() {
+        let rows = vec![
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"q","name":"AskUserQuestion","input":{"questions":[{"question":"Color?","options":[{"label":"Blue"}]}]}}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"q","content":"User has answered your questions: \"Color?\"=\"Blue\", \"Size?\"=\"Large\". You can now continue with the user's answers in mind."}]}}),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input","call_id":"c","arguments":"{}"}}),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":"{\"answers\":{\"q1\":{\"answers\":[\"Teal\"]}}}"}}),
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"d","name":"AskUserQuestion","input":{}}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"d","is_error":true,"content":"The user doesn't want to proceed with this tool use."}]}}),
+        ];
+        let events = json_events(&records(&jsonl(&rows), 0));
+        let users: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "user")
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(users, ["Blue\nLarge", "Teal"]);
+        assert_eq!(question_answer("plain output"), None);
     }
 
     #[test]

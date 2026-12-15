@@ -1338,6 +1338,9 @@
     "newSessionHint": "To use another account, open a Claude account’s details in Accounts · limits and set up its CLI profile."
   },
   "agents": {
+    "running": "Running",
+    "defaults": "Default models",
+    "sessionEmpty": "No agents running in this session",
     "waiting": "Needs your response · {n}",
     "next": "Next request",
     "returnTitle": "Since your last visit",

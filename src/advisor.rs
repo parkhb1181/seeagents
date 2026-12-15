@@ -71,7 +71,10 @@ pub(crate) fn usable_pool(windows: &[QuotaWindow]) -> Vec<&QuotaWindow> {
         let rest = w.id.strip_prefix("agy-")?;
         let (group, rest) = rest.split_once('-')?;
         (group.bytes().all(|b| b.is_ascii_digit())
-            && rest.split('-').next().is_some_and(|b| b.bytes().all(|c| c.is_ascii_digit())))
+            && rest
+                .split('-')
+                .next()
+                .is_some_and(|b| b.bytes().all(|c| c.is_ascii_digit())))
         .then_some(group)
     }
     let mut groups: Vec<&str> = windows.iter().filter_map(pool).collect();
@@ -101,20 +104,28 @@ pub(crate) fn usable_pool(windows: &[QuotaWindow]) -> Vec<&QuotaWindow> {
 
 fn find_primary_windows(windows: &[QuotaWindow]) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
     let windows = usable_pool(windows);
-    let session = windows.iter().copied().filter(|w| primary_window(w)).find(|w| {
-        let l = w.label.to_lowercase();
-        l == "session"
-            || l.contains("5h")
-            || l.contains("session")
-            || w.window_seconds == Some(18000)
-    });
-    let weekly = windows.iter().copied().filter(|w| primary_window(w)).find(|w| {
-        let l = w.label.to_lowercase();
-        l == "weekly"
-            || l.contains("weekly")
-            || l.contains("7d")
-            || w.window_seconds == Some(604800)
-    });
+    let session = windows
+        .iter()
+        .copied()
+        .filter(|w| primary_window(w))
+        .find(|w| {
+            let l = w.label.to_lowercase();
+            l == "session"
+                || l.contains("5h")
+                || l.contains("session")
+                || w.window_seconds == Some(18000)
+        });
+    let weekly = windows
+        .iter()
+        .copied()
+        .filter(|w| primary_window(w))
+        .find(|w| {
+            let l = w.label.to_lowercase();
+            l == "weekly"
+                || l.contains("weekly")
+                || l.contains("7d")
+                || w.window_seconds == Some(604800)
+        });
     (session, weekly)
 }
 

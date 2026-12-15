@@ -673,11 +673,23 @@ fn clean_snippet(raw: &str, max_chars: usize) -> String {
     }
 }
 
+/// Claude Code records a stop as user text ("[Request interrupted by user for tool
+/// use]"), sometimes followed by the person's next message in the same record. Returns
+/// the person's own words after the marker (empty for a bare stop), or `None` when the
+/// text is not a stop.
+pub(crate) fn after_interruption(text: &str) -> Option<&str> {
+    let rest = text
+        .trim_start()
+        .strip_prefix("[Request interrupted by user")?;
+    let end = rest.find(']')?;
+    Some(rest[end + 1..].trim())
+}
+
 /// What a "user" turn should show in a transcript: the person's own words with injected
 /// blocks (system reminders, command wrappers, pasted-content tags) removed, or `None` when
 /// the whole turn is machine text the agent injected (task notifications, AGENTS.md, …).
 pub(crate) fn visible_user_text(raw: &str) -> Option<String> {
-    let cleaned = strip_user_request_tags(raw);
+    let cleaned = strip_user_request_tags(after_interruption(raw).unwrap_or(raw));
     if is_boilerplate_user_text(&cleaned) {
         None
     } else {
@@ -700,6 +712,9 @@ fn is_boilerplate_user_text(s: &str) -> bool {
         || t.starts_with("<command-name>")
         || t.starts_with("<command-message>")
         || t.starts_with("<system-reminder>")
+        || t.starts_with("<artifact-content-authored-by-others")
+        || t.starts_with("<bash-input>")
+        || t.starts_with("This session is being continued from a previous conversation")
         || t.starts_with("<task-notification>")
         || t.starts_with("<send_user_message_question_reply>")
         || t.starts_with("<codex_internal_context")
@@ -1542,7 +1557,9 @@ fn antigravity_brains() -> Vec<PathBuf> {
 }
 
 fn antigravity_transcript(brain: &Path, id: &str) -> PathBuf {
-    brain.join(id).join(".system_generated/logs/transcript.jsonl")
+    brain
+        .join(id)
+        .join(".system_generated/logs/transcript.jsonl")
 }
 
 fn collect_antigravity_files() -> Vec<(String, PathBuf, SystemTime)> {

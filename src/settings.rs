@@ -1611,10 +1611,17 @@ mod tests {
     #[test]
     fn phone_sessions_take_only_session_keys() {
         let s = Settings::default();
-        let ok = apply_patch(&s, &json!({ "phoneSessions": ["claude:abc-1", "codex:x_2"] })).unwrap();
+        let ok = apply_patch(
+            &s,
+            &json!({ "phoneSessions": ["claude:abc-1", "codex:x_2"] }),
+        )
+        .unwrap();
         assert_eq!(ok.phone_sessions, ["claude:abc-1", "codex:x_2"]);
         for bad in ["abc", "terminal:abc", "claude:", "claude:a/b", "claude:a b"] {
-            assert!(apply_patch(&s, &json!({ "phoneSessions": [bad] })).is_err(), "{bad}");
+            assert!(
+                apply_patch(&s, &json!({ "phoneSessions": [bad] })).is_err(),
+                "{bad}"
+            );
         }
         let many: Vec<String> = (0..51).map(|i| format!("claude:s{i}")).collect();
         assert!(apply_patch(&s, &json!({ "phoneSessions": many })).is_err());

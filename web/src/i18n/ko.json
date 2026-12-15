@@ -1338,6 +1338,9 @@
     "newSessionHint": "다른 계정으로 시작하려면 ‘계정 · 한도’에서 Claude 계정의 상세를 열고 CLI 계정 프로필을 설정하세요."
   },
   "agents": {
+    "running": "실행 중",
+    "defaults": "기본 모델 설정",
+    "sessionEmpty": "이 세션에서 실행 중인 에이전트가 없습니다",
     "waiting": "내 응답 필요 {n}개",
     "next": "다음 요청",
     "returnTitle": "지난 방문 이후",

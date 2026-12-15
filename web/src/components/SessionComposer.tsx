@@ -105,6 +105,9 @@ export const selRunning = (s: LiveSnapshot | null) => Boolean(s?.running);
 
 /** Whether the browser sizes text areas to their content itself (no measuring per keystroke). */
 const FIELD_SIZING = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
+/** How long a queued item waits before the queue list shows it (ms). */
+const QUEUE_SHOW_AFTER = 700;
+
 /** Tallest the message box grows before it scrolls. */
 const COMPOSER_MAX = 132;
 
@@ -444,7 +447,12 @@ export const SessionComposer = memo(function SessionComposer({
       ...choice,
       ...((override === undefined && forkNext) || takeOver ? { fork: true } : live ? { route: 'live' as const } : {}),
     };
-    if (!immediate && !queued && shouldQueue()) {
+    // A follow-up to a running Codex / Claude turn the queue would only join at once:
+    // send it straight away instead of flashing it through the queue.
+    const joinDirectly = !immediate && !queued && autoFollowUp && running && queueReady && !handoffBlocked
+      && !busy && !shellBusy && !sendLock.current && queueEntries(key).length === 0
+      && canJoinRunningTurn({ kind: 'message', text: raw || payload.prompt, payload, joinTurn: true });
+    if (!immediate && !joinDirectly && !queued && shouldQueue()) {
       if (!saveToQueue({ kind: 'message', text: raw || payload.prompt, payload, joinTurn: acceptsTurnInput })) return;
       if (override === undefined) {
         setText('');
@@ -802,6 +810,18 @@ export const SessionComposer = memo(function SessionComposer({
   ];
 
   const head = queue[0];
+  // Entries the queue sends within a moment (the turn just ended) never show: the list
+  // appears only for an item still waiting after QUEUE_SHOW_AFTER ms.
+  const [shownAt, setShownAt] = useState(0);
+  const youngest = queue.reduce((max, entry) => Math.max(max, entry.at), 0);
+  const visibleQueue = queue.filter(entry => Math.max(shownAt, Date.now()) - entry.at >= QUEUE_SHOW_AFTER);
+  useEffect(() => {
+    if (!youngest) return;
+    const wait = youngest + QUEUE_SHOW_AFTER - Date.now();
+    if (wait <= 0) return;
+    const timer = window.setTimeout(() => setShownAt(Date.now()), wait);
+    return () => clearTimeout(timer);
+  }, [youngest]);
   // A draft's own branch / new-session mode does not apply to the queue (see `send`).
   const queueTakesMode = modeFromQueue && (forkNext || newNext);
   const joinHead = Boolean(session.managed) && (session.provider === 'codex' || session.provider === 'claude')
@@ -864,10 +884,10 @@ export const SessionComposer = memo(function SessionComposer({
   return (
     <div className="composer">
       <div className="composer-context">
-        {queue.length > 0 && head && <div className="composer-queue">
-          <strong>{t('composer.waitingCount', { n: queue.length })}</strong>
+        {visibleQueue.length > 0 && head && <div className="composer-queue">
+          <strong>{t('composer.waitingCount', { n: visibleQueue.length })}</strong>
           <small className="queue-status" role="status">{t(`composer.queueWait.${headWait}` as TKey)}</small>
-          <ol>{queue.map(entry => <li key={entry.id}>
+          <ol>{visibleQueue.map(entry => <li key={entry.id}>
             <span className="queue-message" title={entry.text}>{entry.text}</span>
             {entry.kind === 'message' && entry.phase === 'waiting' && (() => {
               const now = sendNowText(entry);

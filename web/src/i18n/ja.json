@@ -1338,6 +1338,9 @@
     "newSessionHint": "別のアカウントを使うには、「アカウント・上限」で Claude アカウントの詳細を開き、CLI プロファイルを設定してください。"
   },
   "agents": {
+    "running": "実行中",
+    "defaults": "既定のモデル設定",
+    "sessionEmpty": "このセッションで実行中のエージェントはありません",
     "waiting": "対応待ち · {n}",
     "next": "次のリクエスト",
     "returnTitle": "前回表示してから",

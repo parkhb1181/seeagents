@@ -475,8 +475,11 @@ pub fn tail_state_after_gap(items: &[(u64, Value)], gap: Option<u64>) -> TailSta
                 if record_type == "user" {
                     final_response = false;
                     ended_with_error = false;
-                    // Esc in Claude Code ends the turn with this marker and nothing else.
-                    let interrupted = |text: &str| text.starts_with("[Request interrupted by user");
+                    // Esc in Claude Code ends the turn with this marker and nothing else;
+                    // a marker followed by the person's next message starts a new turn.
+                    let interrupted = |text: &str| {
+                        crate::sessions::after_interruption(text).is_some_and(str::is_empty)
+                    };
                     if message
                         .get("content")
                         .and_then(Value::as_str)
@@ -1311,7 +1314,11 @@ mod tests {
         assert!(tail_state(&items(vec![streaming])).aborted);
         // A new prompt starts a new turn.
         let prompt = json!({"type":"user","message":{"content":"다시 해줘"}});
-        assert!(!tail_state(&items(vec![call, interrupted, prompt])).aborted);
+        assert!(!tail_state(&items(vec![call.clone(), interrupted.clone(), prompt])).aborted);
+        // Claude Code puts the stop marker in front of the next message: still a new turn.
+        let marked = json!({"type":"user","message":{"content":[
+            {"type":"text","text":"[Request interrupted by user for tool use]\n\n이거 뭐지?"}]}});
+        assert!(!tail_state(&items(vec![call, interrupted, marked])).aborted);
     }
 
     #[test]

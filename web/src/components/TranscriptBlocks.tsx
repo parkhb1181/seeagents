@@ -13,7 +13,7 @@ import { api } from '../api';
 import { useT } from '../i18n';
 import { firstLine, sameBlock, type Block, type CommandItem, type WebItem } from '../lib/blocks';
 import { findLinks } from '../lib/links';
-import { dateFormat } from '../lib/format';
+import { dateFormat, fmtMessageTime } from '../lib/format';
 import { useClock } from '../state/app';
 import { CopyButton, RichText } from './ui';
 import { Markdown } from './Markdown';
@@ -212,7 +212,7 @@ function MsgActions({ text, at, children, end }: { text: string; at?: string; ch
       {children}
       {Number.isFinite(time) && (
         <time className="tx-time" dateTime={at} title={dateFormat(lang, FULL_DATE).format(time)}>
-          {dateFormat(lang, { hour: 'numeric', minute: '2-digit', hour12: clock === '12h' }).format(time)}
+          {fmtMessageTime(time, lang, clock)}
         </time>
       )}
     </div>

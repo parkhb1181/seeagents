@@ -60,6 +60,17 @@ export function fmtTime(iso: string | null | undefined, lang: Lang, clock: '24h'
   return dateFormat(lang, { hour: 'numeric', minute: '2-digit', hour12: clock === '12h' }).format(d);
 }
 
+/** A message's time: the clock alone today, with the day before it on other days
+ * (and the year when it is not this year), so an old time is never read as today's. */
+export function fmtMessageTime(time: number, lang: Lang, clock: '24h' | '12h', now = Date.now()): string {
+  const d = new Date(time);
+  const today = new Date(now);
+  const opts: Intl.DateTimeFormatOptions = { hour: 'numeric', minute: '2-digit', hour12: clock === '12h' };
+  if (d.toDateString() === today.toDateString()) return dateFormat(lang, opts).format(d);
+  if (d.getFullYear() !== today.getFullYear()) opts.year = 'numeric';
+  return dateFormat(lang, { ...opts, month: 'short', day: 'numeric' }).format(d);
+}
+
 export function fmtDate(iso: string | null | undefined, lang: Lang): string {
   if (!iso) return '—';
   // Date-only strings are calendar days, not UTC instants.

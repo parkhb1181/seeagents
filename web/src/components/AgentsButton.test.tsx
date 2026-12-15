@@ -22,7 +22,7 @@ it('counts running sessions and children independently, including under a finish
   expect(agents.count).toBe(3);
   const html = render(<AgentList agents={agents} onSelect={vi.fn()} />);
   expect(html.match(/<button /g)).toHaveLength(3);
-  expect(html).toContain('class="agent-parent">Previous session</span><ul class="agent-children">');
+  expect(html).toMatch(/class="agent-parent"><img[^>]*\/><span>Previous session<\/span><\/span><ul class="agent-children">/);
   expect(html).toContain('Current session');
   expect(html).toContain(sibling.description);
   expect(html).toContain('prov-codex');

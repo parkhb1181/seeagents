@@ -38,11 +38,12 @@ function AgentEntry({ provider, title, status, elapsed, onClick }: {
   provider: string; title: string; status: AgentStatus; elapsed: number; onClick: () => void;
 }) {
   const { t, lang } = useT();
-  return <button type="button" className="agent-entry" onClick={onClick}>
+  return <button type="button" className="agent-entry" data-status={status} onClick={onClick}
+    title={`${title} · ${t(`status.${status}`)} · ${fmtDuration(elapsed, lang)}`}>
     <ProviderMark provider={provider} size={15} title={provider} />
     <span className="agent-entry-name">{title}</span>
     <span className="agent-entry-meta"><StatusDot status={status} size={6} />
-      {t(`status.${status}`)} · {fmtDuration(elapsed, lang)}
+      <span className="agent-entry-time">{fmtDuration(elapsed, lang)}</span>
     </span>
   </button>;
 }
@@ -51,21 +52,21 @@ export function subagentName(sub: SubagentSummary) {
   return sub.description || sub.agent_type || sub.agent_id;
 }
 
-export function AgentList({ agents, onSelect }: {
-  agents: ReturnType<typeof runningAgents>; onSelect: (target: AgentTarget) => void;
+export function AgentList({ agents, onSelect, empty }: {
+  agents: ReturnType<typeof runningAgents>; onSelect: (target: AgentTarget) => void; empty?: string;
 }) {
   const { t } = useT();
   const { settings: { privacy } } = useSettings();
   const mask = privacy.mask || privacy.redactSecrets;
-  if (!agents.count) return <EmptyState>{t('agents.empty')}</EmptyState>;
+  if (!agents.count) return <EmptyState>{empty ?? t('agents.empty')}</EmptyState>;
   return <ul className="agent-groups">{agents.groups.map(({ session, running, children }) => {
     const { provider, id } = session;
     const title = maskEmails(session.title || t('sidebar.untitled'), mask);
-    return <li key={sessionKey(session)}>
+    return <li key={sessionKey(session)} className="agent-group">
       {running
         ? <AgentEntry provider={provider} title={title} status={session.status} elapsed={session.elapsed_seconds}
             onClick={() => onSelect({ provider, id })} />
-        : <span className="agent-parent">{title}</span>}
+        : <span className="agent-parent"><ProviderMark provider={provider} size={13} title={provider} /><span>{title}</span></span>}
       {children.length > 0 && <ul className="agent-children">{children.map(sub =>
         <li key={sub.agent_id}><AgentEntry provider={providerOfModel(sub.model, provider)} title={maskEmails(subagentName(sub), mask)}
           status={sub.status} elapsed={sub.elapsed_seconds} onClick={() => onSelect({ provider, id, agentId: sub.agent_id })} /></li>
@@ -118,11 +119,15 @@ export function SessionAgents({ session, onOpen, className, placement = 'beside'
   }, [shown, placement]);
   const label = t('agents.session', { n: agents.count }) + (phoneMode() ? '' : ' · ' + t('agents.delegateModel'));
   const list = shown && <div ref={popover} id={id} className="agents-popover session-agents-popover" role="dialog" tabIndex={-1} aria-label={t('agents.sessionTitle')}>
-    {!phoneMode() && <DelegateModelPicker session={sessionKey(session)} />}
-    <AgentList agents={agents} onSelect={target => {
+    <div className="agents-section-head"><strong>{t('agents.sessionTitle')}</strong><span className="agents-section-count">{agents.count}</span></div>
+    <AgentList agents={agents} empty={t('agents.sessionEmpty')} onSelect={target => {
       setOpen(false);
       if (trigger.current) onOpen(target, trigger.current);
     }} />
+    {!phoneMode() && <details className="agents-settings">
+      <summary>{t('agents.delegateModel')}</summary>
+      <DelegateModelPicker session={sessionKey(session)} showLabel={false} />
+    </details>}
   </div>;
   return <>
     <IconButton ref={trigger} className={`agents-button session-agents${className ? ` ${className}` : ''}`} data-running={agents.count > 0}
@@ -165,25 +170,26 @@ export function AgentsButton({ sessions, onOpen, waiting = [], focusedKey, onReq
         ? <b className="agents-count agents-waiting">{waiting.length > 99 ? '99+' : waiting.length}</b>
         : <b className="agents-count">{agents.count > 99 ? '99+' : agents.count}</b>}
     </IconButton>
-    {open && <div id={id} className="agents-popover" role="dialog" tabIndex={-1} aria-label={t('agents.title')}>
-      {!phoneMode() && <>
-        <div className="mc-scope"><SegmentedControl group="radiogroup" label={t('composer.model')} value={scope} onChange={setScope}
-          options={[{ value: 'chat', label: t('agents.chatScope') }, { value: 'delegate', label: t('agents.delegateScope') }]} /></div>
-        {scope === 'chat' ? <NewSessionModelPicker showLabel={false} /> : <DelegateModelPicker showLabel={false} />}
-      </>}
+    {open && <div id={id} className="agents-popover agents-main-popover" role="dialog" tabIndex={-1} aria-label={t('agents.title')}>
       {onRequest && next && <section className="agent-queue">
-        <div className="agent-queue-heading"><strong>{t('agents.waiting', { n: waiting.length })}</strong>
+        <div className="agents-section-head"><strong>{t('agents.waiting', { n: waiting.length })}</strong>
           <button type="button" className="link-btn" onClick={() => openRequest(next)}>{t('agents.next')}</button></div>
         <ul className="agent-groups">{waiting.map(s => <li key={sessionKey(s)}>
           <AgentEntry title={maskEmails(s.title || t('sidebar.untitled'), privacy.mask || privacy.redactSecrets)}
             provider={s.provider} status="needs" elapsed={s.elapsed_seconds} onClick={() => openRequest(s)} />
         </li>)}</ul>
       </section>}
-      {waiting.length > 0 && <strong className="agent-queue-heading">{t('agents.count', { n: agents.count })}</strong>}
+      <div className="agents-section-head"><strong>{t('agents.running')}</strong><span className="agents-section-count">{agents.count}</span></div>
       <AgentList agents={agents} onSelect={target => {
         setOpen(false);
         if (trigger.current) onOpen(target, trigger.current);
       }} />
+      {!phoneMode() && <details className="agents-settings">
+        <summary>{t('agents.defaults')}</summary>
+        <div className="mc-scope"><SegmentedControl group="radiogroup" label={t('composer.model')} value={scope} onChange={setScope}
+          options={[{ value: 'chat', label: t('agents.chatScope') }, { value: 'delegate', label: t('agents.delegateScope') }]} /></div>
+        {scope === 'chat' ? <NewSessionModelPicker showLabel={false} /> : <DelegateModelPicker showLabel={false} />}
+      </details>}
     </div>}
   </AnchoredPopover>;
 }

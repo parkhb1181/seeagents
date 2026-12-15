@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dateFormat, fmtDuration, fmtTime, modelName, numberFormat } from './format';
+import { dateFormat, fmtDuration, fmtMessageTime, fmtTime, modelName, numberFormat } from './format';
 
 const acct = (id: string, provider: 'claude' | 'codex', email: string | null, plan: string | null = null) => ({
   id,
@@ -51,5 +51,17 @@ describe('protected account labels', () => {
     expect(display).not.toContain(address);
     const fallback = { ...b, provider_name: '', label: address };
     expect(modelName(fallback, [fallback], true)).not.toContain(address);
+  });
+});
+
+describe('fmtMessageTime', () => {
+  const now = new Date(2026, 11, 15, 10, 0).getTime();
+  it('shows only the clock for today and adds the day otherwise', () => {
+    expect(fmtMessageTime(new Date(2026, 11, 15, 9, 53).getTime(), 'en', '24h', now)).toBe('09:53');
+    const yesterday = fmtMessageTime(new Date(2026, 11, 14, 9, 53).getTime(), 'en', '24h', now);
+    expect(yesterday).toContain('Dec');
+    expect(yesterday).toContain('14');
+    expect(yesterday).not.toContain('2026');
+    expect(fmtMessageTime(new Date(2025, 11, 14, 9, 53).getTime(), 'en', '24h', now)).toContain('2025');
   });
 });

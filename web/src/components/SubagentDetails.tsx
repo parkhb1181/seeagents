@@ -38,15 +38,20 @@ export function SubagentDetails({ provider, sessionId, agentId, sub }: {
   const summary = detail.data?.summary ?? sub;
   return (
     <div className="sub-details">
-      {summary?.description && <p className="sub-task">
-        <b>{t('dock.task')}</b> · <RichText text={maskEmails(summary.description, mask)} />
-      </p>}
-      {summary?.status === 'running' && summary.now_doing && <p className="sub-task">
-        <b>{t('dock.now')}</b> · <RichText text={maskEmails(summary.now_doing, mask)} />
-      </p>}
-      {summary && <p className="muted small">
-        {t('dock.tools', { n: summary.tool_calls })} · {t('dock.tokens', { n: fmtCompact(summary.tokens.total, lang) })}
-      </p>}
+      {summary && <section className="sub-summary">
+        {summary.description && <div className="sub-task">
+          <span className="sub-task-label">{t('dock.task')}</span>
+          <RichText text={maskEmails(summary.description, mask)} />
+        </div>}
+        {summary.status === 'running' && summary.now_doing && <div className="sub-task sub-now">
+          <span className="sub-task-label">{t('dock.now')}</span>
+          <RichText text={maskEmails(summary.now_doing, mask)} />
+        </div>}
+        <div className="sub-stats">
+          <span>{t('dock.tools', { n: summary.tool_calls })}</span>
+          <span>{t('dock.tokens', { n: fmtCompact(summary.tokens.total, lang) })}</span>
+        </div>
+      </section>}
       {detail.loading && <Skeleton lines={3} />}
       {detail.error && !detail.data && (
         <InlineError>
@@ -70,7 +75,7 @@ export function SubagentDetails({ provider, sessionId, agentId, sub }: {
           ))}
         </ol></MaskedContent>
       )}
-      <p className="muted small">{t('dock.readOnly')}</p>
+      <p className="sub-footnote">{t('dock.readOnly')}</p>
     </div>
   );
 }

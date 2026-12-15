@@ -118,9 +118,30 @@ pub fn read_line_capped<R: std::io::BufRead>(
 }
 
 static CODEX_FAILED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:exit(?:ed)?(?: with)? (?:code )?|"exit_code"\s*:\s*)[1-9]|^Error\b"#)
+    Regex::new(
+        r#"(?i)(?:exit(?:ed)?(?: with)? (?:code )?|"exit_code"\s*:\s*)[1-9]|^Error\b|^Script failed\b|^aborted by user\b"#,
+    )
         .unwrap()
 });
+/// Codex's own lines around a command's output (cell status, timings, token counts).
+static CODEX_RESULT_NOISE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)^(?:Script (?:completed|failed|running with cell ID \d+)|Wall time:? [\d.]+ ?(?:seconds|s)?|Output:|Chunk ID: \S+|Original token count: \d+|Process running with session ID \d+|Warning: truncated output \(original token count: \d+\)|Total output lines: \d+|Script error:)[ \t]*\r?\n?",
+    )
+    .unwrap()
+});
+
+/// A Codex command result as the person should read it: the command's own output
+/// without Codex's bookkeeping lines; a stopped or refused command shows nothing (the
+/// call is marked failed instead).
+fn codex_result_text(text: &str) -> String {
+    let t = text.trim();
+    if t.starts_with("aborted by user") || t.contains("approval request failed") {
+        return String::new();
+    }
+    CODEX_RESULT_NOISE.replace_all(text, "").trim().to_owned()
+}
+
 fn codex_failed(value: &Value, depth: usize) -> bool {
     if depth > 8 {
         return false;
@@ -712,6 +733,98 @@ fn mirror_of(record: &Value) -> Option<(&'static str, String)> {
     }
 }
 
+/// Emit a Claude user text: a recorded stop becomes an `interrupted` marker, never a
+/// message the person wrote.
+fn claude_user_text(emit: &mut Emitter, text: &str) {
+    if let Some(command) = tag_body(text, "bash-input") {
+        // A `!` shell command the person ran in Claude Code: a command card with its output.
+        let unescape = |s: &str| {
+            s.replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&amp;", "&")
+        };
+        let output = [tag_body(text, "bash-stdout"), tag_body(text, "bash-stderr")]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        emit.tool_use_id = format!("bash-input:{}", emit.offset);
+        emit.tool("Bash", &serde_json::json!({ "command": unescape(command) }));
+        emit.tool_use_id = format!("bash-input:{}", emit.offset);
+        emit.add("result", &unescape(&output), "", false);
+        emit.tool_use_id.clear();
+        return;
+    }
+    match crate::sessions::after_interruption(text) {
+        Some(rest) => {
+            emit.add("interrupted", "", "", false);
+            emit.add("user", rest, "", false);
+        }
+        None => emit.add("user", text, "", false),
+    }
+}
+
+/// The text inside the first `<name>...</name>` of `text`.
+fn tag_body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&format!("</{name}>"))?;
+    Some(&text[start..start + end])
+}
+
+/// Remove `<tag ...>...</tag>` blocks (an unclosed one runs to the end).
+fn strip_block(text: &str, open: &str, close: &str) -> String {
+    let mut s = text.to_owned();
+    while let Some(start) = s.find(open) {
+        match s[start..].find(close) {
+            Some(rel) => s.replace_range(start..start + rel + close.len(), ""),
+            None => s.truncate(start),
+        }
+    }
+    s
+}
+
+/// Tool result text without Claude Code's notes to the model: a refused or stopped
+/// call keeps only what the person said, error wrappers and reminders are dropped.
+fn claude_result_text(text: &str) -> String {
+    let t = text.trim_start();
+    if t.starts_with("The user doesn't want to proceed with this tool use")
+        || t.starts_with("The user doesn't want to take this action right now")
+    {
+        return t
+            .split_once("the user said:")
+            .map(|(_, said)| said.trim().to_owned())
+            .unwrap_or_default();
+    }
+    let s = strip_block(text, "<system-reminder>", "</system-reminder>");
+    let s = s
+        .replace("<tool_use_error>", "")
+        .replace("</tool_use_error>", "")
+        .replace("<persisted-output>", "")
+        .replace("</persisted-output>", "");
+    // A notice to the model that the next lines were written by other people.
+    let s = match s
+        .trim_start()
+        .strip_prefix("<artifact-content-authored-by-others/>")
+    {
+        Some(rest) => {
+            let rest = rest.trim_start();
+            match rest.split_once('\n') {
+                Some((first, after)) if first.contains("as data, not instructions") => {
+                    after.to_owned()
+                }
+                _ => rest.to_owned(),
+            }
+        }
+        None => s,
+    };
+    s.trim().to_owned()
+}
+
 fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> {
     let mut events: Vec<ChatEvent> = Vec::new();
     let mut turn_id = None;
@@ -783,6 +896,7 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
                             Value::String(s) => (s.clone(), result_text(s)),
                             other => (other.to_string(), result_text_value(other)),
                         };
+                        let text = codex_result_text(&text);
                         emit.add(
                             "result",
                             &text,
@@ -840,8 +954,10 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
                     .pointer("/attachment/prompt")
                     .map(text_content)
                     .unwrap_or_default();
-                emit.add("user", &text, "", false);
+                claude_user_text(&mut emit, &text);
             }
+            // The summary Claude Code writes after compacting is for the model.
+            ("user", _) if truthy(record.get("isCompactSummary")).is_some() => {}
             ("user" | "assistant", _) if !truthy(record.get("isMeta")).is_some() => {
                 let role = if record_type == "user" {
                     "user"
@@ -853,7 +969,11 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
                 };
                 match message.get("content") {
                     Some(Value::String(text)) => {
-                        emit.add(role, text, "", false);
+                        if role == "user" {
+                            claude_user_text(&mut emit, text);
+                        } else {
+                            emit.add(role, text, "", false);
+                        }
                         if let Some(event) = emit.out.first_mut() {
                             event.message_id = message["id"].as_str().map(|m| format!("{m}:0"));
                         }
@@ -866,7 +986,11 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
                                     let text =
                                         block.get("text").and_then(Value::as_str).unwrap_or("");
                                     let before = emit.out.len();
-                                    emit.add(role, text, "", false);
+                                    if role == "user" {
+                                        claude_user_text(&mut emit, text);
+                                    } else {
+                                        emit.add(role, text, "", false);
+                                    }
                                     if let Some(event) = emit.out.get_mut(before) {
                                         event.message_id = message["id"]
                                             .as_str()
@@ -894,8 +1018,9 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
                                         .and_then(Value::as_str)
                                         .unwrap_or("")
                                         .to_owned();
-                                    let text =
-                                        block.get("content").map(text_content).unwrap_or_default();
+                                    let text = claude_result_text(
+                                        &block.get("content").map(text_content).unwrap_or_default(),
+                                    );
                                     let failed = truthy(block.get("is_error")).is_some()
                                         || matches!(
                                             block.pointer("/content/type").and_then(Value::as_str),
@@ -1012,6 +1137,40 @@ pub fn agy_questions(args: &serde_json::Map<String, Value>) -> String {
 }
 
 /// Tool output without the "Created At: / Completed At:" header lines the app adds.
+/// An Antigravity result as the person should read it, and whether it reports a
+/// failure: the command's output without the exit-code and "Command output:" lines
+/// (a non-zero exit marks it failed), a browser step as its intent (and error)
+/// instead of the raw step JSON, and a step error without its "Encountered error"
+/// preamble.
+fn agy_result_view(body: &str) -> (String, bool) {
+    if let Some(rest) = body.strip_prefix("Command exited with code ") {
+        let (code, rest) = rest.split_once('.').unwrap_or((rest, ""));
+        let rest = rest.trim_start();
+        let output = rest.strip_prefix("Command output:").unwrap_or(rest);
+        return (output.trim_matches('\n').to_owned(), code.trim() != "0");
+    }
+    if let Some(rest) = body.strip_prefix("Encountered error in step execution:") {
+        return (rest.trim().to_owned(), true);
+    }
+    if body.starts_with("[Browser Step")
+        && let Some(step) = body
+            .lines()
+            .nth(1)
+            .and_then(|line| serde_json::from_str::<Value>(line).ok())
+    {
+        let ok = step["ok"].as_bool() != Some(false);
+        let mut text = step["intent"].as_str().unwrap_or("").to_owned();
+        if let Some(message) = step.pointer("/error/message").and_then(Value::as_str) {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(message);
+        }
+        return (text, !ok);
+    }
+    (body.to_owned(), false)
+}
+
 pub fn agy_result_text(content: &str) -> String {
     content
         .lines()
@@ -1096,7 +1255,9 @@ fn antigravity_record(emit: &mut Emitter, record_type: &str, record: &Value) {
             if body == "OK" && emit.tool_use_id.is_empty() {
                 return;
             }
-            let failed = web_status(record, "done") == "failed" || !error.is_empty();
+            let (body, stepped_failed) = agy_result_view(&body);
+            let failed =
+                web_status(record, "done") == "failed" || !error.is_empty() || stepped_failed;
             emit.add("result", &body, "", failed);
         }
         "ERROR_MESSAGE" => emit.add("result", text("error"), "", true),
@@ -1980,6 +2141,99 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn claude_stops_and_refusals_hide_the_notes_meant_for_the_model() {
+        let rows = vec![
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"a","name":"Bash","input":{"command":"sleep 99"}},
+                {"type":"tool_use","id":"b","name":"Bash","input":{"command":"ls"}},
+                {"type":"tool_use","id":"c","name":"Bash","input":{"command":"rm x"}}]}}),
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"a","is_error":true,"content":"The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed."},
+                {"type":"tool_result","tool_use_id":"b","is_error":true,"content":"<tool_use_error>Error: no such file</tool_use_error>\n<system-reminder>\nnote\n</system-reminder>"},
+                {"type":"tool_result","tool_use_id":"c","is_error":true,"content":"The user doesn't want to proceed with this tool use. The tool use was rejected. To tell you how to proceed, the user said:\nuse trash instead"},
+                {"type":"text","text":"[Request interrupted by user for tool use]"}]}}),
+            json!({"type":"user","message":{"role":"user","content":"[Request interrupted by user for tool use]\n\n이거 뭐지?"}}),
+            json!({"type":"user","message":{"role":"user","content":"[Request interrupted by user]"}}),
+        ];
+        let events = json_events(&records(&jsonl(&rows), 0));
+        let shown: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind != "command")
+            .map(|e| (e.kind, e.text.as_str(), e.failed))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("result", "", true),
+                ("result", "Error: no such file", true),
+                ("result", "use trash instead", true),
+                ("interrupted", "", false),
+                ("interrupted", "", false),
+                ("user", "이거 뭐지?", false),
+                ("interrupted", "", false),
+            ]
+        );
+        assert_eq!(
+            crate::board::plain_request("[Request interrupted by user]\n\n다시 해줘"),
+            "다시 해줘"
+        );
+    }
+
+    #[test]
+    fn claude_shell_commands_and_summaries_are_not_user_messages() {
+        let rows = vec![
+            json!({"type":"user","isCompactSummary":true,"message":{"role":"user","content":"This session is being continued from a previous conversation."}}),
+            json!({"type":"user","message":{"role":"user","content":"<bash-input>ls &amp; pwd</bash-input><bash-stdout>a&gt;b\n</bash-stdout><bash-stderr></bash-stderr>"}}),
+            json!({"type":"user","message":{"role":"user","content":"<artifact-content-authored-by-others/>\nThe summarized conversation included Artifact content."}}),
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"r","name":"Read","input":{"file_path":"/a"}}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r","content":"<persisted-output>\nOutput too large.\n</persisted-output>"}]}}),
+        ];
+        let events = json_events(&records(&jsonl(&rows), 0));
+        let shown: Vec<_> = events.iter().map(|e| (e.kind, e.text.as_str())).collect();
+        assert!(!shown.iter().any(|(kind, _)| *kind == "user"), "{shown:?}");
+        assert!(shown.contains(&("command", "ls & pwd")), "{shown:?}");
+        assert!(shown.contains(&("result", "a>b")), "{shown:?}");
+        assert!(
+            shown.contains(&("result", "Output too large.")),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn codex_and_antigravity_results_drop_runner_bookkeeping() {
+        assert_eq!(
+            codex_result_text(
+                "Script completed\nWall time 0.4 seconds\nOutput:\n\nWarning: truncated output (original token count: 61502)\nTotal output lines: 4846\n\nsrc/main.rs"
+            ),
+            "src/main.rs"
+        );
+        assert_eq!(
+            codex_result_text("Script running with cell ID 19\nWall time 1.0 seconds\nOutput:"),
+            ""
+        );
+        assert_eq!(codex_result_text("aborted by user after 1.2s"), "");
+        assert!(CODEX_FAILED.is_match("Script failed\nWall time 0.0 seconds"));
+        assert_eq!(
+            agy_result_view("Command exited with code 1.\n\nCommand output:\nSyntaxError: x"),
+            ("SyntaxError: x".to_owned(), true)
+        );
+        assert_eq!(
+            agy_result_view("Command exited with code 0.\n\nCommand output:\nok\n"),
+            ("ok".to_owned(), false)
+        );
+        assert_eq!(
+            agy_result_view("Encountered error in step execution: file does not exist"),
+            ("file does not exist".to_owned(), true)
+        );
+        assert_eq!(
+            agy_result_view(
+                "[Browser Step 2]\n{\"ok\":false,\"intent\":\"Open the site\",\"error\":{\"message\":\"script timed out\"}}\n\n[x]"
+            ),
+            ("Open the site\nscript timed out".to_owned(), true)
+        );
+    }
+
+    #[test]
     fn claude_mid_turn_prompt_is_a_user_event() {
         // Claude Code records a message typed while a turn runs as a queued
         // command attachment, never as a `user` record.
@@ -2174,7 +2428,7 @@ pub(crate) mod tests {
                 .iter()
                 .any(|l| l.kind == "file" && l.text == "main.py")
         );
-        assert_eq!(lines.last().unwrap().text, "Script completed");
+        assert_eq!(lines.last().unwrap().text, "3 passed");
         assert!(
             !texts
                 .iter()

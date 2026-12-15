@@ -2443,7 +2443,10 @@ struct CommandsQuery {
 /// What `/` offers in the composer for one agent and folder.
 async fn get_commands(Query(q): Query<CommandsQuery>) -> impl IntoResponse {
     // No provider: Claude (older clients). An unknown one gets no commands, not Claude's.
-    let Some(provider) = q.provider.as_deref().map_or(Some(ProviderKind::Claude), parse_provider)
+    let Some(provider) = q
+        .provider
+        .as_deref()
+        .map_or(Some(ProviderKind::Claude), parse_provider)
     else {
         return Json(Vec::new());
     };
@@ -2948,7 +2951,11 @@ async fn recovery_pending(
     Path((provider, id)): Path<(String, String)>,
 ) -> impl IntoResponse {
     let journal = recovery(&state);
-    match tokio::task::spawn_blocking(move || journal.pending(&format!("{}:{id}", provider.to_ascii_lowercase()))).await {
+    match tokio::task::spawn_blocking(move || {
+        journal.pending(&format!("{}:{id}", provider.to_ascii_lowercase()))
+    })
+    .await
+    {
         Ok(Ok(list)) => ([("cache-control", "no-store")], Json(list)).into_response(),
         _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }

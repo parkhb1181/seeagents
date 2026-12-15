@@ -1338,6 +1338,9 @@
     "newSessionHint": "要使用其他账号，请前往“账号 · 额度”，打开 Claude 账号详情并设置 CLI 账号配置。"
   },
   "agents": {
+    "running": "运行中",
+    "defaults": "默认模型设置",
+    "sessionEmpty": "此会话中没有正在运行的代理",
     "waiting": "等待你回应 · {n}",
     "next": "下一个请求",
     "returnTitle": "自上次查看以来",

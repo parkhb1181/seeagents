@@ -517,7 +517,11 @@ pub fn plain_request(text: &str) -> String {
     stripped
         .lines()
         .map(|line| line.trim().trim_start_matches('#').trim())
-        .find(|line| !line.is_empty() && !line.starts_with('<'))
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with('<')
+                && crate::sessions::after_interruption(line) != Some("")
+        })
         .map(first_sentence)
         .unwrap_or_default()
 }

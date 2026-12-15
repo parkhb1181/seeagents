@@ -1809,31 +1809,78 @@ html.mask .needs-ask:hover {
 .sub-details {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: var(--space-4);
   padding: var(--space-5);
-  background: var(--surface-2);
+  background: var(--surface);
   font-size: var(--font-size-control);
+}
+/* What the agent was asked and what it is doing, above its log. */
+.sub-summary {
+  display: grid;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--surface-2);
+}
+.sub-task { display: grid; gap: var(--space-1); margin: 0; line-height: 1.5; }
+.sub-task-label {
+  color: var(--text-2);
+  font-size: var(--font-size-meta);
+  font-weight: 600;
+}
+.sub-now .sub-task-label { color: var(--accent-fg); }
+.sub-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.sub-stats > span {
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: var(--font-size-meta);
+  font-variant-numeric: tabular-nums;
+}
+.sub-footnote {
+  margin: 0;
+  color: var(--text-3, var(--text-2));
+  font-size: var(--font-size-meta);
+  text-align: center;
 }
 .sub-log {
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
   margin: 0;
   padding: 0;
   list-style: none;
 }
 .ev {
   display: grid;
-  grid-template-columns: 52px minmax(0, 1fr);
-  column-gap: var(--space-4);
+  grid-template-columns: 44px minmax(0, 1fr);
+  align-items: baseline;
+  column-gap: var(--space-3);
+  padding: var(--space-2) 0;
 }
+.ev + .ev { border-top: 1px dashed var(--border); }
 .ev-label {
+  justify-self: start;
+  padding: 1px 6px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
   color: var(--text-2);
-  font-size: var(--font-size-meta);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
 }
 .ev-text {
+  min-width: 0;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
+  line-height: 1.5;
 }
 .ev-command .ev-text,
 .ev-result .ev-text,
@@ -1841,16 +1888,17 @@ html.mask .needs-ask:hover {
   font-family: var(--mono);
   font-size: var(--font-size-meta);
 }
-.ev-result .ev-text {
-  color: var(--text-2);
+.ev-command .ev-text {
+  padding: 2px 6px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
 }
-.ev-diff .ev-text {
-  font-weight: 500;
-}
-.ev-failed .ev-text,
-.ev-failed .ev-label {
-  color: var(--failed);
-}
+.ev-result .ev-text { color: var(--text-2); }
+.ev-assistant .ev-label { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent-fg); }
+.ev-user .ev-label { background: var(--text); color: var(--surface); }
+.ev-diff .ev-text { font-weight: 500; }
+.ev-failed .ev-text { color: var(--failed); }
+.ev-failed .ev-label { background: color-mix(in srgb, var(--failed) 14%, transparent); color: var(--failed); }
 
 /* composer */
 .composer {

@@ -174,3 +174,65 @@ async fn new_thread_has_both_permission_axes_before_first_turn() {
     })
     .await;
 }
+
+/// A handoff target opened by `thread/start` stays held after its first
+/// `turn/start` fails: only the failure kind tells the caller whether to keep it.
+async fn failed_handoff_start(
+    server: &mut FakeServer,
+    reply: impl AsyncFnOnce(&mut FakeServer, Value),
+) -> (StartFailed, Option<String>) {
+    let id = uuid::Uuid::new_v4().to_string();
+    let picks = crate::sessions::perm::Picks::new();
+    let choice = Choice::default();
+    let bin = server.bin.clone();
+    let cwd = bin.parent().unwrap().to_path_buf();
+    let mut bound = None;
+    let create = start_bound(&bin, &cwd, "handoff", &choice, &picks, |id| {
+        bound = Some(id.to_owned());
+        Ok(())
+    });
+    let protocol = async {
+        let thread = server.recv().await;
+        assert_eq!(thread["method"], "thread/start");
+        server
+            .emit(json!({"id": thread["id"], "result": {"thread": {"id": id}}}))
+            .await;
+        let turn = server.recv().await;
+        assert_eq!(turn["method"], "turn/start");
+        reply(server, turn).await;
+    };
+    let (created, ()) = tokio::join!(create, protocol);
+    (created.unwrap_err(), bound)
+}
+
+#[tokio::test]
+async fn refused_handoff_turn_is_a_certain_failure() {
+    with_server(async |server| {
+        let (error, bound) = failed_handoff_start(server, async |server, turn| {
+            server
+                .emit(json!({"id": turn["id"], "error": {"code": -32600, "message": "refused"}}))
+                .await;
+        })
+        .await;
+        let id = bound.expect("the target was bound before its first turn");
+        assert!(!error.uncertain, "{error:?}");
+        // Holding the empty thread is no evidence that the handoff was delivered.
+        assert!(holds(&id));
+        assert!(!crate::sessions::owned::is_busy(CODEX, &id));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn handoff_turn_lost_with_the_server_is_uncertain() {
+    with_server(async |server| {
+        let (error, bound) = failed_handoff_start(server, async |server, _| {
+            server.exit().await;
+        })
+        .await;
+        assert!(bound.is_some());
+        assert!(error.uncertain, "{error:?}");
+        assert!(error.message.contains("app-server exited"), "{error:?}");
+    })
+    .await;
+}

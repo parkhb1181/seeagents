@@ -6,6 +6,8 @@ export interface CommandItem {
   cmd: string;
   result: string | null;
   failed: boolean;
+  /** Stopped by the person (or a restart) before it finished: neither failed nor done. */
+  stopped?: boolean;
 }
 
 export interface FileItem {
@@ -275,6 +277,16 @@ export function buildBlocks(events: ChatEvent[], record?: (event: ChatEvent, tar
         blocks.push({ kind: 'say', ...message, message_id: e.message_id, step_index: e.step_index, turn_id: e.turn_id, truncated: e.truncated, body_hash: e.body_hash });
       }
     } else if (e.kind === 'interrupted') {
+      // Calls cut off by the stop: a refused or aborted call comes back as an empty
+      // failure (the agent's note to the model is hidden), an unanswered one not at all.
+      const cut = new Set<CommandItem>([...commandIds.values(), ...(cmds?.items ?? [])]);
+      for (const item of cut) {
+        if (item.result === null || (item.failed && !item.result.trim())) {
+          item.stopped = true;
+          item.failed = false;
+          item.result ??= '';
+        }
+      }
       closeAll();
       commandIds.clear();
       for (const item of pendingWeb.keys()) item.status = 'failed';

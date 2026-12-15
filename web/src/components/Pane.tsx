@@ -15,6 +15,7 @@ import type { RecapTarget } from '../lib/returnSummary';
 import { LimitBanner } from './LimitBanner';
 import { useT } from '../i18n';
 import { folderOf, sessionKey } from '../lib/status';
+import { handedOff, moveQueued } from '../lib/sessionQueue';
 import { useSettings, useSessionMeta } from '../state/app';
 import type { BoardSession, PaneRef } from '../types';
 import type { OpenAgent } from './AgentsButton';
@@ -316,9 +317,13 @@ function PaneView({
   const handoff = !phone && session && onHandoff ? async (target: BoardProvider) => {
     const link = await api.switchConversation(paneRef, target);
     if (link.pending) throw new Error(t('handover.pending'));
+    // What was queued here goes on in the new session (the source is hidden), whichever
+    // way the handoff was started (composer, its queue, or the pane menu).
+    await moveQueued(sessionKey(paneRef), sessionKey(link.to), work => handedOff(work, link.to, session.cwd));
     onHandoff(link);
     onSwitch(link.to);
     refreshBoard();
+    return link.to;
   } : undefined;
   return (
     <AuthHelpContext.Provider value={authHelp}>

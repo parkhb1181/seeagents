@@ -241,6 +241,7 @@
     "quietActive": "Agent active · last activity {time}",
     "quietUnverified": "Progress unconfirmed · last activity {time}",
     "replying": "Reply in progress",
+    "cmdStopped": "Stopped",
     "cmdRunning": "Running",
     "cmdOk": "Done",
     "newCount": "{n} new",
@@ -439,6 +440,7 @@
     "phoneShared": "Shared this session with your phone. A paired phone can see it even in local session mode.",
     "phoneSharedOpen": "Added this session to the phone list. Local session mode is off, so the phone sees every session now.",
     "phoneUnshared": "Stopped sharing this session with your phone.",
+    "phoneUnsharedOpen": "Removed this session from the phone list. Local session mode is off, so the phone still sees every session.",
     "phoneShare": "Share this session with phone",
     "phoneUnshare": "Stop sharing with phone",
     "phoneLimit": "This session can't be shared with the phone. Up to 50 sessions can be shared; stop sharing another one and try again."

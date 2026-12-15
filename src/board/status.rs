@@ -59,6 +59,22 @@ impl Status {
     }
 }
 
+/// How the last turn of a session SeeAgents runs ended, from what its runtime
+/// recorded once the turn was over: a failed turn (an error, `refusal`,
+/// `max_tokens`) is failed, a stopped one stopped. The same for every provider, as
+/// the transcript can lag behind or never record a stop. `None` when the runtime
+/// recorded nothing, so the transcript decides.
+pub fn managed_end(failed: bool, end_reason: Option<&str>) -> Option<Status> {
+    if failed {
+        return Some(Status::Failed);
+    }
+    match end_reason {
+        Some("interrupted") => Some(Status::Stopped),
+        Some("completed") => Some(Status::Done),
+        _ => None,
+    }
+}
+
 /// What the process snapshot says about a session's writer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -808,6 +824,18 @@ mod tests {
     use super::super::transcript::tests::{claude_rows, codex_rows};
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_managed_turn_ends_from_what_its_runtime_recorded() {
+        assert_eq!(managed_end(true, Some("completed")), Some(Status::Failed));
+        assert_eq!(managed_end(true, None), Some(Status::Failed));
+        assert_eq!(
+            managed_end(false, Some("interrupted")),
+            Some(Status::Stopped)
+        );
+        assert_eq!(managed_end(false, Some("completed")), Some(Status::Done));
+        assert_eq!(managed_end(false, None), None);
+    }
 
     fn items(rows: Vec<Value>) -> Vec<(u64, Value)> {
         rows.into_iter()

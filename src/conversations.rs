@@ -102,10 +102,33 @@ pub fn check_writer(provider: ProviderKind, id: &str, alias: Option<&str>) -> Re
     Ok(())
 }
 
-fn evidence(target: &Segment) -> bool {
-    sessions::owns_session(target.provider, &target.id)
-        || crate::board::session_events(slug(target.provider), &target.id, None, 8)
-            .is_some_and(|p| !p.events.is_empty())
+/// The target recorded the handoff prompt as a user turn. Holding the target
+/// session proves nothing: its first prompt may have been refused after it opened.
+fn evidence(
+    link: &Link,
+    mut read: impl FnMut(Option<u64>) -> Option<crate::board::SessionEvents>,
+) -> bool {
+    let seed = marker_line(&link.marker);
+    let mut before = None;
+    for _ in 0..6 {
+        let Some(page) = read(before) else {
+            return false;
+        };
+        if page
+            .events
+            .iter()
+            .any(|e| e.kind == "user" && e.text.trim_start().starts_with(&seed))
+        {
+            return true;
+        }
+        before = page
+            .next_before
+            .filter(|&n| before.is_none_or(|prior| n < prior));
+        if before.is_none() {
+            return false;
+        }
+    }
+    false
 }
 
 /// A crash can leave a prepared link. Its target id was recorded before dispatch.
@@ -120,7 +143,10 @@ pub fn list(dir: &Path) -> Result<Vec<Link>, String> {
     {
         let lock = checkpoint::session_lock(link.from.provider, &link.source_id);
         let Ok(_idle) = lock.try_lock() else { continue };
-        finish(dir, &link.marker, evidence(&link.to))?;
+        let delivered = evidence(link, |before| {
+            crate::board::session_events(slug(link.to.provider), &link.to.id, before, 120)
+        });
+        finish(dir, &link.marker, delivered)?;
         recovered = true;
     }
     if recovered { load(dir) } else { Ok(links) }
@@ -353,19 +379,33 @@ pub async fn switch(dir: PathBuf, req: SwitchReq) -> Result<Link, String> {
         Ok(())
     })
     .await;
+    settle(&dir, &marker, started, prepared)
+}
+
+fn settle(
+    dir: &Path,
+    marker: &str,
+    started: Result<String, sessions::StartFailed>,
+    prepared: Option<Link>,
+) -> Result<Link, String> {
     match (started, prepared) {
         (Ok(_), Some(mut link)) => {
-            finish(&dir, &marker, true)?;
+            finish(dir, marker, true)?;
             link.pending = false;
             Ok(link)
         }
-        (Err(error), Some(_)) => {
-            // An uncertain turn/start may still get a late acknowledgement. Leave
-            // its bound id available; the next poll reconciles without resubmission.
-            // list() reconciles this receipt after the target has had time to write.
-            Err(error)
+        (Err(error), Some(_)) if error.uncertain => {
+            // An uncertain first prompt may still get a late acknowledgement. Leave
+            // its bound id available; list() reconciles it without resubmission
+            // once the target has had time to record the prompt.
+            Err(error.message)
         }
-        (Err(error), None) => Err(error),
+        (Err(error), Some(_)) => {
+            // The target refused the prompt: the source keeps the conversation.
+            finish(dir, marker, false)?;
+            Err(error.message)
+        }
+        (Err(error), None) => Err(error.message),
         _ => Err("conversation_target_missing".into()),
     }
 }
@@ -436,6 +476,85 @@ mod tests {
         });
         assert_eq!(visited, ["B", "A", "A"]);
         brief(&history, "project", "bc").unwrap()
+    }
+
+    fn prepared(dir: &Path) -> Link {
+        let link = Link {
+            from: Segment {
+                provider: ProviderKind::Claude,
+                id: "source".into(),
+            },
+            to: Segment {
+                provider: ProviderKind::Codex,
+                id: "target".into(),
+            },
+            title: String::new(),
+            marker: "m1".into(),
+            started_at: 0,
+            pending: true,
+            source_id: "source".into(),
+        };
+        insert(dir, link.clone()).unwrap();
+        link
+    }
+
+    fn failed(uncertain: bool) -> Result<String, sessions::StartFailed> {
+        Err(sessions::StartFailed {
+            message: "turn refused".into(),
+            uncertain,
+        })
+    }
+
+    #[test]
+    fn refused_first_prompt_releases_the_source_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = prepared(dir.path());
+        let result = settle(dir.path(), "m1", failed(false), Some(link));
+        assert_eq!(result.unwrap_err(), "turn refused");
+        assert!(load(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unanswered_first_prompt_stays_prepared_for_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = prepared(dir.path());
+        assert!(settle(dir.path(), "m1", failed(true), Some(link)).is_err());
+        let links = load(dir.path()).unwrap();
+        assert_eq!(links.len(), 1);
+        assert!(links[0].pending);
+    }
+
+    fn page(events: Vec<ChatEvent>, next_before: Option<u64>) -> Option<SessionEvents> {
+        Some(SessionEvents {
+            provider: "codex",
+            session_id: "target".into(),
+            events,
+            has_older: next_before.is_some(),
+            next_before,
+        })
+    }
+
+    #[test]
+    fn recovery_needs_the_recorded_handoff_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = prepared(dir.path());
+        // An opened but empty target (its first turn/start was refused).
+        assert!(!evidence(&link, |_| None));
+        assert!(!evidence(&link, |_| page(vec![], None)));
+        // Another chat's prompt is not this handoff.
+        assert!(!evidence(&link, |_| page(
+            vec![event("user", "[SeeAgents handoff other] brief")],
+            None
+        )));
+        // The prompt may be pages behind the target's later work.
+        assert!(evidence(&link, |before| match before {
+            None => page(vec![event("assistant", "working")], Some(5)),
+            Some(5) => page(
+                vec![event("user", "[SeeAgents handoff m1]\nContinue")],
+                None
+            ),
+            _ => panic!("unexpected page"),
+        }));
     }
 
     #[test]

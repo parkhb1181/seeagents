@@ -216,6 +216,19 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_turn_is_not_announced_as_finished() {
+        let mut tracker = Tracker::default();
+        let now = Instant::now();
+        tracker.update(&board(&[("a", Running), ("b", Running)]), now);
+        let notices = tracker.update(&board(&[("a", Stopped), ("b", Failed)]), now);
+        let kinds: Vec<_> = notices
+            .iter()
+            .map(|n| (n.session.id.as_str(), n.kind))
+            .collect();
+        assert_eq!(kinds, [("b", NoticeKind::Failed)]);
+    }
+
+    #[test]
     fn a_flood_is_capped() {
         let mut tracker = Tracker::default();
         let now = Instant::now();

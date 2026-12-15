@@ -224,6 +224,20 @@ fn is_delegating_command(name: &str, cmd: &[impl AsRef<str>]) -> bool {
             .any(|a| matches!(a.as_ref(), "delegate" | "--mcp"))
 }
 
+/// A provider switched off in settings (`providers.*`) is never delegated to, the
+/// same policy as for new chats and handoffs.
+fn target_enabled(settings: &Settings, target: Target) -> Result<(), String> {
+    let provider = target.provider();
+    if settings.provider_enabled(provider) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} is turned off in Settings; turn it on to delegate to it",
+            provider.display_name()
+        ))
+    }
+}
+
 fn binary(target: Target, settings: &Settings) -> Option<PathBuf> {
     settings
         .cli_override(target.bin())
@@ -401,7 +415,9 @@ fn preferred_model<'a>(
     let value = prefs.get("delegateModel")?.as_str()?;
     let (provider, model) = value.split_once('/').unwrap_or((value, ""));
     Some(DelegateModel {
-        target: Target::parse(provider)?,
+        // A provider turned off in Settings is not delegated to (as for new chats
+        // and handoffs): the choice falls back to automatic.
+        target: Target::parse(provider).filter(|t| target_enabled(settings, *t).is_ok())?,
         model,
         effort: prefs.get("delegateEffort").and_then(Value::as_str),
         fast: prefs.get("delegateFast").and_then(Value::as_str),
@@ -512,10 +528,7 @@ async fn choose_target(
     cwd: &Path,
 ) -> Result<(Target, String, bool), String> {
     let mut candidates = Vec::new();
-    for target in [Target::Codex, Target::Claude] {
-        if Some(target) == caller {
-            continue;
-        }
+    for target in automatic_targets(caller, settings) {
         let Some(bin) = binary(target, settings) else {
             continue;
         };
@@ -540,10 +553,10 @@ async fn choose_target(
     if candidates.is_empty() {
         return Err(match caller {
             Some(c) => format!(
-                "no other agent CLI is installed (caller is {}; install `codex` or `claude`)",
+                "no other agent CLI is installed and turned on in Settings (caller is {}; install `codex` or `claude`)",
                 c.name()
             ),
-            None => "neither `codex` nor `claude` is installed".into(),
+            None => "neither `codex` nor `claude` is installed and turned on in Settings".into(),
         });
     }
     // Prefer usable measured quota, then an unmeasured login, then a depleted login.
@@ -572,6 +585,15 @@ async fn choose_target(
         None => format!("{} is installed (quota unknown)", target.name()),
     };
     Ok((target, why, left.is_some()))
+}
+
+/// Agents an automatic delegation may pick: another one than the caller, turned on
+/// in Settings.
+fn automatic_targets(caller: Option<Target>, settings: &Settings) -> Vec<Target> {
+    [Target::Codex, Target::Claude]
+        .into_iter()
+        .filter(|t| Some(*t) != caller && target_enabled(settings, *t).is_ok())
+        .collect()
 }
 
 // ── remembered sub-sessions ──
@@ -1157,6 +1179,7 @@ pub async fn run(req: DelegateReq) -> Result<DelegateResult, String> {
         (None, Some(p)) => (p.target, "default delegation model".into(), false),
         (None, None) => choose_target(caller(), &saved, &settings, &cwd).await?,
     };
+    target_enabled(&settings, target)?;
     if !req.write && !target.enforces_read_only() {
         return Err(format!(
             "{} requires write access. Select a read-only capable delegation model or explicitly allow edits.",
@@ -1360,6 +1383,39 @@ mod tests {
             );
             assert!(!args_for(Target::Codex, resume, session).contains(&"-m".into()));
         }
+    }
+
+    #[test]
+    fn a_provider_turned_off_is_not_delegated_to() {
+        let settings = crate::settings::apply_patch(
+            &Default::default(),
+            &serde_json::json!({
+                "providers": {"claude": false},
+                "delegateModel": "claude/sonnet",
+                "sessionMeta": {"codex:one": {"delegateModel": "claude/opus"},
+                                "codex:two": {"delegateModel": "codex/test-model"}}
+            }),
+        )
+        .unwrap();
+        // The default delegate pointing at it falls back to automatic.
+        assert_eq!(preferred_model(&settings, None), None);
+        assert_eq!(preferred_model(&settings, Some("codex:one")), None);
+        assert!(!routing_instructions(&settings, None).contains("without --to"));
+        assert_eq!(
+            preferred_model(&settings, Some("codex:two")).map(|m| m.target),
+            Some(Target::Codex)
+        );
+        // Automatic delegation from Codex finds no candidate; from elsewhere only Codex.
+        assert!(automatic_targets(Some(Target::Codex), &settings).is_empty());
+        assert_eq!(automatic_targets(None, &settings), [Target::Codex]);
+        // An explicit pick is refused with the reason.
+        let err = target_enabled(&settings, Target::Claude).unwrap_err();
+        assert!(err.contains("turned off in Settings"), "{err}");
+        assert!(target_enabled(&settings, Target::Codex).is_ok());
+        assert_eq!(
+            automatic_targets(Some(Target::Codex), &Default::default()),
+            [Target::Claude]
+        );
     }
 
     #[tokio::test]

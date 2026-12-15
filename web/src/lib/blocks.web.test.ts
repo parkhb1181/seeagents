@@ -164,3 +164,23 @@ describe('web activity blocks', () => {
     ] });
   });
 });
+
+describe('stopped commands', () => {
+  it('marks calls cut off by a stop as stopped, not failed, and keeps real failures', () => {
+    const blocks = buildBlocks([
+      event(1, 'command', 'sleep 99', 'a'),
+      event(2, 'command', 'ls', 'b'),
+      event(3, 'command', 'false', 'c'),
+      event(4, 'result', '', 'a', true),
+      event(5, 'result', 'boom', 'c', true),
+      event(6, 'interrupted', ''),
+    ]);
+    const items = blocks.flatMap(b => b.kind === 'commands' ? b.items : []);
+    expect(items.map(i => [i.cmd, Boolean(i.stopped), i.failed])).toEqual([
+      ['sleep 99', true, false],
+      ['ls', true, false],
+      ['false', false, true],
+    ]);
+    expect(blocks.at(-1)?.kind).toBe('interrupted');
+  });
+});

@@ -43,6 +43,12 @@ result(next_prompt["id"], {"stopReason": "end_turn"})
     wait_until(|| live.borrow().done).await;
     assert!(!live.borrow().running);
     assert!(holds(&id).await);
+    // Stopped by the user: the board shows it stopped, not failed or done.
+    assert!(!turn_failed(&id));
+    assert_eq!(
+        crate::board::status::managed_end(turn_failed(&id), live::end_reason(AGY, &id)),
+        Some(crate::board::status::Status::Stopped)
+    );
 
     fake.send("after stop").await.unwrap();
     let next = fake.record("next").await;

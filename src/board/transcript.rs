@@ -134,12 +134,15 @@ static CODEX_RESULT_NOISE: LazyLock<Regex> = LazyLock::new(|| {
 /// A Codex command result as the person should read it: the command's own output
 /// without Codex's bookkeeping lines; a stopped or refused command shows nothing (the
 /// call is marked failed instead).
-fn codex_result_text(text: &str) -> String {
+fn codex_result_text(text: &str) -> (String, bool) {
     let t = text.trim();
     if t.starts_with("aborted by user") || t.contains("approval request failed") {
-        return String::new();
+        return (String::new(), true);
     }
-    CODEX_RESULT_NOISE.replace_all(text, "").trim().to_owned()
+    (
+        CODEX_RESULT_NOISE.replace_all(text, "").trim().to_owned(),
+        false,
+    )
 }
 
 fn codex_failed(value: &Value, depth: usize) -> bool {
@@ -736,27 +739,20 @@ fn mirror_of(record: &Value) -> Option<(&'static str, String)> {
 /// Emit a Claude user text: a recorded stop becomes an `interrupted` marker, never a
 /// message the person wrote.
 fn claude_user_text(emit: &mut Emitter, text: &str) {
-    if let Some(command) = tag_body(text, "bash-input") {
-        // A `!` shell command the person ran in Claude Code: a command card with its output.
-        let unescape = |s: &str| {
-            s.replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&quot;", "\"")
-                .replace("&#39;", "'")
-                .replace("&amp;", "&")
-        };
-        let output = [tag_body(text, "bash-stdout"), tag_body(text, "bash-stderr")]
-            .into_iter()
-            .flatten()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        emit.tool_use_id = format!("bash-input:{}", emit.offset);
-        emit.tool("Bash", &serde_json::json!({ "command": unescape(command) }));
-        emit.tool_use_id = format!("bash-input:{}", emit.offset);
-        emit.add("result", &unescape(&output), "", false);
+    if text.contains("<bash-input>") {
+        // `!` shell commands sent with (or as) the message: command cards with their
+        // output, then whatever the person wrote around them.
+        let (runs, words) = crate::sessions::split_shell_runs(text);
+        for (n, run) in runs.iter().enumerate() {
+            emit.tool_use_id = format!("bash-input:{}:{n}", emit.offset);
+            emit.tool("Bash", &serde_json::json!({ "command": run.command }));
+            emit.tool_use_id = format!("bash-input:{}:{n}", emit.offset);
+            emit.add("result", &run.output, "", run.failed);
+        }
         emit.tool_use_id.clear();
+        if !words.is_empty() {
+            emit.add("user", &words, "", false);
+        }
         return;
     }
     match crate::sessions::after_interruption(text) {
@@ -896,12 +892,12 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
                             Value::String(s) => (s.clone(), result_text(s)),
                             other => (other.to_string(), result_text_value(other)),
                         };
-                        let text = codex_result_text(&text);
+                        let (text, refused) = codex_result_text(&text);
                         emit.add(
                             "result",
                             &text,
                             "",
-                            codex_failed(&raw, 0) || CODEX_FAILED.is_match(&output),
+                            refused || codex_failed(&raw, 0) || CODEX_FAILED.is_match(&output),
                         );
                     }
                     _ => {}
@@ -2192,6 +2188,36 @@ pub(crate) mod tests {
         let shown: Vec<_> = events.iter().map(|e| (e.kind, e.text.as_str())).collect();
         assert!(!shown.iter().any(|(kind, _)| *kind == "user"), "{shown:?}");
         assert!(shown.contains(&("command", "ls & pwd")), "{shown:?}");
+        // The request sent with `!` runs stays a user message (one per run, in order).
+        let sent = vec![
+            json!({"type":"user","message":{"role":"user","content":"<bash-input>pwd</bash-input>\n<bash-stdout>/work</bash-stdout>\n\n<bash-input>false</bash-input>\n(exit code 1)\n\n이 폴더의 구조를 검토해줘."}}),
+        ];
+        let with_request = json_events(&records(&jsonl(&sent), 0));
+        let runs: Vec<_> = with_request
+            .iter()
+            .map(|e| (e.kind, e.text.as_str(), e.failed))
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                ("command", "pwd", false),
+                ("result", "/work", false),
+                ("command", "false", false),
+                ("result", "", true),
+                ("user", "이 폴더의 구조를 검토해줘.", false),
+            ]
+        );
+        assert_eq!(
+            crate::sessions::visible_user_text(
+                "<bash-input>pwd</bash-input>\n<bash-stdout>/w</bash-stdout>\n\n다음 요청"
+            )
+            .as_deref(),
+            Some("다음 요청")
+        );
+        assert_eq!(
+            crate::sessions::visible_user_text("<bash-input>pwd</bash-input>"),
+            None
+        );
         assert!(shown.contains(&("result", "a>b")), "{shown:?}");
         assert!(
             shown.contains(&("result", "Output too large.")),
@@ -2205,13 +2231,23 @@ pub(crate) mod tests {
             codex_result_text(
                 "Script completed\nWall time 0.4 seconds\nOutput:\n\nWarning: truncated output (original token count: 61502)\nTotal output lines: 4846\n\nsrc/main.rs"
             ),
-            "src/main.rs"
+            ("src/main.rs".to_owned(), false)
         );
         assert_eq!(
-            codex_result_text("Script running with cell ID 19\nWall time 1.0 seconds\nOutput:"),
+            codex_result_text("Script running with cell ID 19\nWall time 1.0 seconds\nOutput:").0,
             ""
         );
-        assert_eq!(codex_result_text("aborted by user after 1.2s"), "");
+        assert_eq!(
+            codex_result_text("aborted by user after 1.2s"),
+            (String::new(), true)
+        );
+        // A refused approval keeps its failure even though its text is hidden.
+        assert_eq!(
+            codex_result_text(
+                "exec_command failed: CreateProcess { message: \"Rejected(\\\"approval request failed\\\")\" }"
+            ),
+            (String::new(), true)
+        );
         assert!(CODEX_FAILED.is_match("Script failed\nWall time 0.0 seconds"));
         assert_eq!(
             agy_result_view("Command exited with code 1.\n\nCommand output:\nSyntaxError: x"),

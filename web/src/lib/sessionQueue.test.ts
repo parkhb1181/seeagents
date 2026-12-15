@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { canJoinRunningTurn, changeQueued, dispatchHead, sendQueuedNow, enqueue, queueEntries, queuedMessageMode, queueWait } from './sessionQueue';
+import { canJoinRunningTurn, changeQueued, dispatchHead, handedOff, moveQueued, sendQueuedNow, enqueue, queueEntries, queuedMessageMode, queueWait } from './sessionQueue';
 import type { QueueEntry } from './sessionQueue';
 import type { QueuedWork } from './sessionQueue';
 
@@ -112,4 +112,53 @@ it('names what the first queued item is waiting for', () => {
   expect(queueWait({ ...idle, ready: false })).toBe('offline');
   expect(queueWait({ ...idle, head: { ...head, phase: 'claimed' } })).toBe('check');
   expect(queueWait({ ...idle, head: { ...head, phase: 'claimed' }, executing: true })).toBe('sending');
+});
+
+it('moves what was queued behind a handoff to the new session, in order, for the new agent', async () => {
+  // Regression: a follow-up typed after `/handoff codex` stayed in the hidden Claude
+  // session's queue and was never sent.
+  vi.stubGlobal('navigator', {});
+  const from = 'claude:old', to = 'codex:new';
+  const handoff: QueuedWork = { kind: 'command', text: '/handoff codex', args: 'codex', command: { name: 'handoff', kind: 'app', scope: 'app', insert: '', description: '' } };
+  const chosen = (text: string): QueuedWork => ({ kind: 'message', text, joinTurn: true,
+    payload: { provider: 'claude', session_id: 'old', cwd: '/repo', prompt: text, model: 'opus', effort: 'high', fast: 'on', fork: true } });
+  enqueue(to, message('already there'), true);
+  for (const item of [handoff, chosen('테스트까지 실행해줘'), command, chosen('then commit')]) enqueue(from, item, true);
+  const [head] = queueEntries(from);
+  const retarget = (work: QueuedWork) => handedOff(work, { provider: 'codex', id: 'new' }, '/repo');
+  await dispatchHead(from, head.id, async () => true, async () => {
+    expect(await moveQueued(from, to, retarget)).toBe(3);
+  });
+  expect(queueEntries(from)).toEqual([]);
+  const moved = queueEntries(to);
+  expect(moved.map(entry => entry.text)).toEqual(['already there', '테스트까지 실행해줘', '/compact', 'then commit']);
+  expect(moved.every(entry => entry.phase === 'waiting')).toBe(true);
+  expect(moved[1]).toMatchObject({ kind: 'message', joinTurn: true });
+  expect(moved[1].kind === 'message' && moved[1].payload).toEqual({ provider: 'codex', session_id: 'new', cwd: '/repo', prompt: '테스트까지 실행해줘' });
+  // Each moved item is sent once, from its new queue.
+  const run = vi.fn(async () => {});
+  for (const row of moved) await Promise.all([1, 2].map(() => dispatchHead(to, row.id, async () => true, run)));
+  expect(run).toHaveBeenCalledTimes(4);
+  expect(queueEntries(to)).toEqual([]);
+});
+
+it('leaves an item being sent or awaiting a check in the old queue when handing off', async () => {
+  vi.stubGlobal('navigator', {});
+  const from = 'claude:busy', to = 'codex:busy';
+  for (const item of [message('claimed'), message('sending'), message('waiting')]) enqueue(from, item, true);
+  const [claimed, sending] = queueEntries(from);
+  await expect(dispatchHead(from, claimed.id, async () => true, async () => { throw Error('lost'); })).rejects.toThrow('lost');
+  await sendQueuedNow(from, sending.id, () => true, async () => {
+    await moveQueued(from, to, work => handedOff(work, { provider: 'codex', id: 'busy' }));
+  });
+  expect(queueEntries(from).map(entry => entry.text)).toEqual(['claimed']);
+  expect(queueEntries(to).map(entry => entry.text)).toEqual(['waiting']);
+});
+
+it('keeps the queue in place when nothing is moved (a failed handoff)', () => {
+  vi.stubGlobal('navigator', {});
+  enqueue('claude:failed', message('stay'), true);
+  expect(queueEntries('claude:failed').map(entry => entry.text)).toEqual(['stay']);
+  expect(queueEntries('codex:failed')).toEqual([]);
+  expect(handedOff(command, { provider: 'codex', id: 'x' })).toBe(command);
 });

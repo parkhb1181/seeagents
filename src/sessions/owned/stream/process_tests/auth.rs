@@ -26,21 +26,16 @@ printf '%s\n' '{"type":"result","is_error":false}'
 }
 
 #[tokio::test]
-async fn rejected_login_interrupts_once_and_reports_the_sign_in_error() {
+async fn rejected_login_lets_go_of_the_process_at_once() {
     for (status, attempt) in [(401, 3), (403, 1)] {
         let retry = json!({
             "type": "system", "subtype": "api_retry", "error_status": status, "attempt": attempt
         });
+        // No result and no idle follow the retries: the turn would hold the process.
         let script = r#"
 NEXT_PROCESS
 IFS= read -r user
 printf '%s\n' 'RETRY_FRAME' 'RETRY_FRAME'
-printf '%s\n' '{"type":"control_request","request_id":"after-rejection","request":{"subtype":"elicitation"}}'
-IFS= read -r interrupt
-printf '%s\n' "$interrupt" > interrupt
-IFS= read -r reply
-printf '%s\n' "$reply" > after-rejection
-printf '%s\n' '{"type":"result","is_error":true,"result":"Turn interrupted"}'
 IFS= read -r next
 printf '%s\n' "$next" > next-in-old-process
 "#
@@ -48,17 +43,10 @@ printf '%s\n' "$next" > next-in-old-process
         .replace("RETRY_FRAME", &retry.to_string());
         let fake = FakeClaude::new(&script);
         let p = ProviderKind::Claude;
-        let snapshot = live::subscribe(p, &fake.id);
         fake.start("first").await;
 
-        let interrupt = fake.read_json("interrupt").await;
-        assert_eq!(interrupt["type"], "control_request", "HTTP {status}");
-        assert_eq!(interrupt["request"]["subtype"], "interrupt");
-        let reply = fake.read_json("after-rejection").await;
-        assert_eq!(reply["type"], "control_response", "duplicate interrupt");
-        assert_eq!(reply["response"]["request_id"], "after-rejection");
-        wait_for("the interrupted turn to finish", || snapshot.borrow().done).await;
-        assert!(!is_busy(p, &fake.id));
+        fake.wait_exit().await;
+        assert!(!is_busy(p, &fake.id), "HTTP {status}");
         let k = key(p, &fake.id);
         assert_eq!(
             run_tracker()
@@ -68,10 +56,10 @@ printf '%s\n' "$next" > next-in-old-process
                 .get(&k)
                 .map(String::as_str),
             Some(SIGN_IN_FAILED),
-            "the interrupted result must preserve the login error for HTTP {status}"
+            "the exit must keep the login error for HTTP {status}"
         );
 
-        // The process holds the rejected token: the next message starts a new one.
+        // The process held the rejected token: the next message starts a new one.
         fake.send("retry after login").await;
         let next = fake.read_json("next").await;
         assert_eq!(next["type"], "user");
@@ -83,6 +71,47 @@ printf '%s\n' "$next" > next-in-old-process
         );
         assert!(!run_tracker().lock().unwrap().last_error.contains_key(&k));
     }
+}
+
+#[tokio::test]
+async fn revoked_login_in_a_busy_process_does_not_take_the_next_message() {
+    // Background tasks keep Claude busy after the revoked answer: no idle comes, and
+    // their notifications would start more turns on the same token.
+    let revoked = json!({
+        "type": "assistant", "error": "authentication_failed", "isApiErrorMessage": true,
+        "apiErrorStatus": 401,
+        "message": {"role": "assistant", "model": "<synthetic>", "content": [{"type": "text",
+            "text": "Failed to authenticate: OAuth token revoked."}]}
+    });
+    let script = format!(
+        r#"
+{NEXT_PROCESS}
+IFS= read -r user
+printf '%s\n' '{{"type":"system","subtype":"session_state_changed","state":"running"}}' '{revoked}'
+IFS= read -r next
+printf '%s\n' "$next" > next-in-old-process
+"#
+    );
+    let fake = FakeClaude::new(&script);
+    let p = ProviderKind::Claude;
+    fake.start("first").await;
+
+    fake.wait_exit().await;
+    let k = key(p, &fake.id);
+    assert_eq!(
+        run_tracker()
+            .lock()
+            .unwrap()
+            .last_error
+            .get(&k)
+            .map(String::as_str),
+        Some(SIGN_IN_FAILED)
+    );
+    fake.send("막힘?").await;
+    let next = fake.read_json("next").await;
+    assert_eq!(next["message"]["content"][0]["text"], "막힘?");
+    fake.wait_exit().await;
+    assert!(!fake.dir.join("next-in-old-process").exists());
 }
 
 /// A later start of the fake CLI: it answers one message and exits.

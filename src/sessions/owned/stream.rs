@@ -393,6 +393,9 @@ pub(super) struct Owned {
     bypass_ok: bool,
     /// Whether a turn runs in this process.
     in_turn: Arc<Turns>,
+    /// When the access token in its environment expires (a selected execution login):
+    /// the process cannot renew it, so `send` starts a new one on a newer token first.
+    login_expires: Option<i64>,
 }
 
 impl Owned {
@@ -423,6 +426,9 @@ pub(super) struct Turns {
     /// Counts the stops asked of this process, so a send whose write failed can tell
     /// that the user stopped it meanwhile (and not start the message again).
     stops: AtomicU64,
+    /// Claude rejected the login this process was started with (a revoked or expired
+    /// token): it is let go at once, and its exit says to sign in again.
+    login_rejected: std::sync::atomic::AtomicBool,
 }
 
 /// What we know of a process's turns. The pure part of `Turns`.
@@ -627,7 +633,15 @@ impl Turns {
             retired: std::sync::atomic::AtomicBool::new(false),
             replaced: std::sync::atomic::AtomicBool::new(false),
             stops: AtomicU64::new(0),
+            login_rejected: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+    /// Marks the login rejected; `true` the first time.
+    fn reject_login(&self) -> bool {
+        !self.login_rejected.swap(true, Ordering::SeqCst)
+    }
+    fn login_rejected(&self) -> bool {
+        self.login_rejected.load(Ordering::SeqCst)
     }
     fn replace(&self) {
         self.replaced.store(true, Ordering::SeqCst);
@@ -751,6 +765,8 @@ pub async fn send(
     let mut profile = None;
     let mut retry: Option<(Arc<Turns>, u64)> = None;
     let mut dispatch = None;
+    // The process whose login was checked for a newer token, and whether it has one.
+    let mut renew: Option<(u32, bool)> = None;
     let mut owned = loop {
         let mut owned = OWNED.lock().await;
         if retry
@@ -794,6 +810,30 @@ pub async fn send(
                 return Err("the session was stopped before it took the message".into());
             }
             continue;
+        }
+        // Its token expires soon and cannot be renewed in the process: an idle one is
+        // replaced by one on the newer login, when there is one by now. A busy one
+        // keeps the message (a rejected login lets it go anyway).
+        if let Some(expires) = run
+            .login_expires
+            .filter(|e| *e < chrono::Utc::now().timestamp() + crate::provider_login::RENEW_BEFORE)
+            && idle(&k, run)
+        {
+            match renew {
+                Some((pid, true)) if pid == run.pid => {
+                    tracing::info!(key = %k, "renewing a process whose login expires soon");
+                    end_process(run);
+                    continue;
+                }
+                Some((pid, _)) if pid == run.pid => {}
+                _ => {
+                    let pid = run.pid;
+                    drop(owned);
+                    let newer = crate::provider_login::newer_login(provider, expires).await;
+                    renew = Some((pid, newer));
+                    continue;
+                }
+            }
         }
         // A different model or effort needs a new process; a turn in flight keeps
         // the old one (the message then runs with the settings it already has).
@@ -1227,7 +1267,7 @@ async fn spawn(
         }
         cmd.env(var, dir);
     }
-    crate::provider_login::configure(&mut cmd, provider).await?;
+    let login_expires = crate::provider_login::configure_login(&mut cmd, provider).await?;
     match cli {
         Cli::Claude => {
             let session = fork_to
@@ -1323,6 +1363,7 @@ async fn spawn(
         mode,
         args,
         in_turn: in_turn.clone(),
+        login_expires,
     };
     // Known now (resume / fork), or learned from the output (a new conversation):
     // then the reader holds the process until the id arrives and registers it.
@@ -1386,8 +1427,6 @@ async fn spawn(
         checkpoint,
         asks: HashMap::new(),
         in_turn,
-        auth_stopped: false,
-        relogin: false,
         turn_failed: false,
         named,
     };
@@ -1521,6 +1560,13 @@ async fn spawn(
             }
             _ => err,
         };
+        // Let go for a rejected login: what the session shows is the sign-in error,
+        // not the exit it was ended with.
+        let (failed, err) = if reader.in_turn.login_rejected() {
+            (true, SIGN_IN_FAILED.to_owned())
+        } else {
+            (failed, err)
+        };
         // Ended by the user's stop: not a failure of the session.
         let cancelled = run_tracker()
             .lock()
@@ -1590,11 +1636,6 @@ struct Reader {
     /// Claude control request id → approval id, while it waits.
     asks: HashMap<String, String>,
     in_turn: Arc<Turns>,
-    /// This turn was already stopped for a rejected login.
-    auth_stopped: bool,
-    /// Claude rejected the login this process started with: it is let go once its
-    /// turn is over, so the next message starts one with the current login.
-    relogin: bool,
     /// Claude's last `result` failed (or followed a stop) while it still ran: its
     /// coming idle ends the turn as interrupted.
     turn_failed: bool,
@@ -1659,12 +1700,6 @@ impl Reader {
             self.in_turn.with(|t| t.state(state));
             let busy = self.in_turn.busy();
             set_busy(provider, &id, busy);
-            if !busy {
-                self.auth_stopped = false;
-                if self.relogin {
-                    self.let_go_for_login(provider, &id).await;
-                }
-            }
         }
         if seen.output && self.in_turn.with(TurnState::output) {
             // Claude resumed on its own (no state events to say so).
@@ -1672,17 +1707,11 @@ impl Reader {
             live::apply(provider, &id, live::Ev::Running);
         }
         if let Some(end) = seen.end {
-            // Read before the process may be let go below.
-            let login_rejected = self.relogin;
             self.in_turn.with(|t| t.result(&seen.answered));
             // A queued message's turn may already be running.
             let busy = self.in_turn.busy();
             set_busy(provider, &id, busy);
             if !busy {
-                self.auth_stopped = false;
-                if self.relogin {
-                    self.let_go_for_login(provider, &id).await;
-                }
                 // Claude's idle state ends the live turn when it reports one.
                 if cli == Cli::Claude && !self.in_turn.reported() {
                     live::apply(provider, &id, live::Ev::End);
@@ -1704,11 +1733,7 @@ impl Reader {
             if let Some(msg) = end
                 && !cancelled
             {
-                set_error(
-                    provider,
-                    &id,
-                    if login_rejected { SIGN_IN_FAILED } else { &msg },
-                );
+                set_error(provider, &id, &msg);
             }
         }
     }
@@ -1806,43 +1831,26 @@ impl Reader {
         if let Some(mode) = reported_mode(v) {
             self.claude_mode_changed(id, mode).await;
         }
-        // A rejected login retries forever: stop the turn once and say so.
+        // A rejected login (one that retries forever, or Claude's answer to a revoked
+        // or invalid token): the process keeps the token from its environment, so every
+        // later call fails the same way, its background tasks' included, and nothing it
+        // still runs can finish. It is let go at once, not when it goes idle (background
+        // work may keep it busy for long), so the next message starts a new one with
+        // the current login.
         // Follows Orca (stablyai/orca, MIT): src/main/claude/structured/lifecycle/claude-structured-event-delivery.ts
-        if let Some(status) = auth_retry_status(v)
-            && !self.auth_stopped
+        if let Some(status) = auth_retry_status(v).or_else(|| auth_error_status(v))
+            && self.in_turn.reject_login()
         {
-            self.auth_stopped = true;
-            self.login_rejected();
-            tracing::warn!(session = %id, status, "Claude rejected its login; stopping the turn");
-            if stop_of(provider, id, Some(self.pid)).await {
-                set_error(provider, id, SIGN_IN_FAILED);
-            }
-        }
-        if let Some(status) = auth_error_status(v)
-            && !self.relogin
-        {
-            self.login_rejected();
-            tracing::warn!(session = %id, status, "Claude rejected its login; restarting after the turn");
+            crate::provider_login::login_rejected(provider);
+            tracing::warn!(session = %id, status, "Claude rejected its login; letting go of the process");
             set_error(provider, id, SIGN_IN_FAILED);
+            let owned = OWNED.lock().await;
+            if let Some(run) = owned.get(&key(provider, id)).filter(|r| r.pid == self.pid) {
+                end_process(run);
+            }
+            return true;
         }
         false
-    }
-
-    /// The login this process runs on was rejected: a new one is needed.
-    fn login_rejected(&mut self) {
-        self.relogin = true;
-        crate::provider_login::login_rejected(self.provider);
-    }
-
-    /// Let go of this process once its turn is over: its environment holds the
-    /// rejected token, and only a new process reads the current login.
-    async fn let_go_for_login(&mut self, provider: ProviderKind, id: &str) {
-        self.relogin = false;
-        let owned = OWNED.lock().await;
-        if let Some(run) = owned.get(&key(provider, id)).filter(|r| r.pid == self.pid) {
-            tracing::info!(session = %id, "letting go of a process with a rejected login");
-            end_process(run);
-        }
     }
 
     /// Claude switched its permission mode itself (an approved plan leaves `plan`):
@@ -3234,8 +3242,6 @@ mod tests {
             checkpoint: None,
             asks: HashMap::new(),
             in_turn: Arc::new(Turns::started(new_uuid())),
-            auth_stopped: false,
-            relogin: false,
             turn_failed: false,
             named: None,
         }

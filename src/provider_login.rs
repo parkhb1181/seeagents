@@ -47,14 +47,21 @@ fn clear_rejected(id: &str) {
         .unwrap_or_else(|e| e.into_inner())
         .retain(|r| r != id);
 }
+/// How long before its token expires a Claude process is renewed (`newer_login`), and
+/// a new one is started on a newer token when there is one: a process gets only the
+/// access token, which it cannot renew itself.
+pub const RENEW_BEFORE: i64 = 10 * 60;
+fn expires_at(account: &AccountRecord) -> Option<i64> {
+    account.credentials.as_ref().and_then(|c| c.expires_at)
+}
 /// The stored token cannot be used as it is: near its expiry, or rejected.
 fn needs_new_token(account: &AccountRecord, now: i64) -> bool {
-    is_rejected(&account.id)
-        || account
-            .credentials
-            .as_ref()
-            .and_then(|c| c.expires_at)
-            .is_some_and(|e| e < now + 90)
+    is_rejected(&account.id) || expires_at(account).is_some_and(|e| e < now + 90)
+}
+/// The stored token still works, but expires within `RENEW_BEFORE`: a newer one is
+/// looked for, and the current one kept if there is none yet.
+fn wants_new_token(account: &AccountRecord, now: i64) -> bool {
+    expires_at(account).is_some_and(|e| e < now + RENEW_BEFORE)
 }
 pub fn init(dir: &Path, store: &Arc<Store>, http: &reqwest::Client) {
     *SOURCE.write().unwrap_or_else(|e| e.into_inner()) = Some(Source {
@@ -188,41 +195,78 @@ async fn credential(p: ProviderKind, id: &str) -> Result<AccountRecord, String> 
         return Ok(account);
     }
     let now = Utc::now().timestamp();
-    if needs_new_token(&account, now) {
+    let needed = needs_new_token(&account, now);
+    if needed || wants_new_token(&account, now) {
         let before = account.clone();
         if account.source != AccountSource::OAuth {
             // A local Claude Code login: the CLI may have saved a newer token since.
             if p != ProviderKind::Claude {
-                return Err("quota_account_reconnect".into());
+                return if needed {
+                    Err("quota_account_reconnect".into())
+                } else {
+                    Ok(account)
+                };
             }
-            claude::reread_local(&http, &mut account)
-                .await
-                .map_err(|_| "quota_account_reconnect")?;
+            if claude::reread_local(&http, &mut account).await.is_err() {
+                // Not renewed by Claude Code yet: the current token still works.
+                return if needed {
+                    Err("quota_account_reconnect".into())
+                } else {
+                    Ok(before)
+                };
+            }
             crate::server::save_account_refresh(&store, &before, account).await?;
             clear_rejected(id);
             return Ok(read().await?);
         }
-        match p {
+        let refreshed = match p {
             ProviderKind::Claude => claude::refresh_oauth_token(&http, &mut account).await,
             ProviderKind::Antigravity => {
                 antigravity::refresh_google_token(&http, &mut account).await
             }
             _ => return Err("quota_account_unavailable".into()),
+        };
+        if refreshed.is_err() {
+            // Renewed early only: the current token still works.
+            return if needed {
+                Err("quota_account_reconnect".into())
+            } else {
+                Ok(before)
+            };
         }
-        .map_err(|_| "quota_account_reconnect")?;
         crate::server::save_account_refresh(&store, &before, account).await?;
         clear_rejected(id);
         account = read().await?;
     }
     Ok(account)
 }
+/// Whether the selected login now has a token that expires later than `than` (the
+/// expiry of the token a running process was started with). It renews the stored
+/// token first when that one is near its expiry.
+pub async fn newer_login(p: ProviderKind, than: i64) -> bool {
+    let Ok(Some(id)) = selection(p) else {
+        return false;
+    };
+    credential(p, &id)
+        .await
+        .ok()
+        .and_then(|a| expires_at(&a))
+        .is_some_and(|e| e > than)
+}
 pub async fn configure(cmd: &mut tokio::process::Command, p: ProviderKind) -> Result<(), String> {
+    configure_login(cmd, p).await.map(|_| ())
+}
+/// `configure`, and when the process gets an access token, when that token expires.
+pub async fn configure_login(
+    cmd: &mut tokio::process::Command,
+    p: ProviderKind,
+) -> Result<Option<i64>, String> {
     let Some(id) = selection(p)? else {
-        return Ok(());
+        return Ok(None);
     };
     let account = credential(p, &id).await?;
     if native_agy(&account) {
-        return Ok(());
+        return Ok(None);
     }
     let c = account.credentials.ok_or("quota_account_unavailable")?;
     let token = c.access_token.ok_or("quota_account_unavailable")?;
@@ -239,7 +283,7 @@ pub async fn configure(cmd: &mut tokio::process::Command, p: ProviderKind) -> Re
             cmd.env_remove(k);
         }
         cmd.env("CLAUDE_CODE_OAUTH_TOKEN", token);
-        return Ok(());
+        return Ok(c.expires_at);
     }
     use sha2::{Digest, Sha256};
     let dir = root()
@@ -299,7 +343,7 @@ pub async fn configure(cmd: &mut tokio::process::Command, p: ProviderKind) -> Re
         .env("USERPROFILE", &dir)
         .env("GEMINI_HOME", &gemini)
         .env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
-    Ok(())
+    Ok(None)
 }
 
 /// agy reads the user's own setup from `~/.gemini/config` (skills, MCP servers,
@@ -352,7 +396,10 @@ fn keep_user_home_tools(cmd: &mut tokio::process::Command, fake_home: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{clear_rejected, mark_rejected, needs_new_token, share_agy_config};
+    use super::{
+        RENEW_BEFORE, clear_rejected, mark_rejected, needs_new_token, share_agy_config,
+        wants_new_token,
+    };
     use crate::models::AccountRecord;
     use std::fs;
 
@@ -378,6 +425,23 @@ mod tests {
         );
         clear_rejected(&id);
         assert!(!needs_new_token(&account(now + 3600), now));
+    }
+
+    #[test]
+    fn a_login_near_its_expiry_is_renewed_early_but_still_used() {
+        let now = 1_000_000;
+        let account = |expires_at: i64| -> AccountRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": "claude-local-account-early", "label": "x", "provider": "claude",
+                "source": "local_auto", "enabled": true,
+                "credentials": {"access_token": "t", "expires_at": expires_at},
+            }))
+            .unwrap()
+        };
+        let soon = account(now + RENEW_BEFORE - 60);
+        assert!(wants_new_token(&soon, now), "a newer token is looked for");
+        assert!(!needs_new_token(&soon, now), "the current one still works");
+        assert!(!wants_new_token(&account(now + RENEW_BEFORE + 60), now));
     }
 
     #[test]

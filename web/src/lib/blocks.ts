@@ -425,6 +425,9 @@ export interface StreamBlocks {
   chunkStart: number;
 }
 
+/** A Markdown heading line (`# ` … `###### `). Only unindented, so list items keep theirs. */
+export const ATX_HEADING = /^#{1,6}(?:[ \t]|$)/;
+
 export function streamBlocks(text: string, previous?: StreamBlocks, visible = text.length): StreamBlocks {
   const base = previous && visible >= previous.visible &&
     (text === previous.text || text.startsWith(previous.text.slice(0, previous.visible))) ? previous : undefined;
@@ -443,6 +446,11 @@ export function streamBlocks(text: string, previous?: StreamBlocks, visible = te
       else if (mark[0] === fence[0] && mark.length >= fence.length) fence = null;
     } else if (!fence && !line.trim()) {
       if (lineStart > chunkStart) added.push(text.slice(chunkStart, lineStart - 1));
+      chunkStart = end + 1;
+    } else if (!fence && ATX_HEADING.test(line)) {
+      // A heading is a block of its own: render it as soon as its line ends.
+      if (lineStart > chunkStart) added.push(text.slice(chunkStart, lineStart - 1));
+      added.push(line);
       chunkStart = end + 1;
     }
     lineStart = end + 1;

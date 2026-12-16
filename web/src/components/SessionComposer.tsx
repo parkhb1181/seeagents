@@ -1116,6 +1116,13 @@ export const SessionComposer = memo(function SessionComposer({
         {!bash && <VoiceInput key={key} disabled={locked || busy || !phoneActive} onText={(words) => setText((cur) => cur.trim() ? `${cur.trimEnd()} ${words}` : words)} />}
       </div>
       <ComposerFooter session={session} compacting={compacting || requestCompact}
+        note={compacting
+          ? t('ctx.compacting')
+          : compacted && compacted.at > 0
+            ? t(compacted.auto ? 'ctx.doneAuto' : 'ctx.done', {
+                sizes: compacted.before && compacted.after ? ` · ${fmtTokens(compacted.before)} → ${fmtTokens(compacted.after)}` : '',
+              })
+            : undefined}
         agents={onAgent && <SessionAgents session={session} className="foot-agents" placement="above" onOpen={onAgent} />}
         model={list && <ModelCard
           list={list}
@@ -1134,18 +1141,6 @@ export const SessionComposer = memo(function SessionComposer({
             : <PermissionLoad failed={draftPermission.failed} retry={draftPermission.retry} />
           : !live && <PermissionBar provider={session.provider} sessionId={session.id} />)}
       />
-      {(compacting || (compacted && compacted.at > 0)) && (
-        <p className="compact-note muted small" role="status">
-          {compacting
-            ? t('ctx.compacting')
-            : t(compacted?.auto ? 'ctx.doneAuto' : 'ctx.done', {
-                sizes:
-                  compacted?.before && compacted.after
-                    ? ` · ${fmtTokens(compacted.before)} → ${fmtTokens(compacted.after)}`
-                    : '',
-              })}
-        </p>
-      )}
       {handoffTarget && (
         <ConfirmDialog title={t('composer.handoffTitle', { name: agentNames[handoffTarget] })} onClose={() => setHandoffTarget(null)}
           confirmLabel={t('composer.handoffConfirm')} confirmVariant="primary" busy={busy} busyLabel={t('handover.pending')}

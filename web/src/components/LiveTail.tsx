@@ -7,7 +7,7 @@ import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useSyncE
 import { AuthHelpContext, AuthNotice } from './AuthNotice';
 import { isAuthFailure } from '../lib/authFailure';
 import { useT } from '../i18n';
-import { streamBlocks, type StreamBlocks, type Block } from '../lib/blocks';
+import { ATX_HEADING, streamBlocks, type StreamBlocks, type Block } from '../lib/blocks';
 import { after, normalize, REPLY_CORRELATION_MS, replyRecord, sameMessage, segmentKey, type EventCursor, type Pending } from '../lib/live';
 import { NO_STORE, useLiveSelect, useTypewriter, type LiveReply, type LiveStore } from '../lib/useLive';
 import { phoneMode } from '../lib/phone';
@@ -21,10 +21,18 @@ const StreamChunk = memo(function StreamChunk({ text }: { text: string }) {
 });
 
 /** The growing paragraph of a streaming reply: plain text, so no Markdown parse each frame. */
-function PlainTail({ text }: { text: string }) {
+export function PlainTail({ text }: { text: string }) {
+  // Finished heading lines are chunks of their own, so only the line being typed
+  // can be one: show it as a heading now, not as raw `## …` until it ends.
+  const cut = text.lastIndexOf('\n') + 1;
+  const last = text.slice(cut);
+  const level = ATX_HEADING.test(last) ? /^#+/.exec(last)![0].length : 0;
+  const Heading = `h${level}` as 'h1';
+  const before = level ? text.slice(0, Math.max(cut - 1, 0)) : text;
   return (
     <div className="md md-plain">
-      <p>{text}</p>
+      {before.trim() && <p>{before}</p>}
+      {level > 0 && <Heading>{last.slice(level).replace(/\s+#+\s*$/, '').trim()}</Heading>}
     </div>
   );
 }

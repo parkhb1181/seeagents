@@ -6,6 +6,7 @@ import { api } from '../api';
 import { newReceiptId, writeRecoveryRow } from './recoveryStorage';
 import { Lru } from './share';
 import type { Approval, ChatEvent } from '../types';
+import { ATX_HEADING } from './blocks';
 
 /** What `GET /api/sessions/{provider}/{id}/live` sends on every change. */
 export interface LiveSnapshot {
@@ -537,6 +538,11 @@ export function splitStable(text: string): { done: string[]; tail: string } {
       if (chunk.trim()) done.push(chunk);
       start = i + 1;
     } else if (fence === null && line.trim() === '' && i === start) {
+      start = i + 1;
+    } else if (fence === null && ATX_HEADING.test(line)) {
+      const chunk = lines.slice(start, i).join('\n');
+      if (chunk.trim()) done.push(chunk);
+      done.push(line);
       start = i + 1;
     }
   }

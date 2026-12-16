@@ -33,7 +33,10 @@ it('opens the bottom control upward and accents only the running state', () => {
 it('reserves the action row plus 16px at the scroll end, including on phones and short desktop panes', () => {
   const tx = css.match(/\.tx\s*\{([^}]+)\}/)?.[1];
   expect(tx).toContain('--tx-end-space: calc(26px + var(--space-6));');
-  expect(tx).toContain('padding-block: var(--space-6) var(--tx-end-space);');
+  // The working line (or its hidden placeholder) and its gap are part of that space.
+  expect(tx).toContain('padding-block: var(--space-6) max(0px, calc(var(--tx-end-space) - var(--tx-live-h) - var(--space-6)));');
+  expect(css).toMatch(/\.tx-live-idle\s*\{[^}]*flex: 0 0 var\(--tx-live-h\);[^}]*visibility: hidden;/);
+  expect(css).toMatch(/\.tx-live\s*\{\s*height: var\(--tx-live-h\);/);
   expect(tx).toContain('scroll-padding-block-end: var(--tx-end-space);');
   expect(css).toMatch(/\.tx-inner > \.tx-msg:not\(\.tx-msg-user\):not\(:has\(~ \.tx-msg:not\(\.tx-msg-user\)\)\) > \.tx-acts\s*\{\s*opacity: 1;/);
   const phoneTx = phone.match(/\.phone-stack \.tx\s*\{([^}]+)\}/g)?.at(-1);

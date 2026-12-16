@@ -67,11 +67,13 @@ function ConnectionStatus({ feed, state, reconnect, waiting }: {
   }, [lost, waiting, outage]);
   const message = auth ? (phoneMode() ? 'phoneApp.revoked' : 'tx.reauth') : lost ? 'tx.disconnected' : historyFailed ? 'tx.historyUnavailable' : waiting ? 'tx.awaitingRecord' :
     connection === 'connecting' ? 'tx.connecting' : null;
-  return <div className="tx-connection">
+  // The body is laid out in the row on a computer; on a phone it floats over the
+  // conversation when its buttons need more room than the row (see phone.css).
+  return <div className="tx-connection"><div className="tx-connection-body">
     <span role="status" title={message ? t(message) : undefined}>{lost && !auth && sinceLastFrame !== undefined ? t('tx.recoveringSince', { n: sinceLastFrame }) : message ? t(message) : ''}</span>
     {(auth || long && lost) && <button type="button" className="link-btn" onClick={reconnect}>{t('tx.reconnect')}</button>}
     {(auth || historyFailed || long && (lost || waiting)) && <button type="button" className="link-btn" onClick={state.refresh}>{t('tx.reloadHistory')}</button>}
-  </div>;
+  </div></div>;
 }
 
 export const Transcript = memo(function Transcript({
@@ -378,7 +380,9 @@ export const Transcript = memo(function Transcript({
               ))}
             </LiveTail>
           </RecapTargetContext.Provider>
-          {working && !changesOnly && (
+          {/* Always laid out (hidden when idle), so a turn starting or stopping does not
+              move the conversation. */}
+          {!changesOnly && (working ? (
             <span className="tx-live" role="status">
               <span className="typing" aria-hidden="true">
                 <span />
@@ -390,7 +394,7 @@ export const Transcript = memo(function Transcript({
               }) : t(pending.some(p => p.state === 'sending' || p.state === 'sent') ? 'tx.activity.thinking'
                 : activityLabel(blocks.at(-1), state.events.at(-1), showing && !waiting))}</span>
             </span>
-          )}
+          ) : <span className="tx-live-idle" aria-hidden="true" />)}
         </div>
       </div>
       </EarlierScrollAnchor>

@@ -74,20 +74,24 @@ const snapshots = new Map<string, LiveSnapshot>();
 const empty: LiveSnapshot = { version: 0, running: false, user: null, text: '', done: false, segment: 0 };
 const subscribers = new Map<string, Set<(s: LiveSnapshot) => void>>();
 const replies = new Map<string, Promise<void>>();
+/** Sessions whose streaming reply was stopped from the composer. */
+const stopRequests = new Set<string>();
 const REPLY =
   'Sure — here is the plan.\n\n1. Read the transcript poller and find where it waits.\n2. Stream the reply while it is written, so nothing jumps.\n\n```ts\nconst live = useLiveFeed(ref, enabled);\n```\n\nThat keeps the view **smooth** while the file catches up.';
 
-function appendExtra(key: string, kind: string, text: string) {
+function appendExtra(key: string, kind: string, text: string, turn_id?: string) {
   const list = extra.get(key) ?? [];
-  list.push({ offset: 1_000_000 + list.length, index: 0, kind, text, file: '', failed: false, timestamp: new Date().toISOString() });
+  list.push({ offset: 1_000_000 + list.length, index: 0, kind, text, file: '', failed: false, timestamp: new Date().toISOString(), ...(turn_id ? { turn_id } : {}) });
   extra.set(key, list);
 }
 
 async function mockReply(key: string, prompt: string, at: number) {
   const user = { text: prompt, at };
   const segment = (snapshots.get(key)?.segment ?? 0) + 1;
-  const publish = (text: string, done: boolean) => {
-    const next = { text, done, running: !done, user, segment, version: (snapshots.get(key)?.version ?? 0) + 1 };
+  const turn_id = `mock-turn-${segment}`;
+  stopRequests.delete(key);
+  const publish = (text: string, done: boolean, end_reason?: 'interrupted') => {
+    const next: LiveSnapshot = { text, done, running: !done, user, segment, turn_id, version: (snapshots.get(key)?.version ?? 0) + 1, ...(end_reason ? { end_reason } : {}) };
     snapshots.set(key, next);
     for (const observer of subscribers.get(key) ?? []) observer(next);
   };
@@ -98,6 +102,13 @@ async function mockReply(key: string, prompt: string, at: number) {
   await delay(700);
   let i = 0;
   while (i < reply.length) {
+    if (stopRequests.delete(key)) {
+      publish(reply.slice(0, i), true, 'interrupted');
+      await delay(1200);
+      if (i) appendExtra(key, 'assistant', reply.slice(0, i), turn_id);
+      appendExtra(key, 'interrupted', '', turn_id);
+      return;
+    }
     i = Math.min(reply.length, i + 4 + Math.floor(Math.random() * 40));
     publish(reply.slice(0, i), false);
     await delay(80 + Math.random() * 260);
@@ -450,7 +461,10 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
       void queued.finally(() => { if (replies.get(key) === queued) replies.delete(key); });
       return { ok: true, mode: running ? 'native_cli_queued' : 'native_cli', target: 'mock', auto_sent: true, hint: null };
     }
-    if (seg[1] === 'stop') return { ok: true, stopped: true };
+    if (seg[1] === 'stop') {
+      stopRequests.add(`${data.provider}:${data.session_id}`);
+      return { ok: true, stopped: true };
+    }
     if (seg[1] === 'handoff') {
       const source = findSession(String(data.provider), String(data.session_id));
       const account = accounts.find((a) => a.enabled && a.provider === data.provider && profileStates.get(a.id) === 'ready');

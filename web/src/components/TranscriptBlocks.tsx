@@ -233,9 +233,14 @@ export interface PromptActions {
   onResend: (text: string) => void;
 }
 
+/** Whether a prompt is clipped until expanded (shared with the bubble shown before it is recorded). */
+export function isLongUserText(text: string) {
+  return text.length > USER_CLIP_CHARS || text.split('\n').length > USER_CLIP_LINES;
+}
+
 function UserBubble({ text, at, actions, editOnly, rewind, chapter, messageKey }: { text: string; at?: string; actions?: PromptActions; editOnly?: boolean; rewind?: () => void; chapter?: ReactNode; messageKey?: string }) {
   const { t } = useT();
-  const long = text.length > USER_CLIP_CHARS || text.split('\n').length > USER_CLIP_LINES;
+  const long = isLongUserText(text);
   const [open, setOpen] = useState(false);
   const clipped = long && !open;
   return (
@@ -276,7 +281,7 @@ export function shortPath(path: string, keep = 3): string {
 }
 
 /** "Open" buttons for web addresses in an agent's message (dev servers first-class). */
-function LinkButtons({ text }: { text: string }) {
+export function LinkButtons({ text }: { text: string }) {
   const { t } = useT();
   const onPhone = phoneMode();
   // A phone cannot reach this computer's localhost.

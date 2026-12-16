@@ -75,12 +75,14 @@ export function ReturnRecap({ session, state, feed, reading, onReveal }: {
       card.scrollIntoView({ block: 'nearest' });
     }
   };
-  return <aside className="return-recap" ref={region} aria-label={t('agents.returnTitle')}>
+  // Floats over the top of the conversation (see .pane-overlay), so appearing on return
+  // or disappearing when the window loses focus does not move it.
+  return <div className="pane-overlay"><aside className="return-recap" ref={region} aria-label={t('agents.returnTitle')}>
     <strong>{t('agents.returnTitle')}</strong>
     {summary.partial && <small>{t('agents.returnPartial')}</small>}
     {summary.fileTarget && <button type="button" className="link-btn" onClick={() => onReveal({ ...summary.fileTarget! })}>{t('agents.files', { n: summary.files })}</button>}
     {summary.failureTarget && <button type="button" className="link-btn" onClick={() => onReveal({ ...summary.failureTarget! })}>{t('agents.failures', { n: summary.failures })}</button>}
     {pending > 0 && <button type="button" className="link-btn" onClick={showRequest}>{t('agents.waiting', { n: pending })}</button>}
     <IconButton className="icon-sm" label={t('common.close')} onClick={() => setSummary(null)}><X size={13} aria-hidden="true" /></IconButton>
-  </aside>;
+  </aside></div>;
 }

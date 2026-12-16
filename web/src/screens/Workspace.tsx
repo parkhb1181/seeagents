@@ -944,7 +944,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   return (
     <div className={`app${drag ? ' dragging' : ''}`}>
       {board.error && (board.data || needsLogin && count > 0) && (
-        <p className="banner" role="status">
+        <p className="banner banner-float" role="status">
           {t(refreshErrorStatus(board.error))}
         </p>
       )}

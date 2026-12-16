@@ -253,5 +253,5 @@
 .agent-model-choice { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 10px; border-top: 1px solid var(--border); font-size: var(--font-size-meta); color: var(--text-2); }
 .agent-model-choice select { width: auto; max-width: 55%; min-width: 0; }
 
-.return-recap { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 5px 12px; border-bottom: 1px solid var(--border); font-size: var(--font-size-meta); color: var(--text-2); }
+.return-recap { background: var(--surface); display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 5px 12px; border-bottom: 1px solid var(--border); font-size: var(--font-size-meta); color: var(--text-2); }
 .return-recap > .icon-btn { margin-inline-start: auto; }

@@ -108,7 +108,18 @@ html.phone-viewport.phone-keyboard #root { padding-bottom: 0; }
 .phone-stack .icon-btn, .phone-stack .btn, .phone-stack .notices-fold { min-height: 44px; }
 .phone-stack .icon-btn { min-width: 44px; }
 .phone-stack .tx-acts .icon-btn { flex-basis: 44px; }
-.phone-stack .tx-connection { flex-basis: auto; min-height: 24px; flex-wrap: wrap; white-space: normal; overflow: hidden; }
+/* The empty action row held under a reply or message before it is recorded matches the real one. */
+.phone-stack .tx-acts { min-height: 44px; }
+/* A fixed 24px row; a long status or the reconnect buttons float over the top of
+   the conversation instead of growing the row and pushing it down. */
+.phone-stack .tx-connection { flex: 0 0 24px; display: block; position: relative; z-index: 5; overflow: visible; padding: 0; }
+.phone-stack .tx-connection-body {
+  position: absolute; top: 0; inset-inline: 0;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0 .6rem;
+  min-height: 24px; padding-inline: .8rem;
+  white-space: normal;
+}
+.phone-stack .tx-connection-body:has(.link-btn) { min-height: 44px; background: var(--surface); box-shadow: var(--shadow-popover); }
 .phone-stack .approvals, .phone-stack .notices { max-height: min(35dvh, 220px); overflow-y: auto; }
 .phone-stack .approval-actions .btn { white-space: normal; }
 .phone-stack .approval, .phone-stack .approval-text { min-width: 0; overflow-wrap: anywhere; }
@@ -127,7 +138,6 @@ html.phone-viewport.phone-keyboard #root { padding-bottom: 0; }
 .phone-stack .attach-strip { max-height: 80px; overflow-y: auto; }
 .phone-stack .menu button, .phone-stack .link-btn, .phone-stack .chapter-list button { min-height: 44px; }
 .phone-stack .tx-connection .link-btn { min-height: 32px; }
-.phone-stack .tx-connection:has(.link-btn) { min-height: 44px; }
 
 .phone-stack .phone-loading-chat { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
 .phone-stack .pane-head > .phone-back { color: var(--text); }

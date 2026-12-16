@@ -92,7 +92,8 @@ export function RunningElapsed({ startedAt }: { startedAt: number | null }) {
     return () => { clearInterval(id); document.removeEventListener('visibilitychange', tick); };
   }, [startedAt]);
   if (startedAt === null) return null;
-  return <> · {fmtDuration(Math.max(0, (now - startedAt) / 1000), lang)}</>;
+  // Fixed-width digits and a minimum width, so the ticking clock does not jiggle the header.
+  return <> · <span className="run-elapsed">{fmtDuration(Math.max(0, (now - startedAt) / 1000), lang)}</span></>;
 }
 
 interface PaneHeaderProps {
@@ -332,12 +333,15 @@ export function PaneHeader({
           </IconButton>
         )}
       </header>
-      {changing && <p className="pane-notice" role="status">{t('handover.pending')}</p>}
-      {notice && (
-        <p className={`pane-notice${notice.tone === 'error' ? ' inline-error' : ''}`} role="status">
-          {notice.text}
-        </p>
-      )}
+      {/* Over the top of the conversation, not above it: a passing notice must not push it down. */}
+      {(changing || notice) && <div className="pane-overlay pane-overlay-notice"><div>
+        {changing && <p className="pane-notice" role="status">{t('handover.pending')}</p>}
+        {notice && (
+          <p className={`pane-notice${notice.tone === 'error' ? ' inline-error' : ''}`} role="status">
+            {notice.text}
+          </p>
+        )}
+      </div></div>}
     </>
   );
 }

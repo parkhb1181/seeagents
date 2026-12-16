@@ -18,6 +18,44 @@ struct Source {
 static SOURCE: RwLock<Option<Source>> = RwLock::new(None);
 static CLAUDE: AsyncLock<()> = AsyncLock::const_new(());
 static AGY: AsyncLock<()> = AsyncLock::const_new(());
+/// Execution logins a provider rejected (a revoked or invalid token), by account ID.
+/// Their next use reads or refreshes the token first, though it has not expired.
+static REJECTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// A managed session's provider rejected the login it was started with.
+pub fn login_rejected(p: ProviderKind) {
+    if let Ok(Some(id)) = selection(p) {
+        mark_rejected(&id);
+    }
+}
+fn mark_rejected(id: &str) {
+    let mut g = REJECTED.lock().unwrap_or_else(|e| e.into_inner());
+    if !g.iter().any(|r| r == id) {
+        g.push(id.to_owned());
+    }
+}
+fn is_rejected(id: &str) -> bool {
+    REJECTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|r| r == id)
+}
+fn clear_rejected(id: &str) {
+    REJECTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|r| r != id);
+}
+/// The stored token cannot be used as it is: near its expiry, or rejected.
+fn needs_new_token(account: &AccountRecord, now: i64) -> bool {
+    is_rejected(&account.id)
+        || account
+            .credentials
+            .as_ref()
+            .and_then(|c| c.expires_at)
+            .is_some_and(|e| e < now + 90)
+}
 pub fn init(dir: &Path, store: &Arc<Store>, http: &reqwest::Client) {
     *SOURCE.write().unwrap_or_else(|e| e.into_inner()) = Some(Source {
         root: dir.join("execution-accounts"),
@@ -150,12 +188,7 @@ async fn credential(p: ProviderKind, id: &str) -> Result<AccountRecord, String> 
         return Ok(account);
     }
     let now = Utc::now().timestamp();
-    if account
-        .credentials
-        .as_ref()
-        .and_then(|c| c.expires_at)
-        .is_some_and(|e| e < now + 90)
-    {
+    if needs_new_token(&account, now) {
         let before = account.clone();
         if account.source != AccountSource::OAuth {
             // A local Claude Code login: the CLI may have saved a newer token since.
@@ -166,6 +199,7 @@ async fn credential(p: ProviderKind, id: &str) -> Result<AccountRecord, String> 
                 .await
                 .map_err(|_| "quota_account_reconnect")?;
             crate::server::save_account_refresh(&store, &before, account).await?;
+            clear_rejected(id);
             return Ok(read().await?);
         }
         match p {
@@ -177,6 +211,7 @@ async fn credential(p: ProviderKind, id: &str) -> Result<AccountRecord, String> 
         }
         .map_err(|_| "quota_account_reconnect")?;
         crate::server::save_account_refresh(&store, &before, account).await?;
+        clear_rejected(id);
         account = read().await?;
     }
     Ok(account)
@@ -317,8 +352,33 @@ fn keep_user_home_tools(cmd: &mut tokio::process::Command, fake_home: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::share_agy_config;
+    use super::{clear_rejected, mark_rejected, needs_new_token, share_agy_config};
+    use crate::models::AccountRecord;
     use std::fs;
+
+    #[test]
+    fn a_rejected_login_gets_a_new_token_before_its_expiry() {
+        let id = format!("claude-local-account-{}", uuid::Uuid::new_v4());
+        let now = 1_000_000;
+        let account = |expires_at: i64| -> AccountRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "label": "x", "provider": "claude", "source": "local_auto",
+                "enabled": true,
+                "credentials": {"access_token": "t", "expires_at": expires_at},
+            }))
+            .unwrap()
+        };
+        assert!(!needs_new_token(&account(now + 3600), now));
+        assert!(needs_new_token(&account(now + 30), now), "near its expiry");
+        mark_rejected(&id);
+        mark_rejected(&id);
+        assert!(
+            needs_new_token(&account(now + 3600), now),
+            "revoked, not expired"
+        );
+        clear_rejected(&id);
+        assert!(!needs_new_token(&account(now + 3600), now));
+    }
 
     #[test]
     fn a_selected_agy_login_keeps_the_users_skills_mcp_and_rules() {

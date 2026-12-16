@@ -32,6 +32,7 @@ async fn rejected_login_interrupts_once_and_reports_the_sign_in_error() {
             "type": "system", "subtype": "api_retry", "error_status": status, "attempt": attempt
         });
         let script = r#"
+NEXT_PROCESS
 IFS= read -r user
 printf '%s\n' 'RETRY_FRAME' 'RETRY_FRAME'
 printf '%s\n' '{"type":"control_request","request_id":"after-rejection","request":{"subtype":"elicitation"}}'
@@ -41,8 +42,9 @@ IFS= read -r reply
 printf '%s\n' "$reply" > after-rejection
 printf '%s\n' '{"type":"result","is_error":true,"result":"Turn interrupted"}'
 IFS= read -r next
-printf '%s\n' "$next" > next
+printf '%s\n' "$next" > next-in-old-process
 "#
+        .replace("NEXT_PROCESS", NEXT_PROCESS)
         .replace("RETRY_FRAME", &retry.to_string());
         let fake = FakeClaude::new(&script);
         let p = ProviderKind::Claude;
@@ -69,13 +71,77 @@ printf '%s\n' "$next" > next
             "the interrupted result must preserve the login error for HTTP {status}"
         );
 
+        // The process holds the rejected token: the next message starts a new one.
         fake.send("retry after login").await;
         let next = fake.read_json("next").await;
         assert_eq!(next["type"], "user");
         assert_eq!(next["message"]["content"][0]["text"], "retry after login");
         fake.wait_exit().await;
+        assert!(
+            !fake.dir.join("next-in-old-process").exists(),
+            "HTTP {status}"
+        );
         assert!(!run_tracker().lock().unwrap().last_error.contains_key(&k));
     }
+}
+
+/// A later start of the fake CLI: it answers one message and exits.
+const NEXT_PROCESS: &str = r#"
+if [ -f first-process ]; then
+    IFS= read -r next
+    printf '%s\n' "$next" > next
+    printf '%s\n' '{"type":"result","is_error":false}'
+    exit 0
+fi
+: > first-process
+"#;
+
+#[tokio::test]
+async fn revoked_login_restarts_the_process_for_the_next_message() {
+    // Claude Code answers a revoked token at once, with no retries.
+    let revoked = json!({
+        "type": "assistant", "error": "authentication_failed", "isApiErrorMessage": true,
+        "apiErrorStatus": 401, "apiError": "token_revoked",
+        "message": {"role": "assistant", "model": "<synthetic>", "content": [{"type": "text",
+            "text": "Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator."}]}
+    });
+    let result = json!({
+        "type": "result", "is_error": true,
+        "result": "Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator."
+    });
+    let script = format!(
+        r#"
+{NEXT_PROCESS}
+IFS= read -r user
+printf '%s\n' '{revoked}' '{result}'
+IFS= read -r next
+printf '%s\n' "$next" > next-in-old-process
+"#
+    );
+    let fake = FakeClaude::new(&script);
+    let p = ProviderKind::Claude;
+    let snapshot = live::subscribe(p, &fake.id);
+    fake.start("first").await;
+
+    wait_for("the failed turn to finish", || snapshot.borrow().done).await;
+    let k = key(p, &fake.id);
+    wait_for("the sign-in error", || {
+        run_tracker()
+            .lock()
+            .unwrap()
+            .last_error
+            .get(&k)
+            .map(String::as_str)
+            == Some(SIGN_IN_FAILED)
+    })
+    .await;
+
+    fake.send("retry after login").await;
+    let next = fake.read_json("next").await;
+    assert_eq!(next["message"]["content"][0]["text"], "retry after login");
+    fake.wait_exit().await;
+    assert!(!fake.dir.join("next-in-old-process").exists());
+    assert!(!run_tracker().lock().unwrap().last_error.contains_key(&k));
 }
 
 #[tokio::test]

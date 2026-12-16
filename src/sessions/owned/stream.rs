@@ -341,6 +341,28 @@ fn auth_retry_status(v: &Value) -> Option<u16> {
     }
 }
 
+/// A root assistant message that is Claude's answer to a rejected login (a revoked or
+/// invalid token): no retry comes first, and the process keeps the token it was
+/// started with, so every later message would fail the same way.
+fn auth_error_status(v: &Value) -> Option<u16> {
+    if v.get("type").and_then(Value::as_str) != Some("assistant") || !live::claude_root(v) {
+        return None;
+    }
+    let status = v
+        .get("apiErrorStatus")
+        .or_else(|| v.get("error_status"))
+        .and_then(Value::as_u64);
+    if v.get("error").and_then(Value::as_str) == Some("authentication_failed") {
+        return Some(status.and_then(|s| u16::try_from(s).ok()).unwrap_or(401));
+    }
+    let api_error = v.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true);
+    match status {
+        Some(401) if api_error => Some(401),
+        Some(403) if api_error => Some(403),
+        _ => None,
+    }
+}
+
 /// What a stdout line adds to the session's live view.
 fn live_event(cli: Cli, line: &str) -> Option<live::Ev> {
     let v = serde_json::from_str::<Value>(line).ok()?;
@@ -1365,6 +1387,7 @@ async fn spawn(
         asks: HashMap::new(),
         in_turn,
         auth_stopped: false,
+        relogin: false,
         turn_failed: false,
         named,
     };
@@ -1569,6 +1592,9 @@ struct Reader {
     in_turn: Arc<Turns>,
     /// This turn was already stopped for a rejected login.
     auth_stopped: bool,
+    /// Claude rejected the login this process started with: it is let go once its
+    /// turn is over, so the next message starts one with the current login.
+    relogin: bool,
     /// Claude's last `result` failed (or followed a stop) while it still ran: its
     /// coming idle ends the turn as interrupted.
     turn_failed: bool,
@@ -1635,6 +1661,9 @@ impl Reader {
             set_busy(provider, &id, busy);
             if !busy {
                 self.auth_stopped = false;
+                if self.relogin {
+                    self.let_go_for_login(provider, &id).await;
+                }
             }
         }
         if seen.output && self.in_turn.with(TurnState::output) {
@@ -1643,12 +1672,17 @@ impl Reader {
             live::apply(provider, &id, live::Ev::Running);
         }
         if let Some(end) = seen.end {
+            // Read before the process may be let go below.
+            let login_rejected = self.relogin;
             self.in_turn.with(|t| t.result(&seen.answered));
             // A queued message's turn may already be running.
             let busy = self.in_turn.busy();
             set_busy(provider, &id, busy);
             if !busy {
                 self.auth_stopped = false;
+                if self.relogin {
+                    self.let_go_for_login(provider, &id).await;
+                }
                 // Claude's idle state ends the live turn when it reports one.
                 if cli == Cli::Claude && !self.in_turn.reported() {
                     live::apply(provider, &id, live::Ev::End);
@@ -1670,7 +1704,11 @@ impl Reader {
             if let Some(msg) = end
                 && !cancelled
             {
-                set_error(provider, &id, &msg);
+                set_error(
+                    provider,
+                    &id,
+                    if login_rejected { SIGN_IN_FAILED } else { &msg },
+                );
             }
         }
     }
@@ -1774,12 +1812,37 @@ impl Reader {
             && !self.auth_stopped
         {
             self.auth_stopped = true;
+            self.login_rejected();
             tracing::warn!(session = %id, status, "Claude rejected its login; stopping the turn");
             if stop_of(provider, id, Some(self.pid)).await {
                 set_error(provider, id, SIGN_IN_FAILED);
             }
         }
+        if let Some(status) = auth_error_status(v)
+            && !self.relogin
+        {
+            self.login_rejected();
+            tracing::warn!(session = %id, status, "Claude rejected its login; restarting after the turn");
+            set_error(provider, id, SIGN_IN_FAILED);
+        }
         false
+    }
+
+    /// The login this process runs on was rejected: a new one is needed.
+    fn login_rejected(&mut self) {
+        self.relogin = true;
+        crate::provider_login::login_rejected(self.provider);
+    }
+
+    /// Let go of this process once its turn is over: its environment holds the
+    /// rejected token, and only a new process reads the current login.
+    async fn let_go_for_login(&mut self, provider: ProviderKind, id: &str) {
+        self.relogin = false;
+        let owned = OWNED.lock().await;
+        if let Some(run) = owned.get(&key(provider, id)).filter(|r| r.pid == self.pid) {
+            tracing::info!(session = %id, "letting go of a process with a rejected login");
+            end_process(run);
+        }
     }
 
     /// Claude switched its permission mode itself (an approved plan leaves `plan`):
@@ -2931,6 +2994,34 @@ mod tests {
     }
 
     #[test]
+    fn a_revoked_login_is_seen_without_retries() {
+        // The line Claude Code 2.1 writes for a revoked token.
+        let revoked = json!({"type":"assistant","error":"authentication_failed",
+            "isApiErrorMessage":true,"apiErrorStatus":401,"apiError":"token_revoked",
+            "message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text",
+            "text":"Failed to authenticate: OAuth token revoked. Please log in again or contact your administrator."}]}});
+        assert_eq!(auth_error_status(&revoked), Some(401));
+        let sdk = json!({"type":"assistant","error":"authentication_failed","parent_tool_use_id":null,
+            "message":{"role":"assistant","content":[]}});
+        assert_eq!(auth_error_status(&sdk), Some(401));
+        let forbidden = json!({"type":"assistant","isApiErrorMessage":true,"apiErrorStatus":403});
+        assert_eq!(auth_error_status(&forbidden), Some(403));
+        let overloaded = json!({"type":"assistant","isApiErrorMessage":true,"apiErrorStatus":529});
+        assert_eq!(auth_error_status(&overloaded), None);
+        let mut sub = revoked.clone();
+        sub["parent_tool_use_id"] = json!("toolu_1");
+        assert_eq!(
+            auth_error_status(&sub),
+            None,
+            "a subagent's error is not the session's"
+        );
+        let plain = json!({"type":"assistant","message":{"role":"assistant","content":[]}});
+        assert_eq!(auth_error_status(&plain), None);
+        let retry = json!({"type":"system","subtype":"api_retry","error":"authentication_failed"});
+        assert_eq!(auth_error_status(&retry), None);
+    }
+
+    #[test]
     fn inherited_agent_identity_is_not_passed_on() {
         let env = [
             ("CLAUDECODE", "1"),
@@ -3144,6 +3235,7 @@ mod tests {
             asks: HashMap::new(),
             in_turn: Arc::new(Turns::started(new_uuid())),
             auth_stopped: false,
+            relogin: false,
             turn_failed: false,
             named: None,
         }

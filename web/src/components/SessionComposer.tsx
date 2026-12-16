@@ -1116,13 +1116,13 @@ export const SessionComposer = memo(function SessionComposer({
         {!bash && <VoiceInput key={key} disabled={locked || busy || !phoneActive} onText={(words) => setText((cur) => cur.trim() ? `${cur.trimEnd()} ${words}` : words)} />}
       </div>
       <ComposerFooter session={session} compacting={compacting || requestCompact}
-        note={compacting
-          ? t('ctx.compacting')
+        note={notice ?? (compacting
+          ? { text: t('ctx.compacting') }
           : compacted && compacted.at > 0
-            ? t(compacted.auto ? 'ctx.doneAuto' : 'ctx.done', {
+            ? { text: t(compacted.auto ? 'ctx.doneAuto' : 'ctx.done', {
                 sizes: compacted.before && compacted.after ? ` · ${fmtTokens(compacted.before)} → ${fmtTokens(compacted.after)}` : '',
-              })
-            : undefined}
+              }) }
+            : null)}
         agents={onAgent && <SessionAgents session={session} className="foot-agents" placement="above" onOpen={onAgent} />}
         model={list && <ModelCard
           list={list}
@@ -1159,9 +1159,6 @@ export const SessionComposer = memo(function SessionComposer({
           <p className="muted small">{t('composer.handoffCost', { name: agentNames[handoffTarget] })}</p>
         </ConfirmDialog>
       )}
-      <p className={`composer-notice${notice?.tone === 'error' ? ' inline-error' : ''}`} role="status" aria-live="polite">
-        {notice?.text}
-      </p>
     </div>
   );
 });

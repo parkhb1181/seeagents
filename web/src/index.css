@@ -656,6 +656,20 @@
   font-size: var(--font-size-control);
   font-weight: 500;
 }
+/* A passing board refresh error floats over the top instead of pushing the whole
+   workspace down while it shows. */
+.banner-float {
+  position: fixed;
+  top: var(--space-3);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 50;
+  max-width: min(560px, calc(100vw - 2 * var(--space-5)));
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-popover);
+  pointer-events: none;
+}
 
 /* menus & dialogs */
 .menu {
@@ -1232,6 +1246,25 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Notices and the return recap float just under the pane header, over the
+   conversation, so they never push it down (an empty anchor takes no height). */
+.run-elapsed {
+  display: inline-block;
+  min-width: 6ch;
+  font-variant-numeric: tabular-nums;
+}
+.pane-overlay {
+  position: relative;
+  height: 0;
+  z-index: 6;
+}
+.pane-overlay-notice { z-index: 7; }
+.pane-overlay > * {
+  position: absolute;
+  inset-inline: 0;
+  top: 0;
+  box-shadow: var(--shadow-popover);
+}
 .pane-notice {
   padding: var(--space-2) var(--space-5);
   border-bottom: 1px solid var(--border);
@@ -1323,12 +1356,15 @@
 }
 .tx {
   --tx-end-space: calc(26px + var(--space-6));
+  /* The working line (or its idle placeholder, see Transcript) already takes
+     --tx-live-h + the row gap at the end, so the padding is what remains. */
+  --tx-live-h: 18px;
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   min-width: 0;
   overflow: auto;
-  padding-block: var(--space-6) var(--tx-end-space);
+  padding-block: var(--space-6) max(0px, calc(var(--tx-end-space) - var(--tx-live-h) - var(--space-6)));
   scroll-padding-block-end: var(--tx-end-space);
   overflow-wrap: anywhere;
   padding-inline: max(var(--space-6), calc((100% - var(--read-width)) / 2));
@@ -1612,7 +1648,14 @@
 .file-diff .del {
   color: var(--text-2);
 }
+.tx-live-idle {
+  display: block;
+  flex: 0 0 var(--tx-live-h);
+  visibility: hidden;
+}
 .tx-live {
+  height: var(--tx-live-h);
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: var(--space-3);
@@ -2141,15 +2184,6 @@ html.mask .needs-ask:hover {
   .perm-opt {
     padding: var(--space-2) var(--space-4);
   }
-}
-.composer-notice {
-  min-height: 0;
-  padding: 0 var(--space-2);
-  font-size: var(--font-size-meta);
-  color: var(--text-2);
-}
-.composer-notice:empty {
-  display: none;
 }
 
 /* onboarding */
@@ -5316,6 +5350,11 @@ body.is-tray {
   color: var(--text-2);
   font-size: var(--font-size-meta);
 }
+.composer-note.inline-error {
+  color: var(--failed);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 
 /* A single line break in an answer stays a line break (as in the Claude app), so
    "one per line" output does not run together into one paragraph. */
@@ -5446,6 +5485,7 @@ body.is-tray {
   color: var(--text-2);
   font-size: 12px;
 }
+.tx-connection-body { display: contents; }
 .tx-connection .link-btn { color: inherit; text-decoration: underline; }
 .tx-with-chapters { flex-direction: column; container-type: inline-size; }
 @container (max-width: 420px) {

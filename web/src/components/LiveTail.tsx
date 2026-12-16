@@ -3,7 +3,7 @@ import { bytesToHex } from '@noble/hashes/utils';
 import { api } from '../api';
 import type { BoardProvider } from '../types';
 import { MaskedContent } from './MaskedContent';
-import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type ReactElement } from 'react';
+import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement } from 'react';
 import { AuthHelpContext, AuthNotice } from './AuthNotice';
 import { isAuthFailure } from '../lib/authFailure';
 import { useT } from '../i18n';
@@ -14,6 +14,7 @@ import { phoneMode } from '../lib/phone';
 import { UserMessageContent } from './MessageImages';
 import { liveTableTail } from '../lib/streamTable';
 import { Markdown } from './Markdown';
+import { isLongUserText, LinkButtons } from './TranscriptBlocks';
 
 /** One finished paragraph of a streaming reply: rendered once, never again. */
 const StreamChunk = memo(function StreamChunk({ text }: { text: string }) {
@@ -60,40 +61,65 @@ function LiveReplyView({ reply, interruptionRecorded }: { reply: LiveReply; inte
   const table = typing ? liveTableTail(text.slice(chunkStart), visible - chunkStart) : undefined;
   const authHelp = useContext(AuthHelpContext);
   if (finished && authHelp?.provider === 'claude' && isAuthFailure(text)) return <AuthNotice raw={text.trim()} />;
+  // An open code fence streams as a code block (closed for now), not as plain text
+  // that turns into a differently sized block when the fence ends.
+  const fence = typing && table === undefined ? split.current?.fence : null;
   return (
-    <MaskedContent><div className={typing ? 'md tx-stream tx-typing' : 'md tx-stream'} aria-busy={typing}>
-      <span className="sr-only">{t('tx.replying')}</span>
-      {done.map((c, i) => (
-        <StreamChunk key={i} text={c} />
-      ))}
-      {tail.trim() && (typing && table === undefined ? <PlainTail key={`tail:${done.length}`} text={tail} /> : <StreamChunk key={done.length} text={table ?? tail} />)}
-      {cut && <small className="muted">{t('tx.cut')}</small>}
-      {end_reason === 'interrupted' && !interruptionRecorded && <small className="muted">{t('tx.interrupted')}</small>}
-    </div></MaskedContent>
+    <>
+      {/* Laid out like the transcript's own message (action row included), so the
+          swap for the recorded block does not move anything. */}
+      <div className="tx-msg tx-msg-live">
+        <MaskedContent><div className={typing ? 'md tx-stream tx-typing' : 'md tx-stream'} aria-busy={typing}>
+          <span className="sr-only">{t('tx.replying')}</span>
+          {done.map((c, i) => (
+            <StreamChunk key={i} text={c} />
+          ))}
+          {tail.trim() && (typing && table === undefined && !fence
+            ? <PlainTail key={`tail:${done.length}`} text={tail} />
+            : <StreamChunk key={done.length} text={table ?? (fence ? `${tail}${tail.endsWith('\n') ? '' : '\n'}${fence}` : tail)} />)}
+          {cut && <small className="muted">{t('tx.cut')}</small>}
+        </div></MaskedContent>
+        {!typing && <LinkButtons text={text} />}
+        <div className="tx-acts" aria-hidden="true" />
+      </div>
+      {end_reason === 'interrupted' && !interruptionRecorded && <p className="small muted">{t('tx.interrupted')}</p>}
+    </>
   );
 }
 
 /** A message shown the moment it was sent, until the transcript has it. */
 function PendingBubble({ p, onRetry, onDiscard }: { p: Pending; onRetry: (id: number) => void; onDiscard: (id: number) => void }) {
   const { t } = useT();
+  // Clipped and spaced like the recorded bubble that replaces it.
+  const long = isLongUserText(p.text);
+  const [open, setOpen] = useState(false);
+  const clipped = long && !open;
   return (
-    <MaskedContent><div className={`tx-user tx-pending tx-pending-${p.state}`} data-pending-id={p.id}>
-      <span className="sr-only">{t('ev.user')}: </span>
-      <UserMessageContent text={p.text} recordText={p.recordText} />
-      {p.state === 'failed' || p.state === 'unconfirmed' ? (
-        <span className="tx-pending-fail" role="alert">
-          <span>▲ {p.state === 'unconfirmed' ? t('tx.unconfirmed') : t('tx.notSent', { msg: p.error ?? '' })}</span>
-          <button type="button" className="link-btn" onClick={() => onRetry(p.id)}>
-            {t(p.state === 'unconfirmed' ? 'tx.copyDraft' : 'common.retry')}
+    <div className="tx-msg tx-msg-user">
+      <MaskedContent><div className={`tx-user${clipped ? ' tx-user-clipped' : ''} tx-pending tx-pending-${p.state}`} data-pending-id={p.id}>
+        <span className="sr-only">{t('ev.user')}: </span>
+        <UserMessageContent text={p.text} recordText={p.recordText} />
+        {long && (
+          <button type="button" className="link-btn tx-user-more" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+            {open ? t('tx.showLess') : t('tx.showMore')}
           </button>
-          <button type="button" className="link-btn" onClick={() => onDiscard(p.id)}>
-            {t('tx.discard')}
-          </button>
-        </span>
-      ) : (
-        p.state === 'sending' && <span className="sr-only">{t('tx.sending')}</span>
-      )}
-    </div></MaskedContent>
+        )}
+        {p.state === 'failed' || p.state === 'unconfirmed' ? (
+          <span className="tx-pending-fail" role="alert">
+            <span>▲ {p.state === 'unconfirmed' ? t('tx.unconfirmed') : t('tx.notSent', { msg: p.error ?? '' })}</span>
+            <button type="button" className="link-btn" onClick={() => onRetry(p.id)}>
+              {t(p.state === 'unconfirmed' ? 'tx.copyDraft' : 'common.retry')}
+            </button>
+            <button type="button" className="link-btn" onClick={() => onDiscard(p.id)}>
+              {t('tx.discard')}
+            </button>
+          </span>
+        ) : (
+          p.state === 'sending' && <span className="sr-only">{t('tx.sending')}</span>
+        )}
+      </div></MaskedContent>
+      <div className="tx-acts tx-acts-end" aria-hidden="true" />
+    </div>
   );
 }
 

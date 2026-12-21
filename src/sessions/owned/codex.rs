@@ -171,6 +171,19 @@ fn told() -> Told {
         .ok()
 }
 
+/// The user stopped the session: what waited in it is not sent, now or later.
+fn stopped(queued: VecDeque<Queued>) {
+    for (_, _, told) in queued {
+        if let Some(told) = told {
+            let _ = told.send(Err(StartFailed {
+                message: "Stopped before the message was sent.".into(),
+                uncertain: false,
+                stopped: true,
+            }));
+        }
+    }
+}
+
 /// Whether Codex answered; `false`: it may have taken the message all the same.
 fn heard(answered: bool) -> Outcome {
     if answered {
@@ -179,6 +192,7 @@ fn heard(answered: bool) -> Outcome {
     Err(StartFailed {
         message: "Codex did not answer in time.".into(),
         uncertain: true,
+        stopped: false,
     })
 }
 
@@ -198,6 +212,7 @@ impl From<CallError> for StartFailed {
         StartFailed {
             message: e.into(),
             uncertain,
+            stopped: false,
         }
     }
 }
@@ -1893,6 +1908,13 @@ pub(crate) fn unconfirmed(thread: &str) -> bool {
     state().threads.get(thread).is_some_and(|t| t.unsure)
 }
 
+/// Whether an unanswered `turn/start` is all that keeps the thread active.
+pub(crate) fn only_unconfirmed(thread: &str) -> bool {
+    state().threads.get(thread).is_some_and(|t| {
+        t.unsure && t.turn.is_none() && t.starting == 0 && !t.compacting && t.queued.is_empty()
+    })
+}
+
 /// Whether something of ours runs in the thread, or may.
 pub(crate) fn active(thread: &str) -> bool {
     state().threads.get(thread).is_some_and(Thread::active)
@@ -2302,6 +2324,7 @@ async fn start_turn(
             Err(StartFailed {
                 message: e,
                 uncertain,
+                stopped: false,
             })
         }
     }
@@ -2464,7 +2487,8 @@ pub(super) async fn stop_result(thread: &str) -> super::StopResult {
         // A `turn/start` went unanswered and no turn ever showed up: nothing can be
         // interrupted, so settle the thread here instead of leaving it running. A
         // turn that shows up after all reports itself and can be stopped then.
-        Some(Err((true, _queued))) => {
+        Some(Err((true, queued))) => {
+            stopped(queued);
             if let Ok(mut g) = run_tracker().lock() {
                 g.cancelled.insert(key(CODEX, thread), true);
             }
@@ -2492,6 +2516,7 @@ pub(super) async fn stop_result(thread: &str) -> super::StopResult {
     .await
     {
         Ok(_) => {
+            stopped(queued);
             // Acknowledged: the turn takes no steer while its end is on the way, so
             // a message sent now starts a new turn.
             // Follows Orca (stablyai/orca, MIT): src/main/codex/structured/turns/codex-structured-turn-cancellation.ts
@@ -2504,7 +2529,10 @@ pub(super) async fn stop_result(thread: &str) -> super::StopResult {
             }
             Stopped
         }
-        Err(CallError::ThreadClosed) => Failed,
+        Err(CallError::ThreadClosed) => {
+            stopped(queued);
+            Failed
+        }
         Err(e) => {
             if let Ok(mut g) = run_tracker().lock() {
                 g.cancelled.remove(&key(CODEX, thread));

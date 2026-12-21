@@ -50,7 +50,12 @@ export function moveNotes(from: string, to: string): void {
   const notes = readNotes(from);
   if (!notes.size || from === to) return;
   const all = new Map(readNotes(to));
-  for (const [key, note] of notes) all.set(freeKey(all, key), note);
+  for (const [key, note] of notes) {
+    // The same line has a note there already: one note with both texts.
+    const at = [...all].find(([, n]) => n.path === note.path && n.line === note.line && n.removed === note.removed && n.code === note.code);
+    if (!at) all.set(freeKey(all, key), note);
+    else if (!at[1].note.split('\n\n').includes(note.note)) all.set(at[0], { ...at[1], note: `${at[1].note}\n\n${note.note}` });
+  }
   // Not saved there (storage full): they stay where they are safe.
   if (saveValue(slot(to), [...all]) === false) return;
   saveNotes(to, all);
@@ -98,7 +103,9 @@ export function placeNotes(notes: ReviewNotes, files: DiffFile[]): PlacedNotes {
       .flatMap((h) => h.lines)
       .filter((l) => (l.kind === 'del') === note.removed && l.text === note.code);
     const same = lines.find((l) => lineNo(l) === note.line);
-    if (same) placed.set(noteKey(note.path, same), { from, note });
+    // A line shows one note: a second one on it is listed, never dropped.
+    if (same && placed.has(noteKey(note.path, same))) lost.push({ from, note });
+    else if (same) placed.set(noteKey(note.path, same), { from, note });
     else moved.push([from, note, lines]);
   }
   for (const [from, note, lines] of moved) {

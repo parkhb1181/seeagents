@@ -100,10 +100,15 @@ pub async fn discover_local_all(
         let Ok(profile) = fetch_profile(&client, &token).await else {
             continue;
         };
-        if identify_local(&mut account, &profile).is_some()
-            && !found.iter().any(|a| a.id == account.id)
-        {
-            found.push(account);
+        if identify_local(&mut account, &profile).is_none() {
+            continue;
+        }
+        let expires = |a: &AccountRecord| a.credentials.as_ref().and_then(|c| c.expires_at);
+        match found.iter_mut().find(|a| a.id == account.id) {
+            None => found.push(account),
+            // Two folders with the same login: take the token that lasts longer.
+            Some(first) if renews(expires(&account), expires(first)) => *first = account,
+            Some(_) => {}
         }
     }
     found

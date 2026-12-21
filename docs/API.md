@@ -542,7 +542,7 @@ reads the login the CLI saves there.
 | Route | Request | Response |
 |---|---|---|
 | `POST /api/claude-login` | | `{ id, command, cli_found, opened }`: `opened` is true when a terminal running `command` was started; otherwise show `command` to run by hand |
-| `GET /api/claude-login/{id}` | | `{ status: "waiting" }`, or `{ status: "completed", email, added }` once the login is saved and read; `404` |
+| `GET /api/claude-login/{id}` | | `{ status: "waiting" }`, or `{ status: "completed", email, added }` once the login is saved and read, or `{ status: "by_hand", email }` when an account entered by hand already has this email: nothing was saved, so delete that account and start again; `404` |
 | `DELETE /api/claude-login/{id}` | | `204`; removes the folder if it never got a login |
 
 ## OAuth (adding accounts)

@@ -70,6 +70,7 @@
     "hint": "打开命令面板（{shortcut}）"
   },
   "common": {
+    "unsaved": "无法保存。关闭 SeeAgents 后，这里写的内容会丢失。",
     "close": "关闭",
     "loading": "加载中…",
     "slowLoading": "仍在读取本地会话记录。首次加载可能需要一分钟左右。",
@@ -299,6 +300,7 @@
     "failed": "未收到回复。可以重新发送消息。"
   },
   "composer": {
+    "otherAgentCommand": "{command} 是上一个代理的命令，因此未在此执行。请从队列中删除。",
     "tooLong": "消息超过发送上限，请分段发送。",
     "resendDraft": "输入框正忙，请在准备就绪后重试。",
     "voiceStart": "开始语音输入",

@@ -507,7 +507,7 @@ fn finish_start(
             s.failed_at = Some(now);
             if once {
                 s.failed_attempts = s.failed_attempts.saturating_add(1);
-                if automatic && !uncertain && s.failed_attempts < ONCE_MAX_RUNS {
+                if automatic && !uncertain && !error.stopped && s.failed_attempts < ONCE_MAX_RUNS {
                     s.when = When::Once {
                         at: now + ChronoDuration::minutes(ONCE_RETRY_MINUTES),
                     };
@@ -897,6 +897,7 @@ mod tests {
         let lost = StartFailed {
             message: "codex app-server exited.".into(),
             uncertain: true,
+            stopped: false,
         };
         finish_start(&run, true, Err(lost), now).unwrap();
         let s = &list()[0].schedule;

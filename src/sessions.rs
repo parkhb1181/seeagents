@@ -3346,6 +3346,8 @@ fn handoff_target_enabled(
 pub(crate) struct StartFailed {
     pub message: String,
     pub uncertain: bool,
+    /// The user stopped the session before the prompt went out: not to be tried again.
+    pub stopped: bool,
 }
 
 impl From<String> for StartFailed {
@@ -3353,6 +3355,7 @@ impl From<String> for StartFailed {
         Self {
             message,
             uncertain: false,
+            stopped: false,
         }
     }
 }

@@ -21,7 +21,7 @@ export function prepareRecovery(): Promise<void> {
       });
       if (res.ok) {
         const key = unb64((await res.json()).key);
-        if (key.length === 32) desktopKey = key;
+        if (key.length === 32) { desktopKey = key; saveWaiting(); }
       }
     } catch { /* The backend journal also preserves submitted messages. */ }
     finally {
@@ -29,8 +29,38 @@ export function prepareRecovery(): Promise<void> {
       loading = undefined;
       // The app opens without the key when the server is slow; drafts need it later too.
       if (!desktopKey && retries < 10) setTimeout(() => void prepareRecovery(), 3000 * ++retries);
+      else if (!desktopKey) { noKey = true; for (const name of waiting.keys()) mark(name, true); }
     }
   })();
+}
+
+// Values only in memory: `waiting` for the key, `unsaved` after a write that failed. The
+// screens that hold them say so (see `useUnsaved`).
+const waiting = new Map<string, unknown>();
+const unsaved = new Set<string>();
+const watching = new Set<() => void>();
+let noKey = false;
+
+function mark(name: string, failed: boolean) {
+  if (failed === unsaved.has(name)) return;
+  if (failed) unsaved.add(name); else unsaved.delete(name);
+  for (const refresh of watching) refresh();
+}
+
+export const isUnsaved = (name: string): boolean => unsaved.has(name);
+export function watchUnsaved(refresh: () => void): () => void {
+  watching.add(refresh);
+  return () => { watching.delete(refresh); };
+}
+
+/** The key came late: save what was written meanwhile, but never over an older value. */
+function saveWaiting() {
+  noKey = false;
+  for (const [name, value] of [...waiting]) {
+    waiting.delete(name);
+    if (savedValue(name) === undefined) saveValue(name, value);
+    else mark(name, true);
+  }
 }
 
 function slot(name: string) {
@@ -59,14 +89,19 @@ export function savedValue<T>(name: string): T | undefined {
 /** `false` when the value could not be written (storage full): it is only in memory then. */
 export function saveValue(name: string, value?: unknown): boolean {
   const s = slot(name);
-  if (!s) return true;
+  if (!s) {
+    if (value === undefined) waiting.delete(name); else waiting.set(name, value);
+    mark(name, noKey && value !== undefined);
+    return true;
+  }
   try {
-    if (value === undefined) { localStorage.removeItem(s.name); return true; }
+    if (value === undefined) { localStorage.removeItem(s.name); mark(name, false); return true; }
     const nonce = nacl.randomBytes(24);
     const body = nacl.secretbox(encoder.encode(JSON.stringify(value)), nonce, s.key);
     localStorage.setItem(s.name, b64(nonce) + '.' + b64(body));
+    mark(name, false);
     return true;
-  } catch { return false; /* Retain the in-memory copy when WebView storage is full. */ }
+  } catch { mark(name, true); return false; /* Retain the in-memory copy when WebView storage is full. */ }
 }
 
 export function recoveryRowPrefix(session: string): string | undefined {

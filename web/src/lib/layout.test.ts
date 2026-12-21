@@ -484,3 +484,11 @@ describe('unsent work and handed-off conversations', () => {
     expect(ids(run(withPanes(['old', 'c']), { type: 'follow', index: 0, ref: ref('new') }))).toEqual(['new', 'c']);
   });
 });
+
+it('has no place for a session when every tab is a terminal or holds unsent work', () => {
+  const state = { ...EMPTY_LAYOUT, panes: [{ provider: 'terminal', id: 't' }, { provider: 'claude', id: 'draft' }], focus: 1 } as Parameters<typeof reduceLayout>[1];
+  const ref = { provider: 'codex', id: 'x' } as const;
+  // The same state tells the workspace to open a window instead.
+  expect(reduceLayout(2, state, { type: 'open', ref, keepFocused: true, keep: ['claude:draft'] })).toBe(state);
+  expect(reduceLayout(2, state, { type: 'open', ref })).not.toBe(state);
+});

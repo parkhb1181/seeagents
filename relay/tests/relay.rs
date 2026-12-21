@@ -408,7 +408,16 @@ async fn a_request_is_not_written_after_the_phone_was_told_it_failed() {
             json!({ "device": PHONE_A, "env": { "n": "a", "c": big } }),
         )
     });
-    for res in futures_util::future::join_all(posts).await {
+    // Behind the blocked write until its time is up: it must never arrive.
+    let last = async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let body = json!({ "device": PHONE_A, "env": { "n": "last", "c": "b" } });
+        post(&t, &path, body).await
+    };
+    let (posts, last) =
+        futures_util::future::join(futures_util::future::join_all(posts), last).await;
+    assert!([503, 504].contains(&last.status().as_u16()));
+    for res in posts {
         assert!(
             [503, 504].contains(&res.status().as_u16()),
             "{}",
@@ -420,6 +429,9 @@ async fn a_request_is_not_written_after_the_phone_was_told_it_failed() {
     let closed = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(Ok(message)) = stuck.next().await {
             seen += usize::from(matches!(message, Message::Text(_)));
+            if let Message::Text(text) = &message {
+                assert!(!text.as_str().contains("\"last\""), "written too late");
+            }
             // A close frame can only follow the rest of the request that was cut off.
             assert!(!message.is_close(), "written after the time was up");
         }

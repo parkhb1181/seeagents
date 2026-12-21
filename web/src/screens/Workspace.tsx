@@ -21,7 +21,7 @@ import type { LibraryView } from '../components/LibraryNav';
 import { clearNewSessionDraft, isDraftPane, newDraftPane } from '../lib/draftPane';
 import { focusedFolder, newSessionDefaults } from '../lib/newSessionDefaults';
 import { columnsThatFit, splitterWidth, visibleColumns } from '../lib/paneWindow';
-import { readDraft } from '../lib/composerDraft';
+import { moveDraft, readDraft } from '../lib/composerDraft';
 import { maskEmails } from '../lib/format';
 import type { ApprovalOrigin } from '../components/Approvals';
 import { usePaneLimit } from '../lib/displayPanes';
@@ -401,8 +401,18 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     [refreshBoard],
   );
 
-  /** Show a session without replacing a tab that holds unsent work. */
-  const openKeeping = useCallback((ref: PaneRef) => {
+  /** A window of its own for one session: the desktop app opens it; a browser opens a tab. */
+  const openInWindow = useCallback((ref: PaneRef, x?: number, y?: number) => {
+    const browser = () => Boolean(window.open(soloHash(ref.provider, ref.id), '_blank'));
+    return api.openWindow(ref.provider, ref.id, x, y).then(r => r.ok || browser(), browser);
+  }, []);
+  const [blockedLink, setBlockedLink] = useState<PaneRef | null>(null);
+
+  /**
+   * Show a session without replacing a tab that holds unsent work. `false`: every tab is
+   * a terminal or holds such work, so there is no place for it.
+   */
+  const openKeeping = useCallback((ref: PaneRef): boolean => {
     const { panes, focus: at } = layoutRef.current;
     const here = panes[at];
     // Closing a new-session tab deletes what was written in it.
@@ -410,18 +420,22 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       const draft = isDraftPane(pane) ? readDraft(pane.id) : undefined;
       return Boolean(draft?.text.trim() || draft?.images.length);
     }).map(paneKey);
-    dispatch({ type: 'open', ref, keepFocused: Boolean(here && keep.includes(paneKey(here))), keep });
-  }, []);
+    const action: LayoutAction = { type: 'open', ref, keepFocused: Boolean(here && keep.includes(paneKey(here))), keep };
+    const shown = panes.some(pane => paneKey(pane) === paneKey(ref));
+    if (!shown && !phoneMode() && reduceLayout(paneLimit, layoutRef.current, action) === layoutRef.current) return false;
+    dispatch(action);
+    return true;
+  }, [paneLimit]);
   const open = useCallback(
     (ref: PaneRef) => {
       if (suppressClick.current) return;
       setLibraryView(null);
       expectArrival(ref);
-      openKeeping(ref);
+      if (!openKeeping(ref)) void openInWindow(ref).then(opened => { if (!opened) setBlockedLink(ref); });
       // On a phone-sized screen the list covers the pane: get it out of the way.
       if (window.matchMedia('(max-width: 760px)').matches) dispatch({ type: 'sidebar', open: false });
     },
-    [expectArrival, openKeeping],
+    [expectArrival, openKeeping, openInWindow],
   );
   const approvalOrigin = useCallback((a: Approval): ApprovalOrigin | undefined => {
     const s = byKeyRef.current.get(`${a.provider}:${a.session_id}`);
@@ -471,14 +485,6 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     if (window.matchMedia('(max-width: 760px)').matches) dispatch({ type: 'sidebar', open: false });
   }, [layout.panes, focus, expectArrival, paneLimit]);
 
-  /** A window of its own for one session: the desktop app opens it; a browser opens a tab. */
-  const openInWindow = useCallback((ref: PaneRef, x?: number, y?: number) => {
-    const browser = () => Boolean(window.open(soloHash(ref.provider, ref.id), '_blank'));
-    return api.openWindow(ref.provider, ref.id, x, y).then(r => r.ok || browser(), browser);
-  }, []);
-
-  const [blockedLink, setBlockedLink] = useState<PaneRef | null>(null);
-  const fullOfTerminals = layout.panes.length >= paneLimit && layout.panes.every(isTerminal);
   useEffect(() => {
     if (!restored || !openParam) return;
     let active = true;
@@ -488,21 +494,18 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       window.dispatchEvent(new Event('hashchange'));
     };
     const ref = parseOpenKey(openParam);
-    if (ref && fullOfTerminals) {
+    if (ref && !openKeeping(ref)) {
       openInWindow(ref).then(opened => {
         if (!active) return;
         if (!opened) setBlockedLink(ref);
         consume();
       });
     } else {
-      if (ref) {
-        setLibraryView(null);
-        openKeeping(ref);
-      }
+      if (ref) setLibraryView(null);
       consume();
     }
     return () => { active = false; };
-  }, [restored, openParam, fullOfTerminals, openInWindow, openKeeping]);
+  }, [restored, openParam, openInWindow, openKeeping]);
 
   const openBranch = useCallback((next: PaneRef) => {
     if (layout.panes.length < paneLimit || layout.panes.some(p => paneKey(p) === paneKey(next))) addTab(next);
@@ -780,6 +783,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     if (index < 0) return;
     const { head } = conversations.get(paneKey(layout.panes[index]))!;
     expectArrival(head);
+    if (!layout.panes.some(pane => paneKey(pane) === paneKey(head))) moveDraft(paneKey(layout.panes[index]), sessionKey(head));
     dispatch({ type: 'follow', index, ref: head });
   }, [restored, layout.panes, conversations, expectArrival]);
   const toggleSidebar = useCallback(() => dispatch({ type: 'sidebar' }), []);

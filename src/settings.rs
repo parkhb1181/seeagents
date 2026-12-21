@@ -1065,6 +1065,14 @@ pub fn from_stored(stored: &Value) -> Settings {
         single.insert(key.clone(), value.clone());
         if let Ok(next) = apply_patch(&current, &Value::Object(single)) {
             current = next;
+            continue;
+        }
+        // One damaged value must not take the rest of its group with it.
+        for (field, value) in value.as_object().into_iter().flatten() {
+            let single = serde_json::json!({ key.as_str(): { field.as_str(): value } });
+            if let Ok(next) = apply_patch(&current, &single) {
+                current = next;
+            }
         }
     }
     current

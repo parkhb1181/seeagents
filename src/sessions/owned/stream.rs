@@ -757,21 +757,25 @@ pub(crate) fn can_suggest(bin: &Path) -> bool {
         return *can;
     }
     known.insert(bin.to_path_buf(), (changed, false));
+    let bin = bin.to_path_buf();
+    tokio::spawn(async move {
+        let can = knows_suggestions(&bin).await;
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        known.insert(bin, (changed, can));
+    });
+    false
+}
+
+async fn knows_suggestions(bin: &Path) -> bool {
     let mut cmd = crate::platform::cli_command(bin);
     cmd.arg("--help")
         .env("PATH", enriched_path())
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
-    let bin = bin.to_path_buf();
-    tokio::spawn(async move {
-        let help = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output()).await;
-        let can = matches!(help, Ok(Ok(out))
-            if String::from_utf8_lossy(&out.stdout).contains("--prompt-suggestions"));
-        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-        known.insert(bin, (changed, can));
-    });
-    false
+    let help = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output()).await;
+    matches!(help, Ok(Ok(out))
+        if String::from_utf8_lossy(&out.stdout).contains("--prompt-suggestions"))
 }
 
 /// Whether an idle process has to start again to suggest next messages, or to stop doing
@@ -2524,6 +2528,25 @@ mod process_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_claude_that_lists_suggestions_is_started_with_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("seeagents-help-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, help, can) in [
+            ("new", "--print --prompt-suggestions", true),
+            ("old", "--print", false),
+        ] {
+            let bin = dir.join(name);
+            std::fs::write(&bin, format!("#!/bin/sh\necho '{help}'\n")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(knows_suggestions(&bin).await, can, "{name}");
+        }
+        assert!(!knows_suggestions(&dir.join("missing")).await);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_process_restarts_when_suggestions_are_turned_on_or_off() {

@@ -1726,6 +1726,7 @@ html.mask .temporary-user,
 html.mask .md,
 html.mask .tx-cmd-list,
 html.mask .sub-log,
+html.mask .next-suggestion-text,
 html.mask .needs-ask {
   filter: blur(5px);
 }
@@ -1735,6 +1736,7 @@ html.mask .temporary-user:hover,
 html.mask .md:hover,
 html.mask .tx-cmd-list:hover,
 html.mask .sub-log:hover,
+html.mask .next-suggestion:hover .next-suggestion-text,
 html.mask .needs-ask:hover {
   filter: none;
 }

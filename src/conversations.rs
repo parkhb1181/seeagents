@@ -132,6 +132,10 @@ fn evidence(
     false
 }
 
+/// So long after its start, a handoff Codex neither answered nor wrote down was not taken:
+/// the source conversation is free again.
+const UNCONFIRMED_SECS: i64 = 600;
+
 /// A crash can leave a prepared link. Its target id was recorded before dispatch.
 /// Recover observed targets, or release a never-launched transition. Never replay
 /// the continuation prompt during recovery.
@@ -151,6 +155,8 @@ pub fn list(dir: &Path) -> Result<Vec<Link>, String> {
         if !delivered
             && link.to.provider == ProviderKind::Codex
             && sessions::owned::codex::active(&link.to.id)
+            && !(chrono::Utc::now().timestamp() - link.started_at >= UNCONFIRMED_SECS
+                && sessions::owned::codex::only_unconfirmed(&link.to.id))
         {
             continue;
         }
@@ -518,6 +524,7 @@ mod tests {
         Err(sessions::StartFailed {
             message: "turn refused".into(),
             uncertain,
+            stopped: false,
         })
     }
 

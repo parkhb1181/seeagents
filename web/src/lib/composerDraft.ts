@@ -42,6 +42,21 @@ export function saveDraft(key: string, text: string, images: DraftImage[]) {
 }
 
 /**
+ * After a handoff: what was being written goes on in the session the conversation moved
+ * to, behind anything already written there. Call it before that session's composer opens.
+ */
+export function moveDraft(from: string, to: string) {
+  const draft = readDraft(from);
+  // `/handoff …` itself is what was typed to get here.
+  if (!draft || from === to || /^\s*\/handoff\b/.test(draft.text)) return;
+  const there = readDraft(to);
+  const text = [there?.text, draft.text].filter(part => part?.trim()).join('\n\n');
+  const images = [...(there?.images ?? []), ...draft.images].map((image, i) => ({ ...image, id: i + 1 }));
+  saveDraft(to, text, images);
+  saveDraft(from, '', []);
+}
+
+/**
  * Whether a composer insert still has to run. The pane keeps its last insert; a composer
  * mounted again (session briefly missing from the board, …) must not repeat it — a
  * "send again" would otherwise go out a second time without the user asking.

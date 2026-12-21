@@ -29,6 +29,7 @@ import { canStopTurn, deliveredTo } from '../lib/pane';
 import { PaneAsks } from './Approvals';
 import { useModelCatalog } from './useModelCatalog';
 import { hasRecoveryRow, prepareRecovery } from '../lib/recoveryStorage';
+import { useUnsaved } from '../lib/useUnsaved';
 import { freshInsert, readDraft, saveDraft, type DraftImage } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 import { SessionAgents, type OpenAgent } from './AgentsButton';
@@ -246,6 +247,7 @@ export const SessionComposer = memo(function SessionComposer({
   // While a command is typed over the draft (+ menu), the draft itself is what to keep.
   useEffect(() => saveDraft(key, menuDraft.current?.text ?? text, images), [key, text, images]);
   useEffect(() => saveQueueMode(key, queueMode), [key, queueMode]);
+  const unsaved = useUnsaved('draft:' + key);
   const goWindow = useFocusWindow(session, setNotice);
   const models = useModelCatalog('shared', phoneActive && phoneReady);
   const { meta, update } = useSessionMeta();
@@ -924,6 +926,7 @@ export const SessionComposer = memo(function SessionComposer({
           }
           return active && !dispatch.current.blocked && !sendLock.current;
         }, async entry => {
+          if (entry.kind === 'command' && entry.foreign) throw new Error(t('composer.otherAgentCommand', { command: entry.text }));
           if (entry.kind === 'command') await dispatch.current.pick(entry.command, entry.args, true);
           else await dispatch.current.send(entry.text, entry);
         });
@@ -1018,6 +1021,7 @@ export const SessionComposer = memo(function SessionComposer({
             <p className="muted small">{t('composer.shellAttached')}</p>
           </div>
         )}
+        {unsaved && <p className="inline-error small" role="status">{t('common.unsaved')}</p>}
         {offered && (
           <button type="button" className="next-suggestion" title={t('composer.suggestionUse')} onClick={takeSuggestion}>
             <Sparkles size={14} aria-hidden="true" />

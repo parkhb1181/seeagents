@@ -19,13 +19,19 @@ export async function carryOver(from: PaneRef, to: PaneRef, cwd?: string | null)
   return queueEntries(source).filter(entry => entry.phase === 'waiting').length + readNotes(source).size + draftLeft;
 }
 
+/** The mode of a draft that could not be saved in the other session yet: there it is
+ * already shown, so it would look like one written there. */
+const modes = new Map<string, 'new' | 'fork'>();
+
 /** The draft alone (`moveDraft`), with its `/new` or `/fork` unless something is written in
  * the other session already. */
 export function carryDraft(from: PaneRef, to: PaneRef): boolean {
   const [source, target] = [sessionKey(from), sessionKey(to)];
   const picked = savedDraftMode(source);
-  const mode = picked && readDraft(source) && !readDraft(target) && !(picked === 'fork' && to.provider === 'antigravity') ? picked : undefined;
+  const mode = modes.get(source) ?? (picked && readDraft(source) && !readDraft(target) && !(picked === 'fork' && to.provider === 'antigravity') ? picked : undefined);
   const moved = moveDraft(source, target, mode);
+  if (moved) modes.delete(source);
+  else if (mode) modes.set(source, mode);
   if (picked && moved) {
     if (mode) saveDraftMode(target, mode);
     // Each provider names its permissions differently: only the same one takes them along.

@@ -248,16 +248,20 @@ export const SessionComposer = memo(function SessionComposer({
     refresh();
     return unsubscribe;
   }, [key]);
+  const resetPermission = useRef(draftPermission.reset);
+  resetPermission.current = draftPermission.reset;
   // What a handoff confirmed later brings along, also through another window.
   useEffect(() => watchDraft(key, added => {
     if (menuDraft.current) menuDraft.current.text = joinMoved(menuDraft.current.text, added.text);
     else setText(current => joinMoved(current, added.text));
     if (added.mode && !input.current?.value) {
+      // Never with what was picked for another draft here, and taken back.
+      resetPermission.current(session.provider);
       setNewNext(added.mode === 'new');
       setForkNext(added.mode === 'fork');
     }
     if (added.images.length) setImages(list => [...list, ...added.images.map(image => ({ ...image, id: ++imageSeq.current }))]);
-  }), [key]);
+  }), [key, session.provider]);
   // While a command is typed over the draft (+ menu), the draft itself is what to keep.
   useEffect(() => { saveDraft(key, menuDraft.current?.text ?? text, images); }, [key, text, images]);
   useEffect(() => saveQueueMode(key, queueMode), [key, queueMode]);

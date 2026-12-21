@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { carryOver } from './handoffCarry';
 import { readDraft, saveDraft } from './composerDraft';
 import * as storage from './recoveryStorage';
-import { changeQueued, confirmQueued, enqueue, queueEntries, saveDraftMode, savedDraftMode, waitingIds } from './sessionQueue';
+import { changeQueued, confirmQueued, dispatchHead, enqueue, queueEntries, saveDraftMode, savedDraftMode, waitingIds } from './sessionQueue';
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
@@ -49,6 +49,38 @@ it('keeps the draft a new session when it was one', async () => {
     expect(rows.get('draft-permission:' + provider + ':perm2')).toEqual(provider === 'claude' ? { picked: { mode: 'plan' } } : undefined);
     expect(rows.get('draft-permission:claude:perm')).toBeUndefined();
   }
+});
+
+it('keeps a draft a new session when it could only be saved later', async () => {
+  vi.stubGlobal('navigator', {});
+  const rows = new Map<string, unknown>();
+  let full = true;
+  vi.spyOn(storage, 'savedValue').mockImplementation(name => rows.get(name) as never);
+  vi.spyOn(storage, 'saveValue').mockImplementation((name, value) => {
+    if (full && name === 'draft:codex:later') return false;
+    rows.set(name, value);
+    return true;
+  });
+  vi.spyOn(storage, 'isUnsaved').mockImplementation(name => full && name === 'draft:codex:later');
+  saveDraft('claude:later', 'start over', []);
+  saveDraftMode('claude:later', 'new');
+  const go = () => carryOver({ provider: 'claude', id: 'later' }, { provider: 'codex', id: 'later' });
+  expect(await go()).toBe(1);
+  full = false;
+  expect(await go()).toBe(0);
+  expect(savedDraftMode('codex:later')).toBe('new');
+  expect(savedDraftMode('claude:later')).toBeNull();
+});
+
+it('takes along again what nobody was asked about, also after it was held back', async () => {
+  vi.stubGlobal('navigator', {});
+  enqueue('claude:held', { kind: 'message', text: 'held', unasked: true, payload: { provider: 'claude', session_id: 's', prompt: 'held', cwd: '/w' } }, true);
+  const [entry] = queueEntries('claude:held');
+  await dispatchHead('claude:held', entry.id, async () => true, async () => { throw new Error('not asked'); }).catch(() => {});
+  expect(queueEntries('claude:held')[0].phase).toBe('claimed');
+  await carryOver({ provider: 'claude', id: 'held' }, { provider: 'codex', id: 'held' });
+  expect(queueEntries('claude:held')).toHaveLength(0);
+  expect(queueEntries('codex:held')[0]).toMatchObject({ text: 'held', phase: 'waiting', unasked: true });
 });
 
 it('sends on only the messages the handoff was confirmed with', async () => {

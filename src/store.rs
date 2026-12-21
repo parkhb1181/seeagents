@@ -571,8 +571,7 @@ impl Store {
             let hidden: Vec<_> = left
                 .iter()
                 .filter(|a| {
-                    !in_use.contains(&a.id)
-                        && !is_duplicate_login(a, &left)
+                    !is_duplicate_login(a, &left)
                         && is_duplicate_login(a, &guard.accounts)
                         && shown.is_some_and(|gone| same_login(a, gone))
                 })
@@ -583,7 +582,7 @@ impl Store {
                 .all(|a| hidden.iter().all(|b| a.id == b.id || same_login(a, b)));
             staged
                 .accounts
-                .retain(|a| !one || !hidden.iter().any(|gone| gone.id == a.id));
+                .retain(|a| !one || in_use.contains(&a.id) || !hidden.iter().any(|h| h.id == a.id));
             for gone in &guard.accounts {
                 if staged.accounts.iter().any(|a| a.id == gone.id) {
                     continue;
@@ -898,14 +897,18 @@ mod tests {
         for account in [
             add("a", "local_auto", Some("a")),
             add("b", "local_auto", Some("b")),
-            add("by-hand", "manual", None),
         ] {
             store.upsert_account(account).await.unwrap();
         }
-        assert!(store.delete_account("by-hand", &[]).await.unwrap());
-        let left = store.snapshot().await.accounts;
-        let ids: Vec<_> = left.iter().map(|a| a.id.as_str()).collect();
-        assert_eq!(ids, ["a", "b"]);
+        // Also when sessions run on one of them.
+        for in_use in [vec![], vec!["a".to_owned()]] {
+            let by_hand = add("by-hand", "manual", None);
+            store.upsert_account(by_hand).await.unwrap();
+            assert!(store.delete_account("by-hand", &in_use).await.unwrap());
+            let left = store.snapshot().await.accounts;
+            let ids: Vec<_> = left.iter().map(|a| a.id.as_str()).collect();
+            assert_eq!(ids, ["a", "b"]);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

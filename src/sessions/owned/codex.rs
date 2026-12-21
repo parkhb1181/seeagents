@@ -2312,9 +2312,10 @@ async fn start_turn(
     };
     let forgotten = queued
         .and_then(Option::as_ref)
-        .is_some_and(|told| told.is_closed());
+        .is_some_and(|told| told.is_closed())
+        || crate::sessions::check_wanted().is_err();
     let r = if forgotten {
-        // Deleted since it left the queue; nothing of it went out.
+        // Deleted since it left the queue or was asked for; nothing of it went out.
         if let Some(t) = state().threads.get_mut(thread) {
             t.starting = t.starting.saturating_sub(1);
         }

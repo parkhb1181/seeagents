@@ -315,6 +315,7 @@ struct AppState {
     port: u16,
     /// Encrypts what is kept for recovery; stays the same when the API token is replaced.
     recovery_secret: String,
+    journal: crate::chat_recovery::Journal,
     data_dir: PathBuf,
 }
 
@@ -507,8 +508,10 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         // The settings are gone, the paired phones are not.
         current.privacy.local_sessions_only = true;
         let limit = serde_json::json!({ "privacy": { "localSessionsOnly": true } });
-        if store.update_settings_then(&limit, |_| {}).await.is_err() {
+        if store.update_settings_then(&limit, |_, _| {}).await.is_err() {
             tracing::warn!("could not save that phones see only shared sessions");
+            // Saved with the next change, which must not start from the default.
+            store.assume_settings(&current).await;
         }
     }
     settings::set_current(current.clone());
@@ -517,7 +520,16 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     BOUND_PORT.store(port, Ordering::Relaxed);
 
     // Before the token, which may be replaced: what is saved must stay readable.
-    let recovery_secret = security::load_or_create_recovery_secret(&data_dir);
+    let (recovery_secret, journal) = match security::load_or_create_recovery_secret(&data_dir) {
+        Ok(secret) => {
+            let journal = crate::chat_recovery::Journal::new(&data_dir, &secret);
+            (secret, journal)
+        }
+        Err(secret) => {
+            let journal = crate::chat_recovery::Journal::for_this_run(&data_dir, &secret);
+            (secret, journal)
+        }
+    };
     let api_token = security::load_or_create_token(&data_dir).unwrap_or_else(|error| {
         // Still safe: the token just is not shared with the CLI for this run.
         tracing::warn!(kind = ?error.kind(), "could not save the API token; using one for this run only");
@@ -534,11 +546,10 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         notifier: Arc::new(Notifier::persistent(data_dir.join("alerts-sent.json"))),
         updater: Arc::new(updater::UpdateManager::new()),
         guard: security::Guard::for_addr(addr, api_token.as_str()),
-        checkpoints: Arc::new(crate::chat_recovery::ReplyCheckpoints::new(
-            crate::chat_recovery::Journal::new(&data_dir, &recovery_secret),
-        )),
+        checkpoints: Arc::new(crate::chat_recovery::ReplyCheckpoints::new(journal.clone())),
+        journal,
         remote,
-        recovery_secret: recovery_secret.clone(),
+        recovery_secret,
         port,
         data_dir: data_dir.clone(),
     });
@@ -949,6 +960,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         )
         .route("/attachments/{name}/preview", get(get_attachment_preview))
         .route("/schedules", get(get_schedules).post(post_schedule))
+        .route("/schedules/lost", get(get_lost_schedules))
         .route("/schedules/{id}", put(put_schedule).delete(delete_schedule))
         .route("/schedules/{id}/enabled", post(post_schedule_enabled))
         .route("/schedules/{id}/run", post(post_schedule_run))
@@ -1294,21 +1306,12 @@ fn phone_scope(s: &Settings) -> Option<std::collections::HashSet<String>> {
         .then(|| s.phone_sessions.iter().cloned().collect())
 }
 
-/// Things that have to happen outside the store when a setting changes. The live
-/// settings snapshot itself is replaced under the store lock (`patch_settings`).
-/// Returns the settings that are saved but could not take effect.
-async fn apply_settings_change(
-    state: &AppState,
-    old: &Settings,
-    new: &Settings,
-) -> Vec<&'static str> {
-    let mut failed = Vec::new();
-    crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
-    if old.privacy.local_sessions_only != new.privacy.local_sessions_only
-        || old.phone_sessions != new.phone_sessions
-    {
-        state.remote.set_scope(phone_scope(new));
-    }
+/// Make saved settings the ones that apply, together with what phones and the board may
+/// show. Runs under the store lock: in the order of the saves, also when nobody waits for
+/// the answer any more.
+fn settings_saved(remote: &remote::Remote, old: &Settings, new: Settings) {
+    remote.set_scope(phone_scope(&new));
+    settings::set_current(new.clone());
     if old.privacy.redact_secrets != new.privacy.redact_secrets {
         board::clear_caches();
     }
@@ -1319,9 +1322,21 @@ async fn apply_settings_change(
     // anything else keeps serving it until the rebuild replaces it.
     if old.privacy != new.privacy {
         clear_board_cache();
-    } else if board_settings_changed(old, new) {
+    } else if board_settings_changed(old, &new) {
         invalidate_board_cache();
     }
+}
+
+/// Things that have to happen outside the store when a setting changes, after
+/// `settings_saved`.
+/// Returns the settings that are saved but could not take effect.
+async fn apply_settings_change(
+    state: &AppState,
+    old: &Settings,
+    new: &Settings,
+) -> Vec<&'static str> {
+    let mut failed = Vec::new();
+    crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
     if old.phone_approvals != new.phone_approvals {
         let enabled = new.phone_approvals;
         match tokio::task::spawn_blocking(move || setup::sync_approval_hook(enabled)).await {
@@ -1378,7 +1393,17 @@ async fn apply_settings_change(
 /// `PATCH /api/settings`: deep-merge a partial object, validate, save, return the full
 /// object. `400` with `{ error, field, message }` when a value is not acceptable;
 /// nothing is saved in that case.
-async fn patch_settings(State(state): State<Arc<AppState>>, body: Bytes) -> impl IntoResponse {
+async fn patch_settings(
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> axum::response::Response {
+    // On its own: a client that goes away must not leave a saved setting half applied.
+    tokio::spawn(save_settings(state, body))
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn save_settings(state: Arc<AppState>, body: Bytes) -> axum::response::Response {
     let patch: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(_) => {
@@ -1389,9 +1414,10 @@ async fn patch_settings(State(state): State<Arc<AppState>>, body: Bytes) -> impl
             );
         }
     };
+    let remote = Arc::clone(&state.remote);
     match state
         .store
-        .update_settings_then(&patch, settings::set_current)
+        .update_settings_then(&patch, move |old, new| settings_saved(&remote, old, new))
         .await
     {
         Ok((old, new)) => {
@@ -2171,7 +2197,13 @@ async fn delete_account(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match state.store.delete_account(&id).await {
+    // Sessions started from here run on these.
+    let in_use: Vec<String> = [ProviderKind::Claude, ProviderKind::Antigravity]
+        .into_iter()
+        .filter_map(|p| crate::provider_login::selection(p).ok().flatten())
+        .chain(crate::gpt_accounts::selected_account())
+        .collect();
+    match state.store.delete_account(&id, &in_use).await {
         Ok(true) => {
             crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
             StatusCode::OK.into_response()
@@ -2889,6 +2921,11 @@ async fn get_schedules() -> axum::response::Response {
     .into_response()
 }
 
+/// What to tell the user when some of the saved schedules could not be read.
+async fn get_lost_schedules() -> impl IntoResponse {
+    Json(serde_json::json!({ "lost": crate::schedules::lost() }))
+}
+
 async fn post_schedule(
     Json(input): Json<crate::schedules::ScheduleInput>,
 ) -> axum::response::Response {
@@ -3068,7 +3105,7 @@ struct ComposerSend {
 }
 
 fn recovery(state: &AppState) -> crate::chat_recovery::Journal {
-    crate::chat_recovery::Journal::new(&state.data_dir, &state.recovery_secret)
+    state.journal.clone()
 }
 
 async fn recovery_key(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -4814,7 +4851,7 @@ mod tests {
         let (status, body) = ask(receipt).await;
         assert_eq!((status, &body["error"]), (409, &json!("start_pending")));
         // It went well; the account was removed after that.
-        let secret = security::load_or_create_recovery_secret(&dir);
+        let secret = security::load_or_create_recovery_secret(&dir).unwrap();
         let journal = crate::chat_recovery::Journal::new(&dir, &secret);
         let session: sessions::StartNewSessionReq = serde_json::from_value(
             json!({ "provider": "claude", "prompt": "hi", "account": "gone" }),
@@ -5432,7 +5469,7 @@ mod tests {
         let current = store.snapshot().await.accounts.remove(0);
         assert!(!current.enabled);
         assert_eq!(current.label, "edited");
-        store.delete_account(&before.id).await.unwrap();
+        store.delete_account(&before.id, &[]).await.unwrap();
         assert!(!save_account_refresh(&store, &before, result).await.unwrap());
         assert!(store.snapshot().await.accounts.is_empty());
         std::fs::remove_dir_all(dir).unwrap();

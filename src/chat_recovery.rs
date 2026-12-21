@@ -60,6 +60,22 @@ impl Journal {
         }
     }
 
+    /// One for this run only, beside the saved one, which stays as it is: its key could not
+    /// be read.
+    pub fn for_this_run(dir: &Path, token: &str) -> Self {
+        let path = dir.join("chat-recovery-run.sqlite3");
+        // What an earlier run left there has no key any more.
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let mut name = path.clone().into_os_string();
+            name.push(suffix);
+            let _ = std::fs::remove_file(name);
+        }
+        Self {
+            path,
+            ..Self::new(dir, token)
+        }
+    }
+
     fn db(&self) -> Result<Connection> {
         let mut create = std::fs::OpenOptions::new();
         create.write(true).create_new(true);
@@ -378,6 +394,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("seeagents-start-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let journal = Journal::new(&dir, "fixture key");
+        // Without its key, a run keeps its own journal and leaves this one alone.
+        assert_ne!(Journal::for_this_run(&dir, "other").path, journal.path);
         let id = uuid::Uuid::new_v4();
         let ask = json!({"provider": "claude", "prompt": "hi"});
         assert!(matches!(journal.claim_start(id, &ask), Ok(Claim::New)));

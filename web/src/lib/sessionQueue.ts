@@ -42,6 +42,17 @@ export function saveQueueMode(key: string, mode: 'new' | 'fork' | null) {
   saveValue('queue-mode:' + key, mode ?? undefined);
 }
 
+/** `/new` or `/fork` picked for the draft itself: without it, sending the draft after a
+ * restart would go into the session it was meant to leave. */
+export function savedDraftMode(key: string): 'new' | 'fork' | null {
+  const mode = savedValue<unknown>('draft-mode:' + key);
+  return mode === 'new' || mode === 'fork' ? mode : null;
+}
+
+export function saveDraftMode(key: string, mode: 'new' | 'fork' | null) {
+  saveValue('draft-mode:' + key, mode ?? undefined);
+}
+
 /** What the first queued item is waiting for, in the order the composer checks it. */
 export type QueueWait = 'sending' | 'check' | 'join' | 'locked' | 'offline' | 'pending' | 'child' | 'turn' | 'next';
 
@@ -192,9 +203,13 @@ type Provider = QueuedMessage['payload']['provider'];
 interface Confirmed { to: Provider; ids: string[] }
 const confirmed = new Map<string, Confirmed>();
 
-/** The user confirmed a handoff of this session to `to`, with what waits in it now. */
-export function confirmQueued(key: string, to: Provider) {
-  const value = { to, ids: queueEntries(key).map(entry => entry.id) };
+/** What waits in the queue now: what the question before a handoff names. */
+export const waitingIds = (key: string) => queueEntries(key).filter(entry => entry.phase === 'waiting').map(entry => entry.id);
+
+/** The user confirmed a handoff of this session to `to`, with the items `ids` that the
+ * question named. Without them: with all that waits now. */
+export function confirmQueued(key: string, to: Provider, ids = queueEntries(key).map(entry => entry.id)) {
+  const value = { to, ids };
   confirmed.set(key, value);
   saveValue('handed:' + key, value);
 }

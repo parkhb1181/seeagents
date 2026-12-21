@@ -38,6 +38,11 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - When the settings cannot be read, paired phones see only shared sessions.
 - Commit in Review is refused while files still have unresolved conflicts.
 - A handoff also takes the unsent draft along; drafts and review notes that cannot be saved say so.
+- A conversation that is no longer shared disappears from the phone, with its saved copy.
+- Limiting phones to shared sessions takes effect with the save, also when the request was cut off.
+- Some unreadable schedules among readable ones are reported; a schedule deleted while it waits to start is not sent.
+- `/new` and `/fork` picked for a draft are still set after a restart, and a draft never joins a shell command.
+- A handoff takes along only the queued messages its question named, not one added while it was open.
 - Search finds messages typed while Claude was working; History shows the newest copy of a session.
 
 ## [1.0.0] - 2026-11-29

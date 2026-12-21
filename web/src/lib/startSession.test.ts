@@ -21,6 +21,14 @@ it('keeps the request while only the relay or a check in front refuses it', asyn
   expect(new Set(receipts).size).toBe(1);
 });
 
+it('takes an empty or garbled success for no answer', async () => {
+  const receipts: (string | undefined)[] = [];
+  vi.spyOn(api, 'newSession').mockImplementation(async (payload) => { receipts.push(payload.receipt); return undefined as never; });
+  const start = () => startSession('garbled', { provider: 'claude', prompt: 'hi', permission: {} });
+  for (let i = 0; i < 2; i++) await expect(start()).rejects.toThrow('network error');
+  expect(new Set(receipts).size).toBe(1);
+});
+
 it('repeats the same request after a lost answer, and a new one after any answer', async () => {
   const receipts: (string | undefined)[] = [];
   const answers = [new ApiError(0, 'network error'), new ApiError(503, 'x'), new ApiError(409, 'start_unconfirmed'), null, null];

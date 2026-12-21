@@ -329,9 +329,10 @@ function PaneView({
     childRunning: childWork, running: rootRunning || Boolean(!session?.managed && state.activeRun),
   });
   const handoffBlocked = blockReason ? t(blockReason) : undefined;
-  const handoff = !phone && session && onHandoff ? async (target: BoardProvider) => {
-    // Every way here was confirmed by the user, with what waits in this session now.
-    confirmQueued(sessionKey(paneRef), target);
+  const handoff = !phone && session && onHandoff ? async (target: BoardProvider, asked?: string[]) => {
+    // Every way here was confirmed by the user, with the queued items `asked` (all, for a
+    // `/handoff` that waited behind them).
+    confirmQueued(sessionKey(paneRef), target, asked);
     const link = await api.switchConversation(paneRef, target);
     if (link.pending) throw new Error(t('handover.pending'));
     // What was queued, noted or being written here goes on in the new session (the source is hidden),

@@ -3,7 +3,7 @@ import { MaskedContent } from './MaskedContent';
 import { IconButton, EmptyState } from './common';
 import { memo, useEffect, useId, useMemo, useRef, useState, useImperativeHandle, useSyncExternalStore, type Ref, type KeyboardEvent } from 'react';
 import { CornerDownLeft, FileText, Plus, Sparkles, Square, SquareArrowOutUpRight, X } from 'lucide-react';
-import { canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedQueueMode, saveQueueMode, watchQueue, type QueueEntry } from '../lib/sessionQueue';
+import { canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedDraftMode, saveDraftMode, savedQueueMode, saveQueueMode, waitingIds, watchQueue, type QueueEntry } from '../lib/sessionQueue';
 import { api, ApiError, isNotShared, MOCK } from '../api';
 import { approvalList, approvalsFor, hookAsksFor } from '../lib/approvals';
 import { VoiceInput } from './VoiceInput';
@@ -157,7 +157,7 @@ export const SessionComposer = memo(function SessionComposer({
   activeRun: boolean;
   events?: ChatEvent[];
   /** Hands the conversation to another agent; resolves to the session it continues in. */
-  handoff?: (provider: BoardProvider) => Promise<PaneRef | void>;
+  handoff?: (provider: BoardProvider, asked?: string[]) => Promise<PaneRef | void>;
   handoffBlocked?: string;
   onPanel?: (panel: 'review' | 'terminal') => void;
   onNative?: (command: string, queued: boolean) => void | Promise<void>;
@@ -202,8 +202,9 @@ export const SessionComposer = memo(function SessionComposer({
     showImages(imageSlots.current);
   };
   const [queuedBefore] = useState(() => savedQueueMode(sessionKey(session)));
-  const [forkNext, setForkNext] = useState(queuedBefore === 'fork');
-  const [newNext, setNewNext] = useState(queuedBefore === 'new');
+  const [modeBefore] = useState(() => queuedBefore ?? savedDraftMode(sessionKey(session)));
+  const [forkNext, setForkNext] = useState(modeBefore === 'fork');
+  const [newNext, setNewNext] = useState(modeBefore === 'new');
   // Set by a queued `/fork` or `/new`: only then do queued messages take that mode.
   const [modeFromQueue, setModeFromQueue] = useState(queuedBefore !== null);
   const queueMode = queuedMessageMode({ fork: forkNext, fresh: newNext, fromQueue: modeFromQueue });
@@ -254,6 +255,8 @@ export const SessionComposer = memo(function SessionComposer({
   // While a command is typed over the draft (+ menu), the draft itself is what to keep.
   useEffect(() => { saveDraft(key, menuDraft.current?.text ?? text, images); }, [key, text, images]);
   useEffect(() => saveQueueMode(key, queueMode), [key, queueMode]);
+  const draftMode = modeFromQueue ? null : newNext ? 'new' : forkNext ? 'fork' : null;
+  useEffect(() => saveDraftMode(key, draftMode), [key, draftMode]);
   const unsaved = useUnsaved('draft:' + key);
   const goWindow = useFocusWindow(session, setNotice);
   const models = useModelCatalog('shared', phoneActive && phoneReady);
@@ -629,6 +632,7 @@ export const SessionComposer = memo(function SessionComposer({
         setModeFromQueue(false);
         // `onSwitch` replaces this composer before its own save would run.
         saveQueueMode(key, null);
+        saveDraftMode(key, null);
         // Known at once (Claude): show the new conversation here, keeping the chosen model.
         const chosen = startChoice(options);
         if (r.session_id && chosen) update(sessionKey({ provider: session.provider, id: r.session_id }), chosen);
@@ -650,13 +654,13 @@ export const SessionComposer = memo(function SessionComposer({
   };
 
   /** Asked about before it runs. `typed`: the `/handoff` command it came from. */
-  const [handingOff, setHandingOff] = useState<{ target: BoardProvider; typed?: SlashCommand } | null>(null);
-  const runHandoff = (target: BoardProvider) => {
+  const [handingOff, setHandingOff] = useState<{ target: BoardProvider; asked: string[]; typed?: SlashCommand } | null>(null);
+  const runHandoff = (target: BoardProvider, asked?: string[]) => {
     if (!handoff || sendLock.current) return;
     sendLock.current = true;
     setBusy(true);
     // `handoff` also moves what was queued behind it to the new session.
-    return handoff(target).then(() => undefined).finally(() => { sendLock.current = false; setBusy(false); });
+    return handoff(target, asked).then(() => undefined).finally(() => { sendLock.current = false; setBusy(false); });
   };
 
   const pick = (c: SlashCommand, args = '', deferred = false) => {
@@ -664,7 +668,7 @@ export const SessionComposer = memo(function SessionComposer({
     const target = c.kind === 'app' && c.name === 'handoff' ? args.trim().toLowerCase().replace(/^gemini$/, 'antigravity') as BoardProvider : undefined;
     if (!deferred && target) {
       // One that cannot run is not queued either: it could later, and nobody would ask.
-      if (handoff && handoffTo.includes(target)) setHandingOff({ target, typed: c });
+      if (handoff && handoffTo.includes(target)) setHandingOff({ target, asked: waitingIds(key), typed: c });
       else setNotice({ tone: 'error', text: t('composer.handoffUsage') });
       return;
     }
@@ -1187,7 +1191,7 @@ export const SessionComposer = memo(function SessionComposer({
           onChange={(next) => update(key, next)}
           onReset={() => update(key, { model: '', effort: '', fast: '' })}
           openSignal={cardOpen}
-          handoff={handoff && handoffTo.length > 0 ? { current: session.provider, targets: handoffTo, blocked: handoffBlocked || (waitingForTurn ? t('handover.running') : undefined), onPick: target => setHandingOff({ target }) } : undefined}
+          handoff={handoff && handoffTo.length > 0 ? { current: session.provider, targets: handoffTo, blocked: handoffBlocked || (waitingForTurn ? t('handover.running') : undefined), onPick: target => setHandingOff({ target, asked: waitingIds(key) }) } : undefined}
         />}
         permissions={phoneActive && phoneReady && (newNext
           ? draftPermission.axes
@@ -1198,10 +1202,10 @@ export const SessionComposer = memo(function SessionComposer({
       />
       {handingOff && (
         <HandoffDialog session={session} target={handingOff.target} busy={busy}
-          waiting={queue.filter(entry => entry.phase === 'waiting').length} later={Boolean(handingOff.typed) && shouldQueue()}
+          waiting={handingOff.asked.length} later={Boolean(handingOff.typed) && shouldQueue()}
           onClose={() => setHandingOff(null)}
           onConfirm={() => {
-            const { target, typed } = handingOff;
+            const { target, asked, typed } = handingOff;
             if (typed && shouldQueue()) {
               if (saveToQueue({ kind: 'command', text: '/handoff ' + target, command: typed, args: target, agreed: true })) finishMenu();
               setHandingOff(null);
@@ -1215,7 +1219,7 @@ export const SessionComposer = memo(function SessionComposer({
               return;
             }
             if (typed) finishMenu();
-            void runHandoff(target)?.then(() => setHandingOff(null), (e: unknown) => { setHandingOff(null); fail(e); });
+            void runHandoff(target, asked)?.then(() => setHandingOff(null), (e: unknown) => { setHandingOff(null); fail(e); });
           }} />
       )}
     </div>

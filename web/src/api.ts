@@ -331,6 +331,8 @@ export const api = {
   openUrl: (url: string) => post<{ ok: boolean }>('/api/open-url', { url }),
   openFile: (path: string, reveal = false) => post<{ ok: boolean }>('/api/files/open', { path, reveal }),
   getSchedules: () => request<Schedule[]>('/api/schedules'),
+  /** Why some of the saved schedules are missing from the list. */
+  lostSchedules: () => request<{ lost: string | null }>('/api/schedules/lost'),
   createSchedule: (input: ScheduleInput) => post<Schedule>('/api/schedules', input),
   updateSchedule: (id: string, input: ScheduleInput) =>
     request<Schedule>(`/api/schedules/${enc(id)}`, { method: 'PUT', body: input }),

@@ -555,7 +555,8 @@ impl Store {
         Ok(updated)
     }
 
-    pub async fn delete_account(&self, id: &str) -> Result<bool, String> {
+    /// `in_use`: accounts new sessions run on. One of those only goes when it is `id` itself.
+    pub async fn delete_account(&self, id: &str, in_use: &[String]) -> Result<bool, String> {
         let guard = self.data.clone().write_owned().await;
         let mut staged = guard.clone();
         let removed = staged.accounts.iter().any(|a| a.id == id);
@@ -568,7 +569,8 @@ impl Store {
             // the same one: an account that never told who it is may be another.
             let left = staged.accounts.clone();
             staged.accounts.retain(|a| {
-                is_duplicate_login(a, &left)
+                in_use.contains(&a.id)
+                    || is_duplicate_login(a, &left)
                     || !is_duplicate_login(a, &guard.accounts)
                     || !shown.is_some_and(|gone| same_login(a, gone))
             });
@@ -650,25 +652,30 @@ impl Store {
         &self,
         patch: &serde_json::Value,
     ) -> Result<Settings, SettingsUpdateError> {
-        self.update_settings_then(patch, |_| {})
+        self.update_settings_then(patch, |_, _| {})
             .await
             .map(|(_, next)| next)
     }
 
-    /// `update_settings`, returning the settings it replaced and handing the saved ones
-    /// to `apply` under the store lock, so concurrent patches apply in save order.
+    /// Go on with these settings though they could not be saved: the next save has them.
+    pub async fn assume_settings(&self, settings: &Settings) {
+        self.data.write().await.settings = settings.to_value();
+    }
+
+    /// `update_settings`, returning the settings it replaced and handing those and the saved
+    /// ones to `apply` under the store lock, so concurrent patches apply in save order.
     pub async fn update_settings_then(
         &self,
         patch: &serde_json::Value,
-        apply: impl FnOnce(Settings) + Send + 'static,
+        apply: impl FnOnce(&Settings, Settings) + Send + 'static,
     ) -> Result<(Settings, Settings), SettingsUpdateError> {
         let guard = self.data.clone().write_owned().await;
         let mut staged = guard.clone();
         let current = settings::from_stored(&guard.settings);
         let next = settings::apply_patch(&current, patch).map_err(SettingsUpdateError::Invalid)?;
         staged.settings = next.to_value();
-        let applied = next.clone();
-        self.commit_then(guard, staged, move || apply(applied))
+        let (before, applied) = (current.clone(), next.clone());
+        self.commit_then(guard, staged, move || apply(&before, applied))
             .await
             .map_err(SettingsUpdateError::Storage)?;
         Ok((current, next))
@@ -682,6 +689,22 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("seeagents-store-{tag}-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[tokio::test]
+    async fn settings_that_could_not_be_saved_come_with_the_next_change() {
+        let dir = temp_dir("assumed");
+        let store = Store::load_from(&dir);
+        let mut limited = store.settings().await;
+        limited.privacy.local_sessions_only = true;
+        store.assume_settings(&limited).await;
+        store
+            .update_settings(&json!({"phoneSessions": ["claude:a"]}))
+            .await
+            .unwrap();
+        let saved = Store::load_from(&dir).settings().await;
+        assert!(saved.privacy.local_sessions_only);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -840,7 +863,7 @@ mod tests {
         let store = Store::load_from(&dir);
         let (seen_tx, seen_rx) = std::sync::mpsc::channel();
         let (old, new) = store
-            .update_settings_then(&json!({"theme": "dark"}), move |s| {
+            .update_settings_then(&json!({"theme": "dark"}), move |_, s| {
                 seen_tx.send(s.theme).unwrap();
             })
             .await
@@ -874,7 +897,7 @@ mod tests {
                 .map(String::as_str),
             Some("test-profile")
         );
-        assert!(reopened.delete_account("test-profile").await.unwrap());
+        assert!(reopened.delete_account("test-profile", &[]).await.unwrap());
         // A search on its own must not bring the login back; connecting it again does.
         let found = |email: &str| {
             serde_json::from_value::<AccountRecord>(json!({
@@ -969,8 +992,15 @@ mod tests {
         // Found on this computer first, then added by hand: removed together.
         let mut manual = login("claude", "by-hand", "c@example.invalid", 1);
         manual.source = crate::models::AccountSource::Manual;
+        let by_hand = manual.clone();
+        // Sessions run on the one found here: it stays, and shows again.
         store.upsert_account(manual).await.unwrap();
-        assert!(store.delete_account("by-hand").await.unwrap());
+        let in_use = ["c".to_owned()];
+        assert!(store.delete_account("by-hand", &in_use).await.unwrap());
+        let left = store.snapshot().await.accounts;
+        assert!(left.iter().any(|a| a.id == "c") && left.iter().all(|a| a.id != "by-hand"));
+        store.upsert_account(by_hand).await.unwrap();
+        assert!(store.delete_account("by-hand", &[]).await.unwrap());
         let left = store.snapshot().await.accounts;
         assert!(left.iter().all(|a| a.id != "c" && a.id != "by-hand"));
         assert!(left.iter().any(|a| a.id == "claude-local-1"));
@@ -983,7 +1013,7 @@ mod tests {
             .upsert_account(app("a@example.invalid"))
             .await
             .unwrap();
-        store.delete_account("app").await.unwrap();
+        store.delete_account("app", &[]).await.unwrap();
         let other = store.merge_found_account(app("b@example.invalid")).await;
         assert_eq!(other.unwrap(), Some(true));
         let removed = store.merge_found_account(app("a@example.invalid")).await;
@@ -1009,7 +1039,7 @@ mod tests {
         ] });
         std::fs::write(dir.join("store.json"), store.to_string()).unwrap();
         let store = Store::load_from(&dir);
-        assert!(store.delete_account(agy).await.unwrap());
+        assert!(store.delete_account(agy, &[]).await.unwrap());
         let left = store.snapshot().await.accounts;
         assert_eq!(
             left.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
@@ -1202,7 +1232,7 @@ mod tests {
         store.upsert_account(account).await.unwrap();
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert!(store.delete_account("test").await.is_err());
+        assert!(store.delete_account("test", &[]).await.is_err());
         assert_eq!(store.snapshot().await.accounts.len(), 1);
         std::fs::remove_dir(&path).unwrap();
         store

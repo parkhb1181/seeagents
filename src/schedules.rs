@@ -185,15 +185,21 @@ struct Store {
     /// The file was damaged and nothing in it could be read: said until a schedule is
     /// saved again.
     damaged: Mutex<Option<String>>,
+    /// Only some of the saved ones could be read: said for as long as this runs.
+    lost: Option<String>,
 }
 
 impl Store {
     fn load(data_dir: &Path) -> Store {
         let file = data_dir.join(FILE);
-        let mut damaged = None;
+        let (mut damaged, mut lost) = (None, None);
         let (list, load_error) = match Self::read(&file) {
-            Ok((mut list, lost)) => {
-                damaged = lost;
+            Ok((mut list, unread)) => {
+                *(if list.is_empty() {
+                    &mut damaged
+                } else {
+                    &mut lost
+                }) = unread;
                 // The agent may have started just before the crash. Never replay
                 // an unacknowledged launch automatically.
                 let mut recovered = false;
@@ -222,10 +228,11 @@ impl Store {
             list: Mutex::new(list),
             load_error,
             damaged: Mutex::new(damaged),
+            lost,
         }
     }
 
-    /// The saved schedules, and what to tell the user when none could be made out.
+    /// The saved schedules, and what to tell the user when not all could be made out.
     fn read(file: &Path) -> std::io::Result<(Vec<Schedule>, Option<String>)> {
         let Some(raw) = crate::store::read_optional(file)? else {
             return Ok(Default::default());
@@ -244,9 +251,15 @@ impl Store {
         if list.len() < total {
             tracing::warn!(lost = total - list.len(), "unreadable schedules skipped");
         }
-        let damaged = (list.is_empty() && total > 0)
-            .then(|| format!("{FILE} was damaged. A copy was kept beside it as {FILE}.corrupt-*."));
-        Ok((list, damaged))
+        let unread = (list.len() < total).then(|| {
+            let which = match (list.len(), total - list.len()) {
+                (0, _) => String::new(),
+                (_, 1) => " One schedule could not be read and will not run.".into(),
+                (_, n) => format!(" {n} schedules could not be read and will not run."),
+            };
+            format!("{FILE} was damaged.{which} A copy was kept beside it as {FILE}.corrupt-*.")
+        });
+        Ok((list, unread))
     }
 }
 
@@ -315,6 +328,11 @@ pub fn load_error() -> Option<String> {
     s.load_error
         .clone()
         .or_else(|| s.damaged.lock().ok()?.clone())
+}
+
+/// Some of the saved schedules could not be read: `list` has only the others.
+pub fn lost() -> Option<String> {
+    current()?.lost.clone()
 }
 
 pub fn list() -> Vec<ScheduleView> {
@@ -573,7 +591,10 @@ fn finish_start(
 /// Start a claimed schedule. `automatic`: started by the ticker, so a failed
 /// one-time run is retried.
 async fn start(s: Schedule, automatic: bool) -> Result<(), String> {
-    match launch(&s).await {
+    // Deleted while it waits for its session (another message, a sign-in): not sent then.
+    let id = s.id.clone();
+    let wanted = move || with(|list| Ok(list.iter().any(|s| s.id == id))).unwrap_or(true);
+    match crate::sessions::while_wanted(wanted, launch(&s)).await {
         // Behind a turn that may run for long: it counts as starting until then.
         Ok(Some(later)) => {
             let id = s.id.clone();
@@ -940,6 +961,13 @@ mod tests {
         let copies = std::fs::read_dir(&dir).unwrap().flatten();
         let copies = copies.filter(|f| f.file_name().to_string_lossy().contains("corrupt"));
         assert_eq!(copies.count(), 1);
+
+        // Only one of two: the other still runs, and the lost one is not kept quiet.
+        let good = serde_json::to_string(&list()[0].schedule).unwrap();
+        std::fs::write(dir.join(FILE), format!(r#"[{good},{{"id":"s"}}]"#)).unwrap();
+        TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
+        assert_eq!((load_error(), list().len()), (None, 1));
+        assert!(lost().unwrap().contains("One schedule"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

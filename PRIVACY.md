@@ -51,6 +51,9 @@ setting on:
 - Update checks (desktop app, when "Automatic updates" is on): a request for
   `github.com/parkhb1181/seeagents/releases/latest/download/latest.json`. A new version is downloaded in the
   background; it is installed only when you choose to. Nothing about you or your sessions is attached.
+- GitHub, for the pull request and checks shown in Review: opening Review in a folder runs your GitHub CLI
+  (`gh pr view`, `gh pr checks`) when it is installed. It asks GitHub about the current branch with your own login.
+  Committing, pushing and opening a pull request happen only when you choose them.
 - No analytics or telemetry.
 
 Conversation content, prompts and file contents leave this computer only through something you start or turn on:

@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { carryOver } from './handoffCarry';
 import { readDraft, saveDraft } from './composerDraft';
 import * as storage from './recoveryStorage';
-import { changeQueued, confirmQueued, enqueue, queueEntries } from './sessionQueue';
+import { changeQueued, confirmQueued, enqueue, queueEntries, waitingIds } from './sessionQueue';
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
@@ -34,9 +34,10 @@ it('sends on only the messages the handoff was confirmed with', async () => {
   vi.stubGlobal('navigator', {});
   const write = (key: string, text: string) => enqueue(key, { kind: 'message', text, payload: { provider: 'claude', session_id: 's', prompt: text, cwd: '/w' } }, true);
   write('claude:ask', 'seen');
-  confirmQueued('claude:ask', 'codex');
-  // Queued where the confirmation did not show it.
+  // Queued in another window while the question was open.
+  const named = waitingIds('claude:ask');
   write('claude:ask', 'not seen');
+  confirmQueued('claude:ask', 'codex', named);
   await carryOver({ provider: 'claude', id: 'ask' }, { provider: 'codex', id: 'ask' });
   const [seen, other] = queueEntries('codex:ask');
   expect(seen).not.toHaveProperty('unasked');

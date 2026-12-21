@@ -87,7 +87,9 @@ function ApprovalCard({ approval, pane = false, busy, failed, answer, origin }: 
   approval: Approval; pane?: boolean; busy: boolean; failed: boolean; answer: Answer; origin?: ApprovalOrigin;
 }) {
   const { t } = useT();
-  const { id, questions, detail, project, tool } = approval;
+  const { id, detail, project, tool } = approval;
+  // Not shown in full: only to be denied, a question too.
+  const questions = approval.truncated ? undefined : approval.questions;
   useEffect(() => pane ? paneCards.mount(id) : undefined, [pane, id]);
   const title = questions ? t('approvals.asks') : t('approvals.wants', { tool });
   const error = <>

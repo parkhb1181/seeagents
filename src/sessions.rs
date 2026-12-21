@@ -2931,6 +2931,29 @@ pub async fn codex_goal(id: &str, command: GoalCommand) -> Result<Value, String>
     owned::codex::goal(&bin, &recorded, cwd.as_deref(), &command).await
 }
 
+type Wanted = Box<dyn Fn() -> bool + Send + Sync>;
+
+tokio::task_local! {
+    /// Set by [`while_wanted`]: whether the prompt being sent in this task still should be.
+    static WANTED: Wanted;
+}
+
+/// Run `send`, which asks `wanted` once it has its turn, right before anything goes out.
+pub(crate) async fn while_wanted<T>(
+    wanted: impl Fn() -> bool + Send + Sync + 'static,
+    send: impl Future<Output = T>,
+) -> T {
+    WANTED.scope(Box::new(wanted), send).await
+}
+
+fn check_wanted() -> Result<(), StartFailed> {
+    if WANTED.try_with(|wanted| wanted()).unwrap_or(true) {
+        Ok(())
+    } else {
+        Err("Taken back before the message was sent".into())
+    }
+}
+
 /// Send a follow-up prompt into the exact session. Claude, Antigravity and Codex go to
 /// the process SeeAgents holds for them (`owned`); a Codex thread another program is
 /// writing (Codex Desktop) gets it through `codex queue`. Without an app-server Codex
@@ -2993,6 +3016,7 @@ async fn send_prompt_inner(
     picks: perm::Picks,
 ) -> Result<SendSessionPromptResp, StartFailed> {
     let _login = crate::provider_login::reading(req.provider).await;
+    check_wanted()?;
     let prompt = req.prompt.trim().to_owned();
     if prompt.is_empty() {
         return Err("Prompt is empty".into());
@@ -3319,6 +3343,7 @@ pub(crate) async fn try_start_session(
         dir = crate::worktree::create(&dir, name, req.worktree_base.as_deref()).await?;
     }
     let created = worktree.map(|_| dir.clone());
+    check_wanted()?;
     start_session_in(req, &bin, dir, &prompt).await.map_err(|mut e| {
         if let Some(path) = created {
             e.message = format!("{}. Worktree created at {}. Retry using that directory and omit the new branch name.", e.message, path.display());
@@ -3534,6 +3559,21 @@ async fn start_session_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_prompt_taken_back_while_it_waited_is_not_sent() {
+        assert!(check_wanted().is_ok());
+        assert!(
+            while_wanted(|| true, async { check_wanted() })
+                .await
+                .is_ok()
+        );
+        assert!(
+            while_wanted(|| false, async { check_wanted() })
+                .await
+                .is_err()
+        );
+    }
 
     #[cfg(unix)]
     #[tokio::test]

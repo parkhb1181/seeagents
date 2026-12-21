@@ -1,8 +1,8 @@
 import { requestDeadline } from '../lib/requestDeadline';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { phoneMode } from '../lib/phone';
-import { cachePhoneConversation, readPhoneConversation, clearPhoneSnapshots } from '../lib/phoneCache';
-import { api, ApiError, forgetRemembered } from '../api';
+import { cachePhoneConversation, forgetPhoneConversation, readPhoneConversation, clearPhoneSnapshots } from '../lib/phoneCache';
+import { api, ApiError, forgetRemembered, isNotShared } from '../api';
 import { applyNewestPage, earlierCursor, eventKey, fillEventGap, prependEarlierPage, type HistoryWindow } from '../lib/blocks';
 import { eventsInterval, usePoll } from '../lib/poll';
 import type { ChatEvent, PaneRef } from '../types';
@@ -221,6 +221,20 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
   useEffect(() => {
     if (phone && poll.error instanceof ApiError && poll.error.status === 401) clearPhoneSnapshots();
   }, [phone, poll.error]);
+  const notShared = phone && isNotShared(poll.error);
+  useEffect(() => {
+    if (!notShared) return;
+    // No longer shared with this phone: what it already read goes as well.
+    readGeneration.current++;
+    paging.current?.abort();
+    paging.current = null;
+    setOlder('idle');
+    newestApplied.current = undefined;
+    commitHistory({ events: [] });
+    eventsCache.delete(key);
+    forgetRemembered();
+    forgetPhoneConversation({ provider, id });
+  }, [notShared, key, provider, id, commitHistory]);
 
   // Expanded bodies belong to one session and privacy setting. The hash
   // from the clipped record also guards against a file rewritten in place.

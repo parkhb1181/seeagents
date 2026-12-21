@@ -106,6 +106,8 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
   const [earlierRevision, setEarlierRevision] = useState(0);
   const readGeneration = useRef(0);
   const [older, setOlder] = useState<OlderState>('idle');
+  /** An older page was refused as no longer shared; the next answer of the newest decides. */
+  const [refusedOlder, setRefusedOlder] = useState(false);
   // Turning redaction on (or off) drops what was read under the old rule, older pages too.
   const [readUnder, setReadUnder] = useState(redact);
   if (readUnder !== redact) {
@@ -198,8 +200,10 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
           setOlder('error');
         }
       },
-      () => {
-        if (!ctl.signal.aborted && generation === readGeneration.current) setOlder('error');
+      (e: unknown) => {
+        if (ctl.signal.aborted || generation !== readGeneration.current) return;
+        setOlder('error');
+        if (isNotShared(e)) setRefusedOlder(true);
       },
     ).finally(() => {
       deadline.close();
@@ -226,7 +230,8 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
   useEffect(() => {
     if (phone && poll.error instanceof ApiError && poll.error.status === 401) clearPhoneSnapshots();
   }, [phone, poll.error]);
-  const refused = phone && isNotShared(poll.error);
+  useEffect(() => setRefusedOlder(false), [poll.data, key]);
+  const refused = phone && (refusedOlder || isNotShared(poll.error));
   // Stays so when a later read fails for another reason, also in a pane opened again.
   const [, setRefusedOnce] = useState(0);
   const notShared = refused || (phone && unshared.has(key));

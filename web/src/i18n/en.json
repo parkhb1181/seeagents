@@ -1109,6 +1109,8 @@
     "inactive": "This QR is no longer active.",
     "used": "A phone connected with this QR. Show a new one to connect another phone.",
     "expired": "This QR has expired.",
+    "off": "Phone access is off. Turning it on also lets phones that are already paired connect again.",
+    "turnOn": "Turn on and show QR",
     "newQr": "New QR",
     "lanOnly": "No relay is set, so this works on the same Wi-Fi only. Add a relay address in Settings to connect from anywhere.",
     "stepsLabel": "How to connect",

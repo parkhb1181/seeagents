@@ -32,7 +32,7 @@ import { hasRecoveryRow, prepareRecovery, savedValue, saveValue } from '../lib/r
 import type { DraftPicks } from '../lib/perm';
 import { useUnsaved } from '../lib/useUnsaved';
 import { startSession } from '../lib/startSession';
-import { freshInsert, readDraft, saveDraft, type DraftImage, joinDraft, joinMoved, watchDraft } from '../lib/composerDraft';
+import { freshInsert, readDraft, saveDraft, type DraftImage, joinMoved, watchDraft } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 import { SessionAgents, type OpenAgent } from './AgentsButton';
 import { errorText } from '../lib/apiError';
@@ -250,7 +250,7 @@ export const SessionComposer = memo(function SessionComposer({
   }, [key]);
   // What a handoff confirmed later brings along, also through another window.
   useEffect(() => watchDraft(key, added => {
-    if (menuDraft.current) menuDraft.current.text = joinDraft(menuDraft.current.text, added.text);
+    if (menuDraft.current) menuDraft.current.text = joinMoved(menuDraft.current.text, added.text);
     else setText(current => joinMoved(current, added.text));
     if (added.mode && !input.current?.value) {
       setNewNext(added.mode === 'new');
@@ -271,8 +271,8 @@ export const SessionComposer = memo(function SessionComposer({
   }, [key, newNext, pickedPermission, inheritedPermission]);
   // Without its mode the draft would go elsewhere after a restart, and a start repeated
   // then without its request id could run twice.
-  const [draftUnsaved, modeUnsaved, startUnsaved] = [useUnsaved('draft:' + key), useUnsaved('draft-mode:' + key), useUnsaved('start:' + key)];
-  const unsaved = draftUnsaved || modeUnsaved || startUnsaved;
+  const [draftUnsaved, modeUnsaved, permissionUnsaved, startUnsaved] = [useUnsaved('draft:' + key), useUnsaved('draft-mode:' + key), useUnsaved('draft-permission:' + key), useUnsaved('start:' + key)];
+  const unsaved = draftUnsaved || modeUnsaved || permissionUnsaved || startUnsaved;
   const goWindow = useFocusWindow(session, setNotice);
   const models = useModelCatalog('shared', phoneActive && phoneReady);
   const { meta, update } = useSessionMeta();

@@ -2194,7 +2194,10 @@ fn plan(t: &Thread, choice: &Choice) -> Plan {
     // A `turn/start` on its way (or left unanswered) and no turn known yet: another
     // start would race it, and a late refusal of the first could no longer settle
     // the thread. The message waits for that turn's end.
-    if busy && (running.is_none() || !t.queued.is_empty() || choice_differs(choice, &t.applied)) {
+    // One nobody waits for any more (a deleted schedule) holds nothing up.
+    let behind = |q: &Queued| !q.2.as_ref().is_some_and(|told| told.is_closed());
+    let queued = t.queued.iter().any(behind);
+    if busy && (running.is_none() || queued || choice_differs(choice, &t.applied)) {
         return Plan::Queue;
     }
     match running {
@@ -2492,6 +2495,8 @@ pub(crate) async fn start_bound(
     crate::sessions::perm::initialize(CODEX, &id, picks).await?;
     bind(&id)?;
     hold_with_cwd(&id, Some(cwd));
+    // Opening the thread took a while: the schedule may have been deleted.
+    crate::sessions::check_wanted()?;
     if let Some(command) = crate::sessions::GoalCommand::for_new_session(prompt)? {
         request_goal(&id, &command).await?;
     } else {

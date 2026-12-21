@@ -14,13 +14,20 @@ export async function carryOver(from: PaneRef, to: PaneRef, cwd?: string | null)
   const asked = confirmedQueued(source, to.provider);
   await moveQueued(source, target, (work, id) => handedOff(work, to, cwd, asked.has(id)));
   moveNotes(source, target);
-  // With its `/new` or `/fork`, unless something is written there already.
+  const draftLeft = carryDraft(from, to) ? 0 : 1;
+  return queueEntries(source).filter(entry => entry.phase === 'waiting').length + readNotes(source).size + draftLeft;
+}
+
+/** The draft alone (`moveDraft`), with its `/new` or `/fork` unless something is written in
+ * the other session already. */
+export function carryDraft(from: PaneRef, to: PaneRef): boolean {
+  const [source, target] = [sessionKey(from), sessionKey(to)];
   const picked = savedDraftMode(source);
   const mode = picked && readDraft(source) && !readDraft(target) && !(picked === 'fork' && to.provider === 'antigravity') ? picked : undefined;
-  const draftLeft = moveDraft(source, target, mode) ? 0 : 1;
-  if (picked && !draftLeft) {
+  const moved = moveDraft(source, target, mode);
+  if (picked && moved) {
     if (mode) saveDraftMode(target, mode);
     saveDraftMode(source, null);
   }
-  return queueEntries(source).filter(entry => entry.phase === 'waiting').length + readNotes(source).size + draftLeft;
+  return moved;
 }

@@ -56,6 +56,7 @@ export function ScheduledView({ folders }: { folders: string[] }) {
   // A list asked for before a change must not undo it on screen.
   const asked = useRef(0);
   const load = () => {
+    api.lostSchedules().then(r => setLost(r.lost), () => {});
     const seq = ++asked.current;
     return api.getSchedules().then(
       rows => { if (seq === asked.current) { setList(rows); setListError(null); } },
@@ -64,7 +65,6 @@ export function ScheduledView({ folders }: { folders: string[] }) {
   };
   const changed = () => { asked.current++; window.dispatchEvent(new Event(SCHEDULES_CHANGED)); };
   useEffect(() => {
-    api.lostSchedules().then(r => setLost(r.lost), () => {});
     load();
     const id = setInterval(load, 30_000);
     return () => clearInterval(id);

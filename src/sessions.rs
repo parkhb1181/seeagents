@@ -2947,7 +2947,7 @@ pub(crate) async fn while_wanted<T>(
     WANTED.scope(Box::new(wanted), send).await
 }
 
-fn check_wanted() -> Result<(), StartFailed> {
+pub(crate) fn check_wanted() -> Result<(), StartFailed> {
     if WANTED.try_with(|wanted| wanted()).unwrap_or(true) {
         Ok(())
     } else {

@@ -38,6 +38,8 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - When the settings cannot be read, paired phones see only shared sessions.
 - Commit in Review is refused while files still have unresolved conflicts.
 - A handoff also takes the unsent draft along; drafts and review notes that cannot be saved say so.
+- Opening the phone page no longer turns phone access back on by itself; it asks first.
+- Due schedules that cannot start because they cannot be saved are reported.
 - A conversation that is no longer shared disappears from the phone, with its saved copy.
 - Limiting phones to shared sessions takes effect with the save, also when the request was cut off.
 - Some unreadable schedules among readable ones are reported; a schedule deleted while it waits to start is not sent.

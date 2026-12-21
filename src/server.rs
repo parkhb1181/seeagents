@@ -1375,7 +1375,9 @@ async fn apply_settings_change(
     }
     // Under the desktop shell the autostart plugin owns the login item (the shell
     // watches this setting); writing a second one here would start the app twice.
-    if old.launch_at_login != new.launch_at_login && !crate::desktop::shell_attached() {
+    if (old.launch_at_login != new.launch_at_login || asked.get("launchAtLogin").is_some())
+        && !crate::desktop::shell_attached()
+    {
         let enabled = new.launch_at_login;
         let applied =
             tokio::task::spawn_blocking(move || setup::set_launch_at_login(enabled)).await;
@@ -1387,7 +1389,7 @@ async fn apply_settings_change(
             failed.push("launchAtLogin");
         }
     }
-    if old.updates.auto != new.updates.auto
+    if (old.updates.auto != new.updates.auto || asked.pointer("/updates/auto").is_some())
         && let Err(error) = state
             .updater
             .set_prefs(updater::UpdatePrefsReq {

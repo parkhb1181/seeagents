@@ -21,7 +21,8 @@ import type { LibraryView } from '../components/LibraryNav';
 import { clearNewSessionDraft, isDraftPane, newDraftPane, setDraftFolder } from '../lib/draftPane';
 import { focusedFolder, newSessionDefaults } from '../lib/newSessionDefaults';
 import { columnsThatFit, splitterWidth, visibleColumns } from '../lib/paneWindow';
-import { moveDraft, readDraft } from '../lib/composerDraft';
+import { readDraft } from '../lib/composerDraft';
+import { carryDraft } from '../lib/handoffCarry';
 import { maskEmails } from '../lib/format';
 import type { ApprovalOrigin } from '../components/Approvals';
 import { usePaneLimit } from '../lib/displayPanes';
@@ -784,7 +785,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     if (index < 0) return;
     const { head } = conversations.get(paneKey(layout.panes[index]))!;
     expectArrival(head);
-    moveDraft(paneKey(layout.panes[index]), sessionKey(head));
+    carryDraft(layout.panes[index] as PaneRef, head);
     dispatch({ type: 'follow', index, ref: head });
   }, [restored, layout.panes, conversations, expectArrival]);
   const toggleSidebar = useCallback(() => dispatch({ type: 'sidebar' }), []);

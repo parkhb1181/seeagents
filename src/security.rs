@@ -395,6 +395,13 @@ pub fn load_or_create_recovery_secret(data_dir: &Path) -> Result<String, String>
             return Err(random_hex(32));
         }
     }
+    if let Err(error) = std::fs::read(token_path(data_dir))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        // It may be what the saved chats were written with: nothing is settled yet.
+        tracing::error!(kind = ?error.kind(), "could not read the API token to take it over");
+        return Err(random_hex(32));
+    }
     let secret = read_token(data_dir).unwrap_or_else(|| random_hex(32));
     if let Err(error) = crate::store::write_private(&path, format!("{secret}\n").as_bytes()) {
         tracing::warn!(kind = ?error.kind(), "could not save the recovery key");
@@ -776,6 +783,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // An earlier version: a token without the marker, which is replaced once.
         let old = random_hex(32);
+        // Not readable for the moment: no other key takes its place.
+        std::fs::create_dir(token_path(&dir)).unwrap();
+        assert!(load_or_create_recovery_secret(&dir).is_err());
+        assert!(!dir.join("recovery-key").exists());
+        std::fs::remove_dir(token_path(&dir)).unwrap();
         std::fs::write(token_path(&dir), &old).unwrap();
         assert_eq!(load_or_create_recovery_secret(&dir), Ok(old.clone()));
         assert_ne!(load_or_create_token(&dir).unwrap(), old);

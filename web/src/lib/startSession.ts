@@ -17,13 +17,14 @@ const REFUSALS = [400, 409, 413, 422];
  * Start a session once. When the answer is lost, starting again from the same place
  * (`from`: the draft or composer) repeats the same request, and the server answers with
  * the session it already started. An answer, also a refusal, ends that, except
- * those in `OPEN` and one without its reason.
+ * those in `OPEN` and one without its reason. `unsaved`: what to fail with, before anything
+ * is sent, when the request cannot be remembered (nobody is there to see a warning).
  */
-export async function startSession(from: string, payload: NewSession) {
+export async function startSession(from: string, payload: NewSession, unsaved?: string) {
   const slot = 'start:' + from;
   const receipt = ids.get(slot) ?? savedValue<string>(slot) ?? newReceiptId();
   ids.set(slot, receipt);
-  saveValue(slot, receipt);
+  if (!saveValue(slot, receipt) && unsaved) { ids.delete(slot); throw new Error(unsaved); }
   const answered = () => { ids.delete(slot); saveValue(slot); };
   try {
     const started = await api.newSession({ ...payload, receipt });

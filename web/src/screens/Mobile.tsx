@@ -106,7 +106,7 @@ export function Mobile() {
             )}
             <div className="mobile-qr-foot">
               <span className="muted small">{fresh ? t('phone.expires', { time: clock(offer.expires_at) }) : ''}</span>
-              <button type="button" className={off ? 'btn btn-primary' : 'btn'} disabled={busy} onClick={newQr}>
+              <button type="button" className={off ? 'btn btn-primary' : 'btn'} disabled={busy || (!remote && !offer)} onClick={newQr}>
                 <RefreshCw size={14} aria-hidden="true" /> {t(off ? 'mobile.turnOn' : 'mobile.newQr')}
               </button>
             </div>

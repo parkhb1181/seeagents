@@ -85,8 +85,8 @@ In the app data folder (Windows `%APPDATA%\seeagents`, macOS `~/Library/Applicat
 settings, connected-account records (OAuth tokens you added through SeeAgents, file permission 0600 on
 macOS/Linux), the local conversation-text search index (`search.db`, permission 0600 on macOS/Linux),
 and error logs. The index contains user/assistant message text for enabled transcript folders, updates locally
-in the background, and applies the current secret-redaction setting when displaying search results. Logs contain error types and code locations only — never conversation text,
-tokens or emails.
+in the background, and applies the current secret-redaction setting when displaying search results. Logs contain error types, code locations, and in some errors the message of the failed tool or a project folder's
+path — not conversation text, tokens or emails.
 
 For chat recovery, `chat-recovery.sqlite3` records send receipts and the last saved reply. Pending message and reply bodies are encrypted with a key from `recovery-key` in the same folder. `conversation-links.json` associates the provider session IDs that make up a continued chat. The web UI also keeps local drafts so it can restore an unfinished message after a restart. A paired phone keeps the last session list and the most recent part of one conversation (up to 512 KiB), encrypted with a key from the pairing, to show them while it reconnects; it stops using them after 24 hours and deletes them when the computer no longer accepts the phone. Provider-managed transcripts remain in the provider’s own log folders.
 

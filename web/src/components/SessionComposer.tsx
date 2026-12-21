@@ -637,7 +637,7 @@ export const SessionComposer = memo(function SessionComposer({
     sendLock.current = true;
     setBusy(true);
     const options = queued ? { model: queued.payload.model, effort: queued.payload.effort, fast: queued.payload.fast } : choice;
-    return startSession(key + (queued ? ':' + queued.id : ''), { provider: session.provider, cwd: session.cwd, prompt: queued ? prompt : withContext(prompt), ...options, permission: draftPermission.picks })
+    return startSession(key + (queued ? ':' + queued.id : ''), { provider: session.provider, cwd: session.cwd, prompt: queued ? prompt : withContext(prompt), ...options, permission: draftPermission.picks }, queued && t('common.unsaved'))
       .then((r) => {
         if (!queued) {
           // This composer is replaced below, before its own save would run.

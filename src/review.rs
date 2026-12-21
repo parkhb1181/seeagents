@@ -714,7 +714,7 @@ pub(crate) async fn commit_staged_dir(dir: &Path, msg: &str) -> Result<String, S
     }
     let before = revision(dir, "HEAD").await;
     if let Err(e) = git_plain_index(dir, &["commit", "-m", msg], index).await {
-        committed_anyway(dir, before, e).await?;
+        committed_anyway(dir, before, msg, e).await?;
     }
     let head = git(dir, &["rev-parse", "--short", "HEAD"]).await?;
     Ok(String::from_utf8_lossy(&head).trim().to_owned())
@@ -752,19 +752,29 @@ async fn commit_dir(dir: &Path, msg: &str) -> Result<String, String> {
             return Err(e);
         }
         // The commit exists: what the index held before it is out of date.
-        committed_anyway(dir, before, e).await?;
+        committed_anyway(dir, before, msg, e).await?;
     }
     let head = git(dir, &["rev-parse", "--short", "HEAD"]).await?;
     Ok(String::from_utf8_lossy(&head).trim().to_owned())
 }
 
 /// Whether a commit that failed with `error` was made all the same: only a hook that runs
-/// after it can have taken too long then.
-async fn committed_anyway(dir: &Path, before: Option<String>, error: String) -> Result<(), String> {
+/// after it can have taken too long then. One with another message is somebody else's.
+async fn committed_anyway(
+    dir: &Path,
+    before: Option<String>,
+    msg: &str,
+    error: String,
+) -> Result<(), String> {
     if error != "git_timeout"
         || revision(dir, "HEAD").await == before
         || revision(dir, "HEAD^").await != before
     {
+        return Err(error);
+    }
+    let made = git(dir, &["log", "-1", "--format=%B"]).await?;
+    let subject = msg.trim().lines().next().unwrap_or_default().trim_end();
+    if !String::from_utf8_lossy(&made).contains(subject) {
         return Err(error);
     }
     tracing::warn!("a hook was still running after the commit and was stopped");
@@ -885,6 +895,27 @@ fn still_conflicted(path: &Path, size: usize) -> bool {
     let read = std::fs::File::open(path)
         .and_then(|f| f.take(MAX_CONFLICT_BYTES + 1).read_to_end(&mut text));
     if read.is_err() || text.len() as u64 > MAX_CONFLICT_BYTES || text.contains(&0) {
+        return true;
+    }
+    // Shorter than now expected, the attribute having changed: all three of one length.
+    let short = |mark: u8| -> std::collections::HashSet<usize> {
+        text.split(|b| *b == b'\n')
+            .filter_map(|line| {
+                let run = line.iter().take_while(|b| **b == mark).count();
+                let ends = match line.get(run) {
+                    None | Some(b'\r') => true,
+                    Some(b' ') => mark != b'=',
+                    _ => false,
+                };
+                ((2..7).contains(&run) && ends).then_some(run)
+            })
+            .collect()
+    };
+    let (ours, middle, theirs) = (short(b'<'), short(b'='), short(b'>'));
+    if ours
+        .iter()
+        .any(|n| middle.contains(n) && theirs.contains(n))
+    {
         return true;
     }
     text.split(|b| *b == b'\n').any(|line| {
@@ -1600,6 +1631,9 @@ mod tests {
         // Also once the attribute they were made with is gone.
         std::fs::remove_file(repo.join(".git/info/attributes")).unwrap();
         let refused = commit_dir(&repo, "longer").await.unwrap_err();
+        assert!(refused.contains("not resolved yet: f."), "{refused}");
+        std::fs::write(repo.join("f"), "<<< main\nmain\n===\nside\n>>> side\n").unwrap();
+        let refused = commit_dir(&repo, "shorter").await.unwrap_err();
         assert!(refused.contains("not resolved yet: f."), "{refused}");
         #[cfg(unix)]
         {

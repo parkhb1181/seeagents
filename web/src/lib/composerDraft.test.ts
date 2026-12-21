@@ -53,11 +53,13 @@ it('never makes a draft part of a shell command', async () => {
   const { moveDraft, readDraft, saveDraft } = await import('./composerDraft');
   saveDraft('claude:shell', 'git status', []);
   saveDraft('codex:shell', '!pwd', []);
-  expect(moveDraft('claude:shell', 'codex:shell')).toBe(false);
-  expect(readDraft('codex:shell')?.text).toBe('!pwd');
-  saveDraft('codex:shell', '', []);
   expect(moveDraft('claude:shell', 'codex:shell')).toBe(true);
-  expect(readDraft('codex:shell')?.text).toBe('git status');
+  // The composer runs what starts with `!`.
+  expect(readDraft('codex:shell')?.text).toBe('\n!pwd\n\ngit status');
+  saveDraft('claude:shell', '!ls', []);
+  saveDraft('codex:shell', '', []);
+  moveDraft('claude:shell', 'codex:shell');
+  expect(readDraft('codex:shell')?.text).toBe('!ls');
 });
 
 describe('two windows', () => {

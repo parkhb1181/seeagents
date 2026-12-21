@@ -530,7 +530,13 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
             (secret, journal)
         }
     };
-    let api_token = security::load_or_create_token(&data_dir).unwrap_or_else(|error| {
+    // Without the saved key only the old token can read that: it is not replaced yet.
+    let api_token = if std::fs::symlink_metadata(data_dir.join("recovery-key")).is_ok() {
+        security::load_or_create_token(&data_dir)
+    } else {
+        Err(std::io::Error::other("the recovery key is not saved"))
+    };
+    let api_token = api_token.unwrap_or_else(|error| {
         // Still safe: the token just is not shared with the CLI for this run.
         tracing::warn!(kind = ?error.kind(), "could not save the API token; using one for this run only");
         let mut bytes = [0u8; 32];
@@ -1334,10 +1340,16 @@ async fn apply_settings_change(
     state: &AppState,
     old: &Settings,
     new: &Settings,
+    asked: &serde_json::Value,
 ) -> Vec<&'static str> {
     let mut failed = Vec::new();
+    // In effect now, but not noted for a start without the settings file.
+    if state.remote.was_limited() != Some(new.privacy.local_sessions_only) {
+        failed.push("privacy.localSessionsOnly");
+    }
+    // The same value again is asked for when it could not be applied before.
     crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
-    if old.phone_approvals != new.phone_approvals {
+    if old.phone_approvals != new.phone_approvals || asked.get("phoneApprovals").is_some() {
         let enabled = new.phone_approvals;
         match tokio::task::spawn_blocking(move || setup::sync_approval_hook(enabled)).await {
             Ok(Ok(_)) => tracing::info!(enabled, "phone approval hook synced"),
@@ -1348,7 +1360,7 @@ async fn apply_settings_change(
             }
         }
     }
-    if old.auto_delegate != new.auto_delegate {
+    if old.auto_delegate != new.auto_delegate || asked.get("autoDelegate").is_some() {
         let enabled = new.auto_delegate;
         match tokio::task::spawn_blocking(move || setup::sync_delegate_skill(enabled)).await {
             Ok(Ok(changed)) => {
@@ -1421,7 +1433,7 @@ async fn save_settings(state: Arc<AppState>, body: Bytes) -> axum::response::Res
         .await
     {
         Ok((old, new)) => {
-            let failed = apply_settings_change(&state, &old, &new).await;
+            let failed = apply_settings_change(&state, &old, &new, &patch).await;
             tracing::info!(
                 changed = old != new,
                 keys = patch.as_object().map(|m| m.len()).unwrap_or(0),

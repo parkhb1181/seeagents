@@ -14,9 +14,12 @@ export interface ComposerDraft {
 // Keep full previews only while the window is open. Uploaded files can be read again by name.
 const drafts = new Map<string, ComposerDraft>();
 
+/** `mode`: `/new` or `/fork` was picked for it. */
+export type MovedDraft = ComposerDraft & { mode?: 'new' | 'fork' };
+
 /** What is stored. `moved`: the part a handoff just put behind it, for a composer that has
  * the draft open in another window. */
-interface SavedDraft extends ComposerDraft { moved?: ComposerDraft & { id: string; from?: string } }
+interface SavedDraft extends ComposerDraft { moved?: MovedDraft & { id: string; from?: string } }
 
 const slotOf = (key: string) => 'draft:' + key;
 const sameDraft = (a: ComposerDraft, b: ComposerDraft) => a.text === b.text
@@ -45,7 +48,7 @@ export function readDraft(key: string): ComposerDraft | undefined {
  * Remember the draft of session `key`; an empty one (sent or cleared) is forgotten.
  * `false`: it is only in memory (storage full).
  */
-export function saveDraft(key: string, text: string, images: DraftImage[], moved?: ComposerDraft & { from: string }): boolean {
+export function saveDraft(key: string, text: string, images: DraftImage[], moved?: MovedDraft & { from: string }): boolean {
   // An upload still in flight has no path yet: it cannot come back.
   const kept = images.filter((image) => image.path);
   const slot = slotOf(key);
@@ -57,12 +60,12 @@ export function saveDraft(key: string, text: string, images: DraftImage[], moved
     if (old?.text === text && old.images.length === kept.length && kept.every((img,i) => img === old.images[i]) && !isUnsaved(slot)) return true;
     drafts.set(key, { text, images: kept });
     const saved: SavedDraft = { text, images: withoutPreviews(kept) };
-    if (moved) saved.moved = { id: newReceiptId(), from: moved.from, text: moved.text, images: withoutPreviews(moved.images) };
+    if (moved) saved.moved = { id: newReceiptId(), from: moved.from, mode: moved.mode, text: moved.text, images: withoutPreviews(moved.images) };
     return saveValue(slot, saved) !== false;
   }
 }
 
-type AddDraft = (draft: ComposerDraft) => void;
+type AddDraft = (draft: MovedDraft) => void;
 const composers = new Map<string, AddDraft>();
 
 /** An open composer of session `key`: `add` puts a draft a handoff brings behind its text. */
@@ -83,8 +86,12 @@ export function watchDraft(key: string, add: AddDraft): () => void {
   };
 }
 
-/** Run by the shell, not sent to the agent. */
-const isShell = (draft: ComposerDraft) => draft.text.startsWith('!');
+/** `moved` behind `there`, but never as part of a shell command (`!…`): a text that holds
+ * one next to something else is a message to look over, not a command to run. */
+export function joinMoved(there: string | undefined, moved: string): string {
+  const joined = joinDraft(there, moved);
+  return there?.trim() && moved.trim() && joined.startsWith('!') ? '\n' + joined : joined;
+}
 
 /** Drafts already shown in the new session, which could not be saved there. */
 const carried = new Map<string, ComposerDraft>();
@@ -92,10 +99,9 @@ const carried = new Map<string, ComposerDraft>();
 /**
  * After a handoff: what was being written goes on in the session the conversation moved
  * to, behind anything already written there. Only one window finds it still there.
- * `false`: a saved copy is still in the first session, to be tried again. So is one that
- * would join a shell command, or be one behind other text, until the composer is empty.
+ * `false`: a saved copy is still in the first session, to be tried again.
  */
-export function moveDraft(from: string, to: string): boolean {
+export function moveDraft(from: string, to: string, mode?: 'new' | 'fork'): boolean {
   const draft = readDraft(from);
   // `/handoff …` itself is what was typed to get here.
   if (!draft || from === to || /^\s*\/handoff\b/.test(draft.text)) return true;
@@ -111,13 +117,12 @@ export function moveDraft(from: string, to: string): boolean {
   // Closed between the two writes below: it is there already.
   const arrived = savedValue<SavedDraft>(slotOf(to))?.moved;
   if (arrived?.from === from && sameDraft(arrived, draft)) { saveDraft(from, '', []); return true; }
-  if (there?.text.trim() && draft.text.trim() && (isShell(there) || isShell(draft))) return false;
   const images = [...(there?.images ?? []), ...draft.images].map((image, i) => ({ ...image, id: i + 1 }));
   // Not saved there (storage full): shown there, but the saved copy stays where it is.
-  const saved = saveDraft(to, joinDraft(there?.text, draft.text), images, { ...draft, from });
+  const saved = saveDraft(to, joinMoved(there?.text, draft.text), images, { ...draft, mode, from });
   if (saved) saveDraft(from, '', []);
   else carried.set(from, draft);
-  composers.get(to)?.(draft);
+  composers.get(to)?.({ ...draft, mode });
   return saved;
 }
 

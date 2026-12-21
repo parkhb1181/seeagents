@@ -23,6 +23,8 @@ export async function startSession(from: string, payload: NewSession) {
   const answered = () => { ids.delete(slot); saveValue(slot); };
   try {
     const started = await api.newSession({ ...payload, receipt });
+    // Cut off or garbled on the way: that is no answer either.
+    if (typeof started?.ok !== 'boolean') throw new ApiError(0, 'network error');
     answered();
     return started;
   } catch (e) {

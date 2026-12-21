@@ -50,6 +50,7 @@ export function ScheduledView({ folders }: { folders: string[] }) {
   const [editing, setEditing] = useState<Schedule | 'new' | null>(null);
   const [deleting, setDeleting] = useState<Schedule | null>(null);
   const [listError, setListError] = useState<unknown>(null);
+  const [lost, setLost] = useState<string | null>(null);
   const pending = useRef(new Set<string>());
   const [running, setRunning] = useState(new Set<string>());
   // A list asked for before a change must not undo it on screen.
@@ -63,6 +64,7 @@ export function ScheduledView({ folders }: { folders: string[] }) {
   };
   const changed = () => { asked.current++; window.dispatchEvent(new Event(SCHEDULES_CHANGED)); };
   useEffect(() => {
+    api.lostSchedules().then(r => setLost(r.lost), () => {});
     load();
     const id = setInterval(load, 30_000);
     return () => clearInterval(id);
@@ -97,6 +99,7 @@ export function ScheduledView({ folders }: { folders: string[] }) {
       </div>
       {error != null && <InlineError><ErrorMessage error={error} wrap="common.failed" /></InlineError>}
       {listError != null && <InlineError><ErrorMessage error={listError} wrap="common.failed" /></InlineError>}
+      {lost && <InlineError>{lost}</InlineError>}
       {!list && listError == null && <Skeleton lines={4} />}
       {list && list.length === 0 && <StateCard title={t('library.noSchedules')} body={t('library.noSchedulesBody')} />}
       {list && list.length > 0 && (

@@ -15,7 +15,7 @@ pub(super) fn init(store: Arc<Store>, client: reqwest::Client) {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Target {
-    account_id: String,
+    pub(super) account_id: String,
     pub(super) workspace: String,
 }
 fn target(a: &AccountRecord) -> Option<Target> {

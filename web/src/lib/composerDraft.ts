@@ -16,7 +16,7 @@ const drafts = new Map<string, ComposerDraft>();
 
 /** What is stored. `moved`: the part a handoff just put behind it, for a composer that has
  * the draft open in another window. */
-interface SavedDraft extends ComposerDraft { moved?: ComposerDraft & { id: string } }
+interface SavedDraft extends ComposerDraft { moved?: ComposerDraft & { id: string; from?: string } }
 
 const slotOf = (key: string) => 'draft:' + key;
 const sameDraft = (a: ComposerDraft, b: ComposerDraft) => a.text === b.text
@@ -45,7 +45,7 @@ export function readDraft(key: string): ComposerDraft | undefined {
  * Remember the draft of session `key`; an empty one (sent or cleared) is forgotten.
  * `false`: it is only in memory (storage full).
  */
-export function saveDraft(key: string, text: string, images: DraftImage[], moved?: ComposerDraft): boolean {
+export function saveDraft(key: string, text: string, images: DraftImage[], moved?: ComposerDraft & { from: string }): boolean {
   // An upload still in flight has no path yet: it cannot come back.
   const kept = images.filter((image) => image.path);
   const slot = slotOf(key);
@@ -57,7 +57,7 @@ export function saveDraft(key: string, text: string, images: DraftImage[], moved
     if (old?.text === text && old.images.length === kept.length && kept.every((img,i) => img === old.images[i]) && !isUnsaved(slot)) return true;
     drafts.set(key, { text, images: kept });
     const saved: SavedDraft = { text, images: withoutPreviews(kept) };
-    if (moved) saved.moved = { id: newReceiptId(), text: moved.text, images: withoutPreviews(moved.images) };
+    if (moved) saved.moved = { id: newReceiptId(), from: moved.from, text: moved.text, images: withoutPreviews(moved.images) };
     return saveValue(slot, saved) !== false;
   }
 }
@@ -83,13 +83,17 @@ export function watchDraft(key: string, add: AddDraft): () => void {
   };
 }
 
+/** Run by the shell, not sent to the agent. */
+const isShell = (draft: ComposerDraft) => draft.text.startsWith('!');
+
 /** Drafts already shown in the new session, which could not be saved there. */
 const carried = new Map<string, ComposerDraft>();
 
 /**
  * After a handoff: what was being written goes on in the session the conversation moved
  * to, behind anything already written there. Only one window finds it still there.
- * `false`: a saved copy is still in the first session, to be tried again.
+ * `false`: a saved copy is still in the first session, to be tried again. So is one that
+ * would join a shell command, or be one behind other text, until the composer is empty.
  */
 export function moveDraft(from: string, to: string): boolean {
   const draft = readDraft(from);
@@ -104,9 +108,13 @@ export function moveDraft(from: string, to: string): boolean {
     saveDraft(from, '', []);
     return true;
   }
+  // Closed between the two writes below: it is there already.
+  const arrived = savedValue<SavedDraft>(slotOf(to))?.moved;
+  if (arrived?.from === from && sameDraft(arrived, draft)) { saveDraft(from, '', []); return true; }
+  if (there?.text.trim() && draft.text.trim() && (isShell(there) || isShell(draft))) return false;
   const images = [...(there?.images ?? []), ...draft.images].map((image, i) => ({ ...image, id: i + 1 }));
   // Not saved there (storage full): shown there, but the saved copy stays where it is.
-  const saved = saveDraft(to, joinDraft(there?.text, draft.text), images, draft);
+  const saved = saveDraft(to, joinDraft(there?.text, draft.text), images, { ...draft, from });
   if (saved) saveDraft(from, '', []);
   else carried.set(from, draft);
   composers.get(to)?.(draft);

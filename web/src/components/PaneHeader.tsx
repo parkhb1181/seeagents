@@ -16,7 +16,7 @@ import { StatusDot } from './ui';
 import { copyText, resumeCommand } from '../lib/actions';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 import { errorText } from '../lib/apiError';
-import { queueEntries } from '../lib/sessionQueue';
+import { waitingIds } from '../lib/sessionQueue';
 import { HandoffDialog } from './HandoffDialog';
 
 /** The pane header's ⋯ menu: copy the session's id, resume command, folder and title. */
@@ -102,7 +102,7 @@ interface PaneHeaderProps {
   paneRef: PaneRef;
   session: BoardSession | undefined;
   getSessions: () => BoardSession[];
-  handoff?: (target: PaneRef['provider']) => Promise<unknown>;
+  handoff?: (target: PaneRef['provider'], asked?: string[]) => Promise<unknown>;
   handoffBlocked?: string;
   onSwitch: (ref: PaneRef) => void;
   onRename: (name: string) => void;
@@ -160,7 +160,7 @@ export function PaneHeader({
   };
   const switching = useRef(false);
   const [changing, setChanging] = useState(false);
-  const [handingOff, setHandingOff] = useState<PaneRef['provider'] | null>(null);
+  const [handingOff, setHandingOff] = useState<{ target: PaneRef['provider']; asked: string[] } | null>(null);
   const [more, setMore] = useState(false);
   const [notice, setNotice] = useState<Notice>(null);
   const focusWindow = useFocusWindow(session, setNotice);
@@ -189,19 +189,19 @@ export function PaneHeader({
       moreItems.push({ key: 'handoff-' + target, label: t('handover.switch', { name: agentNames[target] }),
         heading: target === targets[0] ? handoffBlocked : undefined,
         disabled: changing || Boolean(handoffBlocked), onSelect: () => {
-          if (!switching.current) setHandingOff(target);
+          if (!switching.current && session) setHandingOff({ target, asked: waitingIds(sessionKey(session)) });
         } });
     }
   }
   const confirmHandoff = () => {
-    const target = handingOff;
+    const asked = handingOff;
     setHandingOff(null);
-    if (!target || !handoff || switching.current) return;
+    if (!asked || !handoff || switching.current) return;
     // A turn may have started while the dialog was open.
     if (handoffBlocked) return setNotice({ tone: 'error', text: handoffBlocked });
     switching.current = true;
     setChanging(true);
-    void handoff(target).catch(error => setNotice({ tone: 'error', text: errorText(t, error) }))
+    void handoff(asked.target, asked.asked).catch(error => setNotice({ tone: 'error', text: errorText(t, error) }))
       .finally(() => { switching.current = false; setChanging(false); });
   };
   if (onUndoRestore) {
@@ -343,8 +343,8 @@ export function PaneHeader({
           </IconButton>
         )}
       </header>
-      {handingOff && session && <HandoffDialog session={session} target={handingOff} busy={false}
-        waiting={queueEntries(sessionKey(session)).filter(entry => entry.phase === 'waiting').length}
+      {handingOff && session && <HandoffDialog session={session} target={handingOff.target} busy={false}
+        waiting={handingOff.asked.length}
         onConfirm={confirmHandoff} onClose={() => setHandingOff(null)} />}
       {/* Over the top of the conversation, not above it: a passing notice must not push it down. */}
       {(changing || notice) && <div className="pane-overlay pane-overlay-notice"><div>

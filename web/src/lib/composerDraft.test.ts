@@ -49,6 +49,17 @@ it('goes on in the session a conversation was handed to', async () => {
   expect(readDraft('codex:other')).toBeUndefined();
 });
 
+it('never makes a draft part of a shell command', async () => {
+  const { moveDraft, readDraft, saveDraft } = await import('./composerDraft');
+  saveDraft('claude:shell', 'git status', []);
+  saveDraft('codex:shell', '!pwd', []);
+  expect(moveDraft('claude:shell', 'codex:shell')).toBe(false);
+  expect(readDraft('codex:shell')?.text).toBe('!pwd');
+  saveDraft('codex:shell', '', []);
+  expect(moveDraft('claude:shell', 'codex:shell')).toBe(true);
+  expect(readDraft('codex:shell')?.text).toBe('git status');
+});
+
 describe('two windows', () => {
   afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
 
@@ -85,6 +96,16 @@ describe('two windows', () => {
     two.moveDraft('claude:a', 'codex:b');
     expect(two.readDraft('codex:b')?.text).toBe('half written');
     expect(one.readDraft('codex:b')?.text).toBe('half written');
+    expect(two.readDraft('claude:a')).toBeUndefined();
+  });
+
+  it('is not added twice when the app closed before the first copy was gone', async () => {
+    const { one, two } = await windows();
+    one.saveDraft('claude:a', 'half written', []);
+    one.moveDraft('claude:a', 'codex:b');
+    one.saveDraft('claude:a', 'half written', []);
+    expect(two.moveDraft('claude:a', 'codex:b')).toBe(true);
+    expect(two.readDraft('codex:b')?.text).toBe('half written');
     expect(two.readDraft('claude:a')).toBeUndefined();
   });
 

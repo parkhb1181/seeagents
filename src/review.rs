@@ -890,7 +890,8 @@ fn still_conflicted(path: &Path, size: usize) -> bool {
     text.split(|b| *b == b'\n').any(|line| {
         b"<>|=".iter().any(|mark| {
             let run = line.iter().take_while(|b| *b == mark).count();
-            (run == size || run == 7)
+            // Any longer run at a side's end counts: the attribute may have changed since.
+            (run == size || run == 7 || (run > 7 && *mark != b'='))
                 && match line.get(run) {
                     None | Some(b'\r') => true,
                     Some(b' ') => *mark != b'=',
@@ -1044,7 +1045,11 @@ async fn push_confirmed(dir: &Path, confirmed: &PushTarget) -> Result<(), String
         // What `--set-upstream` writes; that needs a branch to push from.
         for (key, value) in [("remote", &remote), ("merge", &now.target)] {
             let key = format!("branch.{}.{key}", now.branch);
-            git_plain(dir, &["config", &key, value]).await?;
+            // The push itself went well: the next one sets this again.
+            if let Err(error) = git_plain(dir, &["config", &key, value]).await {
+                tracing::warn!(%error, "pushed, but could not remember the upstream");
+                break;
+            }
         }
     }
     Ok(())
@@ -1591,6 +1596,10 @@ mod tests {
         )
         .unwrap();
         let refused = commit_dir(&repo, "long markers").await.unwrap_err();
+        assert!(refused.contains("not resolved yet: f."), "{refused}");
+        // Also once the attribute they were made with is gone.
+        std::fs::remove_file(repo.join(".git/info/attributes")).unwrap();
+        let refused = commit_dir(&repo, "longer").await.unwrap_err();
         assert!(refused.contains("not resolved yet: f."), "{refused}");
         #[cfg(unix)]
         {

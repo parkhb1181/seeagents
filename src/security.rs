@@ -371,33 +371,34 @@ pub fn load_or_create_token(data_dir: &Path) -> std::io::Result<String> {
 /// The secret behind the saved chat recovery data and browser drafts. Apart from the API
 /// token, so that replacing the token loses nothing. Earlier versions used the token
 /// itself: the one stored now is taken over, to keep what it encrypted.
-pub fn load_or_create_recovery_secret(data_dir: &Path) -> String {
+/// `Err`: the real one is there but could not be read. This one is for this run only, and
+/// nothing may be written with it over what the real one encrypted.
+pub fn load_or_create_recovery_secret(data_dir: &Path) -> Result<String, String> {
     let path = data_dir.join("recovery-key");
-    let secret = || read_token(data_dir).unwrap_or_else(|| random_hex(32));
     match std::fs::read(&path) {
         Ok(stored) => {
             let stored = String::from_utf8_lossy(&stored);
             if valid_token(stored.trim()) {
-                return stored.trim().to_owned();
+                return Ok(stored.trim().to_owned());
             }
             tracing::error!("the recovery key is damaged; saved chats cannot be read");
             let aside = data_dir.join(format!("recovery-key.damaged-{}", random_hex(4)));
             if std::fs::rename(&path, aside).is_err() {
-                return secret();
+                return Err(random_hex(32));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             // It is there: never replaced, or what it encrypted would be lost for good.
             tracing::error!(kind = ?e.kind(), "could not read the recovery key; saved chats are unavailable in this run");
-            return secret();
+            return Err(random_hex(32));
         }
     }
-    let secret = secret();
+    let secret = read_token(data_dir).unwrap_or_else(|| random_hex(32));
     if let Err(error) = crate::store::write_private(&path, format!("{secret}\n").as_bytes()) {
         tracing::warn!(kind = ?error.kind(), "could not save the recovery key");
     }
-    secret
+    Ok(secret)
 }
 
 /// Answer to `GET /api/health?challenge=…`: proves that the server knows this
@@ -774,9 +775,9 @@ mod tests {
         // An earlier version: a token without the marker, which is replaced once.
         let old = random_hex(32);
         std::fs::write(token_path(&dir), &old).unwrap();
-        assert_eq!(load_or_create_recovery_secret(&dir), old);
+        assert_eq!(load_or_create_recovery_secret(&dir), Ok(old.clone()));
         assert_ne!(load_or_create_token(&dir).unwrap(), old);
-        assert_eq!(load_or_create_recovery_secret(&dir), old);
+        assert_eq!(load_or_create_recovery_secret(&dir), Ok(old.clone()));
         // There, but not readable for the moment: kept as it is.
         #[cfg(unix)]
         {
@@ -786,9 +787,9 @@ mod tests {
                 std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap()
             };
             mode(0o000);
-            let _ = load_or_create_recovery_secret(&dir);
+            assert_ne!(load_or_create_recovery_secret(&dir).unwrap_err(), old);
             mode(0o600);
-            assert_eq!(load_or_create_recovery_secret(&dir), old);
+            assert_eq!(load_or_create_recovery_secret(&dir), Ok(old.clone()));
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

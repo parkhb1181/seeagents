@@ -25,3 +25,16 @@ describe('composer drafts', () => {
     expect(freshInsert(undefined, undefined)).toBe(false);
   });
 });
+
+it('goes on in the session a conversation was handed to', async () => {
+  const { moveDraft, readDraft, saveDraft } = await import('./composerDraft');
+  const image = (path: string) => ({ id: 1, path, preview: '' });
+  saveDraft('claude:old', 'and also this', [image('/a.png')]);
+  saveDraft('codex:new', 'first', [image('/b.png')]);
+  moveDraft('claude:old', 'codex:new');
+  expect(readDraft('claude:old')).toBeUndefined();
+  expect(readDraft('codex:new')).toEqual({ text: 'first\n\nand also this', images: [image('/b.png'), { ...image('/a.png'), id: 2 }] });
+  saveDraft('claude:typed', '/handoff codex', []);
+  moveDraft('claude:typed', 'codex:other');
+  expect(readDraft('codex:other')).toBeUndefined();
+});

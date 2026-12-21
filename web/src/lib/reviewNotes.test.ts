@@ -48,6 +48,19 @@ describe('unsent review notes', () => {
     expect(after.readNotes('codex:b').size).toBe(0);
   });
 
+  it('on the same line of both sessions become one note with both texts', async () => {
+    const m = await load();
+    m.saveNotes('claude:a', new Map([['a.ts:2', note({ note: 'old' })]]));
+    m.saveNotes('codex:b', new Map([['a.ts:2', note({ note: 'new' })]]));
+    m.moveNotes('claude:a', 'codex:b');
+    expect([...m.readNotes('codex:b').values()].map((n) => n.note)).toEqual(['new\n\nold']);
+    // Two notes saved for one line by an earlier version: neither is dropped.
+    const files = diff(' const a = 1;\n+const b = 2;\n const c = 3;\n');
+    const { placed, lost } = m.placeNotes(new Map([['a.ts:2', note({ note: 'x' })], ['a.ts:2#1', note({ note: 'y' })]]), files);
+    expect([...placed.values()].map((p) => p.note.note)).toEqual(['x']);
+    expect(lost.map((l) => l.note.note)).toEqual(['y']);
+  });
+
   it('follow a change made in another window', async () => {
     const [here, there] = [await load(), await load()];
     here.saveNotes('claude:a', new Map([['a.ts:2', note()]]));

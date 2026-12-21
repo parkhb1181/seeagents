@@ -44,6 +44,18 @@ fn preserve_discovered_fields(account: &mut AccountRecord, previous: &AccountRec
     }
 }
 
+/// Another folder can hold an older token of the same Claude login: the one that lasts
+/// longer stays.
+fn keep_longer_login(account: &mut AccountRecord, previous: &AccountRecord) {
+    let expires = |a: &AccountRecord| a.credentials.as_ref().and_then(|c| c.expires_at);
+    if account.provider == crate::models::ProviderKind::Claude
+        && let (Some(old), Some(new)) = (expires(previous), expires(account))
+        && old > new
+    {
+        account.credentials.clone_from(&previous.credentials);
+    }
+}
+
 fn legacy_local_login(old: &AccountRecord, new: &AccountRecord) -> bool {
     use crate::models::{AccountSource, ProviderKind};
     if old.source != AccountSource::LocalAuto
@@ -456,6 +468,10 @@ impl Store {
     ) -> Result<Option<(AccountRecord, bool)>, String> {
         let guard = self.data.clone().write_owned().await;
         let mut staged = guard.clone();
+        // Before the ids are compared: another login of the same app may have this one's.
+        if unasked && staged.removed_logins.iter().any(|r| r.matches(&account)) {
+            return Ok(None);
+        }
         let added;
         if let Some(existing) = staged.accounts.iter_mut().find(|a| a.id == account.id) {
             added = false;
@@ -464,6 +480,7 @@ impl Store {
             let unsynced = discovery && account.last_synced_at.is_none();
             if discovery {
                 preserve_discovered_fields(&mut account, existing);
+                keep_longer_login(&mut account, existing);
                 if unsynced {
                     account.last_synced_at = existing.last_synced_at;
                     if account.last_error.is_none() {
@@ -477,9 +494,7 @@ impl Store {
                 keep_last_reading(&mut account, existing);
             }
             *existing = account.clone();
-        } else if unasked && staged.removed_logins.iter().any(|r| r.matches(&account))
-            || discovery && crate::models::is_duplicate_login(&account, &staged.accounts)
-        {
+        } else if discovery && crate::models::is_duplicate_login(&account, &staged.accounts) {
             return Ok(None);
         } else if let Some(previous) = staged
             .accounts
@@ -856,6 +871,47 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn a_search_never_replaces_a_login_by_an_older_or_a_removed_one() {
+        let dir = temp_dir("older-login");
+        let store = Store::open(dir.join("store.json"));
+        let login = |provider: &str, id: &str, email: &str, expires: i64| -> AccountRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "label": id, "provider": provider, "source": "local_auto",
+                "enabled": true, "email": email,
+                "credentials": { "access_token": format!("t{expires}"), "expires_at": expires },
+            }))
+            .unwrap()
+        };
+        let token = async |id: &str| {
+            let accounts = store.snapshot().await.accounts;
+            let account = accounts.into_iter().find(|a| a.id == id).unwrap();
+            (account.email, account.credentials.unwrap().expires_at)
+        };
+        let claude = |expires| login("claude", "c", "c@example.invalid", expires);
+        for expires in [20, 10] {
+            store.merge_found_account(claude(expires)).await.unwrap();
+            assert_eq!(token("c").await.1, Some(20));
+        }
+        store.merge_found_account(claude(30)).await.unwrap();
+        assert_eq!(token("c").await.1, Some(30));
+
+        // Both logins of the app are found under one id.
+        let app = |email| login("antigravity", "app", email, 1);
+        store
+            .upsert_account(app("a@example.invalid"))
+            .await
+            .unwrap();
+        store.delete_account("app").await.unwrap();
+        let other = store.merge_found_account(app("b@example.invalid")).await;
+        assert_eq!(other.unwrap(), Some(true));
+        let removed = store.merge_found_account(app("a@example.invalid")).await;
+        assert_eq!(removed.unwrap(), None);
+        let kept = Some("b@example.invalid".to_owned());
+        assert_eq!(token("app").await.0, kept);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn unreadable_settings_never_open_sessions_to_phones() {
         let dir = temp_dir("lost-settings");
@@ -873,6 +929,9 @@ mod tests {
         assert!(read(r#"{"settings":{"privacy":7}}"#));
         assert!(read(
             r#"{"settings":{"privacy":{"localSessionsOnly":"x"}}}"#
+        ));
+        assert!(read(
+            r#"{"settings":{"privacy":{"localSessionsOnly":true,"mask":"x"}}}"#
         ));
         // Readable settings are taken as they are.
         assert!(!read(r#"{"accounts":5,"settings":{"theme":"dark"}}"#));

@@ -1,3 +1,4 @@
+import { useUnsaved } from '../lib/useUnsaved';
 import { InlineError, Button, IconButton } from './common';
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { ChevronDown, ChevronRight, MessageSquarePlus, RefreshCw, Trash2 } from 'lucide-react';
@@ -28,6 +29,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
   const [ownNotes, setOwnNotes] = useState<Map<string, LineNote>>(() => new Map());
   const notes = keptNotes ?? ownNotes;
   const setNotes = onNotes ?? setOwnNotes;
+  const unsaved = useUnsaved(`review-notes:${pane.provider}:${pane.id}`);
   const [editing, setEditing] = useState<string | null>(null);
 
   const [area, setArea] = useState<ReviewArea>('all');
@@ -164,6 +166,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
         <input className="input" aria-label={t('review.filter')} placeholder={t('review.filter')} value={filter} onChange={(e) => setFilter(e.target.value)} />
         <Button aria-pressed={split} onClick={() => setSplit(!split)}>{t('review.split')}</Button>
       </div>
+      {unsaved && <p className="review-pad inline-error small" role="status">{t('common.unsaved')}</p>}
       {actionError && <p className="review-pad small" role="status">{actionError}</p>}
       {files.length === 0 && <div className="review-pad"><StateCard title={t('review.clean')} body={area === 'all' ? t('review.cleanBody') : t('review.cleanScope')} /></div>}
       {data.truncated && <p className="muted small review-pad">{t('review.truncated')}</p>}

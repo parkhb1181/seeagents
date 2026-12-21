@@ -123,8 +123,10 @@ pub async fn discover_local_accounts(
     let settings = crate::settings::current();
     let mut found = Vec::new();
     let sync_new = |acc: &AccountRecord| {
-        !known.iter().any(|saved| saved.id == acc.id)
-            && !removed.iter().any(|r| r.surely_matches(acc))
+        // An id a removed login had too does not say which of the two this is.
+        let known =
+            known.iter().any(|saved| saved.id == acc.id) && !removed.iter().any(|r| r.id == acc.id);
+        !known && !removed.iter().any(|r| r.surely_matches(acc))
     };
 
     if settings.provider_enabled(ProviderKind::Codex)

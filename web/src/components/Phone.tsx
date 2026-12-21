@@ -1,7 +1,7 @@
 import { Button } from './common';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useT } from '../i18n';
-import { APK_URL, enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerHosts, readHosts, switchHost, hostLabel } from '../lib/phone';
+import { APK_HOST, APK_URL, enablePush, forgetCreds, isPhoneOrigin, loadCreds, pair, pairingFromHash, subscribe, workerHosts, readHosts, switchHost, hostLabel } from '../lib/phone';
 import { useBoard } from '../state/app';
 import { clearPhoneSnapshots } from '../lib/phoneCache';
 import { Mark, StateCard } from './ui';
@@ -225,9 +225,10 @@ function PhoneBridge() {
       </div>
     );
   }
-  if (!inApp() && /Android/i.test(navigator.userAgent) && !apkDismissed) {
+  if (!inApp() && /Android/i.test(navigator.userAgent) && !apkDismissed && location.host === APK_HOST) {
     // Opened in the phone's browser (from the QR): offer the app. It runs in the same
-    // browser and shares this page's storage, so it opens already paired.
+    // browser and shares this page's storage, so it opens already paired. It only opens
+    // the relay it was built for: over Wi-Fi or another relay it would not be paired.
     return (
       <div className="phone-banner phone-push-offer">
         {t('phoneApp.installApp')}{' '}

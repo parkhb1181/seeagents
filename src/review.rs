@@ -713,6 +713,7 @@ async fn commit_dir(dir: &Path, msg: &str) -> Result<String, String> {
     let _lock = crate::checkpoint::lock_for(&crate::git_ops::toplevel(dir).await?)
         .lock_owned()
         .await;
+    refuse_unresolved(dir).await?;
     if operation_in_progress(dir).await? {
         let prefix = git(dir, &["rev-parse", "--show-prefix"]).await?;
         if !prefix.trim_ascii().is_empty() {
@@ -726,6 +727,48 @@ async fn commit_dir(dir: &Path, msg: &str) -> Result<String, String> {
     }
     let head = git(dir, &["rev-parse", "--short", "HEAD"]).await?;
     Ok(String::from_utf8_lossy(&head).trim().to_owned())
+}
+
+/// `git add -A` marks every conflict as resolved. Refuse while a file still has conflict
+/// markers, or when only the user can say whether it is resolved (one side deleted it, or
+/// it is not text): staging that file says so.
+async fn refuse_unresolved(dir: &Path) -> Result<(), String> {
+    let listed = git(dir, &["ls-files", "-u", "-z", "--full-name", "--", "."]).await?;
+    let top = crate::git_ops::toplevel(dir).await?;
+    // `<mode> <object> <stage>\t<path>`, one per side.
+    let mut sides: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
+    for row in listed.split(|b| *b == 0).filter(|row| !row.is_empty()) {
+        let row = String::from_utf8_lossy(row);
+        if let Some((info, path)) = row.split_once('\t') {
+            let stage = info.bytes().last().unwrap_or_default();
+            sides.entry(path.to_owned()).or_default().push(stage);
+        }
+    }
+    let open: Vec<String> = sides
+        .into_iter()
+        .filter(|(path, stages)| {
+            let both = stages.contains(&b'2') && stages.contains(&b'3');
+            !both
+                || std::fs::read(Path::new(&top).join(path)).map_or(true, |text| {
+                    text.contains(&0)
+                        || text
+                            .split(|b| *b == b'\n')
+                            .any(|l| l.starts_with(b"<<<<<<< ") || l.starts_with(b">>>>>>> "))
+                })
+        })
+        .map(|(path, _)| path)
+        .collect();
+    if open.is_empty() {
+        return Ok(());
+    }
+    let more = open.len().saturating_sub(5);
+    let mut names = open[..open.len() - more].join(", ");
+    if more > 0 {
+        names.push_str(&format!(" (+{more})"));
+    }
+    Err(format!(
+        "Conflicts are not resolved yet: {names}. Resolve and stage these files, then commit."
+    ))
 }
 
 /// A merge, cherry-pick, revert or rebase is waiting to be concluded.
@@ -1218,6 +1261,10 @@ mod tests {
             .output()
             .unwrap();
         assert!(!merged.status.success());
+        // Conflict markers are never committed, nor staged on the way.
+        let refused = commit_dir(&repo, "too early").await.unwrap_err();
+        assert!(refused.contains("not resolved yet: f."), "{refused}");
+        assert!(!git(&repo, &["ls-files", "-u"]).await.unwrap().is_empty());
         std::fs::write(repo.join("f"), "resolved\n").unwrap();
 
         assert_eq!(

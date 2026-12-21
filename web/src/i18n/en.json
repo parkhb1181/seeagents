@@ -70,6 +70,7 @@
     "hint": "Open the command palette ({shortcut})"
   },
   "common": {
+    "unsaved": "Could not be saved. What you wrote here is lost when SeeAgents closes.",
     "close": "Close",
     "loading": "Loading…",
     "slowLoading": "Still reading your local session logs. The first load can take a minute.",
@@ -299,6 +300,7 @@
     "failed": "No reply received. Your message is ready to retry."
   },
   "composer": {
+    "otherAgentCommand": "{command} is a command of the previous agent, so it was not run here. Remove it from the queue.",
     "tooLong": "This message exceeds the delivery limit. Split it into smaller messages.",
     "resendDraft": "The composer is busy. Try again when it is ready.",
     "voiceStart": "Start dictation",

@@ -728,7 +728,9 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
             *st.news.write().await = initial_news;
 
             // Known before the first message (see `can_suggest`).
-            if settings::current().sessions.prompt_suggestions
+            let current = settings::current();
+            if current.sessions.prompt_suggestions
+                && current.provider_enabled(crate::models::ProviderKind::Claude)
                 && let Some(bin) = sessions::find_cli_binary("claude")
             {
                 owned::stream::can_suggest(&bin);
@@ -1878,9 +1880,7 @@ async fn discover_enabled(
     };
     let mut found =
         providers::discover_local_accounts(&state.http, include_keychain, &known, &removed).await;
-    found.retain(|acc| {
-        known.iter().any(|a| a.id == acc.id) || !removed.iter().any(|r| r.matches(acc))
-    });
+    found.retain(|acc| !removed.iter().any(|r| r.matches(acc)));
     found
 }
 

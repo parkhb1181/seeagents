@@ -343,3 +343,29 @@ async fn a_tracked_message_behind_a_turn_reports_what_became_of_it() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_tracked_message_dropped_by_a_stop_says_the_user_stopped_it() {
+    with_server(async |server| {
+        let thread = "tracked-stop";
+        let choice = Choice::default();
+        let other = Choice {
+            model: Some("other".into()),
+            ..Choice::default()
+        };
+        first_turn(server, thread, &choice, "one").await;
+        let (_, later) = tracked(try_turn(thread, "waits", &other)).await.unwrap();
+        let (result, ()) = tokio::join!(stop_result(thread), async {
+            let interrupt = server.recv().await;
+            assert_eq!(interrupt["method"], "turn/interrupt");
+            server
+                .emit(json!({"id":interrupt["id"], "result":{}}))
+                .await;
+        });
+        assert!(matches!(result, super::super::super::StopResult::Stopped));
+        let lost = outcome(later.unwrap()).await.unwrap_err();
+        assert!(lost.stopped && !lost.uncertain, "{lost:?}");
+        complete(server, thread, "one", "interrupted").await;
+    })
+    .await;
+}

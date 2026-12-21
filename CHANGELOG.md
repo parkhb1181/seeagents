@@ -24,6 +24,8 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Schedules that could not be read are reported instead of shown as none.
 - A scheduled message waiting behind a running Codex turn counts as run once Codex took it.
 - When the settings cannot be read, paired phones see only shared sessions.
+- Commit in Review is refused while files still have unresolved conflicts.
+- A handoff also takes the unsent draft along; drafts and review notes that cannot be saved say so.
 - Search finds messages typed while Claude was working; History shows the newest copy of a session.
 
 ## [1.0.0] - 2026-11-29

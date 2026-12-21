@@ -235,6 +235,8 @@ export function workerLanguage(lang: string): Promise<void> {
 
 /** Phone mode: on a phone origin with a pairing. */
 /** Where the Android app is published (a GitHub release asset of this repository). */
+/** The only relay the ready-made app opens (`relayHost` in android/gradle.properties). */
+export const APK_HOST = 'relay.fcdetox.com';
 export const APK_URL = 'https://github.com/parkhb1181/seeagents/releases/latest/download/seeagents-android.apk';
 
 export const phoneMode = (): boolean => isPhoneOrigin() && loadCreds() !== null;

@@ -1,7 +1,7 @@
 import type { PaneRef } from '../types';
 import { moveDraft } from './composerDraft';
 import { moveNotes, readNotes } from './reviewNotes';
-import { handedOff, moveQueued, queueEntries } from './sessionQueue';
+import { confirmedQueued, handedOff, moveQueued, queueEntries } from './sessionQueue';
 import { sessionKey } from './status';
 
 /**
@@ -11,8 +11,9 @@ import { sessionKey } from './status';
  */
 export async function carryOver(from: PaneRef, to: PaneRef, cwd?: string | null): Promise<number> {
   const [source, target] = [sessionKey(from), sessionKey(to)];
-  await moveQueued(source, target, work => handedOff(work, to, cwd));
+  const asked = confirmedQueued(source);
+  await moveQueued(source, target, (work, id) => handedOff(work, to, cwd, asked.has(id)));
   moveNotes(source, target);
-  moveDraft(source, target);
-  return queueEntries(source).filter(entry => entry.phase === 'waiting').length + readNotes(source).size;
+  const draftLeft = moveDraft(source, target) ? 0 : 1;
+  return queueEntries(source).filter(entry => entry.phase === 'waiting').length + readNotes(source).size + draftLeft;
 }

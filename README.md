@@ -6,13 +6,18 @@
 
 SeeAgents is a desktop app for Claude Code, Codex and Antigravity (Gemini). Open sessions from different projects side by side, check which agent is waiting for an answer, and see how much quota each account has left.
 
-![A session waiting for approval beside one that is still running. The sidebar shows projects and the quota left on each account.](docs/brand/workspace.jpg)
+![Four sessions side by side; a request is allowed, a conversation is handed to another agent, and the accounts show their remaining quota.](docs/brand/demo.gif)
 
-<sub>Screenshots use demo data.</sub>
+<sub>Recorded with demo data.</sub>
 
 ## Install
 
-Download the Windows x64 installer (`.exe` or `.msi`) or the Apple Silicon disk image (`.dmg`, macOS 13+) from [GitHub Releases](https://github.com/parkhb1181/seeagents/releases/latest). The workspace shown above is from `main`. To try changes made since the last release, [build from source](#build-from-source).
+Download the Windows x64 installer (`.exe` or `.msi`) or the Apple Silicon disk image (`.dmg`, macOS 13+) from [GitHub Releases](https://github.com/parkhb1181/seeagents/releases/latest). The recording above is from `main`. To try changes made since the last release, [build from source](#build-from-source).
+
+The installers are not signed with a paid certificate yet, so the first start shows a warning:
+
+- **Windows:** in the SmartScreen window, choose **More info → Run anyway**.
+- **macOS:** open the app once, then go to **System Settings → Privacy & Security** and choose **Open Anyway**.
 
 Open SeeAgents on the computer where you run your agents. It reads their local session logs. If you keep logs in another directory, add it in Settings. To see account limits, open **Accounts · limits**. You can add a Claude account through Claude Code’s login, sign in to Codex in the browser, or discover an existing Antigravity login from the `agy` CLI.
 
@@ -80,7 +85,7 @@ seeagents usage --days 7 --json  # Token use over the last week
 
 ## Code signing policy
 
-GitHub Actions builds release installers from a tagged commit. The maintainer, [parkhb1181](https://github.com/parkhb1181), reviews and approves releases. Windows installers are currently unsigned. The release guide covers signing and publishing. [Release guide](docs/RELEASE.md) · [Security reports](SECURITY.md)
+GitHub Actions builds release installers from a tagged commit. The maintainer, [parkhb1181](https://github.com/parkhb1181), reviews and approves releases. Windows installers are currently unsigned, and the macOS app is not notarized. The release guide covers signing and publishing. [Release guide](docs/RELEASE.md) · [Security reports](SECURITY.md)
 
 ## License
 

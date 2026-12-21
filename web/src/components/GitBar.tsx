@@ -1,7 +1,7 @@
 import { Button } from './common';
 import { useEffect, useState } from 'react';
 import { ExternalLink, GitBranch, GitCommitHorizontal, GitPullRequest, Upload } from 'lucide-react';
-import { api } from '../api';
+import { api, ApiError } from '../api';
 import { Dialog } from './ui';
 import { useSettings } from '../state/app';
 import { phoneMode } from '../lib/phone';
@@ -253,6 +253,8 @@ export function GitBar({
 
 /** The push before it went through, whatever kept the pull request from being opened. */
 export function prError(t: TFn, e: unknown): Error {
+  // No answer: GitHub may have opened it all the same.
+  if (e instanceof ApiError && (e.status === 0 || e.undelivered || e.status >= 502)) return new Error(t('git.prUnknown'));
   const changed = e instanceof Error && e.message === 'push_changed';
   return new Error(t('git.prFailed', { msg: changed ? t('git.prChanged') : errorText(t, e) }));
 }

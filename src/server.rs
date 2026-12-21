@@ -313,6 +313,8 @@ struct AppState {
     /// Phone access over the LAN (off until the user asks for a QR; docs/MOBILE.md).
     remote: Arc<remote::Remote>,
     port: u16,
+    /// Encrypts what is kept for recovery; stays the same when the API token is replaced.
+    recovery_secret: String,
     data_dir: PathBuf,
 }
 
@@ -496,11 +498,23 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         None => Store::load(),
     };
     let store = Arc::new(store.with_server_lease(Arc::clone(&lease)));
-    settings::set_current(store.settings().await);
+    let remote = remote::Remote::new(&data_dir);
+    let mut current = store.settings().await;
+    if remote.was_limited() && !store.phone_scope_known().await {
+        // The settings are gone, the paired phones are not.
+        current.privacy.local_sessions_only = true;
+        let limit = serde_json::json!({ "privacy": { "localSessionsOnly": true } });
+        if store.update_settings_then(&limit, |_| {}).await.is_err() {
+            tracing::warn!("could not save that phones see only shared sessions");
+        }
+    }
+    settings::set_current(current.clone());
 
     let port = addr.port();
     BOUND_PORT.store(port, Ordering::Relaxed);
 
+    // Before the token, which may be replaced: what is saved must stay readable.
+    let recovery_secret = security::load_or_create_recovery_secret(&data_dir);
     let api_token = security::load_or_create_token(&data_dir).unwrap_or_else(|error| {
         // Still safe: the token just is not shared with the CLI for this run.
         tracing::warn!(kind = ?error.kind(), "could not save the API token; using one for this run only");
@@ -518,9 +532,10 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         updater: Arc::new(updater::UpdateManager::new()),
         guard: security::Guard::for_addr(addr, api_token.as_str()),
         checkpoints: Arc::new(crate::chat_recovery::ReplyCheckpoints::new(
-            crate::chat_recovery::Journal::new(&data_dir, api_token.as_str()),
+            crate::chat_recovery::Journal::new(&data_dir, &recovery_secret),
         )),
-        remote: remote::Remote::new(&data_dir),
+        remote,
+        recovery_secret: recovery_secret.clone(),
         port,
         data_dir: data_dir.clone(),
     });
@@ -590,9 +605,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         ))
         .layer(axum::Extension(Closing(closing_rx)));
     // Phone requests are checked against an allow-list, then served by this same router.
-    state
-        .remote
-        .set_scope(phone_scope(&state.store.settings().await));
+    state.remote.set_scope(phone_scope(&current));
     state.remote.attach(app.clone(), addr, static_dir);
 
     let serve_task = tokio::spawn(async move {
@@ -3052,11 +3065,11 @@ struct ComposerSend {
 }
 
 fn recovery(state: &AppState) -> crate::chat_recovery::Journal {
-    crate::chat_recovery::Journal::new(&state.data_dir, state.guard.token())
+    crate::chat_recovery::Journal::new(&state.data_dir, &state.recovery_secret)
 }
 
 async fn recovery_key(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let key = crate::chat_recovery::key(state.guard.token(), b"seeagents-browser-drafts-v1");
+    let key = crate::chat_recovery::key(&state.recovery_secret, b"seeagents-browser-drafts-v1");
     (
         [("cache-control", "no-store")],
         Json(serde_json::json!({"key":crate::phone_crypto::b64(&key)})),
@@ -4165,9 +4178,19 @@ struct EventsQuery {
 
 /// One page (newest first request, then `?before=`) of a session's own transcript as
 /// redacted events: what a workspace pane renders.
+#[derive(Deserialize)]
+struct GitQuery {
+    /// Only what the folder itself says: GitHub is not asked.
+    #[serde(default)]
+    local: bool,
+}
+
 /// Branch, pull request and CI checks of the session's folder.
-async fn get_session_git(Path((provider, id)): Path<(String, String)>) -> axum::response::Response {
-    match crate::review::git_status(&provider.to_ascii_lowercase(), &id).await {
+async fn get_session_git(
+    Path((provider, id)): Path<(String, String)>,
+    Query(q): Query<GitQuery>,
+) -> axum::response::Response {
+    match crate::review::git_status(&provider.to_ascii_lowercase(), &id, q.local).await {
         Ok(s) => Json(s).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -4208,11 +4231,19 @@ struct CommitReq {
 fn git_result<T: serde::Serialize>(r: std::result::Result<T, String>) -> axum::response::Response {
     match r {
         Ok(v) => Json(v).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+        Err(e) => {
+            // It may name files, addresses or what a hook printed.
+            let e = if settings::current().privacy.redact_secrets {
+                crate::board::redact::redact(&e)
+            } else {
+                e
+            };
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -4769,8 +4800,8 @@ mod tests {
         let (status, body) = ask(receipt).await;
         assert_eq!((status, &body["error"]), (409, &json!("start_pending")));
         // It went well; the account was removed after that.
-        let token = std::fs::read_to_string(security::token_path(&dir)).unwrap();
-        let journal = crate::chat_recovery::Journal::new(&dir, token.trim());
+        let secret = security::load_or_create_recovery_secret(&dir);
+        let journal = crate::chat_recovery::Journal::new(&dir, &secret);
         let session: sessions::StartNewSessionReq = serde_json::from_value(
             json!({ "provider": "claude", "prompt": "hi", "account": "gone" }),
         )
@@ -4782,6 +4813,30 @@ mod tests {
             .unwrap();
         drop(first);
         assert_eq!(ask(receipt).await, (200, done));
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn phones_stay_limited_when_the_settings_are_lost() {
+        let (mut server, dir) = start("lost-scope").await;
+        for limited in [true, false] {
+            let url = format!("{}/api/settings", server.url());
+            let saved = authed(&server)
+                .patch(&url)
+                .header("X-SeeAgents", "1")
+                .json(&json!({ "privacy": { "localSessionsOnly": limited } }))
+                .send()
+                .await
+                .unwrap();
+            assert!(saved.status().is_success());
+            server.shutdown().await;
+            std::fs::remove_file(dir.join("store.json")).unwrap();
+            server = run(quiet(&dir)).await.expect("server starts");
+            let url = format!("{}/api/settings", server.url());
+            let now = json_of(authed(&server).get(&url).send().await.unwrap()).await;
+            assert_eq!(now["privacy"]["localSessionsOnly"], limited);
+        }
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }

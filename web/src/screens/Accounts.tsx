@@ -200,7 +200,8 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
   const onPhone = phoneMode();
   const accountKeys = JSON.stringify(data?.accounts.map(a => [a.id, a.enabled, a.last_synced_at]));
   useEffect(() => {
-    if (onPhone || !accountKeys) return;
+    // Without accounts nothing is asked: the answer would look into the login files.
+    if (onPhone || !accountKeys || accountKeys === '[]') return;
     let live = true;
     const load = () => {
       const n = ++version.current;

@@ -352,9 +352,15 @@ impl Thread {
     /// The next queued message, its start counted at once: between leaving the
     /// queue and its `turn/start` the thread is never idle (nothing lets go of it).
     fn take_next(&mut self) -> Option<Queued> {
-        let next = self.queued.pop_front()?;
-        self.starting += 1;
-        Some(next)
+        loop {
+            let next = self.queued.pop_front()?;
+            // Whoever waited to hear of it is gone: the schedule was deleted.
+            if next.2.as_ref().is_some_and(|told| told.is_closed()) {
+                continue;
+            }
+            self.starting += 1;
+            return Some(next);
+        }
     }
 
     /// A `turn/start` reply or `turn/started` naming `turn`; ignored for a turn that
@@ -3319,6 +3325,20 @@ mod tests {
         assert_eq!(plan(&t, &Choice::default()), Plan::Queue);
         t.unsure = false;
         assert_eq!(plan(&t, &Choice::default()), Plan::Start);
+    }
+
+    #[test]
+    fn a_message_of_a_deleted_schedule_leaves_the_queue_unsent() {
+        let mut t = Thread::new();
+        let (gone, _) = oneshot::channel();
+        let (told, _waiting) = oneshot::channel();
+        for (text, told) in [("gone", Some(gone)), ("kept", Some(told)), ("typed", None)] {
+            t.queued.push_back((text.into(), Choice::default(), told));
+        }
+        assert_eq!(t.take_next().unwrap().0, "kept");
+        assert_eq!(t.take_next().unwrap().0, "typed");
+        assert!(t.take_next().is_none());
+        assert_eq!(t.starting, 2);
     }
 
     #[test]

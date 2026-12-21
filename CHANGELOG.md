@@ -28,6 +28,11 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - `serve` in the installed app finds the bundled web UI.
 - An account you removed is not added again by the background search for local logins.
 - Schedules that could not be read are reported instead of shown as none.
+- Deleting a schedule also takes back its message that still waits behind a running turn.
+- Saved chats and drafts stay readable when the API token is replaced.
+- Phones limited to shared sessions stay limited when the settings file is lost.
+- A commit is refused while a conflict that leaves no markers (`-merge`, binary, own merge drivers) is not staged.
+- Messages another browser had queued are not sent to the new agent of a handoff without asking.
 - A scheduled message waiting behind a running Codex turn counts as run once Codex took it.
 - When the settings cannot be read, paired phones see only shared sessions.
 - Commit in Review is refused while files still have unresolved conflicts.

@@ -1,10 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { draftPicks } from './draftPane';
 
-it('takes over no permissions from a draft of an earlier version', () => {
+it('takes over the permissions of an earlier draft as remembered ones only', () => {
   const old = { provider: 'claude' as const, permissions: { mode: 'bypassPermissions' } };
-  expect(draftPicks(old, 'claude')).toBeUndefined();
-  expect(draftPicks({ provider: 'claude', picked: { mode: 'bypassPermissions' } }, 'claude')).toEqual({ mode: 'bypassPermissions' });
+  expect(draftPicks(old, 'claude')).toEqual({ inherited: { mode: 'bypassPermissions' } });
+  expect(draftPicks({ provider: 'claude', picked: { mode: 'bypassPermissions' } }, 'claude')).toEqual({ picked: { mode: 'bypassPermissions' } });
   expect(draftPicks({ provider: 'claude', picked: { mode: 'plan' } }, 'codex')).toBeUndefined();
 });
 

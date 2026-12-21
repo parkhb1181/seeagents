@@ -157,7 +157,11 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
   // Check the encoded body so the composer can reliably keep an oversized draft.
   const chatLimit = 8 * 1024 * 1024;
   if (json && json.length > chatLimit / 3 && ['/api/sessions/send', '/api/sessions/new', '/api/temporary-chat'].includes(path)
-      && new Blob([json]).size > chatLimit) throw new ApiError(413, 'message_too_large');
+      && new Blob([json]).size > chatLimit) {
+    const large = new ApiError(413, 'message_too_large');
+    large.undelivered = true;
+    throw large;
+  }
   let res: Response;
   try {
     res = await fetchLocalApi(path, {
@@ -295,7 +299,8 @@ export const api = {
   folderTerminalTicket: (id: string, cwd: string) => post<{ ticket: string; term: string }>('/api/terminal/ticket', { id, cwd }),
   /** End a terminal: its shell stops. */
   closeTerminal: (id: string) => request<{ closed: boolean }>(`/api/terminal/${enc(id)}`, { method: 'DELETE' }),
-  getGit: (provider: string, id: string) => request<GitStatus>(`/api/sessions/${enc(provider)}/${enc(id)}/git`),
+  /** `local`: only what the folder says, without asking GitHub. */
+  getGit: (provider: string, id: string, local = false) => request<GitStatus>(`/api/sessions/${enc(provider)}/${enc(id)}/git${local ? '?local=true' : ''}`),
   failedLog: (provider: string, id: string, run: string) =>
     request<{ log: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/failed-log?run=${enc(run)}`),
   gitCommit: (provider: string, id: string, message: string, stagedOnly = false) =>

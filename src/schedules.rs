@@ -452,7 +452,48 @@ pub fn set_enabled(id: &str, enabled: bool) -> Result<ScheduleView, String> {
     })
 }
 
+type Waiting = std::collections::BTreeMap<String, tokio::task::AbortHandle>;
+
+/// Starts whose message waits behind a running turn, by schedule.
+static WAITING: std::sync::Mutex<Waiting> = std::sync::Mutex::new(Waiting::new());
+
+fn waiting() -> std::sync::MutexGuard<'static, Waiting> {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Wait for the end of a start that is behind a running turn. Nobody waiting any more
+/// (`forget`) takes its message out of the queue.
+fn follow(
+    s: Schedule,
+    automatic: bool,
+    later: tokio::sync::oneshot::Receiver<Result<(), StartFailed>>,
+) {
+    let id = s.id.clone();
+    let mut handles = waiting();
+    let task = tokio::spawn(async move {
+        let result = codex::outcome(later).await;
+        waiting().remove(&s.id);
+        if let Err(error) = record_start(s, automatic, result).await {
+            tracing::error!(%error, "could not record scheduled start");
+        }
+    });
+    handles.insert(id, task.abort_handle());
+}
+
+fn forget(id: &str) {
+    if let Some(task) = waiting().remove(id) {
+        task.abort();
+    }
+}
+
+/// Also takes back a message of it that still waits behind a running turn.
 pub fn delete(id: &str) -> Result<(), String> {
+    delete_saved(id)?;
+    forget(id);
+    Ok(())
+}
+
+fn delete_saved(id: &str) -> Result<(), String> {
     with(|list| {
         let before = list.len();
         list.retain(|s| s.id != id);
@@ -535,12 +576,12 @@ async fn start(s: Schedule, automatic: bool) -> Result<(), String> {
     match launch(&s).await {
         // Behind a turn that may run for long: it counts as starting until then.
         Ok(Some(later)) => {
-            tokio::spawn(async move {
-                let result = codex::outcome(later).await;
-                if let Err(error) = record_start(s, automatic, result).await {
-                    tracing::error!(%error, "could not record scheduled start");
-                }
-            });
+            let id = s.id.clone();
+            follow(s, automatic, later);
+            // Deleted while it was being handed over.
+            if with(|list| Ok(!list.iter().any(|s| s.id == id))).unwrap_or(false) {
+                forget(&id);
+            }
             Ok(())
         }
         Ok(None) => record_start(s, automatic, Ok(())).await,
@@ -680,6 +721,21 @@ pub async fn tick() {
 mod tests {
     use super::*;
     use chrono::FixedOffset;
+
+    #[tokio::test]
+    async fn a_deleted_schedule_takes_back_its_waiting_message() {
+        let now = Utc::now();
+        let mut s = sched(When::Once { at: now }, now);
+        s.id = "taken-back".into();
+        let (mut told, later) = tokio::sync::oneshot::channel();
+        follow(s, true, later);
+        tokio::task::yield_now().await;
+        assert!(!told.is_closed());
+        forget("taken-back");
+        tokio::time::timeout(std::time::Duration::from_secs(5), told.closed())
+            .await
+            .expect("nobody waits for the message any more");
+    }
 
     fn sched(when: When, created: DateTime<Utc>) -> Schedule {
         Schedule {

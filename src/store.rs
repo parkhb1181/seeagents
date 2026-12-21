@@ -560,13 +560,17 @@ impl Store {
         let mut staged = guard.clone();
         let removed = staged.accounts.iter().any(|a| a.id == id);
         if removed {
-            use crate::models::{RemovedLogin, is_duplicate_login};
+            use crate::models::{RemovedLogin, is_duplicate_login, same_login};
+            let shown = guard.accounts.iter().find(|a| a.id == id);
             staged.accounts.retain(|a| a.id != id);
             // The same login found on this computer was hidden behind this account: it goes
-            // too, or it would take its place in the list at once.
+            // too, or it would take its place in the list at once. Only when it is known to be
+            // the same one: an account that never told who it is may be another.
             let left = staged.accounts.clone();
             staged.accounts.retain(|a| {
-                is_duplicate_login(a, &left) || !is_duplicate_login(a, &guard.accounts)
+                is_duplicate_login(a, &left)
+                    || !is_duplicate_login(a, &guard.accounts)
+                    || !shown.is_some_and(|gone| same_login(a, gone))
             });
             for gone in &guard.accounts {
                 if staged.accounts.iter().any(|a| a.id == gone.id) {
@@ -628,6 +632,16 @@ impl Store {
     /// The saved settings with defaults filled in (never fails).
     pub async fn settings(&self) -> Settings {
         settings::from_stored(&self.data.read().await.settings)
+    }
+
+    /// Whether the store says what phones may see; not in a new one, or one that lost it.
+    pub async fn phone_scope_known(&self) -> bool {
+        self.data
+            .read()
+            .await
+            .settings
+            .pointer("/privacy/localSessionsOnly")
+            .is_some_and(serde_json::Value::is_boolean)
     }
 
     /// Deep-merge `patch` into the saved settings, validate, save. All or nothing.
@@ -976,6 +990,31 @@ mod tests {
         assert_eq!(removed.unwrap(), None);
         let kept = Some("b@example.invalid".to_owned());
         assert_eq!(token("app").await.0, kept);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_account_that_never_said_who_it_is_stays_when_another_is_removed() {
+        let dir = temp_dir("unknown-login");
+        std::fs::create_dir_all(&dir).unwrap();
+        let account = |id: &str, email: Option<&str>| {
+            json!({ "id": id, "provider": "antigravity", "source": "local_auto",
+                "label": "Test", "email": email, "enabled": true })
+        };
+        let agy = crate::providers::antigravity::AGY_ACCOUNT_ID;
+        let store = json!({ "accounts": [
+            account(agy, Some("a@example.invalid")),
+            account("keychain", None),
+            account("same", Some("A@example.invalid")),
+        ] });
+        std::fs::write(dir.join("store.json"), store.to_string()).unwrap();
+        let store = Store::load_from(&dir);
+        assert!(store.delete_account(agy).await.unwrap());
+        let left = store.snapshot().await.accounts;
+        assert_eq!(
+            left.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            ["keychain"]
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -105,7 +105,7 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   const suggested = useMemo(() => slugBranch(prompt), [prompt]);
   const startLock = useRef(false);
   useEffect(() => {
-    saveValue('options:' + draftId, { configuring, picked: permission.draft, provider, choice, cwd, terminal, useWorktree, branch, base, account: pickedAccount, created });
+    saveValue('options:' + draftId, { configuring, picked: permission.draft, permissions: permission.inherited, provider, choice, cwd, terminal, useWorktree, branch, base, account: pickedAccount, created });
   }, [draftId, configuring, permission.draft, provider, choice, cwd, terminal, useWorktree, branch, base, pickedAccount, created]);
   useEffect(() => {
     if (focused) (configuring ? pane.current : input.current)?.focus({ preventScroll: true });

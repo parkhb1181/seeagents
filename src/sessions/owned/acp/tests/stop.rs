@@ -291,3 +291,29 @@ send({"id": next_prompt["id"], "error": {"code": -32603, "message": "next turn f
     .await;
     fake.close().await;
 }
+
+#[tokio::test]
+async fn a_message_antigravity_could_not_take_does_not_count_as_sent() {
+    let fake = FakeAgy::new(
+        r#"
+prompt = recv()
+import os, time
+os.close(0)
+result(prompt["id"], {"stopReason": "end_turn"})
+record("closed", True)
+time.sleep(20)
+"#,
+    );
+    let id = fake.start("first").await.unwrap();
+    let live = live::subscribe(AGY, &id);
+    assert_eq!(fake.record("closed").await, true);
+    wait_until(|| live.borrow().done).await;
+    let send = async {
+        fake.send("lost").await.unwrap();
+        Ok(())
+    };
+    let ((), later) = crate::sessions::owned::codex::tracked(send).await.unwrap();
+    let outcome = crate::sessions::owned::codex::outcome(later.unwrap()).await;
+    assert!(!outcome.unwrap_err().stopped);
+    fake.close().await;
+}

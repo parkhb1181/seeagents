@@ -302,13 +302,18 @@ impl Store {
 
     /// Stores the subscription if the device is still paired and it could be written.
     pub fn set_push(&self, desktop: &str, device: &str, subscription: Value) -> PushSaved {
+        // A restart drops the subscription of a device it does not know, so a device list
+        // still unwritten goes first.
+        let unwritten = self.unwritten.lock().unwrap().contains(DESKTOPS_FILE);
+        let devices_saved =
+            !unwritten || self.persist(DESKTOPS_FILE, &*self.desktops.lock().unwrap());
         let mut map = self.push.lock().unwrap();
         // Checked under the push lock: an unpairing that comes later cleans this entry up.
         if !self.has_device(desktop, device) {
             return PushSaved::UnknownDevice;
         }
         map.insert(push_key(desktop, device), subscription);
-        if self.persist(PUSH_FILE, &*map) {
+        if self.persist(PUSH_FILE, &*map) && devices_saved {
             PushSaved::Yes
         } else {
             PushSaved::Failed
@@ -437,6 +442,31 @@ mod tests {
         assert_eq!(reopened.push("d", "p"), None);
         reopened.write_again();
         assert_eq!(std::fs::read_to_string(dir.join(PUSH_FILE)).unwrap(), "{}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_subscription_is_only_confirmed_once_its_device_is_written() {
+        let dir = std::env::temp_dir().join(format!("relay-order-{}", std::process::id()));
+        let store = paired(Some(dir.clone()));
+        // The new phone's pairing cannot be written: a folder is in the way.
+        let file = dir.join(DESKTOPS_FILE);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir_all(file.join("in-the-way")).unwrap();
+        let mut devices = store.desktops.lock().unwrap()["d"].devices.clone();
+        devices[0].id = "new".into();
+        store.set_devices("d", devices);
+        assert_eq!(
+            store.set_push("d", "new", Value::Bool(true)),
+            PushSaved::Failed
+        );
+        std::fs::remove_dir_all(&file).unwrap();
+        assert_eq!(
+            store.set_push("d", "new", Value::Bool(true)),
+            PushSaved::Yes
+        );
+        let reopened = Store::open(Some(dir.clone())).unwrap();
+        assert_eq!(reopened.push("d", "new"), Some(Value::Bool(true)));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -45,7 +45,8 @@ for (const platform of ['aarch64-apple-darwin', 'x86_64-apple-darwin', 'x86_64-p
 // Web: the packages the bundle is built from.
 const lock = JSON.parse(readFileSync(join(root, 'web/package-lock.json'), 'utf8'));
 for (const [path, p] of Object.entries(lock.packages)) {
-  if (!path || p.dev || p.optional) continue;
+  // Tailwind is a build tool, but its base styles are in the shipped CSS.
+  if (!path || p.optional || (p.dev && path !== 'node_modules/tailwindcss')) continue;
   const dir = join(root, 'web', path);
   if (!existsSync(dir)) throw new Error(`${path} is not installed: run npm ci in web/ first`);
   parts.push({ name: `${path.split('node_modules/').pop()} ${p.version}`, licence: p.license ?? 'see its text', source: `https://www.npmjs.com/package/${path.split('node_modules/').pop()}`, texts: texts(dir) });

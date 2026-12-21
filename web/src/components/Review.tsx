@@ -8,7 +8,7 @@ import type { BoardSession, ChatEvent, GitAction, PaneRef, ReviewArea, ReviewRes
 import { Skeleton, StateCard, ConfirmDialog } from './ui';
 import { phoneMode } from '../lib/phone';
 import type { highlightLine, langOf } from '../lib/highlight';
-import { noteKey, placeNotes } from '../lib/reviewNotes';
+import { freeKey, noteKey, placeNotes } from '../lib/reviewNotes';
 import { GitBar } from './GitBar';
 
 /**
@@ -102,17 +102,16 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
     const key = noteKey(file.path, l);
     setNotes((m) => {
       const next = new Map(m);
-      const from = placed.get(key)?.from;
-      if (from) next.delete(from);
+      const at = placed.get(key)?.from ?? freeKey(next, key);
       if (draft.trim()) {
-        next.set(key, {
+        next.set(at, {
           path: file.path,
           line: (l.kind === 'del' ? l.old : l.new) ?? 0,
           removed: l.kind === 'del',
           code: l.text,
           note: draft.trim(),
         });
-      } else next.delete(key);
+      } else next.delete(at);
       return next;
     });
     closeNote();

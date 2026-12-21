@@ -1,7 +1,7 @@
 import { InlineError, Button, IconButton } from './common';
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { api, ApiError } from '../api';
-import { WorktreeSetup } from './Worktrees';
+import { forgetSetup, WorktreeSetup } from './Worktrees';
 import type { WorktreeCreated, WorktreeListing } from '../types';
 import { PermissionLoad, PermissionPicker, useDraftPermissions } from './PermissionModes';
 import { phoneMode } from '../lib/phone';
@@ -125,6 +125,7 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
       if (useWorktree && !created) {
         const worktree = branch.trim() || suggested;
         const result = await api.createWorktree(cwd, worktree, base || 'HEAD');
+        forgetSetup(result.path);
         setCreated(result);
         setSetupRunning(Boolean(result.setup_job && !result.setup_job.done));
         // Keep the dialog open for copy results, command approval and output.

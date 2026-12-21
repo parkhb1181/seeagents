@@ -2,7 +2,7 @@ import { Thumbnail } from './MessageImages';
 import { MaskedContent } from './MaskedContent';
 import { IconButton, EmptyState } from './common';
 import { memo, useEffect, useId, useMemo, useRef, useState, useImperativeHandle, useSyncExternalStore, type Ref, type KeyboardEvent } from 'react';
-import { CornerDownLeft, FileText, Plus, Square, SquareArrowOutUpRight, X } from 'lucide-react';
+import { CornerDownLeft, FileText, Plus, Sparkles, Square, SquareArrowOutUpRight, X } from 'lucide-react';
 import { canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedQueueMode, saveQueueMode, watchQueue, type QueueEntry } from '../lib/sessionQueue';
 import { api, ApiError, isNotShared, MOCK } from '../api';
 import { approvalList, approvalsFor, hookAsksFor } from '../lib/approvals';
@@ -124,6 +124,7 @@ function recentPrompts(history: string[], local: string[]) {
 const selApprovals = (s: LiveSnapshot | null) => s?.approvals;
 const selCompacting = (s: LiveSnapshot | null) => Boolean(s?.compacting);
 const selCompacted = (s: LiveSnapshot | null) => s?.compacted ?? null;
+const selSuggestion = (s: LiveSnapshot | null) => (s && !s.running ? s.suggestion : undefined);
 export const selRunning = (s: LiveSnapshot | null) => Boolean(s?.running);
 
 /** Whether the browser sizes text areas to their content itself (no measuring per keystroke). */
@@ -179,6 +180,7 @@ export const SessionComposer = memo(function SessionComposer({
   const asks = useMemo(() => approvalsFor(approvals, session.provider, session.id), [approvals, session.provider, session.id]);
   const compacting = useLiveSelect(feed, selCompacting);
   const compacted = useLiveSelect(feed, selCompacted, jsonEqual);
+  const suggestion = useLiveSelect(feed, selSuggestion);
   // The unsent draft survives showing another session in this pane (see `saveDraft`).
   const [restored] = useState(() => readDraft(sessionKey(session)));
   const [text, setText] = useState(restored?.text ?? '');
@@ -617,6 +619,8 @@ export const SessionComposer = memo(function SessionComposer({
         }
         setNewNext(false);
         setModeFromQueue(false);
+        // `onSwitch` replaces this composer before its own save would run.
+        saveQueueMode(key, null);
         // Known at once (Claude): show the new conversation here, keeping the chosen model.
         const chosen = startChoice(options);
         if (r.session_id && chosen) update(sessionKey({ provider: session.provider, id: r.session_id }), chosen);
@@ -767,6 +771,11 @@ export const SessionComposer = memo(function SessionComposer({
         return;
       }
     }
+    if (e.key === 'Tab' && offered && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
+      e.preventDefault();
+      takeSuggestion();
+      return;
+    }
     // ↑ in an empty composer (or while stepping) brings back earlier prompts; ↓ goes forward.
     if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
       if (recall.current < 0 && (text || e.key === 'ArrowDown')) return;
@@ -798,6 +807,16 @@ export const SessionComposer = memo(function SessionComposer({
       e.preventDefault();
       send();
     }
+  };
+
+  // A likely next message, offered while the box is empty; it is only filled in, never sent.
+  const offered = suggestion && !text && images.length === 0 && runs.length === 0 && queue.length === 0
+    && !running && !busy && !locked && !needs && !newNext && !forkNext ? suggestion : undefined;
+  const takeSuggestion = () => {
+    if (!offered) return;
+    recall.current = -1;
+    setText(offered);
+    input.current?.focus();
   };
 
   const canStop = phoneReady && (running || (managed && needs));
@@ -998,6 +1017,14 @@ export const SessionComposer = memo(function SessionComposer({
             ))}
             <p className="muted small">{t('composer.shellAttached')}</p>
           </div>
+        )}
+        {offered && (
+          <button type="button" className="next-suggestion" title={t('composer.suggestionUse')} onClick={takeSuggestion}>
+            <Sparkles size={14} aria-hidden="true" />
+            <span className="sr-only">{t('composer.suggestion')}</span>
+            <span className="next-suggestion-text">{offered}</span>
+            {!onPhone && <kbd>Tab</kbd>}
+          </button>
         )}
         {(images.length > 0 || attaching > 0) && (
           <ul className="attach-strip" aria-label={t('composer.attach')}>

@@ -53,15 +53,17 @@ export function savedValue<T>(name: string): T | undefined {
   } catch { /* Ignore corrupt or unavailable browser storage. */ }
 }
 
-export function saveValue(name: string, value?: unknown): void {
+/** `false` when the value could not be written (storage full): it is only in memory then. */
+export function saveValue(name: string, value?: unknown): boolean {
   const s = slot(name);
-  if (!s) return;
+  if (!s) return true;
   try {
-    if (value === undefined) { localStorage.removeItem(s.name); return; }
+    if (value === undefined) { localStorage.removeItem(s.name); return true; }
     const nonce = nacl.randomBytes(24);
     const body = nacl.secretbox(encoder.encode(JSON.stringify(value)), nonce, s.key);
     localStorage.setItem(s.name, b64(nonce) + '.' + b64(body));
-  } catch { /* Retain the in-memory copy when WebView storage is full. */ }
+    return true;
+  } catch { return false; /* Retain the in-memory copy when WebView storage is full. */ }
 }
 
 export function recoveryRowPrefix(session: string): string | undefined {

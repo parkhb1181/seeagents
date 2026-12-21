@@ -737,6 +737,41 @@ fn end_process(run: &Owned) {
     run.shutdown.notify_one();
 }
 
+/// Whether this `claude` knows `--prompt-suggestions`: an older one refuses to start with
+/// it. The answer is looked up in the background, so a message never waits for it, and
+/// again when the file changes (an update).
+pub(crate) fn can_suggest(bin: &Path) -> bool {
+    type Known = HashMap<std::path::PathBuf, (Option<std::time::SystemTime>, bool)>;
+    static KNOWN: LazyLock<std::sync::Mutex<Known>> = LazyLock::new(Default::default);
+    // Test programs stand in for `claude` and know nothing of `--help`.
+    if cfg!(test) {
+        return false;
+    }
+    let changed = std::fs::metadata(bin).and_then(|m| m.modified()).ok();
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, can)) = known.get(bin)
+        && *at == changed
+    {
+        return *can;
+    }
+    known.insert(bin.to_path_buf(), (changed, false));
+    let mut cmd = crate::platform::cli_command(bin);
+    cmd.arg("--help")
+        .env("PATH", enriched_path())
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let bin = bin.to_path_buf();
+    tokio::spawn(async move {
+        let help = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output()).await;
+        let can = matches!(help, Ok(Ok(out))
+            if String::from_utf8_lossy(&out.stdout).contains("--prompt-suggestions"));
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        known.insert(bin, (changed, can));
+    });
+    false
+}
+
 const LOCAL_ARTIFACT_DENY: &str = "--disallowedTools=Artifact";
 
 fn restrict_claude_session(cli: Cli, args: &mut Vec<String>) {
@@ -1297,6 +1332,9 @@ async fn spawn(
                 "--permission-prompt-tool",
                 "stdio",
             ]);
+            if crate::settings::current().sessions.prompt_suggestions && can_suggest(bin) {
+                cmd.args(["--prompt-suggestions", "true"]);
+            }
             if let Some(id) = resume {
                 cmd.arg(format!("--resume={id}"));
             }

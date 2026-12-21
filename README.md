@@ -22,6 +22,7 @@ Open SeeAgents on the computer where you run your agents. It reads their local s
 - Click the pin beside a folder to keep it at the top in the order you pinned it. Right-click a project folder to hide or archive it. Restore it from **Hidden folders** or **Archive**. Each folder groups Codex exec runs and unattached subagents under **Agent and CLI runs**.
 - Click the robot at the bottom of the sidebar to see running agents and their subagents. Select one to read its activity. For a session SeeAgents runs, you can answer a pending approval in the app.
 - Type `/` in the message box for the commands available in that session. For example, once the current turn and any queued messages finish, `/handoff claude` starts a Claude session in the same project with context from the conversation. The earlier messages stay in the chat.
+- After a Claude turn, a likely next message appears above the message box. Press Tab or click it to put it in the box, then edit or send it. Turn this off under **Settings → Sessions · agents**.
 - **Accounts · limits** shows the remaining quota and reset times each provider reports. **Usage** counts tokens from local session logs and estimates what those tokens would cost at API prices.
 
 ### Review changes

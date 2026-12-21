@@ -115,6 +115,8 @@ const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsa
 struct Outgoing {
     rid: String,
     text: String,
+    /// The phone is told it failed then: nothing may be written after it.
+    deadline: Instant,
 }
 
 #[derive(Clone)]
@@ -288,6 +290,7 @@ impl Relay {
             .try_send(Outgoing {
                 text: frame(&rid).to_string(),
                 rid: rid.clone(),
+                deadline: Instant::now() + self.settings.rpc_timeout,
             })
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         match tokio::time::timeout(self.settings.rpc_timeout, rx).await {
@@ -826,6 +829,9 @@ async fn run_desktop(relay: Arc<Relay>, desktop: String, mut socket: WebSocket) 
     let idle_limit = ping_every * 3;
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + ping_every, ping_every);
     let mut last_seen = Instant::now();
+    // A write that was cut off leaves its rest buffered: anything sent after it, even a
+    // close frame, would push out a request the phone was told had failed.
+    let mut cut_off = false;
     let ping = json!({ "type": "ping" }).to_string();
 
     loop {
@@ -837,7 +843,11 @@ async fn run_desktop(relay: Arc<Relay>, desktop: String, mut socket: WebSocket) 
                     if !relay.pending.lock().unwrap().contains_key(&out.rid) {
                         continue;
                     }
-                    if !send(&mut socket, Message::Text(out.text.into()), idle_limit).await {
+                    // Cut off mid-write the desktop never sees the request, but the socket is
+                    // unusable: the desktop connects again.
+                    let left = out.deadline.saturating_duration_since(Instant::now());
+                    if !send(&mut socket, Message::Text(out.text.into()), left.min(idle_limit)).await {
+                        cut_off = true;
                         break;
                     }
                 }
@@ -866,7 +876,10 @@ async fn run_desktop(relay: Arc<Relay>, desktop: String, mut socket: WebSocket) 
         }
     }
 
-    send(&mut socket, Message::Close(None), Duration::from_secs(5)).await;
+    if !cut_off {
+        send(&mut socket, Message::Close(None), Duration::from_secs(5)).await;
+    }
+    drop(socket);
     {
         let mut desktops = relay.desktops.lock().unwrap();
         if desktops.get(&desktop).is_some_and(|d| d.conn == conn) {

@@ -467,6 +467,13 @@ describe('unsent work and handed-off conversations', () => {
     expect(reduceLayout(1, alone, { type: 'open', ref: ref('x'), keepFocused: true })).toBe(alone);
   });
 
+  it('at the pane limit leaves the other tabs with unsent text alone too', () => {
+    const full = withPanes(['draft:1', 'draft:2', 'a']);
+    const keep = ['draft:1', 'draft:2'].map(id => paneKey(ref(id)));
+    const s = reduceLayout(3, full, { type: 'open', ref: ref('x'), keepFocused: true, keep });
+    expect(ids(s)).toEqual(['draft:1', 'draft:2', 'x']);
+  });
+
   it('follows a handoff once when both sessions are open, instead of swapping them forever', () => {
     const s = run(withPanes(['old', 'new', 'c'], 0), { type: 'follow', index: 0, ref: ref('new') });
     expect(ids(s)).toEqual(['new', 'c']);

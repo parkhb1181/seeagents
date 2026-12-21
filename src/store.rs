@@ -201,6 +201,7 @@ fn salvage_store(raw: &[u8]) -> PersistedStore {
             "promo_events" => store.promo_events = part.promo_events,
             "notifications" => store.notifications = part.notifications,
             "settings" => store.settings = part.settings,
+            "removed_logins" => store.removed_logins = part.removed_logins,
             _ => {}
         }
     }
@@ -442,6 +443,7 @@ impl Store {
             added = true;
             staged.accounts.push(account.clone());
         }
+        staged.removed_logins.retain(|r| !r.matches(&account));
         self.commit(guard, staged).await?;
         Ok(Some((account, added)))
     }
@@ -467,10 +469,13 @@ impl Store {
     pub async fn delete_account(&self, id: &str) -> Result<bool, String> {
         let guard = self.data.clone().write_owned().await;
         let mut staged = guard.clone();
-        let before = staged.accounts.len();
+        let gone = staged.accounts.iter().find(|a| a.id == id);
+        let login = gone.map(crate::models::RemovedLogin::of);
         staged.accounts.retain(|a| a.id != id);
-        let removed = staged.accounts.len() < before;
-        if removed {
+        let removed = login.is_some();
+        if let Some(login) = login {
+            staged.removed_logins.retain(|r| *r != login);
+            staged.removed_logins.push(login);
             staged.account_profiles.remove(id);
             self.commit(guard, staged).await?;
         }
@@ -753,6 +758,30 @@ mod tests {
             Some("test-profile")
         );
         assert!(reopened.delete_account("test-profile").await.unwrap());
+        // A search on its own must not bring the login back; connecting it again does.
+        let found = |email: &str| {
+            serde_json::from_value::<AccountRecord>(json!({
+                "id": "claude-local-account-x", "provider": "claude", "source": "local_auto",
+                "label": "Test", "email": email, "enabled": true
+            }))
+            .unwrap()
+        };
+        let removed = Store::load_from(&dir).snapshot().await.removed_logins;
+        assert!(
+            removed
+                .iter()
+                .any(|r| r.matches(&found("Test@example.invalid")))
+        );
+        assert!(
+            !removed
+                .iter()
+                .any(|r| r.matches(&found("other@example.invalid")))
+        );
+        reopened
+            .merge_discovered_account(found("test@example.invalid"))
+            .await
+            .unwrap();
+        assert!(reopened.snapshot().await.removed_logins.is_empty());
         assert!(
             Store::load_from(&dir)
                 .snapshot()

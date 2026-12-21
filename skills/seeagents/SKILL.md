@@ -25,7 +25,7 @@ seeagents cook --task coding
 
 ### Query a running server without the standalone CLI
 
-This Bash example uses curl and Python 3 on macOS or Linux. For a custom data directory, set `SEEAGENTS_DATA_DIR` to the directory the server uses. On Windows the default is `%APPDATA%\seeagents`. Read the port from `server.json` and verify `health.app` before sending the authorization header to the same loopback address.
+This Bash example uses curl and Python 3 on macOS or Linux. For a custom data directory, set `SEEAGENTS_DATA_DIR` to the directory the server uses. On Windows the default is `%APPDATA%\seeagents`. Read the port from `server.json` and check the server's proof (the `proof` that `/api/health?challenge=…` returns for a random challenge) before sending the authorization header to the same loopback address.
 
 ```bash
 (

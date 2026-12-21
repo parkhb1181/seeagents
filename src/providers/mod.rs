@@ -112,15 +112,19 @@ pub async fn sync_account(client: &Client, account: &mut AccountRecord) {
 
 /// Discovers locally signed-in accounts across Codex, Claude, and Antigravity (read-only).
 /// Accounts in `known` are not synced here: the periodic refresh reads their quota, and
-/// a discovered record without a reading keeps the stored limits when merged.
+/// a discovered record without a reading keeps the stored limits when merged. Nor are the
+/// logins in `removed`, which the caller leaves out.
 pub async fn discover_local_accounts(
     client: &Client,
     include_keychain: bool,
     known: &[AccountRecord],
+    removed: &[crate::models::RemovedLogin],
 ) -> Vec<AccountRecord> {
     let settings = crate::settings::current();
     let mut found = Vec::new();
-    let sync_new = |acc: &AccountRecord| !known.iter().any(|saved| saved.id == acc.id);
+    let sync_new = |acc: &AccountRecord| {
+        !known.iter().any(|saved| saved.id == acc.id) && !removed.iter().any(|r| r.matches(acc))
+    };
 
     if settings.provider_enabled(ProviderKind::Codex)
         && let Some(mut acc) = codex::discover_local()

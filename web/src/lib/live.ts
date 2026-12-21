@@ -31,6 +31,8 @@ export interface LiveSnapshot {
   /** The conversation is being summarised now. */
   compacting?: boolean;
   /** The last summary (`at` 0: asked, not done yet). */
+  /** What the agent thinks the user may say next (Claude), after a turn. */
+  suggestion?: string;
   compacted?: { at: number; auto: boolean; before: number | null; after: number | null } | null;
 }
 

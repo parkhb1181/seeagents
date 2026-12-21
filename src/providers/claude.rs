@@ -158,6 +158,7 @@ async fn local_credential_candidates(include_keychain: bool) -> Vec<AccountCrede
 pub(crate) async fn reread_local(
     client: &Client,
     account: &mut AccountRecord,
+    later_than: Option<i64>,
 ) -> Result<Value, String> {
     let current = account
         .credentials
@@ -167,6 +168,14 @@ pub(crate) async fn reread_local(
     let now = Utc::now().timestamp();
     for fresh in local_credential_candidates(vault_allowed).await {
         if fresh.access_token == current || fresh.expires_at.is_some_and(|e| e <= now + 60) {
+            continue;
+        }
+        // Another copy of the login may hold an older token than the one in use.
+        if fresh
+            .expires_at
+            .zip(later_than)
+            .is_some_and(|(e, than)| e <= than)
+        {
             continue;
         }
         let Some(token) = fresh.access_token.as_deref() else {
@@ -373,7 +382,7 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
                 && account.source == AccountSource::LocalAuto
                 && account.last_synced_at.is_some() =>
         {
-            let profile = reread_local(client, account).await.map_err(|_| e)?;
+            let profile = reread_local(client, account, None).await.map_err(|_| e)?;
             let fresh = account
                 .credentials
                 .as_ref()

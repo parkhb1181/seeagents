@@ -234,6 +234,8 @@ export interface Settings {
     compactMinTokens?: number;
     /** Continue a limited session on the next ready account by itself. */
     autoContinueOtherAccount?: boolean;
+    /** Offer a likely next message after a Claude turn. */
+    promptSuggestions?: boolean;
     restoreLayout: boolean;
   };
   layout: LayoutState;

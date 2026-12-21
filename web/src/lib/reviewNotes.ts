@@ -1,13 +1,20 @@
 /** Line notes of the review pane: kept until sent, across restarts and handoffs. */
-import { useCallback, useState, type Dispatch, type SetStateAction } from 'react';
+import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from 'react';
 import type { DiffFile, DiffLine, LineNote } from './diff';
-import { savedValue, saveValue } from './recoveryStorage';
+import { newReceiptId, savedValue, saveValue } from './recoveryStorage';
 
 export type ReviewNotes = Map<string, LineNote>;
 
 export const noteKey = (path: string, l: DiffLine) => `${path}:${l.kind === 'del' ? `-${l.old}` : l.new}`;
 
+/**
+ * Where to store a note: a note that moved with its code still has the key of its old
+ * line, and a new note on that line must not replace it.
+ */
+export const freeKey = (notes: ReviewNotes, key: string) => (notes.has(key) ? `${key}#${newReceiptId()}` : key);
+
 const kept = new Map<string, ReviewNotes>();
+const watchers = new Map<string, Set<() => void>>();
 const slot = (session: string) => 'review-notes:' + session;
 
 export function readNotes(session: string): ReviewNotes {
@@ -24,13 +31,18 @@ export function saveNotes(session: string, notes: ReviewNotes): void {
   if (notes.size) kept.set(session, notes);
   else kept.delete(session);
   saveValue(slot(session), notes.size ? [...notes] : undefined);
+  for (const refresh of watchers.get(session) ?? []) refresh();
 }
 
 /** After a handoff: unsent notes go on in the session the conversation moved to. */
 export function moveNotes(from: string, to: string): void {
   const notes = readNotes(from);
   if (!notes.size || from === to) return;
-  saveNotes(to, new Map([...readNotes(to), ...notes]));
+  const all = new Map(readNotes(to));
+  for (const [key, note] of notes) all.set(freeKey(all, key), note);
+  // Not saved there (storage full): they stay where they are safe.
+  if (saveValue(slot(to), [...all]) === false) return;
+  saveNotes(to, all);
   saveNotes(from, new Map());
 }
 
@@ -38,6 +50,14 @@ export function moveNotes(from: string, to: string): void {
 export function useReviewNotes(session: string): [ReviewNotes, Dispatch<SetStateAction<ReviewNotes>>] {
   const [state, setState] = useState(() => ({ session, notes: readNotes(session) }));
   const notes = state.session === session ? state.notes : readNotes(session);
+  // Notes can arrive from the session this conversation was handed over from.
+  useEffect(() => {
+    const refresh = () => setState({ session, notes: readNotes(session) });
+    const set = watchers.get(session) ?? new Set();
+    watchers.set(session, set.add(refresh));
+    refresh();
+    return () => { set.delete(refresh); if (!set.size) watchers.delete(session); };
+  }, [session]);
   const setNotes = useCallback((next: SetStateAction<ReviewNotes>) => {
     const value = typeof next === 'function' ? next(readNotes(session)) : next;
     saveNotes(session, value);

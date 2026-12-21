@@ -226,7 +226,14 @@ impl Journal {
             .map_err(failure)?
         {
             let (bubble, target) = row.map_err(failure)?;
-            let mut item = self.open(&bubble)?;
+            // Written with an older key, say: the readable messages still come back.
+            let mut item = match self.open(&bubble) {
+                Ok(item) => item,
+                Err(error) => {
+                    tracing::warn!(%error, "a saved message could not be read");
+                    continue;
+                }
+            };
             if item["key"] != target {
                 item["cursor"] = Value::Null;
                 item["key"] = target.into();

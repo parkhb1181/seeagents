@@ -33,14 +33,14 @@ async fn accept_start(
 async fn first_turn(server: &mut FakeServer, thread: &str, choice: &Choice, id: &str) {
     hold(thread);
     let (sent, ()) = tokio::join!(
-        turn(thread, "first", choice),
+        try_turn(thread, "first", choice),
         accept_start(server, thread, "first", choice, id),
     );
     sent.unwrap();
 }
 
 async fn queue_message(thread: &str, prompt: &str, choice: &Choice) {
-    tokio::time::timeout(Duration::from_secs(2), turn(thread, prompt, choice))
+    tokio::time::timeout(Duration::from_secs(2), try_turn(thread, prompt, choice))
         .await
         .expect("a queued message does not wait for an RPC reply")
         .unwrap();
@@ -65,7 +65,7 @@ async fn interrupted_turns_stay_stopped_as_the_next_message_starts() {
         assert!(stopped);
         assert!(!is_busy(CODEX, thread));
 
-        let (sent, ()) = tokio::join!(turn(thread, "next", &choice), async {
+        let (sent, ()) = tokio::join!(try_turn(thread, "next", &choice), async {
             let rpc = expect_start(server, thread, "next", &choice).await;
             complete(server, thread, "old", "interrupted").await;
             server.barrier().await;
@@ -96,7 +96,7 @@ async fn late_interrupt_acknowledgement_preserves_the_next_turns_busy_state() {
             complete(server, thread, "old", "interrupted").await;
             server.barrier().await;
             let (sent, ()) = tokio::join!(
-                turn(thread, "next", &choice),
+                try_turn(thread, "next", &choice),
                 accept_start(server, thread, "next", &choice, "new")
             );
             sent.unwrap();

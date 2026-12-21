@@ -57,6 +57,9 @@ export function cleanupCandidate(entry: WorktreeEntry, linked: BoardSession[], d
 /** Setup jobs started by hand, by worktree: leaving the form does not stop them. */
 const startedJobs = new Map<string, WorktreeSetupJob>();
 
+/** A worktree made or removed at `path`: an earlier one's setup result is not its own. */
+export const forgetSetup = (path: string) => { startedJobs.delete(path); };
+
 export function WorktreeSetup({ cwd, created, onRunning }: {
   cwd: string; created: WorktreeCreated; onRunning?: (running: boolean) => void;
 }) {
@@ -225,6 +228,7 @@ export function WorktreesDialog({ cwd, sessions, onOpen, onClose }: {
   };
   const create = () => action(async () => {
     const result = await api.createWorktree(rootRef.current, name.trim(), base || listing?.base || 'HEAD');
+    forgetSetup(result.path);
     setCreated(result); setName('');
     await refresh();
   });
@@ -249,6 +253,7 @@ export function WorktreesDialog({ cwd, sessions, onOpen, onClose }: {
               continue;
             }
             await api.removeWorktree(listing.root, path, request.force, false);
+            forgetSetup(path);
             removed += 1;
           }
           catch (e) {

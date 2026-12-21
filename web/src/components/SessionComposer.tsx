@@ -229,7 +229,7 @@ export const SessionComposer = memo(function SessionComposer({
       } else send(insert.text);
     }
     else if (insert.mode === 'replace') setText(insert.text);
-    else setText((cur) => (cur.trim() ? `${cur.trimEnd()}\n\n${insert.text}` : insert.text));
+    else setText((cur) => joinMoved(cur.trimEnd(), insert.text));
     input.current?.focus();
     // `input` is a ref; only a new insert should run this.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -256,7 +256,7 @@ export const SessionComposer = memo(function SessionComposer({
     else setText(current => joinMoved(current, added.text));
     if (added.mode && !input.current?.value) {
       // Never with what was picked for another draft here, and taken back.
-      resetPermission.current(session.provider);
+      resetPermission.current(session.provider, added.mode === 'new' ? savedValue<DraftPicks>('draft-permission:' + key) : undefined);
       setNewNext(added.mode === 'new');
       setForkNext(added.mode === 'fork');
     }

@@ -159,7 +159,8 @@ The full `Settings` object with defaults filled in. Defaults:
 ```
 
 ### `PATCH /api/settings`
-Body: a partial `Settings` object. Returns the full object after the change.
+Body: a partial `Settings` object. Returns the full object after the change. `notApplied` (an array of setting names, only when not empty) lists saved
+settings that did not take effect; sending them again tries again.
 
 - Deep merge: objects merge key by key; arrays and scalars replace; `null` resets a key to its default.
 - All or nothing: if any value is invalid nothing is saved.
@@ -468,10 +469,10 @@ These routes resolve the working directory from the session on the board.
 
 | Route | Request | Result |
 |---|---|---|
-| `GET /api/sessions/{provider}/{id}/diff` | Optional query `area`: `all` (default), `unstaged`, `staged` | `{ cwd, repo, diff, truncated, files }`. Diff against HEAD, work tree against index, or index against HEAD; untracked files included except in staged view. Each file state has root-relative `path`, `staged` and `unstaged` status letters, and `untracked`. |
+| `GET /api/sessions/{provider}/{id}/diff` | Optional query `area`: `all` (default), `unstaged`, `staged` | `{ cwd, repo, diff, truncated, files, hidden }`. Diff against HEAD, work tree against index, or index against HEAD; untracked files included except in staged view. Each file state has root-relative `path`, `staged` and `unstaged` status letters, and `untracked`. `hidden` counts changed paths left out because they look like a secret. |
 | `GET /api/sessions/{provider}/{id}/git` | Optional query `local=true`: only `branch, ahead, behind`, without asking GitHub | `{ branch, ahead, behind, gh, pr }`. When present, `pr` contains `number, title, state, url, checks`. A check contains `name, bucket, link, run_id`. |
 | `GET /api/sessions/{provider}/{id}/git/failed-log` | Required query `run` (GitHub Actions run ID) | `{ log }` containing up to the last 150 lines from the failed run log. |
-| `POST /api/sessions/{provider}/{id}/git/commit` | `{ message, staged_only? }` | Defaults to committing all changes under the session folder, running repository hooks; staged-only commits the existing index and refuses staged paths outside the session folder. Returns `{ commit }`. |
+| `POST /api/sessions/{provider}/{id}/git/commit` | `{ message, staged_only? }` | Defaults to committing all changes under the session folder, running repository hooks; staged-only commits the existing index and refuses staged paths outside the session folder. Returns `{ commit }`. A commit of all changes that fails puts the staged files back; `still_staged` means that it could not. |
 | `POST /api/sessions/{provider}/{id}/git/files` | `{ action, paths }` | Stages, unstages or discards unstaged changes in the named current changed paths. Action: `stage\|unstage\|discard`. Returns `{ backups }` (Recovery paths for discarded content (OS Trash where available)). |
 | `POST /api/sessions/{provider}/{id}/git/hunk` | `{ action, path, hunk }` | As above, for an exact current hunk from the staged (unstage) or unstaged (stage/discard) diff. Untracked files use whole-file operations. |
 | `GET /api/sessions/{provider}/{id}/git/pr-comments` | — | PR review summaries, conversation comments, and inline comments from `gh`, with author, body, path/line where applicable, URL, timestamp and review state. |
@@ -496,10 +497,10 @@ the shell, or shutting down the server ends it. Terminal routes are desktop/loca
 | `GET /api/dashboard?lang=` | | `DashboardResponse` |
 | `GET /api/cook?task=&full=1&lang=&json=1` | `task` filters the cook order. `full=1` selects full status for all accounts. JSON mode returns the dashboard (full), or the summary, up to 3 recommendations and matching public accounts (cook). | plain text or JSON |
 | `POST /api/refresh?lang=` | | syncs enabled accounts of enabled providers and refreshes news → `DashboardResponse` |
-| `POST /api/discover?lang=` | `{ include_keychain?: bool, lang? }`. No body allows vault access. In a JSON body, the flag defaults to false. Both honor `credentialVault`. | `{ added, updated, dashboard }` |
+| `POST /api/discover?lang=` | `{ include_keychain?: bool, lang? }`. No body allows vault access. In a JSON body, the flag defaults to false. Both honor `credentialVault`. | `{ added, updated, unsaved, dashboard }`; `unsaved` counts logins that were found but could not be saved |
 | `POST /api/accounts` | `{ provider, label, email?, plan?, native_app_note?, task_tags?, billing?, session_remaining?, session_resets_at?, weekly_remaining?, weekly_resets_at?, manual_banked_resets? }` | `201 { id }` |
 | `PATCH /api/accounts/{id}` | optional `label, plan, native_app_note, task_tags, enabled, billing, manual_banked_resets` and manual quota windows (below) | `200` empty body, `404` |
-| `DELETE /api/accounts/{id}` | | `200`, `404` |
+| `DELETE /api/accounts/{id}` | | `200` empty body, `404`. Also removes the same login found on this computer and the copies made for sessions. If sessions run on this account, they go back to the CLI’s own login first. `409 { error: "gpt_account", message }` leaves it in place: `quota_account_busy` or a sentence while its provider works, `quota_account_native_open` while a Codex terminal is open, `quota_account_unreadable` when it is not known which account sessions run on. |
 | `POST /api/accounts/{id}/refresh?lang=` | | refresh by ID also syncs a disabled account → `DashboardResponse`; `404` for an unknown ID, `409 provider_disabled` when its provider is off |
 | `POST /api/news/refresh` | | `NewsSnapshot` |
 | `POST /api/promos` | `{ provider?, title, description, event_type, expires_at?, url? }` | `201 PromoEvent` |

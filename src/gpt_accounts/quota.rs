@@ -89,6 +89,18 @@ pub async fn choose(account: &AccountRecord) -> Result<(), String> {
         .await
 }
 
+/// Remove the copy of a deleted account's login.
+pub fn forget(id: &str) {
+    if let Ok(root) = super::root() {
+        crate::store::remove_login_copy(&account_dir(root, id).join("auth.json"));
+    }
+}
+
+fn account_dir(root: &std::path::Path, id: &str) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    root.join(format!("quota-{:x}", Sha256::digest(id.as_bytes())))
+}
+
 pub(crate) struct ExecutionLogin {
     pub(crate) params: Value,
     pub(crate) email: Option<String>,
@@ -104,11 +116,7 @@ fn claim_email(claims: &Value) -> Option<&str> {
 
 impl Target {
     pub(super) fn profile_dir(&self, root: &std::path::Path) -> std::path::PathBuf {
-        use sha2::{Digest, Sha256};
-        root.join(format!(
-            "quota-{:x}",
-            Sha256::digest(self.account_id.as_bytes())
-        ))
+        account_dir(root, &self.account_id)
     }
 
     pub(super) fn matches(&self, account: &AccountRecord) -> bool {

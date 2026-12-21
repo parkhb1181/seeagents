@@ -54,8 +54,9 @@ function useCatalog(enabled = true) {
 export function useDraftPermissions(provider: BoardProvider, enabled = true, initial?: DraftPicks) {
   const { catalog, failed, retry } = useCatalog(enabled);
   // What this draft picked itself, over what earlier sessions leave.
-  const [{ remembered, picked }, setPicked] = useState(() => initial
-    ? { remembered: initial.inherited ?? {}, picked: initial.picked ?? {} } : { remembered: readPermissionPreference(provider), picked: {} as PermPicks });
+  const start = (p: BoardProvider, from?: DraftPicks) => from
+    ? { remembered: from.inherited ?? {}, picked: from.picked ?? {} } : { remembered: readPermissionPreference(p), picked: {} as PermPicks };
+  const [{ remembered, picked }, setPicked] = useState(() => start(provider, initial));
   const axes = catalog?.[provider];
   const picks = useMemo(() => axes ? { ...rememberedPicks(axes, remembered), ...newSessionPicks(axes, picked) } : {},
     [axes, remembered, picked]);
@@ -64,7 +65,7 @@ export function useDraftPermissions(provider: BoardProvider, enabled = true, ini
     /** What a reopened draft starts with; nothing before the choices are known. */
     draft: axes ? picks : initial?.picked,
     inherited: axes ? undefined : initial?.inherited,
-    reset: (nextProvider: BoardProvider) => setPicked({ remembered: readPermissionPreference(nextProvider), picked: {} }),
+    reset: (nextProvider: BoardProvider, from?: DraftPicks) => setPicked(start(nextProvider, from)),
     pick: (axis: string, option: string) => {
       if (!axes?.some(a => a.id === axis && a.options.some(o => o.id === option))) return;
       setPicked(p => ({ ...p, picked: withPick(p.picked, axis, option) }));

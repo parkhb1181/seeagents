@@ -29,6 +29,7 @@
     "active": "使用中",
     "switching": "切换中…",
     "reconnect": "登录已过期，请重新连接账户。",
+    "unreadable": "无法读取会话使用的账号。请重试，或重新选择运行账号后再删除。",
     "unavailable": "没有可用的登录信息，请检查账户连接。",
     "restore": "使用 {provider} 默认登录",
     "scope": "应用于此计算机上 SeeAgents 对同一提供商的后续请求。",
@@ -532,6 +533,7 @@
     "enabledHelp": "关闭后不参与推荐顺序",
     "remove": "删除",
     "removeConfirm": "删除此账号？",
+    "removeSelected": "会话正在使用此账号运行。删除后，后续会话将使用 CLI 已登录的账号。要删除吗？",
     "removeYes": "删除"
   },
   "onboard": {
@@ -1056,6 +1058,7 @@
     "pushCommit": "提交",
     "pushTo": "推送到",
     "pushChanged": "确认期间分支、提交或远程仓库发生了变化，因此没有推送。请检查后重新推送。",
+    "stillStaged": "提交失败，且未能恢复暂存状态。所有更改可能都已暂存，请检查 Git 状态。",
     "noPushTarget": "无法确定此分支要推送到哪个远程分支。请先在 Git 中设置。",
     "confirmPr": "推送分支 {branch} 并创建 PR“{title}”？",
     "comments": "将 PR 评论填入输入框",
@@ -1363,7 +1366,7 @@
     "continue": "使用其他账号继续",
     "noReady": "需要另一个仍有可用额度的推荐账号。请在账号与额度页面打开 Claude 账号详情，检查 CLI 配置的登录状态。",
     "auto": "自动使用其他账号继续",
-    "autoDesc": "受管理的 Claude 会话达到额度上限时，使用下一个已准备好的 Claude 账号开启新会话，并附上隐去敏感信息的对话摘要。",
+    "autoDesc": "受管理的 Claude 会话达到额度上限时，使用下一个已准备好的 Claude 账号开启新会话，并附上隐去敏感信息的对话摘要。如果已在账户额度中手动选择运行账户，则不会切换。",
     "state": {
       "none": "未设置",
       "needs_login": "需要登录",

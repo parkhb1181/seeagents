@@ -333,6 +333,26 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// Delete the copy of a login made for sessions; none is fine.
+pub(crate) fn remove_login_copy(path: &Path) {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!(kind = ?e.kind(), "the login copy of a deleted account is still there");
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_login_copy_is_removed_once() {
+    let file = std::env::temp_dir().join(format!("seeagents-copy-{}", uuid::Uuid::new_v4()));
+    std::fs::write(&file, "x").unwrap();
+    remove_login_copy(&file);
+    remove_login_copy(&file);
+    assert!(!file.exists());
+}
+
 /// `create_dir_all`, then owner-only (0700) on Unix. A failure to restrict is an error.
 pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
@@ -556,11 +576,12 @@ impl Store {
     }
 
     /// `in_use`: accounts new sessions run on. One of those only goes when it is `id` itself.
-    pub async fn delete_account(&self, id: &str, in_use: &[String]) -> Result<bool, String> {
+    /// Returns every account that went, none when there is no `id`.
+    pub async fn delete_account(&self, id: &str, in_use: &[String]) -> Result<Vec<String>, String> {
         let guard = self.data.clone().write_owned().await;
         let mut staged = guard.clone();
-        let removed = staged.accounts.iter().any(|a| a.id == id);
-        if removed {
+        let mut removed = Vec::new();
+        if staged.accounts.iter().any(|a| a.id == id) {
             use crate::models::{RemovedLogin, is_duplicate_login, same_login};
             let shown = guard.accounts.iter().find(|a| a.id == id);
             staged.accounts.retain(|a| a.id != id);
@@ -591,6 +612,7 @@ impl Store {
                 staged.removed_logins.retain(|r| *r != login);
                 staged.removed_logins.push(login);
                 staged.account_profiles.remove(&gone.id);
+                removed.push(gone.id.clone());
             }
             self.commit(guard, staged).await?;
         }
@@ -904,7 +926,13 @@ mod tests {
         for in_use in [vec![], vec!["a".to_owned()]] {
             let by_hand = add("by-hand", "manual", None);
             store.upsert_account(by_hand).await.unwrap();
-            assert!(store.delete_account("by-hand", &in_use).await.unwrap());
+            assert!(
+                !store
+                    .delete_account("by-hand", &in_use)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
             let left = store.snapshot().await.accounts;
             let ids: Vec<_> = left.iter().map(|a| a.id.as_str()).collect();
             assert_eq!(ids, ["a", "b"]);
@@ -936,7 +964,13 @@ mod tests {
                 .map(String::as_str),
             Some("test-profile")
         );
-        assert!(reopened.delete_account("test-profile", &[]).await.unwrap());
+        assert!(
+            !reopened
+                .delete_account("test-profile", &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
         // A search on its own must not bring the login back; connecting it again does.
         let found = |email: &str| {
             serde_json::from_value::<AccountRecord>(json!({
@@ -1035,11 +1069,19 @@ mod tests {
         // Sessions run on the one found here: it stays, and shows again.
         store.upsert_account(manual).await.unwrap();
         let in_use = ["c".to_owned()];
-        assert!(store.delete_account("by-hand", &in_use).await.unwrap());
+        assert!(
+            !store
+                .delete_account("by-hand", &in_use)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let left = store.snapshot().await.accounts;
         assert!(left.iter().any(|a| a.id == "c") && left.iter().all(|a| a.id != "by-hand"));
         store.upsert_account(by_hand).await.unwrap();
-        assert!(store.delete_account("by-hand", &[]).await.unwrap());
+        let mut gone = store.delete_account("by-hand", &[]).await.unwrap();
+        gone.sort();
+        assert_eq!(gone, ["by-hand", "c"]);
         let left = store.snapshot().await.accounts;
         assert!(left.iter().all(|a| a.id != "c" && a.id != "by-hand"));
         assert!(left.iter().any(|a| a.id == "claude-local-1"));
@@ -1078,7 +1120,7 @@ mod tests {
         ] });
         std::fs::write(dir.join("store.json"), store.to_string()).unwrap();
         let store = Store::load_from(&dir);
-        assert!(store.delete_account(agy, &[]).await.unwrap());
+        assert!(!store.delete_account(agy, &[]).await.unwrap().is_empty());
         let left = store.snapshot().await.accounts;
         assert_eq!(
             left.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),

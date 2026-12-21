@@ -203,6 +203,9 @@ type Provider = QueuedMessage['payload']['provider'];
 interface Confirmed { to: Provider; ids: string[] }
 const confirmed = new Map<string, Confirmed>();
 
+/** Still to go along with a handoff: not sent, and not being sent. */
+export const toCarry = (entry: QueueEntry) => entry.phase === 'waiting' || Boolean(entry.unasked);
+
 /** What waits in the queue now: what the question before a handoff names. */
 export const waitingIds = (key: string) => queueEntries(key).filter(entry => entry.phase === 'waiting').map(entry => entry.id);
 
@@ -230,7 +233,7 @@ export function confirmedQueued(key: string, to: Provider): ReadonlySet<string> 
  */
 export async function moveQueued(from: string, to: string, change: (work: QueuedWork, id: string) => QueuedWork) {
   if (demo.has(from) && !demo.has(to)) demo.set(to, new Map());
-  const movable = (entry: QueueEntry) => (entry.phase === 'waiting' || Boolean(entry.unasked)) && !active.has(entry.id);
+  const movable = (entry: QueueEntry) => toCarry(entry) && !active.has(entry.id);
   let moved = 0;
   for (const entry of queueEntries(from)) {
     if (!movable(entry)) continue;

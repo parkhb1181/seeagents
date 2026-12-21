@@ -40,6 +40,10 @@ pub enum Claim {
 
 type Result<T> = std::result::Result<T, String>;
 
+/// Why a receipt is refused that came with something else before. One noted while the key
+/// could not be read looks the same later: whether it ran is not known either.
+pub const OTHER_REQUEST: &str = "message id already used for another request";
+
 /// The `session` of a start that has no session yet.
 pub const NEW_SESSION: &str = "new";
 
@@ -238,7 +242,7 @@ impl Journal {
             )
             .map_err(failure)?;
         if saved != fingerprint {
-            return Err("message id already used for another request".into());
+            return Err(OTHER_REQUEST.into());
         }
         match (code, result) {
             (Some(code), Some(result)) => Ok(Claim::Previous(code, self.open(&result)?)),
@@ -387,6 +391,7 @@ impl ReplyCheckpoints {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn a_start_is_not_repeated_while_the_key_cannot_be_read() {
@@ -402,9 +407,15 @@ mod tests {
             keyless.claim_start(next, &request),
             Ok(Claim::New)
         ));
+        let done = json!({ "session_id": "s" });
+        keyless.finish(next, NEW_SESSION, 200, &done).unwrap();
+        // The key is back after a restart: known, but not what became of it.
+        let Err(error) = journal.claim_start(next, &request) else {
+            panic!("not started a second time");
+        };
+        assert_eq!(error, OTHER_REQUEST);
         std::fs::remove_dir_all(dir).unwrap();
     }
-    use serde_json::json;
     #[test]
     fn a_new_session_is_started_once_for_one_receipt() {
         let dir = std::env::temp_dir().join(format!("seeagents-start-{}", uuid::Uuid::new_v4()));

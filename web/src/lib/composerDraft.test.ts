@@ -62,6 +62,13 @@ it('never makes a draft part of a shell command', async () => {
   expect(readDraft('codex:shell')?.text).toBe('!ls');
 });
 
+it('never makes a message copied back into the box part of a shell command', async () => {
+  const { joinMoved } = await import('./composerDraft');
+  expect(joinMoved('!pwd', 'git status').startsWith('!')).toBe(false);
+  expect(joinMoved('', '!ls')).toBe('!ls');
+  expect(joinMoved('note', 'git status')).toBe('note\n\ngit status');
+});
+
 describe('two windows', () => {
   afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
 
@@ -109,6 +116,45 @@ describe('two windows', () => {
     expect(two.moveDraft('claude:a', 'codex:b')).toBe(true);
     expect(two.readDraft('codex:b')?.text).toBe('half written');
     expect(two.readDraft('claude:a')).toBeUndefined();
+  });
+
+  it('brings every draft to the other window when two came before it looked', async () => {
+    const { one, two, tell } = await windows();
+    const [here, there] = [vi.fn(), vi.fn()];
+    one.watchDraft('codex:c', here);
+    two.watchDraft('codex:c', there);
+    one.saveDraft('claude:a', 'first', []);
+    one.saveDraft('codex:b', 'second', []);
+    one.moveDraft('claude:a', 'codex:c');
+    one.moveDraft('codex:b', 'codex:c');
+    tell('codex:c'); tell('codex:c');
+    expect(there.mock.calls.map(([d]) => d.text)).toEqual(['first', 'second']);
+    expect(here.mock.calls.map(([d]) => d.text)).toEqual(['first', 'second']);
+  });
+
+  it('still reaches the other window when this one saved the draft again before it looked', async () => {
+    const { one, two, tell } = await windows();
+    const there = vi.fn();
+    two.watchDraft('codex:b', there);
+    // As an open composer does: its own image objects, and then more text.
+    const stop = one.watchDraft('codex:b', ({ text, images }) => {
+      const own = images.map(image => ({ ...image, id: 9 }));
+      one.saveDraft('codex:b', text, own);
+      one.saveDraft('codex:b', text + '!', own);
+    });
+    one.saveDraft('claude:a', 'look', [{ id: 1, path: '/a.png', preview: 'data:a' }]);
+    one.moveDraft('claude:a', 'codex:b');
+    tell('codex:b'); tell('codex:b');
+    expect(there).toHaveBeenCalledOnce();
+    expect(there.mock.calls[0][0]).toMatchObject({ text: 'look', images: [{ path: '/a.png' }] });
+    stop();
+    // Not for good: the same text from the same session may come again.
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+    try { one.saveDraft('codex:b', 'edited', []); } finally { vi.restoreAllMocks(); }
+    one.saveDraft('claude:a', 'look', [{ id: 1, path: '/a.png', preview: '' }]);
+    one.moveDraft('claude:a', 'codex:b');
+    expect(two.readDraft('codex:b')?.text).toContain('edited');
+    expect(two.readDraft('codex:b')?.text).toContain('look');
   });
 
   it('puts it behind what an open composer holds, here and in the other window', async () => {

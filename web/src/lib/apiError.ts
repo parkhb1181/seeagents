@@ -21,6 +21,13 @@ const KNOWN: Record<string, TKey> = {
   start_pending: 'library.err.startPending',
   push_changed: 'git.pushChanged',
   no_push_target: 'git.noPushTarget',
+  still_staged: 'git.stillStaged',
+  quota_account_busy: 'gpt.busy',
+  'Wait for active Codex work to finish before changing the GPT account.': 'gpt.busy',
+  quota_account_native_open: 'gpt.nativeOpen',
+  quota_account_reconnect: 'gpt.reconnect',
+  quota_account_unavailable: 'gpt.unavailable',
+  quota_account_unreadable: 'gpt.unreadable',
 };
 
 /**

@@ -1428,6 +1428,9 @@ async fn save_settings(state: Arc<AppState>, body: Bytes) -> axum::response::Res
             );
         }
     };
+    // Two changes take effect in the order they were saved in.
+    static APPLYING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _applying = APPLYING.lock().await;
     let remote = Arc::clone(&state.remote);
     match state
         .store
@@ -2210,24 +2213,79 @@ async fn patch_account(
 async fn delete_account(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
-    // Sessions started from here run on these.
-    let in_use: Vec<String> = [ProviderKind::Claude, ProviderKind::Antigravity]
-        .into_iter()
-        .filter_map(|p| crate::provider_login::selection(p).ok().flatten())
-        .chain(crate::gpt_accounts::selected_account())
-        .collect();
-    match state.store.delete_account(&id, &in_use).await {
-        Ok(true) => {
+) -> axum::response::Response {
+    // On its own: a client that goes away must not leave it half done.
+    match tokio::spawn(remove_account(state, id)).await {
+        Ok(answer) => answer,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// The account of `p` that sessions started from here run on, `None` for the CLI's own login.
+fn runs_on(p: ProviderKind) -> std::result::Result<Option<String>, String> {
+    match p {
+        ProviderKind::Codex => crate::gpt_accounts::selected_account(),
+        _ => crate::provider_login::selection(p),
+    }
+}
+
+async fn remove_account(state: Arc<AppState>, id: String) -> axum::response::Response {
+    let accounts = state.store.snapshot().await.accounts;
+    let Some(account) = accounts.into_iter().find(|a| a.id == id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // Only a login of the same provider can go along, so only its selection matters.
+    let p = account.provider;
+    let in_use = match runs_on(p) {
+        Ok(selected) => selected,
+        // Sessions may run on this one, or on one that would go along with it.
+        Err(error) => {
+            tracing::warn!(%error, "could not read which account sessions run on");
+            return error_json(
+                StatusCode::CONFLICT,
+                "gpt_account",
+                "quota_account_unreadable",
+            );
+        }
+    };
+    let selected = in_use.as_ref() == Some(&id);
+    if selected {
+        // Without it no session of this provider could start: back to the CLI's own login.
+        let reset = match p {
+            ProviderKind::Codex => owned::codex::switch_account(None).await,
+            _ => crate::provider_login::choose(p, None).await,
+        };
+        if let Err(e) = reset {
+            return error_json(StatusCode::CONFLICT, "gpt_account", e);
+        }
+    }
+    match state.store.delete_account(&id, in_use.as_slice()).await {
+        Ok(removed) if removed.is_empty() => StatusCode::NOT_FOUND.into_response(),
+        Ok(removed) => {
+            for id in &removed {
+                crate::provider_login::forget(id);
+                crate::gpt_accounts::quota::forget(id);
+            }
             crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
             StatusCode::OK.into_response()
         }
-        Ok(false) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+        Err(e) => {
+            // It is still there: sessions go on running on it.
+            if selected {
+                let back = match p {
+                    ProviderKind::Codex => crate::gpt_accounts::quota::choose(&account).await,
+                    _ => crate::provider_login::choose(p, Some(&id)).await,
+                };
+                if let Err(error) = back {
+                    tracing::warn!(%error, "sessions run on the CLI's own login now");
+                }
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -2988,7 +3046,9 @@ async fn post_schedule_enabled(
 }
 
 async fn post_schedule_run(Path(id): Path<String>) -> axum::response::Response {
-    schedule_result(crate::schedules::run_now(&id).await)
+    // On its own: a client that goes away must not leave it marked as starting.
+    let run = tokio::spawn(async move { crate::schedules::run_now(&id).await });
+    schedule_result(run.await.unwrap_or_else(|e| Err(e.to_string())))
 }
 
 #[derive(Deserialize)]
@@ -3541,6 +3601,10 @@ async fn start_new_session(
             }
             // Nobody knows how it ended.
             Ok(Claim::Unconfirmed) => return start_unconfirmed(""),
+            // Changed since it was first asked for: that one may have started.
+            Err(error) if error == crate::chat_recovery::OTHER_REQUEST => {
+                return start_unconfirmed("");
+            }
             // Nothing started now; whether it did before is not known. Asking again finds out.
             Err(error) => {
                 tracing::error!(%error, "a session start could not be recorded");
@@ -4314,16 +4378,13 @@ async fn post_git_commit(
     Path((provider, id)): Path<(String, String)>,
     Json(req): Json<CommitReq>,
 ) -> axum::response::Response {
-    git_result(
-        crate::review::commit(
-            &provider.to_ascii_lowercase(),
-            &id,
-            &req.message,
-            req.staged_only,
-        )
-        .await
-        .map(|sha| serde_json::json!({ "commit": sha })),
-    )
+    // On its own: a client that goes away must not leave everything staged.
+    let commit = tokio::spawn(async move {
+        let provider = provider.to_ascii_lowercase();
+        crate::review::commit(&provider, &id, &req.message, req.staged_only).await
+    });
+    let made = commit.await.unwrap_or_else(|e| Err(e.to_string()));
+    git_result(made.map(|sha| serde_json::json!({ "commit": sha })))
 }
 
 async fn get_push_target(Path((provider, id)): Path<(String, String)>) -> axum::response::Response {
@@ -4887,6 +4948,14 @@ mod tests {
             .unwrap();
         drop(first);
         assert_eq!(ask(receipt).await, (200, done));
+        // Changed since: the first one may have started, so this one is not just refused.
+        let changed = client
+            .post(&url)
+            .header("X-SeeAgents", "1")
+            .json(&json!({ "provider": "claude", "prompt": "changed", "receipt": receipt }));
+        let changed = changed.send().await.unwrap();
+        assert_eq!(changed.status().as_u16(), 409);
+        assert_eq!(json_of(changed).await["error"], "start_unconfirmed");
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }

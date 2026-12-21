@@ -29,6 +29,7 @@
     "active": "In use",
     "switching": "Switching…",
     "reconnect": "This login has expired. Reconnect the account.",
+    "unreadable": "Could not read which account sessions run on. Try again, or choose the account to run on again and then remove this one.",
     "unavailable": "No usable login is available. Check the account connection.",
     "restore": "Use default {provider} login",
     "scope": "Applies to subsequent requests for this provider in SeeAgents on this computer.",
@@ -532,6 +533,7 @@
     "enabledHelp": "Off: left out of the suggested order",
     "remove": "Remove",
     "removeConfirm": "Remove this account?",
+    "removeSelected": "Sessions run on this account. Without it, later sessions use the account the CLI is signed in to. Remove it?",
     "removeYes": "Remove"
   },
   "onboard": {
@@ -1056,6 +1058,7 @@
     "pushCommit": "Commit",
     "pushTo": "To",
     "pushChanged": "The branch, its commits or the remote changed after you were asked. Nothing was pushed; check and push again.",
+    "stillStaged": "The commit failed and the staged files could not be put back. Everything may be staged now; check the Git status.",
     "noPushTarget": "There is no single remote branch to push this branch to. Set one with Git first.",
     "confirmPr": "Push branch {branch} and create the PR “{title}”?",
     "comments": "Insert PR comments",
@@ -1363,7 +1366,7 @@
     "continue": "Continue on another account",
     "noReady": "You need another recommended account with quota. Open a Claude account’s details in Accounts · limits and check its CLI profile login.",
     "auto": "Automatically continue on another account",
-    "autoDesc": "When a managed Claude session hits a usage limit, start a new session on the next ready Claude account with a redacted conversation summary.",
+    "autoDesc": "When a managed Claude session hits a usage limit, start a new session on the next ready Claude account with a redacted conversation summary. Not while you have chosen another account to run on in Account limits.",
     "state": {
       "none": "Not set up",
       "needs_login": "Sign-in needed",

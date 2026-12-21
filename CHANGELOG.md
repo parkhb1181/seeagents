@@ -41,6 +41,10 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Opening the phone page no longer turns phone access back on by itself; it asks first.
 - Due schedules that cannot start because they cannot be saved are reported; one of an agent turned off in Settings no longer runs.
 - A schedule that continues a session stays in that session's folder.
+- Deleting the account sessions run on says so, goes back to the CLI's own login and removes the copies of its login; when it
+  cannot be deleted yet, the reason is shown.
+- A commit whose hook takes too long no longer leaves Git's lock files or everything staged.
+- A commit or scheduled run goes on when the window that started it is closed.
 - Deleting an account typed in by hand keeps the workspaces found under the same address.
 - Handoff and Trash questions say everything that is passed on or deleted.
 - After a permission change that failed or was made on another device, the session shows what really holds.

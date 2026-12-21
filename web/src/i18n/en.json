@@ -502,6 +502,7 @@
     "discoverBody": "Claude Code · Codex · Antigravity on this computer",
     "discoverNone": "No local logins",
     "discoverResult": "{added} added · {updated} updated",
+    "discoverUnsaved": "Found {n} logins but could not save them. Check the free disk space and the app data folder, then try again.",
     "oauthTitle": "Browser sign-in",
     "oauthBody": "No password stored",
     "agyHint": "Antigravity: sign in with the official agy CLI (run agy in a terminal and follow its login), then press “{detect}”.",
@@ -568,6 +569,7 @@
     "search": "Search settings",
     "noMatch": "No settings for “{q}”",
     "saveError": "Save failed: {msg}",
+    "notApplied": "The settings are saved, but one of them could not take effect. Turn it off and on again; if that does not help, check the log.",
     "general": "General",
     "generalDesc": "Language · theme · startup",
     "language": "Language",
@@ -922,6 +924,7 @@
       "interval": "Hours must be between 1 and 168.",
       "tooMany": "You can keep up to 50 schedules.",
       "startUnconfirmed": "An earlier request may already have started this session. Check the session list first; if it is not there, start again.",
+      "startPending": "The session is still starting. Try again in a moment; it will not start twice.",
       "worktreeName": "Use letters, digits and . _ / - for the branch name.",
       "worktreeExists": "That worktree already exists.",
       "notRepo": "This folder is not in a git repository."
@@ -1066,6 +1069,8 @@
     "pushed": "Pushed.",
     "openPr": "Push and open a PR",
     "prOpened": "Opened {url}",
+    "prFailed": "The branch was pushed, but the PR was not created: {msg}",
+    "prChanged": "the branch or its commits changed meanwhile. Check them and open the PR again.",
     "prState": {
       "open": "open",
       "merged": "merged",

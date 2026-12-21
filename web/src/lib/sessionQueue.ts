@@ -164,12 +164,13 @@ export function sendQueuedNow(key: string, id: string, ready: () => boolean, run
  * A queued item rewritten for the session a conversation was handed to: messages go
  * to the new session in the same folder, without the old agent's model, effort, speed
  * or route (they meant nothing to the new agent). A command only the old agent has is
- * marked: it is shown, not run.
+ * marked: it is shown, not run. So is another `/handoff`: it was agreed to for the session
+ * it was typed in.
  */
 export function handedOff(work: QueuedWork, to: { provider: QueuedMessage['payload']['provider']; id: string }, cwd?: string | null): QueuedWork {
   if (work.kind === 'command') {
     const { kind, name } = work.command;
-    const foreign = kind === 'native' || (name === 'goal' && to.provider !== 'codex')
+    const foreign = kind === 'native' || name === 'handoff' || (name === 'goal' && to.provider !== 'codex')
       || (['compact', 'fork'].includes(name) && to.provider === 'antigravity');
     if (foreign) return { ...work, foreign: true };
     // Handed on again, to an agent that has it.

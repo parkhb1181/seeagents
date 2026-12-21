@@ -35,7 +35,7 @@ export function useDiscover() {
       .then(
         (r) => {
           dashboard.set(r.dashboard);
-          setResult({
+          setResult(r.unsaved ? { tone: 'error', text: t('add.discoverUnsaved', { n: r.unsaved }) } : {
             tone: 'ok',
             text: r.added + r.updated === 0 ? t('add.discoverNone') : t('add.discoverResult', { added: r.added, updated: r.updated }),
           });

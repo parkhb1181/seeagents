@@ -34,6 +34,7 @@ import { parseHash, parseOpenKey, soloHash } from '../lib/route';
 import { api, ApiError } from '../api';
 import { allSessions, byUrgency, folderOf, projectKey, isUnseen, nextNeeds, sessionKey } from '../lib/status';
 import { useData, useSessionMeta, useSettings } from '../state/app';
+import { NOT_APPLIED } from '../state/settings';
 import type { AgentStatus, Approval, BoardProvider, BoardSession, LayoutPane, NoticesPage, PaneRef } from '../types';
 
 const Accounts = lazy(() => import('./Accounts').then(m => ({ default: m.Accounts })));
@@ -972,7 +973,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       {/* On a phone the session list covers the main pane: answers go above everything. */}
       {phone && <ApprovalsBar initial={initialApprovals ?? undefined} />}
       {phone && <NoticesBar onOpen={open} initial={initialNotices ?? undefined} />}
-      {saveError && <p className="banner inline-error" role="alert">{t('common.failed', { msg: saveError })}</p>}
+      {saveError && <p className="banner inline-error" role="alert">{saveError === NOT_APPLIED ? t('set.notApplied') : t('common.failed', { msg: saveError })}</p>}
       <div className="workspace">
         {!solo && (
         <Sidebar

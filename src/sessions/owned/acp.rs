@@ -1303,6 +1303,8 @@ struct Queued {
     at: i64,
     choice: Choice,
     epoch: u64,
+    /// Hears whether the message went out.
+    told: super::codex::Told,
 }
 
 pub(super) struct Session {
@@ -1973,8 +1975,9 @@ async fn drive(
         }
     }
     let _driven = Driven(peer.clone());
-    while let Some(q) = prompts.recv().await {
+    while let Some(mut q) = prompts.recv().await {
         if q.epoch < epoch.load(Ordering::SeqCst) {
+            super::codex::report(q.told, Err(super::codex::stopped_unsent()));
             finish_turn(&peer, &id, &turns, None);
             continue;
         }
@@ -1984,15 +1987,9 @@ async fn drive(
         let mut choice = q.choice;
         if let Some((mode, skip)) = &applied.permission {
             if choice.skip_permissions != *skip {
-                finish_turn(
-                    &peer,
-                    &id,
-                    &turns,
-                    Some(
-                        "Message was not sent. Changing skip-permissions requires a new process."
-                            .into(),
-                    ),
-                );
+                let why = "Message was not sent. Changing skip-permissions requires a new process.";
+                super::codex::report(q.told, Err(why.into()));
+                finish_turn(&peer, &id, &turns, Some(why.into()));
                 continue;
             }
             choice.mode = Some(mode.clone());
@@ -2006,12 +2003,14 @@ async fn drive(
                 }
                 Err(reason) => {
                     applied.choice = Choice::default();
-                    finish_turn(
-                        &peer,
-                        &id,
-                        &turns,
-                        (q.epoch == epoch.load(Ordering::SeqCst)).then_some(reason),
-                    );
+                    let current = q.epoch == epoch.load(Ordering::SeqCst);
+                    let outcome = if current {
+                        reason.clone().into()
+                    } else {
+                        super::codex::stopped_unsent()
+                    };
+                    super::codex::report(q.told, Err(outcome));
+                    finish_turn(&peer, &id, &turns, current.then_some(reason));
                     continue;
                 }
             }
@@ -2039,11 +2038,16 @@ async fn drive(
         drop(applied);
         let Some(sent) = sent else {
             // Stopped before it began.
+            super::codex::report(q.told, Err(super::codex::stopped_unsent()));
             finish_turn(&peer, &id, &turns, None);
             continue;
         };
         set_busy(AGY, &id, true);
         registry::touch(&key(AGY, &id));
+        // Handed over: what comes of the turn shows in the session.
+        if sent.is_ok() {
+            super::codex::report(q.told.take(), Ok(()));
+        }
         let result = match sent {
             Ok((rpc, wrx)) => peer.reply("session/prompt", rpc, wrx, None).await,
             Err(e) => Err(e),
@@ -2071,10 +2075,12 @@ async fn drive(
             while let Ok(q) = prompts.try_recv() {
                 // Dropped by a Stop already: not a message left unsent.
                 if q.epoch < epoch.load(Ordering::SeqCst) {
+                    super::codex::report(q.told, Err(super::codex::stopped_unsent()));
                     finish_turn(&peer, &id, &turns, None);
                     continue;
                 }
                 dropped = true;
+                super::codex::report(q.told, Err(unsent.clone().into()));
                 finish_turn(&peer, &id, &turns, Some(unsent.clone()));
             }
             *lock(&peer.fatal) = if dropped { Some(unsent) } else { ended };
@@ -2182,6 +2188,7 @@ fn queue(
         at,
         epoch,
         choice: choice.clone(),
+        told: super::codex::told(),
     });
     Ok(())
 }

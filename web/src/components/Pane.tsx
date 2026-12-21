@@ -4,7 +4,6 @@ import { RewindDialog, useUndoAvailable } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
 import { useReviewNotes } from '../lib/reviewNotes';
 import { carryOver } from '../lib/handoffCarry';
-import { moveDraft } from '../lib/composerDraft';
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
 import { ConversationHistory } from './ConversationHistory';
 import { isSeedMessage, type Conversation, type ConversationLink } from '../lib/conversations';
@@ -332,13 +331,11 @@ function PaneView({
   const handoff = !phone && session && onHandoff ? async (target: BoardProvider) => {
     const link = await api.switchConversation(paneRef, target);
     if (link.pending) throw new Error(t('handover.pending'));
-    // What was queued or noted here goes on in the new session (the source is hidden),
+    // What was queued, noted or being written here goes on in the new session (the source is hidden),
     // whichever way the handoff was started (composer, its queue, or the pane menu). What
     // cannot move yet follows from the new session's pane.
     await carryOver(paneRef, link.to, session.cwd);
     onHandoff(link);
-    // The pane shows the new session at once, so its composer must find the draft now.
-    moveDraft(sessionKey(paneRef), sessionKey(link.to));
     onSwitch(link.to);
     refreshBoard();
     return link.to;

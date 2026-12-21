@@ -75,6 +75,11 @@ jobs:
         run: npm run build
       - name: Unit tests
         run: npx vitest run
+      - name: Third-party notices are up to date
+        working-directory: .
+        run: |
+          node scripts/third-party-notices.mjs
+          git diff --exit-code --stat THIRD-PARTY-NOTICES.txt
 
   desktop:
     name: Desktop shell (${{ matrix.os }})

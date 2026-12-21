@@ -502,6 +502,7 @@
     "discoverBody": "このコンピューターの Claude Code・Codex・Antigravity",
     "discoverNone": "ローカルログインなし",
     "discoverResult": "追加 {added} · 更新 {updated}",
+    "discoverUnsaved": "ログインを {n} 件見つけましたが、保存できませんでした。ディスクの空き容量とアプリのデータフォルダーを確認して、もう一度お試しください。",
     "oauthTitle": "ブラウザーでログイン",
     "oauthBody": "パスワードは保存しません",
     "agyHint": "Antigravity: 公式の agy CLI でログインしてから（ターミナルで agy を実行し、表示に従ってログイン）「{detect}」を押してください。",
@@ -568,6 +569,7 @@
     "search": "設定を検索",
     "noMatch": "「{q}」の設定なし",
     "saveError": "保存失敗: {msg}",
+    "notApplied": "設定は保存しましたが、一部を適用できませんでした。オフにしてからもう一度オンにし、それでも直らなければログを確認してください。",
     "general": "一般",
     "generalDesc": "言語 · テーマ · 起動",
     "language": "言語",
@@ -922,6 +924,7 @@
       "interval": "1〜168時間の間で指定してください。",
       "tooMany": "予約は50件まで置けます。",
       "startUnconfirmed": "前のリクエストでセッションがすでに始まっている可能性があります。先にセッション一覧を確認し、なければもう一度開始してください。",
+      "startPending": "セッションはまだ開始中です。少し待ってからもう一度お試しください。二重には開始されません。",
       "worktreeName": "ブランチ名には英数字と . _ / - だけ使えます。",
       "worktreeExists": "同じ名前のワークツリーがすでにあります。",
       "notRepo": "このフォルダーは git リポジトリではありません。"
@@ -1066,6 +1069,8 @@
     "pushed": "プッシュしました。",
     "openPr": "プッシュして PR を開く",
     "prOpened": "PR を開きました：{url}",
+    "prFailed": "ブランチはプッシュしましたが、PR を作成できませんでした：{msg}",
+    "prChanged": "その間にブランチまたはコミットが変わりました。確認してからもう一度 PR を作成してください。",
     "prState": {
       "open": "オープン",
       "merged": "マージ済み",

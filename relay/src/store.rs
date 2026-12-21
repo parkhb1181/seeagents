@@ -114,11 +114,12 @@ pub enum PushSaved {
 impl Store {
     /// Opens the store in `dir` (created if missing), or keeps everything in memory when `None`.
     pub fn open(dir: Option<PathBuf>) -> std::io::Result<Self> {
+        let mut unwritten = HashSet::new();
         let (desktops, push) = match &dir {
             Some(d) => {
                 std::fs::create_dir_all(d)?;
                 let raw: HashMap<String, StoredDesktop> = load(&d.join(DESKTOPS_FILE))?;
-                let desktops = raw
+                let desktops: HashMap<String, DesktopEntry> = raw
                     .into_iter()
                     .map(|(id, v)| {
                         let entry = match v {
@@ -133,8 +134,19 @@ impl Store {
                     })
                     .collect();
                 let mut push: HashMap<String, Value> = load(&d.join(PUSH_FILE))?;
-                // Entries keyed by a bare device id (first version) are not bound to a desktop.
-                push.retain(|k, _| k.contains('/'));
+                // Only those of paired devices: a stop between the two files leaves one behind,
+                // and the first version kept some bound to no desktop.
+                let before = push.len();
+                push.retain(|k, _| {
+                    k.split_once('/').is_some_and(|(desktop, device)| {
+                        desktops
+                            .get(desktop)
+                            .is_some_and(|e| e.devices.iter().any(|d| d.id == device))
+                    })
+                });
+                if push.len() != before {
+                    unwritten.insert(PUSH_FILE);
+                }
                 (desktops, push)
             }
             None => (HashMap::new(), HashMap::new()),
@@ -143,7 +155,7 @@ impl Store {
             dir,
             desktops: Mutex::new(desktops),
             push: Mutex::new(push),
-            unwritten: Mutex::default(),
+            unwritten: Mutex::new(unwritten),
         })
     }
 
@@ -419,6 +431,12 @@ mod tests {
         let reopened = Store::open(Some(dir.clone())).unwrap();
         assert_eq!(reopened.check("d", "hash"), Check::Match);
         assert!(!reopened.has_device("d", "p"));
+        // Stopped after the devices were written and before the subscriptions were.
+        std::fs::write(dir.join(PUSH_FILE), r#"{"d/p":{"endpoint":"x"}}"#).unwrap();
+        let reopened = Store::open(Some(dir.clone())).unwrap();
+        assert_eq!(reopened.push("d", "p"), None);
+        reopened.write_again();
+        assert_eq!(std::fs::read_to_string(dir.join(PUSH_FILE)).unwrap(), "{}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

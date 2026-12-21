@@ -130,9 +130,9 @@ fn not_sent(e: CallError) -> StartFailed {
 }
 
 /// What became of one message.
-type Outcome = Result<(), StartFailed>;
+pub(super) type Outcome = Result<(), StartFailed>;
 /// Who waits to hear what became of a queued message; dropped with it, it was not sent.
-type Told = Option<oneshot::Sender<Outcome>>;
+pub(super) type Told = Option<oneshot::Sender<Outcome>>;
 type Queued = (String, Choice, Told);
 type Later = oneshot::Receiver<Outcome>;
 
@@ -161,7 +161,7 @@ pub(crate) async fn outcome(later: Later) -> Outcome {
 }
 
 /// For the message being sent in this task, when somebody asked ([`tracked`]).
-fn told() -> Told {
+pub(super) fn told() -> Told {
     TRACKED
         .try_with(|slot| {
             let (tx, rx) = oneshot::channel();
@@ -174,13 +174,21 @@ fn told() -> Told {
 /// The user stopped the session: what waited in it is not sent, now or later.
 fn stopped(queued: VecDeque<Queued>) {
     for (_, _, told) in queued {
-        if let Some(told) = told {
-            let _ = told.send(Err(StartFailed {
-                message: "Stopped before the message was sent.".into(),
-                uncertain: false,
-                stopped: true,
-            }));
-        }
+        report(told, Err(stopped_unsent()));
+    }
+}
+
+pub(super) fn stopped_unsent() -> StartFailed {
+    StartFailed {
+        message: "Stopped before the message was sent.".into(),
+        uncertain: false,
+        stopped: true,
+    }
+}
+
+pub(super) fn report(told: Told, outcome: Outcome) {
+    if let Some(told) = told {
+        let _ = told.send(outcome);
     }
 }
 
@@ -1915,11 +1923,13 @@ pub(crate) fn unconfirmed(thread: &str) -> bool {
     state().threads.get(thread).is_some_and(|t| t.unsure)
 }
 
-/// Whether an unanswered `turn/start` is all that keeps the thread active.
-pub(crate) fn only_unconfirmed(thread: &str) -> bool {
-    state().threads.get(thread).is_some_and(|t| {
-        t.unsure && t.turn.is_none() && t.starting == 0 && !t.compacting && t.queued.is_empty()
-    })
+/// Whether an unanswered `turn/start` is all that keeps the thread active, and Codex did
+/// not say since that it works on it (`check_quiet_turn`).
+pub(crate) fn given_up(thread: &str) -> bool {
+    !live::provider_active(CODEX, thread)
+        && state().threads.get(thread).is_some_and(|t| {
+            t.unsure && t.turn.is_none() && t.starting == 0 && !t.compacting && t.queued.is_empty()
+        })
 }
 
 /// Whether something of ours runs in the thread, or may.

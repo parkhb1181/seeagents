@@ -27,6 +27,8 @@ pub struct Review {
     pub truncated: bool,
     /// Each changed path and where its change is (index / work tree), for staging.
     pub files: Vec<crate::git_ops::FileState>,
+    /// Changed paths left out of `files`: they look like a secret themselves.
+    pub hidden: usize,
 }
 
 /// Which changes a review shows.
@@ -247,6 +249,7 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
             diff: String::new(),
             truncated: false,
             files: Vec::new(),
+            hidden: 0,
         });
     }
     // An unborn branch has no HEAD: compare with the empty tree then.
@@ -343,6 +346,7 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
         diff.truncate(cut);
     }
     let mut files = crate::git_ops::file_states(dir).await?;
+    let changed = files.len();
     if crate::settings::current().privacy.redact_secrets {
         diff = crate::board::redact::redact(&diff);
         // The path is also an operation identifier; do not expose it when masked
@@ -354,6 +358,7 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
         repo: true,
         diff,
         truncated,
+        hidden: changed - files.len(),
         files,
     })
 }
@@ -730,8 +735,10 @@ async fn commit_dir(dir: &Path, msg: &str) -> Result<String, String> {
     let staged = SavedIndex::read(dir).await?;
     // All or nothing, whatever the user's configuration says.
     let add = ["-c", "add.ignoreErrors=false", "add", "-A", "--", "."];
+    // First on a copy: it tells what this adds to the index from anything another Git
+    // command stages from here on.
+    let everything = staged.after(dir, &add).await?;
     git_plain(dir, &add).await?;
-    let everything = SavedIndex::read(dir).await?;
     if let Err(e) = git_plain(dir, commit).await {
         if revision(dir, "HEAD").await == before {
             // A refused commit (a hook, say) must not leave everything staged.
@@ -771,6 +778,22 @@ impl SavedIndex {
             Err(e) => return Err(e.to_string()),
         };
         Ok(Self { path, bytes })
+    }
+
+    /// This index after a Git command; the one in use is not touched.
+    async fn after(&self, dir: &Path, args: &[&str]) -> Result<Self, String> {
+        let copy = std::env::temp_dir().join(format!("seeagents-index-{}", uuid::Uuid::new_v4()));
+        if let Some(bytes) = &self.bytes {
+            crate::store::write_private(&copy, bytes).map_err(|e| e.to_string())?;
+        }
+        let done = git_plain_index(dir, args, Some(&copy)).await;
+        let bytes = std::fs::read(&copy).ok();
+        let _ = std::fs::remove_file(copy);
+        done?;
+        Ok(Self {
+            path: self.path.clone(),
+            bytes,
+        })
     }
 
     /// The tree this index would commit.
@@ -979,17 +1002,17 @@ pub async fn push(provider: &str, id: &str, confirmed: &PushTarget) -> Result<()
 }
 
 async fn push_confirmed(dir: &Path, confirmed: &PushTarget) -> Result<(), String> {
-    let (now, has_upstream) = resolve_push(dir).await?;
+    let (now, remote, has_upstream) = resolve_push(dir).await?;
     if now != *confirmed {
         return Err("push_changed".into());
     }
     // The commit itself, not the branch: that may move on while this runs.
     let refspec = format!("{}:{}", now.commit, now.target);
-    let push = ["push", "--no-follow-tags", "--", &now.remote, &refspec];
+    let push = ["push", "--no-follow-tags", "--", &remote, &refspec];
     git_plain(dir, &push).await?;
     if !has_upstream {
         // What `--set-upstream` writes; that needs a branch to push from.
-        for (key, value) in [("remote", &now.remote), ("merge", &now.target)] {
+        for (key, value) in [("remote", &remote), ("merge", &now.target)] {
             let key = format!("branch.{}.{key}", now.branch);
             git_plain(dir, &["config", &key, value]).await?;
         }
@@ -1010,12 +1033,13 @@ fn without_login(url: &str) -> String {
 
 #[cfg(test)]
 async fn push_dir(dir: &Path) -> Result<(), String> {
-    let (target, _) = resolve_push(dir).await?;
+    let (target, ..) = resolve_push(dir).await?;
     push_confirmed(dir, &target).await
 }
 
-/// The target of a push now, and whether the branch has an upstream.
-async fn resolve_push(dir: &Path) -> Result<(PushTarget, bool), String> {
+/// The target of a push now, the remote as Git needs it (an address may hold a login, which
+/// is not for showing), and whether the branch has an upstream.
+async fn resolve_push(dir: &Path) -> Result<(PushTarget, String, bool), String> {
     // Resolve the current branch's own mapping. A bare `git push` could also
     // publish siblings via push.default=matching or additional push refspecs.
     let head = git(dir, &["symbolic-ref", "--quiet", "HEAD"]).await?;
@@ -1095,11 +1119,11 @@ async fn resolve_push(dir: &Path) -> Result<(PushTarget, bool), String> {
     let target = PushTarget {
         branch: branch.to_owned(),
         commit: revision(dir, head).await.ok_or("no_push_target")?,
-        remote: remote.to_owned(),
+        remote: without_login(remote),
         url: urls.join(", "),
         target: target.to_owned(),
     };
-    Ok((target, has_upstream))
+    Ok((target, remote.to_owned(), has_upstream))
 }
 
 /// The refspec a dry run would push the branch `head` with. Only that branch's
@@ -1641,6 +1665,19 @@ mod tests {
         hook("pre-commit", "cp .git/other-index .git/index; exit 1");
         assert!(commit_dir(&repo, "refused").await.is_err());
         assert_eq!(status().await, " M a\nA  b\n");
+
+        // Staged outside the session's folder before our own staging got to the index
+        // (a clean filter runs exactly then): not undone either.
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::write(repo.join("sub/c"), "ours\n").unwrap();
+        run(&repo, &["reset", "-q"]);
+        std::fs::write(repo.join(".git/info/attributes"), "sub/c filter=late\n").unwrap();
+        let late = "if [ -n \"$GIT_INDEX_FILE\" ]; then (unset GIT_INDEX_FILE; git add b); fi; cat";
+        run(&repo, &["config", "filter.late.clean", late]);
+        hook("pre-commit", "exit 1");
+        assert!(commit_dir(&repo.join("sub"), "refused").await.is_err());
+        let now = status().await;
+        assert!(now.contains("A  b\n"), "{now}");
         std::fs::remove_dir_all(repo).unwrap();
     }
 
@@ -1707,8 +1744,25 @@ mod tests {
         );
         run(&repo, &["config", "--unset", "branch.other.pushRemote"]);
 
+        // An address in place of a remote's name: its login is used, not shown.
+        run(
+            &repo,
+            &[
+                "config",
+                "branch.other.pushRemote",
+                "file://me:secret@/nowhere",
+            ],
+        );
+        run(&repo, &["config", "push.default", "current"]);
+        if let Ok((shown, remote, _)) = resolve_push(&repo).await {
+            assert!(remote.contains("secret"));
+            assert!(!format!("{shown:?}").contains("secret"));
+        }
+        run(&repo, &["config", "--unset", "branch.other.pushRemote"]);
+        run(&repo, &["config", "--unset", "push.default"]);
+
         // Only what was confirmed is pushed: a newer commit has to be confirmed again.
-        let (seen, _) = resolve_push(&repo).await.unwrap();
+        let (seen, ..) = resolve_push(&repo).await.unwrap();
         assert_eq!(
             (seen.branch.as_str(), seen.target.as_str()),
             ("other", "refs/heads/other")

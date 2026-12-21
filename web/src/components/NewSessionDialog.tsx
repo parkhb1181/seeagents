@@ -261,6 +261,7 @@ const WT_ERR: Record<string, TKey> = {
   worktree_exists: 'library.err.worktreeExists',
   not_a_repo: 'library.err.notRepo',
   start_unconfirmed: 'library.err.startUnconfirmed',
+  start_pending: 'library.err.startPending',
 };
 
 /** `fix the login page` → `seeagents/fix-the-login-page` (empty when nothing usable). */

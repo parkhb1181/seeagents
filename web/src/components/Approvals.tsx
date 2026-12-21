@@ -96,7 +96,7 @@ function ApprovalCard({ approval, pane = false, busy, failed, answer, origin }: 
   </>;
   const description = !questions && (!pane || detail) && (
     pane ? <MaskedContent><pre className="needs-ask pane-ask-detail">{detail}</pre></MaskedContent>
-      : <pre className="approval-detail">{detail}</pre>
+      : <MaskedContent><pre className="approval-detail">{detail}</pre></MaskedContent>
   );
   const actions = questions ? (
     <QuestionForm questions={questions} busy={busy}

@@ -424,6 +424,8 @@ export interface ReviewResp {
   truncated: boolean;
   /** Changed paths and where each change is (index / work tree). */
   files?: GitFileState[];
+  /** How many changed paths are left out of `files` because they look like a secret. */
+  hidden?: number;
 }
 
 /** One changed path (`git status` letters; `' '` when that side has nothing). */

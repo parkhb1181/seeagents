@@ -926,9 +926,14 @@ pub async fn send(
         let stops = in_turn.stops();
         if let Switch::Live(mode) = switch {
             drop(owned);
-            change_mode(&k, pid, &mode).await?;
+            let changed = change_mode(&k, pid, &mode).await;
             owned = OWNED.lock().await;
-            if in_turn.retired() || in_turn.stops() != stops {
+            // A stop also ends the change: whatever that then says, nothing is tried again.
+            if in_turn.stops() != stops {
+                return Err(stopped_first(""));
+            }
+            changed?;
+            if in_turn.retired() {
                 return Err(stopped_first(""));
             }
         }

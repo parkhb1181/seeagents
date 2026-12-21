@@ -242,13 +242,19 @@ export function GitBar({
             setConfirm(null);
             const pushed = api.gitPush(pane.provider, pane.id, to);
             if (kind === 'push') act(pushed, () => t('git.pushed'));
-            else act(pushed.then(() => api.gitPr(pane.provider, pane.id, prTitle.trim(), prBody, to)), (v) => { setPrForm(false); return t('git.prOpened', { url: v.url }); });
+            else act(pushed.then(() => api.gitPr(pane.provider, pane.id, prTitle.trim(), prBody, to).catch((e: unknown) => { throw prError(t, e); })), (v) => { setPrForm(false); return t('git.prOpened', { url: v.url }); });
           }}>{t(confirm.kind === 'push' ? 'git.push' : 'git.openPr')}</Button>
           <Button data-dialog-initial onClick={() => setConfirm(null)}>{t('common.cancel')}</Button>
         </div>
       </Dialog>}
     </div>
   );
+}
+
+/** The push before it went through, whatever kept the pull request from being opened. */
+export function prError(t: TFn, e: unknown): Error {
+  const changed = e instanceof Error && e.message === 'push_changed';
+  return new Error(t('git.prFailed', { msg: changed ? t('git.prChanged') : errorText(t, e) }));
 }
 
 /** Match only a reply to the uniquely tagged request, never a previous turn. */

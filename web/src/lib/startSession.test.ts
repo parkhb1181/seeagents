@@ -6,7 +6,7 @@ afterEach(() => vi.restoreAllMocks());
 
 it('keeps the request while only the relay or a check in front refuses it', async () => {
   const relayed = (status: number) => Object.assign(new ApiError(status, `HTTP ${status}`), { undelivered: true });
-  const answers = [new ApiError(0, 'network error'), relayed(429), relayed(413), new ApiError(429, 'x'), new ApiError(401, 'x'), null];
+  const answers = [new ApiError(0, 'network error'), relayed(429), relayed(413), new ApiError(429, 'x'), new ApiError(401, 'x'), new ApiError(409, 'start_pending'), null];
   const receipts: (string | undefined)[] = [];
   vi.spyOn(api, 'newSession').mockImplementation(async (payload) => {
     receipts.push(payload.receipt);
@@ -15,9 +15,9 @@ it('keeps the request while only the relay or a check in front refuses it', asyn
     return { ok: true, provider: 'claude', cwd: '/w', hint: null, session_id: 's' };
   });
   const start = () => startSession('phone', { provider: 'claude', prompt: 'hi', permission: {} });
-  for (let i = 0; i < 5; i++) await expect(start()).rejects.toThrow();
+  for (let i = 0; i < 6; i++) await expect(start()).rejects.toThrow();
   await start();
-  expect(receipts).toHaveLength(6);
+  expect(receipts).toHaveLength(7);
   expect(new Set(receipts).size).toBe(1);
 });
 

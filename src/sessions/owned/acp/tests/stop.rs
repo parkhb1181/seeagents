@@ -125,12 +125,23 @@ result(after["id"], {"stopReason": "end_turn"})
         model: Some("other-model".into()),
         ..Choice::default()
     };
-    fake.send_with("changed model", &choice).await.unwrap();
+    // As a schedule does, which must not count this one as sent.
+    let send = async {
+        fake.send_with("changed model", &choice).await.unwrap();
+        Ok(())
+    };
+    let ((), later) = crate::sessions::owned::codex::tracked(send).await.unwrap();
     // The queued message must not change the active prompt's model.
     fake.signal("finish-first");
     assert_eq!(fake.record("config").await["value"], "other-model");
     assert!(super::super::stop(&id).await);
     fake.signal("answer-config");
+    assert!(
+        crate::sessions::owned::codex::outcome(later.unwrap())
+            .await
+            .unwrap_err()
+            .stopped
+    );
     wait_until(|| {
         live.borrow().done
             && OWNED
@@ -138,7 +149,14 @@ result(after["id"], {"stopReason": "end_turn"})
                 .is_ok_and(|o| o[&key(AGY, &id)].turns.load(Ordering::SeqCst) == 0)
     })
     .await;
-    fake.send_with("after stop", &choice).await.unwrap();
+    let send = async {
+        fake.send_with("after stop", &choice).await.unwrap();
+        Ok(())
+    };
+    let ((), later) = crate::sessions::owned::codex::tracked(send).await.unwrap();
+    crate::sessions::owned::codex::outcome(later.unwrap())
+        .await
+        .unwrap();
     let after = fake.record("after").await;
     assert_eq!(after["params"], prompt_params(&id, "after stop"));
     fake.close().await;

@@ -11,7 +11,7 @@ import type {
   ReviewResp,
   ReviewArea,
   GitAction,
-  PrComment,
+  PrComment, PushTarget,
   Listening,
   NoticesPage,
   Artifact,
@@ -64,6 +64,8 @@ export const MOCK: boolean =
   (typeof location !== 'undefined' && new URLSearchParams(location.search).get('mock') === '1');
 
 export class ApiError extends Error {
+  /** Refused or lost on the way: the desktop did not answer this request. */
+  undelivered = false;
   constructor(
     public status: number,
     message: string,
@@ -136,7 +138,9 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
     } catch (e) {
       if (e instanceof ApiError) throw e;
       const err = e as { status?: number; message?: string };
-      throw new ApiError(err.status ?? 0, err.message ?? 'network error');
+      const lost = new ApiError(err.status ?? 0, err.message ?? 'network error');
+      lost.undelivered = true;
+      throw lost;
     }
   }
   const headers: Record<string, string> = { Accept: 'application/json' };
@@ -301,9 +305,12 @@ export const api = {
   gitHunk: (provider: string, id: string, action: GitAction, path: string, hunk: string) =>
     post<{ backups: string[] }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/hunk`, { action, path, hunk }),
   prComments: (provider: string, id: string) => request<PrComment[]>(`/api/sessions/${enc(provider)}/${enc(id)}/git/pr-comments`),
-  gitPush: (provider: string, id: string) => post<{ ok: boolean }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/push`),
-  gitPr: (provider: string, id: string, title: string, body: string) =>
-    post<{ url: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/pr`, { title, body }),
+  /** What a push would send and where; `gitPush` sends only that. */
+  gitPushTarget: (provider: string, id: string) => request<PushTarget>(`/api/sessions/${enc(provider)}/${enc(id)}/git/push`),
+  gitPush: (provider: string, id: string, confirmed: PushTarget) =>
+    post<{ ok: boolean }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/push`, confirmed),
+  gitPr: (provider: string, id: string, title: string, body: string, { branch, commit }: PushTarget) =>
+    post<{ url: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/pr`, { title, body, branch, commit }),
   getReview: (provider: string, id: string, area: ReviewArea = 'all') =>
     request<ReviewResp>(`/api/sessions/${enc(provider)}/${enc(id)}/diff${area === 'all' ? '' : `?area=${area}`}`),
   getUsage: (days: number, signal?: AbortSignal) => request<{

@@ -382,7 +382,8 @@ prompt and response.
 | `POST /api/approvals/{id}` | `{ decision, answers? }` | `{ ok: true }` on success. `404 not_found` for a missing, answered or incompatible request. |
 
 An `Approval` has `id, source, provider, session_id, tool, detail, project, created_at` and
-optional `questions` and `allow_always`. Each question has `question`, `header`, `options` (each with `label`
+optional `questions`, `allow_always` and `truncated`. `truncated: true` means that `detail` is
+not the whole request: the user can only `deny` it. Each question has `question`, `header`, `options` (each with `label`
 and `description`), `multiSelect` and `other`. Use `allow` or `deny` for an owned request.
 An owned non-question request with `allow_always: true` also accepts the explicit
 `allow_always` decision (without answers), using the provider’s offered session approval.
@@ -424,7 +425,7 @@ Body `{ "provider": "claude" | "codex" | "antigravity", "id": "<session id>" }` 
 | `POST /api/sessions/open` | `{ provider, prompt?, app_override?, resume_id?, cwd?, auto_paste?, auto_send? }` | `{ ok, app_opened, deep_linked, copied_prompt, auto_pasted, auto_sent, paste_hint }` |
 | `POST /api/sessions/send` | `{ provider, session_id, prompt, resume_id?, cwd?, model?, effort?, fast?, route?, fork?, auto_send? }` | `{ ok, mode, target, auto_sent, hint, session_id? }` |
 | `POST /api/sessions/stop` | `{ provider, session_id }` | `{ ok, stopped }` |
-| `POST /api/sessions/new` | `{ provider, prompt, cwd?, model?, effort?, fast?, worktree?, worktree_base?, permission?, account? }` | `{ ok, provider, cwd, hint, session_id? }`. A nonempty `worktree` requests a new Git worktree and branch of that name, from `worktree_base` (default: the current checkout’s HEAD). `permission` is a picks object as below. |
+| `POST /api/sessions/new` | `{ provider, prompt, cwd?, model?, effort?, fast?, worktree?, worktree_base?, permission?, account?, receipt? }` | `{ ok, provider, cwd, hint, session_id? }`. A nonempty `worktree` requests a new Git worktree and branch of that name, from `worktree_base` (default: the current checkout’s HEAD). `permission` is a picks object as below. `receipt` (a UUID) makes a repeated request return the session it already started; `409 start_unconfirmed` when nobody can say whether it started. |
 | `GET /api/profiles` | — | Account profile views: `account_id, provider, state, dir, login_command, logout_command, login_email`. State is `unsupported\|none\|needs_login\|ready\|mismatch`. |
 | `POST /api/profiles/{id}` | `{}` | Create a private CLI home, return its profile view and login command. The user signs in directly; no credential is copied. |
 | `POST /api/sessions/handoff` | `{ provider, session_id, account? }` | `{ ok, session_id, account_id, account_label, cwd }`. Claude only. Source must be stopped at a limit; uses the source's recorded folder and redacted recent conversation. Optional account restricts recommendation candidates. |
@@ -473,8 +474,9 @@ These routes resolve the working directory from the session on the board.
 | `POST /api/sessions/{provider}/{id}/git/files` | `{ action, paths }` | Stages, unstages or discards unstaged changes in the named current changed paths. Action: `stage\|unstage\|discard`. Returns `{ backups }` (Recovery paths for discarded content (OS Trash where available)). |
 | `POST /api/sessions/{provider}/{id}/git/hunk` | `{ action, path, hunk }` | As above, for an exact current hunk from the staged (unstage) or unstaged (stage/discard) diff. Untracked files use whole-file operations. |
 | `GET /api/sessions/{provider}/{id}/git/pr-comments` | — | PR review summaries, conversation comments, and inline comments from `gh`, with author, body, path/line where applicable, URL, timestamp and review state. |
-| `POST /api/sessions/{provider}/{id}/git/push` | — | Pushes the current HEAD to origin and sets the upstream. Returns `{ ok: true }`. |
-| `POST /api/sessions/{provider}/{id}/git/pr` | `{ title, body? }` | Creates a GitHub pull request with `gh` and returns `{ url }`. |
+| `GET /api/sessions/{provider}/{id}/git/push` | — | What a push of the current branch would do now, without sending anything: `{ branch, commit, remote, url, target }`. The remote is the branch’s push remote (`pushRemote`, `remote.pushDefault`, its upstream’s), else the only one, else `origin`; `url` has no user name or password. |
+| `POST /api/sessions/{provider}/{id}/git/push` | The object from `GET …/git/push` | Pushes that commit to that branch and sets the upstream the first time. Returns `{ ok: true }`, or the error `push_changed` when the branch, commit or remote is no longer the one given. |
+| `POST /api/sessions/{provider}/{id}/git/pr` | `{ title, body?, branch?, commit? }` | Creates a GitHub pull request with `gh` and returns `{ url }`. With `branch` and `commit`, only while they are current (`push_changed`). |
 | `POST /api/sessions/{provider}/{id}/open-folder` | — | Desktop only: opens the session’s recorded directory in the system file manager. Returns `{ ok: true }` or `404 not_found` if the directory is missing. |
 | `POST /api/sessions/{provider}/{id}/terminal` | — | Issues a single-use `{ ticket, term }`, valid for 30 seconds. A missing session folder returns `404 not_found`. |
 | `POST /api/terminal/ticket` | `{id,cwd}` | Issues `{ticket,term}` for a standalone terminal. ID must start with `term-`; cwd must be an existing absolute directory. |

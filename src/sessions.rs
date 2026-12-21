@@ -2679,12 +2679,14 @@ async fn remember_new_codex(
     id
 }
 
+/// The thread it named, also when it failed after that: the session exists then and shows
+/// what went wrong, so the start is not reported as one to try again.
 async fn monitor_new_codex(
     mut child: tokio::process::Child,
     prompt: String,
     dir: PathBuf,
     picks: perm::Picks,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let stderr = child.stderr.take().expect("piped stderr");
     let stdout = child.stdout.take().expect("piped stdout");
     let errors = tokio::spawn(read_capped(stderr, 64 * 1024));
@@ -2711,7 +2713,7 @@ async fn monitor_new_codex(
         }
     });
     let error = match status {
-        Ok(s) if s.success() => return Ok(()),
+        Ok(s) if s.success() => return Ok(id),
         Ok(s) => format_cli_error(
             ProviderKind::Codex,
             "codex",
@@ -2720,7 +2722,7 @@ async fn monitor_new_codex(
         ),
         Err(e) => e.to_string(),
     };
-    let key = id.map(|id| format!("codex:{id}"));
+    let key = id.as_ref().map(|id| format!("codex:{id}"));
     if let Some(key) = &key
         && let Ok(mut g) = run_tracker().lock()
     {
@@ -2732,7 +2734,7 @@ async fn monitor_new_codex(
         dir.file_name().map(|s| s.to_string_lossy().into_owned()),
         &error,
     );
-    Err(error)
+    id.map(Some).ok_or(error)
 }
 
 /// The legacy session list exposes a rollout filename while Codex resumes the
@@ -3519,7 +3521,7 @@ async fn start_session_in(
         dir.clone(),
         picks,
     ));
-    early_result(monitor).await?;
+    let new_id = early_result(monitor).await?.flatten();
     Ok(StartNewSessionResp {
         ok: true,
         provider,
@@ -3532,6 +3534,30 @@ async fn start_session_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_legacy_codex_that_fails_after_naming_its_thread_is_not_started_again() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let run = async |script: String| {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", &script])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let child = spawn_legacy(&mut cmd).unwrap();
+            monitor_new_codex(child, "hi".into(), "/tmp/x".into(), Default::default()).await
+        };
+        let named = serde_json::json!({"type": "thread.started", "thread_id": id});
+        let failed = run(format!(
+            "cat >/dev/null; echo '{named}'; echo no >&2; exit 1"
+        ))
+        .await;
+        assert_eq!(failed.unwrap().as_deref(), Some(id.as_str()));
+        let key = format!("codex:{id}");
+        assert!(run_tracker().lock().unwrap().last_error.contains_key(&key));
+        assert!(run("cat >/dev/null; exit 1".into()).await.is_err());
+    }
 
     #[tokio::test]
     async fn legacy_codex_remembers_initial_picks_as_soon_as_thread_is_named() {

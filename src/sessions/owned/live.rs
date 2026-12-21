@@ -147,14 +147,20 @@ pub(super) fn progress(provider: ProviderKind, id: &str) {
 }
 
 pub(crate) async fn monitor_turns() {
-    use futures_util::stream::{self, StreamExt};
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
+        probe_quiet(Instant::now(), |_| true).await;
+    }
+}
+
+/// Ask about every turn that has been quiet for long at `now`.
+pub(super) async fn probe_quiet(now: Instant, only: impl Fn(&str) -> bool) {
+    use futures_util::stream::{self, StreamExt};
+    {
         let probes = {
-            let Ok(map) = LIVE.lock() else { continue };
-            let now = Instant::now();
+            let Ok(map) = LIVE.lock() else { return };
             let mut probes = Vec::new();
-            for (k, tx) in map.iter() {
+            for (k, tx) in map.iter().filter(|(k, _)| only(k)) {
                 tx.send_if_modified(|s| {
                     let version = s.version;
                     if s.check_silence(now)
@@ -548,6 +554,17 @@ pub fn compacting(provider: ProviderKind, id: &str, auto: bool) {
 /// SeeAgents wrote `prompt` to the session.
 pub fn sent(provider: ProviderKind, id: &str, prompt: &str) {
     sent_at(provider, id, prompt, chrono::Utc::now().timestamp_millis());
+}
+
+/// `prompt`, already shown, goes out as a turn of its own: the one it was meant to join has
+/// ended, and the view with it. Without this nobody would check on the new turn.
+pub(super) fn still_sending(provider: ProviderKind, id: &str, prompt: &str) {
+    with(provider, id, |s| {
+        if !s.running {
+            s.sent(prompt, chrono::Utc::now().timestamp_millis());
+            s.observed();
+        }
+    });
 }
 
 pub(super) fn sent_at(provider: ProviderKind, id: &str, prompt: &str, at: i64) {

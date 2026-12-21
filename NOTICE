@@ -42,8 +42,8 @@ Third-party components of the desktop shell
 -------------------------------------------
 Tauri and its plugins (window-state, notification, single-instance, autostart,
 updater): MIT or Apache-2.0. resvg / tiny-skia (tray icon rendering): Apache-2.0
-or MIT / BSD-3-Clause. The full dependency list is in Cargo.lock and
-src-tauri/Cargo.lock (`cargo tree`).
+or MIT / BSD-3-Clause. THIRD-PARTY-NOTICES.txt lists every
+crate and web package the app ships, with its licence text.
 
 The OpenAI, Claude and Gemini glyphs in web/src/assets/providers/ are adapted from Lobe Icons
 (https://github.com/lobehub/lobe-icons). Copyright (c) 2023 LobeHub.

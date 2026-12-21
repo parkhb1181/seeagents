@@ -10,7 +10,7 @@ import type { BoardProvider } from '../types';
 import { ArrowUp, CornerDownLeft, Settings2, X } from 'lucide-react';
 import { newTerminalRef } from '../lib/terminals';
 import { readDraft, saveDraft } from '../lib/composerDraft';
-import { clearNewSessionDraft } from '../lib/draftPane';
+import { clearNewSessionDraft, draftFolder, draftPicks } from '../lib/draftPane';
 import { savedValue, saveValue } from '../lib/recoveryStorage';
 import { startSession } from '../lib/startSession';
 import { useUnsaved } from '../lib/useUnsaved';
@@ -28,7 +28,8 @@ import { sessionKey } from '../lib/status';
 
 interface DraftOptions {
   configuring: boolean;
-  permissions?: PermPicks;
+  /** See `draftPicks`. */
+  picked?: PermPicks;
   provider: BoardProvider;
   choice: ModelPick;
   cwd: string;
@@ -65,8 +66,9 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   });
   const [provider, setProvider] = useState(initial.provider);
   const [choice, setChoice] = useState(saved?.provider === initial.provider ? saved.choice : initial.choice);
-  const [cwd, setCwd] = useState(() => initialFolder(saved?.cwd, initialCwd, folders));
-  const autoFolder = useRef(!saved && !initialCwd?.trim() && !folders.length);
+  const [opened] = useState(() => initialCwd ?? draftFolder(draftId));
+  const [cwd, setCwd] = useState(() => initialFolder(saved?.cwd, opened, folders));
+  const autoFolder = useRef(!saved && !opened?.trim() && !folders.length);
   useEffect(() => {
     if (autoFolder.current && folders[0]) { setCwd(folders[0]); autoFolder.current = false; }
   }, [folders]);
@@ -93,7 +95,7 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
     api.getWorktrees(cwd).then(r => { if (live) setRepo(r); }, e => { if (live) setBaseError(errText(e)); });
     return () => { live = false; };
   }, [cwd, useWorktree, created]);
-  const permission = useDraftPermissions(provider, true, saved?.provider === initial.provider ? saved.permissions : undefined);
+  const permission = useDraftPermissions(provider, true, draftPicks(saved, initial.provider));
   // An empty override lets the execution server apply the account chosen in Account limits.
   const [pickedAccount, setAccount] = useState<string | null>(saved?.account ?? '');
   const readyList = useReadyAccounts(provider);
@@ -103,7 +105,7 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   const suggested = useMemo(() => slugBranch(prompt), [prompt]);
   const startLock = useRef(false);
   useEffect(() => {
-    saveValue('options:' + draftId, { configuring, permissions: permission.draft, provider, choice, cwd, terminal, useWorktree, branch, base, account: pickedAccount, created });
+    saveValue('options:' + draftId, { configuring, picked: permission.draft, provider, choice, cwd, terminal, useWorktree, branch, base, account: pickedAccount, created });
   }, [draftId, configuring, permission.draft, provider, choice, cwd, terminal, useWorktree, branch, base, pickedAccount, created]);
   useEffect(() => {
     if (focused) (configuring ? pane.current : input.current)?.focus({ preventScroll: true });

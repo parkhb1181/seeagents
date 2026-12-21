@@ -5,6 +5,10 @@ type NewSession = Parameters<typeof api.newSession>[0];
 
 const ids = new Map<string, string>();
 
+/** What the start itself answers with (`POST /api/sessions/new`). Any other refusal, such
+ * as a rate limit or a login check in front of it, says nothing about an earlier request. */
+const REFUSALS = [400, 409, 413, 422];
+
 /**
  * Start a session once. When the answer is lost, starting again from the same place
  * (`from`: the draft or composer) repeats the same request, and the server answers with
@@ -21,7 +25,7 @@ export async function startSession(from: string, payload: NewSession) {
     answered();
     return started;
   } catch (e) {
-    if (e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 408) answered();
+    if (e instanceof ApiError && !e.undelivered && REFUSALS.includes(e.status)) answered();
     throw e;
   }
 }

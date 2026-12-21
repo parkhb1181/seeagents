@@ -761,9 +761,11 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
                     _ => {}
                 }
             }
-            let discovered = discover_enabled(&st, true, true).await;
-            let (added, updated) = merge_discovered(&st, discovered, false).await;
-            tracing::info!(added, updated, "startup login discovery");
+            if may_search(&st).await {
+                let discovered = discover_enabled(&st, true, true).await;
+                let (added, updated) = merge_discovered(&st, discovered, false).await;
+                tracing::info!(added, updated, "startup login discovery");
+            }
             refresh_all_accounts(&st).await;
         }));
     }
@@ -776,6 +778,9 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
         tasks.push(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(600)).await;
+                if !may_search(&st).await {
+                    continue;
+                }
                 let discovered = discover_enabled(&st, false, true).await;
                 let known = st.store.snapshot().await;
                 let new: Vec<AccountRecord> = discovered
@@ -977,7 +982,10 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
             "/sessions/{provider}/{id}/git/commit",
             post(post_git_commit),
         )
-        .route("/sessions/{provider}/{id}/git/push", post(post_git_push))
+        .route(
+            "/sessions/{provider}/{id}/git/push",
+            get(get_push_target).post(post_git_push),
+        )
         .route("/sessions/{provider}/{id}/git/pr", post(post_git_pr))
         .route("/sessions/{provider}/{id}/git/files", post(post_git_files))
         .route("/sessions/{provider}/{id}/git/hunk", post(post_git_hunk))
@@ -1858,6 +1866,12 @@ async fn merge_discovered(
         }
     }
     (added, updated)
+}
+
+/// Logins are only searched for in the background once the user connected an account or
+/// asked for a search that found one: a first start reads none by itself.
+async fn may_search(state: &AppState) -> bool {
+    !state.store.snapshot().await.accounts.is_empty()
 }
 
 /// Local logins, as `POST /api/discover` finds them (provider switches applied;
@@ -3352,6 +3366,22 @@ async fn post_start_new_session(
     State(state): State<Arc<AppState>>,
     Json(req): Json<NewSessionRequest>,
 ) -> axum::response::Response {
+    // One task from the receipt to its result: a caller that disconnects on the way must
+    // not leave a receipt nobody settles, nor a session nobody tracks.
+    tokio::spawn(start_new_session(state, req))
+        .await
+        .unwrap_or_else(|_| start_unconfirmed("Session launch interrupted"))
+}
+
+/// Nobody can say whether the session runs.
+fn start_unconfirmed(why: impl Into<String>) -> axum::response::Response {
+    error_json(StatusCode::CONFLICT, "start_unconfirmed", why)
+}
+
+async fn start_new_session(
+    state: Arc<AppState>,
+    req: NewSessionRequest,
+) -> axum::response::Response {
     use crate::chat_recovery::{Claim, NEW_SESSION};
     if req.auto_send == Some(false) {
         return bad_request("Automatic submission is disabled for this request.".into());
@@ -3389,47 +3419,32 @@ async fn post_start_new_session(
                 return (code, Json(body)).into_response();
             }
             // Still starting, or nobody knows how it ended.
-            Ok(Claim::Unconfirmed) | Err(_) => {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({ "error": "start_unconfirmed" })),
-                )
-                    .into_response();
-            }
+            Ok(Claim::Unconfirmed) | Err(_) => return start_unconfirmed(""),
         }
     }
-    // Keep admission and tracking together if the caller disconnects mid-launch.
-    match tokio::spawn(async move {
-        let started = sessions::try_start_session(req).await;
-        if let Ok(resp) = &started
-            && let Some(id) = &resp.session_id
-        {
-            state.checkpoints.track(resp.provider, id);
-        }
-        if let Some(id) = receipt {
-            let body = started.as_ref().ok().map(|r| serde_json::json!(r));
-            let uncertain = started.as_ref().is_err_and(|e| e.uncertain);
-            let noted = tokio::task::spawn_blocking(move || match body {
-                Some(body) => journal.finish(id, NEW_SESSION, 200, &body),
-                None if uncertain => Ok(()),
-                None => journal.release(id),
-            })
-            .await;
-            if !matches!(noted, Ok(Ok(()))) {
-                tracing::warn!("the start of a new session could not be recorded");
-            }
-        }
-        started.map_err(String::from)
-    })
-    .await
-    .unwrap_or_else(|_| Err("Session launch interrupted".into()))
+    let started = sessions::try_start_session(req).await;
+    if let Ok(resp) = &started
+        && let Some(id) = &resp.session_id
     {
+        state.checkpoints.track(resp.provider, id);
+    }
+    if let Some(id) = receipt {
+        let body = started.as_ref().ok().map(|r| serde_json::json!(r));
+        let uncertain = started.as_ref().is_err_and(|e| e.uncertain);
+        let noted = tokio::task::spawn_blocking(move || match body {
+            Some(body) => journal.finish(id, NEW_SESSION, 200, &body),
+            None if uncertain => Ok(()),
+            None => journal.release(id),
+        })
+        .await;
+        if !matches!(noted, Ok(Ok(()))) {
+            tracing::warn!("the start of a new session could not be recorded");
+        }
+    }
+    match started {
         Ok(resp) => Json(resp).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+        Err(e) if e.uncertain => start_unconfirmed(e.message),
+        Err(e) => bad_request(e.message),
     }
 }
 
@@ -4157,9 +4172,16 @@ async fn post_git_commit(
     )
 }
 
-async fn post_git_push(Path((provider, id)): Path<(String, String)>) -> axum::response::Response {
+async fn get_push_target(Path((provider, id)): Path<(String, String)>) -> axum::response::Response {
+    git_result(crate::review::push_target(&provider.to_ascii_lowercase(), &id).await)
+}
+
+async fn post_git_push(
+    Path((provider, id)): Path<(String, String)>,
+    Json(confirmed): Json<crate::review::PushTarget>,
+) -> axum::response::Response {
     git_result(
-        crate::review::push(&provider.to_ascii_lowercase(), &id)
+        crate::review::push(&provider.to_ascii_lowercase(), &id, &confirmed)
             .await
             .map(|()| serde_json::json!({ "ok": true })),
     )
@@ -4170,16 +4192,26 @@ struct PrReq {
     title: String,
     #[serde(default)]
     body: String,
+    /// The branch and commit the user confirmed; refused when they are no longer current.
+    branch: Option<String>,
+    commit: Option<String>,
 }
 
 async fn post_git_pr(
     Path((provider, id)): Path<(String, String)>,
     Json(req): Json<PrReq>,
 ) -> axum::response::Response {
+    let from = req.branch.as_deref().zip(req.commit.as_deref());
     git_result(
-        crate::review::create_pr(&provider.to_ascii_lowercase(), &id, &req.title, &req.body)
-            .await
-            .map(|url| serde_json::json!({ "url": url })),
+        crate::review::create_pr(
+            &provider.to_ascii_lowercase(),
+            &id,
+            from,
+            &req.title,
+            &req.body,
+        )
+        .await
+        .map(|url| serde_json::json!({ "url": url })),
     )
 }
 
@@ -4651,6 +4683,39 @@ mod tests {
             assert_eq!(serde_json::to_value(&permission).unwrap(), picks);
             assert!(sessions::perm::clean(req.session.provider, &permission).is_ok());
         }
+    }
+
+    #[tokio::test]
+    async fn a_start_whose_caller_left_can_be_asked_for_again() {
+        let (server, dir) = start("start-left").await;
+        let url = format!("{}/api/sessions/new", server.url());
+        let client = authed(&server);
+        // Refused for its folder, so nothing is launched.
+        let ask = |receipt: uuid::Uuid| {
+            client
+                .post(&url)
+                .header("X-SeeAgents", "1")
+                .json(&json!({
+                    "provider": "claude", "prompt": "hi", "receipt": receipt,
+                    "cwd": dir.join("missing"),
+                }))
+                .send()
+        };
+        for wait in [1, 2, 4, 8, 16] {
+            let receipt = uuid::Uuid::new_v4();
+            let _ = tokio::time::timeout(Duration::from_millis(wait), ask(receipt)).await;
+            let mut status = 0;
+            for _ in 0..100 {
+                status = ask(receipt).await.unwrap().status().as_u16();
+                if status != 409 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(status, 400, "left after {wait} ms");
+        }
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -21,9 +21,9 @@ import { Menu, type MenuItem } from './Menu';
 import { offeredText, type LiveSnapshot } from '../lib/live';
 import { jsonEqual, useLiveSelect, type LiveStore } from '../lib/useLive';
 import { autosizeStep } from '../lib/autosize';
-import { ConfirmDialog, RichText, StatusDot } from './ui';
-import { agentNames, handoffTargets } from '../lib/conversations';
-import { HandoffFolder } from './HandoffFolder';
+import { RichText, StatusDot } from './ui';
+import { handoffTargets } from '../lib/conversations';
+import { HandoffDialog } from './HandoffDialog';
 import { copyText, recallStep, resumeCommand } from '../lib/actions';
 import { canStopTurn, deliveredTo } from '../lib/pane';
 import { PaneAsks } from './Approvals';
@@ -31,7 +31,7 @@ import { useModelCatalog } from './useModelCatalog';
 import { hasRecoveryRow, prepareRecovery } from '../lib/recoveryStorage';
 import { useUnsaved } from '../lib/useUnsaved';
 import { startSession } from '../lib/startSession';
-import { freshInsert, readDraft, saveDraft, type DraftImage } from '../lib/composerDraft';
+import { freshInsert, readDraft, saveDraft, type DraftImage, joinDraft, watchDraft } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 import { SessionAgents, type OpenAgent } from './AgentsButton';
 import { errorText } from '../lib/apiError';
@@ -245,6 +245,12 @@ export const SessionComposer = memo(function SessionComposer({
     refresh();
     return unsubscribe;
   }, [key]);
+  // What a handoff confirmed later brings along, also through another window.
+  useEffect(() => watchDraft(key, added => {
+    if (menuDraft.current) menuDraft.current.text = joinDraft(menuDraft.current.text, added.text);
+    else setText(current => joinDraft(current, added.text));
+    if (added.images.length) setImages(list => [...list, ...added.images.map(image => ({ ...image, id: ++imageSeq.current }))]);
+  }), [key]);
   // While a command is typed over the draft (+ menu), the draft itself is what to keep.
   useEffect(() => { saveDraft(key, menuDraft.current?.text ?? text, images); }, [key, text, images]);
   useEffect(() => saveQueueMode(key, queueMode), [key, queueMode]);
@@ -643,7 +649,8 @@ export const SessionComposer = memo(function SessionComposer({
     ).finally(() => { stopLock.current = false; setStopping(false); refreshBoard(); });
   };
 
-  const [handoffTarget, setHandoffTarget] = useState<BoardProvider | null>(null);
+  /** Asked about before it runs. `typed`: the `/handoff` command it came from. */
+  const [handingOff, setHandingOff] = useState<{ target: BoardProvider; typed?: SlashCommand } | null>(null);
   const runHandoff = (target: BoardProvider) => {
     if (!handoff || sendLock.current) return;
     sendLock.current = true;
@@ -653,6 +660,12 @@ export const SessionComposer = memo(function SessionComposer({
   };
 
   const pick = (c: SlashCommand, args = '', deferred = false) => {
+    // Asked first, and only then done or queued: it gives the conversation to another provider.
+    const target = c.kind === 'app' && c.name === 'handoff' ? args.trim().toLowerCase().replace(/^gemini$/, 'antigravity') as BoardProvider : undefined;
+    if (!deferred && target && handoff && handoffTo.includes(target)) {
+      setHandingOff({ target, typed: c });
+      return;
+    }
     const needsArgs = c.kind === 'app' && !args.trim() && ['rename', 'handoff'].includes(c.name);
     if (!deferred && !needsArgs && (c.kind === 'app' || c.kind === 'native') && c.name !== 'stop' && c.name !== 'phone' && shouldQueue()) {
       if (!saveToQueue({ kind: 'command', text: '/' + c.name + (args ? ' ' + args : ''), command: c, args })) return;
@@ -683,19 +696,18 @@ export const SessionComposer = memo(function SessionComposer({
         return;
       }
       if (c.name === 'handoff') {
-        const target = args.trim().toLowerCase().replace(/^gemini$/, 'antigravity');
-        if (!args.trim()) {
+        if (!target) {
           finish('/handoff ');
           setNotice({ tone: 'ok', text: t('composer.handoffUsage') });
           input.current?.focus();
           return;
         }
-        if (!handoff || handoffBlocked || !handoffTo.includes(target as BoardProvider)) {
+        if (!handoff || handoffBlocked || !handoffTo.includes(target)) {
           if (deferred) throw new Error(handoffBlocked ?? t('composer.handoffUsage'));
           setNotice({ tone: 'error', text: handoffBlocked ?? t('composer.handoffUsage') });
           return;
         }
-        return runHandoff(target as BoardProvider)?.then(() => finish(), failed);
+        return runHandoff(target)?.then(() => finish(), failed);
       }
       if (c.name === 'goal') {
         if (sendLock.current) return;
@@ -1175,7 +1187,7 @@ export const SessionComposer = memo(function SessionComposer({
           onChange={(next) => update(key, next)}
           onReset={() => update(key, { model: '', effort: '', fast: '' })}
           openSignal={cardOpen}
-          handoff={handoff && handoffTo.length > 0 ? { current: session.provider, targets: handoffTo, blocked: handoffBlocked || (waitingForTurn ? t('handover.running') : undefined), onPick: setHandoffTarget } : undefined}
+          handoff={handoff && handoffTo.length > 0 ? { current: session.provider, targets: handoffTo, blocked: handoffBlocked || (waitingForTurn ? t('handover.running') : undefined), onPick: target => setHandingOff({ target }) } : undefined}
         />}
         permissions={phoneActive && phoneReady && (newNext
           ? draftPermission.axes
@@ -1184,24 +1196,27 @@ export const SessionComposer = memo(function SessionComposer({
             : <PermissionLoad failed={draftPermission.failed} retry={draftPermission.retry} />
           : !live && <PermissionBar provider={session.provider} sessionId={session.id} />)}
       />
-      {handoffTarget && (
-        <ConfirmDialog title={t('composer.handoffTitle', { name: agentNames[handoffTarget] })} onClose={() => setHandoffTarget(null)}
-          confirmLabel={t('composer.handoffConfirm')} confirmVariant="primary" busy={busy} busyLabel={t('handover.pending')}
+      {handingOff && (
+        <HandoffDialog session={session} target={handingOff.target} busy={busy}
+          waiting={queue.filter(entry => entry.phase === 'waiting').length} later={Boolean(handingOff.typed) && shouldQueue()}
+          onClose={() => setHandingOff(null)}
           onConfirm={() => {
-            const target = handoffTarget;
+            const { target, typed } = handingOff;
+            if (typed && shouldQueue()) {
+              if (saveToQueue({ kind: 'command', text: '/handoff ' + target, command: typed, args: target })) finishMenu();
+              setHandingOff(null);
+              return;
+            }
             // The turn may have started (or a question come up) while the dialog was open.
             const blocked = handoffBlocked || (waitingForTurn ? t('handover.running') : undefined);
             if (blocked) {
-              setHandoffTarget(null);
+              setHandingOff(null);
               setNotice({ tone: 'error', text: blocked });
               return;
             }
-            void runHandoff(target)?.then(() => setHandoffTarget(null), (e: unknown) => { setHandoffTarget(null); fail(e); });
-          }}>
-          <p>{t('composer.handoffBody', { name: agentNames[handoffTarget] })}</p>
-          <HandoffFolder session={session} />
-          <p className="muted small">{t('composer.handoffCost', { name: agentNames[handoffTarget] })}</p>
-        </ConfirmDialog>
+            if (typed) finishMenu();
+            void runHandoff(target)?.then(() => setHandingOff(null), (e: unknown) => { setHandingOff(null); fail(e); });
+          }} />
       )}
     </div>
   );

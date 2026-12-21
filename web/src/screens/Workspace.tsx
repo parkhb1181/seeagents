@@ -18,7 +18,7 @@ import { ShortcutsDialog, hasWorkspaceModifier, isHelpKey } from '../components/
 import { ApprovalsBar, initialPhoneNotices, NoticesBar } from '../components/Phone';
 import { shownInPane } from '../lib/approvals';
 import type { LibraryView } from '../components/LibraryNav';
-import { clearNewSessionDraft, isDraftPane, newDraftPane } from '../lib/draftPane';
+import { clearNewSessionDraft, isDraftPane, newDraftPane, setDraftFolder } from '../lib/draftPane';
 import { focusedFolder, newSessionDefaults } from '../lib/newSessionDefaults';
 import { columnsThatFit, splitterWidth, visibleColumns } from '../lib/paneWindow';
 import { moveDraft, readDraft } from '../lib/composerDraft';
@@ -783,7 +783,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     if (index < 0) return;
     const { head } = conversations.get(paneKey(layout.panes[index]))!;
     expectArrival(head);
-    if (!layout.panes.some(pane => paneKey(pane) === paneKey(head))) moveDraft(paneKey(layout.panes[index]), sessionKey(head));
+    moveDraft(paneKey(layout.panes[index]), sessionKey(head));
     dispatch({ type: 'follow', index, ref: head });
   }, [restored, layout.panes, conversations, expectArrival]);
   const toggleSidebar = useCallback(() => dispatch({ type: 'sidebar' }), []);
@@ -794,7 +794,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     const explicit = typeof provider === 'string' ? provider as BoardProvider : undefined;
     const draft = newDraftPane(newSessionDefaults(settings, explicit).provider);
     const cwd = focusedFolder(focusedRef, focusedSession);
-    if (cwd) draftFolders.current.set(draft.id, cwd);
+    if (cwd) { draftFolders.current.set(draft.id, cwd); setDraftFolder(draft.id, cwd); }
     if (layout.panes.length < paneLimit) addTab(draft);
     else open(draft);
   }, [settings, layout.panes.length, paneLimit, addTab, open, focusedRef, focusedSession]);
@@ -886,7 +886,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         <StateCard tone="error" title={t('state.offlineTitle')} body={t(needsLogin ? 'tx.reauth' : 'state.offlineBody')} action={{ label: t('common.retry'), onClick: board.refresh }} />
       </div>
     );
-  } else if (count === 0 && sessions.length === 0 && !phoneMode() && dashboard.data && dashboard.data.accounts.length === 0) {
+  } else if (count === 0 && !phoneMode() && dashboard.data && dashboard.data.accounts.length === 0) {
     main = <Onboarding />;
   } else if (sessions.length === 0 && count === 0) {
     main = (

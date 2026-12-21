@@ -9,6 +9,12 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Handing a conversation to another agent shows the folder, branch and number of uncommitted files first.
 - After a Claude turn, a likely next message is offered above the message box (Tab puts it in the box).
 
+### Changed
+- The app comes with the licence texts of the software it is built with (`THIRD-PARTY-NOTICES.txt`).
+- A new installation looks for logins on this computer only after you ask for it.
+- Push shows the commit and the remote branch first, and pushes only that.
+- Every way to hand a conversation to another agent asks first and names the messages that go along.
+
 ### Fixed
 - Removing a worktree no longer skips ignored files that could not be read.
 - A one-time schedule whose prompt may already have been received is not run again; relative folders are stored as

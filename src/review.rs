@@ -726,27 +726,42 @@ async fn commit_dir(dir: &Path, msg: &str) -> Result<String, String> {
     } else {
         &["commit", "--only", "-m", msg, "--", "."]
     };
-    let staged = StagedBefore::read(dir).await?;
-    let done = match git_plain(dir, &["add", "-A", "--", "."]).await {
-        Ok(_) => git_plain(dir, commit).await,
-        Err(e) => Err(e),
-    };
-    if let Err(e) = done {
-        // A refused commit (a hook, say) must not leave everything staged.
-        staged.put_back().await;
-        return Err(e);
+    let before = revision(dir, "HEAD").await;
+    let staged = SavedIndex::read(dir).await?;
+    // All or nothing, whatever the user's configuration says.
+    let add = ["-c", "add.ignoreErrors=false", "add", "-A", "--", "."];
+    git_plain(dir, &add).await?;
+    let everything = SavedIndex::read(dir).await?;
+    if let Err(e) = git_plain(dir, commit).await {
+        if revision(dir, "HEAD").await == before {
+            // A refused commit (a hook, say) must not leave everything staged.
+            staged.put_back(dir, everything).await;
+            return Err(e);
+        }
+        // The commit exists: what the index held before it is out of date. Only a hook that
+        // runs after the commit can have taken too long then.
+        if e != "git_timeout" || revision(dir, "HEAD^").await != before {
+            return Err(e);
+        }
+        tracing::warn!("a hook was still running after the commit and was stopped");
     }
     let head = git(dir, &["rev-parse", "--short", "HEAD"]).await?;
     Ok(String::from_utf8_lossy(&head).trim().to_owned())
 }
 
-/// The index as it was before a commit staged the whole folder.
-struct StagedBefore {
+/// The commit `name` stands for, `None` when there is none (yet).
+async fn revision(dir: &Path, name: &str) -> Option<String> {
+    let out = git(dir, &["rev-parse", "--verify", "--quiet", name]).await;
+    Some(String::from_utf8_lossy(&out.ok()?).trim().to_owned())
+}
+
+/// The index at one moment.
+struct SavedIndex {
     path: PathBuf,
     bytes: Option<Vec<u8>>,
 }
 
-impl StagedBefore {
+impl SavedIndex {
     async fn read(dir: &Path) -> Result<Self, String> {
         let path = git(dir, &["rev-parse", "--git-path", "index"]).await?;
         let path = dir.join(String::from_utf8_lossy(&path).trim_end_matches(['\r', '\n']));
@@ -758,22 +773,52 @@ impl StagedBefore {
         Ok(Self { path, bytes })
     }
 
-    /// Replace the index the way Git does, through its lock file: an index another Git
-    /// command is writing right now is left alone.
-    async fn put_back(self) {
+    /// The tree this index would commit.
+    async fn tree(&self, dir: &Path) -> Option<Vec<u8>> {
+        // On a copy: Git also writes to the index it reads.
+        let copy = std::env::temp_dir().join(format!("seeagents-index-{}", uuid::Uuid::new_v4()));
+        crate::store::write_private(&copy, self.bytes.as_ref()?).ok()?;
+        let tree = git_plain_index(dir, &["write-tree"], Some(&copy)).await;
+        let _ = std::fs::remove_file(copy);
+        tree.ok()
+    }
+
+    /// Put this index back while the one in use still stages what `ours` does. Replaced the
+    /// way Git does it, through the lock file: an index another Git command changed
+    /// meanwhile, or is writing right now, is left alone.
+    async fn put_back(self, dir: &Path, ours: Self) {
+        let Ok(now) = Self::read(dir).await else {
+            return;
+        };
+        // A commit that got as far as its hooks may have written the same content anew.
+        if now.bytes != ours.bytes {
+            let tree = now.tree(dir).await;
+            if tree.is_none() || tree != ours.tree(dir).await {
+                tracing::warn!("the index changed during a failed commit and was left as it is");
+                return;
+            }
+        }
         let restored = tokio::task::spawn_blocking(move || {
             use std::io::Write;
-            let Some(bytes) = self.bytes else {
-                return std::fs::remove_file(&self.path);
-            };
             let mut lock = self.path.clone().into_os_string();
             lock.push(".lock");
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&lock)?;
-            let written = file.write_all(&bytes).and_then(|()| file.sync_all());
+            let written = std::fs::read(&self.path).and_then(|current| {
+                if Some(current) != now.bytes {
+                    return Err(std::io::Error::other("the index changed"));
+                }
+                file.write_all(self.bytes.as_deref().unwrap_or_default())?;
+                file.sync_all()
+            });
             drop(file);
+            if written.is_ok() && self.bytes.is_none() {
+                // There was no index yet.
+                let removed = std::fs::remove_file(&self.path);
+                return std::fs::remove_file(&lock).and(removed);
+            }
             written
                 .and_then(|()| std::fs::rename(&lock, &self.path))
                 .inspect_err(|_| {
@@ -791,7 +836,8 @@ impl StagedBefore {
 const MAX_CONFLICT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Whether a conflicted file still has markers (`size` characters long, or the usual 7),
-/// or cannot be told: not a regular file, too large, or not text.
+/// or cannot be told: not a regular file, too large, or not text. A line of seven `=` can
+/// also underline a heading: staging that file says it is meant.
 fn still_conflicted(path: &Path, size: usize) -> bool {
     use std::io::Read;
     let Ok(meta) = std::fs::symlink_metadata(path) else {
@@ -807,9 +853,14 @@ fn still_conflicted(path: &Path, size: usize) -> bool {
         return true;
     }
     text.split(|b| *b == b'\n').any(|line| {
-        b"<>".iter().any(|mark| {
+        b"<>|=".iter().any(|mark| {
             let run = line.iter().take_while(|b| *b == mark).count();
-            (run == size || run == 7) && matches!(line.get(run), None | Some(b' ' | b'\r'))
+            (run == size || run == 7)
+                && match line.get(run) {
+                    None | Some(b'\r') => true,
+                    Some(b' ') => *mark != b'=',
+                    _ => false,
+                }
         })
     })
 }
@@ -899,15 +950,72 @@ async fn operation_in_progress(dir: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
-/// Push the current branch (sets the upstream the first time).
-pub async fn push(provider: &str, id: &str) -> Result<(), String> {
+/// What a push would send, and where: shown to the user, and sent back to confirm it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PushTarget {
+    pub branch: String,
+    pub commit: String,
+    pub remote: String,
+    /// Where `remote` pushes to, without a user name or password.
+    pub url: String,
+    /// The branch on the remote (`refs/heads/…`).
+    pub target: String,
+}
+
+/// What pushing the current branch would do now. Nothing is sent.
+pub async fn push_target(provider: &str, id: &str) -> Result<PushTarget, String> {
     let cwd = crate::remote::board_cwd(provider, id)
         .await
         .ok_or("not_found")?;
-    push_dir(Path::new(&cwd)).await
+    Ok(resolve_push(Path::new(&cwd)).await?.0)
 }
 
+/// Push what the user confirmed (sets the upstream the first time).
+pub async fn push(provider: &str, id: &str, confirmed: &PushTarget) -> Result<(), String> {
+    let cwd = crate::remote::board_cwd(provider, id)
+        .await
+        .ok_or("not_found")?;
+    push_confirmed(Path::new(&cwd), confirmed).await
+}
+
+async fn push_confirmed(dir: &Path, confirmed: &PushTarget) -> Result<(), String> {
+    let (now, has_upstream) = resolve_push(dir).await?;
+    if now != *confirmed {
+        return Err("push_changed".into());
+    }
+    // The commit itself, not the branch: that may move on while this runs.
+    let refspec = format!("{}:{}", now.commit, now.target);
+    let push = ["push", "--no-follow-tags", "--", &now.remote, &refspec];
+    git_plain(dir, &push).await?;
+    if !has_upstream {
+        // What `--set-upstream` writes; that needs a branch to push from.
+        for (key, value) in [("remote", &now.remote), ("merge", &now.target)] {
+            let key = format!("branch.{}.{key}", now.branch);
+            git_plain(dir, &["config", &key, value]).await?;
+        }
+    }
+    Ok(())
+}
+
+/// A remote's address as shown to the user: `https://user:token@host/…` keeps its secret.
+fn without_login(url: &str) -> String {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let host = rest.split('/').next().unwrap_or_default();
+        if let Some((_, bare)) = host.rsplit_once('@') {
+            return format!("{scheme}://{bare}{}", &rest[host.len()..]);
+        }
+    }
+    url.to_owned()
+}
+
+#[cfg(test)]
 async fn push_dir(dir: &Path) -> Result<(), String> {
+    let (target, _) = resolve_push(dir).await?;
+    push_confirmed(dir, &target).await
+}
+
+/// The target of a push now, and whether the branch has an upstream.
+async fn resolve_push(dir: &Path) -> Result<(PushTarget, bool), String> {
     // Resolve the current branch's own mapping. A bare `git push` could also
     // publish siblings via push.default=matching or additional push refspecs.
     let head = git(dir, &["symbolic-ref", "--quiet", "HEAD"]).await?;
@@ -955,7 +1063,7 @@ async fn push_dir(dir: &Path) -> Result<(), String> {
         "--",
         remote,
     ];
-    let first = push_target(dir, &dry_run, head).await;
+    let first = pushed_ref(dir, &dry_run, head).await;
     // Git before 2.37 ignores `push.autoSetupRemote`: a branch without an upstream
     // then has no target (or the dry run fails). Name it, as that setting would:
     // the same branch name on the remote.
@@ -971,23 +1079,33 @@ async fn push_dir(dir: &Path) -> Result<(), String> {
         ) {
         let mut named = dry_run[2..].to_vec();
         named.push(head);
-        push_target(dir, &named, head).await?
+        pushed_ref(dir, &named, head).await?
     } else {
         first?
     };
     let refspec = target.ok_or("no_push_target")?;
-    let mut args = vec!["push", "--no-follow-tags"];
-    if !has_upstream {
-        args.push("--set-upstream");
-    }
-    args.extend(["--", remote, refspec.as_str()]);
-    git_plain(dir, &args).await.map(|_| ())
+    let (_, target) = refspec.split_once(':').ok_or("no_push_target")?;
+    // A branch may also name an address instead of a remote.
+    let urls = git(dir, &["remote", "get-url", "--push", "--all", remote]).await;
+    let urls = urls.map_or_else(
+        |_| remote.to_owned(),
+        |out| String::from_utf8_lossy(&out).trim().to_owned(),
+    );
+    let urls: Vec<_> = urls.lines().map(without_login).collect();
+    let target = PushTarget {
+        branch: branch.to_owned(),
+        commit: revision(dir, head).await.ok_or("no_push_target")?,
+        remote: remote.to_owned(),
+        url: urls.join(", "),
+        target: target.to_owned(),
+    };
+    Ok((target, has_upstream))
 }
 
 /// The refspec a dry run would push the branch `head` with. Only that branch's
 /// line counts: another branch that a `matching` push would reject does not stop
 /// it, while a rejection of this branch is reported.
-async fn push_target(dir: &Path, dry_run: &[&str], head: &str) -> Result<Option<String>, String> {
+async fn pushed_ref(dir: &Path, dry_run: &[&str], head: &str) -> Result<Option<String>, String> {
     let (ok, stdout, stderr) = git_output(dir, dry_run).await?;
     let text = String::from_utf8_lossy(&stdout);
     let mut targets = text.lines().filter_map(|line| {
@@ -1040,10 +1158,12 @@ async fn git_output(dir: &Path, args: &[&str]) -> Result<(bool, Vec<u8>, String)
     Ok((out.status.success(), out.stdout, err))
 }
 
-/// Open a pull request for the current branch with `gh`.
+/// Open a pull request for the current branch with `gh`. `from`: the branch and commit the
+/// user confirmed.
 pub async fn create_pr(
     provider: &str,
     id: &str,
+    from: Option<(&str, &str)>,
     title: &str,
     body: &str,
 ) -> Result<String, String> {
@@ -1054,6 +1174,14 @@ pub async fn create_pr(
     let cwd = crate::remote::board_cwd(provider, id)
         .await
         .ok_or("not_found")?;
+    if let Some((branch, commit)) = from {
+        let dir = Path::new(&cwd);
+        let named = revision(dir, &format!("refs/heads/{branch}")).await;
+        let head = git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).await?;
+        if String::from_utf8_lossy(&head).trim() != branch || named.as_deref() != Some(commit) {
+            return Err("push_changed".into());
+        }
+    }
     let bin = crate::platform::find_cli_binary("gh").ok_or("no_gh")?;
     create_pr_at(&bin, Path::new(&cwd), title, body).await
 }
@@ -1083,6 +1211,20 @@ pub(crate) async fn git_plain(dir: &Path, args: &[&str]) -> Result<Vec<u8>, Stri
     git_plain_index(dir, args, None).await
 }
 
+/// How long one Git command may take (hooks and the network included).
+fn git_limit() -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = GIT_LIMIT.with(std::cell::Cell::get) {
+        return limit;
+    }
+    Duration::from_secs(120)
+}
+
+#[cfg(test)]
+thread_local! {
+    static GIT_LIMIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
 async fn git_plain_index(
     dir: &Path,
     args: &[&str],
@@ -1099,8 +1241,7 @@ async fn git_plain_index(
     }
     // A successful commit/push remains successful even when its hook printed
     // more than the retained output limit; drain instead of killing the command.
-    let (out, _) =
-        capture_command(&mut cmd, Duration::from_secs(120), MAX_DIFF, false, "git").await?;
+    let (out, _) = capture_command(&mut cmd, git_limit(), MAX_DIFF, false, "git").await?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let outp = String::from_utf8_lossy(&out.stdout);
@@ -1393,7 +1534,17 @@ mod tests {
             assert!(commit_dir(&repo, "a link").await.is_err());
             std::fs::remove_file(repo.join("f")).unwrap();
         }
-        std::fs::write(repo.join("f"), "resolved\n").unwrap();
+        // One marker left behind is enough, whichever it is.
+        std::fs::write(repo.join(".git/info/attributes"), "").unwrap();
+        for left in ["=======", "||||||| base", ">>>>>>> side"] {
+            std::fs::write(repo.join("f"), format!("main\n{left}\nside\n")).unwrap();
+            let refused = commit_dir(&repo, "left over").await.unwrap_err();
+            assert!(
+                refused.contains("not resolved yet: f."),
+                "{left}: {refused}"
+            );
+        }
+        std::fs::write(repo.join("f"), "resolved\n======== not a marker\n").unwrap();
 
         assert_eq!(
             commit_dir(&repo.join("sub"), "partial").await.unwrap_err(),
@@ -1444,6 +1595,64 @@ mod tests {
                 .is_empty()
         );
         std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_commit_never_undoes_a_commit_or_what_someone_else_staged() {
+        use std::os::unix::fs::PermissionsExt;
+        let _slot = crate::sessions::owned::test_gate::slot().await;
+        let repo = std::env::temp_dir().join(format!("seeagents-late-{}", uuid::Uuid::new_v4()));
+        test_repo(&repo);
+        std::fs::write(repo.join("a"), "base\n").unwrap();
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "-qm", "base"]);
+        let hooks = repo.join(".git/no-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = |name: &str, script: &str| {
+            let hook = hooks.join(name);
+            std::fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let status = async || {
+            let out = git(&repo, &["status", "--porcelain"]).await.unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        };
+        // The commit is made; the hook after it never ends.
+        hook("post-commit", "sleep 60");
+        std::fs::write(repo.join("a"), "two\n").unwrap();
+        GIT_LIMIT.with(|l| l.set(Some(Duration::from_secs(6))));
+        let made = commit_dir(&repo, "two").await;
+        GIT_LIMIT.with(|l| l.set(None));
+        let head = git(&repo, &["rev-parse", "--short", "HEAD"]).await.unwrap();
+        assert_eq!(made.unwrap(), String::from_utf8_lossy(&head).trim());
+        assert_eq!(status().await, "");
+        std::fs::remove_file(hooks.join("post-commit")).unwrap();
+
+        // While a refused commit ran, another Git command staged something.
+        let index = repo.join(".git/index");
+        let other = repo.join(".git/other-index");
+        std::fs::write(repo.join("b"), "theirs\n").unwrap();
+        std::fs::copy(&index, &other).unwrap();
+        git_plain_index(&repo, &["add", "b"], Some(&other))
+            .await
+            .unwrap();
+        std::fs::write(repo.join("a"), "three\n").unwrap();
+        hook("pre-commit", "cp .git/other-index .git/index; exit 1");
+        assert!(commit_dir(&repo, "refused").await.is_err());
+        assert_eq!(status().await, " M a\nA  b\n");
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn a_push_address_is_shown_without_its_login() {
+        for (url, shown) in [
+            ("https://me:secret@host/a/b.git", "https://host/a/b.git"),
+            ("https://host/a@b.git", "https://host/a@b.git"),
+            ("git@host:a/b.git", "git@host:a/b.git"),
+        ] {
+            assert_eq!(without_login(url), shown);
+        }
     }
 
     #[tokio::test]
@@ -1497,6 +1706,21 @@ mod tests {
             git(&repo, &["rev-parse", "HEAD"]).await.unwrap()
         );
         run(&repo, &["config", "--unset", "branch.other.pushRemote"]);
+
+        // Only what was confirmed is pushed: a newer commit has to be confirmed again.
+        let (seen, _) = resolve_push(&repo).await.unwrap();
+        assert_eq!(
+            (seen.branch.as_str(), seen.target.as_str()),
+            ("other", "refs/heads/other")
+        );
+        assert_eq!(seen.url, origin.to_str().unwrap());
+        run(&repo, &["commit", "-q", "--allow-empty", "-m", "later"]);
+        assert_eq!(
+            push_confirmed(&repo, &seen).await.unwrap_err(),
+            "push_changed"
+        );
+        run(&repo, &["reset", "-q", "--hard", "HEAD~1"]);
+        push_confirmed(&repo, &seen).await.unwrap();
 
         // `matching`: `main` is behind the remote, which must not stop `other`.
         run(&repo, &["config", "push.default", "matching"]);

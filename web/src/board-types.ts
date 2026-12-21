@@ -392,6 +392,16 @@ export interface ApprovalQuestion {
 }
 
 /** `GET /api/sessions/{provider}/{id}/git` */
+/** What a push would send, and where (`GET …/git/push`). */
+export interface PushTarget {
+  branch: string;
+  commit: string;
+  remote: string;
+  url: string;
+  /** `refs/heads/…` on the remote. */
+  target: string;
+}
+
 export interface GitStatus {
   branch: string | null;
   ahead: number;

@@ -18,6 +18,8 @@ const GENERIC = new Set([
 const KNOWN: Record<string, TKey> = {
   session_not_shared: 'phoneApp.notShared',
   start_unconfirmed: 'library.err.startUnconfirmed',
+  push_changed: 'git.pushChanged',
+  no_push_target: 'git.noPushTarget',
 };
 
 /**

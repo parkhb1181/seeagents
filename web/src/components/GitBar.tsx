@@ -7,9 +7,8 @@ import { useSettings } from '../state/app';
 import { phoneMode } from '../lib/phone';
 import { useT, type TFn, type TKey } from '../i18n';
 import { fencedBlock, splitDraft } from '../lib/diff';
-import type { BoardSession, ChatEvent, GitStatus, PaneRef, PrComment } from '../types';
-
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+import { errorText } from '../lib/apiError';
+import type { BoardSession, ChatEvent, GitStatus, PaneRef, PrComment, PushTarget } from '../types';
 
 /**
  * Branch, pull request and CI checks of the session's folder, with commit / push /
@@ -47,6 +46,7 @@ export function GitBar({
   onChanged: () => void;
 }) {
   const { t } = useT();
+  const errText = (e: unknown) => errorText(t, e);
   const { settings } = useSettings();
   const [git, setGit] = useState<GitStatus | null>(null);
   const [busy, setBusy] = useState(false);
@@ -57,7 +57,8 @@ export function GitBar({
   const [prForm, setPrForm] = useState(false);
   const [draft, setDraft] = useState<{ kind: 'commit' | 'pr'; tag: string } | null>(null);
   const [stagedOnly, setStagedOnly] = useState(true);
-  const [confirm, setConfirm] = useState<'push' | 'pr' | null>(null);
+  // What is asked about is what is sent: the server refuses when it changed meanwhile.
+  const [confirm, setConfirm] = useState<{ kind: 'push' | 'pr'; to: PushTarget } | null>(null);
   const desktop = !phoneMode();
   useEffect(() => {
     if (!draft) return;
@@ -100,6 +101,14 @@ export function GitBar({
         onChanged();
       },
       (e: unknown) => { setMsg({ ok: false, text: errText(e) }); void load(); onChanged(); },
+    ).finally(() => setBusy(false));
+  };
+  const ask = (kind: 'push' | 'pr') => {
+    setBusy(true);
+    setMsg(null);
+    api.gitPushTarget(pane.provider, pane.id).then(
+      (to) => setConfirm({ kind, to }),
+      (e: unknown) => setMsg({ ok: false, text: errText(e) }),
     ).finally(() => setBusy(false));
   };
   const checks = git.pr?.checks ?? [];
@@ -200,7 +209,7 @@ export function GitBar({
         </span>
       )}
       {desktop && !dirty && (git.ahead > 0 || git.behind === 0) && (
-        <Button type="button" disabled={busy || blocked} onClick={() => setConfirm('push')}>
+        <Button type="button" disabled={busy || blocked} onClick={() => ask('push')}>
           <Upload size={13} aria-hidden="true" /> {t('git.push')}
         </Button>
       )}
@@ -214,21 +223,27 @@ export function GitBar({
             <textarea className="input" aria-label={t('git.prBody')} placeholder={t('git.prBody')} rows={3} readOnly={draft?.kind === 'pr'} value={prBody} onChange={(e) => setPrBody(e.target.value)} />
             <div className="review-actions">
               <Button disabled={busy || blocked || !!draft} onClick={() => void requestDraft('pr')}>{t('git.draftPr')}</Button>
-              <Button variant="primary" disabled={busy || blocked || !!draft || !prTitle.trim()} onClick={() => setConfirm('pr')}>{t('git.openPr')}</Button>
+              <Button variant="primary" disabled={busy || blocked || !!draft || !prTitle.trim()} onClick={() => ask('pr')}>{t('git.openPr')}</Button>
             </div>
           </div>}
         </>
       )}
       {draft && <span className="muted small" role="status">{t('git.draftWaiting')} <Button onClick={() => setDraft(null)}>{t('common.cancel')}</Button></span>}
       {msg && <span className={msg.ok ? 'muted small' : 'inline-error small'}>{msg.text}</span>}
-      {confirm && <Dialog title={t(confirm === 'push' ? 'git.push' : 'git.openPr')} onClose={() => setConfirm(null)}>
-        <p>{confirm === 'push' ? t('git.confirmPush', { branch }) : t('git.confirmPr', { branch, title: prTitle })}</p>
+      {confirm && <Dialog title={t(confirm.kind === 'push' ? 'git.push' : 'git.openPr')} onClose={() => setConfirm(null)}>
+        <p>{confirm.kind === 'push' ? t('git.confirmPush', { branch: confirm.to.branch }) : t('git.confirmPr', { branch: confirm.to.branch, title: prTitle })}</p>
+        <dl className="handoff-folder small">
+          <div><dt>{t('git.pushCommit')}</dt><dd>{confirm.to.commit.slice(0, 10)}</dd></div>
+          <div><dt>{t('git.pushTo')}</dt><dd>{confirm.to.target.replace(/^refs\/heads\//, '')} · {confirm.to.url}</dd></div>
+        </dl>
         <div className="btn-row">
           <Button variant="primary" disabled={busy || blocked || dirty} onClick={() => {
+            const { kind, to } = confirm;
             setConfirm(null);
-            if (confirm === 'push') act(api.gitPush(pane.provider, pane.id), () => t('git.pushed'));
-            else act(api.gitPush(pane.provider, pane.id).then(() => api.gitPr(pane.provider, pane.id, prTitle.trim(), prBody)), (v) => { setPrForm(false); return t('git.prOpened', { url: v.url }); });
-          }}>{t(confirm === 'push' ? 'git.push' : 'git.openPr')}</Button>
+            const pushed = api.gitPush(pane.provider, pane.id, to);
+            if (kind === 'push') act(pushed, () => t('git.pushed'));
+            else act(pushed.then(() => api.gitPr(pane.provider, pane.id, prTitle.trim(), prBody, to)), (v) => { setPrForm(false); return t('git.prOpened', { url: v.url }); });
+          }}>{t(confirm.kind === 'push' ? 'git.push' : 'git.openPr')}</Button>
           <Button data-dialog-initial onClick={() => setConfirm(null)}>{t('common.cancel')}</Button>
         </div>
       </Dialog>}

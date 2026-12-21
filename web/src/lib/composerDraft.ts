@@ -1,4 +1,4 @@
-import { isUnsaved, savedValue, saveValue } from './recoveryStorage';
+import { isUnsaved, newReceiptId, savedValue, savedValueKey, saveValue } from './recoveryStorage';
 /** An image attached to a draft: uploaded once `path` is set; `preview` is its data URL. */
 export interface DraftImage {
   id: number;
@@ -14,26 +14,41 @@ export interface ComposerDraft {
 // Keep full previews only while the window is open. Uploaded files can be read again by name.
 const drafts = new Map<string, ComposerDraft>();
 
+/** What is stored. `moved`: the part a handoff just put behind it, for a composer that has
+ * the draft open in another window. */
+interface SavedDraft extends ComposerDraft { moved?: ComposerDraft & { id: string } }
+
+const slotOf = (key: string) => 'draft:' + key;
+const sameDraft = (a: ComposerDraft, b: ComposerDraft) => a.text === b.text
+  && a.images.length === b.images.length && a.images.every((image, i) => image.path === b.images[i].path);
+const withoutPreviews = (images: DraftImage[]) => images.map(({ id, path }) => ({ id, path, preview: '' }));
+export const joinDraft = (...parts: (string | undefined)[]) => parts.filter(part => part?.trim()).join('\n\n');
+
 /**
  * The unsent draft of session `key`. Opening another session in the pane unmounts its
  * composer; the draft and its attachments come back when the session is shown again.
  */
 export function readDraft(key: string): ComposerDraft | undefined {
   const current = drafts.get(key);
-  if (current) return current;
-  const saved = savedValue<ComposerDraft>('draft:' + key);
-  if (saved) drafts.set(key, saved);
-  return saved;
+  // Not stored: this window has the only copy.
+  if (current && (isUnsaved(slotOf(key)) || !savedValueKey(slotOf(key)))) return current;
+  // Another window may have changed, sent or moved it since.
+  const saved = savedValue<SavedDraft>(slotOf(key));
+  if (!saved) { drafts.delete(key); return; }
+  if (current && sameDraft(current, saved)) return current;
+  const draft = { text: saved.text, images: saved.images };
+  drafts.set(key, draft);
+  return draft;
 }
 
 /**
  * Remember the draft of session `key`; an empty one (sent or cleared) is forgotten.
  * `false`: it is only in memory (storage full).
  */
-export function saveDraft(key: string, text: string, images: DraftImage[]): boolean {
+export function saveDraft(key: string, text: string, images: DraftImage[], moved?: ComposerDraft): boolean {
   // An upload still in flight has no path yet: it cannot come back.
   const kept = images.filter((image) => image.path);
-  const slot = 'draft:' + key;
+  const slot = slotOf(key);
   if (!text && !kept.length) {
     if (drafts.delete(key)) return saveValue(slot) !== false;
     return true;
@@ -41,23 +56,46 @@ export function saveDraft(key: string, text: string, images: DraftImage[]): bool
     const old = drafts.get(key);
     if (old?.text === text && old.images.length === kept.length && kept.every((img,i) => img === old.images[i]) && !isUnsaved(slot)) return true;
     drafts.set(key, { text, images: kept });
-    return saveValue(slot, { text, images: kept.map(({ id, path }) => ({ id, path, preview: '' })) }) !== false;
+    const saved: SavedDraft = { text, images: withoutPreviews(kept) };
+    if (moved) saved.moved = { id: newReceiptId(), text: moved.text, images: withoutPreviews(moved.images) };
+    return saveValue(slot, saved) !== false;
   }
+}
+
+type AddDraft = (draft: ComposerDraft) => void;
+const composers = new Map<string, AddDraft>();
+
+/** An open composer of session `key`: `add` puts a draft a handoff brings behind its text. */
+export function watchDraft(key: string, add: AddDraft): () => void {
+  composers.set(key, add);
+  let last: string | undefined;
+  const changed = (e: StorageEvent) => {
+    if (!e.key || e.key !== savedValueKey(slotOf(key))) return;
+    const moved = savedValue<SavedDraft>(slotOf(key))?.moved;
+    if (!moved || moved.id === last) return;
+    last = moved.id;
+    add(moved);
+  };
+  window.addEventListener('storage', changed);
+  return () => {
+    window.removeEventListener('storage', changed);
+    if (composers.get(key) === add) composers.delete(key);
+  };
 }
 
 /**
  * After a handoff: what was being written goes on in the session the conversation moved
- * to, behind anything already written there. Call it before that session's composer opens.
+ * to, behind anything already written there. Only one window finds it still there.
  */
 export function moveDraft(from: string, to: string) {
   const draft = readDraft(from);
   // `/handoff …` itself is what was typed to get here.
   if (!draft || from === to || /^\s*\/handoff\b/.test(draft.text)) return;
   const there = readDraft(to);
-  const text = [there?.text, draft.text].filter(part => part?.trim()).join('\n\n');
   const images = [...(there?.images ?? []), ...draft.images].map((image, i) => ({ ...image, id: i + 1 }));
   // Not saved there (storage full): shown there, but the saved copy stays where it is.
-  if (saveDraft(to, text, images)) saveDraft(from, '', []);
+  if (saveDraft(to, joinDraft(there?.text, draft.text), images, draft)) saveDraft(from, '', []);
+  composers.get(to)?.(draft);
 }
 
 /**

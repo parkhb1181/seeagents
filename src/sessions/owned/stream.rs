@@ -745,9 +745,9 @@ fn end_process(run: &Owned) {
 pub(crate) fn can_suggest(bin: &Path) -> bool {
     type Known = HashMap<std::path::PathBuf, (Option<std::time::SystemTime>, bool)>;
     static KNOWN: LazyLock<std::sync::Mutex<Known>> = LazyLock::new(Default::default);
-    // Test programs stand in for `claude` and know nothing of `--help`.
+    // Test programs stand in for `claude` and know nothing of `--help`: a file says so.
     if cfg!(test) {
-        return false;
+        return bin.with_file_name("suggests").exists();
     }
     let changed = std::fs::metadata(bin).and_then(|m| m.modified()).ok();
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());

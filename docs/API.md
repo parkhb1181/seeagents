@@ -307,16 +307,17 @@ A live registered Claude session can appear before its transcript is available.
 | Route | Request | Result |
 |---|---|---|
 | `GET /api/schedules` | — | Array of schedule views. |
+| `GET /api/schedules/lost` | — | `{ lost }`: why some saved schedules are missing from the list, or `null`. |
 | `POST /api/schedules` | Schedule input | Creates a schedule and returns its view. |
 | `PUT /api/schedules/{id}` | Full schedule input | Replaces editable fields and returns the updated view. |
 | `DELETE /api/schedules/{id}` | — | Deletes the schedule and returns `{ ok: true }`. |
 | `POST /api/schedules/{id}/enabled` | `{ enabled: true }` or `{ enabled: false }` | Returns the updated view. |
 | `POST /api/schedules/{id}/run` | — | Attempts a run immediately, even for a disabled schedule. Returns the updated view. Check `last_error` for launch failures. |
 
-Schedule input requires `name`, `provider` (`claude` or `codex`), an existing `cwd`, a
+Schedule input requires `name`, `provider` (`claude`, `codex` or `antigravity`), an existing `cwd`, a
 nonempty `prompt`, and `when`. Optional fields are `model`, `effort`, `enabled` (default true)
-and `resume: { session_id }`. The current scheduler can fall back to opening the app and
-copying the prompt when asked to resume an existing session. A view adds `id`, `created_at`,
+and `resume: { session_id }`. Resuming needs the
+provider's CLI: a schedule never opens the app or uses the clipboard. A view adds `id`, `created_at`,
 `last_run`, `last_error`, `runs` and `next_run`. An unknown ID returns `404 not_found`.
 
 | `when.kind` | Other fields |

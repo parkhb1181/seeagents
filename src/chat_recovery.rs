@@ -28,6 +28,8 @@ pub struct Cursor {
 pub struct Journal {
     path: PathBuf,
     key: Key,
+    /// The key is not the one the saved replies were written with, nor kept.
+    for_this_run: bool,
 }
 
 pub enum Claim {
@@ -57,21 +59,15 @@ impl Journal {
         Self {
             path: dir.join("chat-recovery.sqlite3"),
             key: key(token, b"seeagents-chat-journal-v1"),
+            for_this_run: false,
         }
     }
 
-    /// One for this run only, beside the saved one, which stays as it is: its key could not
-    /// be read.
+    /// With a key for this run only: the real one could not be read or kept. A request made
+    /// before is still known, and refused; the saved replies stay as they are.
     pub fn for_this_run(dir: &Path, token: &str) -> Self {
-        let path = dir.join("chat-recovery-run.sqlite3");
-        // What an earlier run left there has no key any more.
-        for suffix in ["", "-journal", "-wal", "-shm"] {
-            let mut name = path.clone().into_os_string();
-            name.push(suffix);
-            let _ = std::fs::remove_file(name);
-        }
         Self {
-            path,
+            for_this_run: true,
             ..Self::new(dir, token)
         }
     }
@@ -121,6 +117,9 @@ impl Journal {
     }
 
     pub fn save_reply(&self, session: &str, snap: &Snapshot, observed: i64) -> Result<()> {
+        if self.for_this_run {
+            return Ok(());
+        }
         let db = self.db()?;
         let generation = snap.generation.to_string();
         let version = i64::try_from(snap.version).map_err(failure)?;
@@ -388,14 +387,29 @@ impl ReplyCheckpoints {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_is_not_repeated_while_the_key_cannot_be_read() {
+        let dir = std::env::temp_dir().join(format!("seeagents-keyless-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (id, request) = (uuid::Uuid::new_v4(), serde_json::json!({ "prompt": "hi" }));
+        let journal = Journal::new(&dir, "real");
+        assert!(matches!(journal.claim_start(id, &request), Ok(Claim::New)));
+        let keyless = Journal::for_this_run(&dir, "other");
+        assert!(keyless.claim_start(id, &request).is_err());
+        let next = uuid::Uuid::new_v4();
+        assert!(matches!(
+            keyless.claim_start(next, &request),
+            Ok(Claim::New)
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     use serde_json::json;
     #[test]
     fn a_new_session_is_started_once_for_one_receipt() {
         let dir = std::env::temp_dir().join(format!("seeagents-start-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let journal = Journal::new(&dir, "fixture key");
-        // Without its key, a run keeps its own journal and leaves this one alone.
-        assert_ne!(Journal::for_this_run(&dir, "other").path, journal.path);
         let id = uuid::Uuid::new_v4();
         let ask = json!({"provider": "claude", "prompt": "hi"});
         assert!(matches!(journal.claim_start(id, &ask), Ok(Claim::New)));

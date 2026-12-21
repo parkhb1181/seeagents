@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { carryOver } from './handoffCarry';
 import { readDraft, saveDraft } from './composerDraft';
 import * as storage from './recoveryStorage';
-import { changeQueued, confirmQueued, enqueue, queueEntries, waitingIds } from './sessionQueue';
+import { changeQueued, confirmQueued, enqueue, queueEntries, saveDraftMode, savedDraftMode, waitingIds } from './sessionQueue';
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
@@ -28,6 +28,18 @@ it('brings a draft that cannot be saved only once, however often it is tried', a
   await go();
   expect(readDraft('codex:disk')?.text).toBe('text');
   expect(readDraft('claude:disk')).toBeUndefined();
+});
+
+it('keeps the draft a new session when it was one', async () => {
+  vi.stubGlobal('navigator', {});
+  const rows = new Map<string, unknown>();
+  vi.spyOn(storage, 'savedValue').mockImplementation(name => rows.get(name) as never);
+  vi.spyOn(storage, 'saveValue').mockImplementation((name, value) => { rows.set(name, value); return true; });
+  saveDraft('claude:mode', 'start over', []);
+  saveDraftMode('claude:mode', 'new');
+  await carryOver({ provider: 'claude', id: 'mode' }, { provider: 'codex', id: 'mode' });
+  expect(savedDraftMode('codex:mode')).toBe('new');
+  expect(savedDraftMode('claude:mode')).toBeNull();
 });
 
 it('sends on only the messages the handoff was confirmed with', async () => {

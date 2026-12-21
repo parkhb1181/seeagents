@@ -28,10 +28,11 @@ import { copyText, recallStep, resumeCommand } from '../lib/actions';
 import { canStopTurn, deliveredTo } from '../lib/pane';
 import { PaneAsks } from './Approvals';
 import { useModelCatalog } from './useModelCatalog';
-import { hasRecoveryRow, prepareRecovery } from '../lib/recoveryStorage';
+import { hasRecoveryRow, prepareRecovery, savedValue, saveValue } from '../lib/recoveryStorage';
+import type { DraftPicks } from '../lib/perm';
 import { useUnsaved } from '../lib/useUnsaved';
 import { startSession } from '../lib/startSession';
-import { freshInsert, readDraft, saveDraft, type DraftImage, joinDraft, watchDraft } from '../lib/composerDraft';
+import { freshInsert, readDraft, saveDraft, type DraftImage, joinDraft, joinMoved, watchDraft } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 import { SessionAgents, type OpenAgent } from './AgentsButton';
 import { errorText } from '../lib/apiError';
@@ -208,7 +209,8 @@ export const SessionComposer = memo(function SessionComposer({
   // Set by a queued `/fork` or `/new`: only then do queued messages take that mode.
   const [modeFromQueue, setModeFromQueue] = useState(queuedBefore !== null);
   const queueMode = queuedMessageMode({ fork: forkNext, fresh: newNext, fromQueue: modeFromQueue });
-  const draftPermission = useDraftPermissions(session.provider, phoneActive && phoneReady && newNext);
+  const [permissionBefore] = useState(() => modeBefore === 'new' ? savedValue<DraftPicks>('draft-permission:' + sessionKey(session)) : undefined);
+  const draftPermission = useDraftPermissions(session.provider, phoneActive && phoneReady && newNext, permissionBefore);
   const attaching = images.filter(image => !image.path).length;
   /** The draft put aside while a command from the + menu is typed. */
   const menuDraft = useRef<{ text: string; start: number; end: number } | null>(null);
@@ -249,7 +251,11 @@ export const SessionComposer = memo(function SessionComposer({
   // What a handoff confirmed later brings along, also through another window.
   useEffect(() => watchDraft(key, added => {
     if (menuDraft.current) menuDraft.current.text = joinDraft(menuDraft.current.text, added.text);
-    else setText(current => joinDraft(current, added.text));
+    else setText(current => joinMoved(current, added.text));
+    if (added.mode && !input.current?.value) {
+      setNewNext(added.mode === 'new');
+      setForkNext(added.mode === 'fork');
+    }
     if (added.images.length) setImages(list => [...list, ...added.images.map(image => ({ ...image, id: ++imageSeq.current }))]);
   }), [key]);
   // While a command is typed over the draft (+ menu), the draft itself is what to keep.
@@ -257,7 +263,16 @@ export const SessionComposer = memo(function SessionComposer({
   useEffect(() => saveQueueMode(key, queueMode), [key, queueMode]);
   const draftMode = modeFromQueue ? null : newNext ? 'new' : forkNext ? 'fork' : null;
   useEffect(() => saveDraftMode(key, draftMode), [key, draftMode]);
-  const unsaved = useUnsaved('draft:' + key);
+  const { draft: pickedPermission, inherited: inheritedPermission } = draftPermission;
+  useEffect(() => {
+    if (!newNext) saveValue('draft-permission:' + key);
+    // Nothing yet: the choices are still loading.
+    else if (pickedPermission) saveValue('draft-permission:' + key, { picked: pickedPermission, inherited: inheritedPermission });
+  }, [key, newNext, pickedPermission, inheritedPermission]);
+  // Without its mode the draft would go elsewhere after a restart, and a start repeated
+  // then without its request id could run twice.
+  const [draftUnsaved, modeUnsaved, startUnsaved] = [useUnsaved('draft:' + key), useUnsaved('draft-mode:' + key), useUnsaved('start:' + key)];
+  const unsaved = draftUnsaved || modeUnsaved || startUnsaved;
   const goWindow = useFocusWindow(session, setNotice);
   const models = useModelCatalog('shared', phoneActive && phoneReady);
   const { meta, update } = useSessionMeta();
@@ -633,6 +648,7 @@ export const SessionComposer = memo(function SessionComposer({
         // `onSwitch` replaces this composer before its own save would run.
         saveQueueMode(key, null);
         saveDraftMode(key, null);
+        saveValue('draft-permission:' + key);
         // Known at once (Claude): show the new conversation here, keeping the chosen model.
         const chosen = startChoice(options);
         if (r.session_id && chosen) update(sessionKey({ provider: session.provider, id: r.session_id }), chosen);

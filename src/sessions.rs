@@ -2934,7 +2934,8 @@ pub async fn codex_goal(id: &str, command: GoalCommand) -> Result<Value, String>
 type Wanted = Box<dyn Fn() -> bool + Send + Sync>;
 
 tokio::task_local! {
-    /// Set by [`while_wanted`]: whether the prompt being sent in this task still should be.
+    /// Set by [`while_wanted`] for a schedule: whether the prompt being sent in this task still
+    /// should be.
     static WANTED: Wanted;
 }
 
@@ -3200,6 +3201,14 @@ async fn send_prompt_inner(
         return Err("Forking a session requires a CLI that supports it.".into());
     }
 
+    // Nobody is there to paste it: a schedule must not take over the clipboard.
+    if WANTED.try_with(|_| ()).is_ok() {
+        return Err(format!(
+            "{} needs its CLI for a scheduled message",
+            req.provider.display_name()
+        )
+        .into());
+    }
     // Fallback when the CLI is missing (Antigravity without `agy`): copy to clipboard & focus app ONLY.
     // Never auto-paste or press Enter into an unverified conversation window (prevents context pollution).
     let resp = open_native_app(OpenNativeAppReq {
@@ -3343,7 +3352,6 @@ pub(crate) async fn try_start_session(
         dir = crate::worktree::create(&dir, name, req.worktree_base.as_deref()).await?;
     }
     let created = worktree.map(|_| dir.clone());
-    check_wanted()?;
     start_session_in(req, &bin, dir, &prompt).await.map_err(|mut e| {
         if let Some(path) = created {
             e.message = format!("{}. Worktree created at {}. Retry using that directory and omit the new branch name.", e.message, path.display());
@@ -3456,6 +3464,7 @@ async fn start_session_in(
         prompt,
     )
     .await;
+    check_wanted()?;
     // A session SeeAgents holds (see `owned`), started before answering so a failure
     // reaches the user and the new id lets the page open it at once. The one-shot
     // CLI run below only when that way is not available at all.

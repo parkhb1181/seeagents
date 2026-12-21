@@ -371,8 +371,9 @@ pub fn load_or_create_token(data_dir: &Path) -> std::io::Result<String> {
 /// The secret behind the saved chat recovery data and browser drafts. Apart from the API
 /// token, so that replacing the token loses nothing. Earlier versions used the token
 /// itself: the one stored now is taken over, to keep what it encrypted.
-/// `Err`: the real one is there but could not be read. This one is for this run only, and
-/// nothing may be written with it over what the real one encrypted.
+/// `Err`: the real one is there but could not be read, or a first one could not be saved.
+/// This one is for this run only, and nothing may be written with it over what the real one
+/// encrypted.
 pub fn load_or_create_recovery_secret(data_dir: &Path) -> Result<String, String> {
     let path = data_dir.join("recovery-key");
     match std::fs::read(&path) {
@@ -397,6 +398,7 @@ pub fn load_or_create_recovery_secret(data_dir: &Path) -> Result<String, String>
     let secret = read_token(data_dir).unwrap_or_else(|| random_hex(32));
     if let Err(error) = crate::store::write_private(&path, format!("{secret}\n").as_bytes()) {
         tracing::warn!(kind = ?error.kind(), "could not save the recovery key");
+        return Err(secret);
     }
     Ok(secret)
 }

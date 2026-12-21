@@ -21,6 +21,8 @@ export interface SessionEventsState {
   older: OlderState;
   loading: boolean;
   error: Error | null;
+  /** The desktop said so, and has not answered with the conversation since. */
+  notShared?: boolean;
   partial: boolean;
   activeRun: boolean;
   /** The newest page has been read at least once since this view opened (not only a cached copy). */
@@ -74,6 +76,9 @@ export function prefetchSessionEvents(ref: PaneRef): void {
     )
     .finally(() => prefetching.delete(key));
 }
+
+/** Sessions the desktop refused to show this phone. */
+const unshared = new Set<string>();
 
 /** Newest page polled (fast for the focused pane), older pages fetched on demand and merged in. */
 export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, running = false, stopOnMissing = false): SessionEventsState {
@@ -221,9 +226,17 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
   useEffect(() => {
     if (phone && poll.error instanceof ApiError && poll.error.status === 401) clearPhoneSnapshots();
   }, [phone, poll.error]);
-  const notShared = phone && isNotShared(poll.error);
+  const refused = phone && isNotShared(poll.error);
+  // Stays so when a later read fails for another reason, also in a pane opened again.
+  const [, setRefusedOnce] = useState(0);
+  const notShared = refused || (phone && unshared.has(key));
   useEffect(() => {
-    if (!notShared) return;
+    if (refused || poll.error || !page || !unshared.delete(key)) return;
+    setRefusedOnce(n => n + 1);
+  }, [refused, poll.error, page, key]);
+  useEffect(() => {
+    if (!refused) return;
+    unshared.add(key);
     // No longer shared with this phone: what it already read goes as well.
     readGeneration.current++;
     paging.current?.abort();
@@ -234,7 +247,7 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
     eventsCache.delete(key);
     forgetRemembered();
     forgetPhoneConversation({ provider, id });
-  }, [notShared, key, provider, id, commitHistory]);
+  }, [refused, key, provider, id, commitHistory]);
 
   // Expanded bodies belong to one session and privacy setting. The hash
   // from the clipped record also guards against a file rewritten in place.
@@ -296,6 +309,7 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
       older,
       loading: poll.loading,
       error: poll.error,
+      notShared,
       partial,
       activeRun,
       synced,
@@ -304,6 +318,6 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
       loadEarlier,
       refresh,
     }),
-    [displayed, readMore, hasOlder, cursor, earlierRevision, older, poll.loading, poll.error, partial, activeRun, synced, verifiedThrough, loadEarlier, refresh],
+    [displayed, readMore, hasOlder, cursor, earlierRevision, older, poll.loading, poll.error, notShared, partial, activeRun, synced, verifiedThrough, loadEarlier, refresh],
   );
 }

@@ -970,36 +970,52 @@ async fn marker_sizes(
 
 /// `git add -A` marks every conflict as resolved. Refuse while a file still has conflict
 /// markers, or when only the user can say whether it is resolved (one side deleted it, or
-/// it is not text): staging that file says so.
+/// it is not text, or it is still exactly our side): staging that file says so.
 async fn refuse_unresolved(dir: &Path) -> Result<(), String> {
     let listed = git(dir, &["ls-files", "-u", "-z", "--full-name", "--", "."]).await?;
     let top = crate::git_ops::toplevel(dir).await?;
     // `<mode> <object> <stage>\t<path>`, one per side.
     let mut sides: std::collections::BTreeMap<String, Vec<u8>> = Default::default();
+    let mut ours = std::collections::BTreeMap::new();
     for row in listed.split(|b| *b == 0).filter(|row| !row.is_empty()) {
         let row = String::from_utf8_lossy(row);
         if let Some((info, path)) = row.split_once('\t') {
             let stage = info.bytes().last().unwrap_or_default();
             sides.entry(path.to_owned()).or_default().push(stage);
+            if stage == b'2' {
+                let object = info.split(' ').nth(1).unwrap_or_default();
+                ours.insert(path.to_owned(), object.to_owned());
+            }
         }
     }
     if sides.is_empty() {
         return Ok(());
     }
     let sizes = marker_sizes(&top, &sides.keys().cloned().collect::<Vec<_>>()).await?;
-    let open: Vec<String> = tokio::task::spawn_blocking(move || {
-        sides
+    let folder = top.clone();
+    let (mut open, plain): (Vec<String>, Vec<String>) = tokio::task::spawn_blocking(move || {
+        let open = |path: &str, stages: &[u8]| {
+            let both = stages.contains(&b'2') && stages.contains(&b'3');
+            let size = sizes.get(path).copied().unwrap_or(7);
+            !both || size == 0 || still_conflicted(&folder.join(path), size)
+        };
+        let paths = sides
             .into_iter()
-            .filter(|(path, stages)| {
-                let both = stages.contains(&b'2') && stages.contains(&b'3');
-                let size = sizes.get(path).copied().unwrap_or(7);
-                !both || size == 0 || still_conflicted(&top.join(path), size)
-            })
-            .map(|(path, _)| path)
-            .collect()
+            .map(|(path, stages)| (open(&path, &stages), path));
+        let (open, plain): (Vec<_>, Vec<_>) = paths.partition(|(open, _)| *open);
+        let names = |list: Vec<(bool, String)>| list.into_iter().map(|(_, path)| path).collect();
+        (names(open), names(plain))
     })
     .await
     .map_err(|e| e.to_string())?;
+    // Git leaves our side as it was where it cannot write markers (the other side is
+    // binary, say): adding it would drop theirs without a word.
+    for path in plain {
+        let now = git(&top, &["hash-object", "--", &path]).await?;
+        if ours.get(&path).map(String::as_bytes) == Some(now.trim_ascii()) {
+            open.push(path);
+        }
+    }
     if open.is_empty() {
         return Ok(());
     }
@@ -1631,6 +1647,10 @@ mod tests {
         // Also once the attribute they were made with is gone.
         std::fs::remove_file(repo.join(".git/info/attributes")).unwrap();
         let refused = commit_dir(&repo, "longer").await.unwrap_err();
+        assert!(refused.contains("not resolved yet: f."), "{refused}");
+        // Still our side, as Git leaves it when theirs is binary.
+        std::fs::write(repo.join("f"), "main\n").unwrap();
+        let refused = commit_dir(&repo, "ours").await.unwrap_err();
         assert!(refused.contains("not resolved yet: f."), "{refused}");
         std::fs::write(repo.join("f"), "<<< main\nmain\n===\nside\n>>> side\n").unwrap();
         let refused = commit_dir(&repo, "shorter").await.unwrap_err();

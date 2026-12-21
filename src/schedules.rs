@@ -187,6 +187,8 @@ struct Store {
     damaged: Mutex<Option<String>>,
     /// Only some of the saved ones could be read: said for as long as this runs.
     lost: Option<String>,
+    /// Why due schedules cannot start (a full disk, say), while that lasts.
+    stuck: Mutex<Option<String>>,
 }
 
 impl Store {
@@ -229,6 +231,7 @@ impl Store {
             load_error,
             damaged: Mutex::new(damaged),
             lost,
+            stuck: Mutex::default(),
         }
     }
 
@@ -330,9 +333,29 @@ pub fn load_error() -> Option<String> {
         .or_else(|| s.damaged.lock().ok()?.clone())
 }
 
-/// Some of the saved schedules could not be read: `list` has only the others.
+/// Some of the saved schedules could not be read, or due ones cannot start.
 pub fn lost() -> Option<String> {
-    current()?.lost.clone()
+    let s = current()?;
+    let stuck = s.stuck.lock().ok().and_then(|stuck| stuck.clone());
+    stuck.or_else(|| s.lost.clone())
+}
+
+/// Remember whether a due schedule could be marked as started; without that it never is.
+fn note_claim<T>(claimed: &Result<T, String>) {
+    let stuck = match claimed {
+        Ok(_) => None,
+        // Another start, edit or deletion came first.
+        Err(e) if ["not_found", "not_due", "already_starting"].contains(&e.as_str()) => return,
+        Err(e) => {
+            tracing::error!(error = %e, "a due schedule could not be started");
+            Some(format!(
+                "Due schedules cannot start, saving them failed: {e}"
+            ))
+        }
+    };
+    if let Some(mut slot) = current().and_then(|s| s.stuck.lock().ok()) {
+        *slot = stuck;
+    }
 }
 
 pub fn list() -> Vec<ScheduleView> {
@@ -729,6 +752,9 @@ pub async fn tick() {
     stream::iter(ids)
         .for_each_concurrent(4, |id| async move {
             let claimed = tokio::task::spawn_blocking(move || claim(&id, Utc::now(), true)).await;
+            if let Ok(claimed) = &claimed {
+                note_claim(claimed);
+            }
             if let Ok(Ok(s)) = claimed
                 && let Err(error) = start(s, true).await
             {
@@ -967,6 +993,12 @@ mod tests {
         std::fs::write(dir.join(FILE), format!(r#"[{good},{{"id":"s"}}]"#)).unwrap();
         TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
         assert_eq!((load_error(), list().len()), (None, 1));
+        assert!(lost().unwrap().contains("One schedule"));
+        note_claim(&Err::<(), _>("not_due".into()));
+        assert!(lost().unwrap().contains("One schedule"));
+        note_claim(&Err::<(), _>("disk full".into()));
+        assert!(lost().unwrap().contains("disk full"));
+        note_claim(&Ok(()));
         assert!(lost().unwrap().contains("One schedule"));
         std::fs::remove_dir_all(dir).unwrap();
     }

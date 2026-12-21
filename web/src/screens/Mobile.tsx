@@ -43,15 +43,21 @@ export function Mobile() {
       .finally(() => { lock.current = false; setBusy(false); });
   }, []);
 
-  // A fresh QR when the page opens; the phone list is polled while it is open.
+  // A fresh QR when the page opens, unless phone access is off: a QR turns it on, also for
+  // the phones already paired. The phone list is polled while it is open.
   useEffect(() => {
-    newQr();
     let live = true;
+    let first = true;
     const load = () => {
       if (lock.current) return;
       const seq = ++sequence.current;
       api.getRemote().then(
-        r => { if (live && seq === sequence.current) { setRemote(r); setError(r.error ?? null); } },
+        r => {
+          if (!live || seq !== sequence.current) return;
+          setRemote(r); setError(r.error ?? null);
+          if (first && r.enabled) newQr();
+          first = false;
+        },
         e => { if (live && seq === sequence.current) setError(e instanceof Error ? e.message : String(e)); },
       );
     };
@@ -69,6 +75,7 @@ export function Mobile() {
   const expired = offer ? new Date(offer.expires_at).getTime() <= now : false;
   const inactive = offer && remote && (!remote.enabled || remote.offer_expires_at !== offer.expires_at);
   const fresh = offer && !expired && !inactive;
+  const off = !offer && remote?.enabled === false;
   const qrError = offerError ?? error;
   const clock = (iso: string) => fmtTime(iso, lang, settings.clock);
 
@@ -92,13 +99,13 @@ export function Mobile() {
               <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(offer.qr_svg)}`} alt={t('phone.qrAlt')} width={260} height={260} />
             ) : (
               <div className="mobile-qr-empty">
-                <p>{expired ? t('mobile.expired') : inactive ? t('mobile.inactive') : qrError ? pairingError(t, qrError) : t('common.loading')}</p>
+                <p>{expired ? t('mobile.expired') : inactive ? t('mobile.inactive') : qrError ? pairingError(t, qrError) : off && !busy ? t('mobile.off') : t('common.loading')}</p>
               </div>
             )}
             <div className="mobile-qr-foot">
               <span className="muted small">{fresh ? t('phone.expires', { time: clock(offer.expires_at) }) : ''}</span>
-              <button type="button" className="btn" disabled={busy} onClick={newQr}>
-                <RefreshCw size={14} aria-hidden="true" /> {t('mobile.newQr')}
+              <button type="button" className={off ? 'btn btn-primary' : 'btn'} disabled={busy} onClick={newQr}>
+                <RefreshCw size={14} aria-hidden="true" /> {t(off ? 'mobile.turnOn' : 'mobile.newQr')}
               </button>
             </div>
             {qrError && offer && <p className="inline-error" role="alert">{pairingError(t, qrError)}</p>}

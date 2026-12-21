@@ -13,7 +13,7 @@ const REFUSALS = [400, 409, 413, 422];
  * Start a session once. When the answer is lost, starting again from the same place
  * (`from`: the draft or composer) repeats the same request, and the server answers with
  * the session it already started. An answer, also a refusal, ends that; `start_pending`
- * is none: the first request is still being worked on.
+ * is none: the first request is still being worked on. Nor is a refusal without its reason.
  */
 export async function startSession(from: string, payload: NewSession) {
   const slot = 'start:' + from;
@@ -28,7 +28,7 @@ export async function startSession(from: string, payload: NewSession) {
     answered();
     return started;
   } catch (e) {
-    if (e instanceof ApiError && !e.undelivered && REFUSALS.includes(e.status) && e.message !== 'start_pending') answered();
+    if (e instanceof ApiError && !e.undelivered && REFUSALS.includes(e.status) && e.message !== 'start_pending' && !/^HTTP \d+$/.test(e.message)) answered();
     throw e;
   }
 }

@@ -74,8 +74,8 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   }, [folders]);
   const [prompt, setPrompt] = useState(() => readDraft(draftId)?.text ?? '');
   // Without its request id a start repeated after a restart could run twice.
-  const [draftUnsaved, startUnsaved] = [useUnsaved('draft:' + draftId), useUnsaved('start:' + draftId)];
-  const unsaved = draftUnsaved || startUnsaved;
+  const [draftUnsaved, optionsUnsaved, startUnsaved] = [useUnsaved('draft:' + draftId), useUnsaved('options:' + draftId), useUnsaved('start:' + draftId)];
+  const unsaved = draftUnsaved || optionsUnsaved || startUnsaved;
   const input = useRef<HTMLTextAreaElement>(null);
   const pane = useRef<HTMLElement>(null);
   const [configuring, setConfiguring] = useState(saved?.configuring ?? true);

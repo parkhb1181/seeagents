@@ -14,7 +14,9 @@ SeeAgents is local-first. This page lists exactly what it reads, what it sends, 
   credential vault when enabled) — sent only to that provider: to read usage, the account profile and reset
   credits, and, for an account you choose to run sessions with, to sign in its official CLI. For that SeeAgents
   keeps a private login file for the CLI in its own data folder.
-- On a new installation SeeAgents reads no login until you choose **Detect local logins** or add an account. Once
+- On a new installation SeeAgents reads no login until you choose **Detect local logins** or add an account. Where
+  nocap or token-radar, which SeeAgents grew out of, was used before, their saved account list is copied once on
+  the first start and those accounts count as connected. Once
   an account is connected, it looks for these logins by itself when it starts and every 10 minutes after that, for
   the providers turned on in Settings, and adds the accounts it finds. An account you remove is not added again this way; it
   comes back only when you search for logins or connect it yourself.
@@ -45,7 +47,7 @@ setting on:
 - Usage/quota requests to each connected provider's official endpoint (Anthropic, OpenAI, Google), authenticated
   with your own login. Nothing else is attached.
 - Public reset-news requests (codex-reset.com, public community feeds) without any personal data: when the app
-  starts and every 10 minutes while it runs. There is no switch for this yet.
+  starts and at most every 10 minutes while it runs. There is no switch for this yet.
 - Update checks (desktop app, when "Automatic updates" is on): a request for
   `github.com/parkhb1181/seeagents/releases/latest/download/latest.json`. A new version is downloaded in the
   background; it is installed only when you choose to. Nothing about you or your sessions is attached.

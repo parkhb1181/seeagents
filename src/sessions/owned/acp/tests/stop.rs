@@ -317,3 +317,42 @@ time.sleep(20)
     assert!(!outcome.unwrap_err().stopped);
     fake.close().await;
 }
+
+#[tokio::test]
+async fn a_schedule_deleted_while_its_model_is_set_sends_nothing() {
+    let fake = FakeAgy::new(
+        r#"
+prompt = recv()
+record("running", True)
+wait_signal("finish-first")
+result(prompt["id"], {"stopReason": "end_turn"})
+config = recv()
+assert config["method"] == "session/set_config_option"
+record("config", True)
+wait_signal("answer-config")
+result(config["id"], {})
+after = recv()
+record("after", after)
+result(after["id"], {"stopReason": "end_turn"})
+"#,
+    );
+    let id = fake.start("running").await.unwrap();
+    assert_eq!(fake.record("running").await, true);
+    let choice = Choice {
+        model: Some("other-model".into()),
+        ..Choice::default()
+    };
+    let send = async {
+        fake.send_with("deleted", &choice).await.unwrap();
+        Ok(())
+    };
+    let ((), later) = crate::sessions::owned::codex::tracked(send).await.unwrap();
+    fake.signal("finish-first");
+    assert_eq!(fake.record("config").await, true);
+    drop(later);
+    fake.signal("answer-config");
+    fake.send_with("typed", &choice).await.unwrap();
+    let after = fake.record("after").await;
+    assert_eq!(after["params"], prompt_params(&id, "typed"));
+    fake.close().await;
+}

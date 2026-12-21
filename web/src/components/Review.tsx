@@ -158,7 +158,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
           <RefreshCw size={14} aria-hidden="true" />
         </IconButton>
       </header>
-      <GitBar pane={pane} title={title} dirty={states.length > 0 || files.length > 0} staged={states.some((f) => f.staged !== ' ')} blocked={mutating || busy || running} session={session} events={events} revision={data} onInsert={onInsert} onChanged={load} />
+      <GitBar pane={pane} title={title} dirty={states.length > 0 || files.length > 0 || Boolean(data.hidden)} staged={states.some((f) => f.staged !== ' ')} blocked={mutating || busy || running} session={session} events={events} revision={data} onInsert={onInsert} onChanged={load} />
       <div className="review-tools">
         <select className="input" aria-label={t('review.area')} value={area} disabled={mutating} onChange={(e) => setArea(e.target.value as ReviewArea)}>
           <option value="all">{t('review.all')}</option><option value="unstaged">{t('review.unstaged')}</option><option value="staged">{t('review.staged')}</option>
@@ -168,7 +168,8 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
       </div>
       {unsaved && <p className="review-pad inline-error small" role="status">{t('common.unsaved')}</p>}
       {actionError && <p className="review-pad small" role="status">{actionError}</p>}
-      {files.length === 0 && <div className="review-pad"><StateCard title={t('review.clean')} body={area === 'all' ? t('review.cleanBody') : t('review.cleanScope')} /></div>}
+      {Boolean(data.hidden) && <p className="muted small review-pad" role="status">{t('review.hiddenFiles', { n: data.hidden ?? 0 })}</p>}
+      {files.length === 0 && !data.hidden && <div className="review-pad"><StateCard title={t('review.clean')} body={area === 'all' ? t('review.cleanBody') : t('review.cleanScope')} /></div>}
       {data.truncated && <p className="muted small review-pad">{t('review.truncated')}</p>}
       <div className="review-files">
         {outdated.length > 0 && (

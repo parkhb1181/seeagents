@@ -493,6 +493,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         );
     }
 
+    let had_store = data_dir.join("store.json").exists();
     let store = match &opts.data_dir {
         Some(_) => Store::load_from(&data_dir),
         None => Store::load(),
@@ -500,7 +501,9 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     let store = Arc::new(store.with_server_lease(Arc::clone(&lease)));
     let remote = remote::Remote::new(&data_dir);
     let mut current = store.settings().await;
-    if remote.was_limited() && !store.phone_scope_known().await {
+    // Not noted by an earlier version: a store without the setting has its default, but
+    // without any store nobody knows.
+    if remote.was_limited().unwrap_or(!had_store) && !store.phone_scope_known().await {
         // The settings are gone, the paired phones are not.
         current.privacy.local_sessions_only = true;
         let limit = serde_json::json!({ "privacy": { "localSessionsOnly": true } });
@@ -4292,7 +4295,18 @@ async fn post_git_pr(
     Path((provider, id)): Path<(String, String)>,
     Json(req): Json<PrReq>,
 ) -> axum::response::Response {
-    let from = req.branch.as_deref().zip(req.commit.as_deref());
+    let from = match (req.branch.as_deref(), req.commit.as_deref()) {
+        (None, None) => None,
+        (Some(branch), Some(commit)) => Some((branch, commit)),
+        // Half of what was confirmed confirms nothing.
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "branch_and_commit" })),
+            )
+                .into_response();
+        }
+    };
     git_result(
         crate::review::create_pr(
             &provider.to_ascii_lowercase(),
@@ -4836,6 +4850,26 @@ mod tests {
             let url = format!("{}/api/settings", server.url());
             let now = json_of(authed(&server).get(&url).send().await.unwrap()).await;
             assert_eq!(now["privacy"]["localSessionsOnly"], limited);
+        }
+        // Paired with an earlier version, which did not note the limit elsewhere.
+        for lost in [true, false] {
+            server.shutdown().await;
+            let file = dir.join("remote.json");
+            let mut saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            saved.as_object_mut().unwrap().remove("limited");
+            saved["devices"] = json!([{ "id": "p_0123456789abcdef", "name": "Phone",
+                "key": "", "paired_at": "2026-01-01T00:00:00Z", "via": "relay" }]);
+            std::fs::write(&file, saved.to_string()).unwrap();
+            if lost {
+                let _ = std::fs::remove_file(dir.join("store.json"));
+            } else {
+                std::fs::write(dir.join("store.json"), "{}").unwrap();
+            }
+            server = run(quiet(&dir)).await.expect("server starts");
+            let url = format!("{}/api/settings", server.url());
+            let now = json_of(authed(&server).get(&url).send().await.unwrap()).await;
+            assert_eq!(now["privacy"]["localSessionsOnly"], lost);
         }
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);

@@ -373,11 +373,27 @@ pub fn load_or_create_token(data_dir: &Path) -> std::io::Result<String> {
 /// itself: the one stored now is taken over, to keep what it encrypted.
 pub fn load_or_create_recovery_secret(data_dir: &Path) -> String {
     let path = data_dir.join("recovery-key");
-    let stored = std::fs::read_to_string(&path).unwrap_or_default();
-    if valid_token(stored.trim()) {
-        return stored.trim().to_owned();
+    let secret = || read_token(data_dir).unwrap_or_else(|| random_hex(32));
+    match std::fs::read(&path) {
+        Ok(stored) => {
+            let stored = String::from_utf8_lossy(&stored);
+            if valid_token(stored.trim()) {
+                return stored.trim().to_owned();
+            }
+            tracing::error!("the recovery key is damaged; saved chats cannot be read");
+            let aside = data_dir.join(format!("recovery-key.damaged-{}", random_hex(4)));
+            if std::fs::rename(&path, aside).is_err() {
+                return secret();
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            // It is there: never replaced, or what it encrypted would be lost for good.
+            tracing::error!(kind = ?e.kind(), "could not read the recovery key; saved chats are unavailable in this run");
+            return secret();
+        }
     }
-    let secret = read_token(data_dir).unwrap_or_else(|| random_hex(32));
+    let secret = secret();
     if let Err(error) = crate::store::write_private(&path, format!("{secret}\n").as_bytes()) {
         tracing::warn!(kind = ?error.kind(), "could not save the recovery key");
     }
@@ -761,6 +777,19 @@ mod tests {
         assert_eq!(load_or_create_recovery_secret(&dir), old);
         assert_ne!(load_or_create_token(&dir).unwrap(), old);
         assert_eq!(load_or_create_recovery_secret(&dir), old);
+        // There, but not readable for the moment: kept as it is.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key = dir.join("recovery-key");
+            let mode = |mode| {
+                std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            mode(0o000);
+            let _ = load_or_create_recovery_secret(&dir);
+            mode(0o600);
+            assert_eq!(load_or_create_recovery_secret(&dir), old);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

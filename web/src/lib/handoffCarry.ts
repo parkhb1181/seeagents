@@ -11,7 +11,7 @@ import { sessionKey } from './status';
  */
 export async function carryOver(from: PaneRef, to: PaneRef, cwd?: string | null): Promise<number> {
   const [source, target] = [sessionKey(from), sessionKey(to)];
-  const asked = confirmedQueued(source);
+  const asked = confirmedQueued(source, to.provider);
   await moveQueued(source, target, (work, id) => handedOff(work, to, cwd, asked.has(id)));
   moveNotes(source, target);
   const draftLeft = moveDraft(source, target) ? 0 : 1;

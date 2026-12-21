@@ -341,7 +341,8 @@ impl Store {
 
     /// Write what could not be written before.
     pub fn write_again(&self) {
-        let names = std::mem::take(&mut *self.unwritten.lock().unwrap());
+        // Each stays noted until it is written (`persist`): others look at it meanwhile.
+        let names = self.unwritten.lock().unwrap().clone();
         if names.contains(DESKTOPS_FILE) {
             self.persist(DESKTOPS_FILE, &*self.desktops.lock().unwrap());
         }

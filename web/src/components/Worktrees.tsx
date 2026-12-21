@@ -254,6 +254,7 @@ export function WorktreesDialog({ cwd, sessions, onOpen, onClose }: {
             }
             await api.removeWorktree(listing.root, path, request.force, false);
             forgetSetup(path);
+            setCreated(shown => (shown?.path === path ? null : shown));
             removed += 1;
           }
           catch (e) {

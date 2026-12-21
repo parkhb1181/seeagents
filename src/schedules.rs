@@ -182,13 +182,18 @@ struct Store {
     file: PathBuf,
     list: Mutex<Vec<Schedule>>,
     load_error: Option<String>,
+    /// The file was damaged and nothing in it could be read: said until a schedule is
+    /// saved again.
+    damaged: Mutex<Option<String>>,
 }
 
 impl Store {
     fn load(data_dir: &Path) -> Store {
         let file = data_dir.join(FILE);
+        let mut damaged = None;
         let (list, load_error) = match Self::read(&file) {
-            Ok(mut list) => {
+            Ok((mut list, lost)) => {
+                damaged = lost;
                 // The agent may have started just before the crash. Never replay
                 // an unacknowledged launch automatically.
                 let mut recovered = false;
@@ -216,22 +221,32 @@ impl Store {
             file,
             list: Mutex::new(list),
             load_error,
+            damaged: Mutex::new(damaged),
         }
     }
 
-    fn read(file: &Path) -> std::io::Result<Vec<Schedule>> {
+    /// The saved schedules, and what to tell the user when none could be made out.
+    fn read(file: &Path) -> std::io::Result<(Vec<Schedule>, Option<String>)> {
         let Some(raw) = crate::store::read_optional(file)? else {
-            return Ok(Vec::new());
+            return Ok(Default::default());
         };
         if let Ok(list) = serde_json::from_slice(&raw) {
-            return Ok(list);
+            return Ok((list, None));
         }
         crate::store::back_up_corrupt(file, &raw)?;
-        let rows: Vec<serde_json::Value> = serde_json::from_slice(&raw).unwrap_or_default();
-        Ok(rows
+        let rows = serde_json::from_slice::<Vec<serde_json::Value>>(&raw);
+        let total = rows.as_ref().map_or(1, Vec::len);
+        let list: Vec<Schedule> = rows
+            .unwrap_or_default()
             .into_iter()
             .filter_map(|row| serde_json::from_value(row).ok())
-            .collect())
+            .collect();
+        if list.len() < total {
+            tracing::warn!(lost = total - list.len(), "unreadable schedules skipped");
+        }
+        let damaged = (list.is_empty() && total > 0)
+            .then(|| format!("{FILE} was damaged. A copy was kept beside it as {FILE}.corrupt-*."));
+        Ok((list, damaged))
     }
 }
 
@@ -276,6 +291,9 @@ fn with<T>(f: impl FnOnce(&mut Vec<Schedule>) -> Result<T, String>) -> Result<T,
     if *list != staged {
         persist(&s.file, &staged)?;
         *list = staged;
+        if let Ok(mut damaged) = s.damaged.lock() {
+            *damaged = None;
+        }
     }
     Ok(out)
 }
@@ -293,7 +311,10 @@ fn view(s: &Schedule) -> ScheduleView {
 
 /// Why the saved schedules could not be read: an empty `list` then means nothing.
 pub fn load_error() -> Option<String> {
-    current().and_then(|s| s.load_error.clone())
+    let s = current()?;
+    s.load_error
+        .clone()
+        .or_else(|| s.damaged.lock().ok()?.clone())
 }
 
 pub fn list() -> Vec<ScheduleView> {
@@ -511,7 +532,27 @@ fn finish_start(
 /// Start a claimed schedule. `automatic`: started by the ticker, so a failed
 /// one-time run is retried.
 async fn start(s: Schedule, automatic: bool) -> Result<(), String> {
-    let result = launch(&s).await;
+    match launch(&s).await {
+        // Behind a turn that may run for long: it counts as starting until then.
+        Ok(Some(later)) => {
+            tokio::spawn(async move {
+                let result = codex::outcome(later).await;
+                if let Err(error) = record_start(s, automatic, result).await {
+                    tracing::error!(%error, "could not record scheduled start");
+                }
+            });
+            Ok(())
+        }
+        Ok(None) => record_start(s, automatic, Ok(())).await,
+        Err(error) => record_start(s, automatic, Err(error)).await,
+    }
+}
+
+async fn record_start(
+    s: Schedule,
+    automatic: bool,
+    result: Result<(), StartFailed>,
+) -> Result<(), String> {
     if let Err(error) = &result {
         tracing::warn!(schedule = %s.id, error = %error.message, "scheduled start failed");
     } else {
@@ -541,7 +582,10 @@ async fn start(s: Schedule, automatic: bool) -> Result<(), String> {
     first
 }
 
-async fn launch(s: &Schedule) -> Result<(), StartFailed> {
+/// Send the prompt. `Some`: what became of it is not known yet (`codex::outcome`).
+async fn launch(
+    s: &Schedule,
+) -> Result<Option<tokio::sync::oneshot::Receiver<Result<(), StartFailed>>>, StartFailed> {
     if let Some(r) = &s.resume {
         let req = crate::sessions::SendSessionPromptReq {
             provider: s.provider,
@@ -557,13 +601,11 @@ async fn launch(s: &Schedule) -> Result<(), StartFailed> {
             fork: false,
             resume_at: None,
         };
-        let steers = codex::unanswered_steers(&r.session_id);
-        let sent = crate::sessions::try_send_prompt(req).await?;
+        let (sent, later) = codex::tracked(crate::sessions::try_send_prompt(req)).await?;
         if !sent.auto_sent {
             return Err("Scheduled prompt was not sent".into());
         }
-        let id = sent.session_id.as_deref().unwrap_or(&r.session_id);
-        return answered(s.provider, id, steers);
+        return Ok(later);
     }
     let req = crate::sessions::StartNewSessionReq {
         provider: s.provider,
@@ -577,22 +619,8 @@ async fn launch(s: &Schedule) -> Result<(), StartFailed> {
         permission: None,
         account: None,
     };
-    let started = crate::sessions::try_start_session(req).await?;
-    answered(s.provider, started.session_id.as_deref().unwrap_or(""), 0)
-}
-
-/// Codex may accept the request and never say whether it took the message: that run is
-/// not a success. `steers`: such messages the session already had before this one.
-fn answered(provider: ProviderKind, id: &str, steers: usize) -> Result<(), StartFailed> {
-    if provider == ProviderKind::Codex
-        && (codex::unconfirmed(id) || codex::unanswered_steers(id) > steers)
-    {
-        return Err(StartFailed {
-            message: "Codex did not answer in time.".into(),
-            uncertain: true,
-        });
-    }
-    Ok(())
+    let (_, later) = codex::tracked(crate::sessions::try_start_session(req)).await?;
+    Ok(later)
 }
 
 /// Start `id` now, whatever its timing.
@@ -836,6 +864,26 @@ mod tests {
         TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
         assert!(list().is_empty());
         assert!(load_error().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_schedule_file_is_reported_until_one_is_saved_again() {
+        let dir = std::env::temp_dir().join(format!("seeagents-cut-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FILE), br#"[{"id":"s","name"#).unwrap();
+        TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
+        assert!(load_error().unwrap().contains("damaged"));
+        with(|list| {
+            list.push(sched(When::Once { at: Utc::now() }, Utc::now()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(load_error(), None);
+        assert_eq!(list().len(), 1);
+        let copies = std::fs::read_dir(&dir).unwrap().flatten();
+        let copies = copies.filter(|f| f.file_name().to_string_lossy().contains("corrupt"));
+        assert_eq!(copies.count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

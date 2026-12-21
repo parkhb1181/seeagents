@@ -114,8 +114,10 @@ enum CallError {
     Rpc(String),
     /// No answer in time: Codex may still have acted on it.
     Timeout(String),
-    /// The server is not running or exited.
+    /// The server exited with the request out.
     Gone(String),
+    /// The server is not running: the request never went out.
+    NotSent(String),
     /// The server released the thread while this turn request was pending.
     ThreadClosed,
     Congested,
@@ -125,6 +127,66 @@ enum CallError {
 /// Opening a thread failed: no prompt was sent yet, whatever Codex did with the request.
 fn not_sent(e: CallError) -> StartFailed {
     String::from(e).into()
+}
+
+/// What became of one message.
+type Outcome = Result<(), StartFailed>;
+/// Who waits to hear what became of a queued message; dropped with it, it was not sent.
+type Told = Option<oneshot::Sender<Outcome>>;
+type Queued = (String, Choice, Told);
+type Later = oneshot::Receiver<Outcome>;
+
+tokio::task_local! {
+    /// Set by [`tracked`]: how the message sent in this task turned out, when `Ok` alone
+    /// does not say it.
+    static TRACKED: std::sync::Arc<std::sync::Mutex<Option<Later>>>;
+}
+
+/// Run `send` and also tell what `Ok` leaves open: a message put behind a running turn,
+/// or one Codex never answered. `Some`: ask [`outcome`].
+pub(crate) async fn tracked<T>(
+    send: impl Future<Output = Result<T, StartFailed>>,
+) -> Result<(T, Option<Later>), StartFailed> {
+    let slot = std::sync::Arc::default();
+    let sent = TRACKED.scope(std::sync::Arc::clone(&slot), send).await?;
+    let later = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    Ok((sent, later))
+}
+
+/// Wait until a message [`tracked`] left open was taken, refused or dropped.
+pub(crate) async fn outcome(later: Later) -> Outcome {
+    later.await.unwrap_or_else(|_| {
+        Err("The session ended or was stopped before the message was sent".into())
+    })
+}
+
+/// For the message being sent in this task, when somebody asked ([`tracked`]).
+fn told() -> Told {
+    TRACKED
+        .try_with(|slot| {
+            let (tx, rx) = oneshot::channel();
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+            tx
+        })
+        .ok()
+}
+
+/// Whether Codex answered; `false`: it may have taken the message all the same.
+fn heard(answered: bool) -> Outcome {
+    if answered {
+        return Ok(());
+    }
+    Err(StartFailed {
+        message: "Codex did not answer in time.".into(),
+        uncertain: true,
+    })
+}
+
+/// An `Ok` that says nothing yet: note it for whoever tracks this message.
+fn tell(answered: bool) {
+    if !answered && let Some(told) = told() {
+        let _ = told.send(heard(false));
+    }
 }
 
 impl From<CallError> for StartFailed {
@@ -143,7 +205,10 @@ impl From<CallError> for StartFailed {
 impl From<CallError> for String {
     fn from(e: CallError) -> String {
         match e {
-            CallError::Rpc(s) | CallError::Timeout(s) | CallError::Gone(s) => s,
+            CallError::Rpc(s)
+            | CallError::Timeout(s)
+            | CallError::Gone(s)
+            | CallError::NotSent(s) => s,
             CallError::Congested => "codex app-server input queue is full; retry shortly".into(),
             CallError::ThreadClosed => "Codex closed the thread".into(),
         }
@@ -190,7 +255,7 @@ struct Thread {
     applied: Choice,
     /// Messages whose choice differs from the running turn's: started in order once
     /// it ends.
-    queued: VecDeque<(String, Choice)>,
+    queued: VecDeque<Queued>,
 }
 
 impl Thread {
@@ -263,7 +328,7 @@ impl Thread {
 
     /// The next queued message, its start counted at once: between leaving the
     /// queue and its `turn/start` the thread is never idle (nothing lets go of it).
-    fn take_next(&mut self) -> Option<(String, Choice)> {
+    fn take_next(&mut self) -> Option<Queued> {
         let next = self.queued.pop_front()?;
         self.starting += 1;
         Some(next)
@@ -1043,7 +1108,7 @@ async fn call(
         return Err(match error {
             tokio::sync::mpsc::error::TrySendError::Full(_) => CallError::Congested,
             tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                CallError::Gone("codex app-server is not running".into())
+                CallError::NotSent("codex app-server is not running".into())
             }
         });
     }
@@ -1122,7 +1187,7 @@ async fn request(
         .await
         .as_ref()
         .map(|c| c.tx.clone())
-        .ok_or_else(|| CallError::Gone("codex app-server is not running".into()))?;
+        .ok_or_else(|| CallError::NotSent("codex app-server is not running".into()))?;
     call(&tx, method, params, turn_thread, timeout).await
 }
 
@@ -1704,14 +1769,17 @@ pub(super) async fn check_quiet_turn(thread: &str, observed_turn: Option<&str>) 
 
 /// Start a message `Thread::take_next` took off the queue (its start is already
 /// counted, so nothing lets go of the thread before the request is out).
-fn start_queued(thread: &str, next: Option<(String, Choice)>) {
-    if let Some((prompt, choice)) = next {
+fn start_queued(thread: &str, next: Option<Queued>) {
+    if let Some((prompt, choice, told)) = next {
         let generation = state().generation;
         let thread = thread.to_owned();
         tokio::spawn(async move {
             let _ops = OPS.read().await;
             if state().generation == generation && holds(&thread) {
-                let _ = start_turn(&thread, &prompt, &choice, true, true).await;
+                let sent = start_turn(&thread, &prompt, &choice, true, true).await;
+                if let Some(told) = told {
+                    let _ = told.send(sent.and_then(heard));
+                }
             }
         });
     }
@@ -1828,12 +1896,6 @@ pub(crate) fn unconfirmed(thread: &str) -> bool {
 /// Whether something of ours runs in the thread, or may.
 pub(crate) fn active(thread: &str) -> bool {
     state().threads.get(thread).is_some_and(Thread::active)
-}
-
-/// Messages sent into a running turn of the thread that Codex never answered.
-pub(crate) fn unanswered_steers(thread: &str) -> usize {
-    let st = state();
-    st.late_steer.values().filter(|t| *t == thread).count()
 }
 
 /// Ask Codex to summarise a held thread (`thread/compact/start`); `thread/compacted`
@@ -2107,7 +2169,10 @@ async fn try_turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), Sta
             Some(t) => {
                 let p = plan(t, choice);
                 match &p {
-                    Plan::Queue => t.queued.push_back((prompt.to_owned(), choice.clone())),
+                    Plan::Queue => {
+                        t.queued
+                            .push_back((prompt.to_owned(), choice.clone(), told()));
+                    }
                     // An interrupted turn still ending is not what runs any more.
                     Plan::Start if t.turn.is_some() && t.turn == t.aborted => t.turn = None,
                     _ => {}
@@ -2121,7 +2186,10 @@ async fn try_turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), Sta
             set_busy(CODEX, thread, true);
             return Ok(());
         }
-        Plan::Start => return start_turn(thread, prompt, choice, true, false).await,
+        Plan::Start => {
+            tell(start_turn(thread, prompt, choice, true, false).await?);
+            return Ok(());
+        }
         Plan::Steer(id) => id,
     };
     live::sent(CODEX, thread, prompt);
@@ -2136,29 +2204,36 @@ async fn try_turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), Sta
         Ok(_) => Ok(()),
         // Refused (that turn just ended): a new turn instead.
         // Follows Orca (stablyai/orca, MIT): src/main/codex/structured/turns/codex-structured-turn-steer.ts
-        Err(CallError::Rpc(_)) => start_turn(thread, prompt, choice, false, false).await,
+        Err(CallError::Rpc(_)) => {
+            tell(start_turn(thread, prompt, choice, false, false).await?);
+            Ok(())
+        }
         // No answer: Codex may have taken it, so it is not sent again; the turn's
         // own notifications settle the thread.
         Err(CallError::Timeout(e)) => {
             tracing::warn!(thread, "codex turn/steer unanswered: {e}");
+            tell(false);
             Ok(())
         }
         // The reader ended the thread's live view.
-        Err(e @ (CallError::Gone(_) | CallError::ThreadClosed | CallError::Congested)) => {
-            Err(e.into())
-        }
+        Err(
+            e @ (CallError::Gone(_)
+            | CallError::NotSent(_)
+            | CallError::ThreadClosed
+            | CallError::Congested),
+        ) => Err(e.into()),
     }
 }
 
 /// `turn/start` with the message (`show`: not yet in the live view; `reserved`:
-/// its start was counted when it left the queue).
+/// its start was counted when it left the queue). `false`: Codex did not answer.
 async fn start_turn(
     thread: &str,
     prompt: &str,
     choice: &Choice,
     show: bool,
     reserved: bool,
-) -> Result<(), StartFailed> {
+) -> Result<bool, StartFailed> {
     if show {
         live::sent(CODEX, thread, prompt);
     }
@@ -2193,17 +2268,18 @@ async fn start_turn(
         checkpoint.finish(CODEX, thread).await;
     }
     match r {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(true),
         // No answer: the turn may be running; its notifications (or the thread
         // going idle) settle it (`call` noted the thread unsure).
         Err(CallError::Timeout(e)) => {
             tracing::warn!(thread, "codex turn/start unanswered: {e}");
-            Ok(())
+            Ok(false)
         }
         // A later send may have resumed the same thread since the reader closed it.
         Err(e @ CallError::ThreadClosed) => Err(e.into()),
         Err(e) => {
             let refused = matches!(e, CallError::Rpc(_) | CallError::Congested);
+            let uncertain = !refused && !matches!(e, CallError::NotSent(_));
             let e = String::from(e);
             // A refused start has no turn/completed to release the next message.
             let next = if refused {
@@ -2225,7 +2301,7 @@ async fn start_turn(
             start_queued(thread, next);
             Err(StartFailed {
                 message: e,
-                uncertain: !refused,
+                uncertain,
             })
         }
     }
@@ -3161,7 +3237,7 @@ mod tests {
         };
         assert_eq!(plan(&t, &fast), Plan::Queue);
         // Once something waits, later messages wait behind it.
-        t.queued.push_back(("x".into(), other.clone()));
+        t.queued.push_back(("x".into(), other.clone(), None));
         assert_eq!(plan(&t, &same), Plan::Queue);
         assert!(t.active());
         // Nothing running: a new turn whatever the choice.
@@ -3255,8 +3331,8 @@ mod tests {
             exit_notice(&t, "").as_deref(),
             Some("codex app-server exited during the turn")
         );
-        t.queued.push_back(("a".into(), Choice::default()));
-        t.queued.push_back(("b".into(), Choice::default()));
+        t.queued.push_back(("a".into(), Choice::default(), None));
+        t.queued.push_back(("b".into(), Choice::default(), None));
         assert_eq!(
             exit_notice(&t, "boom").as_deref(),
             Some("codex app-server exited during the turn (2 queued messages were not sent): boom")
@@ -3271,7 +3347,7 @@ mod tests {
         set_busy(CODEX, id, true);
         if let Some(t) = state().threads.get_mut(id) {
             t.unsure = true;
-            t.queued.push_back(("next".into(), Choice::default()));
+            t.queued.push_back(("next".into(), Choice::default(), None));
         }
         assert_eq!(stop_result(id).await, super::super::StopResult::Stopped);
         {

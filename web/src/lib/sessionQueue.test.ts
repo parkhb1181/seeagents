@@ -189,3 +189,16 @@ it('stops moving at the first message it cannot move, so the order is kept', asy
   expect(queueEntries('order-to').map(e => e.text)).toEqual(['one']);
   expect(queueEntries(from).map(e => e.text)).toEqual(['two', 'three']);
 });
+
+it('finishes a move the app was closed in the middle of, without a second copy', async () => {
+  vi.stubGlobal('navigator', {});
+  const [from, to] = ['cut-from', 'cut-to'];
+  for (const text of ['one', 'two']) enqueue(from, message(text), true);
+  const [first] = queueEntries(from);
+  // Written to the new queue, not yet taken out of the old one.
+  enqueue(to, message('one'), true, first.id);
+  await moveQueued(from, to, work => work);
+  expect(queueEntries(from)).toEqual([]);
+  expect(queueEntries(to).map(e => e.text)).toEqual(['one', 'two']);
+  expect(queueEntries(to)[0].id).toBe(first.id);
+});

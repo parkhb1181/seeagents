@@ -2079,7 +2079,7 @@ fn cli_name(provider: ProviderKind) -> &'static str {
 }
 
 /// `sessions.claudePath` / `sessions.codexPath` when set (and present), else auto-discovery.
-fn find_cli_binary(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_cli_binary(name: &str) -> Option<PathBuf> {
     crate::settings::current()
         .cli_override(name)
         .or_else(|| crate::platform::find_cli_binary(name))

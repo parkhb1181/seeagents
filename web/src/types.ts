@@ -423,7 +423,8 @@ export interface ClaudeLoginStart {
 
 /** `GET /api/claude-login/{id}`. */
 export interface ClaudeLoginState {
-  status: 'waiting' | 'completed';
+  /** `by_hand`: an account entered by hand already stands for this login. */
+  status: 'waiting' | 'completed' | 'by_hand';
   email?: string;
   added?: number;
 }

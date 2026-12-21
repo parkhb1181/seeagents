@@ -515,6 +515,7 @@
     "claudeCliManual": "Couldn't open a terminal. Run this command in one to sign in with Claude Code:",
     "claudeCliMissing": "Claude Code (the `claude` command) isn't installed. Install it, then run this command in a terminal:",
     "claudeCliWaiting": "Waiting for the sign-in to finish…",
+    "claudeCliByHand": "You signed in as {email}, but an account you entered by hand already has this email. Delete that account, then add this one again.",
     "claudeCliDone": "Connected: {email}"
   },
   "edit": {
@@ -679,7 +680,7 @@
     "delegate": "Automatic cross-model delegation",
     "delegateDesc": "Claude Code and Codex hand reviews and independent tasks to each other on their own (only a short answer comes back; the one with more quota left is picked). Turning it on writes a skill file into ~/.claude and ~/.codex; turning it off removes it.",
     "suggest": "Suggest the next message",
-    "suggestDesc": "After each Claude turn, offer a likely next message above the message box. Uses a little extra quota. Applies the next time SeeAgents starts the session's process.",
+    "suggestDesc": "After each Claude turn, offer a likely next message above the message box. Uses a little extra quota. A change applies from the next message.",
     "nReset": "Limit reset countdown",
     "nResetDesc": "When a 5-hour or weekly quota has 5% or less left, notify within 15, 5 and 1 minute of reset, and just after it resets.",
     "nEvaporate": "Unused quota reset reminder",

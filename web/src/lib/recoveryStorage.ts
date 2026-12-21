@@ -42,6 +42,9 @@ function slot(name: string) {
   return { key: hash, name: 'seeagents.recovery.' + b64(sha256(hash).slice(0, 16)) };
 }
 
+/** The browser storage key of a value, to recognise a change made in another window. */
+export const savedValueKey = (name: string): string | undefined => slot(name)?.name;
+
 export function savedValue<T>(name: string): T | undefined {
   try {
     const s = slot(name);

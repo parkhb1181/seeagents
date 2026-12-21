@@ -110,7 +110,8 @@ fn evidence(
 ) -> bool {
     let seed = marker_line(&link.marker);
     let mut before = None;
-    for _ in 0..6 {
+    // The prompt is the target's first: a long answer may have put many pages after it.
+    for _ in 0..500 {
         let Some(page) = read(before) else {
             return false;
         };
@@ -140,16 +141,19 @@ pub fn list(dir: &Path) -> Result<Vec<Link>, String> {
     for link in links
         .iter()
         .filter(|l| l.pending && chrono::Utc::now().timestamp() - l.started_at >= 30)
-        // Codex may still take the summary, or has and not written it down yet.
-        .filter(|l| {
-            l.to.provider != ProviderKind::Codex || !sessions::owned::codex::active(&l.to.id)
-        })
     {
         let lock = checkpoint::session_lock(link.from.provider, &link.source_id);
         let Ok(_idle) = lock.try_lock() else { continue };
         let delivered = evidence(link, |before| {
             crate::board::session_events(slug(link.to.provider), &link.to.id, before, 120)
         });
+        // Codex may still take the summary, or has and not written it down yet.
+        if !delivered
+            && link.to.provider == ProviderKind::Codex
+            && sessions::owned::codex::active(&link.to.id)
+        {
+            continue;
+        }
         finish(dir, &link.marker, delivered)?;
         recovered = true;
     }
@@ -566,6 +570,14 @@ mod tests {
                 None
             ),
             _ => panic!("unexpected page"),
+        }));
+        // However far behind.
+        assert!(evidence(&link, |before| match before.unwrap_or(40) {
+            1 => page(
+                vec![event("user", "[SeeAgents handoff m1]\nContinue")],
+                None
+            ),
+            n => page(vec![event("assistant", "working")], Some(n - 1)),
         }));
     }
 

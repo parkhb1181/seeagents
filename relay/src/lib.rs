@@ -846,6 +846,10 @@ async fn run_desktop(relay: Arc<Relay>, desktop: String, mut socket: WebSocket) 
                     // Cut off mid-write the desktop never sees the request, but the socket is
                     // unusable: the desktop connects again.
                     let left = out.deadline.saturating_duration_since(Instant::now());
+                    // The request may still be listed for a moment after its time was up.
+                    if left.is_zero() {
+                        continue;
+                    }
                     if !send(&mut socket, Message::Text(out.text.into()), left.min(idle_limit)).await {
                         cut_off = true;
                         break;

@@ -515,6 +515,7 @@
     "claudeCliManual": "터미널을 열지 못했습니다. 터미널에서 이 명령을 실행해 Claude Code로 로그인하세요.",
     "claudeCliMissing": "Claude Code(`claude` 명령)가 설치되어 있지 않습니다. 설치한 뒤 터미널에서 이 명령을 실행하세요.",
     "claudeCliWaiting": "로그인이 끝나기를 기다리는 중…",
+    "claudeCliByHand": "{email}(으)로 로그인했지만, 직접 입력한 계정에 같은 이메일이 있습니다. 그 계정을 삭제한 뒤 다시 추가하세요.",
     "claudeCliDone": "연결됨: {email}"
   },
   "edit": {
@@ -679,7 +680,7 @@
     "delegate": "다른 모델에 자동 위임",
     "delegateDesc": "Claude Code와 Codex가 검토·독립 작업을 서로에게 알아서 맡김 (짧은 답만 돌려받고, 한도가 많이 남은 쪽으로). 켜면 ~/.claude 와 ~/.codex 에 스킬 파일을 넣고, 끄면 지웁니다.",
     "suggest": "다음 메시지 추천",
-    "suggestDesc": "Claude 답변이 끝나면 다음에 보낼 만한 메시지를 입력창 위에 보여줍니다. 사용량이 조금 더 듭니다. 바꾼 설정은 세션 프로세스를 다음에 시작할 때 적용됩니다.",
+    "suggestDesc": "Claude 답변이 끝나면 다음에 보낼 만한 메시지를 입력창 위에 보여줍니다. 사용량이 조금 더 듭니다. 바꾼 설정은 다음 메시지부터 적용됩니다.",
     "nReset": "한도 초기화 알림",
     "nResetDesc": "5시간·주간 한도가 5% 이하로 남으면 초기화 15분·5분·1분 이내와 초기화 직후에 알립니다.",
     "nEvaporate": "남은 한도 초기화 알림",

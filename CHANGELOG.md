@@ -22,6 +22,8 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - `serve` in the installed app finds the bundled web UI.
 - An account you removed is not added again by the background search for local logins.
 - Schedules that could not be read are reported instead of shown as none.
+- A scheduled message waiting behind a running Codex turn counts as run once Codex took it.
+- When the settings cannot be read, paired phones see only shared sessions.
 - Search finds messages typed while Claude was working; History shows the newest copy of a session.
 
 ## [1.0.0] - 2026-11-29

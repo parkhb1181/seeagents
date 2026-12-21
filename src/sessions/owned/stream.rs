@@ -396,6 +396,8 @@ pub(super) struct Owned {
     /// When the access token in its environment expires (a selected execution login):
     /// the process cannot renew it, so `send` starts a new one on a newer token first.
     login_expires: Option<i64>,
+    /// Started with `--prompt-suggestions`.
+    suggests: bool,
 }
 
 impl Owned {
@@ -772,6 +774,12 @@ pub(crate) fn can_suggest(bin: &Path) -> bool {
     false
 }
 
+/// Whether an idle process has to start again to suggest next messages, or to stop doing
+/// so. One that suggests is kept while an updated `claude` is being asked again.
+fn suggestions_changed(suggests: bool, wanted: bool, can: impl FnOnce() -> bool) -> bool {
+    if suggests { !wanted } else { wanted && can() }
+}
+
 const LOCAL_ARTIFACT_DENY: &str = "--disallowedTools=Artifact";
 
 fn restrict_claude_session(cli: Cli, args: &mut Vec<String>) {
@@ -876,7 +884,13 @@ pub async fn send(
         // Folders found later (`--add-dir`) never restart a running process.
         if (!same_choice(&run.args, &args)
             || dirs_differ(&run.args, &args)
-            || switch == Switch::Restart)
+            || switch == Switch::Restart
+            || cli == Cli::Claude
+                && suggestions_changed(
+                    run.suggests,
+                    crate::settings::current().sessions.prompt_suggestions,
+                    || can_suggest(bin),
+                ))
             && idle(&k, run)
         {
             if cli == Cli::Claude && profile.is_none() {
@@ -1303,6 +1317,7 @@ async fn spawn(
         cmd.env(var, dir);
     }
     let login_expires = crate::provider_login::configure_login(&mut cmd, provider).await?;
+    let mut suggests = false;
     match cli {
         Cli::Claude => {
             let session = fork_to
@@ -1332,7 +1347,8 @@ async fn spawn(
                 "--permission-prompt-tool",
                 "stdio",
             ]);
-            if crate::settings::current().sessions.prompt_suggestions && can_suggest(bin) {
+            suggests = crate::settings::current().sessions.prompt_suggestions && can_suggest(bin);
+            if suggests {
                 cmd.args(["--prompt-suggestions", "true"]);
             }
             if let Some(id) = resume {
@@ -1402,6 +1418,7 @@ async fn spawn(
         args,
         in_turn: in_turn.clone(),
         login_expires,
+        suggests,
     };
     // Known now (resume / fork), or learned from the output (a new conversation):
     // then the reader holds the process until the id arrives and registers it.
@@ -2507,6 +2524,15 @@ mod process_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_restarts_when_suggestions_are_turned_on_or_off() {
+        assert!(suggestions_changed(true, false, || true));
+        assert!(suggestions_changed(false, true, || true));
+        assert!(!suggestions_changed(false, true, || false), "too old");
+        assert!(!suggestions_changed(true, true, || false), "just updated");
+        assert!(!suggestions_changed(false, false, || true));
+    }
 
     #[test]
     fn claude_user_message_is_one_stream_json_line() {

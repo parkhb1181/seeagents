@@ -41,7 +41,7 @@ SeeAgents는 Claude Code, Codex, Antigravity(Gemini) 세션을 한 창에서 보
 
 ### 계정 비교
 
-![남은 한도 순으로 정렬된 계정과 초기화 시각, 소진 예상 경고](docs/brand/accounts.jpg)
+![추천 순서로 정렬된 계정과 남은 한도, 초기화 시각, 소진 예상 경고](docs/brand/accounts.jpg)
 
 ## 로컬 세션과 휴대폰 연결
 

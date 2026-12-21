@@ -158,12 +158,48 @@ fn read_store(path: &Path) -> io::Result<PersistedStore> {
     let Some(raw) = read_optional(path)? else {
         return Ok(PersistedStore::default());
     };
-    match serde_json::from_slice(&raw) {
-        Ok(data) => Ok(data),
+    let mut store = match serde_json::from_slice(&raw) {
+        Ok(data) => data,
         Err(_) => {
             back_up_corrupt(path, &raw)?;
-            Ok(salvage_store(&raw))
+            salvage_store(&raw)
         }
+    };
+    keep_phones_out(&mut store.settings);
+    Ok(store)
+}
+
+/// Settings that could not be read. Local session mode may have been on, and paired
+/// phones are remembered elsewhere: they must not see more than before.
+fn unread_settings() -> serde_json::Value {
+    serde_json::json!({ "privacy": { "localSessionsOnly": true } })
+}
+
+/// The same for settings of which only the privacy part is damaged.
+fn keep_phones_out(settings: &mut serde_json::Value) {
+    let damaged = match settings {
+        serde_json::Value::Null => false,
+        serde_json::Value::Object(map) => match map.get("privacy") {
+            None => false,
+            Some(serde_json::Value::Object(privacy)) => privacy
+                .get("localSessionsOnly")
+                .is_some_and(|v| !v.is_boolean()),
+            Some(_) => true,
+        },
+        _ => true,
+    };
+    if !damaged {
+        return;
+    }
+    if let Some(privacy) = settings
+        .get_mut("privacy")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        privacy.insert("localSessionsOnly".into(), true.into());
+    } else if let Some(map) = settings.as_object_mut() {
+        map.insert("privacy".into(), unread_settings()["privacy"].take());
+    } else {
+        *settings = unread_settings();
     }
 }
 
@@ -172,6 +208,7 @@ fn read_store(path: &Path) -> io::Result<PersistedStore> {
 fn salvage_store(raw: &[u8]) -> PersistedStore {
     let mut store = PersistedStore::default();
     let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(raw) else {
+        store.settings = unread_settings();
         return store;
     };
     for (key, value) in map {
@@ -321,7 +358,11 @@ impl Store {
             Ok(data) => (data, None),
             Err(error) => {
                 tracing::error!(%error, "cannot safely load account store; writes are disabled");
-                (PersistedStore::default(), Some(error.to_string()))
+                let store = PersistedStore {
+                    settings: unread_settings(),
+                    ..Default::default()
+                };
+                (store, Some(error.to_string()))
             }
         };
         Self {
@@ -381,7 +422,7 @@ impl Store {
     }
 
     pub async fn upsert_account(&self, account: AccountRecord) -> Result<AccountRecord, String> {
-        self.merge_account(account, false)
+        self.merge_account(account, false, false)
             .await
             .map(|result| result.expect("ordinary upsert cannot skip an account").0)
     }
@@ -391,7 +432,18 @@ impl Store {
         &self,
         account: AccountRecord,
     ) -> Result<Option<bool>, String> {
-        self.merge_account(account, true)
+        self.merge_account(account, true, false)
+            .await
+            .map(|result| result.map(|(_, added)| added))
+    }
+
+    /// `merge_discovered_account` for a search nobody asked for: an account the user
+    /// removed, even while the search ran, stays removed (`None`).
+    pub async fn merge_found_account(
+        &self,
+        account: AccountRecord,
+    ) -> Result<Option<bool>, String> {
+        self.merge_account(account, true, true)
             .await
             .map(|result| result.map(|(_, added)| added))
     }
@@ -400,6 +452,7 @@ impl Store {
         &self,
         mut account: AccountRecord,
         discovery: bool,
+        unasked: bool,
     ) -> Result<Option<(AccountRecord, bool)>, String> {
         let guard = self.data.clone().write_owned().await;
         let mut staged = guard.clone();
@@ -424,7 +477,9 @@ impl Store {
                 keep_last_reading(&mut account, existing);
             }
             *existing = account.clone();
-        } else if discovery && crate::models::is_duplicate_login(&account, &staged.accounts) {
+        } else if unasked && staged.removed_logins.iter().any(|r| r.matches(&account))
+            || discovery && crate::models::is_duplicate_login(&account, &staged.accounts)
+        {
             return Ok(None);
         } else if let Some(previous) = staged
             .accounts
@@ -443,7 +498,9 @@ impl Store {
             added = true;
             staged.accounts.push(account.clone());
         }
-        staged.removed_logins.retain(|r| !r.matches(&account));
+        if !unasked {
+            staged.removed_logins.retain(|r| !r.matches(&account));
+        }
         self.commit(guard, staged).await?;
         Ok(Some((account, added)))
     }
@@ -777,6 +834,13 @@ mod tests {
                 .iter()
                 .any(|r| r.matches(&found("other@example.invalid")))
         );
+        // Removed while a search that had already found it was still running.
+        let late = reopened
+            .merge_found_account(found("test@example.invalid"))
+            .await;
+        assert_eq!(late.unwrap(), None);
+        assert!(reopened.snapshot().await.accounts.is_empty());
+        assert_eq!(reopened.snapshot().await.removed_logins.len(), 1);
         reopened
             .merge_discovered_account(found("test@example.invalid"))
             .await
@@ -789,6 +853,37 @@ mod tests {
                 .account_profiles
                 .is_empty()
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_settings_never_open_sessions_to_phones() {
+        let dir = temp_dir("lost-settings");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("store.json");
+        let local = |settings: &serde_json::Value| {
+            settings::from_stored(settings).privacy.local_sessions_only
+        };
+        let read = |raw: &str| {
+            std::fs::write(&file, raw).unwrap();
+            local(&read_store(&file).unwrap().settings)
+        };
+        assert!(read(r#"{"accounts":[],"settings":{"privacy":{"localSessi"#));
+        assert!(read(r#"{"settings":[1]}"#));
+        assert!(read(r#"{"settings":{"privacy":7}}"#));
+        assert!(read(
+            r#"{"settings":{"privacy":{"localSessionsOnly":"x"}}}"#
+        ));
+        // Readable settings are taken as they are.
+        assert!(!read(r#"{"accounts":5,"settings":{"theme":"dark"}}"#));
+        assert!(!read(
+            r#"{"settings":{"privacy":{"localSessionsOnly":false}}}"#
+        ));
+        // The file cannot be read at all.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let store = Store::open(file.clone());
+        assert!(local(&store.data.try_read().unwrap().settings));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

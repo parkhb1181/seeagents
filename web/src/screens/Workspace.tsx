@@ -401,23 +401,27 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     [refreshBoard],
   );
 
+  /** Show a session without replacing a tab that holds unsent work. */
+  const openKeeping = useCallback((ref: PaneRef) => {
+    const { panes, focus: at } = layoutRef.current;
+    const here = panes[at];
+    // Closing a new-session tab deletes what was written in it.
+    const keep = panes.filter(pane => {
+      const draft = isDraftPane(pane) ? readDraft(pane.id) : undefined;
+      return Boolean(draft?.text.trim() || draft?.images.length);
+    }).map(paneKey);
+    dispatch({ type: 'open', ref, keepFocused: Boolean(here && keep.includes(paneKey(here))), keep });
+  }, []);
   const open = useCallback(
     (ref: PaneRef) => {
       if (suppressClick.current) return;
       setLibraryView(null);
       expectArrival(ref);
-      const { panes, focus: at } = layoutRef.current;
-      const here = panes[at];
-      // Closing a new-session tab deletes what was written in it.
-      const keep = panes.filter(pane => {
-        const draft = isDraftPane(pane) ? readDraft(pane.id) : undefined;
-        return Boolean(draft?.text.trim() || draft?.images.length);
-      }).map(paneKey);
-      dispatch({ type: 'open', ref, keepFocused: Boolean(here && keep.includes(paneKey(here))), keep });
+      openKeeping(ref);
       // On a phone-sized screen the list covers the pane: get it out of the way.
       if (window.matchMedia('(max-width: 760px)').matches) dispatch({ type: 'sidebar', open: false });
     },
-    [expectArrival],
+    [expectArrival, openKeeping],
   );
   const approvalOrigin = useCallback((a: Approval): ApprovalOrigin | undefined => {
     const s = byKeyRef.current.get(`${a.provider}:${a.session_id}`);
@@ -493,12 +497,12 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     } else {
       if (ref) {
         setLibraryView(null);
-        dispatch({ type: 'open', ref });
+        openKeeping(ref);
       }
       consume();
     }
     return () => { active = false; };
-  }, [restored, openParam, fullOfTerminals, openInWindow]);
+  }, [restored, openParam, fullOfTerminals, openInWindow, openKeeping]);
 
   const openBranch = useCallback((next: PaneRef) => {
     if (layout.panes.length < paneLimit || layout.panes.some(p => paneKey(p) === paneKey(next))) addTab(next);

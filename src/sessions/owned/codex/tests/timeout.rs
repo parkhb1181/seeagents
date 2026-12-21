@@ -55,7 +55,7 @@ async fn steer_timeout_after_completion_neither_resends_nor_marks_busy() {
         server.barrier().await;
 
         let choice = Choice::default();
-        let (sent, ()) = tokio::join!(try_turn(thread, "follow up", &choice), async {
+        let (sent, ()) = tokio::join!(tracked(try_turn(thread, "follow up", &choice)), async {
             let steer = server.recv().await;
             assert_eq!(steer["method"], "turn/steer");
             assert_eq!(steer["params"]["expectedTurnId"], "one");
@@ -68,7 +68,9 @@ async fn steer_timeout_after_completion_neither_resends_nor_marks_busy() {
             server.barrier().await;
             expire_request().await;
         });
-        sent.unwrap();
+        // Accepted for the chat, but whoever tracks it hears that nobody answered.
+        let ((), later) = sent.unwrap();
+        assert!(outcome(later.unwrap()).await.unwrap_err().uncertain);
         server.barrier().await;
         assert!(!is_busy(CODEX, thread));
         assert!(!state().threads[thread].active());
@@ -202,4 +204,5 @@ fn only_a_failure_after_the_prompt_went_out_is_uncertain() {
     assert!(!not_sent(lost()).uncertain);
     assert!(StartFailed::from(lost()).uncertain);
     assert!(!StartFailed::from(CallError::Rpc("refused".into())).uncertain);
+    assert!(!StartFailed::from(CallError::NotSent("not running".into())).uncertain);
 }

@@ -2428,6 +2428,8 @@ pub async fn send(
         return Err("Codex did not return a new thread for the fork".into());
     }
     hold_with_cwd(&target, actual_cwd.as_deref().or(cwd));
+    // Resuming took a while: the schedule may have been deleted.
+    crate::sessions::check_wanted()?;
     try_turn(&target, prompt, choice).await?;
     Ok(target)
 }

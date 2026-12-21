@@ -1103,10 +1103,15 @@ async fn push_confirmed(dir: &Path, confirmed: &PushTarget) -> Result<(), String
 }
 
 /// A remote's address as shown to the user: `https://user:token@host/…` keeps its secret.
+/// Over SSH the user is part of where a push goes; only a password is left out.
 fn without_login(url: &str) -> String {
     if let Some((scheme, rest)) = url.split_once("://") {
         let host = rest.split('/').next().unwrap_or_default();
-        if let Some((_, bare)) = host.rsplit_once('@') {
+        if let Some((login, bare)) = host.rsplit_once('@') {
+            if scheme.to_ascii_lowercase().contains("ssh") {
+                let user = login.split(':').next().unwrap_or_default();
+                return format!("{scheme}://{user}@{bare}{}", &rest[host.len()..]);
+            }
             return format!("{scheme}://{bare}{}", &rest[host.len()..]);
         }
     }
@@ -1806,6 +1811,7 @@ mod tests {
             ("https://me:secret@host/a/b.git", "https://host/a/b.git"),
             ("https://host/a@b.git", "https://host/a@b.git"),
             ("git@host:a/b.git", "git@host:a/b.git"),
+            ("ssh://me:secret@host/~/b", "ssh://me@host/~/b"),
         ] {
             assert_eq!(without_login(url), shown);
         }

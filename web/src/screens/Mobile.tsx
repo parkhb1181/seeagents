@@ -21,6 +21,8 @@ export function Mobile() {
   const [error, setError] = useState<string | null>(null);
   const [offerError, setOfferError] = useState<string | null>(null);
   const lock = useRef(false);
+  /** Whether the first QR was made, by itself or by hand, or phone access was off. */
+  const opened = useRef(false);
   const sequence = useRef(0);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
@@ -28,6 +30,7 @@ export function Mobile() {
   const newQr = useCallback(() => {
     if (lock.current) return;
     lock.current = true;
+    opened.current = true;
     sequence.current++;
     setBusy(true);
     setError(null);
@@ -47,7 +50,6 @@ export function Mobile() {
   // the phones already paired. The phone list is polled while it is open.
   useEffect(() => {
     let live = true;
-    let first = true;
     const load = () => {
       if (lock.current) return;
       const seq = ++sequence.current;
@@ -55,8 +57,8 @@ export function Mobile() {
         r => {
           if (!live || seq !== sequence.current) return;
           setRemote(r); setError(r.error ?? null);
-          if (first && r.enabled) newQr();
-          first = false;
+          if (!opened.current && r.enabled) newQr();
+          opened.current = true;
         },
         e => { if (live && seq === sequence.current) setError(e instanceof Error ? e.message : String(e)); },
       );

@@ -568,12 +568,22 @@ impl Store {
             // too, or it would take its place in the list at once. Only when it is known to be
             // the same one: an account that never told who it is may be another.
             let left = staged.accounts.clone();
-            staged.accounts.retain(|a| {
-                in_use.contains(&a.id)
-                    || is_duplicate_login(a, &left)
-                    || !is_duplicate_login(a, &guard.accounts)
-                    || !shown.is_some_and(|gone| same_login(a, gone))
-            });
+            let hidden: Vec<_> = left
+                .iter()
+                .filter(|a| {
+                    !in_use.contains(&a.id)
+                        && !is_duplicate_login(a, &left)
+                        && is_duplicate_login(a, &guard.accounts)
+                        && shown.is_some_and(|gone| same_login(a, gone))
+                })
+                .collect();
+            // Two workspaces of one address: nothing says which of them this account was.
+            let one = hidden
+                .iter()
+                .all(|a| hidden.iter().all(|b| a.id == b.id || same_login(a, b)));
+            staged
+                .accounts
+                .retain(|a| !one || !hidden.iter().any(|gone| gone.id == a.id));
             for gone in &guard.accounts {
                 if staged.accounts.iter().any(|a| a.id == gone.id) {
                     continue;
@@ -870,6 +880,32 @@ mod tests {
             .unwrap();
         assert_eq!((old.theme.as_str(), new.theme.as_str()), ("system", "dark"));
         assert_eq!(seen_rx.try_recv().unwrap(), "dark");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_manual_account_keeps_two_workspaces_of_its_address() {
+        let dir = temp_dir("workspaces");
+        let store = Store::load_from(&dir);
+        let add = |id: &str, source: &str, workspace: Option<&str>| {
+            serde_json::from_value::<AccountRecord>(json!({
+                "id": id, "provider": "codex", "source": source, "label": id,
+                "email": "one@example.invalid", "enabled": true,
+                "credentials": workspace.map(|w| json!({ "external_account_id": w }))
+            }))
+            .unwrap()
+        };
+        for account in [
+            add("a", "local_auto", Some("a")),
+            add("b", "local_auto", Some("b")),
+            add("by-hand", "manual", None),
+        ] {
+            store.upsert_account(account).await.unwrap();
+        }
+        assert!(store.delete_account("by-hand", &[]).await.unwrap());
+        let left = store.snapshot().await.accounts;
+        let ids: Vec<_> = left.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

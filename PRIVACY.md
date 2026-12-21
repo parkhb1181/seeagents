@@ -59,10 +59,11 @@ setting on:
 Conversation content, prompts and file contents leave this computer only through something you start or turn on:
 
 - **Session messages and handoffs** go to the selected agent through its provider. Switching agents sends the
-  new provider the working folder path (up to 512 characters) and excerpts from up to 6 recent user requests
-  (1,500 characters each), 3 replies (1,600 each), 12 distinct recently edited file names (240 each) and
+  new provider the working folder path (up to 512 characters) and excerpts from up to 6 user requests
+  (the most recent ones, and in a longer conversation also its first 2; 1,500 characters each), 3 replies (1,600 each), 12 distinct recently edited file names (240 each) and
   3 failed tool results (480 each). SeeAgents always masks detected secrets in this handoff context.
-  Local session mode limits paired phones to the sessions you shared with them, and blocks external
+  Local session mode limits paired phones to the sessions you shared with them (previews of images a phone
+  already received the name of stay available to it until the image is deleted), and blocks external
   notifications and opening sessions in provider apps. To cut a phone off, remove it in the phone settings. Model requests remain subject to the provider’s retention policy.
 - **Delegation** (`seeagents delegate`, the delegation skill or MCP tool) hands the task text to the other
   provider's official CLI, which sends it to that provider like any session you run yourself.

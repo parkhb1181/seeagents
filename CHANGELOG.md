@@ -40,11 +40,13 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - A handoff also takes the unsent draft along; drafts and review notes that cannot be saved say so.
 - Opening the phone page no longer turns phone access back on by itself; it asks first.
 - Due schedules that cannot start because they cannot be saved are reported.
+- Deleting an account typed in by hand keeps the workspaces found under the same address.
+- Handoff and Trash questions say everything that is passed on or deleted.
 - A conversation that is no longer shared disappears from the phone, with its saved copy.
 - Limiting phones to shared sessions takes effect with the save, also when the request was cut off.
 - Some unreadable schedules among readable ones are reported; a schedule deleted while it waits to start is not sent.
 - A scheduled message no longer opens the provider's app or uses the clipboard when its CLI is missing.
-- `/new` (with its permissions) and `/fork` picked for a draft are still set after a restart or a handoff, and a draft never joins a shell command.
+- `/new` and `/fork` picked for a draft are still set after a restart or a handoff (with the permissions for `/new`, except in another provider), and a draft never joins a shell command.
 - A handoff takes along only the queued messages its question named, not one added while it was open.
 - Search finds messages typed while Claude was working; History shows the newest copy of a session.
 

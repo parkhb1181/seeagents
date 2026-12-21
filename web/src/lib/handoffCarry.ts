@@ -1,5 +1,6 @@
 import type { PaneRef } from '../types';
 import { moveDraft, readDraft } from './composerDraft';
+import { savedValue, saveValue } from './recoveryStorage';
 import { moveNotes, readNotes } from './reviewNotes';
 import { confirmedQueued, handedOff, moveQueued, queueEntries, saveDraftMode, savedDraftMode } from './sessionQueue';
 import { sessionKey } from './status';
@@ -27,6 +28,10 @@ export function carryDraft(from: PaneRef, to: PaneRef): boolean {
   const moved = moveDraft(source, target, mode);
   if (picked && moved) {
     if (mode) saveDraftMode(target, mode);
+    // Each provider names its permissions differently: only the same one takes them along.
+    const permission = savedValue('draft-permission:' + source);
+    if (mode === 'new' && permission && from.provider === to.provider) saveValue('draft-permission:' + target, permission);
+    saveValue('draft-permission:' + source);
     saveDraftMode(source, null);
   }
   return moved;

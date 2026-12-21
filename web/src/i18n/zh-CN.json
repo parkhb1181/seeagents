@@ -140,7 +140,7 @@
     "archived": "归档箱",
     "trash": "移到回收站",
     "trashTitle": "要将会话移到回收站吗？",
-    "trashBody": "将“{title}”的原始对话记录移到回收站。之后可以从回收站还原。",
+    "trashBody": "将“{title}”的原始对话记录移到回收站。之后可以从回收站还原。文件检查点会被永久删除。",
     "trashConfirm": "移到回收站",
     "trashMoving": "正在移到回收站…",
     "agent": "智能体",
@@ -155,8 +155,8 @@
     "pinDrop": "拖到这里以固定",
     "searchAll": "在对话内容中搜索“{q}”",
     "subToggle": "{title} 的子智能体",
-    "trashAntigravityBody": "将“{title}”的本地对话记录移到回收站。如果应用和 CLI 都有此会话的记录，将一起移动。Antigravity 会保留原始对话和产物。",
-    "trashClaudeBody": "将“{title}”的原始对话记录及其子智能体记录（如有）移到回收站。之后可以从回收站还原。"
+    "trashAntigravityBody": "将“{title}”的本地对话记录移到回收站。如果应用和 CLI 都有此会话的记录，将一起移动。Antigravity 会保留原始对话和产物。文件检查点会被永久删除。",
+    "trashClaudeBody": "将“{title}”的原始对话记录及其子智能体记录（如有）移到回收站。之后可以从回收站还原。文件检查点会被永久删除。"
   },
   "pane": {
     "label": "窗格 {n}",
@@ -439,7 +439,7 @@
     "handoffCurrent": "正在使用",
     "handoffTitle": "在 {name} 中继续",
     "handoffConfirm": "确认",
-    "handoffBody": "最近对话的摘要（最多 6 条请求、3 条回复和 3 个失败工具的输出）和已修改文件列表会交给新的 {name} 会话。不会发送完整对话记录，密钥等信息会被遮盖。当前会话保持不变。",
+    "handoffBody": "最近对话的摘要（最多 6 条请求，较长的对话包括最初 2 条、3 条回复和 3 个失败工具的输出）和已修改文件列表会交给新的 {name} 会话。不会发送完整对话记录，密钥等信息会被遮盖。当前会话保持不变。",
     "handoffWaiting": "正在等待的 {n} 条消息也会原样交给 {name}。",
     "handoffLater": "它会在当前工作和已在等待的消息完成后执行。之后加入队列的消息会原样交给 {name}。",
     "handoffFolder": "文件夹",

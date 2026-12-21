@@ -40,6 +40,15 @@ it('keeps the draft a new session when it was one', async () => {
   await carryOver({ provider: 'claude', id: 'mode' }, { provider: 'codex', id: 'mode' });
   expect(savedDraftMode('codex:mode')).toBe('new');
   expect(savedDraftMode('claude:mode')).toBeNull();
+  // Its permissions only fit the same provider.
+  for (const provider of ['claude', 'codex'] as const) {
+    saveDraft('claude:perm', 'start over', []);
+    saveDraftMode('claude:perm', 'new');
+    rows.set('draft-permission:claude:perm', { picked: { mode: 'plan' } });
+    await carryOver({ provider: 'claude', id: 'perm' }, { provider, id: 'perm2' });
+    expect(rows.get('draft-permission:' + provider + ':perm2')).toEqual(provider === 'claude' ? { picked: { mode: 'plan' } } : undefined);
+    expect(rows.get('draft-permission:claude:perm')).toBeUndefined();
+  }
 });
 
 it('sends on only the messages the handoff was confirmed with', async () => {

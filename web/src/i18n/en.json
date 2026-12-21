@@ -140,7 +140,7 @@
     "archived": "Archive",
     "trash": "Move to Trash",
     "trashTitle": "Move this session to the Trash?",
-    "trashBody": "Move the original transcript for “{title}” to Trash. You can restore it from Trash.",
+    "trashBody": "Move the original transcript for “{title}” to Trash. You can restore it from Trash. Its file checkpoints are deleted for good.",
     "trashConfirm": "Move to Trash",
     "trashMoving": "Moving to Trash…",
     "agent": "Agent",
@@ -155,8 +155,8 @@
     "pinDrop": "Drop here to pin",
     "searchAll": "Search conversations for “{q}”",
     "subToggle": "Subagents of {title}",
-    "trashAntigravityBody": "Move the local transcript for “{title}” to Trash, including both app and CLI copies if present. Antigravity keeps its native conversation and artifacts.",
-    "trashClaudeBody": "Move the original transcript for “{title}” and any subagent records to Trash. You can restore them from Trash."
+    "trashAntigravityBody": "Move the local transcript for “{title}” to Trash, including both app and CLI copies if present. Antigravity keeps its native conversation and artifacts. Its file checkpoints are deleted for good.",
+    "trashClaudeBody": "Move the original transcript for “{title}” and any subagent records to Trash. You can restore them from Trash. Its file checkpoints are deleted for good."
   },
   "pane": {
     "label": "Pane {n}",
@@ -439,7 +439,7 @@
     "handoffCurrent": "In use now",
     "handoffTitle": "Continue in {name}",
     "handoffConfirm": "Confirm",
-    "handoffBody": "A summary of the recent conversation (up to 6 requests, 3 replies and the output of 3 failed tools) and the list of changed files goes to a new {name} session. The full history is not sent, and secrets are masked. This session stays as it is.",
+    "handoffBody": "A summary of the recent conversation (up to 6 requests, of a longer conversation also its first 2, 3 replies and the output of 3 failed tools) and the list of changed files goes to a new {name} session. The full history is not sent, and secrets are masked. This session stays as it is.",
     "handoffWaiting": "{n} waiting messages also go to {name}, as you wrote them.",
     "handoffLater": "It runs after the current work and the messages already waiting. Messages you queue after it go to {name}, as you wrote them.",
     "handoffFolder": "Folder",

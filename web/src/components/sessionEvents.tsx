@@ -106,7 +106,7 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
   const [earlierRevision, setEarlierRevision] = useState(0);
   const readGeneration = useRef(0);
   const [older, setOlder] = useState<OlderState>('idle');
-  /** An older page was refused as no longer shared; the next answer of the newest decides. */
+  /** An older page or a full text was refused as no longer shared; the next answer of the newest decides. */
   const [refusedOlder, setRefusedOlder] = useState(false);
   // Turning redaction on (or off) drops what was read under the old rule, older pages too.
   const [readUnder, setReadUnder] = useState(redact);
@@ -275,7 +275,9 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
           bodies.complete.set(hash, text);
           setRevision(r => r + 1);
         }
-      }).catch(() => {}).finally(() => {
+      }).catch((e: unknown) => {
+        if (!ctl.signal.aborted && isNotShared(e)) setRefusedOlder(true);
+      }).finally(() => {
         if (bodies.loading.get(hash) === ctl) bodies.loading.delete(hash);
       });
   }, [bodies, provider, id]);

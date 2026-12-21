@@ -307,8 +307,10 @@ fn with<T>(f: impl FnOnce(&mut Vec<Schedule>) -> Result<T, String>) -> Result<T,
     if *list != staged {
         persist(&s.file, &staged)?;
         *list = staged;
-        if let Ok(mut damaged) = s.damaged.lock() {
-            *damaged = None;
+        for slot in [&s.damaged, &s.stuck] {
+            if let Ok(mut slot) = slot.lock() {
+                *slot = None;
+            }
         }
     }
     Ok(out)

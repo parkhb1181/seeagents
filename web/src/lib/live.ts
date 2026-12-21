@@ -355,7 +355,12 @@ export function createPendingOutbox(durable = false) {
       const added: Pending[] = [];
       const known = new Set(list.map(p => p.receipt));
       for (const p of items) {
-        if (!p.receipt || forgotten.get(p.receipt) || known.has(p.receipt)) continue;
+        if (!p.receipt || known.has(p.receipt)) continue;
+        if (forgotten.get(p.receipt)) {
+          // Discarded here, but the server did not hear of it: it would be back after a restart.
+          void api.acknowledgeReceipt(p.receipt).catch(() => {});
+          continue;
+        }
         known.add(p.receipt);
         added.push({ ...p, id: ++seq, state: 'unconfirmed', cursor: p.cursor ?? undefined });
       }

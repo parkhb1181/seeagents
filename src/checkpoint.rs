@@ -591,11 +591,11 @@ pub async fn before_send(req: &crate::sessions::SendSessionPromptReq) -> Pending
 
 /// After `send_prompt_to_session`: name the snapshot when the message went to an
 /// owned process (the fork's id when it made one).
-pub async fn after_send(
+pub async fn after_send<E>(
     pending: Pending,
     req_provider: ProviderKind,
     req_session: &str,
-    resp: &Result<crate::sessions::SendSessionPromptResp, String>,
+    resp: &Result<crate::sessions::SendSessionPromptResp, E>,
 ) {
     if let Ok(r) = resp
         && r.mode == "owned"

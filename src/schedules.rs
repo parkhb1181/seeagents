@@ -6,6 +6,7 @@
 //! Loopback only: none of these routes is on the phone allow-list.
 
 use crate::models::ProviderKind;
+use crate::sessions::StartFailed;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -318,6 +319,12 @@ fn validate(input: &ScheduleInput) -> Result<(), String> {
     when_ok(&input.when)
 }
 
+/// The folder as stored: absolute, so a later start of the server elsewhere means the same.
+fn folder(cwd: &str) -> String {
+    let dir = crate::sessions::expand_dir(cwd.trim());
+    std::path::absolute(&dir).map_or(dir, |p| p.display().to_string())
+}
+
 pub fn create(input: ScheduleInput) -> Result<ScheduleView, String> {
     validate(&input)?;
     with(|list| {
@@ -346,7 +353,7 @@ pub fn create(input: ScheduleInput) -> Result<ScheduleView, String> {
             id: uuid::Uuid::new_v4().to_string(),
             name: input.name.trim().to_owned(),
             provider: input.provider,
-            cwd: crate::sessions::expand_dir(input.cwd.trim()),
+            cwd: folder(&input.cwd),
             prompt: input.prompt.trim().to_owned(),
             model: input.model.filter(|m| !m.trim().is_empty()),
             effort: input.effort.filter(|e| !e.trim().is_empty()),
@@ -373,7 +380,7 @@ pub fn update(id: &str, input: ScheduleInput) -> Result<ScheduleView, String> {
         let timing_changed = s.when != input.when;
         s.name = input.name.trim().to_owned();
         s.provider = input.provider;
-        s.cwd = crate::sessions::expand_dir(input.cwd.trim());
+        s.cwd = folder(&input.cwd);
         s.prompt = input.prompt.trim().to_owned();
         s.model = input.model.filter(|m| !m.trim().is_empty());
         s.effort = input.effort.filter(|e| !e.trim().is_empty());
@@ -449,7 +456,7 @@ fn claim(id: &str, now: DateTime<Utc>, only_if_due: bool) -> Result<Schedule, St
 fn finish_start(
     claim: &Schedule,
     automatic: bool,
-    result: Result<(), String>,
+    result: Result<(), StartFailed>,
     now: DateTime<Utc>,
 ) -> Result<(), String> {
     with(|list| {
@@ -462,11 +469,19 @@ fn finish_start(
         s.claimed_at = None;
         let once = matches!(s.when, When::Once { .. });
         if let Err(error) = result {
-            s.last_error = Some(error.chars().take(300).collect());
+            // The agent may already be working on it: never start it a second time.
+            let uncertain = error.uncertain;
+            let mut message: String = error.message.chars().take(300).collect();
+            if uncertain {
+                message.push_str(
+                    " The prompt may have been received. Check the session before retrying.",
+                );
+            }
+            s.last_error = Some(message);
             s.failed_at = Some(now);
             if once {
                 s.failed_attempts = s.failed_attempts.saturating_add(1);
-                if automatic && s.failed_attempts < ONCE_MAX_RUNS {
+                if automatic && !uncertain && s.failed_attempts < ONCE_MAX_RUNS {
                     s.when = When::Once {
                         at: now + ChronoDuration::minutes(ONCE_RETRY_MINUTES),
                     };
@@ -493,17 +508,35 @@ fn finish_start(
 async fn start(s: Schedule, automatic: bool) -> Result<(), String> {
     let result = launch(&s).await;
     if let Err(error) = &result {
-        tracing::warn!(schedule = %s.id, %error, "scheduled start failed");
+        tracing::warn!(schedule = %s.id, error = %error.message, "scheduled start failed");
     } else {
         tracing::info!(schedule = %s.id, "scheduled start confirmed");
     }
     let now = Utc::now();
-    tokio::task::spawn_blocking(move || finish_start(&s, automatic, result, now))
-        .await
-        .map_err(|e| e.to_string())?
+    let record = move || finish_start(&s, automatic, result.clone(), now);
+    let first = tokio::task::spawn_blocking({
+        let record = record.clone();
+        move || record()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if first.is_err() {
+        // Until its outcome is saved (a full disk, say) the schedule counts as starting
+        // and cannot run or be edited: keep trying to save it.
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(TICK).await;
+                let record = record.clone();
+                if !matches!(tokio::task::spawn_blocking(record).await, Ok(Err(_))) {
+                    break;
+                }
+            }
+        });
+    }
+    first
 }
 
-async fn launch(s: &Schedule) -> Result<(), String> {
+async fn launch(s: &Schedule) -> Result<(), StartFailed> {
     if let Some(r) = &s.resume {
         let req = crate::sessions::SendSessionPromptReq {
             provider: s.provider,
@@ -519,15 +552,13 @@ async fn launch(s: &Schedule) -> Result<(), String> {
             fork: false,
             resume_at: None,
         };
-        return crate::sessions::send_prompt_to_session(req)
-            .await
-            .and_then(|r| {
-                if r.auto_sent {
-                    Ok(())
-                } else {
-                    Err("Scheduled prompt was not sent".to_owned())
-                }
-            });
+        return crate::sessions::try_send_prompt(req).await.and_then(|r| {
+            if r.auto_sent {
+                Ok(())
+            } else {
+                Err("Scheduled prompt was not sent".into())
+            }
+        });
     }
     let req = crate::sessions::StartNewSessionReq {
         provider: s.provider,
@@ -541,7 +572,7 @@ async fn launch(s: &Schedule) -> Result<(), String> {
         permission: None,
         account: None,
     };
-    crate::sessions::start_new_session(req).await.map(|_| ())
+    crate::sessions::try_start_session(req).await.map(|_| ())
 }
 
 /// Start `id` now, whatever its timing.
@@ -774,6 +805,31 @@ mod tests {
             assert!(s.last_error.as_deref().unwrap().contains("did not start"));
             assert!(claim("s", now, true).is_err());
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_run_the_agent_may_have_taken_is_not_repeated() {
+        let dir = std::env::temp_dir().join(format!("seeagents-unsure-{}", uuid::Uuid::new_v4()));
+        let now = Utc::now();
+        persist(&dir.join(FILE), &[sched(When::Once { at: now }, now)]).unwrap();
+        TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
+        let run = claim("s", now, true).unwrap();
+        let lost = StartFailed {
+            message: "codex app-server exited.".into(),
+            uncertain: true,
+        };
+        finish_start(&run, true, Err(lost), now).unwrap();
+        let s = &list()[0].schedule;
+        assert!(!s.enabled);
+        assert!(
+            s.last_error
+                .as_deref()
+                .unwrap()
+                .contains("may have been received")
+        );
+        assert!(claim("s", now + ChronoDuration::hours(1), true).is_err());
+        assert!(Path::new(&folder("some/folder")).is_absolute());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

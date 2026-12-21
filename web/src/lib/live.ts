@@ -263,10 +263,13 @@ function matchPending(list: Pending[], events: ChatEvent[], key?: string) {
   const consumed = new Set<ChatEvent>();
   const matched = new Map<number, string>();
   let changed = false;
-  const remaining: Pending[] = [];
-  for (const p of list) {
+  const kept = new Map<number, Pending>();
+  // An unconfirmed send may never have arrived. Sent again, the one record belongs to
+  // the send the server accepted; the unconfirmed one stays for the user to settle.
+  const order = [...list.filter(p => p.state !== 'unconfirmed'), ...list.filter(p => p.state === 'unconfirmed')];
+  for (const p of order) {
     if ((key !== undefined && p.key !== key) || p.state === 'failed') {
-      remaining.push(p);
+      kept.set(p.id, p);
       continue;
     }
     let cursor = p.cursor;
@@ -294,10 +297,10 @@ function matchPending(list: Pending[], events: ChatEvent[], key?: string) {
       changed = true;
       continue;
     }
-    remaining.push(cursor === p.cursor ? p : { ...p, cursor });
+    kept.set(p.id, cursor === p.cursor ? p : { ...p, cursor });
     changed ||= cursor !== p.cursor;
   }
-  return { matched, remaining: changed ? remaining : list };
+  return { matched, remaining: changed ? list.flatMap(p => kept.get(p.id) ?? []) : list };
 }
 
 /** Replace a pending bubble with its recorded bubble in the same render,

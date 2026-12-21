@@ -12,6 +12,20 @@ pub struct Store {
     server_lease: Option<Arc<crate::server::DataDirLease>>,
 }
 
+/// The limits read last, for a record whose own sync failed or did not run.
+fn keep_last_reading(account: &mut AccountRecord, known: &AccountRecord) {
+    account.windows.clone_from(&known.windows);
+    account.extra_credits_balance = known.extra_credits_balance;
+    if account.api_banked_resets.is_empty() {
+        account
+            .api_banked_resets
+            .clone_from(&known.api_banked_resets);
+    }
+    if account.profile_stats.is_none() {
+        account.profile_stats.clone_from(&known.profile_stats);
+    }
+}
+
 fn preserve_discovered_fields(account: &mut AccountRecord, previous: &AccountRecord) {
     account.enabled = previous.enabled;
     account.billing = previous.billing.clone();
@@ -406,16 +420,7 @@ impl Store {
             // Discovery syncs a fresh record, so its parser has no cached quota to retain:
             // a failed sync keeps the last known limits instead of wiping them.
             if account.last_error.is_some() || unsynced {
-                account.windows.clone_from(&existing.windows);
-                account.extra_credits_balance = existing.extra_credits_balance;
-                if account.api_banked_resets.is_empty() {
-                    account
-                        .api_banked_resets
-                        .clone_from(&existing.api_banked_resets);
-                }
-                if account.profile_stats.is_none() {
-                    account.profile_stats.clone_from(&existing.profile_stats);
-                }
+                keep_last_reading(&mut account, existing);
             }
             *existing = account.clone();
         } else if discovery && crate::models::is_duplicate_login(&account, &staged.accounts) {
@@ -429,6 +434,9 @@ impl Store {
             account.id = previous.id.clone();
             added = false;
             preserve_discovered_fields(&mut account, previous);
+            if account.last_error.is_some() || account.last_synced_at.is_none() {
+                keep_last_reading(&mut account, previous);
+            }
             *previous = account.clone();
         } else {
             added = true;

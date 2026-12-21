@@ -389,6 +389,14 @@ fn settle(
     prepared: Option<Link>,
 ) -> Result<Link, String> {
     match (started, prepared) {
+        // The target never answered whether it took the summary: list() decides from
+        // its transcript, and the source gets the conversation back if it did not.
+        (Ok(id), Some(link))
+            if link.to.provider == ProviderKind::Codex
+                && sessions::owned::codex::unconfirmed(&id) =>
+        {
+            Ok(link)
+        }
         (Ok(_), Some(mut link)) => {
             finish(dir, marker, true)?;
             link.pending = false;

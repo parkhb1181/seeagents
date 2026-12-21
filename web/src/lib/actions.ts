@@ -18,8 +18,8 @@ export function resumeCommand(provider: string, id: string, cwd?: string | null)
   if (!cmd) return null;
   if (!cwd) return cmd;
   // A Windows folder is pasted into PowerShell (the default terminal), where 5.1 has
-  // no `&&` and only single quotes are literal.
-  if (/^([A-Za-z]:[\\/]|\\\\)/.test(cwd)) return `cd ${powershellQuote(cwd)}; ${cmd}`;
+  // no `&&` and only single quotes are literal. `Stop` ends the line when the folder is gone.
+  if (/^([A-Za-z]:[\\/]|\\\\)/.test(cwd)) return `Set-Location -LiteralPath ${powershellQuote(cwd)} -ErrorAction Stop; ${cmd}`;
   return `cd ${shellQuote(cwd)} && ${cmd}`;
 }
 

@@ -192,7 +192,11 @@ pub fn login_dir(id: &str) -> Option<PathBuf> {
 /// Forget a sign-in folder that never got a login (cancelled or abandoned).
 pub fn drop_login(id: &str) {
     let Some(dir) = login_dir(id) else { return };
-    if has_claude_login(&dir) {
+    // Signed in now or before (then signed out): it may hold conversations.
+    if has_claude_login(&dir)
+        || claude_login_email(&dir).is_some()
+        || std::fs::read_dir(dir.join("projects")).is_ok_and(|mut d| d.next().is_some())
+    {
         return;
     }
     let _ = index(|i| {

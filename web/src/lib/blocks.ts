@@ -117,7 +117,7 @@ export function applyNewestPage(prior: HistoryWindow, page: SessionEvents, repla
   const cursor = earlierCursor(page);
   const last = prior.events.at(-1);
   const end = page.events.at(-1);
-  if (!end && page.has_older && (last || prior.cursor !== undefined)) return prior;
+  if (!replaceCached && !end && page.has_older && (last || prior.cursor !== undefined)) return prior;
   // A phone's first verified page supersedes its possibly rewound disk cache.
   if (replaceCached || !last || cursor === undefined || cursor > last.offset || (end && end.offset < last.offset) || movedAgyStep(prior.events, page.events)) {
     const events = structuralShare(prior.events, page.events);
@@ -178,8 +178,11 @@ export function firstLine(text: string, max = 160): string {
 export function diffCounts(text: string): { added: number; removed: number } {
   let added = 0;
   let removed = 0;
-  for (const line of text.split('\n')) {
-    if (line.startsWith('+++') || line.startsWith('---')) continue;
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    // Only a file header pair: `+++i` and `---` are changed lines too.
+    if (/^--- \S/.test(line) && /^\+\+\+ \S/.test(lines[i + 1] ?? '')) { i++; continue; }
     if (line.startsWith('+')) added += 1;
     else if (line.startsWith('-')) removed += 1;
   }
@@ -262,10 +265,10 @@ export function buildBlocks(events: ChatEvent[], record?: (event: ChatEvent, tar
     } else if (e.kind === 'user' || e.kind === 'assistant') {
       if (!e.text.trim()) continue;
       closeAll();
-      commandIds.clear();
       // A new prompt ends any unreported calls from the previous turn.
       // Assistant commentary alone does not mean parallel calls finished.
       if (e.kind === 'user') {
+        commandIds.clear();
         for (const item of pendingWeb.keys()) item.status = 'done';
         pendingWeb.clear();
       }
@@ -389,8 +392,11 @@ export function buildBlocksIncremental(previous: { events: ChatEvent[]; blocks: 
     // A queued prompt can arrive before a prior call finishes. If a suffix
     // update references a web call in the immutable prefix, rebuild from
     // scratch rather than making a second row for the completion.
-    const ids = new Set(events.slice(boundary).filter(e => e.tool_use_id && (e.web || e.kind === 'result')).map(e => e.tool_use_id));
-    if (ids.size && events.slice(0, boundary).some(e => e.web && e.tool_use_id && ids.has(e.tool_use_id))) {
+    // The same goes for a command whose result comes after the agent's comment.
+    const suffix = events.slice(boundary);
+    if (suffix.some(e => e.kind === 'interrupted') && events[boundary].kind !== 'user') return buildBlocks(events);
+    const ids = new Set(suffix.filter(e => e.tool_use_id && (e.web || e.kind === 'result')).map(e => e.tool_use_id));
+    if (ids.size && events.slice(0, boundary).some(e => (e.web || e.kind === 'command') && e.tool_use_id && ids.has(e.tool_use_id))) {
       return buildBlocks(events);
     }
     const at = previous.blocks.findIndex(block => block.key === eventKey(events[boundary]));

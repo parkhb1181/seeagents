@@ -2,7 +2,7 @@ import type { BoardProvider } from '../types';
 import { PALETTE_KEY, type PaneCommand } from './CommandPalette';
 import { RewindDialog, useUndoAvailable } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
-import type { LineNote } from '../lib/diff';
+import { moveNotes, useReviewNotes } from '../lib/reviewNotes';
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
 import { ConversationHistory } from './ConversationHistory';
 import { isSeedMessage, type Conversation, type ConversationLink } from '../lib/conversations';
@@ -15,7 +15,8 @@ import type { RecapTarget } from '../lib/returnSummary';
 import { LimitBanner } from './LimitBanner';
 import { useT } from '../i18n';
 import { folderOf, sessionKey } from '../lib/status';
-import { handedOff, moveQueued } from '../lib/sessionQueue';
+import { changeQueued, handedOff, moveQueued, queueEntries } from '../lib/sessionQueue';
+import { readDraft, saveDraft } from '../lib/composerDraft';
 import { useSettings, useSessionMeta } from '../state/app';
 import type { BoardSession, PaneRef } from '../types';
 import type { OpenAgent } from './AgentsButton';
@@ -124,8 +125,8 @@ function PaneView({
     setChangesOnly(false);
     setRecapTarget(target);
   };
-  // Line notes outlive closing the review (the panel itself unmounts).
-  const [reviewNotes, setReviewNotes] = useState<Map<string, LineNote>>(() => new Map());
+  // Line notes outlive closing the review, a restart and a handoff, until they are sent.
+  const [reviewNotes, setReviewNotes] = useReviewNotes(sessionKey(paneRef));
   // The folder's terminal folds out under the conversation; open drawers come back after a reload.
   const [terminal, setTerminalState] = useState(() => drawerOpen(sessionKey(paneRef)));
   const [native, setNative] = useState('');
@@ -320,6 +321,15 @@ function PaneView({
     // What was queued here goes on in the new session (the source is hidden), whichever
     // way the handoff was started (composer, its queue, or the pane menu).
     await moveQueued(sessionKey(paneRef), sessionKey(link.to), work => handedOff(work, link.to, session.cwd));
+    // What could not be moved (storage full, another window sending it) must not stay
+    // behind in a hidden session: it becomes the draft of the new one.
+    const left = queueEntries(sessionKey(paneRef)).filter(entry => entry.kind === 'message' && entry.phase === 'waiting');
+    if (left.length) {
+      const draft = readDraft(sessionKey(link.to));
+      saveDraft(sessionKey(link.to), [draft?.text, ...left.map(entry => entry.text)].filter(Boolean).join('\n\n'), draft?.images ?? []);
+      for (const entry of left) await changeQueued(sessionKey(paneRef), entry.id);
+    }
+    moveNotes(sessionKey(paneRef), sessionKey(link.to));
     onHandoff(link);
     onSwitch(link.to);
     refreshBoard();

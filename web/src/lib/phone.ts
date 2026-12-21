@@ -179,7 +179,9 @@ export async function switchHost(desktop: string) {
 
 export async function forgetCreds() {
   const state = readHosts();
-  const hosts = state.hosts.filter((h) => h.desktop !== loadCreds()?.desktop);
+  // Another tab may have paired this computer again: that pairing is a new device.
+  const old = loadCreds();
+  const hosts = state.hosts.filter((h) => h.desktop !== old?.desktop || h.device !== old.device);
   await writeWorkerHosts(hosts);
   clearPhoneSnapshots();
   const active = hosts.some((h) => h.desktop === state.active) ? state.active : hosts[0]?.desktop ?? null;
@@ -507,10 +509,15 @@ async function renewPush(): Promise<boolean> {
   const retryKey = `seeagents.push-retry.${creds.via}`;
   let retry = pendingPush;
   try { retry ??= JSON.parse(localStorage.getItem(retryKey) ?? 'null'); } catch { /* memory fallback */ }
-  const reuse = Boolean(existing && retry && existing.endpoint === retry.endpoint && Array.isArray(retry.registered));
+  const retrying = Boolean(existing && retry && existing.endpoint === retry.endpoint && Array.isArray(retry.registered));
+  // One made for this relay's key still works. Dropping it first would leave no
+  // notifications at all when the new one cannot be registered.
+  const madeFor = existing?.options?.applicationServerKey;
+  const sameKey = Boolean(madeFor && b64(new Uint8Array(madeFor)) === b64(serverKey));
+  const reuse = retrying || sameKey;
   if (existing && !reuse) await existing.unsubscribe();
   const sub = reuse ? existing! : await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: serverKey });
-  const registered = new Set<string>(reuse ? retry!.registered : []);
+  const registered = new Set<string>(retrying ? retry!.registered : []);
   const hosts = readHosts().hosts.filter((h) => h.via === creds.via);
   const results = await Promise.all(hosts.map(async (h) => {
     if (registered.has(h.device + '/' + h.desktop)) return true;

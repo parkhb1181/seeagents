@@ -28,3 +28,8 @@ describe('pane window', () => {
     expect(visibleColumns(5, 3, 4, 9)).toEqual({ start: 2, end: 5 });
   });
 });
+
+it('leaves room for the wider splitters of a touch screen', () => {
+  expect(columnsThatFit(580, 280, 44)).toBe(1);
+  expect(columnsThatFit(604, 280, 44)).toBe(2);
+});

@@ -198,8 +198,11 @@ pub fn format_cook_order_text(dash: &DashboardResponse, task: Option<&str>, lang
             ));
         }
         if let Some(acc) = dash.accounts.iter().find(|a| a.id == rec.account_id)
-            && let Some(first_br) = acc.banked_resets.first()
-            && let Some(exp) = first_br.expires_at
+            && let Some((exp, first_br)) = acc
+                .banked_resets
+                .iter()
+                .filter_map(|b| Some((b.expires_at?, b)))
+                .min_by_key(|(exp, _)| *exp)
         {
             out.push_str(&lang.fill(
                 [
@@ -329,7 +332,10 @@ pub fn format_full_status_text(dash: &DashboardResponse, task: Option<&str>, lan
                 format!("D-{:.0}", ev.days_from_now.ceil())
             };
             let when = if ev.kind == "renewal" {
-                ev.at.format("%Y-%m-%d").to_string()
+                ev.at
+                    .with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d")
+                    .to_string()
             } else {
                 fmt_local_time(ev.at, lang)
             };
@@ -398,7 +404,10 @@ fn offline_refresh_accounts(snapshot: PersistedStore) -> impl Iterator<Item = Ac
     snapshot.accounts.into_iter().filter(move |account| {
         account.enabled
             && settings.provider_enabled(account.provider)
-            && account.credentials.is_some()
+            && (account.credentials.is_some()
+                // Read from the running app or the `agy` CLI, without a saved login.
+                || (account.provider == ProviderKind::Antigravity
+                    && account.source == AccountSource::LocalAuto))
     })
 }
 

@@ -70,6 +70,7 @@ pub fn parse_netstat(text: &str) -> Vec<(u32, String, u16)> {
 /// The agents themselves and SeeAgents listen for their own reasons.
 fn is_agent(command: &str) -> bool {
     let c = command.to_ascii_lowercase();
+    let c = c.strip_suffix(".exe").unwrap_or(&c);
     [
         "claude",
         "codex",

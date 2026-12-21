@@ -1,5 +1,5 @@
 import { InlineError, Button, IconButton } from './common';
-import React, { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { ChevronDown, ChevronRight, MessageSquarePlus, RefreshCw, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import { useT } from '../i18n';
@@ -8,9 +8,8 @@ import type { BoardSession, ChatEvent, GitAction, PaneRef, ReviewArea, ReviewRes
 import { Skeleton, StateCard, ConfirmDialog } from './ui';
 import { phoneMode } from '../lib/phone';
 import type { highlightLine, langOf } from '../lib/highlight';
+import { noteKey, placeNotes } from '../lib/reviewNotes';
 import { GitBar } from './GitBar';
-
-const noteKey = (path: string, l: DiffLine) => `${path}:${l.kind === 'del' ? `-${l.old}` : l.new}`;
 
 /**
  * "Review changes": what the session changed in its folder, file by file. Click a line to
@@ -42,10 +41,13 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
   const desktop = !phoneMode();
   useEffect(() => { let active = true; import('../lib/highlight').then((m) => { if (active) setSyntax(m); }); return () => { active = false; }; }, []);
 
+  // A git action started in one area can finish after the view moved to another.
+  const shownArea = useRef(area);
+  shownArea.current = area;
   const load = () => {
     const seq = ++request.current;
     setBusy(true);
-    api.getReview(pane.provider, pane.id, area).then(
+    api.getReview(pane.provider, pane.id, shownArea.current).then(
       (r) => { if (request.current === seq) { setData(r); setError(null); } },
       (e: unknown) => { if (request.current === seq) setError(e instanceof Error ? e.message : String(e)); },
     ).finally(() => { if (request.current === seq) setBusy(false); });
@@ -62,6 +64,10 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
     }
     return parsed;
   }, [data, area]);
+  const { placed, lost } = useMemo(() => placeNotes(notes, files), [notes, files]);
+  // Staged / unstaged and cut diffs leave lines out: a note missing there is not outdated.
+  const outdated = data?.repo && area === 'all' && !data.truncated ? lost : [];
+  const removeNote = (from: string) => setNotes((m) => { const next = new Map(m); next.delete(from); return next; });
   const operate = async (action: GitAction, path: string, hunk?: string) => {
     setMutating(true); setActionError('');
     try {
@@ -80,19 +86,24 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
   const code = (path: string, line: DiffLine) => syntax ? syntax.highlightLine(line.text, syntax.langOf(path)).map((token, i) => <span key={i} className={token.kind ? 'diff-syntax-' + token.kind : undefined}>{token.text}</span>) : line.text;
 
   const noteTrigger = useRef<HTMLButtonElement | null>(null);
+  const typing = useRef<string | null>(null);
   const closeNote = () => {
+    typing.current = null;
     setEditing(null);
     noteTrigger.current?.focus({ preventScroll: true });
   };
   const startNote = (file: DiffFile, l: DiffLine, trigger: HTMLButtonElement | null) => {
     noteTrigger.current = trigger;
     const key = noteKey(file.path, l);
+    if (key !== editing) typing.current = null;
     setEditing(key);
   };
   const saveNote = (file: DiffFile, l: DiffLine, draft: string) => {
     const key = noteKey(file.path, l);
     setNotes((m) => {
       const next = new Map(m);
+      const from = placed.get(key)?.from;
+      if (from) next.delete(from);
       if (draft.trim()) {
         next.set(key, {
           path: file.path,
@@ -113,6 +124,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
 
   const totals = files.reduce((a, f) => [a[0] + f.added, a[1] + f.removed], [0, 0]);
   return (
+    <TypingNote.Provider value={typing}>
     <section className="review" aria-label={t('review.title')}>
       <header className="review-head">
         <span className="review-sum">
@@ -130,7 +142,10 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
               type="button"
               variant="primary"
               onClick={() => {
-                onInsert(notesPrompt([...notes.values()], t('review.promptIntro')));
+                onInsert(notesPrompt([
+                  ...[...placed.values()].map((p) => p.note),
+                  ...lost.map((l) => (outdated.length ? { ...l.note, outdated: true } : l.note)),
+                ], t('review.promptIntro')));
                 setNotes(new Map());
               }}
             >
@@ -154,6 +169,22 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
       {files.length === 0 && <div className="review-pad"><StateCard title={t('review.clean')} body={area === 'all' ? t('review.cleanBody') : t('review.cleanScope')} /></div>}
       {data.truncated && <p className="muted small review-pad">{t('review.truncated')}</p>}
       <div className="review-files">
+        {outdated.length > 0 && (
+          <section className="review-outdated" aria-label={t('review.outdated', { n: outdated.length })}>
+            <strong className="small">{t('review.outdated', { n: outdated.length })}</strong>
+            <p className="muted small">{t('review.outdatedHint')}</p>
+            <ul>{outdated.map(({ from, note }) => (
+              <li key={from}>
+                <span className="grow">
+                  <span className="review-path">{note.path}:{note.line}</span>
+                  {note.code.trim() && <code>{note.code.trim()}</code>}
+                  <span className="review-outdated-note">{note.note}</span>
+                </span>
+                <IconButton label={t('review.removeNote')} onClick={() => removeNote(from)}><Trash2 size={14} aria-hidden="true" /></IconButton>
+              </li>
+            ))}</ul>
+          </section>
+        )}
         {files.filter((f) => f.path.toLowerCase().includes(filter.toLowerCase())).map((f) => {
           const open = !closed.has(f.path);
           const state = states.find((s) => s.path === f.path);
@@ -194,13 +225,13 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
                       <tr className="diff-hunk"><td colSpan={split ? 4 : 3}>{h.header}</td></tr>
                       {split ? splitRows(h.lines).map(({ left, right }, li) => (
                         <SplitLine key={li} left={left} right={right} render={(l) => code(f.path, l)}
-                          noteFor={(l) => notes.get(noteKey(f.path, l))?.note}
+                          noteFor={(l) => placed.get(noteKey(f.path, l))?.note.note}
                           editing={(l) => editing === noteKey(f.path, l)}
                           onStart={(l, trigger) => startNote(f, l, trigger)} onSave={(l, draft) => saveNote(f, l, draft)}
                           onCancel={closeNote} />
                       )) : h.lines.map((l, li) => {
                         const key = noteKey(f.path, l);
-                        const note = notes.get(key);
+                        const note = placed.get(key)?.note;
                         return (
                           <LineRow key={li} line={l} code={code(f.path, l)} note={note?.note} editing={editing === key}
                             onStart={trigger => startNote(f, l, trigger)} onSave={(draft) => saveNote(f, l, draft)} onCancel={closeNote} />
@@ -221,6 +252,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
         {discard.hunk && <p className="muted small">{discard.hunk.split('\n')[0]}</p>}
       </ConfirmDialog>}
     </section>
+    </TypingNote.Provider>
   );
 }
 
@@ -275,9 +307,13 @@ function LineRow({
   );
 }
 
+/** The text of the open note editor: folding a file or switching the layout remounts it. */
+const TypingNote = createContext<{ current: string | null } | null>(null);
+
 function NoteEditor({ initial, onSave, onCancel }: { initial: string; onSave: (draft: string) => void; onCancel: () => void }) {
   const { t } = useT();
-  const [draft, setDraft] = useState(initial);
+  const typing = useContext(TypingNote);
+  const [draft, setDraft] = useState(typing?.current ?? initial);
   return (
     <div className="diff-note-edit">
       <textarea
@@ -287,7 +323,7 @@ function NoteEditor({ initial, onSave, onCancel }: { initial: string; onSave: (d
         value={draft}
         aria-label={t('review.addNote')}
         placeholder={t('review.notePlaceholder')}
-        onChange={(e) => setDraft(e.target.value)}
+        onChange={(e) => { setDraft(e.target.value); if (typing) typing.current = e.target.value; }}
         onKeyDown={(e) => {
           if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) onSave(draft);
           if (e.key === 'Escape') onCancel();

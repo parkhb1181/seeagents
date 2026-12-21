@@ -105,6 +105,13 @@ pub fn open_url_in_browser(url: &str, browser: &str) -> Result<(), String> {
     }
 }
 
+/// Collect the launcher's exit in the background, so it does not stay a zombie.
+#[cfg(unix)]
+fn reaped(mut child: std::process::Child) -> bool {
+    std::thread::spawn(move || child.wait());
+    true
+}
+
 /// Open a visible terminal window that runs `command` (a PowerShell line on
 /// Windows, a POSIX shell line elsewhere) and stays open afterwards, so the user
 /// can follow an interactive sign-in. Returns false when no terminal could start.
@@ -127,7 +134,7 @@ pub fn open_terminal(command: &str) -> bool {
         std::process::Command::new("osascript")
             .args(["-e", &script])
             .spawn()
-            .is_ok()
+            .is_ok_and(reaped)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -141,7 +148,7 @@ pub fn open_terminal(command: &str) -> bool {
                 } else {
                     c.args(["-e", "sh", "-c", &line]);
                 }
-                c.spawn().is_ok()
+                c.spawn().is_ok_and(reaped)
             })
     }
 }

@@ -52,8 +52,13 @@ nginx를 쓴다면 `/v1/desktop/`에 `proxy_http_version 1.1; proxy_set_header U
 
 ```sh
 docker build -t seeagents-relay relay/
-docker run -d -p 127.0.0.1:8080:8080 -v relay-data:/data seeagents-relay --hsts
+# 휴대폰 화면(web/dist)을 먼저 빌드합니다: (cd web && npm ci && npm run build)
+docker run -d -p 127.0.0.1:8080:8080 -v relay-data:/data \
+  -v "$PWD/web/dist:/web:ro" seeagents-relay --static-dir /web --hsts --trust-proxy
 ```
+
+`--static-dir`가 없으면 API만 동작해서, QR로 접속한 휴대폰에 화면이 뜨지 않습니다.
+`--trust-proxy`는 위에서 설명한 TLS 프록시 뒤에 둘 때만 켜세요.
 
 ## 엔드포인트 요약
 

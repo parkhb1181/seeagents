@@ -103,7 +103,8 @@ fn transcript_from(roots: &crate::board::Roots, id: &str) -> Option<PathBuf> {
                 .ok()?
                 .flatten()
                 .map(|e| e.path().join(&name))
-                .find(|p| p.is_file())
+                .filter(|p| p.is_file())
+                .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
         })
 }
 

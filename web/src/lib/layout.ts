@@ -14,7 +14,9 @@ export type SplitSide = 'left' | 'right' | 'top' | 'bottom';
 
 export type LayoutAction =
   /** Sidebar click: focus it if already open, otherwise show it in the focused pane. */
-  | { type: 'open'; ref: LayoutPane }
+  | { type: 'open'; ref: LayoutPane; /** The focused pane holds unsent work: open beside it. */ keepFocused?: boolean }
+  /** Pane `index` shows a conversation that went on in `ref`: show that instead, once. */
+  | { type: 'follow'; index: number; ref: LayoutPane }
   /** Drop on the "Open here" zone of pane `index`. */
   | { type: 'replace'; index: number; ref: LayoutPane }
   /** Drop on an edge of pane `index` (or Ctrl+\ with index = focus). Default side: right. */
@@ -266,14 +268,23 @@ export function reduceLayout(paneLimit: number, state: LayoutState, action: Layo
       let focus = clamp(state.focus, last);
       // A sidebar click is not an explicit terminal close. Keep terminal tabs
       // alive when opening a conversation from the list.
-      if (state.panes[focus].provider === 'terminal') {
+      if (state.panes[focus].provider === 'terminal' || action.keepFocused) {
         if (state.panes.length < paneLimit) return reduceLayout(paneLimit, state, { type: 'split', index: focus, ref: action.ref });
-        focus = state.panes.findIndex((p) => p.provider !== 'terminal');
+        const kept = focus;
+        focus = state.panes.findIndex((p, i) => p.provider !== 'terminal' && i !== kept);
         if (focus < 0) return state;
       }
       const panes = state.panes.slice();
       panes[focus] = pick(action.ref);
       return { ...state, panes, focus };
+    }
+    case 'follow': {
+      const old = state.panes[action.index];
+      if (!old || same(old, action.ref)) return state;
+      // `replace` would swap two open panes, and the older one would be followed again forever.
+      if (indexOf(state.panes, action.ref) < 0) return reduceLayout(paneLimit, state, { type: 'replace', index: action.index, ref: action.ref });
+      const closed = reduceLayout(paneLimit, state, { type: 'close', index: action.index });
+      return action.index === state.focus ? { ...closed, focus: indexOf(closed.panes, action.ref) } : closed;
     }
     case 'replace': {
       if (state.panes.length === 0) return { ...state, panes: [pick(action.ref)], focus: 0 };

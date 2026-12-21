@@ -11,7 +11,9 @@ SeeAgents is local-first. This page lists exactly what it reads, what it sends, 
 - Process metadata of running `claude` / `codex` processes (to tell whether a session is still running), only when
   "Check running processes" is on.
 - Login tokens of the AI tools you choose to connect (`~/.claude/.credentials.json`, `~/.codex/auth.json`, the OS
-  credential vault when enabled) — used only to call that provider's own usage endpoint.
+  credential vault when enabled) — sent only to that provider: to read usage, the account profile and reset
+  credits, and, for an account you choose to run sessions with, to sign in its official CLI. For that SeeAgents
+  keeps a private login file for the CLI in its own data folder.
 
 Reading never changes these files. SeeAgents writes outside its own folder only when you act or turn a
 setting on:
@@ -39,8 +41,8 @@ setting on:
   with your own login. Nothing else is attached.
 - Optional public reset-news requests (codex-reset.com, public community feeds) without any personal data.
 - Update checks (desktop app, when "Automatic updates" is on): a request for
-  `github.com/parkhb1181/seeagents/releases/latest/download/latest.json`, and the installer download when you
-  choose to update. Nothing about you or your sessions is attached.
+  `github.com/parkhb1181/seeagents/releases/latest/download/latest.json`. A new version is downloaded in the
+  background; it is installed only when you choose to. Nothing about you or your sessions is attached.
 - No analytics or telemetry.
 
 Conversation content, prompts and file contents leave this computer only through something you start or turn on:
@@ -49,12 +51,15 @@ Conversation content, prompts and file contents leave this computer only through
   new provider the working folder path (up to 512 characters) and excerpts from up to 6 recent user requests
   (1,500 characters each), 3 replies (1,600 each), 12 distinct recently edited file names (240 each) and
   3 failed tool results (480 each). SeeAgents always masks detected secrets in this handoff context.
-  Local session mode blocks SeeAgents phone access, external notifications and opening sessions in provider
-  apps. Model requests remain subject to the provider’s retention policy.
+  Local session mode limits paired phones to the sessions you shared with them, and blocks external
+  notifications and opening sessions in provider apps. To cut a phone off, remove it in the phone settings. Model requests remain subject to the provider’s retention policy.
 - **Delegation** (`seeagents delegate`, the delegation skill or MCP tool) hands the task text to the other
   provider's official CLI, which sends it to that provider like any session you run yourself.
 - **Phone access**: a paired phone reads and sends session content. Over the relay it is end-to-end encrypted
-  between your computer and the phone; the relay sees only encrypted envelopes and timing. Direct Wi-Fi pairing
+  between your computer and the phone; the relay cannot read messages, but it
+  handles what it needs to deliver them: ids of the computer and the phone, hashes that check their access, when the
+  computer was last connected, the phone's name while pairing, and the browser's push address and keys if you turn
+  on notifications. All but the name are stored on the relay. Direct Wi-Fi pairing
   serves the pairing page over plain HTTP on your local network.
 - **External notifications** (ntfy or a webhook) send what you chose in Settings, such as session titles and
   projects.

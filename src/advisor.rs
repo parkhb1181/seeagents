@@ -68,6 +68,13 @@ fn remaining(w: &QuotaWindow) -> Option<f64> {
 /// tightest window. Other accounts keep every window.
 pub(crate) fn usable_pool(windows: &[QuotaWindow]) -> Vec<&QuotaWindow> {
     fn pool(w: &QuotaWindow) -> Option<&str> {
+        // The `agy` CLI names its buckets `agy-cli-<pool>-weekly` / `-5h`.
+        if let Some(raw) = w.id.strip_prefix("agy-cli-") {
+            return raw
+                .strip_suffix("-weekly")
+                .or_else(|| raw.strip_suffix("-5h"))
+                .filter(|g| !g.is_empty());
+        }
         let rest = w.id.strip_prefix("agy-")?;
         let (group, rest) = rest.split_once('-')?;
         (group.bytes().all(|b| b.is_ascii_digit())
@@ -89,7 +96,9 @@ pub(crate) fn usable_pool(windows: &[QuotaWindow]) -> Vec<&QuotaWindow> {
             .iter()
             .filter(|w| pool(w) == Some(g))
             .filter_map(remaining)
-            .fold(f64::INFINITY, f64::min)
+            .min_by(f64::total_cmp)
+            // Nothing measured: behind every pool with a reading.
+            .unwrap_or(-1.0)
     };
     let best = groups
         .iter()
@@ -1028,6 +1037,31 @@ mod tests {
         let claude = vec![w("five_hour", 18000, 10.0), w("seven_day", 604800, 0.0)];
         assert_eq!(usable_pool(&claude).len(), 2);
         assert_eq!(usable_pool(&windows[..2]).len(), 2);
+    }
+
+    #[test]
+    fn a_working_pool_is_found_in_cli_readings_and_beside_an_unmeasured_one() {
+        let w = |id: &str, left: Option<f64>| QuotaWindow {
+            id: id.into(),
+            label: id.into(),
+            remaining_percent: left,
+            used_percent: None,
+            window_seconds: Some(604800),
+            resets_at: None,
+            extra_note: None,
+        };
+        let only = |windows: &[QuotaWindow]| {
+            let kept = usable_pool(windows);
+            assert_eq!(kept.len(), 1, "{kept:?}");
+            kept[0].id.clone()
+        };
+        let cli = [
+            w("agy-cli-gemini-weekly", Some(0.0)),
+            w("agy-cli-3p-weekly", Some(80.0)),
+        ];
+        assert_eq!(only(&cli), "agy-cli-3p-weekly");
+        let unmeasured = [w("agy-0-0-a", None), w("agy-1-0-b", Some(80.0))];
+        assert_eq!(only(&unmeasured), "agy-1-0-b");
     }
 
     #[test]

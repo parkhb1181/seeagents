@@ -6,7 +6,7 @@
 pub mod push;
 pub mod store;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -34,7 +34,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::push::{PushOutcome, PushSender};
-use crate::store::{Check, Device, DeviceAuth, Store};
+use crate::store::{Check, Device, DeviceAuth, PushSaved, Store};
 
 /// Tunables. `Default` is what the protocol document specifies; tests shorten the timers.
 #[derive(Clone, Debug)]
@@ -111,10 +111,16 @@ const PUSH_HOST_SUFFIXES: &[&str] = &[".push.apple.com", ".notify.windows.com", 
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
+/// A phone's request on its way to the desktop's socket.
+struct Outgoing {
+    rid: String,
+    text: String,
+}
+
 #[derive(Clone)]
 struct DesktopConn {
     conn: u64,
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<Outgoing>,
     kill: Arc<Notify>,
 }
 
@@ -210,9 +216,13 @@ impl Relay {
 
     /// Forgets desktop registrations (and their push subscriptions) not seen for `registration_ttl`.
     pub fn expire_stale(&self) -> usize {
-        let n = self.store.expire(self.settings.registration_ttl, |id| {
-            self.desktops.lock().unwrap().contains_key(id)
-        });
+        let online: HashSet<String> = self.desktops.lock().unwrap().keys().cloned().collect();
+        // A connection can outlive the ttl. Record it as seen, or a restart after a crash
+        // would forget a desktop that was in use all along.
+        self.store.touch_all(&online);
+        let n = self
+            .store
+            .expire(self.settings.registration_ttl, |id| online.contains(id));
         if n > 0 {
             tracing::info!("forgot {n} desktop registration(s) not seen for a long time");
         }
@@ -275,7 +285,10 @@ impl Relay {
             rid: &rid,
         };
         conn.tx
-            .try_send(frame(&rid).to_string())
+            .try_send(Outgoing {
+                text: frame(&rid).to_string(),
+                rid: rid.clone(),
+            })
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         match tokio::time::timeout(self.settings.rpc_timeout, rx).await {
             Ok(Ok(reply)) => Ok(reply),
@@ -297,7 +310,7 @@ impl Relay {
     }
 
     /// Handles one text frame from a desktop; returns a frame to send back, if any.
-    fn on_desktop_frame(self: &Arc<Self>, desktop: &str, text: &str) -> Option<String> {
+    fn on_desktop_frame(self: &Arc<Self>, desktop: &str, conn: u64, text: &str) -> Option<String> {
         let Ok(frame) = serde_json::from_str::<Value>(text) else {
             tracing::debug!(desktop = short(desktop), "ignoring a non-JSON frame");
             return None;
@@ -372,11 +385,17 @@ impl Relay {
                 // Open event streams of devices that left the list end now: dropping
                 // the only sender closes every receiver of that stream.
                 let prefix = format!("{desktop}/");
+                // Held until the list is stored: a connection that was just replaced must
+                // not put its older list over the new one's.
+                let desktops = self.desktops.lock().unwrap();
+                if desktops.get(desktop).is_none_or(|d| d.conn != conn) {
+                    return None;
+                }
+                self.store.set_devices(desktop, devices.clone());
                 self.events.lock().unwrap().retain(|k, _| {
                     k.strip_prefix(&prefix)
                         .is_none_or(|id| devices.iter().any(|d| d.id == id))
                 });
-                self.store.set_devices(desktop, devices);
             }
             "push" => {
                 let device = frame["device"].as_str().unwrap_or_default();
@@ -767,9 +786,18 @@ async fn desktop_ws(
         .on_upgrade(move |socket| run_desktop(relay, desktop, socket))
 }
 
+/// Sends one frame; false when the socket is gone or takes nothing for `limit`.
+/// Without a limit a stalled write would also hold back the idle check and `kill`.
+async fn send(socket: &mut WebSocket, message: Message, limit: Duration) -> bool {
+    matches!(
+        tokio::time::timeout(limit, socket.send(message)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn run_desktop(relay: Arc<Relay>, desktop: String, mut socket: WebSocket) {
     let conn = relay.next_conn.fetch_add(1, Ordering::Relaxed);
-    let (tx, mut rx) = mpsc::channel::<String>(DESKTOP_QUEUE);
+    let (tx, mut rx) = mpsc::channel::<Outgoing>(DESKTOP_QUEUE);
     let kill = Arc::new(Notify::new());
     let old = {
         let mut desktops = relay.desktops.lock().unwrap();
@@ -804,8 +832,12 @@ async fn run_desktop(relay: Arc<Relay>, desktop: String, mut socket: WebSocket) 
         tokio::select! {
             _ = kill.notified() => break,
             out = rx.recv() => match out {
-                Some(text) => {
-                    if socket.send(Message::Text(text.into())).await.is_err() {
+                Some(out) => {
+                    // The phone was already told this one timed out: do not run it late.
+                    if !relay.pending.lock().unwrap().contains_key(&out.rid) {
+                        continue;
+                    }
+                    if !send(&mut socket, Message::Text(out.text.into()), idle_limit).await {
                         break;
                     }
                 }
@@ -816,15 +848,15 @@ async fn run_desktop(relay: Arc<Relay>, desktop: String, mut socket: WebSocket) 
                     tracing::info!(desktop = short(&desktop), "desktop idle, closing");
                     break;
                 }
-                if socket.send(Message::Text(ping.clone().into())).await.is_err() {
+                if !send(&mut socket, Message::Text(ping.clone().into()), idle_limit).await {
                     break;
                 }
             }
             msg = socket.recv() => match msg {
                 Some(Ok(Message::Text(text))) => {
                     last_seen = Instant::now();
-                    if let Some(answer) = relay.on_desktop_frame(&desktop, text.as_str())
-                        && socket.send(Message::Text(answer.into())).await.is_err() {
+                    if let Some(answer) = relay.on_desktop_frame(&desktop, conn, text.as_str())
+                        && !send(&mut socket, Message::Text(answer.into()), idle_limit).await {
                             break;
                         }
                 }
@@ -834,7 +866,7 @@ async fn run_desktop(relay: Arc<Relay>, desktop: String, mut socket: WebSocket) 
         }
     }
 
-    let _ = socket.send(Message::Close(None)).await;
+    send(&mut socket, Message::Close(None), Duration::from_secs(5)).await;
     {
         let mut desktops = relay.desktops.lock().unwrap();
         if desktops.get(&desktop).is_some_and(|d| d.conn == conn) {
@@ -1042,6 +1074,11 @@ async fn events(
         .subscribe();
     let keepalive = relay.settings.sse_keepalive;
     let guard = SseGuard { relay, slots, key };
+    // Unpaired since the check above: its streams were already closed, this one came after.
+    if !guard.relay.store.has_device(&desktop, &q.device) {
+        drop(rx);
+        return status(StatusCode::NOT_FOUND);
+    }
     // The receiver is listed first so it is dropped before the guard looks at receiver_count.
     let stream = futures_util::stream::unfold((rx, guard), |(mut rx, guard)| async move {
         // Reconnect after a gap: the lost frame could be the final reply.
@@ -1115,7 +1152,12 @@ async fn push_subscribe(
     let Ok(value) = serde_json::to_value(&sub) else {
         return status(StatusCode::INTERNAL_SERVER_ERROR);
     };
-    relay.store.set_push(&desktop, &req.device, value);
+    match relay.store.set_push(&desktop, &req.device, value) {
+        PushSaved::Yes => {}
+        PushSaved::UnknownDevice => return status(StatusCode::NOT_FOUND),
+        // The phone tries again; a 204 would make it think notifications are set up.
+        PushSaved::Failed => return status(StatusCode::SERVICE_UNAVAILABLE),
+    }
     tracing::info!(
         device = short(&req.device),
         desktop = short(&desktop),
@@ -1133,6 +1175,33 @@ mod desktop_event_tests {
         fn send(&self, _: web_push::SubscriptionInfo, _: Option<Vec<u8>>) -> push::PushFuture {
             Box::pin(async { PushOutcome::Sent })
         }
+    }
+
+    #[test]
+    fn a_replaced_connection_cannot_change_the_device_list() {
+        let relay = Relay::new(
+            Settings::default(),
+            Store::open(None).unwrap(),
+            String::new(),
+            Arc::new(NoPush),
+        );
+        let desktop = format!("d_{}", "a".repeat(32));
+        let device = |c: &str| format!("p_{}", c.repeat(32));
+        relay.store.register(&desktop, "hash");
+        let (tx, _rx) = mpsc::channel(1);
+        relay.desktops.lock().unwrap().insert(
+            desktop.clone(),
+            DesktopConn {
+                conn: 2,
+                tx,
+                kill: Arc::new(Notify::new()),
+            },
+        );
+        let frame = |id: &str| json!({ "type": "devices", "devices": [{ "id": id }] }).to_string();
+        relay.on_desktop_frame(&desktop, 2, &frame(&device("b")));
+        relay.on_desktop_frame(&desktop, 1, &frame(&device("c")));
+        assert!(relay.store.has_device(&desktop, &device("b")));
+        assert!(!relay.store.has_device(&desktop, &device("c")));
     }
 
     #[test]

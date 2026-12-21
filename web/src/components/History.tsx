@@ -68,7 +68,7 @@ export function PastSessions({
             setTotal(page.total);
             setError(false);
           },
-          () => live && setError(true),
+          () => { if (live) { setResult(null); setError(true); } },
         );
       },
       searching ? DEBOUNCE_MS : 0,

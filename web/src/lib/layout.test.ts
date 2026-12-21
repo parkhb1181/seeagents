@@ -449,3 +449,31 @@ describe('besideIndex', () => {
     expect(besideIndex(stacked, 9, 1)).toBe(-1);
   });
 });
+
+describe('unsent work and handed-off conversations', () => {
+  it('opens a session beside a new-session tab with unsent text instead of replacing it', () => {
+    const s = run(withPanes(['a', 'draft:1'], 1), { type: 'open', ref: ref('x'), keepFocused: true });
+    expect(ids(s).sort()).toEqual(['a', 'draft:1', 'x']);
+    expect(s.panes[s.focus].id).toBe('x');
+  });
+
+  it('at the pane limit replaces another pane, and never the one being written in', () => {
+    const full = withPanes(['draft:1', ...Array.from({ length: PANES_PER_DISPLAY - 1 }, (_, i) => 's' + i)]);
+    const s = run(full, { type: 'open', ref: ref('x'), keepFocused: true });
+    expect(s.panes).toHaveLength(PANES_PER_DISPLAY);
+    expect(ids(s)).toContain('draft:1');
+    expect(ids(s)).toContain('x');
+    const alone = withPanes(['draft:1']);
+    expect(reduceLayout(1, alone, { type: 'open', ref: ref('x'), keepFocused: true })).toBe(alone);
+  });
+
+  it('follows a handoff once when both sessions are open, instead of swapping them forever', () => {
+    const s = run(withPanes(['old', 'new', 'c'], 0), { type: 'follow', index: 0, ref: ref('new') });
+    expect(ids(s)).toEqual(['new', 'c']);
+    expect(s.panes[s.focus].id).toBe('new');
+    // Another pane in front keeps the focus.
+    const other = run(withPanes(['old', 'new', 'c'], 2), { type: 'follow', index: 0, ref: ref('new') });
+    expect(other.panes[other.focus].id).toBe('c');
+    expect(ids(run(withPanes(['old', 'c']), { type: 'follow', index: 0, ref: ref('new') }))).toEqual(['new', 'c']);
+  });
+});

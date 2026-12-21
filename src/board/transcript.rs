@@ -980,17 +980,7 @@ fn parse_events(items: &[(u64, Value)], full_assistant: bool) -> Vec<ChatEvent> 
             // Claude Code records a message the person sent while a turn ran as a
             // queued command (not a `user` record). Task notifications and messages
             // from peer agents or a coordinator are not the person's.
-            ("attachment", _)
-                if record.pointer("/attachment/type").and_then(Value::as_str)
-                    == Some("queued_command")
-                    && record
-                        .pointer("/attachment/commandMode")
-                        .and_then(Value::as_str)
-                        == Some("prompt")
-                    && record
-                        .pointer("/attachment/origin/kind")
-                        .is_none_or(|kind| kind == "human") =>
-            {
+            ("attachment", _) if is_typed_mid_turn(record) => {
                 let text = record
                     .pointer("/attachment/prompt")
                     .map(text_content)
@@ -1776,6 +1766,14 @@ pub fn read_events_page(
         }
         window *= 2;
     }
+}
+
+/// A message the person sent to Claude Code while a turn ran (see `queued_command`).
+pub(crate) fn is_typed_mid_turn(record: &Value) -> bool {
+    let at = |p: &str| record.pointer(p);
+    at("/attachment/type").and_then(Value::as_str) == Some("queued_command")
+        && at("/attachment/commandMode").and_then(Value::as_str) == Some("prompt")
+        && at("/attachment/origin/kind").is_none_or(|kind| kind == "human")
 }
 
 #[cfg(test)]

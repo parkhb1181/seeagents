@@ -6,7 +6,7 @@
 //!
 //! Files are written atomically (temp file + rename) with mode 0600.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -97,6 +97,16 @@ fn push_key(desktop: &str, device: &str) -> String {
     format!("{desktop}/{device}")
 }
 
+/// Outcome of [`Store::set_push`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum PushSaved {
+    Yes,
+    /// The device was unpaired in the meantime.
+    UnknownDevice,
+    /// Kept in memory only: it would be gone after a restart.
+    Failed,
+}
+
 impl Store {
     /// Opens the store in `dir` (created if missing), or keeps everything in memory when `None`.
     pub fn open(dir: Option<PathBuf>) -> std::io::Result<Self> {
@@ -160,6 +170,19 @@ impl Store {
             }
         }
         self.check(desktop, hash)
+    }
+
+    /// Marks every desktop in `online` as seen now, with one write.
+    pub fn touch_all(&self, online: &HashSet<String>) {
+        if online.is_empty() {
+            return;
+        }
+        let now = now_secs();
+        let mut map = self.desktops.lock().unwrap();
+        for (_, e) in map.iter_mut().filter(|(id, _)| online.contains(*id)) {
+            e.last_seen = now;
+        }
+        self.persist(DESKTOPS_FILE, &*map);
     }
 
     pub fn touch(&self, desktop: &str) {
@@ -253,10 +276,19 @@ impl Store {
         removed.len()
     }
 
-    pub fn set_push(&self, desktop: &str, device: &str, subscription: Value) {
+    /// Stores the subscription if the device is still paired and it could be written.
+    pub fn set_push(&self, desktop: &str, device: &str, subscription: Value) -> PushSaved {
         let mut map = self.push.lock().unwrap();
+        // Checked under the push lock: an unpairing that comes later cleans this entry up.
+        if !self.has_device(desktop, device) {
+            return PushSaved::UnknownDevice;
+        }
         map.insert(push_key(desktop, device), subscription);
-        self.persist(PUSH_FILE, &*map);
+        if self.persist(PUSH_FILE, &*map) {
+            PushSaved::Yes
+        } else {
+            PushSaved::Failed
+        }
     }
 
     pub fn push(&self, desktop: &str, device: &str) -> Option<Value> {
@@ -278,10 +310,15 @@ impl Store {
         }
     }
 
-    fn persist<T: Serialize>(&self, name: &str, value: &T) {
-        let Some(dir) = &self.dir else { return };
-        if let Err(e) = write_atomic(&dir.join(name), value) {
-            tracing::error!("could not write {name}: {e}");
+    /// Whether the value is safe on disk (always true for an in-memory store).
+    fn persist<T: Serialize>(&self, name: &str, value: &T) -> bool {
+        let Some(dir) = &self.dir else { return true };
+        match write_atomic(&dir.join(name), value) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!("could not write {name}: {e}");
+                false
+            }
         }
     }
 }
@@ -321,4 +358,60 @@ pub fn write_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> std::io::R
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paired(dir: Option<PathBuf>) -> Store {
+        let store = Store::open(dir).unwrap();
+        store.register("d", "hash");
+        store.set_devices(
+            "d",
+            vec![Device {
+                id: "p".into(),
+                auth: None,
+            }],
+        );
+        store
+    }
+
+    #[test]
+    fn a_subscription_of_an_unpaired_device_is_not_stored() {
+        let store = paired(None);
+        assert_eq!(store.set_push("d", "p", Value::Bool(true)), PushSaved::Yes);
+        store.set_devices("d", Vec::new());
+        assert_eq!(store.push("d", "p"), None);
+        assert_eq!(
+            store.set_push("d", "p", Value::Bool(true)),
+            PushSaved::UnknownDevice
+        );
+        assert_eq!(store.push("d", "p"), None);
+    }
+
+    #[test]
+    fn a_subscription_that_could_not_be_written_is_reported() {
+        let dir = std::env::temp_dir().join(format!("relay-store-{}", std::process::id()));
+        let store = paired(Some(dir.clone()));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            store.set_push("d", "p", Value::Bool(true)),
+            PushSaved::Failed
+        );
+    }
+
+    #[test]
+    fn a_connected_desktop_is_kept_after_a_crash() {
+        let store = paired(None);
+        store
+            .desktops
+            .lock()
+            .unwrap()
+            .get_mut("d")
+            .unwrap()
+            .last_seen = 0;
+        store.touch_all(&HashSet::from(["d".to_string()]));
+        assert_eq!(store.expire(Duration::from_secs(60), |_| false), 0);
+    }
 }

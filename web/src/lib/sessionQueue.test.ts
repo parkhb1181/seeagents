@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import * as storage from './recoveryStorage';
 import { canJoinRunningTurn, changeQueued, dispatchHead, handedOff, moveQueued, sendQueuedNow, enqueue, queueEntries, queuedMessageMode, queueWait } from './sessionQueue';
 import type { QueueEntry } from './sessionQueue';
 import type { QueuedWork } from './sessionQueue';
@@ -161,4 +162,30 @@ it('keeps the queue in place when nothing is moved (a failed handoff)', () => {
   expect(queueEntries('claude:failed').map(entry => entry.text)).toEqual(['stay']);
   expect(queueEntries('codex:failed')).toEqual([]);
   expect(handedOff(command, { provider: 'codex', id: 'x' })).toBe(command);
+});
+
+it('remembers a queued /new or /fork for the messages behind it after a restart', async () => {
+  const { savedQueueMode, saveQueueMode } = await import('./sessionQueue');
+  const kept = new Map<string, unknown>();
+  const read = vi.spyOn(storage, 'savedValue').mockImplementation(<T,>(name: string) => kept.get(name) as T | undefined);
+  const write = vi.spyOn(storage, 'saveValue').mockImplementation((name, value) => { if (value === undefined) kept.delete(name); else kept.set(name, value); });
+  try {
+    saveQueueMode('claude:a', 'new');
+    expect(savedQueueMode('claude:a')).toBe('new');
+    expect(savedQueueMode('claude:b')).toBeNull();
+    saveQueueMode('claude:a', null);
+    expect(savedQueueMode('claude:a')).toBeNull();
+    kept.set('queue-mode:claude:a', { odd: true });
+    expect(savedQueueMode('claude:a')).toBeNull();
+  } finally { read.mockRestore(); write.mockRestore(); }
+});
+
+it('stops moving at the first message it cannot move, so the order is kept', async () => {
+  vi.stubGlobal('navigator', { locks: { request: async (name: string, _o: unknown, run: (lock: unknown) => unknown) => run(name.includes(blocked) ? null : {}) } });
+  const from = 'order-from';
+  for (const text of ['one', 'two', 'three']) enqueue(from, message(text), true);
+  const blocked = queueEntries(from)[1].id;
+  expect(await moveQueued(from, 'order-to', work => work)).toBe(1);
+  expect(queueEntries('order-to').map(e => e.text)).toEqual(['one']);
+  expect(queueEntries(from).map(e => e.text)).toEqual(['two', 'three']);
 });

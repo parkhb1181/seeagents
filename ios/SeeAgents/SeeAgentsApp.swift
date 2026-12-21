@@ -64,6 +64,11 @@ struct RootView: View {
                 pairLoaded = false
                 store.use(host)
                 reload += 1
+            }, currentRemoved: {
+                // The scanned link still points at the removed PC.
+                opening = nil
+                pairLoaded = false
+                reload += 1
             })
         }
         .onAppear {
@@ -183,6 +188,7 @@ struct ScanSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var allowed: Bool?
     @State private var problem: String?
+    @State private var attempt = 0
 
     var body: some View {
         NavigationStack {
@@ -195,10 +201,12 @@ struct ScanSheet: View {
                             onLink(link)
                         } else {
                             problem = "SeeAgents 연결 QR 코드가 아닙니다. PC의 모바일 연결 화면에 있는 코드를 스캔하세요."
+                            // The scanner stops at its first code: a new one reads the next.
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { attempt += 1 }
                         }
                     }
                     .ignoresSafeArea()
-                    .id(problem ?? "")
+                    .id(attempt)
                     RoundedRectangle(cornerRadius: 18)
                         .strokeBorder(.white.opacity(0.7), lineWidth: 2)
                         .frame(width: 240, height: 240)
@@ -244,6 +252,7 @@ struct HostsSheet: View {
     @EnvironmentObject var store: HostStore
     var scan: () -> Void
     var choose: (Host) -> Void
+    var currentRemoved: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var renaming: Host?
     @State private var newName = ""
@@ -266,7 +275,11 @@ struct HostsSheet: View {
                             }
                         }
                         .swipeActions {
-                            Button(role: .destructive) { store.remove(host) } label: {
+                            Button(role: .destructive) {
+                                let shown = store.current?.url
+                                store.remove(host)
+                                if store.current?.url != shown { currentRemoved() }
+                            } label: {
                                 Label("삭제", systemImage: "trash")
                             }
                             Button {

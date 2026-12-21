@@ -180,6 +180,8 @@ pub(crate) fn files_in_root_order(
         let mut files = Vec::new();
         // `<projects>/<proj>/<sessionId>.jsonl` only; subagent files live deeper.
         jsonl_files_until(root, 2, &mut files, stop);
+        // Of two copies of a session the newest counts, as on the board.
+        files.sort_by_key(|f| std::cmp::Reverse(f.1));
         for (path, modified) in files {
             if stop() {
                 return Vec::new();
@@ -192,6 +194,7 @@ pub(crate) fn files_in_root_order(
     for root in roots.codex_dirs() {
         let mut files = Vec::new();
         jsonl_files_until(root, 5, &mut files, stop);
+        files.sort_by_key(|f| std::cmp::Reverse(f.1));
         for (path, modified) in files {
             if stop() {
                 return Vec::new();

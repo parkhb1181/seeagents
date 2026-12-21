@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { api, ApiError } from '../api';
 import { useT } from '../i18n';
 import { isPhoneOrigin } from '../lib/phone';
-import { answersComplete, approvalList, buildAnswers, canAllowAlways, paneCards, type Picks, type Typed } from '../lib/approvals';
+import { answerOf, answersComplete, approvalList, buildAnswers, canAllowAlways, paneCards, type Picks, type Typed } from '../lib/approvals';
 import type { Approval, ApprovalQuestion } from '../types';
 import { StatusDot } from './ui';
 
@@ -206,7 +206,7 @@ export function QuestionForm({
   const [typed, setTyped] = useState<Typed>({});
   const toggle = (q: ApprovalQuestion, label: string) =>
     setPicked((p) => {
-      const now = p[q.question] ?? [];
+      const now = answerOf(p, q.question) ?? [];
       const next = q.multiSelect ? (now.includes(label) ? now.filter((l) => l !== label) : [...now, label]) : [label];
       return { ...p, [q.question]: next };
     });
@@ -219,7 +219,7 @@ export function QuestionForm({
           {q.options.length > 0 && (
             <div className="question-options">
               {q.options.map((o) => {
-                const on = (picked[q.question] ?? []).includes(o.label);
+                const on = (answerOf(picked, q.question) ?? []).includes(o.label);
                 return (
                   <SegmentButton
                     key={o.label}
@@ -242,7 +242,7 @@ export function QuestionForm({
               className="input question-other"
               aria-label={t('approvals.other')}
               placeholder={t('approvals.other')}
-              value={typed[q.question] ?? ''}
+              value={answerOf(typed, q.question) ?? ''}
               disabled={busy}
               onChange={(e) => {
                 const v = e.target.value;

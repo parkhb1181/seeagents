@@ -66,11 +66,15 @@ export const approvalList = {
   },
 };
 
-const typedOf = (q: ApprovalQuestion, typed: Typed) => (q.other ? (typed[q.question] ?? '').trim() : '');
+/** Questions are free text: `constructor` must not find what every object inherits. */
+export const answerOf = <T,>(answers: Record<string, T>, question: string): T | undefined =>
+  Object.prototype.hasOwnProperty.call(answers, question) ? answers[question] : undefined;
+
+const typedOf = (q: ApprovalQuestion, typed: Typed) => (q.other ? (answerOf(typed, q.question) ?? '').trim() : '');
 
 /** Every question has a pick or (where it takes one) typed text. */
 export function answersComplete(questions: ApprovalQuestion[], picked: Picks, typed: Typed): boolean {
-  return questions.every((q) => (picked[q.question] ?? []).length > 0 || typedOf(q, typed) !== '');
+  return questions.every((q) => (answerOf(picked, q.question) ?? []).length > 0 || typedOf(q, typed) !== '');
 }
 
 /**
@@ -80,7 +84,7 @@ export function answersComplete(questions: ApprovalQuestion[], picked: Picks, ty
 export function buildAnswers(questions: ApprovalQuestion[], picked: Picks, typed: Typed): Record<string, string> {
   const out: Record<string, string> = {};
   for (const q of questions) {
-    const labels = q.options.map((o) => o.label).filter((l) => picked[q.question]?.includes(l));
+    const labels = q.options.map((o) => o.label).filter((l) => answerOf(picked, q.question)?.includes(l));
     const text = typedOf(q, typed);
     const parts = text ? (q.multiSelect ? [...labels, text] : [text]) : labels;
     out[q.question] = parts.join(', ');

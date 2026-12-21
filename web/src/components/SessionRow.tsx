@@ -9,6 +9,7 @@ import { displayTitle, sameTitle } from '../lib/title';
 import { folderOf, orderSubagents, providerOfModel, sessionKey } from '../lib/status';
 import { useSettings } from '../state/app';
 import { api } from '../api';
+import { MOD } from './Shortcuts';
 import { phoneMode } from '../lib/phone';
 import type { BoardSession, PaneRef, SessionMeta, SubagentSummary } from '../types';
 import { SubagentTally } from './SubagentTally';
@@ -281,7 +282,7 @@ export const SessionRow = memo(function SessionRow({
                 label: (
                   <>
                     <span className="menu-text">{t(directionalSplit ? 'a11y.right' : 'sidebar.openNew')}</span>
-                    <kbd>Ctrl \</kbd>
+                    <kbd>{MOD} \</kbd>
                   </>
                 ),
                 disabled: !canSplit,
@@ -298,7 +299,8 @@ export const SessionRow = memo(function SessionRow({
                     {
                       key: 'window',
                       label: t('composer.goWindow'),
-                      onSelect: () => void api.focusWindow(s.provider, s.id).catch(() => {}),
+                      onSelect: () => void api.focusWindow(s.provider, s.id).then(r => r.ok, () => false)
+                        .then(ok => { if (!ok) actions.folderError(t('composer.focusFail')); }),
                     },
                   ]),
               { ...metadataItems[0], separator: true },

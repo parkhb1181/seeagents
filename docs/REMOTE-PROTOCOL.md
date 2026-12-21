@@ -36,13 +36,13 @@ outer 401, which means "unpaired".
 
 ## Pairing
 
-The QR holds `<origin>/m/#p=<pair_secret>&d=<desktop_id>[&r=<relay origin>]`.
+The QR holds `<origin>/#p=<pair_secret>&d=<desktop_id>[&r=<relay origin>]`.
 
 1. Phone computes `proof = base64url(sha256("seeagents-pair-proof" || pair_secret))` and
    `wrap = sha256("seeagents-pair-wrap" || pair_secret)` (32 bytes).
 2. Phone sends `{ "proof": proof, "name": "<device name>" }` to the desktop
    (LAN: `POST /m/api/pair`; relay: `POST /v1/pair/<desktop_id>`).
-3. Desktop checks `proof` (single use, 5 minutes, 5 wrong tries), creates `device_id` and
+3. Desktop checks `proof` (single use, 5 minutes; wrong tries are logged and do not end the offer), creates `device_id` and
    `device_key`, and answers `{ "device_id": ..., "box": { "n", "c" } }` where `box` is
    `secretbox({ "device_key": "<base64url>", "desktop_name": "<name>" }, key = wrap)`.
 

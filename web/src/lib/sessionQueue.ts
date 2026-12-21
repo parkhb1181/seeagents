@@ -1,6 +1,6 @@
 import type { api } from '../api';
 import type { SlashCommand } from '../types';
-import { newReceiptId, readRecoveryRows, recoveryRowPrefix, writeRecoveryRow } from './recoveryStorage';
+import { newReceiptId, readRecoveryRows, recoveryRowPrefix, savedValue, saveValue, writeRecoveryRow } from './recoveryStorage';
 
 export type QueuedWork =
   | { kind: 'message'; text: string; joinTurn?: boolean; payload: Parameters<typeof api.sendPrompt>[0] }
@@ -22,6 +22,20 @@ export function canJoinRunningTurn(work: QueuedWork): boolean {
 export function queuedMessageMode(next: { fork: boolean; fresh: boolean; fromQueue: boolean }): 'new' | 'fork' | null {
   if (!next.fromQueue) return null;
   return next.fresh ? 'new' : next.fork ? 'fork' : null;
+}
+
+/**
+ * The mode a queued `/new` or `/fork` left for the messages behind it. The command itself
+ * is gone from the queue by then, so it is stored: reopening the session must not send
+ * those messages to the old conversation.
+ */
+export function savedQueueMode(key: string): 'new' | 'fork' | null {
+  const mode = savedValue<unknown>('queue-mode:' + key);
+  return mode === 'new' || mode === 'fork' ? mode : null;
+}
+
+export function saveQueueMode(key: string, mode: 'new' | 'fork' | null) {
+  saveValue('queue-mode:' + key, mode ?? undefined);
 }
 
 /** What the first queued item is waiting for, in the order the composer checks it. */
@@ -165,6 +179,7 @@ export async function moveQueued(from: string, to: string, change: (work: Queued
   let moved = 0;
   for (const entry of queueEntries(from)) {
     if (entry.phase !== 'waiting' || active.has(entry.id)) continue;
+    let done = false;
     await exclusive(from, entry.id, async () => {
       const current = queueEntries(from).find(row => row.id === entry.id);
       if (current?.phase !== 'waiting' || active.has(current.id)) return;
@@ -172,8 +187,11 @@ export async function moveQueued(from: string, to: string, change: (work: Queued
       if (enqueue(to, change(work as QueuedWork), demo.has(to))) {
         store(from, id);
         moved++;
+        done = true;
       }
     });
+    // Later messages must not overtake one that could not be moved.
+    if (!done) break;
   }
   return moved;
 }

@@ -73,10 +73,14 @@ export function PhoneWorkspace({ openParam, solo }: { openParam: string | null; 
     history.pushState({ phoneList: true }, '', openHash(ref.provider, ref.id));
     window.dispatchEvent(new Event('hashchange'));
   }, []);
-  const currentKey = useRef(selectedKey);
-  currentKey.current = selectedKey;
+  /** Whether the conversation `key` is still on screen (the list keeps the last one selected). */
+  const showing = (key: string | null) => {
+    const now = new URLSearchParams(location.hash.split('?')[1]);
+    const open = parseOpenKey(now.get('open') ?? now.get('solo'));
+    return Boolean(open && sessionKey(open) === key);
+  };
   const switchPane = useCallback((_index: number, ref: PaneRef) => {
-    if (selectedKey !== currentKey.current) return;
+    if (!showing(selectedKey)) return;
     // A session send can return a new branch. Keep the current history entry
     // associated with that branch, instead of navigating back to an old one.
     history.replaceState(history.state, '', openHash(ref.provider, ref.id));
@@ -117,7 +121,7 @@ export function PhoneWorkspace({ openParam, solo }: { openParam: string | null; 
           <Suspense fallback={<div className="phone-loading-chat">{backHeader}<div className="center-state"><Skeleton lines={5} /></div></div>}>
             {isDraftPane(selected) ? <NewSession key={selected.id} draftId={selected.id} initialProvider={selected.provider}
               folders={folders} focused={conversation} enabled={ready} onClose={() => { clearNewSessionDraft(selected.id); back(); }} onOpen={ref => {
-                if (ref.provider !== 'terminal') { openFromList(ref); board.refresh(); }
+                if (ref.provider !== 'terminal') { if (showing(selectedKey)) openFromList(ref); board.refresh(); }
               }} /> : <Pane key={selectedKey} paneRef={selected} session={session} getSessions={getSessions}
               index={0} count={1} focused showClose={false}
               boardReady={Boolean(board.data) && !board.loading} refreshBoard={board.refresh}

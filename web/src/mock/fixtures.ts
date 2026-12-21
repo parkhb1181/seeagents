@@ -616,7 +616,7 @@ export function buildDashboard(accounts: PublicAccount[], lang: string): Dashboa
     action_tip: '',
     reasons: [],
     session_remaining: a.windows.length > 1 ? a.windows[0].remaining_percent : null,
-    weekly_remaining: a.windows[a.windows.length - 1].remaining_percent,
+    weekly_remaining: a.windows[a.windows.length - 1]?.remaining_percent ?? null,
     remaining_weekly_tokens: a.token_estimate.remaining_weekly_tokens,
     total_available_tokens: a.token_estimate.total_available_tokens,
     remaining_weekly_value_usd: a.token_estimate.remaining_weekly_value_usd,
@@ -630,7 +630,7 @@ export function buildDashboard(accounts: PublicAccount[], lang: string): Dashboa
       {
         id: `demo-tl-week-${a.id}`,
         kind: 'weekly_reset',
-        at: a.windows[a.windows.length - 1].resets_at ?? iso(DAY),
+        at: a.windows[a.windows.length - 1]?.resets_at ?? iso(DAY),
         days_from_now: 3 + i,
         provider: a.provider,
         account_id: a.id,

@@ -34,11 +34,11 @@ Keep the server running and use a second shell for the next steps.
 
 Use the running server's data directory. `SEEAGENTS_DATA_DIR` overrides the OS default. If the server was started with `--data-dir`, set `SEEAGENTS_DATA_DIR` to the same directory in the client shell. The Windows default is `%APPDATA%\seeagents`.
 
-The Bash examples below use curl and Python 3 on macOS or Linux. This helper reads the recorded port, checks the unauthenticated health response and passes the credential to curl through a file descriptor. Run the calls in the same shell.
+The Bash examples below use curl and Python 3 on macOS or Linux. This helper reads the recorded port, makes the server prove that it knows this user's token (without sending it) and passes the credential to curl through a file descriptor. Run the calls in the same shell.
 
 ```bash
 seeagents_api() {
-  local route=$1 dir=${SEEAGENTS_DATA_DIR:-} port base
+  local route=$1 dir=${SEEAGENTS_DATA_DIR:-} port base challenge
   shift
   if [[ -z $dir ]]; then
     case $(uname -s) in
@@ -50,7 +50,14 @@ seeagents_api() {
   port=$(python3 -c 'import json,sys; print(int(json.load(sys.stdin)["port"]))' < "$dir/server.json") || return 1
   base="http://127.0.0.1:$port"
   local -a http=(curl -q --noproxy '*' --fail --silent --show-error)
-  "${http[@]}" "$base/api/health" | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("app") != "seeagents")' || return 1
+  challenge=$(python3 -c 'import secrets; print(secrets.token_hex(16))') || return 1
+  "${http[@]}" "$base/api/health?challenge=$challenge" | python3 -c '
+import hashlib, hmac, json, sys
+token = open(sys.argv[1]).read().strip().encode()
+port = int(sys.argv[2]).to_bytes(2, "big")
+want = hashlib.sha256(b"\0".join([b"seeagents-server-proof", token, port, sys.argv[3].encode()])).hexdigest()
+sys.exit(not hmac.compare_digest(str(json.load(sys.stdin).get("proof")), want))
+' "$dir/api-token" "$port" "$challenge" || return 1
   "${http[@]}" -H @<(sed 's/^/Authorization: Bearer /' "$dir/api-token") \
     -H 'X-SeeAgents: 1' -H 'Content-Type: application/json' "$base/api/$route" "$@"
 }

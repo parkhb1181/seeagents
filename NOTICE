@@ -32,6 +32,13 @@ Changes made on top of nocap in SeeAgents
   popover, notifications, launch at login, single instance, signed updates from
   GitHub Releases, NSIS/MSI installers for Windows and a dmg for macOS.
 
+Orca
+----
+Running agent sessions (src/sessions/owned/) and parts of handoff and rewind follow
+the protocol flow and design of Orca (https://github.com/stablyai/orca). The code
+comments name the files they follow.
+Copyright (c) 2026 Lovecast Inc. MIT License (same terms as in LICENSE).
+
 Third-party components of the desktop shell
 -------------------------------------------
 Tauri and its plugins (window-state, notification, single-instance, autostart,

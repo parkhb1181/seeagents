@@ -2,6 +2,9 @@ import type { TFn, TKey } from '../i18n';
 import type { ScheduleInput } from '../types';
 import { errorText } from './apiError';
 
+/** Window event: schedules were changed in the library, so other views read them again. */
+export const SCHEDULES_CHANGED = 'seeagents:schedules';
+
 const ERR_KEYS: Record<string, TKey> = {
   bad_prompt: 'library.err.prompt',
   bad_name: 'library.err.name',

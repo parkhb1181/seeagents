@@ -5,7 +5,7 @@ import { api } from '../api';
 import { useT } from '../i18n';
 import { phoneMode } from '../lib/phone';
 import { dateFormat } from '../lib/format';
-import { scheduleError } from '../lib/schedule';
+import { SCHEDULES_CHANGED, scheduleError } from '../lib/schedule';
 import type { BoardSession, PaneRef } from '../types';
 
 /** The prompt that picks the work up again (agents read English best). */
@@ -39,17 +39,22 @@ function SessionLimitBanner({ session, onSwitch }: LimitBannerProps) {
     api.getSchedules().then(list => {
       if (!active) return;
       const match = list.find(s => s.enabled && s.provider === session.provider && s.resume?.session_id === session.id && s.prompt === CONTINUE && s.when.kind === 'once' && s.next_run);
-      if (match?.next_run) setDone(match.next_run);
+      setDone(match?.next_run ?? null);
     }, e => { if (active) setLookupError(e instanceof Error ? e.message : String(e)); }).finally(() => { if (active) setScheduleLoading(false); });
     return () => { active = false; };
   }, [session.id, session.provider, attempt]);
+  useEffect(() => {
+    const again = () => setAttempt(n => n + 1);
+    window.addEventListener(SCHEDULES_CHANGED, again);
+    return () => window.removeEventListener(SCHEDULES_CHANGED, again);
+  }, []);
   const schedule = () => {
     if (scheduleLock.current || scheduleLoading || lookupError !== null || done) return;
     scheduleLock.current = true;
     setScheduling(true);
     setError(null);
     // A couple of minutes after the reset; five hours when the error did not say.
-    const at = reset ? new Date(Math.max(Date.now(), resetMs + 2 * 60_000)) : new Date(Date.now() + 5 * 3600_000);
+    const at = reset ? new Date(Math.max(Date.now() + 60_000, resetMs + 2 * 60_000)) : new Date(Date.now() + 5 * 3600_000);
     api
       .createSchedule({
         name: t('limit.scheduleName', { title: (session.title || session.id).slice(0, 60) }),

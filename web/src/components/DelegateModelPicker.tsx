@@ -42,7 +42,7 @@ export function NewSessionModelPicker({ showLabel = true }: { showLabel?: boolea
   const save = (provider: ProviderKind, choice: ModelPick) => patch({ newSessionDefault: { provider, ...choice } });
   return <div className="delegate-model-picker">
     {showLabel && <span className="mc-caption">{t('agents.newSessionModel')}</span>}
-    <ProviderField value={provider} options={delegateTargets(settings.providers)} onChange={id => save(id, emptyModelChoice)} />
+    <ProviderField value={provider} options={delegateTargets(settings.providers)} onChange={id => save(id, id === provider ? choice : emptyModelChoice)} />
     <PreferenceCard key={provider} list={catalog?.[provider]} chosen={choice}
       onChange={change => save(provider, { ...choice, ...change })}
       onReset={() => save(provider, emptyModelChoice)} />
@@ -84,7 +84,7 @@ export function DelegateModelPicker({ session, showLabel = true }: { session?: s
     <div className="mc-policy"><SegmentedControl group="radiogroup" label={t('agents.delegateModel')} value={selectedProvider}
       options={[...(session ? [{ value: '', label: t('agents.inheritModel', { model: globalLabel }) }] : []),
         { value: 'auto', label: t('agents.automatic') }]} onChange={id => save(id)} /></div>
-    <ProviderField value={isProvider(selectedProvider) ? selectedProvider : null} options={targets} onChange={id => save(id)} />
+    <ProviderField value={isProvider(selectedProvider) ? selectedProvider : null} options={targets} onChange={id => save(id, id === selectedProvider ? chosen : undefined)} />
     <PreferenceCard key={provider} list={list} chosen={chosen} canReset={Boolean(selectedProvider)}
       onChange={change => save(provider, { ...chosen, ...change })}
       onReset={() => save(session ? '' : 'auto')} />

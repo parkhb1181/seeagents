@@ -104,3 +104,9 @@ it('rejects older pages from a moved agy byte cursor and keeps the newest page d
   const filled = await fillEventGap(newest, 20, async () => page([stale], 80));
   expect(filled).toBe(newest);
 });
+
+it('drops a cached phone chat when the first verified page is empty but has older history', () => {
+  const cached: HistoryWindow = { events: [event(10)], cursor: undefined };
+  expect(applyNewestPage(cached, page([], 900), true)).toEqual({ events: [], cursor: 900 });
+  expect(applyNewestPage(cached, page([], 900))).toBe(cached);
+});

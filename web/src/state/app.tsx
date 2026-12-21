@@ -8,7 +8,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { ApiError, api } from '../api';
+import { ApiError, api, MOCK } from '../api';
 import { isPhoneOrigin, phoneMode, phoneStorageKey, workerLanguage, pairingFromHash } from '../lib/phone';
 import { cachePhoneBoard, clearPhoneSnapshots, readPhoneBoard } from '../lib/phoneCache';
 import { parseHash } from '../lib/route';
@@ -152,7 +152,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
       controller = new AbortController();
       const deadline = phone ? setTimeout(() => controller?.abort(), 15_000) : undefined;
       try {
-        if (!phoneMode()) await replayUnconfirmed(api.patchSettings);
+        if (!phoneMode() && !MOCK) await replayUnconfirmed(api.patchSettings);
         if (cancelled) return;
         const remote = await api.getSettings(phone ? controller.signal : undefined);
         if (cancelled) return;
@@ -268,7 +268,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
   const flush = useCallback((keepalive = false) => {
     clearTimeout(timer.current);
     const body = pending.current;
-    if (keepalive && store.current === 'remote' && (saving.current || body)) {
+    if (keepalive && !MOCK && store.current === 'remote' && (saving.current || body)) {
       persist(deepMerge(saving.current ?? {}, body ?? undefined));
     }
     if (!body || saving.current) return;

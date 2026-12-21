@@ -119,8 +119,17 @@ pub(super) async fn read_frame(
     }
 }
 
-/// Set while `stop_all` runs: no owned process is spawned meanwhile.
+/// Set by `stop_all`, until a server starts in this process again: no owned process
+/// is spawned meanwhile.
 static CLOSING: AtomicBool = AtomicBool::new(false);
+
+/// A server starts (again) in this process: owned processes may be spawned.
+pub fn open() {
+    // Tests share the process and undo their own shutdown.
+    if cfg!(not(test)) {
+        CLOSING.store(false, Ordering::SeqCst);
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod test_gate;
@@ -336,14 +345,17 @@ pub async fn release_for_cli(provider: ProviderKind, id: &str) -> Result<(), Str
 /// End the process SeeAgents runs session `id` in, mid-turn too: the session is
 /// going to the trash, so nothing may keep writing (or, on Windows, holding open)
 /// its transcript. Stop only ends a turn and keeps the process for the next
-/// message; this is what lets it go. Codex threads share one app-server, so only
-/// a running turn is interrupted. Waits a moment for the exit; `false` when a
+/// message; this is what lets it go. Codex threads share one app-server, so the
+/// running turn is interrupted and the thread let go of. Waits a moment for the exit; `false` when a
 /// process of ours still runs after that.
 pub async fn close(provider: ProviderKind, id: &str) -> bool {
     let pid = match provider {
         ProviderKind::Codex => {
-            if is_busy(provider, id) {
-                let _ = codex::stop_result(id).await;
+            if is_busy(provider, id) && codex::stop_result(id).await == StopResult::Failed {
+                return false;
+            }
+            if !codex::let_go(id, Duration::from_secs(3)).await {
+                return false;
             }
             None
         }

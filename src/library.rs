@@ -99,6 +99,9 @@ pub(crate) fn message_texts(v: &Value) -> Vec<(&'static str, String)> {
     let (role, content) = match v["type"].as_str() {
         Some("user") => ("user", &v["message"]["content"]),
         Some("assistant") => ("assistant", &v["message"]["content"]),
+        Some("attachment") if crate::board::transcript::is_typed_mid_turn(v) => {
+            ("user", &v["attachment"]["prompt"])
+        }
         Some("response_item") if v["payload"]["type"] == "message" => {
             let role = match v["payload"]["role"].as_str() {
                 Some("user") => "user",
@@ -478,6 +481,10 @@ fn agy_confirmed_writes(
                     .filter(|p| Path::new(p).is_absolute());
                 pending.push_back(action.zip(path).map(|(a, p)| (p.to_owned(), a)));
             }
+            Vec::new()
+        }
+        // A step still running reports again when it is done.
+        Some("GENERIC") if matches!(v["status"].as_str(), Some("RUNNING" | "PENDING")) => {
             Vec::new()
         }
         Some("GENERIC") => {
@@ -984,6 +991,19 @@ mod tests {
     }
 
     #[test]
+    fn a_message_typed_while_claude_works_is_searchable() {
+        let row = |origin: &str| {
+            serde_json::json!({"type": "attachment", "attachment": {"type": "queued_command",
+                "commandMode": "prompt", "origin": {"kind": origin}, "prompt": "also check the tests"}})
+        };
+        assert_eq!(
+            message_texts(&row("human")),
+            [("user", "also check the tests".to_owned())]
+        );
+        assert!(message_texts(&row("peer")).is_empty());
+    }
+
+    #[test]
     fn skips_oversized_records_and_checks_deadline_mid_record() {
         let bytes = b"1234567890\n12345\nok";
         let reader = || BufReader::with_capacity(2, &bytes[..]);
@@ -1145,7 +1165,8 @@ mod tests {
                 serde_json::json!({"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:01:00Z",
                     "tool_calls":[{"name":"update_focus","args":{}}, call("write_file", &made),
                         call("edit_file", &work.join("failed.rs"))]}),
-                serde_json::json!({"step_index":2,"type":"GENERIC","created_at":"2026-01-01T00:01:01Z","content":"OK"}),
+                serde_json::json!({"step_index":2,"type":"GENERIC","created_at":"2026-01-01T00:01:01Z","status":"RUNNING","content":"progress"}),
+                serde_json::json!({"step_index":2,"type":"GENERIC","created_at":"2026-01-01T00:01:01Z","status":"DONE","content":"OK"}),
                 serde_json::json!({"step_index":3,"type":"GENERIC","created_at":"2026-01-01T00:01:02Z","content":"Created"}),
                 serde_json::json!({"step_index":4,"type":"GENERIC","created_at":"2026-01-01T00:01:03Z","content":"","error":"no match"}),
                 serde_json::json!({"step_index":5,"type":"PLANNER_RESPONSE","created_at":"2026-01-01T00:02:00Z",

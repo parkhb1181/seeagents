@@ -27,3 +27,10 @@ describe('findLinks', () => {
     expect(findLinks(text, 4)).toHaveLength(4);
   });
 });
+
+it('keeps IPv6 hosts and balanced parentheses in an address', async () => {
+  const { findLinks: find } = await import('./links');
+  expect(find('open http://[::1]:5173/ now')[0]).toMatchObject({ url: 'http://[::1]:5173/', local: true });
+  expect(find('see https://host.dev/wiki/Item_(A).')[0].url).toBe('https://host.dev/wiki/Item_(A)');
+  expect(find('(see https://host.dev/z), then [x](https://host.dev/y)').map(l => l.url)).toEqual(['https://host.dev/z', 'https://host.dev/y']);
+});

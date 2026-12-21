@@ -169,7 +169,7 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
         ...source,
         session: { ...source.session, id, provider: target, title: source.session.title, status: 'running', writer: 'alive', limit: undefined, managed: true, subagents: [] },
         ageSeconds: 0,
-        base: [{ offset: 0, index: 0, kind: 'user', text: '[SeeAgents handoff demo] Continue the previous work.', file: '', failed: false, timestamp: new Date().toISOString() }],
+        base: [{ offset: 0, index: 0, kind: 'user', text: `[SeeAgents handoff ${id}]\nContinue the previous work.`, file: '', failed: false, timestamp: new Date().toISOString() }],
         subEvents: {},
       });
       const link = { from: { provider: source.session.provider, id: source.session.id }, to: { provider: target, id },
@@ -211,16 +211,17 @@ export async function mockRequest(method: string, fullPath: string, body: unknow
   }
   if (path === '/api/diagnostics/responsiveness') return [];
   if (seg[0] === 'usage') {
-    if (EMPTY) return [];
+    const page = (rows: unknown[]) => ({ rows, skipped: { oversized: 0, unparsable: 0, unreadable_files: 0 } });
+    if (EMPTY) return page([]);
     const days = Math.min(120, Math.max(1, Number(q.get('days') ?? 30)));
-    return Array.from({ length: days }, (_, i) => ({
+    return page(Array.from({ length: days }, (_, i) => ({
       day: new Date(Date.now() - i * 86400000).toISOString().slice(0, 10),
       provider: ['claude', 'codex', 'antigravity'][i % 3],
       model: ['claude-opus-5-5', 'gpt-5.3-codex', 'gemini-demo'][i % 3],
       project: 'Demo', input: 20000 * (i + 1), output: 5000 * (i + 1), cache_write: 0,
       cache_read: 120000 * (i + 1), cost: .12 * (i + 1),
       price_source: i % 3 === 2 ? 'estimate' : 'list',
-    }));
+    })));
   }
   if (seg[0] === 'worktrees') return mockWorktrees(method, seg, q, data);
   if (seg[0] === 'profiles') {

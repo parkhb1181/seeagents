@@ -534,7 +534,7 @@
     "detect": "Detect local logins",
     "readsTitle": "How SeeAgents uses your data",
     "reads1": "SeeAgents reads local history to show sessions and conversations. Moving a session to Trash moves its original transcript.",
-    "reads2": "Login details are stored on this computer. SeeAgents checks quotas through each provider’s official API.",
+    "reads2": "SeeAgents finds the Claude Code, Codex and Antigravity logins already on this computer by itself. Login details are stored on this computer. SeeAgents checks quotas through each provider’s official API.",
     "reads3": "External notifications, when enabled, send the project name and a session title or a summary of a permission request or question. Webhooks also include the session ID and time."
   },
   "state": {
@@ -761,7 +761,7 @@
     "relayOn": "relay connected",
     "relayConnecting": "connecting to relay",
     "relay": "Relay address",
-    "relayDesc": "To reach this computer away from home, enter a relay address (https). The relay only passes ciphertext along. Left empty, phones connect only on the same Wi-Fi, and only with same-Wi-Fi access allowed below.",
+    "relayDesc": "To reach this computer away from home, enter a relay address (https). Conversations pass through it only as ciphertext. The relay also serves the phone page and stores device credentials (hashed) and last-seen times, so use only a relay you trust. Left empty, phones connect only on the same Wi-Fi, and only with same-Wi-Fi access allowed below.",
     "lanHttp": "Allow on the same Wi-Fi (plain HTTP)",
     "lanHttpDesc": "The phone app is loaded over unencrypted HTTP on the local network, so someone on the same network could alter it and take over the pairing. Turn on only on a network you trust; a relay (https) is safer.",
     "approvals": "Respond to permission requests by phone",
@@ -811,6 +811,7 @@
     "localOnly": "Local session mode: only sessions shared with /phone appear here."
   },
   "approvals": {
+    "truncated": "Too long to show in full. A request you cannot read completely cannot be allowed. Deny it and ask for smaller steps.",
     "title": "Permission requests",
     "wants": "Permission requested to run {tool}",
     "allow": "Allow",
@@ -918,6 +919,7 @@
       "days": "Pick at least one day.",
       "interval": "Hours must be between 1 and 168.",
       "tooMany": "You can keep up to 50 schedules.",
+      "startUnconfirmed": "An earlier request may already have started this session. Check the session list first; if it is not there, start again.",
       "worktreeName": "Use letters, digits and . _ / - for the branch name.",
       "worktreeExists": "That worktree already exists.",
       "notRepo": "This folder is not in a git repository."
@@ -1097,7 +1099,7 @@
     "step1": "1. Scan the QR with your phone camera",
     "step1Body": "The page it opens connects to this computer right away. The QR works once.",
     "step2": "2. Use it as an app",
-    "step2Android": "Android: tap \"Install app\" at the top of the page to get the APK. The app opens already connected.",
+    "step2Android": "Android: if \"Install app\" is shown at the top of the page (when connected through the default relay), tap it to get the APK. The app opens already connected.",
     "step2Iphone": "iPhone: Safari Share button → \"Add to Home Screen\".",
     "apkLink": "Download the Android APK",
     "step3": "3. Turn on notifications",

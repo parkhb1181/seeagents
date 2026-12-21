@@ -7,7 +7,10 @@
 
 use crate::platform::Hidden;
 use serde::Serialize;
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// Largest diff sent (bytes); the rest is cut and flagged.
 const MAX_DIFF: usize = 1024 * 1024;
@@ -714,19 +717,122 @@ async fn commit_dir(dir: &Path, msg: &str) -> Result<String, String> {
         .lock_owned()
         .await;
     refuse_unresolved(dir).await?;
-    if operation_in_progress(dir).await? {
+    let commit: &[&str] = if operation_in_progress(dir).await? {
         let prefix = git(dir, &["rev-parse", "--show-prefix"]).await?;
         if !prefix.trim_ascii().is_empty() {
             return Err("operation_in_progress".into());
         }
-        git_plain(dir, &["add", "-A", "--", "."]).await?;
-        git_plain(dir, &["commit", "-m", msg]).await?;
+        &["commit", "-m", msg]
     } else {
-        git_plain(dir, &["add", "-A", "--", "."]).await?;
-        git_plain(dir, &["commit", "--only", "-m", msg, "--", "."]).await?;
+        &["commit", "--only", "-m", msg, "--", "."]
+    };
+    let staged = StagedBefore::read(dir).await?;
+    let done = match git_plain(dir, &["add", "-A", "--", "."]).await {
+        Ok(_) => git_plain(dir, commit).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = done {
+        // A refused commit (a hook, say) must not leave everything staged.
+        staged.put_back().await;
+        return Err(e);
     }
     let head = git(dir, &["rev-parse", "--short", "HEAD"]).await?;
     Ok(String::from_utf8_lossy(&head).trim().to_owned())
+}
+
+/// The index as it was before a commit staged the whole folder.
+struct StagedBefore {
+    path: PathBuf,
+    bytes: Option<Vec<u8>>,
+}
+
+impl StagedBefore {
+    async fn read(dir: &Path) -> Result<Self, String> {
+        let path = git(dir, &["rev-parse", "--git-path", "index"]).await?;
+        let path = dir.join(String::from_utf8_lossy(&path).trim_end_matches(['\r', '\n']));
+        let bytes = match tokio::fs::read(&path).await {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        Ok(Self { path, bytes })
+    }
+
+    /// Replace the index the way Git does, through its lock file: an index another Git
+    /// command is writing right now is left alone.
+    async fn put_back(self) {
+        let restored = tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let Some(bytes) = self.bytes else {
+                return std::fs::remove_file(&self.path);
+            };
+            let mut lock = self.path.clone().into_os_string();
+            lock.push(".lock");
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock)?;
+            let written = file.write_all(&bytes).and_then(|()| file.sync_all());
+            drop(file);
+            written
+                .and_then(|()| std::fs::rename(&lock, &self.path))
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_file(&lock);
+                })
+        })
+        .await;
+        if !matches!(restored, Ok(Ok(()))) {
+            tracing::warn!("the staged files could not be put back after a failed commit");
+        }
+    }
+}
+
+/// Largest conflicted file searched for markers; a larger one has to be staged by the user.
+const MAX_CONFLICT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Whether a conflicted file still has markers (`size` characters long, or the usual 7),
+/// or cannot be told: not a regular file, too large, or not text.
+fn still_conflicted(path: &Path, size: usize) -> bool {
+    use std::io::Read;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return true;
+    };
+    if !meta.is_file() || meta.len() > MAX_CONFLICT_BYTES {
+        return true;
+    }
+    let mut text = Vec::new();
+    let read = std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_CONFLICT_BYTES + 1).read_to_end(&mut text));
+    if read.is_err() || text.len() as u64 > MAX_CONFLICT_BYTES || text.contains(&0) {
+        return true;
+    }
+    text.split(|b| *b == b'\n').any(|line| {
+        b"<>".iter().any(|mark| {
+            let run = line.iter().take_while(|b| *b == mark).count();
+            (run == size || run == 7) && matches!(line.get(run), None | Some(b' ' | b'\r'))
+        })
+    })
+}
+
+/// The `conflict-marker-size` attribute of each path (7 unless set).
+async fn marker_sizes(
+    top: &Path,
+    paths: &[String],
+) -> Result<std::collections::HashMap<String, usize>, String> {
+    let mut sizes = std::collections::HashMap::new();
+    for part in paths.chunks(100) {
+        let mut args = vec!["check-attr", "-z", "conflict-marker-size", "--"];
+        args.extend(part.iter().map(String::as_str));
+        let out = git(top, &args).await?;
+        // `<path> NUL <attribute> NUL <value> NUL`
+        let fields: Vec<_> = out.split(|b| *b == 0).collect();
+        for row in fields.as_chunks::<3>().0 {
+            if let Ok(size) = String::from_utf8_lossy(row[2]).parse() {
+                sizes.insert(String::from_utf8_lossy(row[0]).into_owned(), size);
+            }
+        }
+    }
+    Ok(sizes)
 }
 
 /// `git add -A` marks every conflict as resolved. Refuse while a file still has conflict
@@ -744,20 +850,22 @@ async fn refuse_unresolved(dir: &Path) -> Result<(), String> {
             sides.entry(path.to_owned()).or_default().push(stage);
         }
     }
-    let open: Vec<String> = sides
-        .into_iter()
-        .filter(|(path, stages)| {
-            let both = stages.contains(&b'2') && stages.contains(&b'3');
-            !both
-                || std::fs::read(Path::new(&top).join(path)).map_or(true, |text| {
-                    text.contains(&0)
-                        || text
-                            .split(|b| *b == b'\n')
-                            .any(|l| l.starts_with(b"<<<<<<< ") || l.starts_with(b">>>>>>> "))
-                })
-        })
-        .map(|(path, _)| path)
-        .collect();
+    if sides.is_empty() {
+        return Ok(());
+    }
+    let sizes = marker_sizes(&top, &sides.keys().cloned().collect::<Vec<_>>()).await?;
+    let open: Vec<String> = tokio::task::spawn_blocking(move || {
+        sides
+            .into_iter()
+            .filter(|(path, stages)| {
+                let both = stages.contains(&b'2') && stages.contains(&b'3');
+                !both || still_conflicted(&top.join(path), sizes.get(path).copied().unwrap_or(7))
+            })
+            .map(|(path, _)| path)
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
     if open.is_empty() {
         return Ok(());
     }
@@ -1265,6 +1373,26 @@ mod tests {
         let refused = commit_dir(&repo, "too early").await.unwrap_err();
         assert!(refused.contains("not resolved yet: f."), "{refused}");
         assert!(!git(&repo, &["ls-files", "-u"]).await.unwrap().is_empty());
+        // Markers of another length count too, as does a file that is not a plain one.
+        std::fs::write(
+            repo.join(".git/info/attributes"),
+            "f conflict-marker-size=10\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("f"),
+            "<<<<<<<<<< main\nmain\n==========\nside\n>>>>>>>>>> side\n",
+        )
+        .unwrap();
+        let refused = commit_dir(&repo, "long markers").await.unwrap_err();
+        assert!(refused.contains("not resolved yet: f."), "{refused}");
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(repo.join("f")).unwrap();
+            std::os::unix::fs::symlink("/dev/zero", repo.join("f")).unwrap();
+            assert!(commit_dir(&repo, "a link").await.is_err());
+            std::fs::remove_file(repo.join("f")).unwrap();
+        }
         std::fs::write(repo.join("f"), "resolved\n").unwrap();
 
         assert_eq!(
@@ -1280,6 +1408,41 @@ mod tests {
             3
         );
         assert!(!operation_in_progress(&repo).await.unwrap());
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_commit_puts_the_staged_files_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let _slot = crate::sessions::owned::test_gate::slot().await;
+        let repo = std::env::temp_dir().join(format!("seeagents-hook-{}", uuid::Uuid::new_v4()));
+        test_repo(&repo);
+        for name in ["a", "b"] {
+            std::fs::write(repo.join(name), "base\n").unwrap();
+        }
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "-qm", "base"]);
+        std::fs::write(repo.join("a"), "staged\n").unwrap();
+        run(&repo, &["add", "a"]);
+        std::fs::write(repo.join("b"), "not staged\n").unwrap();
+        std::fs::write(repo.join("c"), "new\n").unwrap();
+        let hooks = repo.join(".git/no-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\necho no >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(commit_dir(&repo, "refused").await.is_err());
+        let status = git(&repo, &["status", "--porcelain"]).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&status), "M  a\n M b\n?? c\n");
+        std::fs::remove_file(&hook).unwrap();
+        commit_dir(&repo, "taken").await.unwrap();
+        assert!(
+            git(&repo, &["status", "--porcelain"])
+                .await
+                .unwrap()
+                .is_empty()
+        );
         std::fs::remove_dir_all(repo).unwrap();
     }
 

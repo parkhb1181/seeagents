@@ -1685,10 +1685,11 @@ fn finish_checked(
         let mut st = state();
         if let Some(generation) = generation
             && (st.generation != generation
-                || !st
-                    .threads
-                    .get(thread)
-                    .is_some_and(|t| t.turn.as_deref() == turn && t.starting == 0))
+                || !st.threads.get(thread).is_some_and(|t| {
+                    t.turn.as_deref() == turn
+                        && t.starting == 0
+                        && (turn.is_some() || (t.unsure && !t.compacting))
+                }))
         {
             return;
         }
@@ -1733,7 +1734,9 @@ fn finish_checked(
 }
 
 /// Read-only reconciliation after a quiet turn. Idle alone does not identify
-/// which turn ended, so only settle a terminal record with the exact turn id.
+/// which turn ended, so only settle a terminal record with the exact turn id. With no
+/// turn known (an unanswered `turn/start`) idle means that nothing runs: what waits
+/// behind that message goes on, and the user hears that it was not confirmed.
 pub(super) async fn check_quiet_turn(thread: &str, observed_turn: Option<&str>) -> bool {
     let (generation, turn) = {
         let st = state();
@@ -1754,7 +1757,11 @@ pub(super) async fn check_quiet_turn(thread: &str, observed_turn: Option<&str>) 
         Some("idle" | "systemError") => {}
         _ => return false,
     }
-    let Some(turn) = turn else { return false };
+    let Some(turn) = turn else {
+        let notice = "Codex did not confirm the last message. Check whether it was answered before you send it again.";
+        finish_checked(thread, None, Some(notice.into()), false, Some(generation));
+        return false;
+    };
     let params =
         json!({"threadId":thread,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"});
     let Ok(history) = request("thread/turns/list", params, None, timeout).await else {
@@ -2248,7 +2255,7 @@ async fn try_turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), Sta
 }
 
 /// `turn/start` with the message (`show`: not yet in the live view; `reserved`:
-/// its start was counted when it left the queue). `false`: Codex did not answer.
+/// its start was counted when it left the queue). `false`: nothing says Codex took it.
 async fn start_turn(
     thread: &str,
     prompt: &str,
@@ -2260,9 +2267,16 @@ async fn start_turn(
         live::sent(CODEX, thread, prompt);
     }
     set_busy(CODEX, thread, true);
-    if !reserved && let Some(t) = state().threads.get_mut(thread) {
-        t.starting += 1;
-    }
+    let known = {
+        let mut st = state();
+        let t = st.threads.get_mut(thread);
+        if let Some(t) = t {
+            t.starting += u32::from(!reserved);
+            [t.turn.clone(), t.aborted.clone(), t.ended.back().cloned()]
+        } else {
+            Default::default()
+        }
+    };
     let cwd = registry::get(&key(CODEX, thread)).and_then(|r| r.cwd);
     // A held thread records the actual app-server cwd when it opens. Without
     // it, decline a snapshot instead of guessing or scanning unrelated logs.
@@ -2295,7 +2309,13 @@ async fn start_turn(
         // going idle) settle it (`call` noted the thread unsure).
         Err(CallError::Timeout(e)) => {
             tracing::warn!(thread, "codex turn/start unanswered: {e}");
-            Ok(false)
+            // A turn that began since then is this message's, whatever became of the answer.
+            Ok(state().threads.get(thread).is_some_and(|t| {
+                [t.turn.as_ref(), t.ended.back()]
+                    .into_iter()
+                    .flatten()
+                    .any(|turn| !known.iter().flatten().any(|k| k == turn))
+            }))
         }
         // A later send may have resumed the same thread since the reader closed it.
         Err(e @ CallError::ThreadClosed) => Err(e.into()),

@@ -3344,16 +3344,19 @@ struct NewSessionRequest {
     #[serde(flatten)]
     session: sessions::StartNewSessionReq,
     auto_send: Option<bool>,
+    /// The same id for a repeated request: the session is started once.
+    receipt: Option<uuid::Uuid>,
 }
 
 async fn post_start_new_session(
     State(state): State<Arc<AppState>>,
     Json(req): Json<NewSessionRequest>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    use crate::chat_recovery::{Claim, NEW_SESSION};
     if req.auto_send == Some(false) {
         return bad_request("Automatic submission is disabled for this request.".into());
     }
-    let req = req.session;
+    let (req, receipt) = (req.session, req.receipt);
     if let Err(e) =
         crate::handoff::check_account(&state.store, req.provider, req.account.as_deref()).await
     {
@@ -3363,13 +3366,60 @@ async fn post_start_new_session(
         )
             .into_response();
     }
+    let journal = recovery(&state);
+    let mut req = req;
+    if let Some(id) = receipt {
+        let journal = journal.clone();
+        let claimed = tokio::task::spawn_blocking(move || (journal.claim_start(id, &req), req));
+        let claim;
+        (claim, req) = match claimed.await {
+            Ok(done) => done,
+            Err(_) => {
+                return error_json(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "recovery_unavailable",
+                    String::new(),
+                );
+            }
+        };
+        match claim {
+            Ok(Claim::New) => {}
+            Ok(Claim::Previous(code, body)) => {
+                let code = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
+                return (code, Json(body)).into_response();
+            }
+            // Still starting, or nobody knows how it ended.
+            Ok(Claim::Unconfirmed) | Err(_) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({ "error": "start_unconfirmed" })),
+                )
+                    .into_response();
+            }
+        }
+    }
     // Keep admission and tracking together if the caller disconnects mid-launch.
     match tokio::spawn(async move {
-        let resp = sessions::start_new_session(req).await?;
-        if let Some(id) = &resp.session_id {
+        let started = sessions::try_start_session(req).await;
+        if let Ok(resp) = &started
+            && let Some(id) = &resp.session_id
+        {
             state.checkpoints.track(resp.provider, id);
         }
-        Ok::<_, String>(resp)
+        if let Some(id) = receipt {
+            let body = started.as_ref().ok().map(|r| serde_json::json!(r));
+            let uncertain = started.as_ref().is_err_and(|e| e.uncertain);
+            let noted = tokio::task::spawn_blocking(move || match body {
+                Some(body) => journal.finish(id, NEW_SESSION, 200, &body),
+                None if uncertain => Ok(()),
+                None => journal.release(id),
+            })
+            .await;
+            if !matches!(noted, Ok(Ok(()))) {
+                tracing::warn!("the start of a new session could not be recorded");
+            }
+        }
+        started.map_err(String::from)
     })
     .await
     .unwrap_or_else(|_| Err("Session launch interrupted".into()))

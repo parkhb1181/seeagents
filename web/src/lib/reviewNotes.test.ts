@@ -7,6 +7,7 @@ vi.mock('./recoveryStorage', () => ({
   savedValue: (name: string) => { const raw = store.get(name); return raw === undefined ? undefined : JSON.parse(raw); },
   newReceiptId: () => crypto.randomUUID(),
   savedValueKey: (name: string) => 'key:' + name,
+  isUnsaved: () => full,
   saveValue: (name: string, value?: unknown) => { if (full) return false; if (value === undefined) store.delete(name); else store.set(name, JSON.stringify(value)); },
 }));
 
@@ -71,6 +72,17 @@ describe('unsent review notes', () => {
     there.moveNotes('claude:a', 'codex:b');
     there.otherWindowSaved('key:review-notes:codex:b');
     expect([...there.readNotes('codex:b').values()].map((n) => n.note)).toEqual(['newer']);
+  });
+
+  it('that could not be saved survive a change made in another window', async () => {
+    const m = await load();
+    full = true;
+    try {
+      m.saveNotes('claude:a', new Map([['a.ts:2', note()]]));
+      m.otherWindowSaved('key:review-notes:claude:a');
+      m.otherWindowSaved(null);
+      expect(m.readNotes('claude:a').size).toBe(1);
+    } finally { full = false; }
   });
 
   it('a new note on the old line of a moved note keeps both', async () => {

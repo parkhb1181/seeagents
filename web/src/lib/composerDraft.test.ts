@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { freshInsert, readDraft, saveDraft } from './composerDraft';
 
 describe('composer drafts', () => {
@@ -24,6 +24,16 @@ describe('composer drafts', () => {
     expect(freshInsert(1, undefined)).toBe(true);
     expect(freshInsert(undefined, undefined)).toBe(false);
   });
+});
+
+it('keeps the saved copy when the session it moves to cannot save it', async () => {
+  const storage = await import('./recoveryStorage');
+  const { moveDraft, readDraft, saveDraft } = await import('./composerDraft');
+  saveDraft('claude:full', 'long text', []);
+  const write = vi.spyOn(storage, 'saveValue').mockReturnValue(false);
+  try { moveDraft('claude:full', 'codex:full'); } finally { write.mockRestore(); }
+  expect(readDraft('codex:full')?.text).toBe('long text');
+  expect(readDraft('claude:full')?.text).toBe('long text');
 });
 
 it('goes on in the session a conversation was handed to', async () => {

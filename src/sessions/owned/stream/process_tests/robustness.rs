@@ -248,7 +248,11 @@ sleep 30
         .await
         .expect("the send never returned")
         .unwrap();
-    assert!(sent.is_err(), "the stopped message was sent again");
+    // A schedule tells this from a failure it may try again.
+    assert!(
+        sent.is_err_and(|e| e.stopped),
+        "the stopped message was sent again"
+    );
     fake.wait_exit().await;
     assert!(!holds(ProviderKind::Claude, &fake.id).await);
     let runs = fs::read_to_string(fake.dir.join("runs")).unwrap();
@@ -293,6 +297,7 @@ printf '%s\n' "$msg" > accepted
             .await
             .err()
             .unwrap()
+            .message
             .contains("denied")
     );
     assert!(

@@ -2912,6 +2912,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             questions: None,
             allow_always: false,
+            truncated: false,
         };
         retain_owned_asks(&mut roots, std::slice::from_ref(&ask));
         let mut board = build_board_from(

@@ -1,4 +1,4 @@
-import { savedValue, saveValue } from './recoveryStorage';
+import { isUnsaved, savedValue, saveValue } from './recoveryStorage';
 /** An image attached to a draft: uploaded once `path` is set; `preview` is its data URL. */
 export interface DraftImage {
   id: number;
@@ -26,18 +26,22 @@ export function readDraft(key: string): ComposerDraft | undefined {
   return saved;
 }
 
-/** Remember the draft of session `key`; an empty one (sent or cleared) is forgotten. */
-export function saveDraft(key: string, text: string, images: DraftImage[]) {
+/**
+ * Remember the draft of session `key`; an empty one (sent or cleared) is forgotten.
+ * `false`: it is only in memory (storage full).
+ */
+export function saveDraft(key: string, text: string, images: DraftImage[]): boolean {
   // An upload still in flight has no path yet: it cannot come back.
   const kept = images.filter((image) => image.path);
   const slot = 'draft:' + key;
   if (!text && !kept.length) {
-    if (drafts.delete(key)) saveValue(slot);
+    if (drafts.delete(key)) return saveValue(slot) !== false;
+    return true;
   } else {
     const old = drafts.get(key);
-    if (old?.text === text && old.images.length === kept.length && kept.every((img,i) => img === old.images[i])) return;
+    if (old?.text === text && old.images.length === kept.length && kept.every((img,i) => img === old.images[i]) && !isUnsaved(slot)) return true;
     drafts.set(key, { text, images: kept });
-    saveValue(slot, { text, images: kept.map(({ id, path }) => ({ id, path, preview: '' })) });
+    return saveValue(slot, { text, images: kept.map(({ id, path }) => ({ id, path, preview: '' })) }) !== false;
   }
 }
 
@@ -52,8 +56,8 @@ export function moveDraft(from: string, to: string) {
   const there = readDraft(to);
   const text = [there?.text, draft.text].filter(part => part?.trim()).join('\n\n');
   const images = [...(there?.images ?? []), ...draft.images].map((image, i) => ({ ...image, id: i + 1 }));
-  saveDraft(to, text, images);
-  saveDraft(from, '', []);
+  // Not saved there (storage full): shown there, but the saved copy stays where it is.
+  if (saveDraft(to, text, images)) saveDraft(from, '', []);
 }
 
 /**

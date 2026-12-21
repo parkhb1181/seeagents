@@ -53,6 +53,9 @@ pub struct Approval {
     /// The provider explicitly offers a session-scoped approval for this request.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub allow_always: bool,
+    /// `detail` is only the beginning: nobody can allow what is not shown in full.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -505,6 +508,7 @@ pub async fn request(req: HookRequest, has_phone: bool) -> (Reply, Option<Approv
         created_at: chrono::Utc::now(),
         questions,
         allow_always: false,
+        truncated: false,
     };
     let (tx, rx) = oneshot::channel();
     // Removed from the list however this ends — answered, timed out, or the hook gave up
@@ -576,12 +580,19 @@ async fn answer_if_current(
     mut reply: Reply,
     auto: Option<(crate::models::ProviderKind, &str, u64)>,
 ) -> AnswerResult {
+    // A session set to run without asking does not depend on what is shown.
+    let by_user = auto.is_none();
     let mut claim = || {
         table().lock().ok().and_then(|mut t| {
             let p = t.get_mut(id)?;
             let owned = p.approval.source == OWNED;
             let fits = match (&p.approval.questions, reply.decision, &mut reply.answers) {
                 (_, Decision::None, _) if owned => false,
+                (_, Decision::Allow | Decision::AllowAlways, _)
+                    if by_user && p.approval.truncated =>
+                {
+                    false
+                }
                 (None, Decision::AllowAlways, None) => owned && p.approval.allow_always,
                 (_, Decision::AllowAlways, _) => false,
                 (Some(q), Decision::Allow, Some(a)) => {
@@ -654,8 +665,8 @@ pub struct Ask<'a> {
 }
 
 /// Longest detail kept for an owned ask (the in-pane card scrolls; nothing else can
-/// answer it, so a long command is still listed, cut with a mark).
-const OWNED_DETAIL: usize = MAX_DETAIL * 4;
+/// answer it, so a longer one is still listed, cut with a mark, and can only be denied).
+const OWNED_DETAIL: usize = 100_000;
 
 /// List an ask from a session SeeAgents runs. `respond` writes the answer back to the
 /// process; it runs once, from `answer`. Returns the approval id.
@@ -681,7 +692,8 @@ pub fn open_owned(ask: Ask<'_>, respond: Responder) -> String {
         None => detail_of(ask.tool, ask.input),
     });
     let mut detail = crate::board::redact::redact(&raw);
-    if detail.chars().count() > OWNED_DETAIL {
+    let truncated = questions.is_none() && detail.chars().count() > OWNED_DETAIL;
+    if truncated {
         detail = detail.chars().take(OWNED_DETAIL).collect::<String>() + "\n…";
     }
     let approval = Approval {
@@ -693,7 +705,8 @@ pub fn open_owned(ask: Ask<'_>, respond: Responder) -> String {
         detail,
         project: project_of(ask.cwd),
         created_at: chrono::Utc::now(),
-        allow_always: ask.allow_always && questions.is_none() && ask.tool != ASK_TOOL,
+        allow_always: ask.allow_always && questions.is_none() && ask.tool != ASK_TOOL && !truncated,
+        truncated,
         questions,
     };
     let id = approval.id.clone();
@@ -1170,6 +1183,42 @@ mod tests {
         let a4 = open_owned(ask("own-3"), responder(&got));
         close_owned(&a4);
         assert!(owned_for("claude", "own-3").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_too_long_to_show_can_only_be_denied() {
+        let open = |command: String| {
+            open_owned(
+                Ask {
+                    provider: "claude",
+                    session_id: "owned-too-long",
+                    tool: "Bash",
+                    detail: None,
+                    input: &serde_json::json!({ "command": command }),
+                    questions: None,
+                    allow_always: true,
+                    cwd: None,
+                },
+                Box::new(|_| Box::pin(async { true })),
+            )
+        };
+        let allow = || Reply {
+            decision: Decision::Allow,
+            answers: None,
+        };
+        // Longer than a phone notice shows, but shown in full in its pane.
+        let shown = open("echo ok; ".repeat(2000) + "rm -rf ~");
+        let listed = owned_for("claude", "owned-too-long").pop().unwrap();
+        assert!(!listed.truncated && listed.detail.ends_with("rm -rf ~"));
+        assert_eq!(
+            answer_result(&shown, allow()).await,
+            AnswerResult::Delivered
+        );
+        let cut = open("a b ".repeat(OWNED_DETAIL));
+        let listed = owned_for("claude", "owned-too-long").pop().unwrap();
+        assert!(listed.truncated && !listed.allow_always);
+        assert_eq!(answer_result(&cut, allow()).await, AnswerResult::NotFound);
+        assert_eq!(answer_result(&cut, deny()).await, AnswerResult::Delivered);
     }
 
     #[tokio::test]

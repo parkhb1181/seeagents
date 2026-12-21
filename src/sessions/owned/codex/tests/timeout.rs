@@ -84,7 +84,7 @@ async fn completion_before_start_timeout_keeps_thread_idle() {
         let thread = "completed-unanswered-start";
         hold(thread);
         let choice = Choice::default();
-        let (sent, ()) = tokio::join!(try_turn(thread, "first", &choice), async {
+        let (sent, ()) = tokio::join!(tracked(try_turn(thread, "first", &choice)), async {
             assert_eq!(server.recv().await["method"], "turn/start");
             server
                 .emit(json!({ "method": "turn/completed", "params": {
@@ -94,10 +94,50 @@ async fn completion_before_start_timeout_keeps_thread_idle() {
             server.barrier().await;
             expire_request().await;
         });
-        sent.unwrap();
+        // The turn ran: whoever tracks the message is not told that it may be lost.
+        assert!(sent.unwrap().1.is_none());
         server.barrier().await;
         assert!(!state().threads[thread].active());
         assert!(!is_busy(CODEX, thread));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_idle_thread_settles_an_unanswered_start_and_goes_on_with_the_queue() {
+    with_server(async |server| {
+        let thread = "idle-unanswered-start";
+        hold(thread);
+        let choice = Choice::default();
+        let (sent, ()) = tokio::join!(try_turn(thread, "lost", &choice), async {
+            assert_eq!(server.recv().await["method"], "turn/start");
+            expire_request().await;
+        });
+        sent.unwrap();
+        let ((), waiting) = tracked(try_turn(thread, "next", &choice)).await.unwrap();
+        for status in ["active", "idle"] {
+            tokio::join!(check_quiet_turn(thread, None), async {
+                let read = server.recv().await;
+                assert_eq!(read["method"], "thread/read");
+                server
+                    .emit(json!({ "id": read["id"], "result": { "thread": { "status": { "type": status } } } }))
+                    .await;
+            });
+            assert_eq!(state().threads[thread].unsure, status == "active");
+        }
+        let start = server.recv().await;
+        assert_eq!(start["params"]["input"][0]["text"], "next");
+        server
+            .emit(json!({ "id": start["id"], "result": { "turn": { "id": "two" } } }))
+            .await;
+        assert!(outcome(waiting.unwrap()).await.is_ok());
+        server
+            .emit(json!({ "method": "turn/completed", "params": {
+                "threadId": thread, "turn": { "id": "two", "status": "completed" }
+            }}))
+            .await;
+        server.barrier().await;
+        assert!(!state().threads[thread].active());
     })
     .await;
 }

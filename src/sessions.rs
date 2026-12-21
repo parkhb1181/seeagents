@@ -324,7 +324,7 @@ pub struct StopSessionRunResp {
     pub stopped: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct StartNewSessionReq {
     pub provider: ProviderKind,
     #[serde(default)]

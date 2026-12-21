@@ -171,7 +171,10 @@ export function handedOff(work: QueuedWork, to: { provider: QueuedMessage['paylo
     const { kind, name } = work.command;
     const foreign = kind === 'native' || (name === 'goal' && to.provider !== 'codex')
       || (['compact', 'fork'].includes(name) && to.provider === 'antigravity');
-    return foreign ? { ...work, foreign: true } : work;
+    if (foreign) return { ...work, foreign: true };
+    // Handed on again, to an agent that has it.
+    const { foreign: _before, ...own } = work;
+    return 'foreign' in work ? own : work;
   }
   return { ...work, payload: { provider: to.provider, session_id: to.id, cwd: cwd ?? work.payload.cwd, prompt: work.payload.prompt } };
 }

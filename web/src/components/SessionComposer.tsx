@@ -30,6 +30,7 @@ import { PaneAsks } from './Approvals';
 import { useModelCatalog } from './useModelCatalog';
 import { hasRecoveryRow, prepareRecovery } from '../lib/recoveryStorage';
 import { useUnsaved } from '../lib/useUnsaved';
+import { startSession } from '../lib/startSession';
 import { freshInsert, readDraft, saveDraft, type DraftImage } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 import { SessionAgents, type OpenAgent } from './AgentsButton';
@@ -245,7 +246,7 @@ export const SessionComposer = memo(function SessionComposer({
     return unsubscribe;
   }, [key]);
   // While a command is typed over the draft (+ menu), the draft itself is what to keep.
-  useEffect(() => saveDraft(key, menuDraft.current?.text ?? text, images), [key, text, images]);
+  useEffect(() => { saveDraft(key, menuDraft.current?.text ?? text, images); }, [key, text, images]);
   useEffect(() => saveQueueMode(key, queueMode), [key, queueMode]);
   const unsaved = useUnsaved('draft:' + key);
   const goWindow = useFocusWindow(session, setNotice);
@@ -608,8 +609,7 @@ export const SessionComposer = memo(function SessionComposer({
     sendLock.current = true;
     setBusy(true);
     const options = queued ? { model: queued.payload.model, effort: queued.payload.effort, fast: queued.payload.fast } : choice;
-    return api
-      .newSession({ provider: session.provider, cwd: session.cwd, prompt: queued ? prompt : withContext(prompt), ...options, permission: draftPermission.picks })
+    return startSession(key + (queued ? ':' + queued.id : ''), { provider: session.provider, cwd: session.cwd, prompt: queued ? prompt : withContext(prompt), ...options, permission: draftPermission.picks })
       .then((r) => {
         if (!queued) {
           // This composer is replaced below, before its own save would run.

@@ -937,6 +937,8 @@ export const SessionComposer = memo(function SessionComposer({
           return active && !dispatch.current.blocked && !sendLock.current;
         }, async entry => {
           if (entry.kind === 'command' && entry.foreign) throw new Error(t('composer.otherAgentCommand', { command: entry.text }));
+          if (entry.kind === 'command' && entry.command.name === 'handoff' && !entry.agreed) throw new Error(t('composer.handoffNotAgreed'));
+          if (entry.kind === 'message' && entry.unasked) throw new Error(t('composer.unaskedMessage'));
           if (entry.kind === 'command') await dispatch.current.pick(entry.command, entry.args, true);
           else await dispatch.current.send(entry.text, entry);
         });
@@ -1201,7 +1203,7 @@ export const SessionComposer = memo(function SessionComposer({
           onConfirm={() => {
             const { target, typed } = handingOff;
             if (typed && shouldQueue()) {
-              if (saveToQueue({ kind: 'command', text: '/handoff ' + target, command: typed, args: target })) finishMenu();
+              if (saveToQueue({ kind: 'command', text: '/handoff ' + target, command: typed, args: target, agreed: true })) finishMenu();
               setHandingOff(null);
               return;
             }

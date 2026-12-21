@@ -447,6 +447,9 @@
     "handoffChanges": "커밋 안 된 변경",
     "handoffFiles": "파일 {n}개",
     "handoffClean": "없음",
+    "handoffFolderUnknown": "브랜치나 변경 사항을 읽지 못했습니다.",
+    "handoffNotAgreed": "넘기기 확인 기능이 생기기 전에 대기열에 넣은 /handoff라서 실행하지 않았습니다. 지우고 다시 입력해 주세요.",
+    "unaskedMessage": "이전 에이전트에게 쓴 메시지이고, 확인한 넘기기에 포함되지 않았습니다. 여기로 보내려면 다시 시도를 누르고, 아니면 지워 주세요.",
     "handoffCost": "새 세션이 요약을 읽고 작업 폴더를 확인하는 동안 {name} 사용량(토큰)이 소비될 수 있습니다.",
     "phoneShared": "이 세션을 폰에 공유했습니다. 로컬 세션 모드에서도 연결된 폰에서 이 세션을 볼 수 있습니다.",
     "phoneSharedOpen": "이 세션을 폰 공유 목록에 넣었습니다. 지금은 로컬 세션 모드가 꺼져 있어 모든 세션이 폰에 보입니다.",
@@ -1070,6 +1073,7 @@
     "openPr": "푸시하고 PR 열기",
     "prOpened": "PR을 열었습니다: {url}",
     "prFailed": "브랜치는 푸시했지만 PR은 만들지 못했습니다: {msg}",
+    "prUnknown": "브랜치는 푸시했지만 PR 결과를 받지 못했습니다. 다시 시도하기 전에 GitHub에서 확인해 주세요.",
     "prChanged": "그사이 브랜치나 커밋이 바뀌었습니다. 확인한 뒤 PR을 다시 만드세요.",
     "prState": {
       "open": "열림",

@@ -3,9 +3,11 @@ import type { SlashCommand } from '../types';
 import { newReceiptId, readRecoveryRows, recoveryRowPrefix, savedValue, saveValue, writeRecoveryRow } from './recoveryStorage';
 
 export type QueuedWork =
-  | { kind: 'message'; text: string; joinTurn?: boolean; payload: Parameters<typeof api.sendPrompt>[0] }
-  /** `foreign`: queued for another agent, which this one cannot run (see `handedOff`). */
-  | { kind: 'command'; text: string; command: SlashCommand; args: string; foreign?: true };
+  /** `unasked`: written for another agent, and not among those a handoff was confirmed with. */
+  | { kind: 'message'; text: string; joinTurn?: boolean; payload: Parameters<typeof api.sendPrompt>[0]; unasked?: true }
+  /** `foreign`: queued for another agent, which this one cannot run (see `handedOff`).
+   * `agreed`: a `/handoff` the user confirmed; one of an earlier version was never asked about. */
+  | { kind: 'command'; text: string; command: SlashCommand; args: string; foreign?: true; agreed?: true };
 /** Only the managed Codex and Claude transports accept input during a turn.
  * Existing persisted queue entries and explicit "add to queue" keep waiting. */
 export function canJoinRunningTurn(work: QueuedWork): boolean {
@@ -121,7 +123,9 @@ export async function changeQueued(key: string, id: string, retry = false) {
   const change = () => {
     const entry = queueEntries(key).find(row => row.id === id);
     if (!entry || active.has(id)) return;
-    store(key, id, retry ? { ...entry, phase: 'waiting' } : undefined);
+    if (!retry) return void store(key, id);
+    // Trying it again is the user's word for a message nobody was asked about.
+    store(key, id, entry.kind === 'message' ? { ...entry, phase: 'waiting', unasked: undefined } : { ...entry, phase: 'waiting' });
   };
   // Waiting items may be cancelled even while an earlier command holds the lock.
   if (queueEntries(key).find(row => row.id === id)?.phase === 'waiting') change();
@@ -165,9 +169,10 @@ export function sendQueuedNow(key: string, id: string, ready: () => boolean, run
  * to the new session in the same folder, without the old agent's model, effort, speed
  * or route (they meant nothing to the new agent). A command only the old agent has is
  * marked: it is shown, not run. So is another `/handoff`: it was agreed to for the session
- * it was typed in.
+ * it was typed in. A message the handoff was not confirmed with (not `asked`: another browser
+ * kept it) waits until the user sends it.
  */
-export function handedOff(work: QueuedWork, to: { provider: QueuedMessage['payload']['provider']; id: string }, cwd?: string | null): QueuedWork {
+export function handedOff(work: QueuedWork, to: { provider: QueuedMessage['payload']['provider']; id: string }, cwd?: string | null, asked = true): QueuedWork {
   if (work.kind === 'command') {
     const { kind, name } = work.command;
     const foreign = kind === 'native' || name === 'handoff' || (name === 'goal' && to.provider !== 'codex')
@@ -177,7 +182,21 @@ export function handedOff(work: QueuedWork, to: { provider: QueuedMessage['paylo
     const { foreign: _before, ...own } = work;
     return 'foreign' in work ? own : work;
   }
-  return { ...work, payload: { provider: to.provider, session_id: to.id, cwd: cwd ?? work.payload.cwd, prompt: work.payload.prompt } };
+  const { unasked: _before, ...message } = work;
+  return { ...message, payload: { provider: to.provider, session_id: to.id, cwd: cwd ?? work.payload.cwd, prompt: work.payload.prompt }, ...(asked ? {} : { unasked: true as const }) };
+}
+
+const confirmed = new Map<string, string[]>();
+
+/** The user confirmed a handoff of this session, with the messages waiting in it now. */
+export function confirmQueued(key: string) {
+  const ids = queueEntries(key).map(entry => entry.id);
+  confirmed.set(key, ids);
+  saveValue('handed:' + key, ids);
+}
+
+export function confirmedQueued(key: string): ReadonlySet<string> {
+  return new Set(confirmed.get(key) ?? savedValue<string[]>('handed:' + key) ?? []);
 }
 
 /**
@@ -187,7 +206,7 @@ export function handedOff(work: QueuedWork, to: { provider: QueuedMessage['paylo
  * id, which is also its receipt: closed between the two writes, the app finds it in both
  * queues and only takes it out of the first; sent already, the server knows the receipt.
  */
-export async function moveQueued(from: string, to: string, change: (work: QueuedWork) => QueuedWork) {
+export async function moveQueued(from: string, to: string, change: (work: QueuedWork, id: string) => QueuedWork) {
   if (demo.has(from) && !demo.has(to)) demo.set(to, new Map());
   let moved = 0;
   for (const entry of queueEntries(from)) {
@@ -198,7 +217,7 @@ export async function moveQueued(from: string, to: string, change: (work: Queued
       if (current?.phase !== 'waiting' || active.has(current.id)) return;
       const { id, at, phase: _phase, ...work } = current;
       const there = queueEntries(to).some(row => row.id === id);
-      if (there || enqueue(to, change(work as QueuedWork), demo.has(to), { id, at })) {
+      if (there || enqueue(to, change(work as QueuedWork, id), demo.has(to), { id, at })) {
         store(from, id);
         moved++;
         done = true;

@@ -175,7 +175,7 @@ Body: a partial `Settings` object. Returns the full object after the change.
 | `layout.view`, `panes`, `focus`, `sidebarOpen` | `split` or `single`, up to 16 session `{provider,id}` or terminal `{provider:"terminal",id,cwd}` panes, a zero-based index (0 if empty), boolean | saved pane layout |
 | `layout.rows`, `sizes`, `heights` | arrays of positive integers, omitted when empty | `rows` gives the number of panes per column and sums to the pane count (default one per column). `sizes` has one width per column and `heights` one height per pane. Weights are 1–10000 and default to equal. |
 | `launchAtLogin` | bool | under the desktop app, the app sets the OS login item (macOS and Windows); a standalone server applies it on macOS only (LaunchAgent) |
-| `providers.*` | bool | filters board providers and accepted discovery results. Discovery probes providers before filtering. Bulk refresh skips disabled providers and accounts. Refresh by account ID answers `409 provider_disabled` for a provider that is off. |
+| `providers.*` | bool | filters board providers. Discovery does not look for logins of a provider that is off. Bulk refresh skips disabled providers and accounts. Refresh by account ID answers `409 provider_disabled` for a provider that is off. |
 | `credentialVault` | bool | off = discovery never reads the OS credential store |
 | `autoDelegate`, `phoneApprovals` | bool | manages the cross-agent delegation skill and the Claude Code phone approval hook, respectively |
 | `phoneNotify.*` | bool | selects which notices trigger phone pushes and whether to push while the user is active |
@@ -468,7 +468,7 @@ These routes resolve the working directory from the session on the board.
 | Route | Request | Result |
 |---|---|---|
 | `GET /api/sessions/{provider}/{id}/diff` | Optional query `area`: `all` (default), `unstaged`, `staged` | `{ cwd, repo, diff, truncated, files }`. Diff against HEAD, work tree against index, or index against HEAD; untracked files included except in staged view. Each file state has root-relative `path`, `staged` and `unstaged` status letters, and `untracked`. |
-| `GET /api/sessions/{provider}/{id}/git` | — | `{ branch, ahead, behind, gh, pr }`. When present, `pr` contains `number, title, state, url, checks`. A check contains `name, bucket, link, run_id`. |
+| `GET /api/sessions/{provider}/{id}/git` | Optional query `local=true`: only `branch, ahead, behind`, without asking GitHub | `{ branch, ahead, behind, gh, pr }`. When present, `pr` contains `number, title, state, url, checks`. A check contains `name, bucket, link, run_id`. |
 | `GET /api/sessions/{provider}/{id}/git/failed-log` | Required query `run` (GitHub Actions run ID) | `{ log }` containing up to the last 150 lines from the failed run log. |
 | `POST /api/sessions/{provider}/{id}/git/commit` | `{ message, staged_only? }` | Defaults to committing all changes under the session folder, running repository hooks; staged-only commits the existing index and refuses staged paths outside the session folder. Returns `{ commit }`. |
 | `POST /api/sessions/{provider}/{id}/git/files` | `{ action, paths }` | Stages, unstages or discards unstaged changes in the named current changed paths. Action: `stage\|unstage\|discard`. Returns `{ backups }` (Recovery paths for discarded content (OS Trash where available)). |

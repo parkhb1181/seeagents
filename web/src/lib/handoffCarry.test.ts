@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { carryOver } from './handoffCarry';
 import { readDraft, saveDraft } from './composerDraft';
 import * as storage from './recoveryStorage';
+import { changeQueued, confirmQueued, enqueue, queueEntries } from './sessionQueue';
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
@@ -19,11 +20,27 @@ it('brings a draft that cannot be saved only once, however often it is tried', a
   const full = vi.spyOn(storage, 'saveValue').mockReturnValue(false);
   const unsaved = vi.spyOn(storage, 'isUnsaved').mockReturnValue(true);
   const go = () => carryOver({ provider: 'claude', id: 'disk' }, { provider: 'codex', id: 'disk' });
-  await go(); await go();
+  expect(await go()).toBe(1);
+  await go();
   expect(readDraft('codex:disk')?.text).toBe('text');
   expect(readDraft('claude:disk')?.text).toBe('text');
   full.mockRestore(); unsaved.mockRestore();
   await go();
   expect(readDraft('codex:disk')?.text).toBe('text');
   expect(readDraft('claude:disk')).toBeUndefined();
+});
+
+it('sends on only the messages the handoff was confirmed with', async () => {
+  vi.stubGlobal('navigator', {});
+  const write = (key: string, text: string) => enqueue(key, { kind: 'message', text, payload: { provider: 'claude', session_id: 's', prompt: text, cwd: '/w' } }, true);
+  write('claude:ask', 'seen');
+  confirmQueued('claude:ask');
+  // Queued where the confirmation did not show it.
+  write('claude:ask', 'not seen');
+  await carryOver({ provider: 'claude', id: 'ask' }, { provider: 'codex', id: 'ask' });
+  const [seen, other] = queueEntries('codex:ask');
+  expect(seen).not.toHaveProperty('unasked');
+  expect(other).toMatchObject({ text: 'not seen', unasked: true });
+  await changeQueued('codex:ask', other.id, true);
+  expect(queueEntries('codex:ask')[1]).toMatchObject({ phase: 'waiting', unasked: undefined });
 });

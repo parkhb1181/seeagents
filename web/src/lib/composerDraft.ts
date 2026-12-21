@@ -89,23 +89,28 @@ const carried = new Map<string, ComposerDraft>();
 /**
  * After a handoff: what was being written goes on in the session the conversation moved
  * to, behind anything already written there. Only one window finds it still there.
+ * `false`: a saved copy is still in the first session, to be tried again.
  */
-export function moveDraft(from: string, to: string) {
+export function moveDraft(from: string, to: string): boolean {
   const draft = readDraft(from);
   // `/handoff …` itself is what was typed to get here.
-  if (!draft || from === to || /^\s*\/handoff\b/.test(draft.text)) return;
+  if (!draft || from === to || /^\s*\/handoff\b/.test(draft.text)) return true;
   const there = readDraft(to);
   const before = carried.get(from);
   if (before && sameDraft(before, draft)) {
     // Not a second time: only its old copy goes, once the new one is safe (or was sent).
-    if (!there || saveDraft(to, there.text, there.images)) { carried.delete(from); saveDraft(from, '', []); }
-    return;
+    if (there && !saveDraft(to, there.text, there.images)) return false;
+    carried.delete(from);
+    saveDraft(from, '', []);
+    return true;
   }
   const images = [...(there?.images ?? []), ...draft.images].map((image, i) => ({ ...image, id: i + 1 }));
   // Not saved there (storage full): shown there, but the saved copy stays where it is.
-  if (saveDraft(to, joinDraft(there?.text, draft.text), images, draft)) saveDraft(from, '', []);
+  const saved = saveDraft(to, joinDraft(there?.text, draft.text), images, draft);
+  if (saved) saveDraft(from, '', []);
   else carried.set(from, draft);
   composers.get(to)?.(draft);
+  return saved;
 }
 
 /**

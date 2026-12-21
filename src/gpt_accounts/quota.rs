@@ -48,6 +48,13 @@ pub fn status(accounts: &[AccountRecord]) -> Result<Status, String> {
         .collect();
     let active = match saved {
         Some(super::Saved::Quota(q)) => Some(q.account_id),
+        // Nothing it could be: the login file is not read before an account is there.
+        _ if !accounts
+            .iter()
+            .any(|a| a.source == AccountSource::LocalAuto && target(a).is_some()) =>
+        {
+            None
+        }
         legacy => {
             let login = match legacy {
                 Some(super::Saved::Profile(s)) => Some(s.login),

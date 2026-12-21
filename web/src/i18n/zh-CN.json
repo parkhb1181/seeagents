@@ -447,6 +447,9 @@
     "handoffChanges": "未提交",
     "handoffFiles": "{n} 个文件",
     "handoffClean": "无",
+    "handoffFolderUnknown": "无法读取分支或更改。",
+    "handoffNotAgreed": "此 /handoff 是在移交需要确认之前加入队列的，因此未执行。请删除后重新输入。",
+    "unaskedMessage": "这条消息是写给上一个代理的，不在已确认的移交范围内。要发送到这里请选择重试，否则请删除。",
     "handoffCost": "新会话读取摘要并检查工作文件夹时，可能会消耗 {name} 的用量（token）。",
     "phoneShared": "已将此会话共享到手机。即使在本地会话模式下，已连接的手机也能看到它。",
     "phoneSharedOpen": "已将此会话加入手机共享列表。本地会话模式当前关闭，手机现在可以看到所有会话。",
@@ -1070,6 +1073,7 @@
     "openPr": "推送并创建 PR",
     "prOpened": "已创建 PR：{url}",
     "prFailed": "分支已推送，但未能创建 PR：{msg}",
+    "prUnknown": "分支已推送，但没有收到 PR 的结果。重试前请先在 GitHub 上确认。",
     "prChanged": "期间分支或提交发生了变化。请检查后重新创建 PR。",
     "prState": {
       "open": "进行中",

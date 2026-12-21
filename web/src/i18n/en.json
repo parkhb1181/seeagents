@@ -447,6 +447,9 @@
     "handoffChanges": "Uncommitted",
     "handoffFiles": "{n} files",
     "handoffClean": "None",
+    "handoffFolderUnknown": "The branch or the changes could not be read.",
+    "handoffNotAgreed": "This /handoff was queued before handoffs were confirmed, so it was not run. Remove it and type it again.",
+    "unaskedMessage": "This message was written for the previous agent and was not part of the confirmed handoff. Choose Retry to send it here, or remove it.",
     "handoffCost": "The new session may use {name} quota (tokens) while it reads the summary and checks the working folder.",
     "phoneShared": "Shared this session with your phone. A paired phone can see it even in local session mode.",
     "phoneSharedOpen": "Added this session to the phone list. Local session mode is off, so the phone sees every session now.",
@@ -1070,6 +1073,7 @@
     "openPr": "Push and open a PR",
     "prOpened": "Opened {url}",
     "prFailed": "The branch was pushed, but the PR was not created: {msg}",
+    "prUnknown": "The branch was pushed, but there was no answer about the PR. Check GitHub before trying again.",
     "prChanged": "the branch or its commits changed meanwhile. Check them and open the PR again.",
     "prState": {
       "open": "open",

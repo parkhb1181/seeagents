@@ -368,6 +368,22 @@ pub fn load_or_create_token(data_dir: &Path) -> std::io::Result<String> {
     Ok(token)
 }
 
+/// The secret behind the saved chat recovery data and browser drafts. Apart from the API
+/// token, so that replacing the token loses nothing. Earlier versions used the token
+/// itself: the one stored now is taken over, to keep what it encrypted.
+pub fn load_or_create_recovery_secret(data_dir: &Path) -> String {
+    let path = data_dir.join("recovery-key");
+    let stored = std::fs::read_to_string(&path).unwrap_or_default();
+    if valid_token(stored.trim()) {
+        return stored.trim().to_owned();
+    }
+    let secret = read_token(data_dir).unwrap_or_else(|| random_hex(32));
+    if let Err(error) = crate::store::write_private(&path, format!("{secret}\n").as_bytes()) {
+        tracing::warn!(kind = ?error.kind(), "could not save the recovery key");
+    }
+    secret
+}
+
 /// Answer to `GET /api/health?challenge=…`: proves that the server knows this
 /// user's token without revealing it. Clients check it before they send the token,
 /// so a process of another user that took over the port never receives it.
@@ -733,6 +749,19 @@ mod tests {
             Some(guard.browser_token())
         );
         assert_eq!(guard.redeem_ticket(&ticket), None);
+    }
+
+    #[test]
+    fn saved_chats_stay_readable_when_the_token_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("seeagents-recovery-{}", random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        // An earlier version: a token without the marker, which is replaced once.
+        let old = random_hex(32);
+        std::fs::write(token_path(&dir), &old).unwrap();
+        assert_eq!(load_or_create_recovery_secret(&dir), old);
+        assert_ne!(load_or_create_token(&dir).unwrap(), old);
+        assert_eq!(load_or_create_recovery_secret(&dir), old);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

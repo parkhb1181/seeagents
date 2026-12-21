@@ -32,6 +32,9 @@ export interface PermCatalog {
 export type PermPicks = Record<string, string>;
 
 /** `GET`/`POST /api/sessions/{provider}/{id}/permission-mode`. */
+/** What a draft starts with: its own picks, or those an earlier version left in it. */
+export interface DraftPicks { picked?: PermPicks; inherited?: PermPicks }
+
 export interface PermState {
   picks: PermPicks;
   /** After a change: switched at once, or with the next message. */

@@ -129,6 +129,10 @@ struct Saved {
     lan_http: Option<bool>,
     #[serde(default)]
     devices: Vec<SavedDevice>,
+    /// Phones were limited to shared sessions. The setting is in `store.json`; when that
+    /// is lost they must not see more than before.
+    #[serde(default)]
+    limited: bool,
     /// Accepted writes, kept until their signed timestamp is too old to dispatch.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     writes: HashMap<String, i64>,
@@ -192,6 +196,7 @@ impl Saved {
             relay_url: None,
             lan_http: Some(false),
             devices: Vec::new(),
+            limited: false,
             writes: HashMap::new(),
         }
     }
@@ -840,11 +845,24 @@ impl Remote {
         crate::store::write_private(file, &bytes)
     }
 
+    /// Whether phones were limited to shared sessions when this was last saved.
+    pub fn was_limited(&self) -> bool {
+        self.lock().saved.limited
+    }
+
     /// Local session mode on (`Some`): phones keep their connection but see and act on
     /// only the sessions shared with `/phone`. `None`: the whole board.
     pub fn set_scope(&self, scope: Option<HashSet<String>>) {
         let scope = scope.map(Arc::new);
         let mut inner = self.lock();
+        let limited = scope.is_some();
+        if inner.saved.limited != limited
+            && self
+                .update_saved(&mut inner, |s| s.limited = limited)
+                .is_err()
+        {
+            tracing::warn!("could not save what phones may see");
+        }
         if inner.scope == scope {
             return;
         }

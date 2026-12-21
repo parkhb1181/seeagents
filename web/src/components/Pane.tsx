@@ -4,6 +4,7 @@ import { RewindDialog, useUndoAvailable } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
 import { useReviewNotes } from '../lib/reviewNotes';
 import { carryOver } from '../lib/handoffCarry';
+import { confirmQueued } from '../lib/sessionQueue';
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
 import { ConversationHistory } from './ConversationHistory';
 import { isSeedMessage, type Conversation, type ConversationLink } from '../lib/conversations';
@@ -329,6 +330,8 @@ function PaneView({
   });
   const handoffBlocked = blockReason ? t(blockReason) : undefined;
   const handoff = !phone && session && onHandoff ? async (target: BoardProvider) => {
+    // Every way here was confirmed by the user, with what waits in this session now.
+    confirmQueued(sessionKey(paneRef));
     const link = await api.switchConversation(paneRef, target);
     if (link.pending) throw new Error(t('handover.pending'));
     // What was queued, noted or being written here goes on in the new session (the source is hidden),

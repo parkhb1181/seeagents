@@ -18,8 +18,7 @@ import {
   withPick,
   type PermAxis,
   type PermCatalog,
-  type PermPicks,
-} from '../lib/perm';
+  type PermPicks, type DraftPicks } from '../lib/perm';
 
 let catalogCache: Promise<PermCatalog> | null = null;
 
@@ -52,18 +51,19 @@ function useCatalog(enabled = true) {
 
 /** A new conversation has no session id yet. Keep its picks in the draft, not
  * in the existing session's permission endpoint. Both creation UIs use this. */
-export function useDraftPermissions(provider: BoardProvider, enabled = true, initialPicks?: PermPicks) {
+export function useDraftPermissions(provider: BoardProvider, enabled = true, initial?: DraftPicks) {
   const { catalog, failed, retry } = useCatalog(enabled);
   // What this draft picked itself, over what earlier sessions leave.
-  const [{ remembered, picked }, setPicked] = useState(() => initialPicks
-    ? { remembered: {}, picked: initialPicks } : { remembered: readPermissionPreference(provider), picked: {} as PermPicks });
+  const [{ remembered, picked }, setPicked] = useState(() => initial
+    ? { remembered: initial.inherited ?? {}, picked: initial.picked ?? {} } : { remembered: readPermissionPreference(provider), picked: {} as PermPicks });
   const axes = catalog?.[provider];
   const picks = useMemo(() => axes ? { ...rememberedPicks(axes, remembered), ...newSessionPicks(axes, picked) } : {},
     [axes, remembered, picked]);
   return {
     axes, picks, ready: axes !== undefined, failed, retry,
     /** What a reopened draft starts with; nothing before the choices are known. */
-    draft: axes ? picks : initialPicks,
+    draft: axes ? picks : initial?.picked,
+    inherited: axes ? undefined : initial?.inherited,
     reset: (nextProvider: BoardProvider) => setPicked({ remembered: readPermissionPreference(nextProvider), picked: {} }),
     pick: (axis: string, option: string) => {
       if (!axes?.some(a => a.id === axis && a.options.some(o => o.id === option))) return;

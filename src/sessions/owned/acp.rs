@@ -1131,6 +1131,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A request on its way: its id, its reply, and whether it was written.
+type Requested = (u64, oneshot::Receiver<CallResult>, oneshot::Receiver<bool>);
+
 impl Peer {
     fn is_closed(&self) -> bool {
         lock(&self.pending).is_none()
@@ -1155,12 +1158,8 @@ impl Peer {
     }
 
     /// Write a request (no await, so it can run under `gate`); its reply comes on
-    /// the returned receiver.
-    fn request(
-        &self,
-        method: &str,
-        params: &Value,
-    ) -> Result<(u64, oneshot::Receiver<CallResult>), CallError> {
+    /// the first receiver, and whether Antigravity's input took it on the second.
+    fn request(&self, method: &str, params: &Value) -> Result<Requested, CallError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (wtx, wrx) = oneshot::channel();
         lock(&self.pending)
@@ -1177,18 +1176,18 @@ impl Peer {
         if method == "session/prompt" {
             self.prompt.store(id, Ordering::SeqCst);
         }
-        if self.tx.send(request_line(id, method, params)).is_err() {
+        let Some(written) = self.tx.enqueue_confirmed(request_line(id, method, params)) else {
             if method == "session/prompt" {
                 self.prompt.store(0, Ordering::SeqCst);
             }
             self.take_call(id);
             return Err(self.disconnected());
-        }
-        Ok((id, wrx))
+        };
+        Ok((id, wrx, written))
     }
 
     async fn call(&self, method: &str, params: Value, timeout: Option<Duration>) -> CallResult {
-        let (id, wrx) = self.request(method, &params)?;
+        let (id, wrx, _) = self.request(method, &params)?;
         self.reply(method, id, wrx, timeout).await
     }
 
@@ -1981,6 +1980,11 @@ async fn drive(
             finish_turn(&peer, &id, &turns, None);
             continue;
         }
+        if q.told.as_ref().is_some_and(|told| told.is_closed()) {
+            // Its schedule was deleted while it waited.
+            finish_turn(&peer, &id, &turns, None);
+            continue;
+        }
         // Apply a queued message's selection only once the previous prompt has
         // finished. A later message cannot change the active turn's model.
         let mut applied = peer.applied.lock().await;
@@ -2027,7 +2031,7 @@ async fn drive(
                 *lock(&peer.notice) = None;
                 current.store(q.epoch + 1, Ordering::SeqCst);
                 let sent = peer.request("session/prompt", &prompt_params(&id, &q.text));
-                if let Ok((rpc, _)) = &sent {
+                if let Ok((rpc, ..)) = &sent {
                     // The reader also holds gate: even an immediate update
                     // cannot race ahead of this exact RPC's live boundary.
                     live::begin_prompt(AGY, &id, &q.text, q.at, *rpc);
@@ -2044,12 +2048,22 @@ async fn drive(
         };
         set_busy(AGY, &id, true);
         registry::touch(&key(AGY, &id));
-        // Handed over: what comes of the turn shows in the session.
-        if sent.is_ok() {
-            super::codex::report(q.told.take(), Ok(()));
-        }
         let result = match sent {
-            Ok((rpc, wrx)) => peer.reply("session/prompt", rpc, wrx, None).await,
+            Ok((rpc, wrx, written)) => {
+                if let Some(told) = q.told.take() {
+                    // Handed over: what comes of the turn shows in the session.
+                    let _ = told.send(match written.await {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err(UNSENT.into()),
+                        Err(_) => Err(crate::sessions::StartFailed {
+                            message: "Antigravity closed while the message was sent.".into(),
+                            uncertain: true,
+                            stopped: false,
+                        }),
+                    });
+                }
+                peer.reply("session/prompt", rpc, wrx, None).await
+            }
             Err(e) => Err(e),
         };
         let disconnected = matches!(result, Err(CallError::Disconnected(_)));

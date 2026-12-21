@@ -11,13 +11,15 @@ export function HandoffFolder({ session }: { session: BoardSession }) {
   const { settings: { privacy } } = useSettings();
   const [branch, setBranch] = useState<string | null>(null);
   const [changes, setChanges] = useState<number | null>(null);
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
     let active = true;
     setBranch(null);
     setChanges(null);
-    // Two requests: the branch also asks GitHub about its pull request and can take longer.
-    api.getGit(session.provider, session.id).then((g) => { if (active) setBranch(g.branch || null); }, () => {});
-    api.getReview(session.provider, session.id).then((r) => { if (active && r.repo && r.files) setChanges(r.files.length + (r.hidden ?? 0)); }, () => {});
+    setFailed(false);
+    const lost = () => { if (active) setFailed(true); };
+    api.getGit(session.provider, session.id, true).then((g) => { if (active) setBranch(g.branch || null); }, lost);
+    api.getReview(session.provider, session.id).then((r) => { if (active && r.repo && r.files) setChanges(r.files.length + (r.hidden ?? 0)); }, lost);
     return () => { active = false; };
   }, [session.provider, session.id]);
   if (!session.cwd) return null;
@@ -26,6 +28,7 @@ export function HandoffFolder({ session }: { session: BoardSession }) {
       <div><dt>{t('composer.handoffFolder')}</dt><dd>{maskEmails(session.cwd, privacy.mask || privacy.redactSecrets)}</dd></div>
       {branch && <div><dt>{t('composer.handoffBranch')}</dt><dd>{branch}</dd></div>}
       {changes !== null && <div><dt>{t('composer.handoffChanges')}</dt><dd>{changes ? t('composer.handoffFiles', { n: changes }) : t('composer.handoffClean')}</dd></div>}
+      {failed && <div><dd role="status">{t('composer.handoffFolderUnknown')}</dd></div>}
     </dl>
   );
 }

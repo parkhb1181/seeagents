@@ -605,10 +605,13 @@ pub async fn git_status_dir(cwd: &str) -> Result<GitStatus, String> {
 }
 
 /// `GET /api/sessions/{provider}/{id}/git`
-pub async fn git_status(provider: &str, id: &str) -> Result<GitStatus, String> {
+pub async fn git_status(provider: &str, id: &str, local: bool) -> Result<GitStatus, String> {
     let cwd = crate::remote::board_cwd(provider, id)
         .await
         .ok_or("not_found")?;
+    if local {
+        return Ok(branch_status(Path::new(&cwd)).await);
+    }
     git_status_dir(&cwd).await
 }
 
@@ -888,21 +891,36 @@ fn still_conflicted(path: &Path, size: usize) -> bool {
     })
 }
 
-/// The `conflict-marker-size` attribute of each path (7 unless set).
+/// The `conflict-marker-size` attribute of each path (7 unless set), 0 for one whose
+/// `merge` attribute (or `merge.default`) may leave a conflict without any marker.
 async fn marker_sizes(
     top: &Path,
     paths: &[String],
 ) -> Result<std::collections::HashMap<String, usize>, String> {
     let mut sizes = std::collections::HashMap::new();
+    let marks = |driver: &str| matches!(driver, "text" | "union");
+    let default = config_get(top, "merge.default").await;
+    let default_marks = default.as_deref().is_none_or(marks);
     for part in paths.chunks(100) {
-        let mut args = vec!["check-attr", "-z", "conflict-marker-size", "--"];
+        let mut args = vec!["check-attr", "-z", "conflict-marker-size", "merge", "--"];
         args.extend(part.iter().map(String::as_str));
         let out = git(top, &args).await?;
         // `<path> NUL <attribute> NUL <value> NUL`
         let fields: Vec<_> = out.split(|b| *b == 0).collect();
         for row in fields.as_chunks::<3>().0 {
-            if let Ok(size) = String::from_utf8_lossy(row[2]).parse() {
-                sizes.insert(String::from_utf8_lossy(row[0]).into_owned(), size);
+            let path = String::from_utf8_lossy(row[0]).into_owned();
+            let value = String::from_utf8_lossy(row[2]);
+            if row[1] == b"merge" {
+                let marked = match value.as_ref() {
+                    "unspecified" => default_marks,
+                    "set" => true,
+                    driver => marks(driver),
+                };
+                if !marked {
+                    sizes.insert(path, 0);
+                }
+            } else if let Ok(size) = value.parse() {
+                sizes.entry(path).or_insert(size);
             }
         }
     }
@@ -933,7 +951,8 @@ async fn refuse_unresolved(dir: &Path) -> Result<(), String> {
             .into_iter()
             .filter(|(path, stages)| {
                 let both = stages.contains(&b'2') && stages.contains(&b'3');
-                !both || still_conflicted(&top.join(path), sizes.get(path).copied().unwrap_or(7))
+                let size = sizes.get(path).copied().unwrap_or(7);
+                !both || size == 0 || still_conflicted(&top.join(path), size)
             })
             .map(|(path, _)| path)
             .collect()
@@ -1006,7 +1025,9 @@ async fn push_confirmed(dir: &Path, confirmed: &PushTarget) -> Result<(), String
     if now != *confirmed {
         return Err("push_changed".into());
     }
-    // The commit itself, not the branch: that may move on while this runs.
+    // The commit itself, not the branch: that may move on while this runs. The remote goes
+    // by name: its address may hold a login, which has no place in a process list, and
+    // who can change this repository's configuration can also run hooks in it.
     let refspec = format!("{}:{}", now.commit, now.target);
     let push = ["push", "--no-follow-tags", "--", &remote, &refspec];
     git_plain(dir, &push).await?;
@@ -1568,6 +1589,14 @@ mod tests {
                 "{left}: {refused}"
             );
         }
+        // Merged without markers, one side is simply what is there: only the user can say.
+        std::fs::write(repo.join("f"), "main\n").unwrap();
+        for attributes in ["f -merge\n", "f merge=binary\n", "f merge=own\n"] {
+            std::fs::write(repo.join(".git/info/attributes"), attributes).unwrap();
+            let refused = commit_dir(&repo, "one side").await.unwrap_err();
+            assert!(refused.contains("not resolved yet: f."), "{refused}");
+        }
+        std::fs::write(repo.join(".git/info/attributes"), "").unwrap();
         std::fs::write(repo.join("f"), "resolved\n======== not a marker\n").unwrap();
 
         assert_eq!(
@@ -1750,14 +1779,18 @@ mod tests {
             &[
                 "config",
                 "branch.other.pushRemote",
-                "file://me:secret@/nowhere",
+                "https://me:secret@nowhere.invalid/r",
             ],
         );
+        let reached = format!("url.{}.pushInsteadOf", fork.to_str().unwrap());
+        run(
+            &repo,
+            &["config", &reached, "https://me:secret@nowhere.invalid/r"],
+        );
         run(&repo, &["config", "push.default", "current"]);
-        if let Ok((shown, remote, _)) = resolve_push(&repo).await {
-            assert!(remote.contains("secret"));
-            assert!(!format!("{shown:?}").contains("secret"));
-        }
+        let (shown, remote, _) = resolve_push(&repo).await.unwrap();
+        assert!(remote.contains("secret"));
+        assert!(!format!("{shown:?}").contains("secret"));
         run(&repo, &["config", "--unset", "branch.other.pushRemote"]);
         run(&repo, &["config", "--unset", "push.default"]);
 

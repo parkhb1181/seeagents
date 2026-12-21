@@ -45,12 +45,12 @@ fn preserve_discovered_fields(account: &mut AccountRecord, previous: &AccountRec
 }
 
 /// Another folder can hold an older token of the same Claude login: the one that lasts
-/// longer stays.
+/// longer stays. A token that does not say how long it lasts replaces only an expired one.
 fn keep_longer_login(account: &mut AccountRecord, previous: &AccountRecord) {
     let expires = |a: &AccountRecord| a.credentials.as_ref().and_then(|c| c.expires_at);
     if account.provider == crate::models::ProviderKind::Claude
-        && let (Some(old), Some(new)) = (expires(previous), expires(account))
-        && old > new
+        && let Some(old) = expires(previous)
+        && old > expires(account).unwrap_or_else(|| chrono::Utc::now().timestamp())
     {
         account.credentials.clone_from(&previous.credentials);
     }
@@ -224,22 +224,16 @@ fn salvage_store(raw: &[u8]) -> PersistedStore {
         return store;
     };
     for (key, value) in map {
-        if key == "accounts" {
-            let serde_json::Value::Array(items) = value else {
+        match key.as_str() {
+            "accounts" => {
+                store.accounts = readable_items(value, "accounts");
                 continue;
-            };
-            let total = items.len();
-            store.accounts = items
-                .into_iter()
-                .filter_map(|item| serde_json::from_value(item).ok())
-                .collect();
-            if store.accounts.len() < total {
-                tracing::warn!(
-                    skipped = total - store.accounts.len(),
-                    "unreadable stored accounts skipped"
-                );
             }
-            continue;
+            "removed_logins" => {
+                store.removed_logins = readable_items(value, "removed logins");
+                continue;
+            }
+            _ => {}
         }
         let Ok(part) = serde_json::from_value::<PersistedStore>(serde_json::json!({ &key: value }))
         else {
@@ -250,11 +244,33 @@ fn salvage_store(raw: &[u8]) -> PersistedStore {
             "promo_events" => store.promo_events = part.promo_events,
             "notifications" => store.notifications = part.notifications,
             "settings" => store.settings = part.settings,
-            "removed_logins" => store.removed_logins = part.removed_logins,
             _ => {}
         }
     }
     store
+}
+
+/// The items of a damaged list that still parse.
+fn readable_items<T: serde::de::DeserializeOwned>(
+    value: serde_json::Value,
+    what: &'static str,
+) -> Vec<T> {
+    let serde_json::Value::Array(items) = value else {
+        return Vec::new();
+    };
+    let total = items.len();
+    let kept: Vec<T> = items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value(item).ok())
+        .collect();
+    if kept.len() < total {
+        tracing::warn!(
+            what,
+            skipped = total - kept.len(),
+            "unreadable stored items skipped"
+        );
+    }
+    kept
 }
 
 pub(crate) fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -505,6 +521,7 @@ impl Store {
             account.id = previous.id.clone();
             added = false;
             preserve_discovered_fields(&mut account, previous);
+            keep_longer_login(&mut account, previous);
             if account.last_error.is_some() || account.last_synced_at.is_none() {
                 keep_last_reading(&mut account, previous);
             }
@@ -770,6 +787,7 @@ mod tests {
                     {"id": "bad", "provider": "nope"}
                 ],
                 "account_profiles": {"good": "p"},
+                "removed_logins": [{"id": "gone", "provider": "claude"}, {"provider": 1}],
                 "notifications": "junk",
                 "settings": {"theme": "dark"}
             })
@@ -780,6 +798,8 @@ mod tests {
         let data = store.data.try_read().unwrap().clone();
         assert_eq!(data.accounts.len(), 1);
         assert_eq!(data.accounts[0].id, "good");
+        assert_eq!(data.removed_logins.len(), 1);
+        assert_eq!(data.removed_logins[0].id, "gone");
         assert_eq!(
             data.account_profiles.get("good").map(String::as_str),
             Some("p")
@@ -895,6 +915,31 @@ mod tests {
         }
         store.merge_found_account(claude(30)).await.unwrap();
         assert_eq!(token("c").await.1, Some(30));
+        // One that does not say how long it lasts replaces an expired login only.
+        let mut open_ended = claude(1);
+        open_ended.credentials.as_mut().unwrap().expires_at = None;
+        store.merge_found_account(open_ended.clone()).await.unwrap();
+        assert_eq!(token("c").await.1, None);
+        let later = chrono::Utc::now().timestamp() + 3600;
+        store.merge_found_account(claude(later)).await.unwrap();
+        store.merge_found_account(open_ended).await.unwrap();
+        assert_eq!(token("c").await.1, Some(later));
+
+        // Also when an entry with an id of an earlier version is taken over.
+        let local = |id: &str, expires| {
+            let mut found = login("claude", id, "old@example.invalid", expires);
+            found.credentials.as_mut().unwrap().external_account_id = Some("acct".into());
+            found
+        };
+        store
+            .merge_found_account(local("claude-local-1", 20))
+            .await
+            .unwrap();
+        store
+            .merge_found_account(local("claude-local-account-1", 10))
+            .await
+            .unwrap();
+        assert_eq!(token("claude-local-1").await.1, Some(20));
 
         // Both logins of the app are found under one id.
         let app = |email| login("antigravity", "app", email, 1);

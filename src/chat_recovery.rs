@@ -38,6 +38,9 @@ pub enum Claim {
 
 type Result<T> = std::result::Result<T, String>;
 
+/// The `session` of a start that has no session yet.
+pub const NEW_SESSION: &str = "new";
+
 fn failure<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
@@ -183,10 +186,39 @@ impl Journal {
             params![id, &fingerprint[..], session, bubble]).map_err(failure)? == 1 {
             return Ok(Claim::New);
         }
+        self.earlier(&db, &id, &fingerprint)
+    }
+
+    /// Reserve the start of a new session, so that asking again after a lost answer does
+    /// not start a second one.
+    pub fn claim_start(&self, id: uuid::Uuid, request: &impl Serialize) -> Result<Claim> {
+        let id = id.to_string();
+        let db = self.db()?;
+        let bytes = serde_json::to_vec(request).map_err(failure)?;
+        let fingerprint = key(&phone_crypto::b64(&self.key), &bytes);
+        if db.execute("INSERT INTO sends(id,fingerprint,session,bubble) VALUES(?1,?2,?3,NULL) ON CONFLICT(id) DO NOTHING",
+            params![id, &fingerprint[..], NEW_SESSION]).map_err(failure)? == 1 {
+            return Ok(Claim::New);
+        }
+        self.earlier(&db, &id, &fingerprint)
+    }
+
+    /// A start that certainly did not happen: the same request may try again.
+    pub fn release(&self, id: uuid::Uuid) -> Result<()> {
+        self.db()?
+            .execute(
+                "DELETE FROM sends WHERE id=?1 AND status IS NULL",
+                [id.to_string()],
+            )
+            .map_err(failure)?;
+        Ok(())
+    }
+
+    fn earlier(&self, db: &Connection, id: &str, fingerprint: &Key) -> Result<Claim> {
         let (saved, code, result): (Vec<u8>, Option<u16>, Option<String>) = db
             .query_row(
                 "SELECT fingerprint,status,response FROM sends WHERE id=?1",
-                [&id],
+                [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(failure)?;
@@ -341,6 +373,38 @@ impl ReplyCheckpoints {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn a_new_session_is_started_once_for_one_receipt() {
+        let dir = std::env::temp_dir().join(format!("seeagents-start-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let journal = Journal::new(&dir, "fixture key");
+        let id = uuid::Uuid::new_v4();
+        let ask = json!({"provider": "claude", "prompt": "hi"});
+        assert!(matches!(journal.claim_start(id, &ask), Ok(Claim::New)));
+        assert!(matches!(
+            journal.claim_start(id, &ask),
+            Ok(Claim::Unconfirmed)
+        ));
+        // Certainly not started: it may be tried again.
+        journal.release(id).unwrap();
+        assert!(matches!(journal.claim_start(id, &ask), Ok(Claim::New)));
+        journal
+            .finish(id, NEW_SESSION, 200, &json!({"session_id": "s"}))
+            .unwrap();
+        journal.release(id).unwrap();
+        let Ok(Claim::Previous(200, body)) = journal.claim_start(id, &ask) else {
+            panic!("the first answer is given again");
+        };
+        assert_eq!(body["session_id"], "s");
+        assert!(
+            journal
+                .claim_start(id, &json!({"prompt": "other"}))
+                .is_err()
+        );
+        assert!(journal.pending(NEW_SESSION).unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn accepts_the_empty_transcript_cursor_sent_by_the_composer() {
         let cursor: Cursor = serde_json::from_value(json!({"offset": -1, "index": -1})).unwrap();

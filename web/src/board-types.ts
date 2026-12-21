@@ -378,6 +378,8 @@ export interface Approval {
   questions?: ApprovalQuestion[];
   /** Provider explicitly offers session-scoped approval. */
   allow_always?: boolean;
+  /** `detail` is only the beginning: it cannot be allowed from here. */
+  truncated?: boolean;
 }
 
 export interface ApprovalQuestion {

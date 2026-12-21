@@ -17,6 +17,7 @@ const GENERIC = new Set([
 /** Codes whose meaning the UI already has a sentence for. */
 const KNOWN: Record<string, TKey> = {
   session_not_shared: 'phoneApp.notShared',
+  start_unconfirmed: 'library.err.startUnconfirmed',
 };
 
 /**

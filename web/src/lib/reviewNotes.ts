@@ -1,7 +1,7 @@
 /** Line notes of the review pane: kept until sent, across restarts and handoffs. */
 import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from 'react';
 import type { DiffFile, DiffLine, LineNote } from './diff';
-import { newReceiptId, savedValue, savedValueKey, saveValue } from './recoveryStorage';
+import { isUnsaved, newReceiptId, savedValue, savedValueKey, saveValue } from './recoveryStorage';
 
 export type ReviewNotes = Map<string, LineNote>;
 
@@ -22,6 +22,8 @@ const slot = (session: string) => 'review-notes:' + session;
 export function otherWindowSaved(key: string | null): void {
   for (const session of new Set([...kept.keys(), ...watchers.keys()])) {
     if (key !== null && savedValueKey(slot(session)) !== key) continue;
+    // Notes that could not be saved are nowhere else.
+    if (isUnsaved(slot(session))) continue;
     kept.delete(session);
     for (const refresh of watchers.get(session) ?? []) refresh();
   }

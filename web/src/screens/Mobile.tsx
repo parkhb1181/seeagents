@@ -4,7 +4,7 @@ import { api } from '../api';
 import { useT } from '../i18n';
 import { fmtTime } from '../lib/format';
 import { pairingError } from '../lib/pairing';
-import { APK_URL } from '../lib/phone';
+import { APK_HOST, APK_URL } from '../lib/phone';
 import { useSettings } from '../state/app';
 import type { PairingOffer, RemoteStatus } from '../types';
 
@@ -67,6 +67,8 @@ export function Mobile() {
   }, [newQr]);
 
   const expired = offer ? new Date(offer.expires_at).getTime() <= now : false;
+  // The ready-made Android app opens only this relay.
+  const ownRelay = URL.canParse(remote?.relay_url ?? '') && new URL(remote!.relay_url!).host === APK_HOST;
   const inactive = offer && remote && (!remote.enabled || remote.offer_expires_at !== offer.expires_at);
   const fresh = offer && !expired && !inactive;
   const qrError = offerError ?? error;
@@ -115,12 +117,12 @@ export function Mobile() {
                 <h2>{t('mobile.step2')}</h2>
                 <p className="muted">{t('mobile.step2Android')}</p>
                 <p className="muted">{t('mobile.step2Iphone')}</p>
-                <a className="link-btn small" href={APK_URL} target="_blank" rel="noreferrer noopener" onClick={(e) => {
+                {ownRelay && <a className="link-btn small" href={APK_URL} target="_blank" rel="noreferrer noopener" onClick={(e) => {
                   e.preventDefault();
                   api.openUrl(APK_URL).catch(() => window.open(APK_URL, '_blank', 'noopener'));
                 }}>
                   {t('mobile.apkLink')}
-                </a>
+                </a>}
               </li>
               <li>
                 <h2>{t('mobile.step3')}</h2>

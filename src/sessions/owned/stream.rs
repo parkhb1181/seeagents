@@ -28,7 +28,7 @@ use super::registry::{self, Record, Role};
 use super::{clear_error, key, live, set_busy, set_error, terminate};
 use crate::models::ProviderKind;
 use crate::sessions::perm;
-use crate::sessions::{enriched_path, run_tracker};
+use crate::sessions::{StartFailed, enriched_path, run_tracker};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -792,6 +792,15 @@ fn restrict_claude_session(cli: Cli, args: &mut Vec<String>) {
     }
 }
 
+/// The user stopped the session before it took the message: nobody sends it again.
+fn stopped_first(why: &str) -> StartFailed {
+    StartFailed {
+        message: format!("the session was stopped before it took the message{why}"),
+        uncertain: false,
+        stopped: true,
+    }
+}
+
 /// Send `prompt` to session `id`, starting (or, with `fork`, branching into a new id;
 /// Claude only) the long-lived process when it is not running yet. `args`: the
 /// model, effort and fast flags (`model_args`); a different set restarts the process.
@@ -803,7 +812,7 @@ pub async fn send(
     prompt: &str,
     mut args: Vec<String>,
     fork: bool,
-) -> Result<Sent, String> {
+) -> Result<Sent, StartFailed> {
     restrict_claude_session(cli, &mut args);
     let provider = cli.provider();
     let fork = fork && cli == Cli::Claude;
@@ -820,7 +829,7 @@ pub async fn send(
             .as_ref()
             .is_some_and(|(turns, stops)| turns.stops() != *stops)
         {
-            return Err("the session was stopped before it took the message".into());
+            return Err(stopped_first(""));
         }
         if registry::eviction_pending(&k) {
             return Err(
@@ -854,7 +863,7 @@ pub async fn send(
             drop(owned);
             dispatch = Some(gate.lock_owned().await);
             if turns.stops() != stops {
-                return Err("the session was stopped before it took the message".into());
+                return Err(stopped_first(""));
             }
             continue;
         }
@@ -920,7 +929,7 @@ pub async fn send(
             change_mode(&k, pid, &mode).await?;
             owned = OWNED.lock().await;
             if in_turn.retired() || in_turn.stops() != stops {
-                return Err("the session was stopped before it took the message".into());
+                return Err(stopped_first(""));
             }
         }
         // Antigravity's results name no message (`spawn` writes its first one so too).
@@ -953,14 +962,12 @@ pub async fn send(
                 // Stopped while the write waited: the message is not started again
                 // in a new process.
                 if in_turn.stops() != stops {
-                    return Err(format!(
-                        "the session was stopped before it took the message: {e}"
-                    ));
+                    return Err(stopped_first(&format!(": {e}")));
                 }
                 tracing::warn!(key = %k, "owned session stdin failed ({e}); restarting it");
                 let_go(&k, pid).await;
                 if retry.is_some() {
-                    return Err(format!("could not reach the session: {e}"));
+                    return Err(format!("could not reach the session: {e}").into());
                 }
                 retry = Some((in_turn, stops));
             }

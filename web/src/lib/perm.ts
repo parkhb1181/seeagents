@@ -59,6 +59,18 @@ export function newSessionPicks(axes: PermAxis[], remembered: PermPicks): PermPi
   }));
 }
 
+/** An option that lets the agent do anything without asking holds for the session it was
+ * picked in; a later session in another project never starts with it by itself. */
+export function isDangerous(axes: PermAxis[], axis: string, option: string | undefined): boolean {
+  return axes.find(a => a.id === axis)?.options.find(o => o.id === option)?.level === 'danger';
+}
+
+/** The remembered picks a new session starts with. */
+export function rememberedPicks(axes: PermAxis[], remembered: PermPicks): PermPicks {
+  return Object.fromEntries(Object.entries(newSessionPicks(axes, remembered))
+    .filter(([axis, option]) => !isDangerous(axes, axis, option)));
+}
+
 function preferenceKey(provider: BoardProvider): string {
   return phoneStorageKey(`seeagents.newSession.permission.${provider}`);
 }

@@ -1,5 +1,5 @@
 import { SegmentedControl } from './common';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Menu } from './Menu';
 import { Check, Shield, ShieldAlert } from 'lucide-react';
 import { api } from '../api';
@@ -10,8 +10,10 @@ import {
   currentOption,
   optionLabel,
   optionTitle,
+  isDangerous,
   newSessionPicks,
   readPermissionPreference,
+  rememberedPicks,
   rememberPermissionPick,
   withPick,
   type PermAxis,
@@ -52,16 +54,21 @@ function useCatalog(enabled = true) {
  * in the existing session's permission endpoint. Both creation UIs use this. */
 export function useDraftPermissions(provider: BoardProvider, enabled = true, initialPicks?: PermPicks) {
   const { catalog, failed, retry } = useCatalog(enabled);
-  const [remembered, setRemembered] = useState(() => initialPicks ?? readPermissionPreference(provider));
+  // What this draft picked itself, over what earlier sessions leave.
+  const [{ remembered, picked }, setPicked] = useState(() => initialPicks
+    ? { remembered: {}, picked: initialPicks } : { remembered: readPermissionPreference(provider), picked: {} as PermPicks });
   const axes = catalog?.[provider];
-  const picks = axes ? newSessionPicks(axes, remembered) : {};
+  const picks = useMemo(() => axes ? { ...rememberedPicks(axes, remembered), ...newSessionPicks(axes, picked) } : {},
+    [axes, remembered, picked]);
   return {
-    axes, picks, remembered, ready: axes !== undefined, failed, retry,
-    reset: (nextProvider: BoardProvider) => setRemembered(readPermissionPreference(nextProvider)),
+    axes, picks, ready: axes !== undefined, failed, retry,
+    /** What a reopened draft starts with; nothing before the choices are known. */
+    draft: axes ? picks : initialPicks,
+    reset: (nextProvider: BoardProvider) => setPicked({ remembered: readPermissionPreference(nextProvider), picked: {} }),
     pick: (axis: string, option: string) => {
       if (!axes?.some(a => a.id === axis && a.options.some(o => o.id === option))) return;
-      setRemembered(p => withPick(p, axis, option));
-      rememberPermissionPick(provider, axis, option);
+      setPicked(p => ({ ...p, picked: withPick(p.picked, axis, option) }));
+      if (!isDangerous(axes, axis, option)) rememberPermissionPick(provider, axis, option);
     },
   };
 }
@@ -181,7 +188,7 @@ export function PermissionBar({ provider, sessionId }: { provider: BoardProvider
         if (mine !== seq.current) return;
         setSaving(false);
         setPicks(s.picks);
-        rememberPermissionPick(provider, axis, option);
+        if (!isDangerous(axes, axis, option)) rememberPermissionPick(provider, axis, option);
         setNote({ error: false, text: t(s.applies === 'now' ? 'perm.appliedNow' : 'perm.appliedNext') });
       },
       (e: unknown) => {

@@ -1,0 +1,23 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { api, ApiError } from '../api';
+import { startSession } from './startSession';
+
+afterEach(() => vi.restoreAllMocks());
+
+it('repeats the same request after a lost answer, and a new one after any answer', async () => {
+  const receipts: (string | undefined)[] = [];
+  const answers = [new ApiError(0, 'network error'), new ApiError(503, 'x'), new ApiError(409, 'start_unconfirmed'), null, null];
+  vi.spyOn(api, 'newSession').mockImplementation(async (payload) => {
+    receipts.push(payload.receipt);
+    const error = answers.shift();
+    if (error) throw error;
+    return { ok: true, provider: 'claude', cwd: '/w', hint: null, session_id: 's' };
+  });
+  const start = () => startSession('draft', { provider: 'claude', prompt: 'hi', permission: {} });
+  for (let i = 0; i < 3; i++) await expect(start()).rejects.toThrow();
+  await start();
+  await start();
+  expect(receipts[0]).toBeTruthy();
+  expect(receipts.slice(0, 3)).toEqual([receipts[0], receipts[0], receipts[0]]);
+  expect(new Set(receipts).size).toBe(3);
+});

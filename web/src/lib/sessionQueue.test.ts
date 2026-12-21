@@ -223,4 +223,6 @@ it('marks a queued command the new agent does not have', () => {
   expect(foreign('clear', 'native', 'codex')).toBe(true);
   expect(foreign('compact', 'app', 'antigravity')).toBe(true);
   expect(foreign('rename', 'app', 'claude')).toBe(false);
+  const there = handedOff(command('goal', 'app'), { provider: 'claude', id: 'x' });
+  expect('foreign' in handedOff(there, { provider: 'codex', id: 'y' })).toBe(false);
 });

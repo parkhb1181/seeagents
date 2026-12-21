@@ -746,7 +746,7 @@
     "mutedProjectsDesc": "Project folder names, separated by commas. Notices remain in history.",
     "title": "Phone",
     "desc": "See agents, send messages, stop runs and answer permission prompts from your phone",
-    "note": "Off by default. Only a phone that scanned a QR shown on this computer can connect, and what travels between them is encrypted so only that phone and this computer can read it. Shell commands, Trash and settings changes are not available from the phone. Turning this off stops listening; paired phones are kept until you remove them.",
+    "note": "Off by default. Only a phone that scanned a QR shown on this computer can connect, and what travels between them is encrypted so only that phone and this computer can read it. The phone also sees your accounts (email, plan, usage) and can change how much a session may do without asking. Shell commands, Trash and settings changes are not available from the phone. Turning this off stops listening; paired phones are kept until you remove them.",
     "status": "Phone access",
     "statusOn": "On · {address}",
     "statusOff": "Off",

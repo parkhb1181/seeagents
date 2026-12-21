@@ -67,7 +67,8 @@ Conversation content, prompts and file contents leave this computer only through
   notifications and opening sessions in provider apps. To cut a phone off, remove it in the phone settings. Model requests remain subject to the provider’s retention policy.
 - **Delegation** (`seeagents delegate`, the delegation skill or MCP tool) hands the task text to the other
   provider's official CLI, which sends it to that provider like any session you run yourself.
-- **Phone access**: a paired phone reads and sends session content. Over the relay it is end-to-end encrypted
+- **Phone access**: a paired phone reads and sends session content, sees your accounts (email, plan, billing dates,
+  usage; also in local session mode), and can change a session's permission mode. Over the relay it is end-to-end encrypted
   between your computer and the phone; the relay cannot read messages, but it
   handles what it needs to deliver them: ids of the computer and the phone, hashes that check their access, when the
   computer was last connected, the phone's name while pairing, and the browser's push address and keys if you turn

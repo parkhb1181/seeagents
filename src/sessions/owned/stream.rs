@@ -937,6 +937,8 @@ pub async fn send(
                 return Err(stopped_first(""));
             }
         }
+        // The schedule of this message may have been deleted meanwhile.
+        crate::sessions::check_wanted()?;
         // Antigravity's results name no message (`spawn` writes its first one so too).
         let uuid = match cli {
             Cli::Claude => new_uuid(),
@@ -979,6 +981,7 @@ pub async fn send(
         }
     };
     let reservation = super::make_room(Some(&mut owned)).await?;
+    crate::sessions::check_wanted()?;
 
     live::sent(provider, &target, prompt);
     spawn(

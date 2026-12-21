@@ -150,6 +150,21 @@ export function PermissionBar({ provider, sessionId }: { provider: BoardProvider
     return () => { ++seq.current; };
   }, [provider, sessionId, t, attempt]);
 
+  // Changed on another device meanwhile.
+  useEffect(() => {
+    if (!ready || saving) return;
+    const look = () => {
+      if (document.hidden) return;
+      const mine = seq.current;
+      api.getPermission(provider, sessionId).then(s => {
+        if (mine === seq.current) setPicks(old => JSON.stringify(old) === JSON.stringify(s.picks) ? old : s.picks);
+      }, () => {});
+    };
+    window.addEventListener('focus', look);
+    const timer = setInterval(look, 20_000);
+    return () => { window.removeEventListener('focus', look); clearInterval(timer); };
+  }, [provider, sessionId, ready, saving]);
+
   const loadFailed = !ready && Boolean(note?.error);
   useEffect(() => {
     if (!loadFailed) return;
@@ -177,7 +192,6 @@ export function PermissionBar({ provider, sessionId }: { provider: BoardProvider
   if (!axes || axes.length === 0) return null;
 
   const pick = (axis: string, option: string) => {
-    const before = picks;
     const next = withPick(picks, axis, option);
     if (next === picks) return;
     setPicks(next);
@@ -193,9 +207,15 @@ export function PermissionBar({ provider, sessionId }: { provider: BoardProvider
       },
       (e: unknown) => {
         if (mine !== seq.current) return;
-        setSaving(false);
-        setPicks(before);
-        setNote({ error: true, text: t('perm.failed', { msg: e instanceof Error ? e.message : String(e) }) });
+        // It may have been applied all the same, with only the answer lost: ask what holds.
+        const settle = () => {
+          setSaving(false);
+          setNote({ error: true, text: t('perm.failed', { msg: e instanceof Error ? e.message : String(e) }) });
+        };
+        api.getPermission(provider, sessionId).then(
+          s => { if (mine === seq.current) { setPicks(s.picks); settle(); } },
+          () => { if (mine === seq.current) { setReady(false); settle(); } },
+        );
       },
     );
   };

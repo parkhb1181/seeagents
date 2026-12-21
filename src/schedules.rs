@@ -240,7 +240,10 @@ impl Store {
         let Some(raw) = crate::store::read_optional(file)? else {
             return Ok(Default::default());
         };
-        if let Ok(list) = serde_json::from_slice(&raw) {
+        let runs = |s: &Schedule| when_ok(&s.when).is_ok();
+        if let Ok(list) = serde_json::from_slice::<Vec<Schedule>>(&raw)
+            && list.iter().all(runs)
+        {
             return Ok((list, None));
         }
         crate::store::back_up_corrupt(file, &raw)?;
@@ -250,6 +253,7 @@ impl Store {
             .unwrap_or_default()
             .into_iter()
             .filter_map(|row| serde_json::from_value(row).ok())
+            .filter(runs)
             .collect();
         if list.len() < total {
             tracing::warn!(lost = total - list.len(), "unreadable schedules skipped");

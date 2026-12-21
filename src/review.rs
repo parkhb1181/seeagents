@@ -774,11 +774,18 @@ async fn committed_anyway(
     }
     let made = git(dir, &["log", "-1", "--format=%B"]).await?;
     let subject = msg.trim().lines().next().unwrap_or_default().trim_end();
-    if !String::from_utf8_lossy(&made).contains(subject) {
+    if !same_subject(&String::from_utf8_lossy(&made), subject) {
         return Err(error);
     }
     tracing::warn!("a hook was still running after the commit and was stopped");
     Ok(())
+}
+
+/// Whether the message `made` is the one with `subject`, as a hook may have changed it: with
+/// something in front of it, or lines around it.
+fn same_subject(made: &str, subject: &str) -> bool {
+    let mut lines = made.trim().lines().map(str::trim_end);
+    lines.clone().next().is_some_and(|l| l.ends_with(subject)) || lines.any(|l| l == subject)
 }
 
 /// The commit `name` stands for, `None` when there is none (yet).
@@ -1803,6 +1810,14 @@ mod tests {
         let now = status().await;
         assert!(now.contains("A  b\n"), "{now}");
         std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[test]
+    fn a_commit_is_known_by_its_subject() {
+        assert!(same_subject("fix\n\nbody\n", "fix"));
+        assert!(same_subject("[T-1] fix\n", "fix"));
+        assert!(same_subject("T-1\n\nfix\n", "fix"));
+        assert!(!same_subject("fix typo\n", "fix"));
     }
 
     #[test]

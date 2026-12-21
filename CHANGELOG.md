@@ -42,6 +42,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Due schedules that cannot start because they cannot be saved are reported.
 - Deleting an account typed in by hand keeps the workspaces found under the same address.
 - Handoff and Trash questions say everything that is passed on or deleted.
+- After a permission change that failed or was made on another device, the session shows what really holds.
 - A conversation that is no longer shared disappears from the phone, with its saved copy.
 - Limiting phones to shared sessions takes effect with the save, also when the request was cut off.
 - Some unreadable schedules among readable ones are reported; a schedule deleted while it waits to start is not sent.

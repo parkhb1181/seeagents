@@ -77,7 +77,7 @@ export function Mobile() {
   const expired = offer ? new Date(offer.expires_at).getTime() <= now : false;
   const inactive = offer && remote && (!remote.enabled || remote.offer_expires_at !== offer.expires_at);
   const fresh = offer && !expired && !inactive;
-  const off = !offer && remote?.enabled === false;
+  const off = remote?.enabled === false && !busy;
   const qrError = offerError ?? error;
   const clock = (iso: string) => fmtTime(iso, lang, settings.clock);
 
@@ -101,7 +101,7 @@ export function Mobile() {
               <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(offer.qr_svg)}`} alt={t('phone.qrAlt')} width={260} height={260} />
             ) : (
               <div className="mobile-qr-empty">
-                <p>{expired ? t('mobile.expired') : inactive ? t('mobile.inactive') : qrError ? pairingError(t, qrError) : off && !busy ? t('mobile.off') : t('common.loading')}</p>
+                <p>{off && !qrError ? t('mobile.off') : expired ? t('mobile.expired') : inactive ? t('mobile.inactive') : qrError ? pairingError(t, qrError) : t('common.loading')}</p>
               </div>
             )}
             <div className="mobile-qr-foot">

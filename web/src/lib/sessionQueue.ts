@@ -223,19 +223,21 @@ export function confirmedQueued(key: string, to: Provider): ReadonlySet<string> 
 /**
  * After a handoff: move the items still waiting in one session's queue to another's,
  * in the order they were written, also with what waits there. An item being sent (or claimed and
- * not yet confirmed) stays where it is, so nothing is sent twice. A moved item keeps its
+ * not yet confirmed) stays where it is, so nothing is sent twice; one held back because
+ * nobody was asked about it goes along, to be asked about there. A moved item keeps its
  * id, which is also its receipt: closed between the two writes, the app finds it in both
  * queues and only takes it out of the first; sent already, the server knows the receipt.
  */
 export async function moveQueued(from: string, to: string, change: (work: QueuedWork, id: string) => QueuedWork) {
   if (demo.has(from) && !demo.has(to)) demo.set(to, new Map());
+  const movable = (entry: QueueEntry) => (entry.phase === 'waiting' || Boolean(entry.unasked)) && !active.has(entry.id);
   let moved = 0;
   for (const entry of queueEntries(from)) {
-    if (entry.phase !== 'waiting' || active.has(entry.id)) continue;
+    if (!movable(entry)) continue;
     let done = false;
     await exclusive(from, entry.id, async () => {
       const current = queueEntries(from).find(row => row.id === entry.id);
-      if (current?.phase !== 'waiting' || active.has(current.id)) return;
+      if (!current || !movable(current)) return;
       const { id, at, phase: _phase, ...work } = current;
       const there = queueEntries(to).some(row => row.id === id);
       if (there || enqueue(to, change(work as QueuedWork, id), demo.has(to), { id, at })) {

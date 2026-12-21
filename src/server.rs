@@ -727,6 +727,12 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
             let initial_news = news::fetch_news(&st.http).await;
             *st.news.write().await = initial_news;
 
+            // Known before the first message (see `can_suggest`).
+            if settings::current().sessions.prompt_suggestions
+                && let Some(bin) = crate::platform::find_cli_binary("claude")
+            {
+                owned::stream::can_suggest(&bin);
+            }
             // Connect this computer's logins without a click. The OS credential store
             // (where Claude Code keeps its login on macOS) is read once here, when
             // `credentialVault` allows it; macOS asks the first time.
@@ -1853,12 +1859,19 @@ async fn discover_enabled(
 ) -> Vec<AccountRecord> {
     let current = settings::current();
     let include_keychain = keychain && current.credential_vault;
-    let known = if skip_known {
-        state.store.snapshot().await.accounts
+    // A search the user asks for brings back accounts removed earlier; one on its own does not.
+    let (known, removed) = if skip_known {
+        let saved = state.store.snapshot().await;
+        (saved.accounts, saved.removed_logins)
     } else {
-        Vec::new()
+        Default::default()
     };
-    providers::discover_local_accounts(&state.http, include_keychain, &known).await
+    let mut found =
+        providers::discover_local_accounts(&state.http, include_keychain, &known, &removed).await;
+    found.retain(|acc| {
+        known.iter().any(|a| a.id == acc.id) || !removed.iter().any(|r| r.matches(acc))
+    });
+    found
 }
 
 async fn post_discover(
@@ -2313,14 +2326,26 @@ async fn get_claude_login(
         providers::sync_account(&state.http, &mut acc).await;
         found.push(acc);
     }
-    let (added, _) = merge_discovered(&state, found).await;
+    let removed = state.store.snapshot().await.removed_logins;
+    let (mut added, mut saved) = (0usize, false);
+    for acc in found {
+        let signed_in = acc
+            .email
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case(&email));
+        if !signed_in && removed.iter().any(|r| r.matches(&acc)) {
+            continue;
+        }
+        // An account of that name saved earlier proves nothing about this login.
+        match state.store.merge_discovered_account(acc).await {
+            Ok(result) => {
+                added += usize::from(result == Some(true));
+                saved |= signed_in;
+            }
+            Err(error) => tracing::warn!(%error, "discovered account could not be saved"),
+        }
+    }
     // Signed in, but the account could not be read or saved: the next poll tries again.
-    let saved = state.store.snapshot().await.accounts.iter().any(|a| {
-        a.provider == ProviderKind::Claude
-            && a.email
-                .as_deref()
-                .is_some_and(|e| e.eq_ignore_ascii_case(&email))
-    });
     if !saved {
         tracing::warn!("a new Claude login could not be read or saved yet");
         return Json(serde_json::json!({ "status": "waiting" })).into_response();
@@ -2770,12 +2795,21 @@ fn schedule_result<T: serde::Serialize>(
     }
 }
 
-async fn get_schedules() -> impl IntoResponse {
+async fn get_schedules() -> axum::response::Response {
+    // "No schedules" would hide that the saved ones could not be read.
+    if let Some(error) = crate::schedules::load_error() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Saved schedules could not be read: {error}") })),
+        )
+            .into_response();
+    }
     Json(
         tokio::task::spawn_blocking(crate::schedules::list)
             .await
             .unwrap_or_default(),
     )
+    .into_response()
 }
 
 async fn post_schedule(
@@ -4428,6 +4462,9 @@ pub(crate) fn redact_live_text(snap: &mut owned::live::Snapshot) {
         snap.text.truncate(end);
     }
     snap.text = board::redact::redact_always(&snap.text);
+    if let Some(next) = &mut snap.suggestion {
+        *next = board::redact::redact_always(next);
+    }
 }
 
 fn events_etag(etag: &str, redacting: bool) -> String {

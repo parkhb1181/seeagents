@@ -71,6 +71,9 @@ pub struct Snapshot {
     pub compacting: bool,
     /// The last summary SeeAgents saw finish.
     pub compacted: Option<Compacted>,
+    /// What the agent thinks the user may say next; gone once a message is sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
     /// Which provider message `text` belongs to (Codex item, Antigravity step).
     #[serde(rename = "message_id", skip_serializing_if = "local_segment")]
     seg_id: Option<String>,
@@ -87,6 +90,9 @@ pub struct TurnHealth {
     pub last_progress_at: i64,
     pub provider_active: bool,
 }
+
+/// A longer one is not a short next step to offer above the message box.
+const MAX_SUGGESTION: usize = 500;
 
 const SILENCE: Duration = Duration::from_secs(60);
 const RECHECK: Duration = Duration::from_secs(120);
@@ -289,6 +295,8 @@ pub enum Ev {
     End,
     /// A turn runs, maybe one the agent started on its own (a background task woke it).
     Running,
+    /// A predicted next message (Claude `--prompt-suggestions`), after the turn's result.
+    Suggest(String),
     /// The conversation was summarised.
     Compacted {
         before: Option<u64>,
@@ -342,6 +350,7 @@ impl Snapshot {
                 self.enter(seg);
                 self.text = text;
             }
+            Ev::Suggest(text) => self.suggestion = Some(text),
             Ev::CheckRecord => self.awaiting_record = true,
             Ev::FinalText { seg, text } => {
                 // A final frame may repair its own completed message, but never
@@ -425,6 +434,7 @@ impl Snapshot {
             }
             self.retired_segments.push_back(id);
         }
+        self.suggestion = None;
         self.ignore_claude_block = false;
         self.awaiting_record = false;
         self.message_complete = false;
@@ -452,6 +462,7 @@ impl Snapshot {
     }
 
     fn sent(&mut self, prompt: &str, at: i64) {
+        self.suggestion = None;
         self.sent_generation += 1;
         self.user = Some(UserMsg {
             text: prompt.to_owned(),
@@ -678,6 +689,11 @@ pub fn claude_event(v: &Value) -> Option<Ev> {
                 text: block["text"].as_str()?.to_owned(),
             })
         }
+        "prompt_suggestion" => {
+            let text = v.get("suggestion").and_then(Value::as_str)?.trim();
+            (!text.is_empty() && text.chars().count() <= MAX_SUGGESTION)
+                .then(|| Ev::Suggest(text.to_owned()))
+        }
         "system" => match v.get("subtype").and_then(Value::as_str)? {
             "compact_boundary" => {
                 let m = v.get("compact_metadata");
@@ -790,6 +806,21 @@ mod tests {
         with(p, id, |s| {
             assert!(!s.check_silence(seen + SILENCE + RECHECK))
         });
+    }
+
+    #[test]
+    fn a_suggested_next_message_lasts_until_the_next_turn() {
+        let mut s = Snapshot::default();
+        s.sent("fix it", 1);
+        let next = |text: &str| json!({"type": "prompt_suggestion", "suggestion": text});
+        // It may come before Claude reports idle.
+        s.apply(claude_event(&next(" run the tests ")).unwrap());
+        s.apply(Ev::End);
+        assert_eq!(s.suggestion.as_deref(), Some("run the tests"));
+        s.sent("run the tests", 2);
+        assert_eq!(s.suggestion, None);
+        assert_eq!(claude_event(&next("  ")), None);
+        assert_eq!(claude_event(&next(&"x".repeat(MAX_SUGGESTION + 1))), None);
     }
 
     #[test]

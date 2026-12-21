@@ -7,7 +7,7 @@ async fn closed_thread_releases_its_pending_turn_and_is_resumed_on_next_send() {
         let view = live::subscribe(CODEX, THREAD);
         hold(THREAD);
         let choice = Choice::default();
-        let first = turn(THREAD, "first", &choice);
+        let first = try_turn(THREAD, "first", &choice);
         tokio::pin!(first);
         // Leave the sender suspended until another send has resumed the thread.
         let request = tokio::select! {
@@ -67,7 +67,7 @@ async fn closed_thread_releases_its_pending_turn_and_is_resumed_on_next_send() {
             .await
             .expect("thread/closed must wake the sender")
             .unwrap_err();
-        assert!(error.contains("closed"), "{error}");
+        assert!(error.message.contains("closed"), "{error:?}");
         assert!(
             view.borrow().running,
             "the old sender cannot end the resumed turn"
@@ -85,7 +85,7 @@ async fn server_exit_wakes_sender_and_releases_all_threads_and_asks() {
         let pending_view = live::subscribe(CODEX, PENDING);
         hold(RUNNING);
         hold(PENDING);
-        let active = tokio::spawn(async { turn(RUNNING, "active", &Choice::default()).await });
+        let active = tokio::spawn(async { try_turn(RUNNING, "active", &Choice::default()).await });
         let start = server.recv().await;
         assert_eq!(start["method"], "turn/start");
         server
@@ -108,7 +108,7 @@ async fn server_exit_wakes_sender_and_releases_all_threads_and_asks() {
             .await;
         server.barrier().await;
         assert!(crate::approvals::waiting("codex", RUNNING));
-        let send = tokio::spawn(async { turn(PENDING, "pending", &Choice::default()).await });
+        let send = tokio::spawn(async { try_turn(PENDING, "pending", &Choice::default()).await });
         let pending = server.recv().await;
         assert_eq!(pending["method"], "turn/start");
         assert_eq!(pending["params"]["threadId"], PENDING);
@@ -119,7 +119,7 @@ async fn server_exit_wakes_sender_and_releases_all_threads_and_asks() {
             .expect("server exit must wake the sender")
             .unwrap()
             .unwrap_err();
-        assert!(error.contains("app-server exited"), "{error}");
+        assert!(error.message.contains("app-server exited"), "{error:?}");
         for thread in [RUNNING, PENDING] {
             assert!(!holds(thread));
             assert!(!registry::owns(&key(CODEX, thread)));

@@ -14,6 +14,9 @@ SeeAgents is local-first. This page lists exactly what it reads, what it sends, 
   credential vault when enabled) — sent only to that provider: to read usage, the account profile and reset
   credits, and, for an account you choose to run sessions with, to sign in its official CLI. For that SeeAgents
   keeps a private login file for the CLI in its own data folder.
+- SeeAgents looks for these logins by itself when it starts and every 10 minutes after that, for the providers
+  turned on in Settings, and adds the accounts it finds. An account you remove is not added again this way; it
+  comes back only when you search for logins or connect it yourself.
 
 Reading never changes these files. SeeAgents writes outside its own folder only when you act or turn a
 setting on:
@@ -25,7 +28,8 @@ setting on:
   which writes its own transcript as usual. Rewind restores files from that session's checkpoint.
 - **Git checkpoints**: before sending a message to a session it runs in a Git repository or rewinding files,
   SeeAgents tries to snapshot the session folder, including tracked files and untracked files Git doesn't
-  ignore (untracked files over 20 MiB are left out). It stores commits in the project's own `.git` under `refs/seeagents/checkpoints/<provider>/<session>/<n>`.
+  ignore. With an untracked file over 20 MiB in the folder, no snapshot is taken.
+  It stores commits in the project's own `.git` under `refs/seeagents/checkpoints/<provider>/<session>/<n>`.
   It keeps the latest 50 per session with no time limit. Use **Move to Trash** in SeeAgents to remove the
   session's checkpoint refs. Cleanup depends on SeeAgents being able to find and update the repository.
 - **Automatic cross-model delegation** (off by default) puts a skill file in `~/.claude/skills` and

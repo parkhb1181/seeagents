@@ -6,7 +6,7 @@
 //! Loopback only: none of these routes is on the phone allow-list.
 
 use crate::models::ProviderKind;
-use crate::sessions::StartFailed;
+use crate::sessions::{StartFailed, owned::codex};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -291,6 +291,11 @@ fn view(s: &Schedule) -> ScheduleView {
     }
 }
 
+/// Why the saved schedules could not be read: an empty `list` then means nothing.
+pub fn load_error() -> Option<String> {
+    current().and_then(|s| s.load_error.clone())
+}
+
 pub fn list() -> Vec<ScheduleView> {
     current()
         .and_then(|s| s.list.lock().ok().map(|l| l.iter().map(view).collect()))
@@ -552,13 +557,13 @@ async fn launch(s: &Schedule) -> Result<(), StartFailed> {
             fork: false,
             resume_at: None,
         };
-        return crate::sessions::try_send_prompt(req).await.and_then(|r| {
-            if r.auto_sent {
-                Ok(())
-            } else {
-                Err("Scheduled prompt was not sent".into())
-            }
-        });
+        let steers = codex::unanswered_steers(&r.session_id);
+        let sent = crate::sessions::try_send_prompt(req).await?;
+        if !sent.auto_sent {
+            return Err("Scheduled prompt was not sent".into());
+        }
+        let id = sent.session_id.as_deref().unwrap_or(&r.session_id);
+        return answered(s.provider, id, steers);
     }
     let req = crate::sessions::StartNewSessionReq {
         provider: s.provider,
@@ -572,7 +577,22 @@ async fn launch(s: &Schedule) -> Result<(), StartFailed> {
         permission: None,
         account: None,
     };
-    crate::sessions::try_start_session(req).await.map(|_| ())
+    let started = crate::sessions::try_start_session(req).await?;
+    answered(s.provider, started.session_id.as_deref().unwrap_or(""), 0)
+}
+
+/// Codex may accept the request and never say whether it took the message: that run is
+/// not a success. `steers`: such messages the session already had before this one.
+fn answered(provider: ProviderKind, id: &str, steers: usize) -> Result<(), StartFailed> {
+    if provider == ProviderKind::Codex
+        && (codex::unconfirmed(id) || codex::unanswered_steers(id) > steers)
+    {
+        return Err(StartFailed {
+            message: "Codex did not answer in time.".into(),
+            uncertain: true,
+        });
+    }
+    Ok(())
 }
 
 /// Start `id` now, whatever its timing.
@@ -805,6 +825,17 @@ mod tests {
             assert!(s.last_error.as_deref().unwrap().contains("did not start"));
             assert!(claim("s", now, true).is_err());
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_schedules_are_reported_not_shown_as_none() {
+        let dir = std::env::temp_dir().join(format!("seeagents-bad-{}", uuid::Uuid::new_v4()));
+        // A folder in its place cannot be read.
+        std::fs::create_dir_all(dir.join(FILE)).unwrap();
+        TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
+        assert!(list().is_empty());
+        assert!(load_error().is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

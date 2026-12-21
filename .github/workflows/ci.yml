@@ -32,6 +32,9 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test --all-targets
+      - name: Recovery after a restart or a crash
+        if: runner.os != 'Windows'
+        run: cargo build && python3 tests/chat_recovery_process.py target/debug/seeagents
 
   relay:
     name: Phone relay

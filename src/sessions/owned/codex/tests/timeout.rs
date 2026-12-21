@@ -15,7 +15,7 @@ async fn unanswered_start_is_sent_once_and_late_reply_cannot_reopen_it() {
         let thread = "unanswered-start";
         hold(thread);
         let choice = Choice::default();
-        let (sent, id) = tokio::join!(turn(thread, "first", &choice), async {
+        let (sent, id) = tokio::join!(try_turn(thread, "first", &choice), async {
             let frame = server.recv().await;
             assert_eq!(frame["method"], "turn/start");
             assert_eq!(frame["params"]["input"][0]["text"], "first");
@@ -55,7 +55,7 @@ async fn steer_timeout_after_completion_neither_resends_nor_marks_busy() {
         server.barrier().await;
 
         let choice = Choice::default();
-        let (sent, ()) = tokio::join!(turn(thread, "follow up", &choice), async {
+        let (sent, ()) = tokio::join!(try_turn(thread, "follow up", &choice), async {
             let steer = server.recv().await;
             assert_eq!(steer["method"], "turn/steer");
             assert_eq!(steer["params"]["expectedTurnId"], "one");
@@ -82,7 +82,7 @@ async fn completion_before_start_timeout_keeps_thread_idle() {
         let thread = "completed-unanswered-start";
         hold(thread);
         let choice = Choice::default();
-        let (sent, ()) = tokio::join!(turn(thread, "first", &choice), async {
+        let (sent, ()) = tokio::join!(try_turn(thread, "first", &choice), async {
             assert_eq!(server.recv().await["method"], "turn/start");
             server
                 .emit(json!({ "method": "turn/completed", "params": {
@@ -110,7 +110,7 @@ async fn late_refusal_of_an_unanswered_start_settles_the_thread_and_starts_the_n
             model: Some("model-b".into()),
             ..Choice::default()
         };
-        let (sent, id) = tokio::join!(turn(thread, "first", &choice), async {
+        let (sent, id) = tokio::join!(try_turn(thread, "first", &choice), async {
             let frame = server.recv().await;
             assert_eq!(frame["method"], "turn/start");
             expire_request().await;
@@ -119,7 +119,7 @@ async fn late_refusal_of_an_unanswered_start_settles_the_thread_and_starts_the_n
         sent.unwrap();
         assert!(state().threads[thread].unsure);
         // Another model waits for the turn that may run.
-        turn(thread, "next", &other).await.unwrap();
+        try_turn(thread, "next", &other).await.unwrap();
         server
             .emit(json!({ "id": id, "error": { "code": -32600, "message": "refused" } }))
             .await;
@@ -178,7 +178,7 @@ async fn compaction_blocks_idle_eviction_and_queues_next_message() {
         result.unwrap();
         assert!(state().threads[thread].active());
         assert!(!close_if_idle().await);
-        turn(thread, "next", &Choice::default()).await.unwrap();
+        try_turn(thread, "next", &Choice::default()).await.unwrap();
         assert_eq!(state().threads[thread].queued.len(), 1);
         server
             .emit(json!({"method":"thread/compacted","params":{"threadId":thread}}))
@@ -193,4 +193,13 @@ async fn compaction_blocks_idle_eviction_and_queues_next_message() {
         assert!(state().threads[thread].active());
     })
     .await;
+}
+
+#[test]
+fn only_a_failure_after_the_prompt_went_out_is_uncertain() {
+    let lost = || CallError::Timeout("no answer".into());
+    // Opening the thread: nothing was sent yet, so a schedule may try again.
+    assert!(!not_sent(lost()).uncertain);
+    assert!(StartFailed::from(lost()).uncertain);
+    assert!(!StartFailed::from(CallError::Rpc("refused".into())).uncertain);
 }

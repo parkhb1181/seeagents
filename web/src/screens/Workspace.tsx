@@ -408,8 +408,12 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       expectArrival(ref);
       const { panes, focus: at } = layoutRef.current;
       const here = panes[at];
-      const draft = here && isDraftPane(here) ? readDraft(here.id) : undefined;
-      dispatch({ type: 'open', ref, keepFocused: Boolean(draft?.text.trim()) });
+      // Closing a new-session tab deletes what was written in it.
+      const keep = panes.filter(pane => {
+        const draft = isDraftPane(pane) ? readDraft(pane.id) : undefined;
+        return Boolean(draft?.text.trim() || draft?.images.length);
+      }).map(paneKey);
+      dispatch({ type: 'open', ref, keepFocused: Boolean(here && keep.includes(paneKey(here))), keep });
       // On a phone-sized screen the list covers the pane: get it out of the way.
       if (window.matchMedia('(max-width: 760px)').matches) dispatch({ type: 'sidebar', open: false });
     },

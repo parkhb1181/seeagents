@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { notesPrompt, parseDiff, type LineNote } from './diff';
 
 const store = new Map<string, string>();
+let full = false;
 vi.mock('./recoveryStorage', () => ({
   savedValue: (name: string) => { const raw = store.get(name); return raw === undefined ? undefined : JSON.parse(raw); },
-  saveValue: (name: string, value?: unknown) => { if (value === undefined) store.delete(name); else store.set(name, JSON.stringify(value)); },
+  newReceiptId: () => crypto.randomUUID(),
+  saveValue: (name: string, value?: unknown) => { if (full) return false; if (value === undefined) store.delete(name); else store.set(name, JSON.stringify(value)); },
 }));
 
 const note = (over: Partial<LineNote> = {}): LineNote => ({ path: 'a.ts', line: 2, removed: false, code: 'const b = 2;', note: 'why 2?', ...over });
@@ -33,6 +35,25 @@ describe('unsent review notes', () => {
     m.moveNotes('claude:a', 'codex:b');
     expect(m.readNotes('claude:a').size).toBe(0);
     expect([...m.readNotes('codex:b').keys()].sort()).toEqual(['a.ts:2', 'b.ts:1']);
+  });
+
+  it('stay where they are when the other session cannot save them', async () => {
+    const m = await load();
+    m.saveNotes('claude:a', new Map([['a.ts:2', note()]]));
+    full = true;
+    try { m.moveNotes('claude:a', 'codex:b'); } finally { full = false; }
+    const after = await load();
+    expect(after.readNotes('claude:a').size).toBe(1);
+    expect(after.readNotes('codex:b').size).toBe(0);
+  });
+
+  it('a new note on the old line of a moved note keeps both', async () => {
+    const { freeKey, placeNotes } = await load();
+    const notes = new Map([['a.ts:2', note()]]);
+    notes.set(freeKey(notes, 'a.ts:2'), note({ code: 'new2', note: 'and this?' }));
+    const { placed, lost } = placeNotes(notes, diff('+new\n+new2\n+const a = 1;\n+const b = 2;\n'));
+    expect(lost).toEqual([]);
+    expect([placed.get('a.ts:2')?.note.note, placed.get('a.ts:4')?.note.note]).toEqual(['and this?', 'why 2?']);
   });
 
   it('ignores stored data of another shape', async () => {

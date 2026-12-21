@@ -10,7 +10,6 @@ SeeAgents merges two projects.
    and the React web UI under web/. nocap's SwiftUI macOS wrapper (macos/) was
    carried along at first and has since been removed: the desktop app is now
    the Tauri shell under src-tauri/, on Windows and macOS alike.
-   The original README is preserved at docs/NOCAP_README.md.
 
 2. agent-board  (private repository of the SeeAgents author)
    A Python/Textual TUI showing running agents as cards. Only its logic was

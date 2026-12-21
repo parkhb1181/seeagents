@@ -761,6 +761,10 @@ impl Remote {
             if saved.lan_http.is_none() {
                 saved.lan_http = Some(saved.devices.iter().any(|d| d.via == Via::Lan.as_str()));
             }
+            // Saved by an older version as typed: phones compare it with the browser's origin.
+            if let Some(origin) = saved.relay_url.as_deref().and_then(relay_origin) {
+                saved.relay_url = Some(origin);
+            }
             let now = Utc::now().timestamp_millis();
             saved.writes.retain(|_, expires| *expires >= now);
             Ok(saved)

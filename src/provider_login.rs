@@ -207,7 +207,11 @@ async fn credential(p: ProviderKind, id: &str) -> Result<AccountRecord, String> 
                     Ok(account)
                 };
             }
-            if claude::reread_local(&http, &mut account).await.is_err() {
+            let later_than = expires_at(&account).filter(|_| !needed);
+            if claude::reread_local(&http, &mut account, later_than)
+                .await
+                .is_err()
+            {
                 // Not renewed by Claude Code yet: the current token still works.
                 return if needed {
                     Err("quota_account_reconnect".into())

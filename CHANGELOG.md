@@ -7,6 +7,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ### Added
 - Review notes stay after a restart or a change of agent until they are put in a message.
 - Handing a conversation to another agent shows the folder, branch and number of uncommitted files first.
+- After a Claude turn, a likely next message is offered above the message box (Tab puts it in the box).
 
 ### Fixed
 - Removing a worktree no longer skips ignored files that could not be read.
@@ -19,6 +20,8 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Unsent drafts, queued messages, review notes and schedule edits are kept in more cases.
 - Relay: replaced connections, unpaired phones and failed saves are handled; relay addresses are stored in one form.
 - `serve` in the installed app finds the bundled web UI.
+- An account you removed is not added again by the background search for local logins.
+- Schedules that could not be read are reported instead of shown as none.
 - Search finds messages typed while Claude was working; History shows the newest copy of a session.
 
 ## [1.0.0] - 2026-11-29

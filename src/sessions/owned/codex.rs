@@ -122,6 +122,11 @@ enum CallError {
 }
 
 /// Only a request Codex answered (or never received) certainly did not start a turn.
+/// Opening a thread failed: no prompt was sent yet, whatever Codex did with the request.
+fn not_sent(e: CallError) -> StartFailed {
+    String::from(e).into()
+}
+
 impl From<CallError> for StartFailed {
     fn from(e: CallError) -> StartFailed {
         let uncertain = matches!(
@@ -1725,7 +1730,7 @@ pub(super) fn idle_threads() -> Vec<(String, Duration)> {
 async fn request_goal(
     thread: &str,
     command: &crate::sessions::GoalCommand,
-) -> Result<Value, String> {
+) -> Result<Value, StartFailed> {
     use crate::sessions::GoalCommand::*;
     let mut params = json!({ "threadId": thread });
     let method = match command {
@@ -1774,7 +1779,7 @@ pub async fn goal(
         let dir = resume(thread, cwd, &queued_choice(&Choice::default(), &picks)).await?;
         hold_with_cwd(thread, dir.as_deref().or(cwd));
     }
-    request_goal(thread, command).await
+    request_goal(thread, command).await.map_err(String::from)
 }
 
 /// Release an idle writer before opening this exact conversation in the interactive CLI.
@@ -1818,6 +1823,17 @@ pub(super) async fn let_go(thread: &str, wait: Duration) -> bool {
 /// Whether no answer said yet that Codex took the thread's last message.
 pub(crate) fn unconfirmed(thread: &str) -> bool {
     state().threads.get(thread).is_some_and(|t| t.unsure)
+}
+
+/// Whether something of ours runs in the thread, or may.
+pub(crate) fn active(thread: &str) -> bool {
+    state().threads.get(thread).is_some_and(Thread::active)
+}
+
+/// Messages sent into a running turn of the thread that Codex never answered.
+pub(crate) fn unanswered_steers(thread: &str) -> usize {
+    let st = state();
+    st.late_steer.values().filter(|t| *t == thread).count()
 }
 
 /// Ask Codex to summarise a held thread (`thread/compact/start`); `thread/compacted`
@@ -2081,12 +2097,7 @@ fn plan(t: &Thread, choice: &Choice) -> Plan {
 }
 
 /// Start a turn, join the running one with `turn/steer`, or queue the message
-/// behind it.
-async fn turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), String> {
-    try_turn(thread, prompt, choice).await.map_err(String::from)
-}
-
-/// `turn`, telling a refused message from one Codex may still have taken.
+/// behind it. A failure tells a refused message from one Codex may still have taken.
 async fn try_turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), StartFailed> {
     clear_error(CODEX, thread);
     let plan = {
@@ -2247,7 +2258,8 @@ pub async fn send(
             None,
             OPEN_TIMEOUT,
         )
-        .await?;
+        .await
+        .map_err(not_sent)?;
         actual_cwd = str_at(&r, "/thread/cwd").map(PathBuf::from);
         str_at(&r, "/thread/id")
             .ok_or("codex app-server did not name the fork")?
@@ -2262,7 +2274,7 @@ pub async fn send(
         return Err("Codex did not return a new thread for the fork".into());
     }
     hold_with_cwd(&target, actual_cwd.as_deref().or(cwd));
-    turn(&target, prompt, choice).await?;
+    try_turn(&target, prompt, choice).await?;
     Ok(target)
 }
 
@@ -2280,7 +2292,9 @@ pub async fn send_fork_at(
     ensure(bin).await?;
     let mut params = open_params(Some(thread), cwd, choice);
     params["lastTurnId"] = json!(last_turn);
-    let r = request("thread/fork", params, None, OPEN_TIMEOUT).await?;
+    let r = request("thread/fork", params, None, OPEN_TIMEOUT)
+        .await
+        .map_err(not_sent)?;
     let target = str_at(&r, "/thread/id")
         .ok_or("codex app-server did not name the fork")?
         .to_owned();
@@ -2288,7 +2302,7 @@ pub async fn send_fork_at(
         return Err("Codex did not return a new thread for the fork".into());
     }
     hold_with_cwd(&target, str_at(&r, "/thread/cwd").map(Path::new).or(cwd));
-    turn(&target, prompt, choice).await?;
+    try_turn(&target, prompt, choice).await?;
     Ok(target)
 }
 
@@ -2318,7 +2332,9 @@ pub(crate) async fn start_bound(
     if let Some(m) = &choice.model {
         params["model"] = json!(m);
     }
-    let r = request("thread/start", params, None, OPEN_TIMEOUT).await?;
+    let r = request("thread/start", params, None, OPEN_TIMEOUT)
+        .await
+        .map_err(not_sent)?;
     let id = str_at(&r, "/thread/id")
         .ok_or("codex app-server did not name the thread it started")?
         .to_owned();

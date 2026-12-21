@@ -153,6 +153,16 @@ pub(crate) async fn monitor_turns() {
     }
 }
 
+/// Whether the provider said that a turn without news for long is still going on.
+pub(super) fn provider_active(provider: ProviderKind, id: &str) -> bool {
+    LIVE.lock().is_ok_and(|map| {
+        map.get(&key(provider, id)).is_some_and(|tx| {
+            let health = &tx.borrow().turn_health;
+            health.as_ref().is_some_and(|h| h.provider_active)
+        })
+    })
+}
+
 /// Ask about every turn that has been quiet for long at `now`.
 pub(super) async fn probe_quiet(now: Instant, only: impl Fn(&str) -> bool) {
     use futures_util::stream::{self, StreamExt};

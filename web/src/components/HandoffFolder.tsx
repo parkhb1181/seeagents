@@ -17,7 +17,7 @@ export function HandoffFolder({ session }: { session: BoardSession }) {
     setChanges(null);
     // Two requests: the branch also asks GitHub about its pull request and can take longer.
     api.getGit(session.provider, session.id).then((g) => { if (active) setBranch(g.branch || null); }, () => {});
-    api.getReview(session.provider, session.id).then((r) => { if (active && r.repo && r.files) setChanges(r.files.length); }, () => {});
+    api.getReview(session.provider, session.id).then((r) => { if (active && r.repo && r.files) setChanges(r.files.length + (r.hidden ?? 0)); }, () => {});
     return () => { active = false; };
   }, [session.provider, session.id]);
   if (!session.cwd) return null;

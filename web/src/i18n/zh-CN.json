@@ -502,6 +502,7 @@
     "discoverBody": "本机的 Claude Code · Codex · Antigravity",
     "discoverNone": "无本地登录",
     "discoverResult": "新增 {added} · 更新 {updated}",
+    "discoverUnsaved": "找到 {n} 个登录，但无法保存。请检查磁盘可用空间和应用数据文件夹后重试。",
     "oauthTitle": "浏览器登录",
     "oauthBody": "不保存密码",
     "agyHint": "Antigravity：先用官方 agy CLI 登录（在终端运行 agy 并按提示登录），然后点击“{detect}”。",
@@ -568,6 +569,7 @@
     "search": "搜索设置",
     "noMatch": "无“{q}”相关设置",
     "saveError": "保存失败：{msg}",
+    "notApplied": "设置已保存，但其中一项未能生效。请关闭后重新打开；如果仍无效，请查看日志。",
     "general": "通用",
     "generalDesc": "语言 · 主题 · 启动",
     "language": "语言",
@@ -922,6 +924,7 @@
       "interval": "请设为 1 到 168 小时之间。",
       "tooMany": "最多可以保留 50 个计划。",
       "startUnconfirmed": "之前的请求可能已经启动了会话。请先查看会话列表，如果没有再重新启动。",
+      "startPending": "会话仍在启动。请稍后重试，不会重复启动。",
       "worktreeName": "分支名只能使用字母、数字和 . _ / -。",
       "worktreeExists": "同名的工作树已存在。",
       "notRepo": "这个文件夹不在 git 仓库中。"
@@ -1066,6 +1069,8 @@
     "pushed": "已推送。",
     "openPr": "推送并创建 PR",
     "prOpened": "已创建 PR：{url}",
+    "prFailed": "分支已推送，但未能创建 PR：{msg}",
+    "prChanged": "期间分支或提交发生了变化。请检查后重新创建 PR。",
     "prState": {
       "open": "进行中",
       "merged": "已合并",

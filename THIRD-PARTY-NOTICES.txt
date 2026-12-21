@@ -19,7 +19,7 @@ adler2 2.0.1: 0BSD OR MIT OR Apache-2.0 <https://github.com/oyvindln/adler2>
 aead 0.5.2: MIT OR Apache-2.0 <https://github.com/RustCrypto/traits>
 aho-corasick 1.1.5: Unlicense OR MIT <https://github.com/BurntSushi/aho-corasick>
 alloc-no-stdlib 3.0.0: BSD-3-Clause <https://github.com/dropbox/rust-alloc-no-stdlib>
-alloc-stdlib 0.3.0: BSD-3-Clause (its package has no licence file) <https://github.com/dropbox/rust-alloc-no-stdlib>
+alloc-stdlib 0.3.0: BSD-3-Clause (no licence file in its package: standard text) <https://github.com/dropbox/rust-alloc-no-stdlib>
 anyhow 1.0.105: MIT OR Apache-2.0 <https://github.com/dtolnay/anyhow>
 arrayref 0.3.9: BSD-2-Clause <https://github.com/droundy/arrayref>
 arrayvec 0.7.9: MIT OR Apache-2.0 <https://github.com/bluss/arrayvec>
@@ -39,7 +39,7 @@ bitflags 1.3.2: MIT/Apache-2.0 <https://github.com/bitflags/bitflags>
 bitflags 2.13.2: MIT OR Apache-2.0 <https://github.com/bitflags/bitflags>
 block-buffer 0.10.4: MIT OR Apache-2.0 <https://github.com/RustCrypto/utils>
 block-buffer 0.12.1: MIT OR Apache-2.0 <https://github.com/RustCrypto/utils>
-block2 0.6.2: MIT (its package has no licence file) <https://github.com/madsmtm/objc2>
+block2 0.6.2: MIT (no licence file in its package: standard text) <https://github.com/madsmtm/objc2>
 brotli 9.1.3: BSD-3-Clause AND MIT <https://github.com/dropbox/rust-brotli>
 brotli-decompressor 6.4.0: BSD-3-Clause/MIT <https://github.com/dropbox/rust-brotli-decompressor>
 bs58 0.5.1: MIT/Apache-2.0 <https://github.com/Nullus157/bs58-rs>
@@ -99,7 +99,7 @@ digest 0.11.3: MIT OR Apache-2.0 <https://github.com/RustCrypto/traits>
 dirs 6.0.0: MIT OR Apache-2.0 <https://github.com/soc/dirs-rs>
 dirs 7.0.0: MIT OR Apache-2.0 <https://codeberg.org/dirs/dirs-rs>
 dirs-sys 0.5.0: MIT OR Apache-2.0 <https://github.com/dirs-dev/dirs-sys-rs>
-dispatch2 0.3.1: Zlib OR Apache-2.0 OR MIT (its package has no licence file) <https://github.com/madsmtm/objc2>
+dispatch2 0.3.1: Zlib OR Apache-2.0 OR MIT (no licence file in its package: standard text) <https://github.com/madsmtm/objc2>
 displaydoc 0.2.7: MIT OR Apache-2.0 <https://github.com/yaahc/displaydoc>
 dom_query 0.30.0: MIT <https://github.com/niklak/dom_query>
 downcast-rs 1.2.1: MIT/Apache-2.0 <https://github.com/marcianx/downcast-rs>
@@ -212,7 +212,7 @@ log 0.4.35: MIT OR Apache-2.0 <https://github.com/rust-lang/log>
 longest-streak 3.1.0: MIT <https://www.npmjs.com/package/longest-streak>
 lru-slab 0.1.3: MIT OR Apache-2.0 OR Zlib <https://github.com/Ralith/lru-slab>
 lucide-react 0.511.0: ISC <https://www.npmjs.com/package/lucide-react>
-mac-notification-sys 0.6.15: MIT/Apache-2.0 (its package has no licence file) <https://github.com/h4llow3En/mac-notification-sys>
+mac-notification-sys 0.6.15: MIT/Apache-2.0 (no licence file in its package: standard text) <https://github.com/h4llow3En/mac-notification-sys>
 markdown-table 3.1.0: MIT <https://www.npmjs.com/package/markdown-table>
 markup5ever 0.40.0: MIT OR Apache-2.0 <https://github.com/servo/html5ever>
 matchers 0.2.0: MIT <https://github.com/hawkw/matchers>
@@ -279,20 +279,20 @@ ntapi 0.4.3: Apache-2.0 OR MIT <https://github.com/MSxDOS/ntapi>
 nu-ansi-term 0.50.3: MIT <https://github.com/nushell/nu-ansi-term>
 num-conv 0.2.2: MIT OR Apache-2.0 <https://github.com/jhpratt/num-conv>
 num-traits 0.2.19: MIT OR Apache-2.0 <https://github.com/rust-num/num-traits>
-objc2 0.6.5: MIT (its package has no licence file) <https://github.com/madsmtm/objc2>
-objc2-app-kit 0.3.2: Zlib OR Apache-2.0 OR MIT (its package has no licence file) <https://github.com/madsmtm/objc2>
-objc2-core-foundation 0.3.2: Zlib OR Apache-2.0 OR MIT (its package has no licence file) <https://github.com/madsmtm/objc2>
-objc2-core-graphics 0.3.2: Zlib OR Apache-2.0 OR MIT (its package has no licence file) <https://github.com/madsmtm/objc2>
-objc2-encode 4.1.0: MIT (its package has no licence file) <https://github.com/madsmtm/objc2>
-objc2-exception-helper 0.1.1: Zlib OR Apache-2.0 OR MIT (its package has no licence file) <https://github.com/madsmtm/objc2>
-objc2-foundation 0.3.2: MIT (its package has no licence file) <https://github.com/madsmtm/objc2>
-objc2-io-kit 0.3.2: Zlib OR Apache-2.0 OR MIT (its package has no licence file) <https://github.com/madsmtm/objc2>
-objc2-io-surface 0.3.2: Zlib OR Apache-2.0 OR MIT (its package has no licence file) <https://github.com/madsmtm/objc2>
-objc2-osa-kit 0.3.2: Zlib OR Apache-2.0 OR MIT (its package has no licence file) <https://github.com/madsmtm/objc2>
-objc2-quartz-core 0.3.2: Zlib OR Apache-2.0 OR MIT (its package has no licence file) <https://github.com/madsmtm/objc2>
-objc2-security 0.3.2: Zlib OR Apache-2.0 OR MIT (its package has no licence file) <https://github.com/madsmtm/objc2>
-objc2-service-management 0.3.2: Zlib OR Apache-2.0 OR MIT (its package has no licence file) <https://github.com/madsmtm/objc2>
-objc2-web-kit 0.3.2: Zlib OR Apache-2.0 OR MIT (its package has no licence file) <https://github.com/madsmtm/objc2>
+objc2 0.6.5: MIT (no licence file in its package: standard text) <https://github.com/madsmtm/objc2>
+objc2-app-kit 0.3.2: Zlib OR Apache-2.0 OR MIT (no licence file in its package: standard text) <https://github.com/madsmtm/objc2>
+objc2-core-foundation 0.3.2: Zlib OR Apache-2.0 OR MIT (no licence file in its package: standard text) <https://github.com/madsmtm/objc2>
+objc2-core-graphics 0.3.2: Zlib OR Apache-2.0 OR MIT (no licence file in its package: standard text) <https://github.com/madsmtm/objc2>
+objc2-encode 4.1.0: MIT (no licence file in its package: standard text) <https://github.com/madsmtm/objc2>
+objc2-exception-helper 0.1.1: Zlib OR Apache-2.0 OR MIT (no licence file in its package: standard text) <https://github.com/madsmtm/objc2>
+objc2-foundation 0.3.2: MIT (no licence file in its package: standard text) <https://github.com/madsmtm/objc2>
+objc2-io-kit 0.3.2: Zlib OR Apache-2.0 OR MIT (no licence file in its package: standard text) <https://github.com/madsmtm/objc2>
+objc2-io-surface 0.3.2: Zlib OR Apache-2.0 OR MIT (no licence file in its package: standard text) <https://github.com/madsmtm/objc2>
+objc2-osa-kit 0.3.2: Zlib OR Apache-2.0 OR MIT (no licence file in its package: standard text) <https://github.com/madsmtm/objc2>
+objc2-quartz-core 0.3.2: Zlib OR Apache-2.0 OR MIT (no licence file in its package: standard text) <https://github.com/madsmtm/objc2>
+objc2-security 0.3.2: Zlib OR Apache-2.0 OR MIT (no licence file in its package: standard text) <https://github.com/madsmtm/objc2>
+objc2-service-management 0.3.2: Zlib OR Apache-2.0 OR MIT (no licence file in its package: standard text) <https://github.com/madsmtm/objc2>
+objc2-web-kit 0.3.2: Zlib OR Apache-2.0 OR MIT (no licence file in its package: standard text) <https://github.com/madsmtm/objc2>
 once_cell 1.21.4: MIT OR Apache-2.0 <https://github.com/matklad/once_cell>
 opaque-debug 0.3.1: MIT OR Apache-2.0 <https://github.com/RustCrypto/utils>
 open 5.4.5: MIT <https://github.com/Byron/open-rs>
@@ -374,7 +374,7 @@ schemars_derive 0.8.22: MIT <https://github.com/GREsau/schemars>
 scopeguard 1.2.0: MIT OR Apache-2.0 <https://github.com/bluss/scopeguard>
 security-framework 3.7.0: MIT OR Apache-2.0 <https://github.com/kornelski/rust-security-framework>
 security-framework-sys 2.17.0: MIT OR Apache-2.0 <https://github.com/kornelski/rust-security-framework>
-selectors 0.41.0: MPL-2.0 (its package has no licence file) <https://github.com/servo/stylo>
+selectors 0.41.0: MPL-2.0 (no licence file in its package: standard text) <https://github.com/servo/stylo>
 semver 1.0.28: MIT OR Apache-2.0 <https://github.com/dtolnay/semver>
 serde 1.0.229: MIT OR Apache-2.0 <https://github.com/serde-rs/serde>
 serde-untagged 0.1.9: MIT OR Apache-2.0 <https://github.com/dtolnay/serde-untagged>
@@ -509,9 +509,9 @@ web-time 1.1.0: MIT OR Apache-2.0 <https://github.com/daxpedda/web-time>
 web_atoms 0.3.0: MIT OR Apache-2.0 <https://github.com/servo/html5ever>
 webpki-roots 0.26.11: CDLA-Permissive-2.0 <https://github.com/rustls/webpki-roots>
 webpki-roots 1.0.12: CDLA-Permissive-2.0 <https://github.com/rustls/webpki-roots>
-webview2-com 0.39.1: MIT (its package has no licence file) <https://github.com/wravery/webview2-rs>
-webview2-com-macros 0.8.1: MIT (its package has no licence file) <https://github.com/wravery/webview2-rs>
-webview2-com-sys 0.39.1: MIT (its package has no licence file) <https://github.com/wravery/webview2-rs>
+webview2-com 0.39.1: MIT (no licence file in its package: standard text) <https://github.com/wravery/webview2-rs>
+webview2-com-macros 0.8.1: MIT (no licence file in its package: standard text) <https://github.com/wravery/webview2-rs>
+webview2-com-sys 0.39.1: MIT (no licence file in its package: standard text) <https://github.com/wravery/webview2-rs>
 weezl 0.1.12: MIT OR Apache-2.0 <https://github.com/image-rs/weezl>
 winapi 0.3.9: MIT/Apache-2.0 <https://github.com/retep998/winapi-rs>
 winapi-util 0.1.11: Unlicense OR MIT <https://github.com/BurntSushi/winapi-util>
@@ -1388,13 +1388,42 @@ Redistribution and use in source and binary forms, with or without modification,
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ------------------------------------------------------------------------------
+alloc-stdlib 0.3.0
+------------------------------------------------------------------------------
+
+Copyright (c) Daniel Reiter Horn
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+------------------------------------------------------------------------------
 anyhow 1.0.105
 constant_time_eq 0.6.2
+dispatch2 0.3.1
 dtoa 1.0.11
 dyn-clone 1.0.20
 erased-serde 0.4.11
 itoa 1.0.19
 libc 0.2.191
+mac-notification-sys 0.6.15
+objc2-app-kit 0.3.2
+objc2-core-foundation 0.3.2
+objc2-core-graphics 0.3.2
+objc2-exception-helper 0.1.1
+objc2-io-kit 0.3.2
+objc2-io-surface 0.3.2
+objc2-osa-kit 0.3.2
+objc2-quartz-core 0.3.2
+objc2-security 0.3.2
+objc2-service-management 0.3.2
+objc2-web-kit 0.3.2
 osakit 0.3.1
 proc-macro2 1.0.107
 quote 1.0.47
@@ -2523,6 +2552,22 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+block2 0.6.2
+objc2 0.6.5
+objc2-encode 4.1.0
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) Mads Marquart
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
 brotli 9.1.3
@@ -5874,6 +5919,7 @@ have been licensed under extremely permissive terms.
 
 ------------------------------------------------------------------------------
 dtoa-short 0.3.5
+selectors 0.41.0
 ------------------------------------------------------------------------------
 
 Mozilla Public License Version 2.0
@@ -10667,6 +10713,20 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+------------------------------------------------------------------------------
+objc2-foundation 0.3.2
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) the objc2-foundation authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
 opaque-debug 0.3.1
@@ -17271,6 +17331,48 @@ agreement.
 5.4. "Results" means any outcome obtained by computational analysis
 of Data, including for example machine learning models and models'
 insights.
+
+------------------------------------------------------------------------------
+webview2-com 0.39.1
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) the webview2-com authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+webview2-com-macros 0.8.1
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) the webview2-com-macros authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------------
+webview2-com-sys 0.39.1
+------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) the webview2-com-sys authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ------------------------------------------------------------------------------
 weezl 0.1.12

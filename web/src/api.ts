@@ -501,7 +501,7 @@ export const api = {
   // ── settings / meta ──
   getSettings: (signal?: AbortSignal) => request<DeepPartial<Settings>>('/api/settings', { signal }),
   patchSettings: (patch: DeepPartial<Settings>, keepalive = false) =>
-    request<Settings>('/api/settings', { method: 'PATCH', body: patch, keepalive }),
+    request<Settings & { notApplied?: string[] }>('/api/settings', { method: 'PATCH', body: patch, keepalive }),
   getMeta: () => request<Meta>('/api/meta'),
 
   // ── accounts ──
@@ -510,7 +510,7 @@ export const api = {
   refreshOne: (id: string, lang: Lang) =>
     post<DashboardResponse>(`/api/accounts/${enc(id)}/refresh?lang=${enc(lang)}`),
   discoverLocal: (lang: Lang, includeKeychain: boolean) =>
-    post<{ added: number; updated: number; dashboard: DashboardResponse }>(
+    post<{ added: number; updated: number; unsaved?: number; dashboard: DashboardResponse }>(
       `/api/discover?lang=${enc(lang)}`,
       { include_keychain: includeKeychain, lang },
     ),

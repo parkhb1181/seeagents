@@ -132,7 +132,8 @@ fn evidence(
     false
 }
 
-/// So long after its start, a handoff Codex neither answered nor wrote down was not taken:
+/// So long after its start, a handoff Codex neither answered nor wrote down was not taken,
+/// unless Codex says the thread is busy:
 /// the source conversation is free again.
 const UNCONFIRMED_SECS: i64 = 600;
 
@@ -156,7 +157,7 @@ pub fn list(dir: &Path) -> Result<Vec<Link>, String> {
             && link.to.provider == ProviderKind::Codex
             && sessions::owned::codex::active(&link.to.id)
             && !(chrono::Utc::now().timestamp() - link.started_at >= UNCONFIRMED_SECS
-                && sessions::owned::codex::only_unconfirmed(&link.to.id))
+                && sessions::owned::codex::given_up(&link.to.id))
         {
             continue;
         }

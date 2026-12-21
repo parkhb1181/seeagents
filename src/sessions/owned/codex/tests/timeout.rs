@@ -171,9 +171,19 @@ async fn the_monitor_settles_a_start_that_replaced_a_refused_steer() {
             expire_request().await;
         });
         sent.unwrap();
+        assert!(given_up(thread));
         try_turn(thread, "next", &choice).await.unwrap();
         let later = std::time::Instant::now() + Duration::from_secs(61);
         let here = key(CODEX, thread);
+        // Busy: a handoff to it is not given up, however long ago it began.
+        tokio::join!(live::probe_quiet(later, |k| k == here), async {
+            let read = server.recv().await;
+            server
+                .emit(json!({ "id": read["id"], "result": { "thread": { "status": { "type": "active" } } } }))
+                .await;
+        });
+        assert!(live::provider_active(CODEX, thread) && !given_up(thread));
+        let later = later + Duration::from_secs(121);
         tokio::join!(live::probe_quiet(later, |k| k == here), async {
             let read = server.recv().await;
             assert_eq!(read["method"], "thread/read");

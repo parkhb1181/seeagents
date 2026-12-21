@@ -662,8 +662,10 @@ export const SessionComposer = memo(function SessionComposer({
   const pick = (c: SlashCommand, args = '', deferred = false) => {
     // Asked first, and only then done or queued: it gives the conversation to another provider.
     const target = c.kind === 'app' && c.name === 'handoff' ? args.trim().toLowerCase().replace(/^gemini$/, 'antigravity') as BoardProvider : undefined;
-    if (!deferred && target && handoff && handoffTo.includes(target)) {
-      setHandingOff({ target, typed: c });
+    if (!deferred && target) {
+      // One that cannot run is not queued either: it could later, and nobody would ask.
+      if (handoff && handoffTo.includes(target)) setHandingOff({ target, typed: c });
+      else setNotice({ tone: 'error', text: t('composer.handoffUsage') });
       return;
     }
     const needsArgs = c.kind === 'app' && !args.trim() && ['rename', 'handoff'].includes(c.name);
@@ -702,11 +704,7 @@ export const SessionComposer = memo(function SessionComposer({
           input.current?.focus();
           return;
         }
-        if (!handoff || handoffBlocked || !handoffTo.includes(target)) {
-          if (deferred) throw new Error(handoffBlocked ?? t('composer.handoffUsage'));
-          setNotice({ tone: 'error', text: handoffBlocked ?? t('composer.handoffUsage') });
-          return;
-        }
+        if (!handoff || handoffBlocked || !handoffTo.includes(target)) throw new Error(handoffBlocked ?? t('composer.handoffUsage'));
         return runHandoff(target)?.then(() => finish(), failed);
       }
       if (c.name === 'goal') {

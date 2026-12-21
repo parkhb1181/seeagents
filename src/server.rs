@@ -763,7 +763,7 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
             }
             if may_search(&st).await {
                 let discovered = discover_enabled(&st, true, true).await;
-                let (added, updated) = merge_discovered(&st, discovered, false).await;
+                let (added, updated, _) = merge_discovered(&st, discovered, false).await;
                 tracing::info!(added, updated, "startup login discovery");
             }
             refresh_all_accounts(&st).await;
@@ -788,7 +788,7 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
                     .filter(|acc| !known.accounts.iter().any(|a| a.id == acc.id))
                     .collect();
                 if !new.is_empty() {
-                    let (added, _) = merge_discovered(&st, new, false).await;
+                    let (added, ..) = merge_discovered(&st, new, false).await;
                     tracing::info!(added, "new local login found");
                 }
             }
@@ -1280,7 +1280,13 @@ fn phone_scope(s: &Settings) -> Option<std::collections::HashSet<String>> {
 
 /// Things that have to happen outside the store when a setting changes. The live
 /// settings snapshot itself is replaced under the store lock (`patch_settings`).
-async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings) {
+/// Returns the settings that are saved but could not take effect.
+async fn apply_settings_change(
+    state: &AppState,
+    old: &Settings,
+    new: &Settings,
+) -> Vec<&'static str> {
+    let mut failed = Vec::new();
     crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
     if old.privacy.local_sessions_only != new.privacy.local_sessions_only
         || old.phone_sessions != new.phone_sessions
@@ -1304,8 +1310,11 @@ async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings)
         let enabled = new.phone_approvals;
         match tokio::task::spawn_blocking(move || setup::sync_approval_hook(enabled)).await {
             Ok(Ok(_)) => tracing::info!(enabled, "phone approval hook synced"),
-            Ok(Err(error)) => tracing::warn!(%error, "could not sync the phone approval hook"),
-            Err(_) => {}
+            other => {
+                let error = other.map_or_else(|e| e.to_string(), |r| r.err().unwrap_or_default());
+                tracing::warn!(%error, "could not sync the phone approval hook");
+                failed.push("phoneApprovals");
+            }
         }
     }
     if old.auto_delegate != new.auto_delegate {
@@ -1314,8 +1323,11 @@ async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings)
             Ok(Ok(changed)) => {
                 tracing::info!(enabled, changed = changed.len(), "delegate skill synced")
             }
-            Ok(Err(error)) => tracing::warn!(%error, "could not sync the delegate skill"),
-            Err(_) => {}
+            other => {
+                let error = other.map_or_else(|e| e.to_string(), |r| r.err().unwrap_or_default());
+                tracing::warn!(%error, "could not sync the delegate skill");
+                failed.push("autoDelegate");
+            }
         }
     }
     // Under the desktop shell the autostart plugin owns the login item (the shell
@@ -1329,6 +1341,7 @@ async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings)
                 enabled,
                 "launch-at-login could not be applied by the server"
             );
+            failed.push("launchAtLogin");
         }
     }
     if old.updates.auto != new.updates.auto
@@ -1341,7 +1354,9 @@ async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings)
             .await
     {
         tracing::warn!(%error, "update preferences could not be saved");
+        failed.push("updates");
     }
+    failed
 }
 
 /// `PATCH /api/settings`: deep-merge a partial object, validate, save, return the full
@@ -1364,13 +1379,17 @@ async fn patch_settings(State(state): State<Arc<AppState>>, body: Bytes) -> impl
         .await
     {
         Ok((old, new)) => {
-            apply_settings_change(&state, &old, &new).await;
+            let failed = apply_settings_change(&state, &old, &new).await;
             tracing::info!(
                 changed = old != new,
                 keys = patch.as_object().map(|m| m.len()).unwrap_or(0),
                 "settings updated"
             );
-            Json(new).into_response()
+            let mut answer = serde_json::json!(new);
+            if !failed.is_empty() {
+                answer["notApplied"] = serde_json::json!(failed);
+            }
+            Json(answer).into_response()
         }
         Err(SettingsUpdateError::Invalid(error)) => (
             StatusCode::BAD_REQUEST,
@@ -1849,9 +1868,10 @@ async fn merge_discovered(
     state: &AppState,
     discovered: Vec<AccountRecord>,
     asked: bool,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     let mut added = 0usize;
     let mut updated = 0usize;
+    let mut unsaved = 0usize;
     for acc in discovered {
         let merged = if asked {
             state.store.merge_discovered_account(acc).await
@@ -1862,10 +1882,13 @@ async fn merge_discovered(
             Ok(Some(true)) => added += 1,
             Ok(Some(false)) => updated += 1,
             Ok(None) => {}
-            Err(error) => tracing::warn!(%error, "discovered account could not be saved"),
+            Err(error) => {
+                tracing::warn!(%error, "discovered account could not be saved");
+                unsaved += 1;
+            }
         }
     }
-    (added, updated)
+    (added, updated, unsaved)
 }
 
 /// Logins are only searched for in the background once the user connected an account or
@@ -1913,13 +1936,14 @@ async fn post_discover(
     // The user asked for this search: agy may be asked again after a sign-in.
     providers::antigravity::allow_agy_retry();
     let discovered = discover_enabled(&state, include_keychain, false).await;
-    let (added, updated) = merge_discovered(&state, discovered, true).await;
+    let (added, updated, unsaved) = merge_discovered(&state, discovered, true).await;
 
     let persisted = state.store.snapshot().await;
     let news_snap = state.news.read().await.clone();
     Json(serde_json::json!({
         "added": added,
         "updated": updated,
+        "unsaved": unsaved,
         "dashboard": advisor::build_dashboard(&persisted, news_snap, lang),
     }))
 }
@@ -3378,6 +3402,38 @@ fn start_unconfirmed(why: impl Into<String>) -> axum::response::Response {
     error_json(StatusCode::CONFLICT, "start_unconfirmed", why)
 }
 
+/// How long a repeated request waits for the start it repeats.
+const START_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
+/// The receipt of a start that is going on; one at a time.
+struct Starting(uuid::Uuid);
+
+impl Starting {
+    fn all() -> std::sync::MutexGuard<'static, std::collections::HashSet<uuid::Uuid>> {
+        static ALL: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>> =
+            std::sync::LazyLock::new(Default::default);
+        ALL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `None`: it still goes on after [`START_WAIT`].
+    async fn wait(id: uuid::Uuid) -> Option<Self> {
+        let until = tokio::time::Instant::now() + START_WAIT;
+        while !Self::all().insert(id) {
+            if tokio::time::Instant::now() >= until {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Some(Self(id))
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        Self::all().remove(&self.0);
+    }
+}
+
 async fn start_new_session(
     state: Arc<AppState>,
     req: NewSessionRequest,
@@ -3386,18 +3442,16 @@ async fn start_new_session(
     if req.auto_send == Some(false) {
         return bad_request("Automatic submission is disabled for this request.".into());
     }
-    let (req, receipt) = (req.session, req.receipt);
-    if let Err(e) =
-        crate::handoff::check_account(&state.store, req.provider, req.account.as_deref()).await
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response();
-    }
+    let (mut req, receipt) = (req.session, req.receipt);
     let journal = recovery(&state);
-    let mut req = req;
+    let _starting = match receipt {
+        Some(id) => match Starting::wait(id).await {
+            Some(mine) => Some(mine),
+            // Not over: the same request can be repeated.
+            None => return error_json(StatusCode::CONFLICT, "start_pending", String::new()),
+        },
+        None => None,
+    };
     if let Some(id) = receipt {
         let journal = journal.clone();
         let claimed = tokio::task::spawn_blocking(move || (journal.claim_start(id, &req), req));
@@ -3418,11 +3472,17 @@ async fn start_new_session(
                 let code = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
                 return (code, Json(body)).into_response();
             }
-            // Still starting, or nobody knows how it ended.
+            // Nobody knows how it ended.
             Ok(Claim::Unconfirmed) | Err(_) => return start_unconfirmed(""),
         }
     }
-    let started = sessions::try_start_session(req).await;
+    // Only now: the account of a start that went well may be gone since.
+    let account = req.account.clone();
+    let account = crate::handoff::check_account(&state.store, req.provider, account.as_deref());
+    let started = match account.await {
+        Ok(_) => sessions::try_start_session(req).await,
+        Err(e) => Err(e.into()),
+    };
     if let Ok(resp) = &started
         && let Some(id) = &resp.session_id
     {
@@ -4683,6 +4743,47 @@ mod tests {
             assert_eq!(serde_json::to_value(&permission).unwrap(), picks);
             assert!(sessions::perm::clean(req.session.provider, &permission).is_ok());
         }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_start_waits_for_the_first_and_needs_no_account_again() {
+        let (server, dir) = start("start-again").await;
+        let url = format!("{}/api/sessions/new", server.url());
+        let client = authed(&server);
+        let ask = async |receipt: uuid::Uuid| {
+            let session = json!({ "provider": "claude", "prompt": "hi", "account": "gone" });
+            let mut body = session.clone();
+            body["receipt"] = json!(receipt);
+            let post = client.post(&url).header("X-SeeAgents", "1").json(&body);
+            let answer = post.send().await.unwrap();
+            (
+                answer.status().as_u16(),
+                answer.json::<serde_json::Value>().await.unwrap(),
+            )
+        };
+        let receipt = uuid::Uuid::new_v4();
+        // Refused, and not remembered as started.
+        assert_eq!(ask(receipt).await.0, 400);
+        assert_eq!(ask(receipt).await.0, 400);
+        let first = Starting::wait(receipt).await.unwrap();
+        let (status, body) = ask(receipt).await;
+        assert_eq!((status, &body["error"]), (409, &json!("start_pending")));
+        // It went well; the account was removed after that.
+        let token = std::fs::read_to_string(security::token_path(&dir)).unwrap();
+        let journal = crate::chat_recovery::Journal::new(&dir, token.trim());
+        let session: sessions::StartNewSessionReq = serde_json::from_value(
+            json!({ "provider": "claude", "prompt": "hi", "account": "gone" }),
+        )
+        .unwrap();
+        journal.claim_start(receipt, &session).unwrap();
+        let done = json!({ "ok": true, "session_id": "s" });
+        journal
+            .finish(receipt, crate::chat_recovery::NEW_SESSION, 200, &done)
+            .unwrap();
+        drop(first);
+        assert_eq!(ask(receipt).await, (200, done));
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

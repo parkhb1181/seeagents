@@ -226,3 +226,10 @@ it('marks a queued command the new agent does not have', () => {
   const there = handedOff(command('goal', 'app'), { provider: 'claude', id: 'x' });
   expect('foreign' in handedOff(there, { provider: 'codex', id: 'y' })).toBe(false);
 });
+
+it('never runs a second handoff in the session the first one led to', () => {
+  const second: QueuedWork = { kind: 'command', text: '/handoff claude', args: 'claude', command: { name: 'handoff', kind: 'app', scope: 'app', insert: '', description: '' } };
+  const moved = handedOff(second, { provider: 'codex', id: 'new' });
+  expect(moved).toMatchObject({ foreign: true });
+  expect(handedOff(moved, { provider: 'claude', id: 'back' })).toMatchObject({ foreign: true });
+});

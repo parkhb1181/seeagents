@@ -493,6 +493,7 @@ fn record_messages(source: Source, record: &Value) -> Vec<(u8, String)> {
 fn may_hold_message(line: &str) -> bool {
     line.contains("\"user\"")
         || line.contains("\"assistant\"")
+        || line.contains("\"queued_command\"")
         || line.contains("USER_INPUT")
         || line.contains("PLANNER_RESPONSE")
 }

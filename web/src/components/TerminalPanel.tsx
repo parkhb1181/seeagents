@@ -197,8 +197,10 @@ export function TerminalPanel({
         <span id={hintId} className="small muted">{t('a11y.terminalFocus')}</span>
         <span className="grow" />
         {nativeCommand && <Button type="button" small disabled={state !== 'open'} onClick={() => {
-          if (!/^\/[a-z0-9:_-]+(?: [^\x00-\x1f\x7f]*)?$/i.test(nativeCommand) || sock.current?.readyState !== WebSocket.OPEN) return;
-          sock.current.send(JSON.stringify({ t: 'in', d: nativeCommand + (onQueuedNativeSent ? '\r' : '') }));
+          // A line break would run half of it: the command goes in as one line.
+          const line = nativeCommand.replace(/[\x00-\x1f\x7f]+/g, ' ').trim();
+          if (!/^\/[a-z0-9:_-]+(?: [^\x00-\x1f\x7f]*)?$/i.test(line) || sock.current?.readyState !== WebSocket.OPEN) return;
+          sock.current.send(JSON.stringify({ t: 'in', d: line + (onQueuedNativeSent ? '\r' : '') }));
           onQueuedNativeSent?.();
           terminal.current?.focus();
         }}>{nativeCommand}</Button>}

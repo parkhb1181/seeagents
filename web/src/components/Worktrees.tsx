@@ -54,12 +54,15 @@ export function cleanupCandidate(entry: WorktreeEntry, linked: BoardSession[], d
     && (entry.merged || (last > 0 && last <= now - days * 86_400_000));
 }
 
+/** Setup jobs started by hand, by worktree: leaving the form does not stop them. */
+const startedJobs = new Map<string, WorktreeSetupJob>();
+
 export function WorktreeSetup({ cwd, created, onRunning }: {
   cwd: string; created: WorktreeCreated; onRunning?: (running: boolean) => void;
 }) {
   const { t } = useT();
   const [plan, setPlan] = useState(created.setup);
-  const [job, setJob] = useState<WorktreeSetupJob | null>(created.setup_job ?? null);
+  const [job, setJob] = useState<WorktreeSetupJob | null>(startedJobs.get(created.path) ?? created.setup_job ?? null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const running = busy || Boolean(job && !job.done);
@@ -74,6 +77,7 @@ export function WorktreeSetup({ cwd, created, onRunning }: {
         const next = await api.getWorktreeSetup(id);
         if (!live) return;
         setJob(next); setError('');
+        if (startedJobs.has(created.path)) startedJobs.set(created.path, next);
         if (next.done) return;
       } catch (e) {
         if (!live) return;
@@ -84,6 +88,7 @@ export function WorktreeSetup({ cwd, created, onRunning }: {
           } catch (refreshError) {
             if (live) setError(t('worktrees.setupLost') + ' ' + errorText(refreshError, t));
           }
+          startedJobs.delete(created.path);
           if (live) setJob(null);
           return;
         }
@@ -96,7 +101,11 @@ export function WorktreeSetup({ cwd, created, onRunning }: {
   }, [job?.id, job?.done, cwd, t]);
   const start = async () => {
     setBusy(true); setError('');
-    try { setJob(await api.runWorktreeSetup(cwd, created.path, true, plan.run)); }
+    try {
+      const started = await api.runWorktreeSetup(cwd, created.path, true, plan.run);
+      startedJobs.set(created.path, started);
+      setJob(started);
+    }
     catch (e) { setError(errorText(e, t)); }
     finally { setBusy(false); }
   };

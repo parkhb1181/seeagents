@@ -932,8 +932,13 @@ fn is_codex_subagent_file(path: &Path) -> bool {
 
 fn collect_codex_files(id: Option<&str>) -> impl Iterator<Item = (PathBuf, SystemTime)> {
     let mut files = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        collect_jsonl_recursive(&home.join(".codex/sessions"), 4, id, &mut files);
+    let roots = crate::board::Roots::from_home();
+    for root in roots
+        .codex_sessions
+        .iter()
+        .chain(&roots.extra_codex_sessions)
+    {
+        collect_jsonl_recursive(root, 4, id, &mut files);
     }
     files.sort_by_key(|a| std::cmp::Reverse(a.1));
 
@@ -1439,12 +1444,15 @@ fn read_claude_desktop_index() -> HashMap<String, ClaudeDesktopMeta> {
 }
 
 fn collect_claude_files(id: Option<&str>) -> Vec<(PathBuf, SystemTime)> {
-    let Some(home) = dirs::home_dir() else {
-        return Vec::new();
-    };
-    let root = home.join(".claude/projects");
     let mut files = Vec::new();
-    collect_jsonl_recursive(&root, 2, id, &mut files);
+    let roots = crate::board::Roots::from_home();
+    for root in roots
+        .claude_projects
+        .iter()
+        .chain(&roots.extra_claude_projects)
+    {
+        collect_jsonl_recursive(root, 2, id, &mut files);
+    }
     for root in crate::profiles::project_roots() {
         collect_jsonl_recursive(&root, 2, id, &mut files);
     }
@@ -2927,8 +2935,16 @@ pub async fn codex_goal(id: &str, command: GoalCommand) -> Result<Value, String>
 /// uses `codex exec resume`; without the CLI it falls back to native GUI app
 /// activation + safe copy.
 pub async fn send_prompt_to_session(
-    mut req: SendSessionPromptReq,
+    req: SendSessionPromptReq,
 ) -> Result<SendSessionPromptResp, String> {
+    try_send_prompt(req).await.map_err(String::from)
+}
+
+/// [`send_prompt_to_session`], telling a message that may have been taken from one
+/// that was not.
+pub(crate) async fn try_send_prompt(
+    mut req: SendSessionPromptReq,
+) -> Result<SendSessionPromptResp, StartFailed> {
     if !is_session_id(&req.session_id) {
         return Err("Invalid session id".into());
     }
@@ -2948,13 +2964,13 @@ pub(crate) async fn send_prompt_with_checkpoint(
     req: SendSessionPromptReq,
 ) -> Result<SendSessionPromptResp, String> {
     // Rewind already holds the checkpoint lock and supplies its canonical id.
-    send_verified(req, None).await
+    send_verified(req, None).await.map_err(String::from)
 }
 
 async fn send_verified(
     req: SendSessionPromptReq,
     legacy: Option<&str>,
-) -> Result<SendSessionPromptResp, String> {
+) -> Result<SendSessionPromptResp, StartFailed> {
     check_local_prompt(&req.prompt)?;
     crate::conversations::check_writer(req.provider, &req.session_id, legacy)?;
     if crate::terminal::native_open(cli_name_for_board(req.provider), &req.session_id) {
@@ -2973,7 +2989,7 @@ async fn send_verified(
 async fn send_prompt_inner(
     req: SendSessionPromptReq,
     picks: perm::Picks,
-) -> Result<SendSessionPromptResp, String> {
+) -> Result<SendSessionPromptResp, StartFailed> {
     let _login = crate::provider_login::reading(req.provider).await;
     let prompt = req.prompt.trim().to_owned();
     if prompt.is_empty() {
@@ -3002,7 +3018,7 @@ async fn send_prompt_inner(
         && !req.fork
         && !(req.provider == ProviderKind::Codex && crate::gpt_accounts::customized()?)
     {
-        return send_to_live_session(&req, &prompt).await;
+        return Ok(send_to_live_session(&req, &prompt).await?);
     }
 
     let resume_id = req
@@ -3041,7 +3057,7 @@ async fn send_prompt_inner(
                 Err(e) if owned::acp::unavailable(&e) => {
                     tracing::warn!(error = %e, "agy acp unavailable; using stream-json");
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
         // Claude (and Antigravity without ACP): SeeAgents keeps the session running
@@ -3123,17 +3139,19 @@ async fn send_prompt_inner(
                     });
                 }
                 Err(e)
-                    if is_codex_writer_conflict(&e)
+                    if is_codex_writer_conflict(&e.message)
                         && !req.fork
                         && !crate::gpt_accounts::customized()? =>
                 {
-                    return queue_codex(&bin, cwd, resume_id, &prompt).await;
+                    return Ok(queue_codex(&bin, cwd, resume_id, &prompt).await?);
                 }
                 // No app-server (an older Codex): `codex exec resume` below.
-                Err(e) if owned::codex::unavailable(&e) && req.fork => {
+                Err(e) if owned::codex::unavailable(&e.message) && req.fork => {
                     return Err("This Codex version cannot fork the thread.".into());
                 }
-                Err(e) if owned::codex::unavailable(&e) && !crate::gpt_accounts::customized()? => {}
+                Err(e)
+                    if owned::codex::unavailable(&e.message)
+                        && !crate::gpt_accounts::customized()? => {}
                 Err(e) => return Err(e),
             }
         }
@@ -3144,7 +3162,7 @@ async fn send_prompt_inner(
             req.fast.as_deref(),
         );
         args.extend(perm::codex_args(&picks, true));
-        return legacy_codex_resume(&bin, cwd, resume_id, &prompt, args).await;
+        return Ok(legacy_codex_resume(&bin, cwd, resume_id, &prompt, args).await?);
     }
     if crate::provider_login::selection(req.provider)?.is_some() {
         return Err("The selected account requires its local CLI.".into());
@@ -3174,15 +3192,26 @@ async fn send_prompt_inner(
         mode: "native_app".into(),
         target: resp.app_opened,
         auto_sent: false,
-        hint: Some(
-            "Copied safely to clipboard — select the matching conversation in Antigravity, then press ⌘V."
-                .into(),
-        ),
+        hint: Some(if resp.copied_prompt {
+            format!(
+                "Copied to the clipboard. Select the matching conversation in {}, then paste it.",
+                req.provider.display_name()
+            )
+        } else {
+            "The message could not be copied. Copy it from here and paste it in the app.".into()
+        }),
         session_id: None,
     })
 }
 
-pub async fn stop_session_run(req: StopSessionRunReq) -> StopSessionRunResp {
+pub async fn stop_session_run(mut req: StopSessionRunReq) -> StopSessionRunResp {
+    // A Codex log may be listed by its file name; its messages went to the thread it records.
+    let (provider, id) = (req.provider, req.session_id.clone());
+    if let Ok(Ok(recorded)) =
+        tokio::task::spawn_blocking(move || recorded_session_id(provider, &id)).await
+    {
+        req.session_id = recorded;
+    }
     let prov_key = match req.provider {
         ProviderKind::Codex => "codex",
         ProviderKind::Claude => "claude",
@@ -3247,6 +3276,13 @@ fn session_directory(raw: Option<&str>) -> Result<PathBuf, String> {
 }
 
 pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessionResp, String> {
+    try_start_session(req).await.map_err(String::from)
+}
+
+/// [`start_new_session`], telling a prompt that may have been taken from one that was not.
+pub(crate) async fn try_start_session(
+    req: StartNewSessionReq,
+) -> Result<StartNewSessionResp, StartFailed> {
     check_local_prompt(&req.prompt)?;
     let prompt = req.prompt.trim().to_owned();
     if prompt.is_empty() {
@@ -3281,9 +3317,11 @@ pub async fn start_new_session(req: StartNewSessionReq) -> Result<StartNewSessio
         dir = crate::worktree::create(&dir, name, req.worktree_base.as_deref()).await?;
     }
     let created = worktree.map(|_| dir.clone());
-    start_session_in(req, &bin, dir, &prompt).await.map_err(|e| match created {
-        Some(path) => format!("{e}. Worktree created at {}. Retry using that directory and omit the new branch name.", path.display()),
-        None => e,
+    start_session_in(req, &bin, dir, &prompt).await.map_err(|mut e| {
+        if let Some(path) = created {
+            e.message = format!("{}. Worktree created at {}. Retry using that directory and omit the new branch name.", e.message, path.display());
+        }
+        e
     })
 }
 
@@ -3304,7 +3342,7 @@ fn handoff_target_enabled(
 
 /// A start that failed. `uncertain`: no answer said whether the provider took the
 /// first prompt (it may still run); otherwise the prompt was certainly not taken.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct StartFailed {
     pub message: String,
     pub uncertain: bool,
@@ -3372,7 +3410,7 @@ async fn start_session_in(
     bin: &Path,
     dir: PathBuf,
     prompt: &str,
-) -> Result<StartNewSessionResp, String> {
+) -> Result<StartNewSessionResp, StartFailed> {
     let _login = crate::provider_login::reading(req.provider).await;
     let dir_str = dir.display().to_string();
     let provider = req.provider;
@@ -3397,7 +3435,7 @@ async fn start_session_in(
             match owned::codex::start(bin, &dir, prompt, &choice, &picks).await {
                 Ok(id) => Some(id),
                 Err(e)
-                    if owned::codex::unavailable(&e)
+                    if owned::codex::unavailable(&e.message)
                         && !crate::gpt_accounts::customized()?
                         && GoalCommand::for_new_session(prompt)?.is_none() =>
                 {
@@ -3425,7 +3463,7 @@ async fn start_session_in(
                         session_id: None,
                     });
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
         ProviderKind::Claude => {
@@ -3443,7 +3481,7 @@ async fn start_session_in(
             if let Err(e) = owned::stream::start_claude(bin, &dir, &id, prompt, args, &picks).await
             {
                 crate::profiles::unbind(provider, &id);
-                return Err(e);
+                return Err(e.into());
             }
             Some(id)
         }
@@ -4477,7 +4515,8 @@ mod session_id_tests {
             assert_eq!(
                 send_prompt_inner(req, perm::Picks::new())
                     .await
-                    .unwrap_err(),
+                    .unwrap_err()
+                    .message,
                 "conversation_unsupported"
             );
         }

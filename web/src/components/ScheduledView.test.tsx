@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it, vi } from 'vitest';
 import type { Schedule } from '../types';
-import { ScheduleForm } from './ScheduledView';
+import { onceAt, ScheduleForm } from './ScheduledView';
 
 vi.mock('../state/app', async () => {
   const { DEFAULT_SETTINGS } = await import('../state/defaults');
@@ -40,4 +40,14 @@ it('allows saving a future one-time schedule', () => {
   const html = form(3600_000);
   expect(html).not.toContain('Choose a date and time in the future.');
   expect(html).toMatch(/<button(?![^>]*disabled)[^>]*>Save<\/button>/);
+});
+
+it('keeps the exact saved time when the date field was not touched', () => {
+  const at = '2030-01-02T03:45:37.123Z';
+  const d = new Date(at);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const shown = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  expect(onceAt(shown, { kind: 'once', at })).toBe(at);
+  expect(onceAt('2031-01-02T03:45', { kind: 'once', at })).toBe('2031-01-02T03:45');
+  expect(onceAt(shown, undefined)).toBe(shown);
 });

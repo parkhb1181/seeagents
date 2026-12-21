@@ -79,3 +79,10 @@ describe('approvals', () => {
     expect(buildAnswers(qs, { 'Color?': ['Red'], 'Parts?': ['A'] }, { 'Color?': 'green' })).toEqual({ 'Color?': 'green', 'Parts?': 'A' });
   });
 });
+
+it('takes a question named like an object property as unanswered, then answered', async () => {
+  const { answersComplete, buildAnswers } = await import('./approvals');
+  const q = { question: 'constructor', header: '', options: [{ label: 'Yes', description: '' }], multiSelect: false, other: true };
+  expect(answersComplete([q], {}, {})).toBe(false);
+  expect(buildAnswers([q], { constructor: ['Yes'] } as never, {})).toEqual({ constructor: 'Yes' });
+});

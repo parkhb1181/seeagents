@@ -24,3 +24,11 @@ it('identifies rewritten Antigravity offsets using provider step position', () =
   const events = [event(75, 'tool', { step_index: 20, timestamp: '50' }), event(90, 'diff', { step_index: 21, file: 'x' })];
   expect(summarizeReturn(events, baseline, true)).toMatchObject({ files: 1, failures: 0, partial: false });
 });
+
+it('does not count a command the user stopped as a failure', () => {
+  const events = [
+    event(0, 'user'), event(1, 'command', { tool_use_id: 'a' }),
+    event(2, 'result', { tool_use_id: 'a', failed: true, text: '' }), event(3, 'interrupted'),
+  ];
+  expect(summarizeReturn(events, visitCursor(events[0]), false).failures).toBe(0);
+});

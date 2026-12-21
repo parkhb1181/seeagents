@@ -246,10 +246,14 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
             files: Vec::new(),
         });
     }
-    // An unborn branch has no HEAD: diff the index then.
+    // An unborn branch has no HEAD: compare with the empty tree then.
     let has_head = git(dir, &["rev-parse", "--verify", "-q", "HEAD"])
         .await
         .is_ok();
+    let sha256 = !has_head
+        && git(dir, &["rev-parse", "--show-object-format"])
+            .await
+            .is_ok_and(|f| String::from_utf8_lossy(f.as_ref()).trim() == "sha256");
     let mut base = vec![
         "diff",
         "--no-color",
@@ -263,8 +267,11 @@ pub async fn review_dir_area(cwd: &str, area: Area) -> Result<Review, String> {
     ];
     match area {
         Area::All if has_head => base.push("HEAD"),
-        // An unborn branch has nothing to compare with but the index.
-        Area::All | Area::Staged => base.push("--cached"),
+        Area::All if sha256 => {
+            base.push("6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321")
+        }
+        Area::All => base.push("4b825dc642cb6eb9a060e54bf8d69288fbee4904"),
+        Area::Staged => base.push("--cached"),
         Area::Unstaged => {}
     }
     base.extend(["--", "."]);

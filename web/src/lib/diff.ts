@@ -92,13 +92,15 @@ export interface LineNote {
   removed: boolean;
   code: string;
   note: string;
+  /** The line is no longer in the diff as it was when the note was written. */
+  outdated?: boolean;
 }
 
 /** The message that hands line notes to the agent. */
 export function notesPrompt(notes: LineNote[], intro: string): string {
   const body = notes
     .map((n) => {
-      const where = `${n.path}:${n.line}${n.removed ? ' (removed line)' : ''}`;
+      const where = `${n.path}:${n.line}${n.removed ? ' (removed line)' : ''}${n.outdated ? ' (line changed since this note)' : ''}`;
       const code = n.code.trim() ? `\n  \`${n.code.trim().slice(0, 200)}\`` : '';
       return `- ${where}${code}\n  ${n.note.trim()}`;
     })

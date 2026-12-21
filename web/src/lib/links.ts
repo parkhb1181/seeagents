@@ -8,7 +8,7 @@ export interface FoundLink {
   local: boolean;
 }
 
-const URL_RE = /\bhttps?:\/\/[^\s<>"'`)\]]+/gi;
+const URL_RE = /\bhttps?:\/\/(?:\[[0-9a-f:.]+\])?(?:[^\s<>"'`()\]]|\([^\s<>"'`()]*\))*/gi;
 // A bare `localhost:3000/path` (no scheme), common in dev-server output.
 const BARE_LOCAL_RE = /(?<![\w/.:-])(?:localhost|127\.0\.0\.1|0\.0\.0\.0):\d{2,5}(?:\/[^\s<>"'`)\]]*)?/gi;
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '0.0.0.0', '[::1]', '::1']);

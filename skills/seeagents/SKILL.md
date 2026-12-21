@@ -41,7 +41,14 @@ This Bash example uses curl and Python 3 on macOS or Linux. For a custom data di
   port=$(python3 -c 'import json,sys; print(int(json.load(sys.stdin)["port"]))' < "$dir/server.json")
   base="http://127.0.0.1:$port"
   http=(curl -q --noproxy '*' --fail --silent --show-error)
-  "${http[@]}" "$base/api/health" | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("app") != "seeagents")'
+  challenge=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+  "${http[@]}" "$base/api/health?challenge=$challenge" | python3 -c '
+import hashlib, hmac, json, sys
+token = open(sys.argv[1]).read().strip().encode()
+port = int(sys.argv[2]).to_bytes(2, "big")
+want = hashlib.sha256(b"\0".join([b"seeagents-server-proof", token, port, sys.argv[3].encode()])).hexdigest()
+sys.exit(not hmac.compare_digest(str(json.load(sys.stdin).get("proof")), want))
+' "$dir/api-token" "$port" "$challenge"
   sed 's/^/Authorization: Bearer /' "$dir/api-token" | "${http[@]}" -H @- "$base/api/cook?lang=ko"
 )
 ```

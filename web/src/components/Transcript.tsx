@@ -76,6 +76,11 @@ function ConnectionStatus({ feed, state, reconnect, waiting }: {
   </div></div>;
 }
 
+/** An element of this session, not of the earlier sessions the chat was handed over from. */
+function ownElement(root: HTMLElement | null, selector: string): HTMLElement | undefined {
+  return Array.from(root?.querySelectorAll<HTMLElement>(selector) ?? []).find(el => !el.closest('.tx-past-segment'));
+}
+
 export const Transcript = memo(function Transcript({
   state,
   live,
@@ -277,7 +282,7 @@ export const Transcript = memo(function Transcript({
   useLayoutEffect(() => {
     if (!jump || changesOnly || !state.synced || state.loading) return;
     const el = box.current;
-    const target = inner.current?.querySelector<HTMLElement>(`[data-message-key="${CSS.escape(jump)}"]`);
+    const target = ownElement(inner.current, `[data-message-key="${CSS.escape(jump)}"]`);
     if (target && el) {
       stick.current = false;
       setFollowing(false);
@@ -296,7 +301,7 @@ export const Transcript = memo(function Transcript({
 
   useLayoutEffect(() => {
     if (!reveal || changesOnly) return;
-    const group = inner.current?.querySelector<HTMLElement>(`[data-block-key="${CSS.escape(reveal.block)}"]:not(.tx-activity)`);
+    const group = ownElement(inner.current, `[data-block-key="${CSS.escape(reveal.block)}"]:not(.tx-activity)`);
     if (!group) return;
     const target = (reveal.item ? group.querySelector<HTMLElement>(`[data-recap-item="${CSS.escape(reveal.item)}"]`) :
       reveal.file ? group.querySelector<HTMLElement>(`[data-recap-file="${CSS.escape(reveal.file)}"]`) : null) ?? group;

@@ -33,6 +33,8 @@ export function TerminalDrawer({ pane, native, onQueuedNativeSent, onCollapse }:
   const { t } = useT();
   const [height, setHeight] = useState(savedHeight);
   const termId = useRef<string | null>(null);
+  /** Ended before the server named the terminal: close it as soon as it does. */
+  const endedEarly = useRef(false);
   const box = useRef<HTMLDivElement>(null);
   const nativeMode = Boolean(native);
   const [connectError, setConnectError] = useState('');
@@ -41,6 +43,7 @@ export function TerminalDrawer({ pane, native, onQueuedNativeSent, onCollapse }:
       (nativeMode ? api.nativeTerminal(pane.provider, pane.id) : api.terminalTicket(pane.provider, pane.id)).then((r) => {
         setConnectError('');
         if (r.term) termId.current = r.term;
+        if (r.term && endedEarly.current) void api.closeTerminal(r.term).catch(() => undefined);
         return r;
       }).catch(error => { setConnectError(error instanceof Error ? error.message : String(error)); throw error; }),
     [pane.provider, pane.id, nativeMode],
@@ -87,7 +90,7 @@ export function TerminalDrawer({ pane, native, onQueuedNativeSent, onCollapse }:
     setEnding(true);
     setEndError(null);
     try {
-      if (nativeMode && !termId.current) { onCollapse(); return; }
+      if (nativeMode && !termId.current) { endedEarly.current = true; onCollapse(); return; }
       await api.closeTerminal(termId.current ?? sessionTermId(pane.provider, pane.id));
       onCollapse();
     } catch (error) {

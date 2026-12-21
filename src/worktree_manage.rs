@@ -462,15 +462,15 @@ fn ignored_only_here(root: &Path, dir: &Path, listing: &str, copies: &[String]) 
         match std::fs::symlink_metadata(&mine) {
             Ok(m) if m.is_dir() => std::fs::read_dir(&mine)
                 .map(|it| {
-                    it.flatten()
-                        .map(|e| differs(root, dir, &rel.join(e.file_name())))
+                    it.map(|e| e.map_or(1, |e| differs(root, dir, &rel.join(e.file_name()))))
                         .fold(0u32, u32::saturating_add)
                 })
                 .unwrap_or(1),
             Ok(m) if m.is_file() => {
                 let same = std::fs::symlink_metadata(&main)
                     .is_ok_and(|o| o.is_file() && o.len() == m.len())
-                    && std::fs::read(&mine).ok() == std::fs::read(&main).ok();
+                    // A file that cannot be read is not known to be the same.
+                    && matches!((std::fs::read(&mine), std::fs::read(&main)), (Ok(a), Ok(b)) if a == b);
                 u32::from(!same)
             }
             _ => 1,
@@ -687,6 +687,25 @@ pub async fn get_setup(UrlPath(id): UrlPath<String>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ignored_file_that_cannot_be_read_is_not_taken_for_a_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("seeagents-unread-{}", uuid::Uuid::new_v4()));
+        let (root, dir) = (base.join("main"), base.join("tree"));
+        for (folder, text) in [(&root, "one"), (&dir, "two")] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join(".env"), text).unwrap();
+        }
+        assert_eq!(ignored_only_here(&root, &dir, ".env\0", &[]), 1);
+        for folder in [&root, &dir] {
+            let hidden = std::fs::Permissions::from_mode(0o000);
+            std::fs::set_permissions(folder.join(".env"), hidden).unwrap();
+        }
+        assert_eq!(ignored_only_here(&root, &dir, ".env\0", &[]), 1);
+        std::fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn porcelain_is_parsed() {

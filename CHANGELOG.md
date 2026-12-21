@@ -2,6 +2,25 @@
 
 All notable changes to SeeAgents are listed here. The format follows Keep a Changelog; versions follow SemVer.
 
+## [Unreleased]
+
+### Added
+- Review notes stay after a restart or a change of agent until they are put in a message.
+- Handing a conversation to another agent shows the folder, branch and number of uncommitted files first.
+
+### Fixed
+- Removing a worktree no longer skips ignored files that could not be read.
+- A one-time schedule whose prompt may already have been received is not run again; relative folders are stored as
+  absolute ones; a result that could not be saved is saved later.
+- Moving a Codex session to the Trash stops when its turn could not be stopped. Queued messages lost with a closed
+  Codex session, and follow-ups refused late, are reported.
+- A handoff whose first message was never confirmed is checked against the transcript before the old session is closed.
+- Cancelling a Claude sign-in never deletes a profile that has been used.
+- Unsent drafts, queued messages, review notes and schedule edits are kept in more cases.
+- Relay: replaced connections, unpaired phones and failed saves are handled; relay addresses are stored in one form.
+- `serve` in the installed app finds the bundled web UI.
+- Search finds messages typed while Claude was working; History shows the newest copy of a session.
+
 ## [1.0.0] - 2026-11-29
 
 ### Added

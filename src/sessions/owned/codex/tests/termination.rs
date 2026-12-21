@@ -23,12 +23,20 @@ async fn closed_thread_releases_its_pending_turn_and_is_resumed_on_next_send() {
             .await;
         server.barrier().await;
         assert!(crate::approvals::waiting("codex", THREAD));
+        state()
+            .threads
+            .get_mut(THREAD)
+            .unwrap()
+            .queued
+            .push_back(("later".into(), Choice::default()));
 
         server
             .emit(json!({"method": "thread/closed", "params": {"threadId": THREAD}}))
             .await;
         server.barrier().await;
         assert!(!holds(THREAD));
+        let lost = run_tracker().lock().unwrap().last_error[&key(CODEX, THREAD)].clone();
+        assert!(lost.contains("1 queued message was not sent"), "{lost}");
         assert!(!registry::owns(&key(CODEX, THREAD)));
         assert!(!crate::approvals::waiting("codex", THREAD));
         assert!(view.borrow().done && !view.borrow().running);

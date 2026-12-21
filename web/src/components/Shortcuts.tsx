@@ -2,7 +2,7 @@ import { useT, type TKey } from '../i18n';
 import { Dialog } from './ui';
 
 const MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
-const MOD = MAC ? '⌘' : 'Ctrl';
+export const MOD = MAC ? '⌘' : 'Ctrl';
 
 export const paletteKeys = [MOD, 'Shift', 'P'];
 

@@ -184,3 +184,19 @@ describe('stopped commands', () => {
     expect(blocks.at(-1)?.kind).toBe('interrupted');
   });
 });
+
+it('joins a command to its result when the agent commented in between, also incrementally', () => {
+  const start = [event(1, 'user', 'go'), event(2, 'command', 'npm test', 'a'), event(3, 'assistant', 'Running the tests.')];
+  const all = [...start, event(4, 'result', 'passed', 'a')];
+  const blocks = buildBlocks(all);
+  expect(blocks.find(b => b.kind === 'commands')).toMatchObject({ items: [{ cmd: 'npm test', result: 'passed', failed: false }] });
+  expect(buildBlocksIncremental({ events: start, blocks: buildBlocks(start) }, all)).toEqual(blocks);
+  const stopped = [...start, event(4, 'interrupted', '')];
+  expect(buildBlocksIncremental({ events: start, blocks: buildBlocks(start) }, stopped)).toEqual(buildBlocks(stopped));
+});
+
+it('counts changed lines that begin with ++ or --, but not file headers', async () => {
+  const { diffCounts } = await import('./blocks');
+  expect(diffCounts('+++i;\n---i;')).toEqual({ added: 1, removed: 1 });
+  expect(diffCounts('--- a/x.ts\n+++ b/x.ts\n@@ -1 +1 @@\n-a\n+b')).toEqual({ added: 1, removed: 1 });
+});

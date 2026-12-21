@@ -36,7 +36,7 @@ keytool -list -v -keystore ~/.android/debug.keystore -storepass android -alias a
             "sha256_cert_fingerprints":["<디버그 키 SHA256>","<릴리스 키 SHA256>"]}}]
 ```
 
-Docker로 띄운 중계 서버라면 이 파일이 든 폴더를 `/web/.well-known`에 읽기 전용으로 붙입니다:
+Docker로 띄운 중계 서버라면(`--static-dir /web` 필요, `relay/README.md` 참고) 이 파일이 든 폴더를 `/web/.well-known`에 읽기 전용으로 붙입니다:
 `-v /srv/seeagents-relay/well-known:/web/.well-known:ro`.
 Play 스토어에 올릴 때는 **Play App Signing 키**의 SHA-256(Play Console → 앱 무결성)도 넣어야 합니다.
 

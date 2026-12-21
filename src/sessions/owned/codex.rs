@@ -297,6 +297,9 @@ struct State {
     /// settlements then): a late refusal still settles a thread left unsure.
     late: HashMap<u64, (String, u64)>,
     late_open: std::collections::HashSet<u64>,
+    /// `turn/steer` requests that timed out (request id → thread): a late refusal is
+    /// still told to the user.
+    late_steer: HashMap<u64, String>,
 }
 
 static CONN: LazyLock<tokio::sync::Mutex<Option<Conn>>> =
@@ -1051,6 +1054,14 @@ async fn call(
                     }
                     st.late_open.insert(id);
                 }
+                if method == "turn/steer"
+                    && let Some(thread) = &w.turn_thread
+                {
+                    if st.late_steer.len() >= LATE_KEPT {
+                        st.late_steer.clear();
+                    }
+                    st.late_steer.insert(id, thread.clone());
+                }
                 if method == "thread/compact/start"
                     && let Some(thread) = w.turn_thread.as_ref()
                     && st
@@ -1215,6 +1226,7 @@ async fn read(
             st.files.clear();
             st.late.clear();
             st.late_open.clear();
+            st.late_steer.clear();
             (
                 st.threads
                     .drain()
@@ -1297,6 +1309,13 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                 // A `turn/start` answered after its timeout: a turn it names
                 // runs (unless it already ended); a refusal means none will,
                 // so the thread left unsure settles now.
+                if let Some(thread) = st.late_steer.remove(&id) {
+                    drop(st);
+                    if let Err(e) = &result {
+                        set_error(CODEX, &thread, &format!("The follow-up was not sent: {e}"));
+                    }
+                    return None;
+                }
                 let (thread, settled) = st.late.remove(&id)?;
                 let refused = match (st.threads.get_mut(&thread), &result) {
                     // A turn that settled since the request went out (an idle
@@ -1498,7 +1517,8 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                 let mut st = state();
                 // Late replies of the closed thread say nothing of a resumed one.
                 st.late.retain(|_, (t, _)| *t != thread);
-                if st.threads.remove(&thread).is_some() {
+                st.late_steer.retain(|_, t| *t != thread);
+                if let Some(closed) = st.threads.remove(&thread) {
                     let waiters: Vec<_> = st
                         .pending
                         .extract_if(|_, w| w.turn_thread.as_ref() == Some(&thread))
@@ -1511,6 +1531,11 @@ fn handle_frame(generation: u64, tx: &super::Wire, frame: Frame) -> Option<Strin
                     live::ended(CODEX, &thread);
                     if let Ok(mut tracker) = run_tracker().lock() {
                         tracker.cancelled.remove(&key(CODEX, &thread));
+                    }
+                    if !closed.queued.is_empty() {
+                        let lost =
+                            format!("Codex closed the session{}", unsent(closed.queued.len()));
+                        set_error(CODEX, &thread, &lost);
                     }
                     for w in waiters {
                         let _ = w.tx.send(Err(CallError::ThreadClosed));
@@ -1534,6 +1559,14 @@ fn stopped_ends(t: &Thread, system_error: bool) -> bool {
     }
 }
 
+fn unsent(queued: usize) -> String {
+    match queued {
+        0 => String::new(),
+        1 => " (1 queued message was not sent)".into(),
+        n => format!(" ({n} queued messages were not sent)"),
+    }
+}
+
 /// What a thread lost when the app-server exited under it: the turn it ran (or was
 /// starting) and the messages waiting behind it. `None` when it was idle.
 fn exit_notice(t: &Thread, reason: &str) -> Option<String> {
@@ -1542,11 +1575,7 @@ fn exit_notice(t: &Thread, reason: &str) -> Option<String> {
     }
     // The lost messages first: the stderr tail after them may be long.
     let mut msg = "codex app-server exited during the turn".to_owned();
-    match t.queued.len() {
-        0 => {}
-        1 => msg.push_str(" (1 queued message was not sent)"),
-        n => msg.push_str(&format!(" ({n} queued messages were not sent)")),
-    }
+    msg.push_str(&unsent(t.queued.len()));
     if !reason.is_empty() {
         msg.push_str(": ");
         msg.push_str(reason);
@@ -1770,6 +1799,25 @@ pub(super) async fn release_for_cli(thread: &str) -> Result<(), String> {
     state().threads.remove(thread);
     registry::remove(&key(CODEX, thread));
     Ok(())
+}
+
+/// Let go of a thread whose session goes to the trash, once its interrupted turn has
+/// ended. `false` when something still runs in it.
+pub(super) async fn let_go(thread: &str, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    while state().threads.get(thread).is_some_and(Thread::active) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    if let Err(e) = release_for_cli(thread).await {
+        tracing::warn!(thread, "codex thread not let go: {e}");
+        return !holds(thread);
+    }
+    true
+}
+
+/// Whether no answer said yet that Codex took the thread's last message.
+pub(crate) fn unconfirmed(thread: &str) -> bool {
+    state().threads.get(thread).is_some_and(|t| t.unsure)
 }
 
 /// Ask Codex to summarise a held thread (`thread/compact/start`); `thread/compacted`
@@ -2188,7 +2236,7 @@ pub async fn send(
     prompt: &str,
     choice: &Choice,
     fork: bool,
-) -> Result<String, String> {
+) -> Result<String, StartFailed> {
     let _ops = OPS.read().await;
     ensure(bin).await?;
     let mut actual_cwd = None;
@@ -2227,7 +2275,7 @@ pub async fn send_fork_at(
     last_turn: &str,
     prompt: &str,
     choice: &Choice,
-) -> Result<String, String> {
+) -> Result<String, StartFailed> {
     let _ops = OPS.read().await;
     ensure(bin).await?;
     let mut params = open_params(Some(thread), cwd, choice);
@@ -2251,10 +2299,8 @@ pub async fn start(
     prompt: &str,
     choice: &Choice,
     picks: &crate::sessions::perm::Picks,
-) -> Result<String, String> {
-    start_bound(bin, cwd, prompt, choice, picks, |_| Ok(()))
-        .await
-        .map_err(String::from)
+) -> Result<String, StartFailed> {
+    start_bound(bin, cwd, prompt, choice, picks, |_| Ok(())).await
 }
 
 /// Link a provider-issued id to its chat before the first instruction can be delivered.
@@ -2456,10 +2502,9 @@ pub(super) async fn close_if_idle() -> bool {
     let busy = {
         let st = state();
         !st.asks.is_empty()
-            || st
-                .threads
-                .iter()
-                .any(|(id, t)| t.active() || crate::approvals::waiting("codex", id))
+            || st.threads.iter().any(|(id, t)| {
+                t.active() || t.goal_active || crate::approvals::waiting("codex", id)
+            })
     };
     if busy {
         return false;
@@ -2501,6 +2546,7 @@ async fn forget(conn: Option<Conn>) -> Option<u32> {
         st.files.clear();
         st.late.clear();
         st.late_open.clear();
+        st.late_steer.clear();
         st.empty_since = None;
         st.threads.drain().map(|(k, _)| k).collect()
     };

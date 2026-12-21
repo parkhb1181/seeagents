@@ -5,10 +5,15 @@
 /** Narrowest useful conversation column (matches the CSS `min-width` of `.pane-col`). */
 export const MIN_COLUMN_WIDTH = 280;
 
-/** How many columns fit side by side, with a 1px splitter between each pair. */
-export function columnsThatFit(width: number, min = MIN_COLUMN_WIDTH): number {
+/** Width of a splitter: 1px, or a finger's width on a touch screen (same query as a11y.css). */
+export function splitterWidth(): number {
+  return typeof window !== 'undefined' && window.matchMedia?.('(hover: none), (any-pointer: coarse)').matches ? 44 : 1;
+}
+
+/** How many columns fit side by side, with a splitter between each pair. */
+export function columnsThatFit(width: number, min = MIN_COLUMN_WIDTH, gap = 1): number {
   if (!(width > 0)) return Infinity;
-  return Math.max(1, Math.floor((width + 1) / (min + 1)));
+  return Math.max(1, Math.floor((width + gap) / (min + gap)));
 }
 
 /**

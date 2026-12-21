@@ -576,8 +576,8 @@ Keep both recovery inputs on the local machine.
 | `PATCH /api/update/prefs` | `{ auto_check?, auto_install_releases? }` | `UpdateStatus` |
 
 `POST /api/setup/install-cli` links the running executable. When called from the desktop
-app, the linked executable handles `delegate`, `approve-hook`, `--mcp` / `mcp` and `skill`.
-Build the root Cargo binary for standalone commands such as `cook`, `status` and `refresh`.
+app, the linked executable handles the same commands as the root Cargo binary, including
+`cook`, `status`, `refresh`, `delegate`, `--mcp` / `mcp` and `skill`.
 
 Desktop releases use the Tauri updater. With a signing key configured and `updates.auto`
 enabled, the shell checks for and downloads a signed update. The tray's “Restart to update”

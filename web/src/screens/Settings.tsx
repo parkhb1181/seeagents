@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Bell, CircleHelp, Download, Keyboard, MessagesSquare, Settings as Gear, Shield, SlidersHorizontal, Smartphone, Users, X } from 'lucide-react';
 import { DelegateModelPicker, NewSessionModelPicker } from '../components/DelegateModelPicker';
 import { api } from '../api';
+import { MOD } from '../components/Shortcuts';
 import { phoneMode } from '../lib/phone';
 import { PriceEditor, ThresholdEditor } from '../components/QuotaSettings';
 import { AddAccountDialog } from '../components/AccountDialogs';
@@ -169,7 +170,9 @@ export function Settings() {
   const checkUpdates = () => {
     setUpdate(t('common.loading'));
     api.checkUpdates().then(
-      (u) => setUpdate(u.last_error ? t('common.failed', { msg: u.last_error }) : u.update_available ? t('set.updateAvailable', { v: u.latest_version ?? '' }) : t('set.upToDate')),
+      (u) => setUpdate(u.last_error ? t('common.failed', { msg: u.last_error }) : u.update_available ? t('set.updateAvailable', { v: u.latest_version ?? '' })
+        // No version was looked up (the app's own updater does that): never call it up to date.
+        : t(u.latest_version ? 'set.upToDate' : 'set.updateByApp')),
       (e: unknown) => setUpdate(t('common.failed', { msg: e instanceof Error ? e.message : String(e) })),
     );
   };
@@ -487,12 +490,12 @@ export function Settings() {
       label: t('set.shortcuts'),
       desc: t('set.shortcutsDesc'),
       rows: [
-        { kind: 'info', mono: true, label: t('set.scSearch'), value: 'Ctrl + K' },
-        { kind: 'info', mono: true, label: t('palette.title'), value: 'Ctrl / ⌘ + Shift + P' },
-        { kind: 'info', mono: true, label: t('set.scSplit'), value: 'Ctrl + \\' },
-        { kind: 'info', mono: true, label: t('set.scNeeds'), value: 'Ctrl + Shift + U' },
-        { kind: 'info', mono: true, label: t('set.scFocus'), value: 'Ctrl + 1 – 9' },
-        { kind: 'info', mono: true, label: t('set.scClose'), value: 'Ctrl + W' },
+        { kind: 'info', mono: true, label: t('set.scSearch'), value: `${MOD} + K` },
+        { kind: 'info', mono: true, label: t('palette.title'), value: `${MOD} + Shift + P` },
+        { kind: 'info', mono: true, label: t('set.scSplit'), value: `${MOD} + \\` },
+        { kind: 'info', mono: true, label: t('set.scNeeds'), value: `${MOD} + Shift + U` },
+        { kind: 'info', mono: true, label: t('set.scFocus'), value: `${MOD} + 1 – 9` },
+        { kind: 'info', mono: true, label: t('set.scClose'), value: `${MOD} + W` },
         { kind: 'info', mono: true, label: t('set.scEsc'), value: 'Esc' },
       ],
     },
@@ -502,16 +505,6 @@ export function Settings() {
       desc: t('set.updatesDesc'),
       rows: [
         { kind: 'toggle', label: t('set.autoUpdate'), desc: t('set.autoUpdateDesc'), value: s.updates.auto, set: (v) => patch({ updates: { auto: v } }) },
-        {
-          kind: 'select',
-          label: t('set.channel'),
-          value: s.updates.channel,
-          options: [
-            { value: 'stable', label: t('set.stable') },
-            { value: 'preview', label: t('set.preview') },
-          ],
-          set: (v) => patch({ updates: { channel: v as SettingsShape['updates']['channel'] } }),
-        },
         { kind: 'button', label: t('set.checkNow'), desc: update ?? t('set.currentVersion', { v: version }), action: t('set.checkAction'), onClick: checkUpdates },
       ],
     },
@@ -530,11 +523,10 @@ export function Settings() {
   // Paired phones store display/workspace preferences locally. Desktop-only
   // runtime settings and management requests would otherwise appear to succeed
   // in the phone UI while never reaching the desktop.
-  const sectionIds: readonly SectionId[] = phone ? ['general', 'sessions', 'privacy', 'shortcuts', 'about'] : SECTION_IDS;
+  const sectionIds: readonly SectionId[] = phone ? ['general', 'privacy', 'shortcuts', 'about'] : SECTION_IDS;
   if (phone) {
-    const localGeneral = new Set([t('set.language'), t('set.theme'), t('set.defaultView'), t('set.clock')]);
+    const localGeneral = new Set([t('set.language'), t('set.theme'), t('set.clock')]);
     sections.general.rows = sections.general.rows.filter(row => localGeneral.has(row.label));
-    sections.sessions.rows = sections.sessions.rows.filter(row => row.label === t('set.restore'));
     sections.privacy.rows = sections.privacy.rows.filter(row => row.label === t('set.mask'));
     sections.privacy.note = undefined;
   }

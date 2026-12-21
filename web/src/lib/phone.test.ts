@@ -316,3 +316,26 @@ it('reopens a relay stream the browser gave up on, but leaves a retrying one alo
     vi.unstubAllGlobals();
   }
 });
+
+it('keeps a push subscription that was made for the same relay key', async () => {
+  const { vi } = await import('vitest');
+  const a = { desktop: 'd_a', device: 'p_a', key: b64(new Uint8Array(32).fill(1)), via: 'https://relay.example', name: 'Phone' };
+  const key = new Uint8Array(65).fill(2);
+  const unsubscribe = vi.fn().mockResolvedValue(true);
+  const sub = { endpoint: 'https://push.example/old', options: { applicationServerKey: key.buffer }, unsubscribe, toJSON: () => ({}) };
+  const subscribe = vi.fn().mockResolvedValue(sub);
+  vi.stubGlobal('localStorage', { getItem: (k: string) => k.startsWith('seeagents.push-retry') ? null : JSON.stringify({ active: a.desktop, hosts: [a] }), setItem: vi.fn(), removeItem: vi.fn() });
+  vi.stubGlobal('window', { PushManager: class {} });
+  vi.stubGlobal('navigator', { serviceWorker: { ready: Promise.resolve({ pushManager: { getSubscription: async () => sub, subscribe } }) } });
+  vi.stubGlobal('Notification', { requestPermission: async () => 'granted' });
+  const fetch = vi.fn(async (url: string) => url.endsWith('/v1/vapid') ? { ok: true, json: async () => ({ public_key: b64(key) }) } : { ok: false });
+  vi.stubGlobal('fetch', fetch);
+  try {
+    vi.resetModules();
+    const { enablePush } = await import('./phone');
+    expect(await enablePush()).toBe(false);
+    expect(unsubscribe).not.toHaveBeenCalled();
+    expect(subscribe).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/v1/push/d_a'), expect.anything());
+  } finally { vi.unstubAllGlobals(); }
+});

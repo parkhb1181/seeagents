@@ -1,5 +1,5 @@
 # Build:  docker build -t seeagents-relay relay/
-# Run:    docker run -p 8080:8080 -v relay-data:/data seeagents-relay
+# Run:    docker run -p 8080:8080 -v relay-data:/data -v "$PWD/web/dist:/web:ro" seeagents-relay --static-dir /web
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./

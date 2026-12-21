@@ -1,10 +1,14 @@
+![SeeAgents: every agent session in one window](docs/brand/banner.png)
+
 # SeeAgents
 
 [한국어](README.ko.md) · [Download](https://github.com/parkhb1181/seeagents/releases/latest) · [Changelog](CHANGELOG.md)
 
 SeeAgents is a desktop app for Claude Code, Codex and Antigravity (Gemini). Open sessions from different projects side by side, check which agent is waiting for an answer, and see how much quota each account has left.
 
-![A Claude Code session waiting for approval beside a Codex session with a failed test run. The sidebar shows projects and account limits.](docs/brand/workspace.jpg)
+![A session waiting for approval beside one that is still running. The sidebar shows projects and the quota left on each account.](docs/brand/workspace.jpg)
+
+<sub>Screenshots use demo data.</sub>
 
 ## Install
 
@@ -19,6 +23,22 @@ Open SeeAgents on the computer where you run your agents. It reads their local s
 - Click the robot at the bottom of the sidebar to see running agents and their subagents. Select one to read its activity. For a session SeeAgents runs, you can answer a pending approval in the app.
 - Type `/` in the message box for the commands available in that session. For example, once the current turn and any queued messages finish, `/handoff claude` starts a Claude session in the same project with context from the conversation. The earlier messages stay in the chat.
 - **Accounts · limits** shows the remaining quota and reset times each provider reports. **Usage** counts tokens from local session logs and estimates what those tokens would cost at API prices.
+
+### Review changes
+
+![A side-by-side diff with a review note under a changed line](docs/brand/review.jpg)
+
+Open **Review Git changes** in a pane to stage, discard or commit files. Click beside a line to leave a note. Notes stay after a restart or a change of agent until you put them in the message.
+
+### Hand a conversation to another agent
+
+![The handoff dialog lists the folder, branch and number of uncommitted files](docs/brand/handoff.jpg)
+
+Pick another agent in the model menu. Before it starts, you see which folder and branch it will work in and how many files are uncommitted.
+
+### Compare accounts
+
+![Accounts ranked by remaining quota, with reset times and run-out warnings](docs/brand/accounts.jpg)
 
 ## Local sessions and phone access
 

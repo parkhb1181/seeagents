@@ -178,6 +178,7 @@ export function GitBar({
             className="input"
             rows={2}
             value={commitMsg}
+            readOnly={draft?.kind === 'commit'}
             aria-label={t('git.commitPlaceholder')}
             placeholder={fallbackTitle}
             onChange={(e) => setCommitMsg(e.target.value)}
@@ -189,7 +190,7 @@ export function GitBar({
             disabled={busy || blocked || !!draft}
             onClick={() =>
               act(api.gitCommit(pane.provider, pane.id, commitMsg.trim() || fallbackTitle, staged && stagedOnly), (v) => {
-                setCommitMsg('');
+                setCommitMsg((now) => now === commitMsg ? '' : now);
                 return t('git.committed', { sha: v.commit });
               })
             }
@@ -209,8 +210,8 @@ export function GitBar({
             <GitPullRequest size={13} aria-hidden="true" /> {t('git.openPr')}
           </Button>
           {prForm && <div className="git-pr-form">
-            <input className="input" aria-label={t('git.prTitle')} placeholder={t('git.prTitle')} value={prTitle} onChange={(e) => setPrTitle(e.target.value)} />
-            <textarea className="input" aria-label={t('git.prBody')} placeholder={t('git.prBody')} rows={3} value={prBody} onChange={(e) => setPrBody(e.target.value)} />
+            <input className="input" aria-label={t('git.prTitle')} placeholder={t('git.prTitle')} readOnly={draft?.kind === 'pr'} value={prTitle} onChange={(e) => setPrTitle(e.target.value)} />
+            <textarea className="input" aria-label={t('git.prBody')} placeholder={t('git.prBody')} rows={3} readOnly={draft?.kind === 'pr'} value={prBody} onChange={(e) => setPrBody(e.target.value)} />
             <div className="review-actions">
               <Button disabled={busy || blocked || !!draft} onClick={() => void requestDraft('pr')}>{t('git.draftPr')}</Button>
               <Button variant="primary" disabled={busy || blocked || !!draft || !prTitle.trim()} onClick={() => setConfirm('pr')}>{t('git.openPr')}</Button>

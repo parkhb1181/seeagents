@@ -132,8 +132,8 @@ is redirected into that app's private `Packages\…\LocalCache` folder and is no
 
 1. **Start**: the main window opens on the workspace; `GET http://127.0.0.1:4747/api/health` answers (another
    port if 4747 was taken; see `server.json` in the data directory).
-2. **Tray face**: idle with no agents; start an agent in a terminal → half-closed eyes; let it ask for permission
-   → startled face with "!"; when it finishes → "^^" for about ten seconds. The tooltip reads like
+2. **Tray icon**: shows the face, or the remaining quota when that is chosen in Settings. Start an agent in a
+   terminal, then let it ask for permission. The tooltip reads like
    "SeeAgents — 2 running · 1 needs input" in the app language. Check 100 %, 150 % and 200 % display scaling.
 3. **Popover**: left click opens a 380×600 panel next to the tray icon, fully on screen (also with the taskbar on
    the left, the right or the top, and on a second monitor); clicking elsewhere hides it; clicking the icon again

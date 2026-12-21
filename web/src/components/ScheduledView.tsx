@@ -2,7 +2,7 @@ import { SegmentButton, SegmentedControl, IconButton, InlineError, Button } from
 import { useEffect, useRef, useState } from 'react';
 import { Pencil, Play, Plus, Trash2 } from 'lucide-react';
 import { api } from '../api';
-import { scheduleError, scheduleInput } from '../lib/schedule';
+import { SCHEDULES_CHANGED, scheduleError, scheduleInput } from '../lib/schedule';
 import { useT } from '../i18n';
 import type { BoardProvider, Schedule, ScheduleWhen } from '../types';
 import { Dialog, ProviderMark, Skeleton, StateCard, Switch, ConfirmDialog } from './ui';
@@ -52,17 +52,23 @@ export function ScheduledView({ folders }: { folders: string[] }) {
   const [listError, setListError] = useState<unknown>(null);
   const pending = useRef(new Set<string>());
   const [running, setRunning] = useState(new Set<string>());
-  const load = () => api.getSchedules().then(
-    rows => { setList(rows); setListError(null); },
-    (e: unknown) => setListError(e ?? new Error('error')),
-  );
+  // A list asked for before a change must not undo it on screen.
+  const asked = useRef(0);
+  const load = () => {
+    const seq = ++asked.current;
+    return api.getSchedules().then(
+      rows => { if (seq === asked.current) { setList(rows); setListError(null); } },
+      (e: unknown) => { if (seq === asked.current) setListError(e ?? new Error('error')); },
+    );
+  };
+  const changed = () => { asked.current++; window.dispatchEvent(new Event(SCHEDULES_CHANGED)); };
   useEffect(() => {
     load();
     const id = setInterval(load, 30_000);
     return () => clearInterval(id);
   }, []);
   const replace = (s: Schedule) => setList((l) => (l ?? []).map((x) => (x.id === s.id ? s : x)));
-  const act = (p: Promise<Schedule>) => p.then(s => { replace(s); setError(null); }, (e: unknown) => setError(e ?? new Error('error')));
+  const act = (p: Promise<Schedule>) => p.then(s => { changed(); replace(s); setError(null); }, (e: unknown) => setError(e ?? new Error('error')));
   const toggle = (s: Schedule, on: boolean) => {
     if (on && pastOnce(s.when)) {
       setEditing({ ...s, enabled: true });
@@ -129,9 +135,11 @@ export function ScheduledView({ folders }: { folders: string[] }) {
           initial={editing === 'new' ? null : editing}
           folders={folders}
           onClose={() => setEditing(null)}
-          onSaved={() => {
+          onSaved={(open) => {
             setError(null);
-            setEditing(null);
+            // Closed while saving: another form may be open by now.
+            if (open) setEditing(null);
+            changed();
             load();
           }}
         />
@@ -140,7 +148,7 @@ export function ScheduledView({ folders }: { folders: string[] }) {
         <ConfirmDialog title={t('library.deleteTitle')} onClose={() => setDeleting(null)}
           confirmLabel={t('library.delete')}
           onConfirm={() => api.deleteSchedule(deleting.id).then(
-            () => { setDeleting(null); setError(null); load(); },
+            () => { setDeleting(null); setError(null); changed(); load(); },
             (e: unknown) => setError(e ?? new Error('error')),
           )}>
           <p>{t('library.deleteBody', { name: deleting.name })}</p>
@@ -157,6 +165,11 @@ function toLocalInput(iso: string): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+/** The field shows minutes only: an untouched time keeps its seconds, so it is not a new time. */
+export function onceAt(field: string, saved: ScheduleWhen | undefined): string {
+  return saved?.kind === 'once' && toLocalInput(saved.at) === field ? saved.at : field;
+}
+
 export function ScheduleForm({
   initial,
   folders,
@@ -166,9 +179,12 @@ export function ScheduleForm({
   initial: Schedule | null;
   folders: string[];
   onClose: () => void;
-  onSaved: () => void;
+  /** `open`: whether this form is still the one on screen. */
+  onSaved: (open: boolean) => void;
 }) {
   const { t } = useT();
+  const open = useRef(false);
+  useEffect(() => { open.current = true; return () => { open.current = false; }; }, []);
   const models = useModelCatalog('mount');
   const { settings } = useSettings();
   // Agents turned off in Settings are not offered (their sessions are not on the board);
@@ -192,7 +208,7 @@ export function ScheduleForm({
   const when = (): ScheduleWhen => {
     switch (kind) {
       case 'once':
-        return { kind, at };
+        return { kind, at: onceAt(at, w) };
       case 'daily':
         return { kind, time };
       case 'weekly':
@@ -223,7 +239,7 @@ export function ScheduleForm({
       && Date.parse(initial.when.at) !== Date.parse(input.when.at)
       && (initial.last_run || initial.last_error);
     const payload = rescheduled ? { ...input, enabled: true } : input;
-    (initial ? api.updateSchedule(initial.id, payload) : api.createSchedule(payload)).then(onSaved, (e) => {
+    (initial ? api.updateSchedule(initial.id, payload) : api.createSchedule(payload)).then(() => onSaved(open.current), (e) => {
       setError(errText(e) === 'past_time' ? t('library.err.future') : scheduleError(t, e));
       setBusy(false);
     });
@@ -235,7 +251,7 @@ export function ScheduleForm({
           <span>{t('library.name')}</span>
           <input className="input" value={name} placeholder={t('library.namePlaceholder')} onChange={(e) => setName(e.target.value)} />
         </label>
-        <ProviderField options={providers} value={provider} onChange={(p) => { setProvider(p); setModel(''); setEffort(''); }} />
+        <ProviderField options={providers} value={provider} onChange={(p) => { if (p !== provider) { setProvider(p); setModel(''); setEffort(''); } }} />
         <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />
         <label className="field">
           <span>{t('library.prompt')}</span>

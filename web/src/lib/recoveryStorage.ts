@@ -7,6 +7,7 @@ import { currentToken } from './auth';
 
 let desktopKey: Uint8Array | undefined;
 let loading: Promise<void> | undefined;
+let retries = 0;
 const encoder = new TextEncoder();
 
 export function prepareRecovery(): Promise<void> {
@@ -23,7 +24,12 @@ export function prepareRecovery(): Promise<void> {
         if (key.length === 32) desktopKey = key;
       }
     } catch { /* The backend journal also preserves submitted messages. */ }
-    finally { clearTimeout(timer); loading = undefined; }
+    finally {
+      clearTimeout(timer);
+      loading = undefined;
+      // The app opens without the key when the server is slow; drafts need it later too.
+      if (!desktopKey && retries < 10) setTimeout(() => void prepareRecovery(), 3000 * ++retries);
+    }
   })();
 }
 

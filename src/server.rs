@@ -481,6 +481,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     crate::attachments::init(&data_dir);
     crate::search_index::init(&data_dir);
     crate::worktree_setup::init(&data_dir);
+    owned::open();
     // Before anything can spawn an owned process: what the last run left behind.
     let previous_owned = owned::registry::init(&data_dir);
     if opts.log_to_file || opts.log_to_stdout {
@@ -1456,6 +1457,16 @@ fn resolve_web_dist(exe: &std::path::Path) -> Option<PathBuf> {
     if installed.join("index.html").is_file() {
         return Some(installed);
     }
+    // The desktop app's own bundle: `Contents/Resources/web` on macOS, `web` beside the
+    // program on Windows (`resources` in tauri.conf.json).
+    let bundled = if parent.file_name().is_some_and(|n| n == "MacOS") {
+        parent.parent()?.join("Resources/web")
+    } else {
+        parent.join("web")
+    };
+    if bundled.join("index.html").is_file() {
+        return Some(bundled);
+    }
     // A binary built in this checkout can serve the UI built alongside its
     // sources. An installed binary must never search its working directory or
     // arbitrary ancestors of its installation for pages to authenticate.
@@ -2303,6 +2314,17 @@ async fn get_claude_login(
         found.push(acc);
     }
     let (added, _) = merge_discovered(&state, found).await;
+    // Signed in, but the account could not be read or saved: the next poll tries again.
+    let saved = state.store.snapshot().await.accounts.iter().any(|a| {
+        a.provider == ProviderKind::Claude
+            && a.email
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case(&email))
+    });
+    if !saved {
+        tracing::warn!("a new Claude login could not be read or saved yet");
+        return Json(serde_json::json!({ "status": "waiting" })).into_response();
+    }
     Json(serde_json::json!({
         "status": "completed",
         "email": email,
@@ -4279,6 +4301,8 @@ async fn ack_live_reply(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let journal = recovery(&state);
+    // Replies are kept under the lower-case name.
+    let provider = provider.to_ascii_lowercase();
     match tokio::task::spawn_blocking(move || {
         journal.acknowledge_reply(&format!("{provider}:{id}"), ack.generation, ack.version)
     })
@@ -5150,6 +5174,19 @@ mod tests {
         std::fs::create_dir_all(&bundled).unwrap();
         std::fs::write(bundled.join("index.html"), "bundled").unwrap();
         assert_eq!(resolve_web_dist(&exe), Some(bundled));
+        // The desktop app's bundle, as each system lays it out.
+        for (program, web) in [
+            (
+                "App.app/Contents/MacOS/seeagents",
+                "App.app/Contents/Resources/web",
+            ),
+            ("win/seeagents.exe", "win/web"),
+        ] {
+            let web = dir.join(web);
+            std::fs::create_dir_all(&web).unwrap();
+            std::fs::write(web.join("index.html"), "app").unwrap();
+            assert_eq!(resolve_web_dist(&dir.join(program)), Some(web));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1721,6 +1721,8 @@
   box-shadow: var(--shadow-popover);
 }
 html.mask .tx-user,
+html.mask .queue-message,
+html.mask .temporary-user,
 html.mask .md,
 html.mask .tx-cmd-list,
 html.mask .sub-log,
@@ -1728,6 +1730,8 @@ html.mask .needs-ask {
   filter: blur(5px);
 }
 html.mask .tx-user:hover,
+html.mask .queue-message:hover,
+html.mask .temporary-user:hover,
 html.mask .md:hover,
 html.mask .tx-cmd-list:hover,
 html.mask .sub-log:hover,
@@ -4645,6 +4649,55 @@ body.is-tray {
   text-align: left;
   white-space: pre-wrap;
   cursor: pointer;
+}
+
+.review-outdated {
+  margin-bottom: var(--space-4);
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+}
+.review-outdated ul {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin: var(--space-3) 0 0;
+  padding: 0;
+  list-style: none;
+}
+.review-outdated li {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+.review-outdated li > .grow {
+  min-width: 0;
+}
+.review-outdated code,
+.review-outdated-note {
+  display: block;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.review-outdated code {
+  color: var(--text-2);
+}
+.handoff-folder {
+  display: grid;
+  gap: var(--space-2);
+  margin: var(--space-3) 0;
+}
+.handoff-folder > div {
+  display: grid;
+  grid-template-columns: 9em minmax(0, 1fr);
+  gap: var(--space-3);
+}
+.handoff-folder dt {
+  color: var(--text-2);
+}
+.handoff-folder dd {
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 
 /* A session stopped on a usage limit. */

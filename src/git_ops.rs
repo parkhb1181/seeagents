@@ -411,7 +411,7 @@ pub async fn hunk_dir(
     let p = spec(path);
     // The diff runs without content filters: for an LFS (or other filtered) file a
     // hunk is pointer text against real content, and applying it would write that.
-    if action != Action::Unstage && filtered(dir, &p).await? {
+    if action != Action::Unstage && filtered(&toplevel(dir).await?, path).await? {
         return Err("filtered".into());
     }
     let mut args = vec![
@@ -483,9 +483,10 @@ pub async fn hunk_dir(
     Ok(outcome)
 }
 
-/// Whether the repository's attributes give `spec` a content filter (Git LFS, …).
-async fn filtered(dir: &Path, spec: &str) -> Result<bool, String> {
-    let out = git(dir, &["check-attr", "-z", "filter", "--", spec]).await?;
+/// Whether the attributes of the repository at `root` give the file `path` (a plain
+/// name, not a pathspec) a content filter (Git LFS, …).
+async fn filtered(root: &Path, path: &str) -> Result<bool, String> {
+    let out = git(root, &["check-attr", "-z", "filter", "--", path]).await?;
     let value = out.split(|b| *b == 0).nth(2).unwrap_or_default();
     Ok(!matches!(value, b"" | b"unspecified" | b"unset"))
 }

@@ -367,3 +367,15 @@ it('retains the record key for the send-scroll target when the file is ahead of 
   expect(projection.visible).toEqual([]);
   expect(projection.records.get(12)).toBe('20:0');
 });
+
+it('gives the one record to the send the server accepted, not to an unconfirmed copy before it', () => {
+  const list: Pending[] = [
+    { ...base, id: 1, text: 'same words', state: 'unconfirmed' },
+    { ...base, id: 2, text: 'same words', at: 2000 },
+  ];
+  const record = { offset: 5, index: 0, kind: 'user' as const, text: 'same words', file: '', failed: false, timestamp: new Date(2500).toISOString() };
+  const left = reconcilePending(list, K, [record]);
+  expect(left.map(p => [p.id, p.state])).toEqual([[1, 'unconfirmed']]);
+  // The same record must not settle the unconfirmed one at the next poll either.
+  expect(reconcilePending(left, K, [record]).map(p => p.id)).toEqual([1]);
+});

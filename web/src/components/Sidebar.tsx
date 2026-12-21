@@ -6,6 +6,7 @@ import { expressionFor, folderOf, groupByProject, isBackgroundAgentSession, isUn
 import { useBoard, useSessionMeta, useSettings } from '../state/app';
 import { maskEmails } from '../lib/format';
 import { api } from '../api';
+import { MOD } from './Shortcuts';
 import { phoneMode } from '../lib/phone';
 import type { BoardSession, BoardProvider, PaneRef, SessionMeta, Settings } from '../types';
 import { HistorySessionRow, PastSessions } from './History';
@@ -404,7 +405,7 @@ export const Sidebar = memo(function Sidebar({
           value={query}
           placeholder={t('sidebar.search')}
           aria-label={t('sidebar.search')}
-          aria-keyshortcuts="Control+K"
+          aria-keyshortcuts={MOD === '⌘' ? 'Meta+K' : 'Control+K'}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
@@ -417,7 +418,7 @@ export const Sidebar = memo(function Sidebar({
             }
           }}
         />
-        {!stack && <kbd aria-hidden="true">Ctrl K</kbd>}
+        {!stack && <kbd aria-hidden="true">{MOD} K</kbd>}
       </div>
       {!onPhone && !stack && trimmed.length >= 2 && (
         <button type="button" className="search-all" onClick={searchConversations}>
@@ -559,7 +560,7 @@ export const Sidebar = memo(function Sidebar({
       </div>
       {foot}
       {pinDialog && <PinGroupDialog action={pinDialog} onClose={() => setPinDialog(null)} />}
-      {folderError && <Dialog title={t('sidebar.openFolder')} onClose={() => setFolderError(null)}><InlineError>{folderError}</InlineError></Dialog>}
+      {folderError && <Dialog title={t(folderError === t('composer.focusFail') ? 'composer.goWindow' : 'sidebar.openFolder')} onClose={() => setFolderError(null)}><InlineError>{folderError}</InlineError></Dialog>}
       {worktreeCwd && <WorktreesDialog cwd={worktreeCwd} sessions={sessions} onOpen={onOpen} onClose={() => setWorktreeCwd(null)} />}
       {trashing && (
         <ConfirmDialog title={t('sidebar.trashTitle')} onClose={() => openTrash(null)}

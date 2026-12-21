@@ -1059,18 +1059,7 @@ impl Remote {
             .filter(|u| !u.is_empty())
         {
             None => None,
-            Some(u) => {
-                let ok = url::Url::parse(&u).is_ok_and(|p| {
-                    p.scheme() == "https"
-                        || (p.scheme() == "http"
-                            && p.host_str()
-                                .is_some_and(|h| h == "127.0.0.1" || h == "localhost"))
-                });
-                if !ok {
-                    return Err(RemoteError::BadRelay);
-                }
-                Some(u)
-            }
+            Some(u) => Some(relay_origin(&u).ok_or(RemoteError::BadRelay)?),
         };
         let enabled = {
             let mut inner = self.lock();
@@ -2695,6 +2684,47 @@ async fn lan_events(
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
         .into_response()
+}
+
+/// The relay address as a browser writes its origin (lower-case host, no default port).
+/// The phone pairs only when both are the same text, so a path or a query, which an
+/// origin cannot hold, is refused here instead of failing later on the phone.
+fn relay_origin(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    let local = matches!(url.host_str()?, "127.0.0.1" | "localhost");
+    let plain = url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none();
+    (plain && (url.scheme() == "https" || (url.scheme() == "http" && local)))
+        .then(|| url.origin().ascii_serialization())
+}
+
+#[cfg(test)]
+mod relay_origin_tests {
+    use super::relay_origin;
+
+    #[test]
+    fn a_relay_address_is_stored_as_the_browser_origin() {
+        let ok = |raw: &str| relay_origin(raw).unwrap();
+        assert_eq!(ok("https://Relay.Example:443"), "https://relay.example");
+        assert_eq!(
+            ok("https://relay.example:8443/"),
+            "https://relay.example:8443"
+        );
+        assert_eq!(ok("http://127.0.0.1:8080"), "http://127.0.0.1:8080");
+        for raw in [
+            "http://relay.example",
+            "https://relay.example/path",
+            "https://relay.example/?a=1",
+            "https://user:pw@relay.example",
+            "ftp://localhost",
+            "relay.example",
+        ] {
+            assert_eq!(relay_origin(raw), None, "{raw}");
+        }
+    }
 }
 
 #[cfg(test)]

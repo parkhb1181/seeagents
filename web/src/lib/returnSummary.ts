@@ -44,6 +44,8 @@ export function summarizeReturn(events: ChatEvent[], cursor: VisitCursor, hasOld
       }
     } else failures.add(key);
   });
+  // A command the user stopped is recorded as a failed result first.
+  for (const b of blocks) if (b.kind === 'commands') for (const item of b.items) if (item.stopped) failures.delete(item.key);
   summary.files = files.size;
   summary.failures = failures.size;
   const first = failures.values().next().value;

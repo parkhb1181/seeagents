@@ -20,7 +20,8 @@ import { shownInPane } from '../lib/approvals';
 import type { LibraryView } from '../components/LibraryNav';
 import { clearNewSessionDraft, isDraftPane, newDraftPane } from '../lib/draftPane';
 import { focusedFolder, newSessionDefaults } from '../lib/newSessionDefaults';
-import { columnsThatFit, visibleColumns } from '../lib/paneWindow';
+import { columnsThatFit, splitterWidth, visibleColumns } from '../lib/paneWindow';
+import { readDraft } from '../lib/composerDraft';
 import { maskEmails } from '../lib/format';
 import type { ApprovalOrigin } from '../components/Approvals';
 import { usePaneLimit } from '../lib/displayPanes';
@@ -405,7 +406,10 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       if (suppressClick.current) return;
       setLibraryView(null);
       expectArrival(ref);
-      dispatch({ type: 'open', ref });
+      const { panes, focus: at } = layoutRef.current;
+      const here = panes[at];
+      const draft = here && isDraftPane(here) ? readDraft(here.id) : undefined;
+      dispatch({ type: 'open', ref, keepFocused: Boolean(draft?.text.trim()) });
       // On a phone-sized screen the list covers the pane: get it out of the way.
       if (window.matchMedia('(max-width: 760px)').matches) dispatch({ type: 'sidebar', open: false });
     },
@@ -765,8 +769,11 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       const chat = conversations.get(paneKey(pane));
       return chat && sessionKey(chat.head) !== paneKey(pane);
     });
-    if (index >= 0) switchPane(index, conversations.get(paneKey(layout.panes[index]))!.head);
-  }, [restored, layout.panes, conversations, switchPane]);
+    if (index < 0) return;
+    const { head } = conversations.get(paneKey(layout.panes[index]))!;
+    expectArrival(head);
+    dispatch({ type: 'follow', index, ref: head });
+  }, [restored, layout.panes, conversations, expectArrival]);
   const toggleSidebar = useCallback(() => dispatch({ type: 'sidebar' }), []);
   // A new session starts in the folder of the session in view (see NewSessionPane).
   const draftFolders = useRef(new Map<string, string>());
@@ -848,10 +855,12 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
   const slotPrefix = useId();
   // Too narrow for every column: show the ones that fit around the focused one (no sideways scroll).
   const focusCol = columns.findIndex((c) => focus >= c.start && focus < c.start + c.panes.length);
-  const fit = single || narrow || phone ? Infinity : columnsThatFit(panesWidth);
+  const fit = single || narrow || phone ? Infinity : columnsThatFit(panesWidth, undefined, splitterWidth());
   const shownCols = visibleColumns(columns.length, fit, focusCol, windowStart.current);
   windowStart.current = shownCols.start;
   const colHidden = (c: number) => c < shownCols.start || c >= shownCols.end;
+  // A pane in a hidden column cannot show its approval: the bar on top has to.
+  const visibleKeys = new Set(columns.slice(shownCols.start, shownCols.end).flatMap((c) => c.panes.map(paneKey)));
   let main;
   if (count === 0 && !board.data && board.loading) {
     main = (
@@ -983,7 +992,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         <main id="main" className="panes-wrap" inert={!solo && narrow && layout.sidebarOpen}>
           {blockedLink && <a className="banner" href={soloHash(blockedLink.provider, blockedLink.id)} target="_blank" rel="noopener"
             onClick={() => setBlockedLink(null)}>{t('sidebar.openWindow')} · {byKey.get(paneKey(blockedLink))?.title ?? blockedLink.id}</a>}
-          {!phone && <ApprovalsBar initial={initialApprovals ?? undefined} origin={approvalOrigin} skip={libraryView ? undefined : (a) => shownInPane(a, (narrow || single) ? { has: key => key === focusedKey } : paneNumbers)} />}
+          {!phone && <ApprovalsBar initial={initialApprovals ?? undefined} origin={approvalOrigin} skip={libraryView ? undefined : (a) => shownInPane(a, (narrow || single) ? { has: key => key === focusedKey } : visibleKeys)} />}
           {!solo && <TabStrip panelPrefix={slotPrefix} panes={layout.panes} focus={focus} max={paneLimit}
             byKey={byKey} terminalStates={terminalStates} sessions={sessions} folders={folders} onFocus={tabFocus}
             onArrange={phone || narrow || libraryView ? undefined : () => {

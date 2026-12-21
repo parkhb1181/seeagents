@@ -729,7 +729,7 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
 
             // Known before the first message (see `can_suggest`).
             if settings::current().sessions.prompt_suggestions
-                && let Some(bin) = crate::platform::find_cli_binary("claude")
+                && let Some(bin) = sessions::find_cli_binary("claude")
             {
                 owned::stream::can_suggest(&bin);
             }
@@ -760,7 +760,7 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
                 }
             }
             let discovered = discover_enabled(&st, true, true).await;
-            let (added, updated) = merge_discovered(&st, discovered).await;
+            let (added, updated) = merge_discovered(&st, discovered, false).await;
             tracing::info!(added, updated, "startup login discovery");
             refresh_all_accounts(&st).await;
         }));
@@ -781,7 +781,7 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
                     .filter(|acc| !known.accounts.iter().any(|a| a.id == acc.id))
                     .collect();
                 if !new.is_empty() {
-                    let (added, _) = merge_discovered(&st, new).await;
+                    let (added, _) = merge_discovered(&st, new, false).await;
                     tracing::info!(added, "new local login found");
                 }
             }
@@ -1834,11 +1834,21 @@ struct DiscoverReq {
 
 /// Add newly found local logins and refresh the credentials of known ones, keeping
 /// what the user set by hand (label, billing, notes, banked resets).
-async fn merge_discovered(state: &AppState, discovered: Vec<AccountRecord>) -> (usize, usize) {
+/// `asked`: the user started this search; otherwise accounts they removed stay out.
+async fn merge_discovered(
+    state: &AppState,
+    discovered: Vec<AccountRecord>,
+    asked: bool,
+) -> (usize, usize) {
     let mut added = 0usize;
     let mut updated = 0usize;
     for acc in discovered {
-        match state.store.merge_discovered_account(acc).await {
+        let merged = if asked {
+            state.store.merge_discovered_account(acc).await
+        } else {
+            state.store.merge_found_account(acc).await
+        };
+        match merged {
             Ok(Some(true)) => added += 1,
             Ok(Some(false)) => updated += 1,
             Ok(None) => {}
@@ -1889,7 +1899,7 @@ async fn post_discover(
     // The user asked for this search: agy may be asked again after a sign-in.
     providers::antigravity::allow_agy_retry();
     let discovered = discover_enabled(&state, include_keychain, false).await;
-    let (added, updated) = merge_discovered(&state, discovered).await;
+    let (added, updated) = merge_discovered(&state, discovered, true).await;
 
     let persisted = state.store.snapshot().await;
     let news_snap = state.news.read().await.clone();
@@ -2326,24 +2336,37 @@ async fn get_claude_login(
         providers::sync_account(&state.http, &mut acc).await;
         found.push(acc);
     }
-    let removed = state.store.snapshot().await.removed_logins;
-    let (mut added, mut saved) = (0usize, false);
+    let (mut added, mut saved, mut by_hand) = (0usize, false, false);
     for acc in found {
         let signed_in = acc
             .email
             .as_deref()
             .is_some_and(|e| e.eq_ignore_ascii_case(&email));
-        if !signed_in && removed.iter().any(|r| r.matches(&acc)) {
-            continue;
-        }
         // An account of that name saved earlier proves nothing about this login.
-        match state.store.merge_discovered_account(acc).await {
+        let merged = if signed_in {
+            state.store.merge_discovered_account(acc.clone()).await
+        } else {
+            state.store.merge_found_account(acc.clone()).await
+        };
+        match merged {
+            Ok(None) if signed_in => {
+                // Known already. One entered by hand has no login to run sessions with.
+                let usable = state.store.snapshot().await.accounts.iter().any(|a| {
+                    a.source != crate::models::AccountSource::Manual
+                        && crate::models::same_login(a, &acc)
+                });
+                saved |= usable;
+                by_hand |= !usable;
+            }
             Ok(result) => {
                 added += usize::from(result == Some(true));
                 saved |= signed_in;
             }
             Err(error) => tracing::warn!(%error, "discovered account could not be saved"),
         }
+    }
+    if by_hand && !saved {
+        return Json(serde_json::json!({ "status": "by_hand", "email": email })).into_response();
     }
     // Signed in, but the account could not be read or saved: the next poll tries again.
     if !saved {

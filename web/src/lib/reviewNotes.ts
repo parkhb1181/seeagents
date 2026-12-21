@@ -1,7 +1,7 @@
 /** Line notes of the review pane: kept until sent, across restarts and handoffs. */
 import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from 'react';
 import type { DiffFile, DiffLine, LineNote } from './diff';
-import { newReceiptId, savedValue, saveValue } from './recoveryStorage';
+import { newReceiptId, savedValue, savedValueKey, saveValue } from './recoveryStorage';
 
 export type ReviewNotes = Map<string, LineNote>;
 
@@ -16,6 +16,17 @@ export const freeKey = (notes: ReviewNotes, key: string) => (notes.has(key) ? `$
 const kept = new Map<string, ReviewNotes>();
 const watchers = new Map<string, Set<() => void>>();
 const slot = (session: string) => 'review-notes:' + session;
+
+// Another window changed, sent or moved a session's notes: this one must not go on with,
+// or move, its older copy.
+export function otherWindowSaved(key: string | null): void {
+  for (const session of new Set([...kept.keys(), ...watchers.keys()])) {
+    if (key !== null && savedValueKey(slot(session)) !== key) continue;
+    kept.delete(session);
+    for (const refresh of watchers.get(session) ?? []) refresh();
+  }
+}
+if (typeof window !== 'undefined') window.addEventListener('storage', e => otherWindowSaved(e.key));
 
 export function readNotes(session: string): ReviewNotes {
   const current = kept.get(session);

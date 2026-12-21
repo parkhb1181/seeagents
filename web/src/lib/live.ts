@@ -582,3 +582,12 @@ export function sseFrames(buffer: string): { data: string[]; ids: string[]; rest
   }
   return { data, ids, rest: buffer.slice(start) };
 }
+
+/**
+ * A suggested next message the composer may offer. One it would run as a shell command
+ * (`!…`) or an app command (`/…`) is not offered: Tab and Enter must only ever send text.
+ */
+export const offeredText = (text?: string): string | undefined => {
+  const next = text?.trim();
+  return next && !/^[!/]/.test(next) ? next : undefined;
+};

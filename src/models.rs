@@ -422,6 +422,17 @@ impl RemovedLogin {
         }
         self.id == other.id
     }
+
+    /// `matches` by more than an id another login of the same app may have by now: when
+    /// not, the account has to be identified first.
+    pub fn surely_matches(&self, account: &AccountRecord) -> bool {
+        let other = Self::of(account);
+        let unnamed = self.email.is_none() && self.external_account_id.is_none();
+        self.matches(account)
+            && (unnamed
+                || self.email.is_some() && other.email.is_some()
+                || self.external_account_id.is_some() && other.external_account_id.is_some())
+    }
 }
 
 pub(crate) fn same_login(a: &AccountRecord, b: &AccountRecord) -> bool {

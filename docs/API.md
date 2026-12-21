@@ -175,7 +175,7 @@ Body: a partial `Settings` object. Returns the full object after the change.
 | `layout.view`, `panes`, `focus`, `sidebarOpen` | `split` or `single`, up to 16 session `{provider,id}` or terminal `{provider:"terminal",id,cwd}` panes, a zero-based index (0 if empty), boolean | saved pane layout |
 | `layout.rows`, `sizes`, `heights` | arrays of positive integers, omitted when empty | `rows` gives the number of panes per column and sums to the pane count (default one per column). `sizes` has one width per column and `heights` one height per pane. Weights are 1–10000 and default to equal. |
 | `launchAtLogin` | bool | under the desktop app, the app sets the OS login item (macOS and Windows); a standalone server applies it on macOS only (LaunchAgent) |
-| `providers.*` | bool | filters board providers and accepted discovery results. Discovery probes providers before filtering. Bulk refresh skips disabled providers and accounts. Refresh by account ID calls the provider directly. |
+| `providers.*` | bool | filters board providers and accepted discovery results. Discovery probes providers before filtering. Bulk refresh skips disabled providers and accounts. Refresh by account ID answers `409 provider_disabled` for a provider that is off. |
 | `credentialVault` | bool | off = discovery never reads the OS credential store |
 | `autoDelegate`, `phoneApprovals` | bool | manages the cross-agent delegation skill and the Claude Code phone approval hook, respectively |
 | `phoneNotify.*` | bool | selects which notices trigger phone pushes and whether to push while the user is active |
@@ -497,7 +497,7 @@ the shell, or shutting down the server ends it. Terminal routes are desktop/loca
 | `POST /api/accounts` | `{ provider, label, email?, plan?, native_app_note?, task_tags?, billing?, session_remaining?, session_resets_at?, weekly_remaining?, weekly_resets_at?, manual_banked_resets? }` | `201 { id }` |
 | `PATCH /api/accounts/{id}` | optional `label, plan, native_app_note, task_tags, enabled, billing, manual_banked_resets` and manual quota windows (below) | `200` empty body, `404` |
 | `DELETE /api/accounts/{id}` | | `200`, `404` |
-| `POST /api/accounts/{id}/refresh?lang=` | | refresh by ID also attempts sync for a disabled account or provider → `DashboardResponse`, `404` for an unknown ID |
+| `POST /api/accounts/{id}/refresh?lang=` | | refresh by ID also syncs a disabled account → `DashboardResponse`; `404` for an unknown ID, `409 provider_disabled` when its provider is off |
 | `POST /api/news/refresh` | | `NewsSnapshot` |
 | `POST /api/promos` | `{ provider?, title, description, event_type, expires_at?, url? }` | `201 PromoEvent` |
 | `DELETE /api/promos/{id}` | | `200`, `404` |

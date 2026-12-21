@@ -23,12 +23,11 @@ async fn closed_thread_releases_its_pending_turn_and_is_resumed_on_next_send() {
             .await;
         server.barrier().await;
         assert!(crate::approvals::waiting("codex", THREAD));
-        state()
-            .threads
-            .get_mut(THREAD)
-            .unwrap()
-            .queued
-            .push_back(("later".into(), Choice::default()));
+        state().threads.get_mut(THREAD).unwrap().queued.push_back((
+            "later".into(),
+            Choice::default(),
+            None,
+        ));
 
         server
             .emit(json!({"method": "thread/closed", "params": {"threadId": THREAD}}))

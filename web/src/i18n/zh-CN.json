@@ -515,6 +515,7 @@
     "claudeCliManual": "无法打开终端。请在终端中运行此命令，用 Claude Code 登录。",
     "claudeCliMissing": "未安装 Claude Code（`claude` 命令）。安装后请在终端中运行此命令。",
     "claudeCliWaiting": "正在等待登录完成…",
+    "claudeCliByHand": "已以 {email} 登录，但手动输入的账号中已有相同邮箱。请先删除该账号，再重新添加。",
     "claudeCliDone": "已连接：{email}"
   },
   "edit": {
@@ -679,7 +680,7 @@
     "delegate": "自动跨模型委派",
     "delegateDesc": "Claude Code 和 Codex 会自动把审查和独立任务交给对方（只返回简短答复，选择剩余额度更多的一方）。开启时会在 ~/.claude 和 ~/.codex 写入技能文件，关闭时删除。",
     "suggest": "推荐下一条消息",
-    "suggestDesc": "Claude 每轮回复结束后，在输入框上方显示可能的下一条消息。会多用少量额度。更改在下次启动会话进程时生效。",
+    "suggestDesc": "Claude 每轮回复结束后，在输入框上方显示可能的下一条消息。会多用少量额度。更改从下一条消息起生效。",
     "nReset": "额度恢复倒计时",
     "nResetDesc": "当 5 小时或每周额度剩余不超过 5% 时，在距重置 15 分钟、5 分钟和 1 分钟以内及重置后提醒。",
     "nEvaporate": "剩余额度重置提醒",

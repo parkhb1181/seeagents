@@ -18,7 +18,7 @@ import { ModelCard, modelLabel, sessionPick, startChoice } from './ModelCard';
 import { PermissionBar, PermissionLoad, PermissionMenu, useDraftPermissions } from './PermissionModes';
 import type { BoardProvider, ChatEvent, BoardSession, PaneRef, ShellResp, SlashCommand } from '../types';
 import { Menu, type MenuItem } from './Menu';
-import type { LiveSnapshot } from '../lib/live';
+import { offeredText, type LiveSnapshot } from '../lib/live';
 import { jsonEqual, useLiveSelect, type LiveStore } from '../lib/useLive';
 import { autosizeStep } from '../lib/autosize';
 import { ConfirmDialog, RichText, StatusDot } from './ui';
@@ -124,7 +124,7 @@ function recentPrompts(history: string[], local: string[]) {
 const selApprovals = (s: LiveSnapshot | null) => s?.approvals;
 const selCompacting = (s: LiveSnapshot | null) => Boolean(s?.compacting);
 const selCompacted = (s: LiveSnapshot | null) => s?.compacted ?? null;
-const selSuggestion = (s: LiveSnapshot | null) => (s && !s.running ? s.suggestion : undefined);
+const selSuggestion = (s: LiveSnapshot | null) => (s && !s.running ? offeredText(s.suggestion) : undefined);
 export const selRunning = (s: LiveSnapshot | null) => Boolean(s?.running);
 
 /** Whether the browser sizes text areas to their content itself (no measuring per keystroke). */

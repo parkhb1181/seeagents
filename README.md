@@ -39,7 +39,7 @@ Pick another agent in the model menu. Before it starts, you see which folder and
 
 ### Compare accounts
 
-![Accounts ranked by remaining quota, with reset times and run-out warnings](docs/brand/accounts.jpg)
+![Accounts in the order SeeAgents suggests using them, with remaining quota, reset times and run-out warnings](docs/brand/accounts.jpg)
 
 ## Local sessions and phone access
 

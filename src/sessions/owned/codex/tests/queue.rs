@@ -310,3 +310,36 @@ async fn quiet_turn_reconciles_only_its_own_terminal_record() {
         server.barrier().await;
     }).await;
 }
+
+#[tokio::test]
+async fn a_tracked_message_behind_a_turn_reports_what_became_of_it() {
+    with_server(async |server| {
+        let thread = "tracked-queue";
+        let choice = Choice::default();
+        let other = Choice {
+            model: Some("other".into()),
+            ..Choice::default()
+        };
+        first_turn(server, thread, &choice, "one").await;
+        let (_, refused) = tracked(try_turn(thread, "refused", &other)).await.unwrap();
+        let (_, taken) = tracked(try_turn(thread, "taken", &other)).await.unwrap();
+        let (_, dropped) = tracked(try_turn(thread, "dropped", &other)).await.unwrap();
+        complete(server, thread, "one", "completed").await;
+        let rpc = expect_start(server, thread, "refused", &other).await;
+        server
+            .emit(json!({"id":rpc, "error":{"code":-1,"message":"no such model"}}))
+            .await;
+        let lost = outcome(refused.unwrap()).await.unwrap_err();
+        assert!(
+            !lost.uncertain && lost.message.contains("no such model"),
+            "{lost:?}"
+        );
+        accept_start(server, thread, "taken", &other, "two").await;
+        assert!(outcome(taken.unwrap()).await.is_ok());
+        // The queue goes away with the thread.
+        state().threads.get_mut(thread).unwrap().queued.clear();
+        assert!(!outcome(dropped.unwrap()).await.unwrap_err().uncertain);
+        complete(server, thread, "two", "completed").await;
+    })
+    .await;
+}

@@ -43,7 +43,8 @@ setting on:
 
 - Usage/quota requests to each connected provider's official endpoint (Anthropic, OpenAI, Google), authenticated
   with your own login. Nothing else is attached.
-- Optional public reset-news requests (codex-reset.com, public community feeds) without any personal data.
+- Public reset-news requests (codex-reset.com, public community feeds) without any personal data: when the app
+  starts and every 10 minutes while it runs. There is no switch for this yet.
 - Update checks (desktop app, when "Automatic updates" is on): a request for
   `github.com/parkhb1181/seeagents/releases/latest/download/latest.json`. A new version is downloaded in the
   background; it is installed only when you choose to. Nothing about you or your sessions is attached.

@@ -171,11 +171,7 @@ pub(crate) async fn reread_local(
             continue;
         }
         // Another copy of the login may hold an older token than the one in use.
-        if fresh
-            .expires_at
-            .zip(later_than)
-            .is_some_and(|(e, than)| e <= than)
-        {
+        if !renews(fresh.expires_at, later_than) {
             continue;
         }
         let Some(token) = fresh.access_token.as_deref() else {
@@ -191,6 +187,12 @@ pub(crate) async fn reread_local(
         }
     }
     Err("The Claude login expired. Run Claude Code with this account once, then try again.".into())
+}
+
+/// Whether a token expiring at `expires` is worth taking for one that works until `than`:
+/// only when it certainly lasts longer.
+fn renews(expires: Option<i64>, than: Option<i64>) -> bool {
+    than.is_none_or(|than| expires.is_some_and(|e| e > than))
 }
 
 fn identify_local(account: &mut AccountRecord, profile: &Value) -> Option<()> {
@@ -729,6 +731,14 @@ fn parse_banked_resets(value: &Value, now: DateTime<Utc>) -> Vec<BankedResetCred
 #[cfg(test)]
 mod banked_tests {
     use super::*;
+
+    #[test]
+    fn a_working_token_is_replaced_only_by_one_that_lasts_longer() {
+        assert!(renews(Some(20), Some(10)));
+        assert!(!renews(Some(10), Some(10)));
+        assert!(!renews(None, Some(10)), "its expiry would be lost");
+        assert!(renews(None, None), "the old token no longer works");
+    }
 
     #[test]
     fn refresh_response_without_expires_in_keeps_the_rotated_tokens() {

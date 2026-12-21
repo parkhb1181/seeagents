@@ -11,4 +11,5 @@ it('says that the branch was pushed when only the pull request failed', () => {
   expect(prError(t, new Error('gh: no access')).message).toContain('gh: no access');
   // Without an answer the pull request may be there.
   expect(prError(t, new ApiError(0, 'network error')).message).toContain('Check GitHub');
+  expect(prError(t, new ApiError(400, 'gh_timeout')).message).toContain('Check GitHub');
 });

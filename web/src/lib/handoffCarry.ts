@@ -29,6 +29,8 @@ export function carryDraft(from: PaneRef, to: PaneRef): boolean {
   const [source, target] = [sessionKey(from), sessionKey(to)];
   const picked = savedDraftMode(source);
   const mode = modes.get(source) ?? (picked && readDraft(source) && !readDraft(target) && !(picked === 'fork' && to.provider === 'antigravity') ? picked : undefined);
+  // First: closed in between, the draft must not turn up there without it.
+  if (mode) saveDraftMode(target, mode);
   const moved = moveDraft(source, target, mode);
   if (moved) modes.delete(source);
   else if (mode) modes.set(source, mode);

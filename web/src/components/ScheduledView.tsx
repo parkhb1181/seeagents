@@ -255,7 +255,8 @@ export function ScheduleForm({
           <input className="input" value={name} placeholder={t('library.namePlaceholder')} onChange={(e) => setName(e.target.value)} />
         </label>
         <ProviderField options={providers} value={provider} onChange={(p) => { if (p !== provider) { setProvider(p); setModel(''); setEffort(''); } }} />
-        <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />
+        {initial?.resume ? <div className="field"><span>{t('library.folder')}</span><span className="muted">{cwd}</span></div>
+          : <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />}
         <label className="field">
           <span>{t('library.prompt')}</span>
           <textarea className="input" rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} />

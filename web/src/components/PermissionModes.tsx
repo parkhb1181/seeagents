@@ -153,11 +153,13 @@ export function PermissionBar({ provider, sessionId }: { provider: BoardProvider
   // Changed on another device meanwhile.
   useEffect(() => {
     if (!ready || saving) return;
+    let asked = 0;
     const look = () => {
       if (document.hidden) return;
       const mine = seq.current;
+      const turn = ++asked;
       api.getPermission(provider, sessionId).then(s => {
-        if (mine === seq.current) setPicks(old => JSON.stringify(old) === JSON.stringify(s.picks) ? old : s.picks);
+        if (mine === seq.current && turn === asked) setPicks(old => JSON.stringify(old) === JSON.stringify(s.picks) ? old : s.picks);
       }, () => {});
     };
     window.addEventListener('focus', look);

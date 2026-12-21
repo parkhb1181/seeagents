@@ -785,7 +785,11 @@ async fn committed_anyway(
 /// something in front of it, or lines around it.
 fn same_subject(made: &str, subject: &str) -> bool {
     let mut lines = made.trim().lines().map(str::trim_end);
-    lines.clone().next().is_some_and(|l| l.ends_with(subject)) || lines.any(|l| l == subject)
+    let first = lines.clone().next().unwrap_or_default();
+    first
+        .strip_suffix(subject)
+        .is_some_and(|before| !before.ends_with(char::is_alphanumeric))
+        || lines.any(|l| l == subject)
 }
 
 /// The commit `name` stands for, `None` when there is none (yet).
@@ -1818,6 +1822,7 @@ mod tests {
         assert!(same_subject("[T-1] fix\n", "fix"));
         assert!(same_subject("T-1\n\nfix\n", "fix"));
         assert!(!same_subject("fix typo\n", "fix"));
+        assert!(!same_subject("hotfix\n", "fix"));
     }
 
     #[test]

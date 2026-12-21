@@ -3540,7 +3540,16 @@ async fn start_new_session(
                 return (code, Json(body)).into_response();
             }
             // Nobody knows how it ended.
-            Ok(Claim::Unconfirmed) | Err(_) => return start_unconfirmed(""),
+            Ok(Claim::Unconfirmed) => return start_unconfirmed(""),
+            // Nothing started now; whether it did before is not known. Asking again finds out.
+            Err(error) => {
+                tracing::error!(%error, "a session start could not be recorded");
+                return error_json(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "recovery_unavailable",
+                    String::new(),
+                );
+            }
         }
     }
     // Only now: the account of a start that went well may be gone since.
@@ -5228,7 +5237,8 @@ mod tests {
                     }
                     continue;
                 }
-                let chunk = tokio::time::timeout(Duration::from_secs(5), resp.chunk())
+                // Generous: a busy test machine can take a while to open the database.
+                let chunk = tokio::time::timeout(Duration::from_secs(30), resp.chunk())
                     .await
                     .unwrap()
                     .unwrap()

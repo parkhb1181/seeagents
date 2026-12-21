@@ -453,7 +453,10 @@ pub fn update(id: &str, input: ScheduleInput) -> Result<ScheduleView, String> {
         let timing_changed = s.when != input.when;
         s.name = input.name.trim().to_owned();
         s.provider = input.provider;
-        s.cwd = folder(&input.cwd);
+        // A session goes on where it is: its running agent would not notice another folder.
+        if input.resume.is_none() || s.resume != input.resume {
+            s.cwd = folder(&input.cwd);
+        }
         s.prompt = input.prompt.trim().to_owned();
         s.model = input.model.filter(|m| !m.trim().is_empty());
         s.effort = input.effort.filter(|e| !e.trim().is_empty());
@@ -677,6 +680,9 @@ async fn record_start(
 async fn launch(
     s: &Schedule,
 ) -> Result<Option<tokio::sync::oneshot::Receiver<Result<(), StartFailed>>>, StartFailed> {
+    if !crate::settings::current().provider_enabled(s.provider) {
+        return Err(format!("{} is turned off in Settings", s.provider.display_name()).into());
+    }
     if let Some(r) = &s.resume {
         let req = crate::sessions::SendSessionPromptReq {
             provider: s.provider,

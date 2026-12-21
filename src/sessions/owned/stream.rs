@@ -1404,6 +1404,8 @@ async fn spawn(
         cmd.current_dir(dir);
     }
     let name = cli_name(cli);
+    // Signing in took a while: the schedule may have been deleted.
+    crate::sessions::check_wanted()?;
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not start {name}: {e}"))?;

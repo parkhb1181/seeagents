@@ -39,7 +39,8 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Commit in Review is refused while files still have unresolved conflicts.
 - A handoff also takes the unsent draft along; drafts and review notes that cannot be saved say so.
 - Opening the phone page no longer turns phone access back on by itself; it asks first.
-- Due schedules that cannot start because they cannot be saved are reported.
+- Due schedules that cannot start because they cannot be saved are reported; one of an agent turned off in Settings no longer runs.
+- A schedule that continues a session stays in that session's folder.
 - Deleting an account typed in by hand keeps the workspaces found under the same address.
 - Handoff and Trash questions say everything that is passed on or deleted.
 - After a permission change that failed or was made on another device, the session shows what really holds.

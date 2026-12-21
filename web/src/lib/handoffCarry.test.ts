@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { carryOver } from './handoffCarry';
-import { readDraft, saveDraft } from './composerDraft';
+import { readDraft, saveDraft, watchDraft } from './composerDraft';
 import * as storage from './recoveryStorage';
 import { changeQueued, confirmQueued, dispatchHead, enqueue, queueEntries, saveDraftMode, savedDraftMode, waitingIds } from './sessionQueue';
 
@@ -70,6 +70,74 @@ it('keeps a draft a new session when it could only be saved later', async () => 
   expect(await go()).toBe(0);
   expect(savedDraftMode('codex:later')).toBe('new');
   expect(savedDraftMode('claude:later')).toBeNull();
+});
+
+/** One storage in which the draft of `to` cannot be written while `full.now`. */
+function fullFor(to: string) {
+  const rows = new Map<string, unknown>();
+  const full = { now: true };
+  const refused = (name: string) => full.now && name === 'draft:' + to;
+  vi.spyOn(storage, 'savedValue').mockImplementation(name => rows.get(name) as never);
+  vi.spyOn(storage, 'saveValue').mockImplementation((name, value) => {
+    if (refused(name) && value !== undefined) return false;
+    if (value === undefined) rows.delete(name); else rows.set(name, value);
+    return true;
+  });
+  vi.spyOn(storage, 'isUnsaved').mockImplementation(refused);
+  return { rows, full };
+}
+
+it('leaves what was sent or picked in the new session alone when it tries again', async () => {
+  vi.stubGlobal('navigator', {});
+  const { rows, full } = fullFor('claude:again2');
+  saveDraft('claude:again', 'start over', []);
+  saveDraftMode('claude:again', 'new');
+  rows.set('draft-permission:claude:again', { picked: { mode: 'acceptEdits' } });
+  const go = () => carryOver({ provider: 'claude', id: 'again' }, { provider: 'claude', id: 'again2' });
+  expect(await go()).toBe(1);
+  expect(savedDraftMode('claude:again2')).toBe('new');
+  expect(rows.get('draft-permission:claude:again2')).toEqual({ picked: { mode: 'acceptEdits' } });
+  // Stricter there, then sent.
+  rows.set('draft-permission:claude:again2', { picked: { mode: 'plan' } });
+  expect(await go()).toBe(1);
+  expect(rows.get('draft-permission:claude:again2')).toEqual({ picked: { mode: 'plan' } });
+  saveDraft('claude:again2', '', []);
+  saveDraftMode('claude:again2', null);
+  rows.delete('draft-permission:claude:again2');
+  full.now = false;
+  expect(await go()).toBe(0);
+  expect(savedDraftMode('claude:again2')).toBeNull();
+  expect(rows.has('draft-permission:claude:again2')).toBe(false);
+  expect(readDraft('claude:again')).toBeUndefined();
+});
+
+it('has the permissions of a `/new` draft there before the draft shows up', async () => {
+  vi.stubGlobal('navigator', {});
+  const { rows, full } = fullFor('claude:order2');
+  full.now = false;
+  saveDraft('claude:order', 'start over', []);
+  saveDraftMode('claude:order', 'new');
+  rows.set('draft-permission:claude:order', { picked: { mode: 'plan' } });
+  let seen: unknown;
+  vi.stubGlobal('window', { addEventListener: () => {}, removeEventListener: () => {} });
+  const stop = watchDraft('claude:order2', () => { seen = rows.get('draft-permission:claude:order2'); });
+  await carryOver({ provider: 'claude', id: 'order' }, { provider: 'claude', id: 'order2' });
+  stop();
+  expect(seen).toEqual({ picked: { mode: 'plan' } });
+});
+
+it('tries again for a held message that could not move', async () => {
+  vi.stubGlobal('navigator', {});
+  enqueue('claude:stuck', { kind: 'message', text: 'held', unasked: true, payload: { provider: 'claude', session_id: 's', prompt: 'held', cwd: '/w' } }, true);
+  const [entry] = queueEntries('claude:stuck');
+  await dispatchHead('claude:stuck', entry.id, async () => true, async () => { throw new Error('not asked'); }).catch(() => {});
+  const go = () => carryOver({ provider: 'claude', id: 'stuck' }, { provider: 'codex', id: 'stuck' });
+  // Another window has it.
+  vi.stubGlobal('navigator', { locks: { request: async (_: string, _o: unknown, run: (lock: null) => unknown) => run(null) } });
+  expect(await go()).toBe(1);
+  vi.stubGlobal('navigator', {});
+  expect(await go()).toBe(0);
+  expect(queueEntries('codex:stuck')).toHaveLength(1);
 });
 
 it('takes along again what nobody was asked about, also after it was held back', async () => {

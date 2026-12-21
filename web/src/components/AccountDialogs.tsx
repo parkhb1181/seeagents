@@ -299,7 +299,8 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
   );
 }
 
-export function EditAccountDialog({ account, onClose }: { account: PublicAccount; onClose: () => void }) {
+/** `runsSessions`: the account sessions started here run on; without it they use the CLI's own login. */
+export function EditAccountDialog({ account, runsSessions = false, onClose }: { account: PublicAccount; runsSessions?: boolean; onClose: () => void }) {
   const { t } = useT();
   const dashboard = useDashboard();
   const { settings } = useSettings();
@@ -367,7 +368,7 @@ export function EditAccountDialog({ account, onClose }: { account: PublicAccount
         <div className="dialog-actions">
           {confirming ? (
             <>
-              <InlineError as="span" announce={false}>{t('edit.removeConfirm')}</InlineError>
+              <InlineError as="span" announce={false}>{t(runsSessions ? 'edit.removeSelected' : 'edit.removeConfirm')}</InlineError>
               <Button type="button" variant="danger" disabled={busy} onClick={remove}>
                 {t('edit.removeYes')}
               </Button>

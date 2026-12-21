@@ -84,7 +84,7 @@ export const isNotShared = (e: unknown): boolean =>
 function responseError(status: number, body: unknown): ApiError {
   const err = body as { error?: unknown; field?: unknown; message?: unknown } | null | undefined;
   const showDetail = typeof err?.error === 'string' &&
-    ['cli_unavailable', 'goal_failed', 'trash_failed', 'session_still_running'].includes(err.error);
+    ['cli_unavailable', 'gpt_account', 'goal_failed', 'trash_failed', 'session_still_running'].includes(err.error);
   const detail = showDetail && typeof err?.message === 'string' && err.message;
   return new ApiError(status, detail || (typeof err?.error === 'string' ? err.error : `HTTP ${status}`),
     typeof err?.field === 'string' ? err.field : undefined, body);

@@ -438,6 +438,10 @@ async fn capture_pipe(
     Ok((output.into(), truncated))
 }
 
+/// How long a command that took too long may take to clean up.
+#[cfg(unix)]
+const STOP_WAIT: Duration = Duration::from_secs(3);
+
 async fn capture_command(
     cmd: &mut tokio::process::Command,
     timeout: Duration,
@@ -471,6 +475,16 @@ async fn capture_command(
     })
     .await;
     if !matches!(result, Ok(Ok(_))) {
+        // First asked to stop: Git then removes its lock files, which would block every
+        // later command in the repository.
+        #[cfg(unix)]
+        if let Some(leader) = child.id() {
+            use crate::sessions::owned::registry::signal;
+            let asked = tokio::task::spawn_blocking(move || signal(leader, false, "TERM")).await;
+            if matches!(asked, Ok(true)) {
+                let _ = tokio::time::timeout(STOP_WAIT, child.wait()).await;
+            }
+        }
         #[cfg(unix)]
         if let Some(pid) = pid {
             crate::sessions::kill_process_tree(pid).await;
@@ -748,8 +762,10 @@ async fn commit_dir(dir: &Path, msg: &str) -> Result<String, String> {
     if let Err(e) = git_plain(dir, commit).await {
         if revision(dir, "HEAD").await == before {
             // A refused commit (a hook, say) must not leave everything staged.
-            staged.put_back(dir, everything).await;
-            return Err(e);
+            if staged.put_back(dir, everything).await {
+                return Err(e);
+            }
+            return Err("still_staged".into());
         }
         // The commit exists: what the index held before it is out of date.
         committed_anyway(dir, before, msg, e).await?;
@@ -841,17 +857,18 @@ impl SavedIndex {
 
     /// Put this index back while the one in use still stages what `ours` does. Replaced the
     /// way Git does it, through the lock file: an index another Git command changed
-    /// meanwhile, or is writing right now, is left alone.
-    async fn put_back(self, dir: &Path, ours: Self) {
+    /// meanwhile, or is writing right now, is left alone. `false`: everything may still be
+    /// staged.
+    async fn put_back(self, dir: &Path, ours: Self) -> bool {
         let Ok(now) = Self::read(dir).await else {
-            return;
+            return false;
         };
         // A commit that got as far as its hooks may have written the same content anew.
         if now.bytes != ours.bytes {
             let tree = now.tree(dir).await;
             if tree.is_none() || tree != ours.tree(dir).await {
                 tracing::warn!("the index changed during a failed commit and was left as it is");
-                return;
+                return true;
             }
         }
         let restored = tokio::task::spawn_blocking(move || {
@@ -882,9 +899,11 @@ impl SavedIndex {
                 })
         })
         .await;
-        if !matches!(restored, Ok(Ok(()))) {
+        let done = matches!(restored, Ok(Ok(())));
+        if !done {
             tracing::warn!("the staged files could not be put back after a failed commit");
         }
+        done
     }
 }
 
@@ -1738,6 +1757,17 @@ mod tests {
         assert!(commit_dir(&repo, "refused").await.is_err());
         let status = git(&repo, &["status", "--porcelain"]).await.unwrap();
         assert_eq!(String::from_utf8_lossy(&status), "M  a\n M b\n?? c\n");
+        // Stopped because the hook took too long: nothing stays staged or locked either.
+        std::fs::write(&hook, "#!/bin/sh\nsleep 60\n").unwrap();
+        GIT_LIMIT.with(|l| l.set(Some(Duration::from_secs(6))));
+        let slow = commit_dir(&repo, "slow").await;
+        GIT_LIMIT.with(|l| l.set(None));
+        assert_eq!(slow.unwrap_err(), "git_timeout");
+        let status = git(&repo, &["status", "--porcelain"]).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&status), "M  a\n M b\n?? c\n");
+        let locks = std::fs::read_dir(repo.join(".git")).unwrap().flatten();
+        let mut locks = locks.map(|e| e.file_name().to_string_lossy().into_owned());
+        assert_eq!(locks.find(|name| name.ends_with(".lock")), None);
         std::fs::remove_file(&hook).unwrap();
         commit_dir(&repo, "taken").await.unwrap();
         assert!(
@@ -1746,6 +1776,21 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_index_that_is_locked_is_reported_as_not_put_back() {
+        let repo = std::env::temp_dir().join(format!("seeagents-locked-{}", uuid::Uuid::new_v4()));
+        test_repo(&repo);
+        std::fs::write(repo.join("a"), "base\n").unwrap();
+        let before = SavedIndex::read(&repo).await.unwrap();
+        run(&repo, &["add", "."]);
+        let lock = repo.join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        let ours = SavedIndex::read(&repo).await.unwrap();
+        assert!(!before.put_back(&repo, ours).await);
+        assert!(lock.exists(), "somebody else's lock stays");
         std::fs::remove_dir_all(repo).unwrap();
     }
 

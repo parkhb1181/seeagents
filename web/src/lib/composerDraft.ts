@@ -17,9 +17,15 @@ const drafts = new Map<string, ComposerDraft>();
 /** `mode`: `/new` or `/fork` was picked for it. */
 export type MovedDraft = ComposerDraft & { mode?: 'new' | 'fork' };
 
-/** What is stored. `moved`: the part a handoff just put behind it, for a composer that has
+type Arrival = MovedDraft & { id: string; from?: string; at?: number };
+/** What is stored. `moved`: the parts handoffs just put behind it, for a composer that has
  * the draft open in another window. */
-interface SavedDraft extends ComposerDraft { moved?: MovedDraft & { id: string; from?: string } }
+interface SavedDraft extends ComposerDraft { moved?: Arrival | Arrival[] }
+/** Arrivals this window already shows. */
+const shown = new Set<string>();
+/** Kept while something is written over the draft, until every window had time to look. */
+const ARRIVAL_MS = 10_000;
+const arrivals = (key: string): Arrival[] => [savedValue<SavedDraft>(slotOf(key))?.moved ?? []].flat();
 
 const slotOf = (key: string) => 'draft:' + key;
 const sameDraft = (a: ComposerDraft, b: ComposerDraft) => a.text === b.text
@@ -57,10 +63,19 @@ export function saveDraft(key: string, text: string, images: DraftImage[], moved
     return true;
   } else {
     const old = drafts.get(key);
-    if (old?.text === text && old.images.length === kept.length && kept.every((img,i) => img === old.images[i]) && !isUnsaved(slot)) return true;
     drafts.set(key, { text, images: kept });
+    // A composer makes its own objects of the images a handoff brings.
+    if (old && sameDraft(old, { text, images: kept }) && !isUnsaved(slot)) return true;
     const saved: SavedDraft = { text, images: withoutPreviews(kept) };
-    if (moved) saved.moved = { id: newReceiptId(), from: moved.from, mode: moved.mode, text: moved.text, images: withoutPreviews(moved.images) };
+    const now = Date.now();
+    const recent = arrivals(key).filter(({ at }) => at !== undefined && now - at < ARRIVAL_MS);
+    if (recent.length) saved.moved = recent;
+    if (moved) {
+      const id = newReceiptId();
+      shown.add(id);
+      // Several can come before the other window looks.
+      saved.moved = [...recent.slice(-7), { id, at: now, from: moved.from, mode: moved.mode, text: moved.text, images: withoutPreviews(moved.images) }];
+    }
     return saveValue(slot, saved) !== false;
   }
 }
@@ -71,13 +86,14 @@ const composers = new Map<string, AddDraft>();
 /** An open composer of session `key`: `add` puts a draft a handoff brings behind its text. */
 export function watchDraft(key: string, add: AddDraft): () => void {
   composers.set(key, add);
-  let last: string | undefined;
+  for (const { id } of arrivals(key)) shown.add(id);
   const changed = (e: StorageEvent) => {
     if (!e.key || e.key !== savedValueKey(slotOf(key))) return;
-    const moved = savedValue<SavedDraft>(slotOf(key))?.moved;
-    if (!moved || moved.id === last) return;
-    last = moved.id;
-    add(moved);
+    for (const moved of arrivals(key)) {
+      if (shown.has(moved.id)) continue;
+      shown.add(moved.id);
+      add(moved);
+    }
   };
   window.addEventListener('storage', changed);
   return () => {
@@ -115,8 +131,7 @@ export function moveDraft(from: string, to: string, mode?: 'new' | 'fork'): bool
     return true;
   }
   // Closed between the two writes below: it is there already.
-  const arrived = savedValue<SavedDraft>(slotOf(to))?.moved;
-  if (arrived?.from === from && sameDraft(arrived, draft)) { saveDraft(from, '', []); return true; }
+  if (arrivals(to).some(there => there.from === from && sameDraft(there, draft))) { saveDraft(from, '', []); return true; }
   const images = [...(there?.images ?? []), ...draft.images].map((image, i) => ({ ...image, id: i + 1 }));
   // Not saved there (storage full): shown there, but the saved copy stays where it is.
   const saved = saveDraft(to, joinMoved(there?.text, draft.text), images, { ...draft, mode, from });

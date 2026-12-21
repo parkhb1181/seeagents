@@ -131,8 +131,9 @@ struct Saved {
     devices: Vec<SavedDevice>,
     /// Phones were limited to shared sessions. The setting is in `store.json`; when that
     /// is lost they must not see more than before.
+    /// `None`: not noted yet (an earlier version).
     #[serde(default)]
-    limited: bool,
+    limited: Option<bool>,
     /// Accepted writes, kept until their signed timestamp is too old to dispatch.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     writes: HashMap<String, i64>,
@@ -196,7 +197,7 @@ impl Saved {
             relay_url: None,
             lan_http: Some(false),
             devices: Vec::new(),
-            limited: false,
+            limited: Some(false),
             writes: HashMap::new(),
         }
     }
@@ -845,9 +846,13 @@ impl Remote {
         crate::store::write_private(file, &bytes)
     }
 
-    /// Whether phones were limited to shared sessions when this was last saved.
-    pub fn was_limited(&self) -> bool {
-        self.lock().saved.limited
+    /// Whether phones were limited to shared sessions when this was last saved; `None`
+    /// when phones are paired and an earlier version did not note it.
+    pub fn was_limited(&self) -> Option<bool> {
+        let saved = &self.lock().saved;
+        saved
+            .limited
+            .or_else(|| saved.devices.is_empty().then_some(false))
     }
 
     /// Local session mode on (`Some`): phones keep their connection but see and act on
@@ -855,7 +860,7 @@ impl Remote {
     pub fn set_scope(&self, scope: Option<HashSet<String>>) {
         let scope = scope.map(Arc::new);
         let mut inner = self.lock();
-        let limited = scope.is_some();
+        let limited = Some(scope.is_some());
         if inner.saved.limited != limited
             && self
                 .update_saved(&mut inner, |s| s.limited = limited)

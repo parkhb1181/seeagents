@@ -985,6 +985,7 @@
     "noRepoBody": "只显示 git 管理的文件夹中的改动。",
     "clean": "没有改动",
     "cleanBody": "与最后一次提交相同。",
+    "hiddenFiles": "有 {n} 个已更改的文件因名称包含需隐藏的信息而未显示。",
     "truncated": "diff 太长，只显示前面一部分。",
     "binary": "二进制文件",
     "addNote": "在这一行添加备注",

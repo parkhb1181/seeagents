@@ -938,7 +938,7 @@ export const SessionComposer = memo(function SessionComposer({
         }, async entry => {
           if (entry.kind === 'command' && entry.foreign) throw new Error(t('composer.otherAgentCommand', { command: entry.text }));
           if (entry.kind === 'command' && entry.command.name === 'handoff' && !entry.agreed) throw new Error(t('composer.handoffNotAgreed'));
-          if (entry.kind === 'message' && entry.unasked) throw new Error(t('composer.unaskedMessage'));
+          if (entry.unasked) throw new Error(t('composer.unaskedMessage'));
           if (entry.kind === 'command') await dispatch.current.pick(entry.command, entry.args, true);
           else await dispatch.current.send(entry.text, entry);
         });

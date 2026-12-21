@@ -985,6 +985,7 @@
     "noRepoBody": "Changes are shown for folders under git.",
     "clean": "No changes",
     "cleanBody": "The folder matches its last commit.",
+    "hiddenFiles": "{n} changed files are not shown: their names contain masked information.",
     "truncated": "The diff is long: only the first part is shown.",
     "binary": "Binary file",
     "addNote": "Add a note on this line",

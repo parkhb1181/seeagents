@@ -33,6 +33,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Phones limited to shared sessions stay limited when the settings file is lost.
 - A commit is refused while a conflict that leaves no markers (`-merge`, binary, own merge drivers) is not staged.
 - Messages another browser had queued are not sent to the new agent of a handoff without asking.
+- An account whose last quota check failed is not picked by itself to continue a session.
 - A scheduled message waiting behind a running Codex turn counts as run once Codex took it.
 - When the settings cannot be read, paired phones see only shared sessions.
 - Commit in Review is refused while files still have unresolved conflicts.

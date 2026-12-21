@@ -712,7 +712,10 @@ pub(crate) async fn commit_staged_dir(dir: &Path, msg: &str) -> Result<String, S
     if inside != all {
         return Err("staged_outside".into());
     }
-    git_plain_index(dir, &["commit", "-m", msg], index).await?;
+    let before = revision(dir, "HEAD").await;
+    if let Err(e) = git_plain_index(dir, &["commit", "-m", msg], index).await {
+        committed_anyway(dir, before, e).await?;
+    }
     let head = git(dir, &["rev-parse", "--short", "HEAD"]).await?;
     Ok(String::from_utf8_lossy(&head).trim().to_owned())
 }
@@ -748,15 +751,24 @@ async fn commit_dir(dir: &Path, msg: &str) -> Result<String, String> {
             staged.put_back(dir, everything).await;
             return Err(e);
         }
-        // The commit exists: what the index held before it is out of date. Only a hook that
-        // runs after the commit can have taken too long then.
-        if e != "git_timeout" || revision(dir, "HEAD^").await != before {
-            return Err(e);
-        }
-        tracing::warn!("a hook was still running after the commit and was stopped");
+        // The commit exists: what the index held before it is out of date.
+        committed_anyway(dir, before, e).await?;
     }
     let head = git(dir, &["rev-parse", "--short", "HEAD"]).await?;
     Ok(String::from_utf8_lossy(&head).trim().to_owned())
+}
+
+/// Whether a commit that failed with `error` was made all the same: only a hook that runs
+/// after it can have taken too long then.
+async fn committed_anyway(dir: &Path, before: Option<String>, error: String) -> Result<(), String> {
+    if error != "git_timeout"
+        || revision(dir, "HEAD").await == before
+        || revision(dir, "HEAD^").await != before
+    {
+        return Err(error);
+    }
+    tracing::warn!("a hook was still running after the commit and was stopped");
+    Ok(())
 }
 
 /// The commit `name` stands for, `None` when there is none (yet).
@@ -785,28 +797,25 @@ impl SavedIndex {
 
     /// This index after a Git command; the one in use is not touched.
     async fn after(&self, dir: &Path, args: &[&str]) -> Result<Self, String> {
-        let copy = std::env::temp_dir().join(format!("seeagents-index-{}", uuid::Uuid::new_v4()));
-        if let Some(bytes) = &self.bytes {
-            crate::store::write_private(&copy, bytes).map_err(|e| e.to_string())?;
+        let copy = match &self.bytes {
+            Some(bytes) => crate::checkpoint::TempIndex::holding(bytes),
+            None => Ok(crate::checkpoint::TempIndex::new()),
         }
-        let done = git_plain_index(dir, args, Some(&copy)).await;
-        let bytes = std::fs::read(&copy).ok();
-        let _ = std::fs::remove_file(copy);
-        done?;
+        .map_err(|e| e.to_string())?;
+        git_plain_index(dir, args, Some(&copy.0)).await?;
         Ok(Self {
             path: self.path.clone(),
-            bytes,
+            bytes: std::fs::read(&copy.0).ok(),
         })
     }
 
     /// The tree this index would commit.
     async fn tree(&self, dir: &Path) -> Option<Vec<u8>> {
         // On a copy: Git also writes to the index it reads.
-        let copy = std::env::temp_dir().join(format!("seeagents-index-{}", uuid::Uuid::new_v4()));
-        crate::store::write_private(&copy, self.bytes.as_ref()?).ok()?;
-        let tree = git_plain_index(dir, &["write-tree"], Some(&copy)).await;
-        let _ = std::fs::remove_file(copy);
-        tree.ok()
+        let copy = crate::checkpoint::TempIndex::holding(self.bytes.as_ref()?).ok()?;
+        git_plain_index(dir, &["write-tree"], Some(&copy.0))
+            .await
+            .ok()
     }
 
     /// Put this index back while the one in use still stages what `ours` does. Replaced the
@@ -1128,14 +1137,17 @@ async fn resolve_push(dir: &Path) -> Result<(PushTarget, String, bool), String> 
     } else {
         first?
     };
-    let refspec = target.ok_or("no_push_target")?;
+    let (refspec, reached) = target.ok_or("no_push_target")?;
     let (_, target) = refspec.split_once(':').ok_or("no_push_target")?;
-    // A branch may also name an address instead of a remote.
+    // A branch may also name an address instead of a remote; `url.*.pushInsteadOf` can
+    // still send that elsewhere, so it is where the dry run went.
     let urls = git(dir, &["remote", "get-url", "--push", "--all", remote]).await;
-    let urls = urls.map_or_else(
-        |_| remote.to_owned(),
-        |out| String::from_utf8_lossy(&out).trim().to_owned(),
-    );
+    let urls = urls.map_or(reached, |out| {
+        String::from_utf8_lossy(&out).trim().to_owned()
+    });
+    if urls.is_empty() {
+        return Err("no_push_target".into());
+    }
     let urls: Vec<_> = urls.lines().map(without_login).collect();
     let target = PushTarget {
         branch: branch.to_owned(),
@@ -1150,7 +1162,12 @@ async fn resolve_push(dir: &Path) -> Result<(PushTarget, String, bool), String> 
 /// The refspec a dry run would push the branch `head` with. Only that branch's
 /// line counts: another branch that a `matching` push would reject does not stop
 /// it, while a rejection of this branch is reported.
-async fn pushed_ref(dir: &Path, dry_run: &[&str], head: &str) -> Result<Option<String>, String> {
+/// Also the address Git said it goes to.
+async fn pushed_ref(
+    dir: &Path,
+    dry_run: &[&str],
+    head: &str,
+) -> Result<Option<(String, String)>, String> {
     let (ok, stdout, stderr) = git_output(dir, dry_run).await?;
     let text = String::from_utf8_lossy(&stdout);
     let mut targets = text.lines().filter_map(|line| {
@@ -1166,7 +1183,10 @@ async fn pushed_ref(dir: &Path, dry_run: &[&str], head: &str) -> Result<Option<S
     }
     match found {
         Some(("!", _, summary)) => Err(summary.unwrap_or("rejected").trim().to_owned()),
-        Some((_, refs, _)) => Ok(Some(refs.to_owned())),
+        Some((_, refs, _)) => {
+            let to = text.lines().find_map(|line| line.strip_prefix("To "));
+            Ok(Some((refs.to_owned(), to.unwrap_or_default().to_owned())))
+        }
         // No line for this branch: nothing to push to, or Git stopped before any.
         None if ok => Ok(None),
         None => Err(stderr),
@@ -1680,6 +1700,13 @@ mod tests {
         let head = git(&repo, &["rev-parse", "--short", "HEAD"]).await.unwrap();
         assert_eq!(made.unwrap(), String::from_utf8_lossy(&head).trim());
         assert_eq!(status().await, "");
+        std::fs::write(repo.join("a"), "staged\n").unwrap();
+        run(&repo, &["add", "a"]);
+        GIT_LIMIT.with(|l| l.set(Some(Duration::from_secs(6))));
+        let made = commit_staged_dir(&repo, "staged").await;
+        GIT_LIMIT.with(|l| l.set(None));
+        let head = git(&repo, &["rev-parse", "--short", "HEAD"]).await.unwrap();
+        assert_eq!(made.unwrap(), String::from_utf8_lossy(&head).trim());
         std::fs::remove_file(hooks.join("post-commit")).unwrap();
 
         // While a refused commit ran, another Git command staged something.
@@ -1791,6 +1818,7 @@ mod tests {
         let (shown, remote, _) = resolve_push(&repo).await.unwrap();
         assert!(remote.contains("secret"));
         assert!(!format!("{shown:?}").contains("secret"));
+        assert_eq!(shown.url, fork.to_str().unwrap());
         run(&repo, &["config", "--unset", "branch.other.pushRemote"]);
         run(&repo, &["config", "--unset", "push.default"]);
 

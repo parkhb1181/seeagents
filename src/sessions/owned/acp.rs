@@ -2023,7 +2023,10 @@ async fn drive(
             // Under the gate, Stop either drops this message here or cancels it
             // after it was written: never cancel first and prompt after.
             let _gate = lock(&peer.gate);
-            if q.epoch < epoch.load(Ordering::SeqCst) {
+            // Or its schedule was deleted since.
+            if q.epoch < epoch.load(Ordering::SeqCst)
+                || q.told.as_ref().is_some_and(|told| told.is_closed())
+            {
                 None
             } else {
                 // The turn takes over from work agy was doing on its own.

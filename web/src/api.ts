@@ -177,7 +177,8 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
     throw new ApiError(0, e instanceof Error ? e.message : 'network error');
   }
   if (res.status === 304 && last) return last.value as T;
-  const text = await res.text();
+  // Cut off on the way: nobody knows what came of the request.
+  const text = await res.text().catch((e: unknown) => { if (init.signal?.aborted) throw e; throw new ApiError(0, e instanceof Error ? e.message : 'network error'); });
   const parse = () => {
     try {
       return text ? (JSON.parse(text) as unknown) : undefined;

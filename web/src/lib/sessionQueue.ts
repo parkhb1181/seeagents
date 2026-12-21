@@ -3,11 +3,12 @@ import type { SlashCommand } from '../types';
 import { newReceiptId, readRecoveryRows, recoveryRowPrefix, savedValue, saveValue, writeRecoveryRow } from './recoveryStorage';
 
 export type QueuedWork =
-  /** `unasked`: written for another agent, and not among those a handoff was confirmed with. */
+  /** `unasked` (of either kind): written for another agent, and not among what a handoff
+   * to this one was confirmed with. */
   | { kind: 'message'; text: string; joinTurn?: boolean; payload: Parameters<typeof api.sendPrompt>[0]; unasked?: true }
   /** `foreign`: queued for another agent, which this one cannot run (see `handedOff`).
    * `agreed`: a `/handoff` the user confirmed; one of an earlier version was never asked about. */
-  | { kind: 'command'; text: string; command: SlashCommand; args: string; foreign?: true; agreed?: true };
+  | { kind: 'command'; text: string; command: SlashCommand; args: string; foreign?: true; agreed?: true; unasked?: true };
 /** Only the managed Codex and Claude transports accept input during a turn.
  * Existing persisted queue entries and explicit "add to queue" keep waiting. */
 export function canJoinRunningTurn(work: QueuedWork): boolean {
@@ -124,8 +125,8 @@ export async function changeQueued(key: string, id: string, retry = false) {
     const entry = queueEntries(key).find(row => row.id === id);
     if (!entry || active.has(id)) return;
     if (!retry) return void store(key, id);
-    // Trying it again is the user's word for a message nobody was asked about.
-    store(key, id, entry.kind === 'message' ? { ...entry, phase: 'waiting', unasked: undefined } : { ...entry, phase: 'waiting' });
+    // Trying it again is the user's word for one nobody was asked about.
+    store(key, id, { ...entry, phase: 'waiting', unasked: undefined });
   };
   // Waiting items may be cancelled even while an earlier command holds the lock.
   if (queueEntries(key).find(row => row.id === id)?.phase === 'waiting') change();
@@ -169,7 +170,7 @@ export function sendQueuedNow(key: string, id: string, ready: () => boolean, run
  * to the new session in the same folder, without the old agent's model, effort, speed
  * or route (they meant nothing to the new agent). A command only the old agent has is
  * marked: it is shown, not run. So is another `/handoff`: it was agreed to for the session
- * it was typed in. A message the handoff was not confirmed with (not `asked`: another browser
+ * it was typed in. Anything the handoff was not confirmed with (not `asked`: another browser
  * kept it) waits until the user sends it.
  */
 export function handedOff(work: QueuedWork, to: { provider: QueuedMessage['payload']['provider']; id: string }, cwd?: string | null, asked = true): QueuedWork {
@@ -179,24 +180,29 @@ export function handedOff(work: QueuedWork, to: { provider: QueuedMessage['paylo
       || (['compact', 'fork'].includes(name) && to.provider === 'antigravity');
     if (foreign) return { ...work, foreign: true };
     // Handed on again, to an agent that has it.
-    const { foreign: _before, ...own } = work;
-    return 'foreign' in work ? own : work;
+    const { foreign: _before, unasked: _asked, ...own } = work;
+    if (!asked) return { ...own, unasked: true };
+    return 'foreign' in work || 'unasked' in work ? own : work;
   }
   const { unasked: _before, ...message } = work;
   return { ...message, payload: { provider: to.provider, session_id: to.id, cwd: cwd ?? work.payload.cwd, prompt: work.payload.prompt }, ...(asked ? {} : { unasked: true as const }) };
 }
 
-const confirmed = new Map<string, string[]>();
+type Provider = QueuedMessage['payload']['provider'];
+interface Confirmed { to: Provider; ids: string[] }
+const confirmed = new Map<string, Confirmed>();
 
-/** The user confirmed a handoff of this session, with the messages waiting in it now. */
-export function confirmQueued(key: string) {
-  const ids = queueEntries(key).map(entry => entry.id);
-  confirmed.set(key, ids);
-  saveValue('handed:' + key, ids);
+/** The user confirmed a handoff of this session to `to`, with what waits in it now. */
+export function confirmQueued(key: string, to: Provider) {
+  const value = { to, ids: queueEntries(key).map(entry => entry.id) };
+  confirmed.set(key, value);
+  saveValue('handed:' + key, value);
 }
 
-export function confirmedQueued(key: string): ReadonlySet<string> {
-  return new Set(confirmed.get(key) ?? savedValue<string[]>('handed:' + key) ?? []);
+/** What may go on to `to` without asking again: the conversation can have moved on since. */
+export function confirmedQueued(key: string, to: Provider): ReadonlySet<string> {
+  const value = confirmed.get(key) ?? savedValue<Confirmed>('handed:' + key);
+  return new Set(value?.to === to ? value.ids : []);
 }
 
 /**

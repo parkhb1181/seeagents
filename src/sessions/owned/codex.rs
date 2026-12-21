@@ -1812,7 +1812,7 @@ fn start_queued(thread: &str, next: Option<Queued>) {
         tokio::spawn(async move {
             let _ops = OPS.read().await;
             if state().generation == generation && holds(&thread) {
-                let sent = start_turn(&thread, &prompt, &choice, true, true).await;
+                let sent = start_turn(&thread, &prompt, &choice, true, Some(&told)).await;
                 if let Some(told) = told {
                     let _ = told.send(sent.and_then(heard));
                 }
@@ -2232,7 +2232,7 @@ async fn try_turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), Sta
             return Ok(());
         }
         Plan::Start => {
-            tell(start_turn(thread, prompt, choice, true, false).await?);
+            tell(start_turn(thread, prompt, choice, true, None).await?);
             return Ok(());
         }
         Plan::Steer(id) => id,
@@ -2250,7 +2250,7 @@ async fn try_turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), Sta
         // Refused (that turn just ended): a new turn instead.
         // Follows Orca (stablyai/orca, MIT): src/main/codex/structured/turns/codex-structured-turn-steer.ts
         Err(CallError::Rpc(_)) => {
-            tell(start_turn(thread, prompt, choice, false, false).await?);
+            tell(start_turn(thread, prompt, choice, false, None).await?);
             Ok(())
         }
         // No answer: Codex may have taken it, so it is not sent again; the turn's
@@ -2270,15 +2270,16 @@ async fn try_turn(thread: &str, prompt: &str, choice: &Choice) -> Result<(), Sta
     }
 }
 
-/// `turn/start` with the message (`show`: not yet in the live view; `reserved`:
-/// its start was counted when it left the queue). `false`: nothing says Codex took it.
+/// `turn/start` with the message (`show`: not yet in the live view; `queued`: it comes
+/// from the queue, where its start was counted, and who waits to hear of it). `false`: nothing says Codex took it.
 async fn start_turn(
     thread: &str,
     prompt: &str,
     choice: &Choice,
     show: bool,
-    reserved: bool,
+    queued: Option<&Told>,
 ) -> Result<bool, StartFailed> {
+    let reserved = queued.is_some();
     if show {
         live::sent(CODEX, thread, prompt);
     } else {
@@ -2306,13 +2307,26 @@ async fn start_turn(
     } else {
         choice
     };
-    let r = request(
-        "turn/start",
-        turn_params(thread, prompt, choice),
-        Some(thread),
-        REQUEST_TIMEOUT,
-    )
-    .await;
+    let forgotten = queued
+        .and_then(Option::as_ref)
+        .is_some_and(|told| told.is_closed());
+    let r = if forgotten {
+        // Deleted since it left the queue; nothing of it went out.
+        if let Some(t) = state().threads.get_mut(thread) {
+            t.starting = t.starting.saturating_sub(1);
+        }
+        Err(CallError::Rpc(
+            "Not sent: the schedule of this message was deleted.".into(),
+        ))
+    } else {
+        request(
+            "turn/start",
+            turn_params(thread, prompt, choice),
+            Some(thread),
+            REQUEST_TIMEOUT,
+        )
+        .await
+    };
     if matches!(r, Ok(_) | Err(CallError::Timeout(_)))
         && let Some(t) = state().threads.get_mut(thread)
     {

@@ -34,7 +34,7 @@ it('sends on only the messages the handoff was confirmed with', async () => {
   vi.stubGlobal('navigator', {});
   const write = (key: string, text: string) => enqueue(key, { kind: 'message', text, payload: { provider: 'claude', session_id: 's', prompt: text, cwd: '/w' } }, true);
   write('claude:ask', 'seen');
-  confirmQueued('claude:ask');
+  confirmQueued('claude:ask', 'codex');
   // Queued where the confirmation did not show it.
   write('claude:ask', 'not seen');
   await carryOver({ provider: 'claude', id: 'ask' }, { provider: 'codex', id: 'ask' });
@@ -43,4 +43,13 @@ it('sends on only the messages the handoff was confirmed with', async () => {
   expect(other).toMatchObject({ text: 'not seen', unasked: true });
   await changeQueued('codex:ask', other.id, true);
   expect(queueEntries('codex:ask')[1]).toMatchObject({ phase: 'waiting', unasked: undefined });
+});
+
+it('asks again when the conversation went on to another agent than the confirmed one', async () => {
+  vi.stubGlobal('navigator', {});
+  enqueue('claude:far', { kind: 'message', text: 'for codex', payload: { provider: 'claude', session_id: 's', prompt: 'for codex', cwd: '/w' } }, true);
+  enqueue('claude:far', { kind: 'command', text: '/rename x', args: 'x', command: { name: 'rename', kind: 'app', scope: 'app', insert: '', description: '' } }, true);
+  confirmQueued('claude:far', 'codex');
+  await carryOver({ provider: 'claude', id: 'far' }, { provider: 'antigravity', id: 'far' });
+  expect(queueEntries('antigravity:far')).toMatchObject([{ unasked: true }, { unasked: true }]);
 });

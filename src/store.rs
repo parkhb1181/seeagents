@@ -558,14 +558,25 @@ impl Store {
     pub async fn delete_account(&self, id: &str) -> Result<bool, String> {
         let guard = self.data.clone().write_owned().await;
         let mut staged = guard.clone();
-        let gone = staged.accounts.iter().find(|a| a.id == id);
-        let login = gone.map(crate::models::RemovedLogin::of);
-        staged.accounts.retain(|a| a.id != id);
-        let removed = login.is_some();
-        if let Some(login) = login {
-            staged.removed_logins.retain(|r| *r != login);
-            staged.removed_logins.push(login);
-            staged.account_profiles.remove(id);
+        let removed = staged.accounts.iter().any(|a| a.id == id);
+        if removed {
+            use crate::models::{RemovedLogin, is_duplicate_login};
+            staged.accounts.retain(|a| a.id != id);
+            // The same login found on this computer was hidden behind this account: it goes
+            // too, or it would take its place in the list at once.
+            let left = staged.accounts.clone();
+            staged.accounts.retain(|a| {
+                is_duplicate_login(a, &left) || !is_duplicate_login(a, &guard.accounts)
+            });
+            for gone in &guard.accounts {
+                if staged.accounts.iter().any(|a| a.id == gone.id) {
+                    continue;
+                }
+                let login = RemovedLogin::of(gone);
+                staged.removed_logins.retain(|r| *r != login);
+                staged.removed_logins.push(login);
+                staged.account_profiles.remove(&gone.id);
+            }
             self.commit(guard, staged).await?;
         }
         Ok(removed)
@@ -940,6 +951,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(token("claude-local-1").await.1, Some(20));
+
+        // Found on this computer first, then added by hand: removed together.
+        let mut manual = login("claude", "by-hand", "c@example.invalid", 1);
+        manual.source = crate::models::AccountSource::Manual;
+        store.upsert_account(manual).await.unwrap();
+        assert!(store.delete_account("by-hand").await.unwrap());
+        let left = store.snapshot().await.accounts;
+        assert!(left.iter().all(|a| a.id != "c" && a.id != "by-hand"));
+        assert!(left.iter().any(|a| a.id == "claude-local-1"));
+        let found = store.merge_found_account(claude(later)).await;
+        assert_eq!(found.unwrap(), None);
 
         // Both logins of the app are found under one id.
         let app = |email| login("antigravity", "app", email, 1);

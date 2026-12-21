@@ -14,8 +14,9 @@ SeeAgents is local-first. This page lists exactly what it reads, what it sends, 
   credential vault when enabled) — sent only to that provider: to read usage, the account profile and reset
   credits, and, for an account you choose to run sessions with, to sign in its official CLI. For that SeeAgents
   keeps a private login file for the CLI in its own data folder.
-- SeeAgents looks for these logins by itself when it starts and every 10 minutes after that, for the providers
-  turned on in Settings, and adds the accounts it finds. An account you remove is not added again this way; it
+- On a new installation SeeAgents reads no login until you choose **Detect local logins** or add an account. Once
+  an account is connected, it looks for these logins by itself when it starts and every 10 minutes after that, for
+  the providers turned on in Settings, and adds the accounts it finds. An account you remove is not added again this way; it
   comes back only when you search for logins or connect it yourself.
 
 Reading never changes these files. SeeAgents writes outside its own folder only when you act or turn a

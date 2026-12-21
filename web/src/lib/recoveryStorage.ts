@@ -28,8 +28,11 @@ export function prepareRecovery(): Promise<void> {
       clearTimeout(timer);
       loading = undefined;
       // The app opens without the key when the server is slow; drafts need it later too.
-      if (!desktopKey && retries < 10) setTimeout(() => void prepareRecovery(), 3000 * ++retries);
-      else if (!desktopKey) { noKey = true; for (const name of waiting.keys()) mark(name, true); }
+      if (!desktopKey) {
+        noKey = true;
+        for (const name of waiting.keys()) mark(name, true);
+        if (retries < 10) setTimeout(() => void prepareRecovery(), 3000 * ++retries);
+      }
     }
   })();
 }

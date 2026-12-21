@@ -70,10 +70,13 @@ it('says what is only in memory, and saves it once that is possible', async () =
     vi.stubGlobal('location', new URL('http://127.0.0.1:4747'));
     vi.stubGlobal('fetch', vi.fn(async () => key ? Response.json({ key }) : new Response(null, { status: 500 })));
     const storage = await import('./recoveryStorage');
-    await storage.prepareRecovery();
+    const asked = storage.prepareRecovery();
     storage.saveValue('draft:a', 'early');
     expect(storage.isUnsaved('draft:a')).toBe(false);
-    // The key never came: the screen says so. It comes after all: saved.
+    // Asked in vain: closing the app now would lose it, and the screen says so.
+    await asked;
+    expect(storage.isUnsaved('draft:a')).toBe(true);
+    // Still so while it is asked again. The key comes after all: saved.
     await vi.advanceTimersByTimeAsync(3000 * 60);
     expect(storage.isUnsaved('draft:a')).toBe(true);
     key = btoa('X'.repeat(32));

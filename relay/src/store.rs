@@ -78,12 +78,16 @@ pub enum Check {
     Match,
     Mismatch,
     Unknown,
+    /// New, but it could not be written.
+    Unsaved,
 }
 
 pub struct Store {
     dir: Option<PathBuf>,
     desktops: Mutex<HashMap<String, DesktopEntry>>,
     push: Mutex<HashMap<String, Value>>,
+    /// Files whose last write failed.
+    unwritten: Mutex<HashSet<&'static str>>,
 }
 
 pub fn now_secs() -> u64 {
@@ -139,6 +143,7 @@ impl Store {
             dir,
             desktops: Mutex::new(desktops),
             push: Mutex::new(push),
+            unwritten: Mutex::default(),
         })
     }
 
@@ -153,6 +158,8 @@ impl Store {
     }
 
     /// Registers `hash` if the id is still free; if someone registered it meanwhile, compares.
+    /// One that could not be written is not registered: it would be gone after a restart, and
+    /// its id free for anyone.
     pub fn register(&self, desktop: &str, hash: &str) -> Check {
         {
             let mut map = self.desktops.lock().unwrap();
@@ -165,7 +172,10 @@ impl Store {
                         last_seen: now_secs(),
                     },
                 );
-                self.persist(DESKTOPS_FILE, &*map);
+                if !self.persist(DESKTOPS_FILE, &*map) {
+                    map.remove(desktop);
+                    return Check::Unsaved;
+                }
                 return Check::Match;
             }
         }
@@ -194,6 +204,8 @@ impl Store {
     }
 
     /// Replaces the desktop's paired-device list and drops push subscriptions of removed devices.
+    /// It holds at once, also when it could not be written; that is tried again (`write_again`),
+    /// and the desktop sends its list whenever it connects.
     pub fn set_devices(&self, desktop: &str, devices: Vec<Device>) {
         {
             let mut map = self.desktops.lock().unwrap();
@@ -310,12 +322,27 @@ impl Store {
         }
     }
 
+    /// Write what could not be written before.
+    pub fn write_again(&self) {
+        let names = std::mem::take(&mut *self.unwritten.lock().unwrap());
+        if names.contains(DESKTOPS_FILE) {
+            self.persist(DESKTOPS_FILE, &*self.desktops.lock().unwrap());
+        }
+        if names.contains(PUSH_FILE) {
+            self.persist(PUSH_FILE, &*self.push.lock().unwrap());
+        }
+    }
+
     /// Whether the value is safe on disk (always true for an in-memory store).
-    fn persist<T: Serialize>(&self, name: &str, value: &T) -> bool {
+    fn persist<T: Serialize>(&self, name: &'static str, value: &T) -> bool {
         let Some(dir) = &self.dir else { return true };
         match write_atomic(&dir.join(name), value) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.unwritten.lock().unwrap().remove(name);
+                true
+            }
             Err(e) => {
+                self.unwritten.lock().unwrap().insert(name);
                 tracing::error!("could not write {name}: {e}");
                 false
             }
@@ -375,6 +402,24 @@ mod tests {
             }],
         );
         store
+    }
+
+    #[test]
+    fn a_failed_write_refuses_a_registration_and_is_made_up_for_later() {
+        let dir = std::env::temp_dir().join(format!("relay-again-{}", std::process::id()));
+        let store = paired(Some(dir.clone()));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(store.register("new", "hash"), Check::Unsaved);
+        assert_eq!(store.check("new", "hash"), Check::Unknown);
+        // The phone was unpaired: true here at once, and on disk as soon as that works.
+        store.set_devices("d", Vec::new());
+        assert!(!store.has_device("d", "p"));
+        std::fs::create_dir_all(&dir).unwrap();
+        store.write_again();
+        let reopened = Store::open(Some(dir.clone())).unwrap();
+        assert_eq!(reopened.check("d", "hash"), Check::Match);
+        assert!(!reopened.has_device("d", "p"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

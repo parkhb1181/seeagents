@@ -45,6 +45,42 @@ IFS= read -r finish
 }
 
 #[tokio::test]
+async fn a_claude_that_learns_to_suggest_is_restarted_and_its_suggestion_shown() {
+    let fake = FakeClaude::new(
+        r#"
+printf '%s\n' "$*" >> args
+IFS= read -r line
+printf '%s\n' '{"type":"system","subtype":"session_state_changed","state":"running"}'
+case "$*" in *--prompt-suggestions*)
+printf '%s\n' '{"type":"prompt_suggestion","suggestion":"run the tests"}';; esac
+printf '%s\n' '{"type":"system","subtype":"session_state_changed","state":"idle"}'
+IFS= read -r finish
+"#,
+    );
+    let p = ProviderKind::Claude;
+    let pane = live::subscribe(p, &fake.id);
+    fake.start("first").await;
+    wait_for("the first turn to end", || !is_busy(p, &fake.id)).await;
+    assert_eq!(pane.borrow().suggestion, None);
+    // Updated meanwhile.
+    fs::write(fake.dir.join("suggests"), "").unwrap();
+    fake.send("second").await;
+    wait_for("the suggestion", || {
+        pane.borrow().suggestion.as_deref() == Some("run the tests")
+    })
+    .await;
+    let args = fs::read_to_string(fake.dir.join("args")).unwrap();
+    let with: Vec<_> = args
+        .lines()
+        .map(|line| line.contains("--prompt-suggestions true"))
+        .collect();
+    assert_eq!(with, [false, true]);
+    wait_for("the second turn to end", || !is_busy(p, &fake.id)).await;
+    fake.send("finish").await;
+    fake.wait_exit().await;
+}
+
+#[tokio::test]
 async fn a_stale_idle_does_not_make_stop_skip_the_next_message() {
     let fake = FakeClaude::new(
         r#"

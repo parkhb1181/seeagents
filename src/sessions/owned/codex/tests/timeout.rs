@@ -142,6 +142,61 @@ async fn an_idle_thread_settles_an_unanswered_start_and_goes_on_with_the_queue()
     .await;
 }
 
+/// The turn a message was to join ends first, and nobody answers the start of a new one:
+/// the monitor still finds out, and what waits behind it goes on.
+#[tokio::test]
+async fn the_monitor_settles_a_start_that_replaced_a_refused_steer() {
+    with_server(async |server| {
+        let thread = "refused-steer-lost-start";
+        hold(thread);
+        server
+            .emit(json!({ "method": "turn/started", "params": {
+                "threadId": thread, "turn": { "id": "one" }
+            }}))
+            .await;
+        server.barrier().await;
+        let choice = Choice::default();
+        let (sent, ()) = tokio::join!(try_turn(thread, "follow up", &choice), async {
+            let steer = server.recv().await;
+            assert_eq!(steer["method"], "turn/steer");
+            server
+                .emit(json!({ "method": "turn/completed", "params": {
+                    "threadId": thread, "turn": { "id": "one", "status": "completed" }
+                }}))
+                .await;
+            server
+                .emit(json!({ "id": steer["id"], "error": { "code": -32600, "message": "no turn" } }))
+                .await;
+            assert_eq!(server.recv().await["method"], "turn/start");
+            expire_request().await;
+        });
+        sent.unwrap();
+        try_turn(thread, "next", &choice).await.unwrap();
+        let later = std::time::Instant::now() + Duration::from_secs(61);
+        let here = key(CODEX, thread);
+        tokio::join!(live::probe_quiet(later, |k| k == here), async {
+            let read = server.recv().await;
+            assert_eq!(read["method"], "thread/read");
+            server
+                .emit(json!({ "id": read["id"], "result": { "thread": { "status": { "type": "idle" } } } }))
+                .await;
+        });
+        let start = server.recv().await;
+        assert_eq!(start["params"]["input"][0]["text"], "next");
+        server
+            .emit(json!({ "id": start["id"], "result": { "turn": { "id": "two" } } }))
+            .await;
+        server
+            .emit(json!({ "method": "turn/completed", "params": {
+                "threadId": thread, "turn": { "id": "two", "status": "completed" }
+            }}))
+            .await;
+        server.barrier().await;
+        assert!(!state().threads[thread].active());
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn late_refusal_of_an_unanswered_start_settles_the_thread_and_starts_the_next() {
     with_server(async |server| {

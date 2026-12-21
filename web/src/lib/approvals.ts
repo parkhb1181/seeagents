@@ -13,7 +13,7 @@ export function approvalsFor(list: Approval[] | undefined, provider: string, id:
 
 /** The provider offers a session approval, and this is not a question. */
 export function canAllowAlways(a: Approval): boolean {
-  return a.source === 'owned' && a.allow_always === true && !a.questions;
+  return a.source === 'owned' && a.allow_always === true && !a.questions && !a.truncated;
 }
 
 // A pane can be open before its live feed has delivered a particular question.

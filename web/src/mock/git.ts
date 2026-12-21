@@ -1,4 +1,4 @@
-import type { GitStatus, ReviewResp, ReviewArea, PrComment } from '../types';
+import type { GitStatus, ReviewResp, ReviewArea, PrComment, PushTarget } from '../types';
 import { parseDiff } from '../lib/diff';
 
 const diffs = [
@@ -55,6 +55,7 @@ export function mockGit(key: string, route: string, area: ReviewArea, data: Reco
     s.ahead++;
     return { commit: 'abc1234' };
   }
+  if (route === 'push' && !data.commit) return { branch: 'feature/review', commit: 'abc1234def5678', remote: 'origin', url: 'https://github.com/example/review.git', target: 'refs/heads/feature/review' } satisfies PushTarget;
   if (route === 'push') { s.ahead = 0; return { ok: true }; }
   if (route === 'pr') {
     const url = 'https://github.com/example/review/pull/42';

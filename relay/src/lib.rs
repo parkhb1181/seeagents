@@ -218,6 +218,7 @@ impl Relay {
 
     /// Forgets desktop registrations (and their push subscriptions) not seen for `registration_ttl`.
     pub fn expire_stale(&self) -> usize {
+        self.store.write_again();
         let online: HashSet<String> = self.desktops.lock().unwrap().keys().cloned().collect();
         // A connection can outlive the ttl. Record it as seen, or a restart after a crash
         // would forget a desktop that was in use all along.
@@ -778,6 +779,9 @@ async fn desktop_ws(
             return status(StatusCode::TOO_MANY_REQUESTS);
         }
         check = relay.store.register(&desktop, &hash);
+        if check == Check::Unsaved {
+            return status(StatusCode::SERVICE_UNAVAILABLE);
+        }
         tracing::info!(desktop = short(&desktop), "desktop registered");
     }
     if check != Check::Match {

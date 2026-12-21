@@ -238,6 +238,9 @@ export function workerLanguage(lang: string): Promise<void> {
 /** The only relay the ready-made app opens (`relayHost` in android/gradle.properties). */
 export const APK_HOST = 'relay.fcdetox.com';
 export const APK_URL = 'https://github.com/parkhb1181/seeagents/releases/latest/download/seeagents-android.apk';
+/** Whether the ready-made app can use this pairing code: one through its own relay, not the local network. */
+export const opensInApk = (offer: { via: string; url: string } | null | undefined): boolean =>
+  offer?.via === 'relay' && URL.canParse(offer.url) && new URL(offer.url).host === APK_HOST;
 
 export const phoneMode = (): boolean => isPhoneOrigin() && loadCreds() !== null;
 

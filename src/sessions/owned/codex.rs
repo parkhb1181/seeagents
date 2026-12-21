@@ -2265,6 +2265,8 @@ async fn start_turn(
 ) -> Result<bool, StartFailed> {
     if show {
         live::sent(CODEX, thread, prompt);
+    } else {
+        live::still_sending(CODEX, thread, prompt);
     }
     set_busy(CODEX, thread, true);
     let known = {

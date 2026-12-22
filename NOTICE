@@ -10,7 +10,6 @@ SeeAgents merges two projects.
    and the React web UI under web/. nocap's SwiftUI macOS wrapper (macos/) was
    carried along at first and has since been removed: the desktop app is now
    the Tauri shell under src-tauri/, on Windows and macOS alike.
-   The original README is preserved at docs/NOCAP_README.md.
 
 2. agent-board  (private repository of the SeeAgents author)
    A Python/Textual TUI showing running agents as cards. Only its logic was
@@ -43,8 +42,9 @@ Third-party components of the desktop shell
 -------------------------------------------
 Tauri and its plugins (window-state, notification, single-instance, autostart,
 updater): MIT or Apache-2.0. resvg / tiny-skia (tray icon rendering): Apache-2.0
-or MIT / BSD-3-Clause. The full dependency list is in Cargo.lock and
-src-tauri/Cargo.lock (`cargo tree`).
+or MIT / BSD-3-Clause. THIRD-PARTY-NOTICES.txt lists every
+crate and web package the app ships, with its licence text (the standard
+text of the licence where a package comes without one).
 
 The OpenAI, Claude and Gemini glyphs in web/src/assets/providers/ are adapted from Lobe Icons
 (https://github.com/lobehub/lobe-icons). Copyright (c) 2023 LobeHub.

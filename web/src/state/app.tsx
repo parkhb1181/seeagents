@@ -20,7 +20,7 @@ import { shareBoard, shareSnapshot, structuralShare } from '../lib/share';
 import type { Approval, BoardSnapshot, DashboardResponse, DeepPartial, Meta, SessionMeta, Settings } from '../types';
 import { DEFAULT_SETTINGS } from './defaults';
 
-import { legacyPhonePreferences, observedThemeUpdate, recordUnconfirmed, replayUnconfirmed, withoutInvalidField } from './settings';
+import { NOT_APPLIED, legacyPhonePreferences, observedThemeUpdate, recordUnconfirmed, replayUnconfirmed, withoutInvalidField } from './settings';
 
 const LOCAL_KEY = 'seeagents.settings';
 const PHONE_OVERRIDES_KEY = 'seeagents.phone.settings-overrides';
@@ -304,7 +304,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
     // including on pagehide (no preliminary non-keepalive request).
     const send = api.patchSettings(body, keepalive);
     send.then(
-      (saved) => {
+      ({ notApplied, ...saved }) => {
         failures.current = 0;
         confirmed.current = deepMerge(DEFAULT_SETTINGS, saved);
         setSettings(deepMerge(confirmed.current, pending.current ?? undefined));
@@ -319,7 +319,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
         }
         setRedactApplied(confirmed.current.privacy.redactSecrets);
         setPricesApplied(p => structuralShare(p, confirmed.current.prices));
-        setSaveError(null);
+        setSaveError(notApplied?.length ? NOT_APPLIED : null);
         for (const w of settle) w.resolve();
       },
       (e: unknown) => {

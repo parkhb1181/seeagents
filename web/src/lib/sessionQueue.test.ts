@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import type { SlashCommand } from '../types';
 import * as storage from './recoveryStorage';
 import { canJoinRunningTurn, changeQueued, dispatchHead, handedOff, moveQueued, sendQueuedNow, enqueue, queueEntries, queuedMessageMode, queueWait } from './sessionQueue';
 import type { QueueEntry } from './sessionQueue';
@@ -188,4 +189,47 @@ it('stops moving at the first message it cannot move, so the order is kept', asy
   expect(await moveQueued(from, 'order-to', work => work)).toBe(1);
   expect(queueEntries('order-to').map(e => e.text)).toEqual(['one']);
   expect(queueEntries(from).map(e => e.text)).toEqual(['two', 'three']);
+});
+
+it('finishes a move the app was closed in the middle of, without a second copy', async () => {
+  vi.stubGlobal('navigator', {});
+  const [from, to] = ['cut-from', 'cut-to'];
+  for (const text of ['one', 'two']) enqueue(from, message(text), true);
+  const [first] = queueEntries(from);
+  // Written to the new queue, not yet taken out of the old one.
+  enqueue(to, message('one'), true, { id: first.id, at: first.at });
+  await moveQueued(from, to, work => work);
+  expect(queueEntries(from)).toEqual([]);
+  expect(queueEntries(to).map(e => e.text)).toEqual(['one', 'two']);
+  expect(queueEntries(to)[0].id).toBe(first.id);
+});
+
+it('keeps the order when a message moves only after a newer one was queued there', async () => {
+  vi.stubGlobal('navigator', {});
+  enqueue('late-from', message('A'), true);
+  await new Promise(done => setTimeout(done, 5));
+  enqueue('late-to', message('B'), true);
+  await moveQueued('late-from', 'late-to', work => work);
+  expect(queueEntries('late-to').map(e => e.text)).toEqual(['A', 'B']);
+});
+
+it('marks a queued command the new agent does not have', () => {
+  const command = (name: string, kind: 'app' | 'native') => ({ kind: 'command' as const, text: '/' + name, args: '',
+    command: { name, kind, scope: 'app', description: '', insert: '' } as SlashCommand });
+  const foreign = (name: string, kind: 'app' | 'native', provider: 'claude' | 'codex' | 'antigravity') =>
+    'foreign' in handedOff(command(name, kind), { provider, id: 'x' });
+  expect(foreign('goal', 'app', 'claude')).toBe(true);
+  expect(foreign('goal', 'app', 'codex')).toBe(false);
+  expect(foreign('clear', 'native', 'codex')).toBe(true);
+  expect(foreign('compact', 'app', 'antigravity')).toBe(true);
+  expect(foreign('rename', 'app', 'claude')).toBe(false);
+  const there = handedOff(command('goal', 'app'), { provider: 'claude', id: 'x' });
+  expect('foreign' in handedOff(there, { provider: 'codex', id: 'y' })).toBe(false);
+});
+
+it('never runs a second handoff in the session the first one led to', () => {
+  const second: QueuedWork = { kind: 'command', text: '/handoff claude', args: 'claude', command: { name: 'handoff', kind: 'app', scope: 'app', insert: '', description: '' } };
+  const moved = handedOff(second, { provider: 'codex', id: 'new' });
+  expect(moved).toMatchObject({ foreign: true });
+  expect(handedOff(moved, { provider: 'claude', id: 'back' })).toMatchObject({ foreign: true });
 });

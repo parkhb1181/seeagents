@@ -14,7 +14,7 @@ export type SplitSide = 'left' | 'right' | 'top' | 'bottom';
 
 export type LayoutAction =
   /** Sidebar click: focus it if already open, otherwise show it in the focused pane. */
-  | { type: 'open'; ref: LayoutPane; /** The focused pane holds unsent work: open beside it. */ keepFocused?: boolean }
+  | { type: 'open'; ref: LayoutPane; /** The focused pane holds unsent work: open beside it. */ keepFocused?: boolean; /** Keys of panes with unsent work, not to be replaced for it. */ keep?: string[] }
   /** Pane `index` shows a conversation that went on in `ref`: show that instead, once. */
   | { type: 'follow'; index: number; ref: LayoutPane }
   /** Drop on the "Open here" zone of pane `index`. */
@@ -271,7 +271,7 @@ export function reduceLayout(paneLimit: number, state: LayoutState, action: Layo
       if (state.panes[focus].provider === 'terminal' || action.keepFocused) {
         if (state.panes.length < paneLimit) return reduceLayout(paneLimit, state, { type: 'split', index: focus, ref: action.ref });
         const kept = focus;
-        focus = state.panes.findIndex((p, i) => p.provider !== 'terminal' && i !== kept);
+        focus = state.panes.findIndex((p, i) => p.provider !== 'terminal' && i !== kept && !action.keep?.includes(paneKey(p)));
         if (focus < 0) return state;
       }
       const panes = state.panes.slice();

@@ -1726,6 +1726,9 @@ html.mask .temporary-user,
 html.mask .md,
 html.mask .tx-cmd-list,
 html.mask .sub-log,
+html.mask .next-suggestion-text,
+html.mask .approval-detail,
+html.mask .question,
 html.mask .needs-ask {
   filter: blur(5px);
 }
@@ -1735,6 +1738,10 @@ html.mask .temporary-user:hover,
 html.mask .md:hover,
 html.mask .tx-cmd-list:hover,
 html.mask .sub-log:hover,
+html.mask .next-suggestion:hover .next-suggestion-text,
+html.mask .approval-detail:hover,
+html.mask .question:hover,
+html.mask .question:focus-within,
 html.mask .needs-ask:hover {
   filter: none;
 }
@@ -5111,6 +5118,32 @@ body.is-tray {
   margin: 0 var(--space-1) var(--space-1);
   font-size: var(--font-size-control);
   color: var(--text-2);
+}
+
+/* A likely next message, offered above the empty message box. */
+.next-suggestion {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 100%;
+  margin: 0 var(--space-1) var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--font-size-control);
+  text-align: left;
+  cursor: pointer;
+}
+.next-suggestion:hover { color: var(--text); }
+.next-suggestion svg, .next-suggestion kbd { flex: none; }
+.next-suggestion-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* The send spot while a turn runs and nothing is typed: a filled stop square. */

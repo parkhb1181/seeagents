@@ -31,6 +31,8 @@ export interface LiveSnapshot {
   /** The conversation is being summarised now. */
   compacting?: boolean;
   /** The last summary (`at` 0: asked, not done yet). */
+  /** What the agent thinks the user may say next (Claude), after a turn. */
+  suggestion?: string;
   compacted?: { at: number; auto: boolean; before: number | null; after: number | null } | null;
 }
 
@@ -353,7 +355,12 @@ export function createPendingOutbox(durable = false) {
       const added: Pending[] = [];
       const known = new Set(list.map(p => p.receipt));
       for (const p of items) {
-        if (!p.receipt || forgotten.get(p.receipt) || known.has(p.receipt)) continue;
+        if (!p.receipt || known.has(p.receipt)) continue;
+        if (forgotten.get(p.receipt)) {
+          // Discarded here, but the server did not hear of it: it would be back after a restart.
+          void api.acknowledgeReceipt(p.receipt).catch(() => {});
+          continue;
+        }
         known.add(p.receipt);
         added.push({ ...p, id: ++seq, state: 'unconfirmed', cursor: p.cursor ?? undefined });
       }
@@ -580,3 +587,12 @@ export function sseFrames(buffer: string): { data: string[]; ids: string[]; rest
   }
   return { data, ids, rest: buffer.slice(start) };
 }
+
+/**
+ * A suggested next message the composer may offer. One it would run as a shell command
+ * (`!…`) or an app command (`/…`) is not offered: Tab and Enter must only ever send text.
+ */
+export const offeredText = (text?: string): string | undefined => {
+  const next = text?.trim();
+  return next && !/^[!/]/.test(next) ? next : undefined;
+};

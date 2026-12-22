@@ -378,6 +378,61 @@ pub struct PersistedStore {
     /// The `Settings` object (see `settings.rs`), kept as raw JSON so a newer or
     /// damaged settings block can never make the account vault unreadable.
     pub settings: serde_json::Value,
+    /// Accounts the user removed: the background search for local logins leaves them out
+    /// until the user connects them again.
+    pub removed_logins: Vec<RemovedLogin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemovedLogin {
+    pub id: String,
+    pub provider: ProviderKind,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub external_account_id: Option<String>,
+}
+
+impl RemovedLogin {
+    pub fn of(account: &AccountRecord) -> Self {
+        Self {
+            id: account.id.clone(),
+            provider: account.provider,
+            email: account.email.clone().filter(|e| e.contains('@')),
+            external_account_id: account
+                .credentials
+                .as_ref()
+                .and_then(|c| c.external_account_id.clone())
+                .filter(|id| !id.is_empty()),
+        }
+    }
+
+    /// The same login, by the strongest name both have (an id can be reused by another
+    /// login of the same app).
+    pub fn matches(&self, account: &AccountRecord) -> bool {
+        let other = Self::of(account);
+        if self.provider != other.provider {
+            return false;
+        }
+        if let (Some(a), Some(b)) = (&self.external_account_id, &other.external_account_id) {
+            return a == b;
+        }
+        if let (Some(a), Some(b)) = (&self.email, &other.email) {
+            return a.trim().to_lowercase() == b.trim().to_lowercase();
+        }
+        self.id == other.id
+    }
+
+    /// `matches` by more than an id another login of the same app may have by now: when
+    /// not, the account has to be identified first.
+    pub fn surely_matches(&self, account: &AccountRecord) -> bool {
+        let other = Self::of(account);
+        let unnamed = self.email.is_none() && self.external_account_id.is_none();
+        self.matches(account)
+            && (unnamed
+                || self.email.is_some() && other.email.is_some()
+                || self.external_account_id.is_some() && other.external_account_id.is_some())
+    }
 }
 
 pub(crate) fn same_login(a: &AccountRecord, b: &AccountRecord) -> bool {

@@ -125,12 +125,23 @@ result(after["id"], {"stopReason": "end_turn"})
         model: Some("other-model".into()),
         ..Choice::default()
     };
-    fake.send_with("changed model", &choice).await.unwrap();
+    // As a schedule does, which must not count this one as sent.
+    let send = async {
+        fake.send_with("changed model", &choice).await.unwrap();
+        Ok(())
+    };
+    let ((), later) = crate::sessions::owned::codex::tracked(send).await.unwrap();
     // The queued message must not change the active prompt's model.
     fake.signal("finish-first");
     assert_eq!(fake.record("config").await["value"], "other-model");
     assert!(super::super::stop(&id).await);
     fake.signal("answer-config");
+    assert!(
+        crate::sessions::owned::codex::outcome(later.unwrap())
+            .await
+            .unwrap_err()
+            .stopped
+    );
     wait_until(|| {
         live.borrow().done
             && OWNED
@@ -138,7 +149,14 @@ result(after["id"], {"stopReason": "end_turn"})
                 .is_ok_and(|o| o[&key(AGY, &id)].turns.load(Ordering::SeqCst) == 0)
     })
     .await;
-    fake.send_with("after stop", &choice).await.unwrap();
+    let send = async {
+        fake.send_with("after stop", &choice).await.unwrap();
+        Ok(())
+    };
+    let ((), later) = crate::sessions::owned::codex::tracked(send).await.unwrap();
+    crate::sessions::owned::codex::outcome(later.unwrap())
+        .await
+        .unwrap();
     let after = fake.record("after").await;
     assert_eq!(after["params"], prompt_params(&id, "after stop"));
     fake.close().await;
@@ -272,4 +290,115 @@ send({"id": next_prompt["id"], "error": {"code": -32603, "message": "next turn f
     })
     .await;
     fake.close().await;
+}
+
+#[tokio::test]
+async fn a_message_antigravity_could_not_take_does_not_count_as_sent() {
+    let fake = FakeAgy::new(
+        r#"
+prompt = recv()
+import os, time
+os.close(0)
+result(prompt["id"], {"stopReason": "end_turn"})
+record("closed", True)
+time.sleep(20)
+"#,
+    );
+    let id = fake.start("first").await.unwrap();
+    let live = live::subscribe(AGY, &id);
+    assert_eq!(fake.record("closed").await, true);
+    wait_until(|| live.borrow().done).await;
+    let send = async {
+        fake.send("lost").await.unwrap();
+        Ok(())
+    };
+    let ((), later) = crate::sessions::owned::codex::tracked(send).await.unwrap();
+    let outcome = crate::sessions::owned::codex::outcome(later.unwrap()).await;
+    assert!(!outcome.unwrap_err().stopped);
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn a_schedule_deleted_while_its_model_is_set_sends_nothing() {
+    let fake = FakeAgy::new(
+        r#"
+prompt = recv()
+record("running", True)
+wait_signal("finish-first")
+result(prompt["id"], {"stopReason": "end_turn"})
+config = recv()
+assert config["method"] == "session/set_config_option"
+record("config", True)
+wait_signal("answer-config")
+result(config["id"], {})
+after = recv()
+record("after", after)
+result(after["id"], {"stopReason": "end_turn"})
+"#,
+    );
+    let id = fake.start("running").await.unwrap();
+    assert_eq!(fake.record("running").await, true);
+    let choice = Choice {
+        model: Some("other-model".into()),
+        ..Choice::default()
+    };
+    let send = async {
+        fake.send_with("deleted", &choice).await.unwrap();
+        Ok(())
+    };
+    let ((), later) = crate::sessions::owned::codex::tracked(send).await.unwrap();
+    fake.signal("finish-first");
+    assert_eq!(fake.record("config").await, true);
+    drop(later);
+    fake.signal("answer-config");
+    fake.send_with("typed", &choice).await.unwrap();
+    let after = fake.record("after").await;
+    assert_eq!(after["params"], prompt_params(&id, "typed"));
+    fake.close().await;
+}
+
+#[tokio::test]
+async fn a_schedule_deleted_while_its_conversation_opens_sends_nothing() {
+    // A new conversation, and one loaded again.
+    for (method, answer) in [
+        ("session/new", r#"{"sessionId": sid}"#),
+        ("session/load", "{}"),
+    ] {
+        let fake = FakeAgy::on_open(&format!(
+            r#"
+opening = recv()
+assert opening["method"] == "{method}"
+record("opening", True)
+wait_signal("open")
+result(opening["id"], {answer})
+record("after", recv())
+"#
+        ));
+        // Before the clock of `record` starts: other tests may hold every slot for long.
+        let slot = crate::sessions::owned::test_gate::slot().await;
+        *fake.slot.lock().unwrap() = Some(slot);
+        let wanted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let asked = wanted.clone();
+        let send = async {
+            if method == "session/new" {
+                fake.start("deleted").await.map(drop)
+            } else {
+                fake.send("deleted").await
+            }
+        };
+        let send = crate::sessions::while_wanted(
+            move || asked.load(std::sync::atomic::Ordering::SeqCst),
+            send,
+        );
+        let delete = async {
+            fake.record("opening").await;
+            wanted.store(false, std::sync::atomic::Ordering::SeqCst);
+            fake.signal("open");
+        };
+        let (sent, ()) = tokio::join!(send, delete);
+        assert!(sent.unwrap_err().contains("Taken back"), "{method}");
+        assert!(!holds(&fake.id).await);
+        assert!(!fake.dir.join("after").exists());
+        fake.close().await;
+    }
 }

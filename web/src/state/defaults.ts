@@ -30,6 +30,7 @@ export const DEFAULT_SETTINGS: Settings = {
     compactIdleMinutes: 54,
     compactMinTokens: 200000,
     autoContinueOtherAccount: false,
+    promptSuggestions: true,
   },
   layout: { view: 'split', panes: [], focus: 0, sidebarOpen: true },
   notifications: {

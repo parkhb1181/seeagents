@@ -87,13 +87,18 @@ function ApprovalCard({ approval, pane = false, busy, failed, answer, origin }: 
   approval: Approval; pane?: boolean; busy: boolean; failed: boolean; answer: Answer; origin?: ApprovalOrigin;
 }) {
   const { t } = useT();
-  const { id, questions, detail, project, tool } = approval;
+  const { id, detail, project, tool } = approval;
+  // Not shown in full: only to be denied, a question too.
+  const questions = approval.truncated ? undefined : approval.questions;
   useEffect(() => pane ? paneCards.mount(id) : undefined, [pane, id]);
   const title = questions ? t('approvals.asks') : t('approvals.wants', { tool });
-  const error = failed && <span className="approval-error" role="alert">{t('approvals.failed')}</span>;
+  const error = <>
+    {approval.truncated && <span className="approval-error" role="note">{t('approvals.truncated')}</span>}
+    {failed && <span className="approval-error" role="alert">{t('approvals.failed')}</span>}
+  </>;
   const description = !questions && (!pane || detail) && (
     pane ? <MaskedContent><pre className="needs-ask pane-ask-detail">{detail}</pre></MaskedContent>
-      : <pre className="approval-detail">{detail}</pre>
+      : <MaskedContent><pre className="approval-detail">{detail}</pre></MaskedContent>
   );
   const actions = questions ? (
     <QuestionForm questions={questions} busy={busy}
@@ -108,9 +113,9 @@ function ApprovalCard({ approval, pane = false, busy, failed, answer, origin }: 
           {t('approvals.allowAlways')}
         </Button>
       )}
-      <Button type="button" variant="primary" disabled={busy} onClick={() => answer(id, 'allow')}>
+      {!approval.truncated && <Button type="button" variant="primary" disabled={busy} onClick={() => answer(id, 'allow')}>
         {t('approvals.allow')}
-      </Button>
+      </Button>}
     </div>
   );
   if (pane) return (

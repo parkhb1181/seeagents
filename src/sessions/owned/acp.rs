@@ -1131,6 +1131,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A request on its way: its id, its reply, and whether it was written.
+type Requested = (u64, oneshot::Receiver<CallResult>, oneshot::Receiver<bool>);
+
 impl Peer {
     fn is_closed(&self) -> bool {
         lock(&self.pending).is_none()
@@ -1155,12 +1158,8 @@ impl Peer {
     }
 
     /// Write a request (no await, so it can run under `gate`); its reply comes on
-    /// the returned receiver.
-    fn request(
-        &self,
-        method: &str,
-        params: &Value,
-    ) -> Result<(u64, oneshot::Receiver<CallResult>), CallError> {
+    /// the first receiver, and whether Antigravity's input took it on the second.
+    fn request(&self, method: &str, params: &Value) -> Result<Requested, CallError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (wtx, wrx) = oneshot::channel();
         lock(&self.pending)
@@ -1177,18 +1176,18 @@ impl Peer {
         if method == "session/prompt" {
             self.prompt.store(id, Ordering::SeqCst);
         }
-        if self.tx.send(request_line(id, method, params)).is_err() {
+        let Some(written) = self.tx.enqueue_confirmed(request_line(id, method, params)) else {
             if method == "session/prompt" {
                 self.prompt.store(0, Ordering::SeqCst);
             }
             self.take_call(id);
             return Err(self.disconnected());
-        }
-        Ok((id, wrx))
+        };
+        Ok((id, wrx, written))
     }
 
     async fn call(&self, method: &str, params: Value, timeout: Option<Duration>) -> CallResult {
-        let (id, wrx) = self.request(method, &params)?;
+        let (id, wrx, _) = self.request(method, &params)?;
         self.reply(method, id, wrx, timeout).await
     }
 
@@ -1303,6 +1302,8 @@ struct Queued {
     at: i64,
     choice: Choice,
     epoch: u64,
+    /// Hears whether the message went out.
+    told: super::codex::Told,
 }
 
 pub(super) struct Session {
@@ -1973,8 +1974,14 @@ async fn drive(
         }
     }
     let _driven = Driven(peer.clone());
-    while let Some(q) = prompts.recv().await {
+    while let Some(mut q) = prompts.recv().await {
         if q.epoch < epoch.load(Ordering::SeqCst) {
+            super::codex::report(q.told, Err(super::codex::stopped_unsent()));
+            finish_turn(&peer, &id, &turns, None);
+            continue;
+        }
+        if q.told.as_ref().is_some_and(|told| told.is_closed()) {
+            // Its schedule was deleted or changed while it waited.
             finish_turn(&peer, &id, &turns, None);
             continue;
         }
@@ -1984,15 +1991,9 @@ async fn drive(
         let mut choice = q.choice;
         if let Some((mode, skip)) = &applied.permission {
             if choice.skip_permissions != *skip {
-                finish_turn(
-                    &peer,
-                    &id,
-                    &turns,
-                    Some(
-                        "Message was not sent. Changing skip-permissions requires a new process."
-                            .into(),
-                    ),
-                );
+                let why = "Message was not sent. Changing skip-permissions requires a new process.";
+                super::codex::report(q.told, Err(why.into()));
+                finish_turn(&peer, &id, &turns, Some(why.into()));
                 continue;
             }
             choice.mode = Some(mode.clone());
@@ -2006,12 +2007,14 @@ async fn drive(
                 }
                 Err(reason) => {
                     applied.choice = Choice::default();
-                    finish_turn(
-                        &peer,
-                        &id,
-                        &turns,
-                        (q.epoch == epoch.load(Ordering::SeqCst)).then_some(reason),
-                    );
+                    let current = q.epoch == epoch.load(Ordering::SeqCst);
+                    let outcome = if current {
+                        reason.clone().into()
+                    } else {
+                        super::codex::stopped_unsent()
+                    };
+                    super::codex::report(q.told, Err(outcome));
+                    finish_turn(&peer, &id, &turns, current.then_some(reason));
                     continue;
                 }
             }
@@ -2020,7 +2023,8 @@ async fn drive(
             // Under the gate, Stop either drops this message here or cancels it
             // after it was written: never cancel first and prompt after.
             let _gate = lock(&peer.gate);
-            if q.epoch < epoch.load(Ordering::SeqCst) {
+            // Or its schedule was deleted or changed since.
+            if q.epoch < epoch.load(Ordering::SeqCst) || !super::codex::goes(&q.told) {
                 None
             } else {
                 // The turn takes over from work agy was doing on its own.
@@ -2028,7 +2032,7 @@ async fn drive(
                 *lock(&peer.notice) = None;
                 current.store(q.epoch + 1, Ordering::SeqCst);
                 let sent = peer.request("session/prompt", &prompt_params(&id, &q.text));
-                if let Ok((rpc, _)) = &sent {
+                if let Ok((rpc, ..)) = &sent {
                     // The reader also holds gate: even an immediate update
                     // cannot race ahead of this exact RPC's live boundary.
                     live::begin_prompt(AGY, &id, &q.text, q.at, *rpc);
@@ -2039,13 +2043,28 @@ async fn drive(
         drop(applied);
         let Some(sent) = sent else {
             // Stopped before it began.
+            super::codex::report(q.told, Err(super::codex::stopped_unsent()));
             finish_turn(&peer, &id, &turns, None);
             continue;
         };
         set_busy(AGY, &id, true);
         registry::touch(&key(AGY, &id));
         let result = match sent {
-            Ok((rpc, wrx)) => peer.reply("session/prompt", rpc, wrx, None).await,
+            Ok((rpc, wrx, written)) => {
+                if let Some(told) = q.told.take() {
+                    // Handed over: what comes of the turn shows in the session.
+                    let _ = told.send(match written.await {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err(UNSENT.into()),
+                        Err(_) => Err(crate::sessions::StartFailed {
+                            message: "Antigravity closed while the message was sent.".into(),
+                            uncertain: true,
+                            stopped: false,
+                        }),
+                    });
+                }
+                peer.reply("session/prompt", rpc, wrx, None).await
+            }
             Err(e) => Err(e),
         };
         let disconnected = matches!(result, Err(CallError::Disconnected(_)));
@@ -2071,10 +2090,12 @@ async fn drive(
             while let Ok(q) = prompts.try_recv() {
                 // Dropped by a Stop already: not a message left unsent.
                 if q.epoch < epoch.load(Ordering::SeqCst) {
+                    super::codex::report(q.told, Err(super::codex::stopped_unsent()));
                     finish_turn(&peer, &id, &turns, None);
                     continue;
                 }
                 dropped = true;
+                super::codex::report(q.told, Err(unsent.clone().into()));
                 finish_turn(&peer, &id, &turns, Some(unsent.clone()));
             }
             *lock(&peer.fatal) = if dropped { Some(unsent) } else { ended };
@@ -2155,6 +2176,8 @@ fn queue(
     epoch: u64,
     choice: &Choice,
 ) -> Result<(), String> {
+    // Opening the conversation took a while: the schedule may have been deleted.
+    crate::sessions::check_wanted()?;
     if run.peer.is_closed() {
         return Err(run.peer.disconnected().message());
     }
@@ -2182,6 +2205,7 @@ fn queue(
         at,
         epoch,
         choice: choice.clone(),
+        told: super::codex::told(),
     });
     Ok(())
 }

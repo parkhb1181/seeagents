@@ -7,7 +7,7 @@ import { commandKind } from '../lib/commandSummary';
 import { buildBlocksIncremental, type Block } from '../lib/blocks';
 import { projectPending, type Pending } from '../lib/live';
 import { NO_STORE, useLiveSelect, type LiveStore } from '../lib/useLive';
-import { ApiError, isNotShared } from '../api';
+import { ApiError } from '../api';
 import { phoneMode } from '../lib/phone';
 import type { ChatEvent, ProviderKind } from '../types';
 import { Skeleton } from './ui';
@@ -357,14 +357,15 @@ export const Transcript = memo(function Transcript({
           {state.loading && state.events.length === 0 && <Skeleton lines={5} />}
           {state.error && state.events.length === 0 && !state.loading && (
             <InlineError as="div">
-              {t(isNotShared(state.error) ? 'phoneApp.notShared' : 'tx.error')}{' '}
+              {t(state.notShared ? 'phoneApp.notShared' : 'tx.error')}{' '}
               <button type="button" className="link-btn" onClick={state.refresh}>
                 {t('common.retry')}
               </button>
             </InlineError>
           )}
           {empty && !history && !state.error && (changesOnly || !state.hasOlder) && <p className="muted">{changesOnly ? t(state.hasOlder ? 'tx.noLoadedChanges' : 'tx.noChanges') : t(onChapter ? 'tx.emptyBookmark' : 'tx.empty')}</p>}
-          <RecapTargetContext.Provider value={reveal}>
+          {/* No longer shared with this phone: a reply it was following goes too. */}
+          {!state.notShared && <RecapTargetContext.Provider value={reveal}>
             <LiveTail
               feed={feed}
               blocks={allBlocks}
@@ -384,7 +385,7 @@ export const Transcript = memo(function Transcript({
                 <BlockView key={b.key} block={b} readMore={state.readMore} actions={b === blocks[lastUser] ? prompt : undefined} rewind={rewind} fork={fork} chapterName={chapters?.[b.key]} onChapter={onChapter} webActive={b.kind === 'web' && (live || state.activeRun)} />
               ))}
             </LiveTail>
-          </RecapTargetContext.Provider>
+          </RecapTargetContext.Provider>}
           {/* Always laid out (hidden when idle), so a turn starting or stopping does not
               move the conversation. */}
           {!changesOnly && (working ? (

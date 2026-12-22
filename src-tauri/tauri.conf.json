@@ -34,7 +34,10 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../web/dist/": "web/"
+      "../web/dist/": "web/",
+      "../LICENSE": "LICENSE",
+      "../NOTICE": "NOTICE",
+      "../THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt"
     },
     "windows": {
       "certificateThumbprint": null,

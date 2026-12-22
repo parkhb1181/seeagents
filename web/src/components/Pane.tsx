@@ -2,7 +2,9 @@ import type { BoardProvider } from '../types';
 import { PALETTE_KEY, type PaneCommand } from './CommandPalette';
 import { RewindDialog, useUndoAvailable } from './RewindDialog';
 import type { RewindTarget } from '../lib/checkpoints';
-import { moveNotes, useReviewNotes } from '../lib/reviewNotes';
+import { useReviewNotes } from '../lib/reviewNotes';
+import { carryOver } from '../lib/handoffCarry';
+import { confirmQueued } from '../lib/sessionQueue';
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
 import { ConversationHistory } from './ConversationHistory';
 import { isSeedMessage, type Conversation, type ConversationLink } from '../lib/conversations';
@@ -15,8 +17,6 @@ import type { RecapTarget } from '../lib/returnSummary';
 import { LimitBanner } from './LimitBanner';
 import { useT } from '../i18n';
 import { folderOf, sessionKey } from '../lib/status';
-import { changeQueued, handedOff, moveQueued, queueEntries } from '../lib/sessionQueue';
-import { readDraft, saveDraft } from '../lib/composerDraft';
 import { useSettings, useSessionMeta } from '../state/app';
 import type { BoardSession, PaneRef } from '../types';
 import type { OpenAgent } from './AgentsButton';
@@ -166,6 +166,20 @@ function PaneView({
   const chapters = meta[here]?.chapters;
   const saveChapter = useCallback((key: string, name: string | null) => update(here, { chapters: { [key]: name } }), [here, update]);
   useEffect(() => setRewindTarget(undefined), [here]);
+  // Also when the handoff was only confirmed later, or something could not move at first.
+  const cwd = session?.cwd;
+  useEffect(() => {
+    if (phoneMode() || !conversation || sessionKey(conversation.head) !== here) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    const carry = async () => {
+      let left = 0;
+      for (const link of conversation.links) left += await carryOver(link.from, conversation.head, cwd);
+      if (left && !stopped) timer = setTimeout(() => void carry(), 15_000);
+    };
+    void carry();
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [conversation, here, cwd]);
   // Asked again after the rewind dialog closes: a restore there leaves a state to undo.
   const [rewindRevision, setRewindRevision] = useState(0);
   const pending = useSyncExternalStore(pendingOutbox.subscribe, pendingOutbox.get, pendingOutbox.get);
@@ -315,21 +329,16 @@ function PaneView({
     childRunning: childWork, running: rootRunning || Boolean(!session?.managed && state.activeRun),
   });
   const handoffBlocked = blockReason ? t(blockReason) : undefined;
-  const handoff = !phone && session && onHandoff ? async (target: BoardProvider) => {
+  const handoff = !phone && session && onHandoff ? async (target: BoardProvider, asked?: string[]) => {
+    // Every way here was confirmed by the user, with the queued items `asked` (all, for a
+    // `/handoff` that waited behind them).
+    confirmQueued(sessionKey(paneRef), target, asked);
     const link = await api.switchConversation(paneRef, target);
     if (link.pending) throw new Error(t('handover.pending'));
-    // What was queued here goes on in the new session (the source is hidden), whichever
-    // way the handoff was started (composer, its queue, or the pane menu).
-    await moveQueued(sessionKey(paneRef), sessionKey(link.to), work => handedOff(work, link.to, session.cwd));
-    // What could not be moved (storage full, another window sending it) must not stay
-    // behind in a hidden session: it becomes the draft of the new one.
-    const left = queueEntries(sessionKey(paneRef)).filter(entry => entry.kind === 'message' && entry.phase === 'waiting');
-    if (left.length) {
-      const draft = readDraft(sessionKey(link.to));
-      saveDraft(sessionKey(link.to), [draft?.text, ...left.map(entry => entry.text)].filter(Boolean).join('\n\n'), draft?.images ?? []);
-      for (const entry of left) await changeQueued(sessionKey(paneRef), entry.id);
-    }
-    moveNotes(sessionKey(paneRef), sessionKey(link.to));
+    // What was queued, noted or being written here goes on in the new session (the source is hidden),
+    // whichever way the handoff was started (composer, its queue, or the pane menu). What
+    // cannot move yet follows from the new session's pane.
+    await carryOver(paneRef, link.to, session.cwd);
     onHandoff(link);
     onSwitch(link.to);
     refreshBoard();

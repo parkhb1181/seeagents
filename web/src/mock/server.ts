@@ -91,7 +91,7 @@ async function mockReply(key: string, prompt: string, at: number) {
   const turn_id = `mock-turn-${segment}`;
   stopRequests.delete(key);
   const publish = (text: string, done: boolean, end_reason?: 'interrupted') => {
-    const next: LiveSnapshot = { text, done, running: !done, user, segment, turn_id, version: (snapshots.get(key)?.version ?? 0) + 1, ...(end_reason ? { end_reason } : {}) };
+    const next: LiveSnapshot = { text, done, running: !done, user, segment, turn_id, version: (snapshots.get(key)?.version ?? 0) + 1, ...(end_reason ? { end_reason } : {}), ...(done && !end_reason && key.startsWith('claude:') && settings.sessions.promptSuggestions !== false ? { suggestion: 'Start with step 1 and show me the diff' } : {}) };
     snapshots.set(key, next);
     for (const observer of subscribers.get(key) ?? []) observer(next);
   };

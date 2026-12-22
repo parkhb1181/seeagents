@@ -125,7 +125,7 @@ export function PhoneWorkspace({ openParam, solo }: { openParam: string | null; 
               }} /> : <Pane key={selectedKey} paneRef={selected} session={session} getSessions={getSessions}
               index={0} count={1} focused showClose={false}
               boardReady={Boolean(board.data) && !board.loading} refreshBoard={board.refresh}
-              onFocus={noop} onClose={back} onSwitch={switchPane} onOpenBranch={openFromList}
+              onFocus={noop} onClose={back} onSwitch={switchPane} onOpenBranch={noop}
               phoneActive={conversation} phoneReady={ready} onBack={back} />}
           </Suspense>
         </div>}

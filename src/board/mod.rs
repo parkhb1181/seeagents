@@ -104,6 +104,17 @@ fn unique_dirs<'a>(main: Option<&'a Path>, extra: &'a [PathBuf]) -> Vec<&'a Path
         .collect()
 }
 
+/// `dir`, unless it is `main` written another way: its sessions would be listed twice.
+fn unless_same(dir: Option<PathBuf>, main: Option<&Path>) -> Vec<PathBuf> {
+    let name = |p: &Path| {
+        let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        process::normalize_path(&real.to_string_lossy())
+    };
+    dir.into_iter()
+        .filter(|d| main.is_none_or(|m| name(d) != name(m)))
+        .collect()
+}
+
 impl Roots {
     pub fn from_home() -> Self {
         let home = dirs::home_dir();
@@ -111,21 +122,20 @@ impl Roots {
         let configured_claude = std::env::var_os("CLAUDE_CONFIG_DIR")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let claude_projects = configured_claude
+            .as_ref()
+            .map(|h| h.join("projects"))
+            .or_else(|| default_claude.clone());
+        let default_codex = home.as_ref().map(|h| h.join(".codex/sessions"));
+        let codex_sessions = std::env::var_os("CODEX_HOME")
+            .filter(|p| !p.is_empty())
+            .map(|p| PathBuf::from(p).join("sessions"))
+            .or_else(|| default_codex.clone());
         Self {
-            claude_projects: configured_claude
-                .as_ref()
-                .map(|h| h.join("projects"))
-                .or_else(|| default_claude.clone()),
-            extra_claude_projects: if configured_claude.is_some() {
-                default_claude.into_iter().collect()
-            } else {
-                Vec::new()
-            },
-            codex_sessions: std::env::var_os("CODEX_HOME")
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| home.as_ref().map(|h| h.join(".codex")))
-                .map(|h| h.join("sessions")),
+            extra_claude_projects: unless_same(default_claude, claude_projects.as_deref()),
+            extra_codex_sessions: unless_same(default_codex, codex_sessions.as_deref()),
+            claude_projects,
+            codex_sessions,
             antigravity: home
                 .as_ref()
                 .map(|h| {
@@ -133,14 +143,6 @@ impl Roots {
                     vec![g.join("antigravity"), g.join("antigravity-cli")]
                 })
                 .unwrap_or_default(),
-            extra_codex_sessions: if std::env::var_os("CODEX_HOME").is_some_and(|p| !p.is_empty()) {
-                home.as_ref()
-                    .map(|h| h.join(".codex/sessions"))
-                    .into_iter()
-                    .collect()
-            } else {
-                Vec::new()
-            },
             desktop_titles: true,
             ..Self::default()
         }
@@ -2910,6 +2912,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             questions: None,
             allow_always: false,
+            truncated: false,
         };
         retain_owned_asks(&mut roots, std::slice::from_ref(&ask));
         let mut board = build_board_from(

@@ -12,6 +12,7 @@ import { compactMinuteOptions, diagnostics, matchesSetting } from '../state/sett
 import { fmtTime } from '../lib/format';
 import { pairingError } from '../lib/pairing';
 import { useDashboard, useSettings } from '../state/app';
+import { NOT_APPLIED } from '../state/settings';
 import type { LangSetting, PairingOffer, QuotaRefresh, RemoteStatus, Settings as SettingsShape } from '../types';
 
 type Row =
@@ -415,6 +416,7 @@ export function Settings() {
         { kind: 'text', label: t('set.codexPath'), desc: t('set.pathDesc'), value: s.sessions.codexPath ?? '', placeholder: t('set.auto'), set: (v) => patch({ sessions: { codexPath: v.trim() || null } }) },
         { kind: 'select', label: t('set.stale'), desc: t('set.staleDesc'), value: String(s.sessions.staleMinutes), options: minutes([15, 30, 60]), set: (v) => patch({ sessions: { staleMinutes: Number(v) } }) },
         { kind: 'toggle', label: t('set.probe'), desc: t('set.probeDesc'), value: s.sessions.processProbe, set: (v) => patch({ sessions: { processProbe: v } }) },
+        { kind: 'toggle', label: t('set.suggest'), desc: t('set.suggestDesc'), value: s.sessions.promptSuggestions !== false, set: (v) => patch({ sessions: { promptSuggestions: v } }) },
         { kind: 'toggle', label: t('profile.auto'), desc: t('profile.autoDesc'), value: s.sessions.autoContinueOtherAccount === true, set: (v) => patch({ sessions: { autoContinueOtherAccount: v } }) },
         { kind: 'toggle', label: t('set.restore'), desc: t('set.restoreDesc'), value: s.sessions.restoreLayout, set: (v) => patch({ sessions: { restoreLayout: v } }) },
         {
@@ -583,7 +585,7 @@ export function Settings() {
         {(phoneError || (tab === 'phone' && remoteError)) && <p className="inline-error" role="alert">{phoneError ?? t('common.failed', { msg: remoteError ?? '' })}</p>}
         {saveError && (
           <p className="inline-error" role="alert">
-            {t('set.saveError', { msg: saveError })}
+            {saveError === NOT_APPLIED ? t('set.notApplied') : t('set.saveError', { msg: saveError })}
           </p>
         )}
         {shown.length === 0 && <p className="muted">{t('set.noMatch', { q: query.trim() })}</p>}

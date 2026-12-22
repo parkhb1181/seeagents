@@ -110,7 +110,8 @@ fn evidence(
 ) -> bool {
     let seed = marker_line(&link.marker);
     let mut before = None;
-    for _ in 0..6 {
+    // The prompt is the target's first: a long answer may have put many pages after it.
+    for _ in 0..500 {
         let Some(page) = read(before) else {
             return false;
         };
@@ -131,6 +132,11 @@ fn evidence(
     false
 }
 
+/// So long after its start, a handoff Codex neither answered nor wrote down was not taken,
+/// unless Codex says the thread is busy:
+/// the source conversation is free again.
+const UNCONFIRMED_SECS: i64 = 600;
+
 /// A crash can leave a prepared link. Its target id was recorded before dispatch.
 /// Recover observed targets, or release a never-launched transition. Never replay
 /// the continuation prompt during recovery.
@@ -146,6 +152,15 @@ pub fn list(dir: &Path) -> Result<Vec<Link>, String> {
         let delivered = evidence(link, |before| {
             crate::board::session_events(slug(link.to.provider), &link.to.id, before, 120)
         });
+        // Codex may still take the summary, or has and not written it down yet.
+        if !delivered
+            && link.to.provider == ProviderKind::Codex
+            && sessions::owned::codex::active(&link.to.id)
+            && !(chrono::Utc::now().timestamp() - link.started_at >= UNCONFIRMED_SECS
+                && sessions::owned::codex::given_up(&link.to.id))
+        {
+            continue;
+        }
         finish(dir, &link.marker, delivered)?;
         recovered = true;
     }
@@ -510,6 +525,7 @@ mod tests {
         Err(sessions::StartFailed {
             message: "turn refused".into(),
             uncertain,
+            stopped: false,
         })
     }
 
@@ -562,6 +578,14 @@ mod tests {
                 None
             ),
             _ => panic!("unexpected page"),
+        }));
+        // However far behind.
+        assert!(evidence(&link, |before| match before.unwrap_or(40) {
+            1 => page(
+                vec![event("user", "[SeeAgents handoff m1]\nContinue")],
+                None
+            ),
+            n => page(vec![event("assistant", "working")], Some(n - 1)),
         }));
     }
 

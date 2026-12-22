@@ -100,10 +100,15 @@ pub async fn discover_local_all(
         let Ok(profile) = fetch_profile(&client, &token).await else {
             continue;
         };
-        if identify_local(&mut account, &profile).is_some()
-            && !found.iter().any(|a| a.id == account.id)
-        {
-            found.push(account);
+        if identify_local(&mut account, &profile).is_none() {
+            continue;
+        }
+        let expires = |a: &AccountRecord| a.credentials.as_ref().and_then(|c| c.expires_at);
+        match found.iter_mut().find(|a| a.id == account.id) {
+            None => found.push(account),
+            // Two folders with the same login: take the token that lasts longer.
+            Some(first) if renews(expires(&account), expires(first)) => *first = account,
+            Some(_) => {}
         }
     }
     found
@@ -158,6 +163,7 @@ async fn local_credential_candidates(include_keychain: bool) -> Vec<AccountCrede
 pub(crate) async fn reread_local(
     client: &Client,
     account: &mut AccountRecord,
+    later_than: Option<i64>,
 ) -> Result<Value, String> {
     let current = account
         .credentials
@@ -167,6 +173,10 @@ pub(crate) async fn reread_local(
     let now = Utc::now().timestamp();
     for fresh in local_credential_candidates(vault_allowed).await {
         if fresh.access_token == current || fresh.expires_at.is_some_and(|e| e <= now + 60) {
+            continue;
+        }
+        // Another copy of the login may hold an older token than the one in use.
+        if !renews(fresh.expires_at, later_than) {
             continue;
         }
         let Some(token) = fresh.access_token.as_deref() else {
@@ -182,6 +192,12 @@ pub(crate) async fn reread_local(
         }
     }
     Err("The Claude login expired. Run Claude Code with this account once, then try again.".into())
+}
+
+/// Whether a token expiring at `expires` is worth taking for one that works until `than`:
+/// only when it certainly lasts longer.
+fn renews(expires: Option<i64>, than: Option<i64>) -> bool {
+    than.is_none_or(|than| expires.is_some_and(|e| e > than))
 }
 
 fn identify_local(account: &mut AccountRecord, profile: &Value) -> Option<()> {
@@ -373,7 +389,7 @@ pub async fn sync(client: &Client, account: &mut AccountRecord) -> Result<(), St
                 && account.source == AccountSource::LocalAuto
                 && account.last_synced_at.is_some() =>
         {
-            let profile = reread_local(client, account).await.map_err(|_| e)?;
+            let profile = reread_local(client, account, None).await.map_err(|_| e)?;
             let fresh = account
                 .credentials
                 .as_ref()
@@ -720,6 +736,14 @@ fn parse_banked_resets(value: &Value, now: DateTime<Utc>) -> Vec<BankedResetCred
 #[cfg(test)]
 mod banked_tests {
     use super::*;
+
+    #[test]
+    fn a_working_token_is_replaced_only_by_one_that_lasts_longer() {
+        assert!(renews(Some(20), Some(10)));
+        assert!(!renews(Some(10), Some(10)));
+        assert!(!renews(None, Some(10)), "its expiry would be lost");
+        assert!(renews(None, None), "the old token no longer works");
+    }
 
     #[test]
     fn refresh_response_without_expires_in_keeps_the_rotated_tokens() {

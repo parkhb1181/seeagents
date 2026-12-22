@@ -14,6 +14,12 @@ SeeAgents is local-first. This page lists exactly what it reads, what it sends, 
   credential vault when enabled) — sent only to that provider: to read usage, the account profile and reset
   credits, and, for an account you choose to run sessions with, to sign in its official CLI. For that SeeAgents
   keeps a private login file for the CLI in its own data folder.
+- On a new installation SeeAgents reads no login until you choose **Detect local logins** or add an account. Where
+  nocap or token-radar, which SeeAgents grew out of, was used before, their saved account list is copied once on
+  the first start and those accounts count as connected. Once
+  an account is connected, it looks for these logins by itself when it starts and every 10 minutes after that, for
+  the providers turned on in Settings, and adds the accounts it finds. An account you remove is not added again this way; it
+  comes back only when you search for logins or connect it yourself.
 
 Reading never changes these files. SeeAgents writes outside its own folder only when you act or turn a
 setting on:
@@ -25,7 +31,8 @@ setting on:
   which writes its own transcript as usual. Rewind restores files from that session's checkpoint.
 - **Git checkpoints**: before sending a message to a session it runs in a Git repository or rewinding files,
   SeeAgents tries to snapshot the session folder, including tracked files and untracked files Git doesn't
-  ignore (untracked files over 20 MiB are left out). It stores commits in the project's own `.git` under `refs/seeagents/checkpoints/<provider>/<session>/<n>`.
+  ignore. With an untracked file over 20 MiB in the folder, no snapshot is taken.
+  It stores commits in the project's own `.git` under `refs/seeagents/checkpoints/<provider>/<session>/<n>`.
   It keeps the latest 50 per session with no time limit. Use **Move to Trash** in SeeAgents to remove the
   session's checkpoint refs. Cleanup depends on SeeAgents being able to find and update the repository.
 - **Automatic cross-model delegation** (off by default) puts a skill file in `~/.claude/skills` and
@@ -39,23 +46,29 @@ setting on:
 
 - Usage/quota requests to each connected provider's official endpoint (Anthropic, OpenAI, Google), authenticated
   with your own login. Nothing else is attached.
-- Optional public reset-news requests (codex-reset.com, public community feeds) without any personal data.
+- Public reset-news requests (codex-reset.com, public community feeds) without any personal data: when the app
+  starts and at most every 10 minutes while it runs. There is no switch for this yet.
 - Update checks (desktop app, when "Automatic updates" is on): a request for
   `github.com/parkhb1181/seeagents/releases/latest/download/latest.json`. A new version is downloaded in the
   background; it is installed only when you choose to. Nothing about you or your sessions is attached.
+- GitHub, for the pull request and checks shown in Review: opening Review in a folder runs your GitHub CLI
+  (`gh pr view`, `gh pr checks`) when it is installed. It asks GitHub about the current branch with your own login.
+  Committing, pushing and opening a pull request happen only when you choose them.
 - No analytics or telemetry.
 
 Conversation content, prompts and file contents leave this computer only through something you start or turn on:
 
 - **Session messages and handoffs** go to the selected agent through its provider. Switching agents sends the
-  new provider the working folder path (up to 512 characters) and excerpts from up to 6 recent user requests
-  (1,500 characters each), 3 replies (1,600 each), 12 distinct recently edited file names (240 each) and
+  new provider the working folder path (up to 512 characters) and excerpts from up to 6 user requests
+  (the most recent ones, and in a longer conversation also its first 2; 1,500 characters each), 3 replies (1,600 each), 12 distinct recently edited file names (240 each) and
   3 failed tool results (480 each). SeeAgents always masks detected secrets in this handoff context.
-  Local session mode limits paired phones to the sessions you shared with them, and blocks external
+  Local session mode limits paired phones to the sessions you shared with them (previews of images a phone
+  already received the name of stay available to it until the image is deleted), and blocks external
   notifications and opening sessions in provider apps. To cut a phone off, remove it in the phone settings. Model requests remain subject to the provider’s retention policy.
 - **Delegation** (`seeagents delegate`, the delegation skill or MCP tool) hands the task text to the other
   provider's official CLI, which sends it to that provider like any session you run yourself.
-- **Phone access**: a paired phone reads and sends session content. Over the relay it is end-to-end encrypted
+- **Phone access**: a paired phone reads and sends session content, sees your accounts (email, plan, billing dates,
+  usage; also in local session mode), and can change a session's permission mode. Over the relay it is end-to-end encrypted
   between your computer and the phone; the relay cannot read messages, but it
   handles what it needs to deliver them: ids of the computer and the phone, hashes that check their access, when the
   computer was last connected, the phone's name while pairing, and the browser's push address and keys if you turn
@@ -72,10 +85,10 @@ In the app data folder (Windows `%APPDATA%\seeagents`, macOS `~/Library/Applicat
 settings, connected-account records (OAuth tokens you added through SeeAgents, file permission 0600 on
 macOS/Linux), the local conversation-text search index (`search.db`, permission 0600 on macOS/Linux),
 and error logs. The index contains user/assistant message text for enabled transcript folders, updates locally
-in the background, and applies the current secret-redaction setting when displaying search results. Logs contain error types and code locations only — never conversation text,
-tokens or emails.
+in the background, and applies the current secret-redaction setting when displaying search results. Logs contain error types, code locations, and in some errors the message of the failed tool or a project folder's
+path — not conversation text, tokens or emails.
 
-For chat recovery, `chat-recovery.sqlite3` records send receipts and the last saved reply. Pending message and reply bodies are encrypted. `conversation-links.json` associates the provider session IDs that make up a continued chat. The web UI also keeps local drafts so it can restore an unfinished message after a restart. Provider-managed transcripts remain in the provider’s own log folders.
+For chat recovery, `chat-recovery.sqlite3` records send receipts and the last saved reply. Pending message and reply bodies are encrypted with a key from `recovery-key` in the same folder. `conversation-links.json` associates the provider session IDs that make up a continued chat. The web UI also keeps local drafts so it can restore an unfinished message after a restart. A paired phone keeps the last session list and the most recent part of one conversation (up to 512 KiB), encrypted with a key from the pairing, to show them while it reconnects; it stops using them after 24 hours and deletes them when the computer no longer accepts the phone. Provider-managed transcripts remain in the provider’s own log folders.
 
 Each scheduled run's prompt is stored as plain text in `schedules.json` in the app data folder until you
 edit the prompt or delete the schedule. Disabling a schedule keeps its prompt.

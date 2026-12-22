@@ -63,6 +63,13 @@ fn selection() -> Result<Option<Saved>, String> {
     };
     selection_in(root)
 }
+/// The account in the list that Codex sessions started here run on.
+pub fn selected_account() -> Result<Option<String>, String> {
+    Ok(match selection()? {
+        Some(Saved::Quota(target)) => Some(target.account_id),
+        _ => None,
+    })
+}
 fn cli_root() -> PathBuf {
     ROOT.get()
         .cloned()

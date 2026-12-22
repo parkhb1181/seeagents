@@ -6,7 +6,7 @@
 //! Loopback only: none of these routes is on the phone allow-list.
 
 use crate::models::ProviderKind;
-use crate::sessions::StartFailed;
+use crate::sessions::{StartFailed, owned::codex};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -182,13 +182,26 @@ struct Store {
     file: PathBuf,
     list: Mutex<Vec<Schedule>>,
     load_error: Option<String>,
+    /// The file was damaged and nothing in it could be read: said until a schedule is
+    /// saved again.
+    damaged: Mutex<Option<String>>,
+    /// Only some of the saved ones could be read: said for as long as this runs.
+    lost: Option<String>,
+    /// Why due schedules cannot start (a full disk, say), while that lasts.
+    stuck: Mutex<Option<String>>,
 }
 
 impl Store {
     fn load(data_dir: &Path) -> Store {
         let file = data_dir.join(FILE);
+        let (mut damaged, mut lost) = (None, None);
         let (list, load_error) = match Self::read(&file) {
-            Ok(mut list) => {
+            Ok((mut list, unread)) => {
+                *(if list.is_empty() {
+                    &mut damaged
+                } else {
+                    &mut lost
+                }) = unread;
                 // The agent may have started just before the crash. Never replay
                 // an unacknowledged launch automatically.
                 let mut recovered = false;
@@ -216,22 +229,44 @@ impl Store {
             file,
             list: Mutex::new(list),
             load_error,
+            damaged: Mutex::new(damaged),
+            lost,
+            stuck: Mutex::default(),
         }
     }
 
-    fn read(file: &Path) -> std::io::Result<Vec<Schedule>> {
+    /// The saved schedules, and what to tell the user when not all could be made out.
+    fn read(file: &Path) -> std::io::Result<(Vec<Schedule>, Option<String>)> {
         let Some(raw) = crate::store::read_optional(file)? else {
-            return Ok(Vec::new());
+            return Ok(Default::default());
         };
-        if let Ok(list) = serde_json::from_slice(&raw) {
-            return Ok(list);
+        let runs = |s: &Schedule| when_ok(&s.when).is_ok();
+        if let Ok(list) = serde_json::from_slice::<Vec<Schedule>>(&raw)
+            && list.iter().all(runs)
+        {
+            return Ok((list, None));
         }
         crate::store::back_up_corrupt(file, &raw)?;
-        let rows: Vec<serde_json::Value> = serde_json::from_slice(&raw).unwrap_or_default();
-        Ok(rows
+        let rows = serde_json::from_slice::<Vec<serde_json::Value>>(&raw);
+        let total = rows.as_ref().map_or(1, Vec::len);
+        let list: Vec<Schedule> = rows
+            .unwrap_or_default()
             .into_iter()
             .filter_map(|row| serde_json::from_value(row).ok())
-            .collect())
+            .filter(runs)
+            .collect();
+        if list.len() < total {
+            tracing::warn!(lost = total - list.len(), "unreadable schedules skipped");
+        }
+        let unread = (list.len() < total).then(|| {
+            let which = match (list.len(), total - list.len()) {
+                (0, _) => String::new(),
+                (_, 1) => " One schedule could not be read and will not run.".into(),
+                (_, n) => format!(" {n} schedules could not be read and will not run."),
+            };
+            format!("{FILE} was damaged.{which} A copy was kept beside it as {FILE}.corrupt-*.")
+        });
+        Ok((list, unread))
     }
 }
 
@@ -276,6 +311,11 @@ fn with<T>(f: impl FnOnce(&mut Vec<Schedule>) -> Result<T, String>) -> Result<T,
     if *list != staged {
         persist(&s.file, &staged)?;
         *list = staged;
+        for slot in [&s.damaged, &s.stuck] {
+            if let Ok(mut slot) = slot.lock() {
+                *slot = None;
+            }
+        }
     }
     Ok(out)
 }
@@ -288,6 +328,39 @@ fn view(s: &Schedule) -> ScheduleView {
             None
         },
         schedule: s.clone(),
+    }
+}
+
+/// Why the saved schedules could not be read: an empty `list` then means nothing.
+pub fn load_error() -> Option<String> {
+    let s = current()?;
+    s.load_error
+        .clone()
+        .or_else(|| s.damaged.lock().ok()?.clone())
+}
+
+/// Some of the saved schedules could not be read, or due ones cannot start.
+pub fn lost() -> Option<String> {
+    let s = current()?;
+    let stuck = s.stuck.lock().ok().and_then(|stuck| stuck.clone());
+    stuck.or_else(|| s.lost.clone())
+}
+
+/// Remember whether a due schedule could be marked as started; without that it never is.
+fn note_claim<T>(claimed: &Result<T, String>) {
+    let stuck = match claimed {
+        Ok(_) => None,
+        // Another start, edit or deletion came first.
+        Err(e) if ["not_found", "not_due", "already_starting"].contains(&e.as_str()) => return,
+        Err(e) => {
+            tracing::error!(error = %e, "a due schedule could not be started");
+            Some(format!(
+                "Due schedules cannot start, saving them failed: {e}"
+            ))
+        }
+    };
+    if let Some(mut slot) = current().and_then(|s| s.stuck.lock().ok()) {
+        *slot = stuck;
     }
 }
 
@@ -380,13 +453,22 @@ pub fn update(id: &str, input: ScheduleInput) -> Result<ScheduleView, String> {
         let timing_changed = s.when != input.when;
         s.name = input.name.trim().to_owned();
         s.provider = input.provider;
-        s.cwd = folder(&input.cwd);
+        // A session goes on where it is: its running agent would not notice another folder.
+        if input.resume.is_none() || s.resume != input.resume {
+            s.cwd = folder(&input.cwd);
+        }
         s.prompt = input.prompt.trim().to_owned();
         s.model = input.model.filter(|m| !m.trim().is_empty());
         s.effort = input.effort.filter(|e| !e.trim().is_empty());
         s.when = input.when;
-        apply_enabled(s, input.enabled, timing_changed)?;
         s.resume = input.resume;
+        // What waits is the old message: a due one starts again with the changes.
+        let waits = s.claimed_at.take().is_some();
+        apply_enabled(s, input.enabled, timing_changed)?;
+        // Last: a change that is refused leaves the message where it is.
+        if waits && !take_back(id) {
+            return Err("already_starting".into());
+        }
         Ok(view(s))
     })
 }
@@ -418,15 +500,89 @@ fn apply_enabled(s: &mut Schedule, enabled: bool, timing_changed: bool) -> Resul
     Ok(())
 }
 
+/// Turned off, a message that still waits behind a running turn is not sent.
 pub fn set_enabled(id: &str, enabled: bool) -> Result<ScheduleView, String> {
     with(|list| {
         let s = list.iter_mut().find(|s| s.id == id).ok_or("not_found")?;
+        if !enabled && s.claimed_at.is_some() && take_back(id) {
+            s.claimed_at = None;
+        }
         apply_enabled(s, enabled, false)?;
         Ok(view(s))
     })
 }
 
+/// A message behind a running turn, and what ends the wait for it.
+struct Behind {
+    ticket: codex::Ticket,
+    taken: std::sync::Arc<tokio::sync::Notify>,
+}
+
+type Waiting = std::collections::BTreeMap<String, Behind>;
+
+/// Starts whose message waits behind a running turn, by schedule.
+static WAITING: std::sync::Mutex<Waiting> = std::sync::Mutex::new(Waiting::new());
+
+fn waiting() -> std::sync::MutexGuard<'static, Waiting> {
+    WAITING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Wait for the end of a start that is behind a running turn, or until its message is
+/// taken back (`take_back`).
+fn follow(s: Schedule, automatic: bool, later: codex::Later) {
+    let taken = std::sync::Arc::new(tokio::sync::Notify::new());
+    let behind = Behind {
+        ticket: later.1.clone(),
+        taken: taken.clone(),
+    };
+    waiting().insert(s.id.clone(), behind);
+    tokio::spawn(async move {
+        let result = tokio::select! {
+            result = codex::outcome(later) => result,
+            // Changes nothing, unless the change it was taken back for was not saved.
+            () = taken.notified() => Err(StartFailed {
+                message: "Taken back before the message was sent.".into(),
+                uncertain: false,
+                stopped: true,
+            }),
+        };
+        {
+            let mut waiting = waiting();
+            // The schedule may have started again since.
+            if waiting
+                .get(&s.id)
+                .is_some_and(|b| std::sync::Arc::ptr_eq(&b.taken, &taken))
+            {
+                waiting.remove(&s.id);
+            }
+        }
+        if let Err(error) = record_start(s, automatic, result).await {
+            tracing::error!(%error, "could not record scheduled start");
+        }
+    });
+}
+
+/// Take the message of `id` out of the queue it waits in. `false`: none waits, or it is
+/// already on its way.
+fn take_back(id: &str) -> bool {
+    let mut waiting = waiting();
+    if !waiting.get(id).is_some_and(|b| b.ticket.take_back()) {
+        return false;
+    }
+    if let Some(behind) = waiting.remove(id) {
+        behind.taken.notify_one();
+    }
+    true
+}
+
+/// Also takes back a message of it that still waits behind a running turn.
 pub fn delete(id: &str) -> Result<(), String> {
+    delete_saved(id)?;
+    take_back(id);
+    Ok(())
+}
+
+fn delete_saved(id: &str) -> Result<(), String> {
     with(|list| {
         let before = list.len();
         list.retain(|s| s.id != id);
@@ -481,7 +637,7 @@ fn finish_start(
             s.failed_at = Some(now);
             if once {
                 s.failed_attempts = s.failed_attempts.saturating_add(1);
-                if automatic && !uncertain && s.failed_attempts < ONCE_MAX_RUNS {
+                if automatic && !uncertain && !error.stopped && s.failed_attempts < ONCE_MAX_RUNS {
                     s.when = When::Once {
                         at: now + ChronoDuration::minutes(ONCE_RETRY_MINUTES),
                     };
@@ -506,7 +662,30 @@ fn finish_start(
 /// Start a claimed schedule. `automatic`: started by the ticker, so a failed
 /// one-time run is retried.
 async fn start(s: Schedule, automatic: bool) -> Result<(), String> {
-    let result = launch(&s).await;
+    // Deleted while it waits for its session (another message, a sign-in): not sent then.
+    let id = s.id.clone();
+    let wanted = move || with(|list| Ok(list.iter().any(|s| s.id == id))).unwrap_or(true);
+    match crate::sessions::while_wanted(wanted, launch(&s)).await {
+        // Behind a turn that may run for long: it counts as starting until then.
+        Ok(Some(later)) => {
+            let id = s.id.clone();
+            follow(s, automatic, later);
+            // Deleted while it was being handed over.
+            if with(|list| Ok(!list.iter().any(|s| s.id == id))).unwrap_or(false) {
+                take_back(&id);
+            }
+            Ok(())
+        }
+        Ok(None) => record_start(s, automatic, Ok(())).await,
+        Err(error) => record_start(s, automatic, Err(error)).await,
+    }
+}
+
+async fn record_start(
+    s: Schedule,
+    automatic: bool,
+    result: Result<(), StartFailed>,
+) -> Result<(), String> {
     if let Err(error) = &result {
         tracing::warn!(schedule = %s.id, error = %error.message, "scheduled start failed");
     } else {
@@ -536,7 +715,11 @@ async fn start(s: Schedule, automatic: bool) -> Result<(), String> {
     first
 }
 
-async fn launch(s: &Schedule) -> Result<(), StartFailed> {
+/// Send the prompt. `Some`: what became of it is not known yet (`codex::outcome`).
+async fn launch(s: &Schedule) -> Result<Option<codex::Later>, StartFailed> {
+    if !crate::settings::current().provider_enabled(s.provider) {
+        return Err(format!("{} is turned off in Settings", s.provider.display_name()).into());
+    }
     if let Some(r) = &s.resume {
         let req = crate::sessions::SendSessionPromptReq {
             provider: s.provider,
@@ -552,13 +735,11 @@ async fn launch(s: &Schedule) -> Result<(), StartFailed> {
             fork: false,
             resume_at: None,
         };
-        return crate::sessions::try_send_prompt(req).await.and_then(|r| {
-            if r.auto_sent {
-                Ok(())
-            } else {
-                Err("Scheduled prompt was not sent".into())
-            }
-        });
+        let (sent, later) = codex::tracked(crate::sessions::try_send_prompt(req)).await?;
+        if !sent.auto_sent {
+            return Err("Scheduled prompt was not sent".into());
+        }
+        return Ok(later);
     }
     let req = crate::sessions::StartNewSessionReq {
         provider: s.provider,
@@ -572,7 +753,8 @@ async fn launch(s: &Schedule) -> Result<(), StartFailed> {
         permission: None,
         account: None,
     };
-    crate::sessions::try_start_session(req).await.map(|_| ())
+    let (_, later) = codex::tracked(crate::sessions::try_start_session(req)).await?;
+    Ok(later)
 }
 
 /// Start `id` now, whatever its timing.
@@ -619,6 +801,9 @@ pub async fn tick() {
     stream::iter(ids)
         .for_each_concurrent(4, |id| async move {
             let claimed = tokio::task::spawn_blocking(move || claim(&id, Utc::now(), true)).await;
+            if let Ok(claimed) = &claimed {
+                note_claim(claimed);
+            }
             if let Ok(Ok(s)) = claimed
                 && let Err(error) = start(s, true).await
             {
@@ -632,6 +817,77 @@ pub async fn tick() {
 mod tests {
     use super::*;
     use chrono::FixedOffset;
+
+    #[tokio::test]
+    async fn a_deleted_schedule_takes_back_its_waiting_message() {
+        let now = Utc::now();
+        let mut s = sched(When::Once { at: now }, now);
+        s.id = "taken-back".into();
+        let (mut told, later) = codex::teller();
+        follow(s, true, later);
+        tokio::task::yield_now().await;
+        assert!(!told.is_closed());
+        assert!(take_back("taken-back"));
+        tokio::time::timeout(std::time::Duration::from_secs(5), told.closed())
+            .await
+            .expect("nobody waits for the message any more");
+    }
+
+    #[tokio::test]
+    async fn a_waiting_schedule_can_be_turned_off_or_changed() {
+        let dir = std::env::temp_dir().join(format!("seeagents-sched-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
+        let input = |prompt: &str| ScheduleInput {
+            name: "Waits".into(),
+            provider: ProviderKind::Claude,
+            cwd: dir.display().to_string(),
+            prompt: prompt.into(),
+            model: None,
+            effort: None,
+            when: When::Daily {
+                time: "09:00".into(),
+            },
+            enabled: true,
+            resume: None,
+        };
+        let id = create(input("old")).unwrap().schedule.id;
+        let wait = || {
+            let (told, later) = codex::teller();
+            follow(claim(&id, Utc::now(), false).unwrap(), true, later);
+            told
+        };
+        let saved = || list().remove(0).schedule;
+
+        let told = wait();
+        // Refused: the message stays where it is.
+        assert_eq!(update(&id, input("")).unwrap_err(), "bad_prompt");
+        assert_eq!(set_enabled(&id, true).unwrap_err(), "already_starting");
+        assert!(!told.is_closed());
+        assert!(!set_enabled(&id, false).unwrap().schedule.enabled);
+        assert!(told.is_closed() && saved().claimed_at.is_none());
+
+        set_enabled(&id, true).unwrap();
+        let told = wait();
+        let changed = update(&id, input("new")).unwrap().schedule;
+        assert!(told.is_closed() && changed.enabled);
+        assert_eq!((changed.prompt.as_str(), changed.claimed_at), ("new", None));
+
+        // The end of the wait before does not touch the one that followed it.
+        let told = wait();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!told.is_closed() && waiting().contains_key(&id));
+        // On its way already: said so, and nothing changes.
+        let told = Some(told);
+        assert!(codex::goes(&told));
+        assert_eq!(set_enabled(&id, false).unwrap_err(), "already_starting");
+        assert_eq!(update(&id, input("late")).unwrap_err(), "already_starting");
+        assert!(saved().enabled && saved().prompt == "new" && saved().claimed_at.is_some());
+        TEST_STORE.with(|c| c.set(None));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn sched(when: When, created: DateTime<Utc>) -> Schedule {
         Schedule {
@@ -809,6 +1065,50 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_schedules_are_reported_not_shown_as_none() {
+        let dir = std::env::temp_dir().join(format!("seeagents-bad-{}", uuid::Uuid::new_v4()));
+        // A folder in its place cannot be read.
+        std::fs::create_dir_all(dir.join(FILE)).unwrap();
+        TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
+        assert!(list().is_empty());
+        assert!(load_error().is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_schedule_file_is_reported_until_one_is_saved_again() {
+        let dir = std::env::temp_dir().join(format!("seeagents-cut-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(FILE), br#"[{"id":"s","name"#).unwrap();
+        TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
+        assert!(load_error().unwrap().contains("damaged"));
+        with(|list| {
+            list.push(sched(When::Once { at: Utc::now() }, Utc::now()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(load_error(), None);
+        assert_eq!(list().len(), 1);
+        let copies = std::fs::read_dir(&dir).unwrap().flatten();
+        let copies = copies.filter(|f| f.file_name().to_string_lossy().contains("corrupt"));
+        assert_eq!(copies.count(), 1);
+
+        // Only one of two: the other still runs, and the lost one is not kept quiet.
+        let good = serde_json::to_string(&list()[0].schedule).unwrap();
+        std::fs::write(dir.join(FILE), format!(r#"[{good},{{"id":"s"}}]"#)).unwrap();
+        TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
+        assert_eq!((load_error(), list().len()), (None, 1));
+        assert!(lost().unwrap().contains("One schedule"));
+        note_claim(&Err::<(), _>("not_due".into()));
+        assert!(lost().unwrap().contains("One schedule"));
+        note_claim(&Err::<(), _>("disk full".into()));
+        assert!(lost().unwrap().contains("disk full"));
+        note_claim(&Ok(()));
+        assert!(lost().unwrap().contains("One schedule"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_run_the_agent_may_have_taken_is_not_repeated() {
         let dir = std::env::temp_dir().join(format!("seeagents-unsure-{}", uuid::Uuid::new_v4()));
         let now = Utc::now();
@@ -818,6 +1118,7 @@ mod tests {
         let lost = StartFailed {
             message: "codex app-server exited.".into(),
             uncertain: true,
+            stopped: false,
         };
         finish_start(&run, true, Err(lost), now).unwrap();
         let s = &list()[0].schedule;

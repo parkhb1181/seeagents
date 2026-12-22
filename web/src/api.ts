@@ -11,7 +11,7 @@ import type {
   ReviewResp,
   ReviewArea,
   GitAction,
-  PrComment,
+  PrComment, PushTarget,
   Listening,
   NoticesPage,
   Artifact,
@@ -64,6 +64,8 @@ export const MOCK: boolean =
   (typeof location !== 'undefined' && new URLSearchParams(location.search).get('mock') === '1');
 
 export class ApiError extends Error {
+  /** Refused or lost on the way: the desktop did not answer this request. */
+  undelivered = false;
   constructor(
     public status: number,
     message: string,
@@ -82,7 +84,7 @@ export const isNotShared = (e: unknown): boolean =>
 function responseError(status: number, body: unknown): ApiError {
   const err = body as { error?: unknown; field?: unknown; message?: unknown } | null | undefined;
   const showDetail = typeof err?.error === 'string' &&
-    ['cli_unavailable', 'goal_failed', 'trash_failed', 'session_still_running'].includes(err.error);
+    ['cli_unavailable', 'gpt_account', 'goal_failed', 'trash_failed', 'session_still_running'].includes(err.error);
   const detail = showDetail && typeof err?.message === 'string' && err.message;
   return new ApiError(status, detail || (typeof err?.error === 'string' ? err.error : `HTTP ${status}`),
     typeof err?.field === 'string' ? err.field : undefined, body);
@@ -136,7 +138,9 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
     } catch (e) {
       if (e instanceof ApiError) throw e;
       const err = e as { status?: number; message?: string };
-      throw new ApiError(err.status ?? 0, err.message ?? 'network error');
+      const lost = new ApiError(err.status ?? 0, err.message ?? 'network error');
+      lost.undelivered = true;
+      throw lost;
     }
   }
   const headers: Record<string, string> = { Accept: 'application/json' };
@@ -153,7 +157,11 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
   // Check the encoded body so the composer can reliably keep an oversized draft.
   const chatLimit = 8 * 1024 * 1024;
   if (json && json.length > chatLimit / 3 && ['/api/sessions/send', '/api/sessions/new', '/api/temporary-chat'].includes(path)
-      && new Blob([json]).size > chatLimit) throw new ApiError(413, 'message_too_large');
+      && new Blob([json]).size > chatLimit) {
+    const large = new ApiError(413, 'message_too_large');
+    large.undelivered = true;
+    throw large;
+  }
   let res: Response;
   try {
     res = await fetchLocalApi(path, {
@@ -169,7 +177,8 @@ async function request<T>(path: string, init: { method?: string; body?: unknown;
     throw new ApiError(0, e instanceof Error ? e.message : 'network error');
   }
   if (res.status === 304 && last) return last.value as T;
-  const text = await res.text();
+  // Cut off on the way: nobody knows what came of the request.
+  const text = await res.text().catch((e: unknown) => { if (init.signal?.aborted) throw e; throw new ApiError(0, e instanceof Error ? e.message : 'network error'); });
   const parse = () => {
     try {
       return text ? (JSON.parse(text) as unknown) : undefined;
@@ -291,7 +300,8 @@ export const api = {
   folderTerminalTicket: (id: string, cwd: string) => post<{ ticket: string; term: string }>('/api/terminal/ticket', { id, cwd }),
   /** End a terminal: its shell stops. */
   closeTerminal: (id: string) => request<{ closed: boolean }>(`/api/terminal/${enc(id)}`, { method: 'DELETE' }),
-  getGit: (provider: string, id: string) => request<GitStatus>(`/api/sessions/${enc(provider)}/${enc(id)}/git`),
+  /** `local`: only what the folder says, without asking GitHub. */
+  getGit: (provider: string, id: string, local = false) => request<GitStatus>(`/api/sessions/${enc(provider)}/${enc(id)}/git${local ? '?local=true' : ''}`),
   failedLog: (provider: string, id: string, run: string) =>
     request<{ log: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/failed-log?run=${enc(run)}`),
   gitCommit: (provider: string, id: string, message: string, stagedOnly = false) =>
@@ -301,9 +311,12 @@ export const api = {
   gitHunk: (provider: string, id: string, action: GitAction, path: string, hunk: string) =>
     post<{ backups: string[] }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/hunk`, { action, path, hunk }),
   prComments: (provider: string, id: string) => request<PrComment[]>(`/api/sessions/${enc(provider)}/${enc(id)}/git/pr-comments`),
-  gitPush: (provider: string, id: string) => post<{ ok: boolean }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/push`),
-  gitPr: (provider: string, id: string, title: string, body: string) =>
-    post<{ url: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/pr`, { title, body }),
+  /** What a push would send and where; `gitPush` sends only that. */
+  gitPushTarget: (provider: string, id: string) => request<PushTarget>(`/api/sessions/${enc(provider)}/${enc(id)}/git/push`),
+  gitPush: (provider: string, id: string, confirmed: PushTarget) =>
+    post<{ ok: boolean }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/push`, confirmed),
+  gitPr: (provider: string, id: string, title: string, body: string, { branch, commit }: PushTarget) =>
+    post<{ url: string }>(`/api/sessions/${enc(provider)}/${enc(id)}/git/pr`, { title, body, branch, commit }),
   getReview: (provider: string, id: string, area: ReviewArea = 'all') =>
     request<ReviewResp>(`/api/sessions/${enc(provider)}/${enc(id)}/diff${area === 'all' ? '' : `?area=${area}`}`),
   getUsage: (days: number, signal?: AbortSignal) => request<{
@@ -318,6 +331,8 @@ export const api = {
   openUrl: (url: string) => post<{ ok: boolean }>('/api/open-url', { url }),
   openFile: (path: string, reveal = false) => post<{ ok: boolean }>('/api/files/open', { path, reveal }),
   getSchedules: () => request<Schedule[]>('/api/schedules'),
+  /** Why some of the saved schedules are missing from the list. */
+  lostSchedules: () => request<{ lost: string | null }>('/api/schedules/lost'),
   createSchedule: (input: ScheduleInput) => post<Schedule>('/api/schedules', input),
   updateSchedule: (id: string, input: ScheduleInput) =>
     request<Schedule>(`/api/schedules/${enc(id)}`, { method: 'PUT', body: input }),
@@ -457,7 +472,7 @@ export const api = {
     post<RewindResult>(`/api/sessions/${enc(provider)}/${enc(id)}/rewind`, input),
   stopRun: (provider: BoardProvider, sessionId: string) =>
     post<{ ok: boolean; stopped: boolean }>('/api/sessions/stop', { provider, session_id: sessionId }),
-  newSession: (payload: { provider: BoardProvider; cwd?: string | null; prompt: string; model?: string; effort?: string; fast?: string; worktree?: string; worktree_base?: string; permission: PermPicks; account?: string }) =>
+  newSession: (payload: { provider: BoardProvider; cwd?: string | null; prompt: string; model?: string; effort?: string; fast?: string; worktree?: string; worktree_base?: string; permission: PermPicks; account?: string; receipt?: string }) =>
     post<{ ok: boolean; provider: ProviderKind; cwd: string; hint: string | null; session_id?: string }>(
       '/api/sessions/new',
       payload,
@@ -477,7 +492,7 @@ export const api = {
     request<WorktreeListing>(`/api/worktrees?cwd=${enc(cwd)}${base ? `&base=${enc(base)}` : ''}`),
   createWorktree: (cwd: string, name: string, base?: string) =>
     post<WorktreeCreated>('/api/worktrees', { cwd, name, ...(base ? { base } : {}) }),
-  /** 409 `worktree_unsafe` (with `changed`, `unpushed`) unless `force`. */
+  /** 409 `worktree_unsafe` (with `changed`, `unpushed`, `ignored`) unless `force`. */
   removeWorktree: (cwd: string, path: string, force: boolean, deleteBranch: boolean) =>
     post<{ ok: boolean; branch_deleted: boolean; branch_note: string | null }>('/api/worktrees/remove', {
       cwd,
@@ -494,7 +509,7 @@ export const api = {
   // ── settings / meta ──
   getSettings: (signal?: AbortSignal) => request<DeepPartial<Settings>>('/api/settings', { signal }),
   patchSettings: (patch: DeepPartial<Settings>, keepalive = false) =>
-    request<Settings>('/api/settings', { method: 'PATCH', body: patch, keepalive }),
+    request<Settings & { notApplied?: string[] }>('/api/settings', { method: 'PATCH', body: patch, keepalive }),
   getMeta: () => request<Meta>('/api/meta'),
 
   // ── accounts ──
@@ -503,7 +518,7 @@ export const api = {
   refreshOne: (id: string, lang: Lang) =>
     post<DashboardResponse>(`/api/accounts/${enc(id)}/refresh?lang=${enc(lang)}`),
   discoverLocal: (lang: Lang, includeKeychain: boolean) =>
-    post<{ added: number; updated: number; dashboard: DashboardResponse }>(
+    post<{ added: number; updated: number; unsaved?: number; dashboard: DashboardResponse }>(
       `/api/discover?lang=${enc(lang)}`,
       { include_keychain: includeKeychain, lang },
     ),

@@ -1,8 +1,8 @@
 import { requestDeadline } from '../lib/requestDeadline';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { phoneMode } from '../lib/phone';
-import { cachePhoneConversation, readPhoneConversation, clearPhoneSnapshots } from '../lib/phoneCache';
-import { api, ApiError, forgetRemembered } from '../api';
+import { cachePhoneConversation, forgetPhoneConversation, readPhoneConversation, clearPhoneSnapshots } from '../lib/phoneCache';
+import { api, ApiError, forgetRemembered, isNotShared } from '../api';
 import { applyNewestPage, earlierCursor, eventKey, fillEventGap, prependEarlierPage, type HistoryWindow } from '../lib/blocks';
 import { eventsInterval, usePoll } from '../lib/poll';
 import type { ChatEvent, PaneRef } from '../types';
@@ -21,6 +21,8 @@ export interface SessionEventsState {
   older: OlderState;
   loading: boolean;
   error: Error | null;
+  /** The desktop said so, and has not answered with the conversation since. */
+  notShared?: boolean;
   partial: boolean;
   activeRun: boolean;
   /** The newest page has been read at least once since this view opened (not only a cached copy). */
@@ -75,6 +77,9 @@ export function prefetchSessionEvents(ref: PaneRef): void {
     .finally(() => prefetching.delete(key));
 }
 
+/** Sessions the desktop refused to show this phone. */
+const unshared = new Set<string>();
+
 /** Newest page polled (fast for the focused pane), older pages fetched on demand and merged in. */
 export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, running = false, stopOnMissing = false): SessionEventsState {
   const { provider, id } = ref;
@@ -101,6 +106,8 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
   const [earlierRevision, setEarlierRevision] = useState(0);
   const readGeneration = useRef(0);
   const [older, setOlder] = useState<OlderState>('idle');
+  /** An older page or a full text was refused as no longer shared; the next answer of the newest decides. */
+  const [refusedOlder, setRefusedOlder] = useState(false);
   // Turning redaction on (or off) drops what was read under the old rule, older pages too.
   const [readUnder, setReadUnder] = useState(redact);
   if (readUnder !== redact) {
@@ -193,8 +200,10 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
           setOlder('error');
         }
       },
-      () => {
-        if (!ctl.signal.aborted && generation === readGeneration.current) setOlder('error');
+      (e: unknown) => {
+        if (ctl.signal.aborted || generation !== readGeneration.current) return;
+        setOlder('error');
+        if (isNotShared(e)) setRefusedOlder(true);
       },
     ).finally(() => {
       deadline.close();
@@ -221,6 +230,29 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
   useEffect(() => {
     if (phone && poll.error instanceof ApiError && poll.error.status === 401) clearPhoneSnapshots();
   }, [phone, poll.error]);
+  useEffect(() => setRefusedOlder(false), [poll.data, key]);
+  const refused = phone && (refusedOlder || isNotShared(poll.error));
+  // Stays so when a later read fails for another reason, also in a pane opened again.
+  const [, setRefusedOnce] = useState(0);
+  const notShared = refused || (phone && unshared.has(key));
+  useEffect(() => {
+    if (refused || poll.error || !page || !unshared.delete(key)) return;
+    setRefusedOnce(n => n + 1);
+  }, [refused, poll.error, page, key]);
+  useEffect(() => {
+    if (!refused) return;
+    unshared.add(key);
+    // No longer shared with this phone: what it already read goes as well.
+    readGeneration.current++;
+    paging.current?.abort();
+    paging.current = null;
+    setOlder('idle');
+    newestApplied.current = undefined;
+    commitHistory({ events: [] });
+    eventsCache.delete(key);
+    forgetRemembered();
+    forgetPhoneConversation({ provider, id });
+  }, [refused, key, provider, id, commitHistory]);
 
   // Expanded bodies belong to one session and privacy setting. The hash
   // from the clipped record also guards against a file rewritten in place.
@@ -243,7 +275,9 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
           bodies.complete.set(hash, text);
           setRevision(r => r + 1);
         }
-      }).catch(() => {}).finally(() => {
+      }).catch((e: unknown) => {
+        if (!ctl.signal.aborted && isNotShared(e)) setRefusedOlder(true);
+      }).finally(() => {
         if (bodies.loading.get(hash) === ctl) bodies.loading.delete(hash);
       });
   }, [bodies, provider, id]);
@@ -282,6 +316,7 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
       older,
       loading: poll.loading,
       error: poll.error,
+      notShared,
       partial,
       activeRun,
       synced,
@@ -290,6 +325,6 @@ export function useSessionEvents(ref: PaneRef, fast: boolean, enabled: boolean, 
       loadEarlier,
       refresh,
     }),
-    [displayed, readMore, hasOlder, cursor, earlierRevision, older, poll.loading, poll.error, partial, activeRun, synced, verifiedThrough, loadEarlier, refresh],
+    [displayed, readMore, hasOlder, cursor, earlierRevision, older, poll.loading, poll.error, notShared, partial, activeRun, synced, verifiedThrough, loadEarlier, refresh],
   );
 }

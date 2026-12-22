@@ -6,13 +6,18 @@
 
 SeeAgents is a desktop app for Claude Code, Codex and Antigravity (Gemini). Open sessions from different projects side by side, check which agent is waiting for an answer, and see how much quota each account has left.
 
-![A session waiting for approval beside one that is still running. The sidebar shows projects and the quota left on each account.](docs/brand/workspace.jpg)
+![Four sessions side by side; a request is allowed, a conversation is handed to another agent, and the accounts show their remaining quota.](docs/brand/demo.gif)
 
-<sub>Screenshots use demo data.</sub>
+<sub>Recorded with demo data.</sub>
 
 ## Install
 
-Download the Windows x64 installer (`.exe` or `.msi`) or the Apple Silicon disk image (`.dmg`, macOS 13+) from [GitHub Releases](https://github.com/parkhb1181/seeagents/releases/latest). The workspace shown above is from `main`. To try changes made since the last release, [build from source](#build-from-source).
+Download the Windows x64 installer (`.exe` or `.msi`) or the Apple Silicon disk image (`.dmg`, macOS 13+) from [GitHub Releases](https://github.com/parkhb1181/seeagents/releases/latest). The recording above is from `main`. To try changes made since the last release, [build from source](#build-from-source).
+
+The installers are not signed with a paid certificate yet, so the first start shows a warning:
+
+- **Windows:** in the SmartScreen window, choose **More info → Run anyway**.
+- **macOS:** open the app once, then go to **System Settings → Privacy & Security** and choose **Open Anyway**.
 
 Open SeeAgents on the computer where you run your agents. It reads their local session logs. If you keep logs in another directory, add it in Settings. To see account limits, open **Accounts · limits**. You can add a Claude account through Claude Code’s login, sign in to Codex in the browser, or discover an existing Antigravity login from the `agy` CLI.
 
@@ -21,7 +26,8 @@ Open SeeAgents on the computer where you run your agents. It reads their local s
 - Drag a session from the sidebar to the edge of an open pane to split it. One display supports up to eight panes, two support twelve, and three or more support sixteen. The grid button at the top right arranges open panes evenly.
 - Click the pin beside a folder to keep it at the top in the order you pinned it. Right-click a project folder to hide or archive it. Restore it from **Hidden folders** or **Archive**. Each folder groups Codex exec runs and unattached subagents under **Agent and CLI runs**.
 - Click the robot at the bottom of the sidebar to see running agents and their subagents. Select one to read its activity. For a session SeeAgents runs, you can answer a pending approval in the app.
-- Type `/` in the message box for the commands available in that session. For example, once the current turn and any queued messages finish, `/handoff claude` starts a Claude session in the same project with context from the conversation. The earlier messages stay in the chat.
+- Type `/` in the message box for the commands available in that session. You can also hand the conversation on by typing the whole command (it is not in the list): once the current turn and any queued messages finish, `/handoff claude` starts a Claude session in the same project with context from the conversation. The earlier messages stay in the chat.
+- After a Claude turn, a likely next message appears above the message box. Press Tab or click it to put it in the box, then edit or send it. Turn this off under **Settings → Sessions · agents**.
 - **Accounts · limits** shows the remaining quota and reset times each provider reports. **Usage** counts tokens from local session logs and estimates what those tokens would cost at API prices.
 
 ### Review changes
@@ -38,7 +44,7 @@ Pick another agent in the model menu. Before it starts, you see which folder and
 
 ### Compare accounts
 
-![Accounts ranked by remaining quota, with reset times and run-out warnings](docs/brand/accounts.jpg)
+![Accounts in the order SeeAgents suggests using them, with remaining quota, reset times and run-out warnings](docs/brand/accounts.jpg)
 
 ## Local sessions and phone access
 
@@ -79,7 +85,7 @@ seeagents usage --days 7 --json  # Token use over the last week
 
 ## Code signing policy
 
-GitHub Actions builds release installers from a tagged commit. The maintainer, [parkhb1181](https://github.com/parkhb1181), reviews and approves releases. Windows installers are currently unsigned. The release guide covers signing and publishing. [Release guide](docs/RELEASE.md) · [Security reports](SECURITY.md)
+GitHub Actions builds release installers from a tagged commit. The maintainer, [parkhb1181](https://github.com/parkhb1181), reviews and approves releases. Windows installers are currently unsigned, and the macOS app is not notarized. The release guide covers signing and publishing. [Release guide](docs/RELEASE.md) · [Security reports](SECURITY.md)
 
 ## License
 

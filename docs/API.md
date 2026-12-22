@@ -142,7 +142,8 @@ The full `Settings` object with defaults filled in. Defaults:
     "extraClaudeRoots": [], "extraCodexRoots": [], "claudePath": null, "codexPath": null,
     "staleMinutes": 30, "doneHideMinutes": 0, "boardHours": 720,
     "processProbe": true, "restoreLayout": true, "ownedIdleMinutes": 60, "ownedMax": 8,
-    "autoCompact": true, "compactIdleMinutes": 54, "compactMinTokens": 200000
+    "autoCompact": true, "compactIdleMinutes": 54, "compactMinTokens": 200000,
+    "promptSuggestions": true
   },
   "layout": { "view": "split", "panes": [], "focus": 0, "sidebarOpen": true },
   "notifications": {
@@ -158,7 +159,8 @@ The full `Settings` object with defaults filled in. Defaults:
 ```
 
 ### `PATCH /api/settings`
-Body: a partial `Settings` object. Returns the full object after the change.
+Body: a partial `Settings` object. Returns the full object after the change. `notApplied` (an array of setting names, only when not empty) lists saved
+settings that did not take effect; sending them again tries again.
 
 - Deep merge: objects merge key by key; arrays and scalars replace; `null` resets a key to its default.
 - All or nothing: if any value is invalid nothing is saved.
@@ -174,12 +176,13 @@ Body: a partial `Settings` object. Returns the full object after the change.
 | `layout.view`, `panes`, `focus`, `sidebarOpen` | `split` or `single`, up to 16 session `{provider,id}` or terminal `{provider:"terminal",id,cwd}` panes, a zero-based index (0 if empty), boolean | saved pane layout |
 | `layout.rows`, `sizes`, `heights` | arrays of positive integers, omitted when empty | `rows` gives the number of panes per column and sums to the pane count (default one per column). `sizes` has one width per column and `heights` one height per pane. Weights are 1–10000 and default to equal. |
 | `launchAtLogin` | bool | under the desktop app, the app sets the OS login item (macOS and Windows); a standalone server applies it on macOS only (LaunchAgent) |
-| `providers.*` | bool | filters board providers and accepted discovery results. Discovery probes providers before filtering. Bulk refresh skips disabled providers and accounts. Refresh by account ID calls the provider directly. |
+| `providers.*` | bool | filters board providers. Discovery does not look for logins of a provider that is off. Bulk refresh skips disabled providers and accounts. Refresh by account ID answers `409 provider_disabled` for a provider that is off. |
 | `credentialVault` | bool | off = discovery never reads the OS credential store |
 | `autoDelegate`, `phoneApprovals` | bool | manages the cross-agent delegation skill and the Claude Code phone approval hook, respectively |
 | `phoneNotify.*` | bool | selects which notices trigger phone pushes and whether to push while the user is active |
 | `externalNotify.kind`, `externalNotify.url` | `off`, `ntfy` or `webhook`, and a destination URL | forwards selected notices when configured. Not checked on save: a URL that is not `https` (or `http` to `localhost` / `127.0.0.1`) is stored but never sent to |
 | `sessions.extraClaudeRoots` / `extraCodexRoots` | ≤ 16 absolute paths (or `~/…`) | scanned in addition to `~/.claude/projects` / `~/.codex/sessions`; the folder itself or its parent is accepted |
+| `sessions.promptSuggestions` | Boolean (default true) | Ask Claude for a likely next message after each turn (`suggestion` in the live view). |
 | `sessions.autoContinueOtherAccount` | Boolean (default false) | Automatically continue managed Claude sessions stopped at a usage limit on another ready account. |
 | `sessions.claudePath` / `codexPath` | absolute path or `null` | CLI used for send / new session; a path that no longer exists falls back to auto-discovery |
 | `sessions.staleMinutes` | 1–1440 | quiet longer than this with no owning process = `stopped` |
@@ -305,16 +308,17 @@ A live registered Claude session can appear before its transcript is available.
 | Route | Request | Result |
 |---|---|---|
 | `GET /api/schedules` | — | Array of schedule views. |
+| `GET /api/schedules/lost` | — | `{ lost }`: why some saved schedules are missing from the list, or `null`. |
 | `POST /api/schedules` | Schedule input | Creates a schedule and returns its view. |
-| `PUT /api/schedules/{id}` | Full schedule input | Replaces editable fields and returns the updated view. |
+| `PUT /api/schedules/{id}` | Full schedule input | Replaces editable fields and returns the updated view. A message still waiting behind a running turn is taken back; if the schedule is due, it starts again with the changes. `already_starting`: the message is being sent. |
 | `DELETE /api/schedules/{id}` | — | Deletes the schedule and returns `{ ok: true }`. |
-| `POST /api/schedules/{id}/enabled` | `{ enabled: true }` or `{ enabled: false }` | Returns the updated view. |
+| `POST /api/schedules/{id}/enabled` | `{ enabled: true }` or `{ enabled: false }` | Returns the updated view. Turning it off also takes back a message still waiting behind a running turn. `already_starting`: the message is being sent, or it was turned on while one waits. |
 | `POST /api/schedules/{id}/run` | — | Attempts a run immediately, even for a disabled schedule. Returns the updated view. Check `last_error` for launch failures. |
 
-Schedule input requires `name`, `provider` (`claude` or `codex`), an existing `cwd`, a
+Schedule input requires `name`, `provider` (`claude`, `codex` or `antigravity`), an existing `cwd`, a
 nonempty `prompt`, and `when`. Optional fields are `model`, `effort`, `enabled` (default true)
-and `resume: { session_id }`. The current scheduler can fall back to opening the app and
-copying the prompt when asked to resume an existing session. A view adds `id`, `created_at`,
+and `resume: { session_id }`. Resuming needs the
+provider's CLI: a schedule never opens the app or uses the clipboard. A view adds `id`, `created_at`,
 `last_run`, `last_error`, `runs` and `next_run`. An unknown ID returns `404 not_found`.
 
 | `when.kind` | Other fields |
@@ -380,7 +384,8 @@ prompt and response.
 | `POST /api/approvals/{id}` | `{ decision, answers? }` | `{ ok: true }` on success. `404 not_found` for a missing, answered or incompatible request. |
 
 An `Approval` has `id, source, provider, session_id, tool, detail, project, created_at` and
-optional `questions` and `allow_always`. Each question has `question`, `header`, `options` (each with `label`
+optional `questions`, `allow_always` and `truncated`. `truncated: true` means that `detail` is
+not the whole request: the user can only `deny` it. Each question has `question`, `header`, `options` (each with `label`
 and `description`), `multiSelect` and `other`. Use `allow` or `deny` for an owned request.
 An owned non-question request with `allow_always: true` also accepts the explicit
 `allow_always` decision (without answers), using the provider’s offered session approval.
@@ -422,12 +427,12 @@ Body `{ "provider": "claude" | "codex" | "antigravity", "id": "<session id>" }` 
 | `POST /api/sessions/open` | `{ provider, prompt?, app_override?, resume_id?, cwd?, auto_paste?, auto_send? }` | `{ ok, app_opened, deep_linked, copied_prompt, auto_pasted, auto_sent, paste_hint }` |
 | `POST /api/sessions/send` | `{ provider, session_id, prompt, resume_id?, cwd?, model?, effort?, fast?, route?, fork?, auto_send? }` | `{ ok, mode, target, auto_sent, hint, session_id? }` |
 | `POST /api/sessions/stop` | `{ provider, session_id }` | `{ ok, stopped }` |
-| `POST /api/sessions/new` | `{ provider, prompt, cwd?, model?, effort?, fast?, worktree?, worktree_base?, permission?, account? }` | `{ ok, provider, cwd, hint, session_id? }`. A nonempty `worktree` requests a new Git worktree and branch of that name, from `worktree_base` (default: the current checkout’s HEAD). `permission` is a picks object as below. |
+| `POST /api/sessions/new` | `{ provider, prompt, cwd?, model?, effort?, fast?, worktree?, worktree_base?, permission?, account?, receipt? }` | `{ ok, provider, cwd, hint, session_id? }`. A nonempty `worktree` requests a new Git worktree and branch of that name, from `worktree_base` (default: the current checkout’s HEAD). `permission` is a picks object as below. `receipt` (a UUID) makes a repeated request return the session it already started; `409 start_pending` while that is still starting (repeat the same request), `409 start_unconfirmed` when nobody can say whether it started. |
 | `GET /api/profiles` | — | Account profile views: `account_id, provider, state, dir, login_command, logout_command, login_email`. State is `unsupported\|none\|needs_login\|ready\|mismatch`. |
 | `POST /api/profiles/{id}` | `{}` | Create a private CLI home, return its profile view and login command. The user signs in directly; no credential is copied. |
 | `POST /api/sessions/handoff` | `{ provider, session_id, account? }` | `{ ok, session_id, account_id, account_label, cwd }`. Claude only. Source must be stopped at a limit; uses the source's recorded folder and redacted recent conversation. Optional account restricts recommendation candidates. |
 | `GET /api/permission-modes` | — | `{ claude, codex, antigravity }`: each a list of axes `{ id, label, default, options: [{ id, label, description, level: safe\|caution\|danger }] }`. Claude: `mode` (manual, acceptEdits, plan, auto, dontAsk, bypassPermissions). Codex: `approval` (untrusted, on-request, auto-review, never) and `sandbox` (read-only, workspace-write, danger-full-access; `default` null = `config.toml`). Antigravity: `mode` (default, accept-edits, plan, auto, bypass = `--dangerously-skip-permissions`). |
-| `GET /api/sessions/{provider}/{id}/permission-mode` | — | `{ picks }`: axis → option picked for the session (in memory; empty = as the CLI runs without one). |
+| `GET /api/sessions/{provider}/{id}/permission-mode` | — | `{ picks }`: axis → option picked for the session (kept across restarts; empty = as the CLI runs without one). |
 | `POST /api/sessions/{provider}/{id}/permission-mode` | `{ picks }` | `{ picks, applies: now\|next_turn }`. Claude switches a running process with `set_permission_mode` (bypass restarts it before the next message); Antigravity sets its ACP mode at once (skipping permissions restarts `agy acp` before the next message); Codex applies it on the next `turn/start`. Selecting Claude bypass or Antigravity bypass immediately allows this session’s pending tool requests in SeeAgents. Questions still wait for your answer. Codex `never` declines escalation instead of automatically allowing pending requests. Initial picks are recorded before the first prompt when the new session id is known, or as soon as the CLI reports the id. `400` for a mode the CLI does not offer. |
 | `POST /api/sessions/trash` | `{ provider, id }` for Claude, Codex or Antigravity | Moves the local transcript to the system Trash, including a Claude subagent folder when present. For Antigravity this moves the session’s transcript exports from the app and CLI roots. Its native database and artifacts stay in place. Returns `{ ok: true, moved }` with the number of moved entries. |
 | `POST /api/sessions/shell` | `{ command, cwd? }` | Runs the command locally in the supplied directory (home by default) and waits up to 120 seconds. Returns `{ exit_code, stdout, stderr, truncated, timed_out, cwd }`. |
@@ -464,15 +469,16 @@ These routes resolve the working directory from the session on the board.
 
 | Route | Request | Result |
 |---|---|---|
-| `GET /api/sessions/{provider}/{id}/diff` | Optional query `area`: `all` (default), `unstaged`, `staged` | `{ cwd, repo, diff, truncated, files }`. Diff against HEAD, work tree against index, or index against HEAD; untracked files included except in staged view. Each file state has root-relative `path`, `staged` and `unstaged` status letters, and `untracked`. |
-| `GET /api/sessions/{provider}/{id}/git` | — | `{ branch, ahead, behind, gh, pr }`. When present, `pr` contains `number, title, state, url, checks`. A check contains `name, bucket, link, run_id`. |
+| `GET /api/sessions/{provider}/{id}/diff` | Optional query `area`: `all` (default), `unstaged`, `staged` | `{ cwd, repo, diff, truncated, files, hidden }`. Diff against HEAD, work tree against index, or index against HEAD; untracked files included except in staged view. Each file state has root-relative `path`, `staged` and `unstaged` status letters, and `untracked`. `hidden` counts changed paths left out because they look like a secret. |
+| `GET /api/sessions/{provider}/{id}/git` | Optional query `local=true`: only `branch, ahead, behind`, without asking GitHub | `{ branch, ahead, behind, gh, pr }`. When present, `pr` contains `number, title, state, url, checks`. A check contains `name, bucket, link, run_id`. |
 | `GET /api/sessions/{provider}/{id}/git/failed-log` | Required query `run` (GitHub Actions run ID) | `{ log }` containing up to the last 150 lines from the failed run log. |
-| `POST /api/sessions/{provider}/{id}/git/commit` | `{ message, staged_only? }` | Defaults to committing all changes under the session folder, running repository hooks; staged-only commits the existing index and refuses staged paths outside the session folder. Returns `{ commit }`. |
+| `POST /api/sessions/{provider}/{id}/git/commit` | `{ message, staged_only? }` | Defaults to committing all changes under the session folder, running repository hooks; staged-only commits the existing index and refuses staged paths outside the session folder. Returns `{ commit }`. A commit of all changes that fails puts the staged files back; `still_staged` means that it could not. |
 | `POST /api/sessions/{provider}/{id}/git/files` | `{ action, paths }` | Stages, unstages or discards unstaged changes in the named current changed paths. Action: `stage\|unstage\|discard`. Returns `{ backups }` (Recovery paths for discarded content (OS Trash where available)). |
 | `POST /api/sessions/{provider}/{id}/git/hunk` | `{ action, path, hunk }` | As above, for an exact current hunk from the staged (unstage) or unstaged (stage/discard) diff. Untracked files use whole-file operations. |
 | `GET /api/sessions/{provider}/{id}/git/pr-comments` | — | PR review summaries, conversation comments, and inline comments from `gh`, with author, body, path/line where applicable, URL, timestamp and review state. |
-| `POST /api/sessions/{provider}/{id}/git/push` | — | Pushes the current HEAD to origin and sets the upstream. Returns `{ ok: true }`. |
-| `POST /api/sessions/{provider}/{id}/git/pr` | `{ title, body? }` | Creates a GitHub pull request with `gh` and returns `{ url }`. |
+| `GET /api/sessions/{provider}/{id}/git/push` | — | What a push of the current branch would do now, without sending anything: `{ branch, commit, remote, url, target }`. The remote is the branch’s push remote (`pushRemote`, `remote.pushDefault`, its upstream’s), else the only one, else `origin`; `url` has no password, and no user name except over SSH (it is part of where the push goes). |
+| `POST /api/sessions/{provider}/{id}/git/push` | The object from `GET …/git/push` | Pushes that commit to that branch and sets the upstream the first time. Returns `{ ok: true }`, or the error `push_changed` when the branch, commit or remote is no longer the one given. |
+| `POST /api/sessions/{provider}/{id}/git/pr` | `{ title, body?, branch?, commit? }` | Creates a GitHub pull request with `gh` and returns `{ url }`. With `branch` and `commit` (always both), only while they are current (`push_changed`). |
 | `POST /api/sessions/{provider}/{id}/open-folder` | — | Desktop only: opens the session’s recorded directory in the system file manager. Returns `{ ok: true }` or `404 not_found` if the directory is missing. |
 | `POST /api/sessions/{provider}/{id}/terminal` | — | Issues a single-use `{ ticket, term }`, valid for 30 seconds. A missing session folder returns `404 not_found`. |
 | `POST /api/terminal/ticket` | `{id,cwd}` | Issues `{ticket,term}` for a standalone terminal. ID must start with `term-`; cwd must be an existing absolute directory. |
@@ -491,11 +497,11 @@ the shell, or shutting down the server ends it. Terminal routes are desktop/loca
 | `GET /api/dashboard?lang=` | | `DashboardResponse` |
 | `GET /api/cook?task=&full=1&lang=&json=1` | `task` filters the cook order. `full=1` selects full status for all accounts. JSON mode returns the dashboard (full), or the summary, up to 3 recommendations and matching public accounts (cook). | plain text or JSON |
 | `POST /api/refresh?lang=` | | syncs enabled accounts of enabled providers and refreshes news → `DashboardResponse` |
-| `POST /api/discover?lang=` | `{ include_keychain?: bool, lang? }`. No body allows vault access. In a JSON body, the flag defaults to false. Both honor `credentialVault`. | `{ added, updated, dashboard }` |
+| `POST /api/discover?lang=` | `{ include_keychain?: bool, lang? }`. No body allows vault access. In a JSON body, the flag defaults to false. Both honor `credentialVault`. | `{ added, updated, unsaved, dashboard }`; `unsaved` counts logins that were found but could not be saved |
 | `POST /api/accounts` | `{ provider, label, email?, plan?, native_app_note?, task_tags?, billing?, session_remaining?, session_resets_at?, weekly_remaining?, weekly_resets_at?, manual_banked_resets? }` | `201 { id }` |
 | `PATCH /api/accounts/{id}` | optional `label, plan, native_app_note, task_tags, enabled, billing, manual_banked_resets` and manual quota windows (below) | `200` empty body, `404` |
-| `DELETE /api/accounts/{id}` | | `200`, `404` |
-| `POST /api/accounts/{id}/refresh?lang=` | | refresh by ID also attempts sync for a disabled account or provider → `DashboardResponse`, `404` for an unknown ID |
+| `DELETE /api/accounts/{id}` | | `200` empty body, `404`. Also removes the same login found on this computer and the copies made for sessions. If sessions run on this account, they go back to the CLI’s own login first. `409 { error: "gpt_account", message }` leaves it in place: `quota_account_busy` or a sentence while its provider works, `quota_account_native_open` while a Codex terminal is open, `quota_account_unreadable` when it is not known which account sessions run on. |
+| `POST /api/accounts/{id}/refresh?lang=` | | refresh by ID also syncs a disabled account → `DashboardResponse`; `404` for an unknown ID, `409 provider_disabled` when its provider is off |
 | `POST /api/news/refresh` | | `NewsSnapshot` |
 | `POST /api/promos` | `{ provider?, title, description, event_type, expires_at?, url? }` | `201 PromoEvent` |
 | `DELETE /api/promos/{id}` | | `200`, `404` |
@@ -540,7 +546,7 @@ reads the login the CLI saves there.
 | Route | Request | Response |
 |---|---|---|
 | `POST /api/claude-login` | | `{ id, command, cli_found, opened }`: `opened` is true when a terminal running `command` was started; otherwise show `command` to run by hand |
-| `GET /api/claude-login/{id}` | | `{ status: "waiting" }`, or `{ status: "completed", email, added }` once the login is saved and read; `404` |
+| `GET /api/claude-login/{id}` | | `{ status: "waiting" }`, or `{ status: "completed", email, added }` once the login is saved and read, or `{ status: "by_hand", email }` when an account entered by hand already has this email: nothing was saved, so delete that account and start again; `404` |
 | `DELETE /api/claude-login/{id}` | | `204`; removes the folder if it never got a login |
 
 ## OAuth (adding accounts)
@@ -689,7 +695,7 @@ setup commands and outputs are desktop-only.
 | --- | --- | --- |
 | `GET /api/worktrees` | query `cwd`, optional `base` | `{ root, base, branches, worktrees, setup }`; paths, branches, ahead/behind, changed count, unintegrated commits, lock/prune state and last activity in Unix milliseconds |
 | `POST /api/worktrees` | `{ cwd, name, base? }` | `{ path, branch, copied, skipped, setup, setup_job? }` |
-| `POST /api/worktrees/remove` | `{ cwd, path, force?, delete_branch? }` | `{ ok, branch_deleted, branch_note }`; 409 `worktree_unsafe` with changed/unpushed counts before force |
+| `POST /api/worktrees/remove` | `{ cwd, path, force?, delete_branch? }` | `{ ok, branch_deleted, branch_note }`; 409 `worktree_unsafe` with `changed`, `unpushed` and `ignored` before force. `ignored` names up to 20 Git-ignored files and folders found only there, which `changed` counts too; folders that tools make again, such as `node_modules`, are left out |
 | `POST /api/worktrees/prune` | `{ cwd }` | `{ ok, pruned }`; stale registrations only |
 | `POST /api/worktrees/setup` | `{ cwd, path, approve?, commands? }` | setup job; approval must include the exact displayed command list |
 | `GET /api/worktrees/setup/{id}` | — | `{ id, path, commands, step, done, ok, output }` |

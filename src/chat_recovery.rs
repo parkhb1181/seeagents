@@ -28,6 +28,8 @@ pub struct Cursor {
 pub struct Journal {
     path: PathBuf,
     key: Key,
+    /// The key is not the one the saved replies were written with, nor kept.
+    for_this_run: bool,
 }
 
 pub enum Claim {
@@ -37,6 +39,13 @@ pub enum Claim {
 }
 
 type Result<T> = std::result::Result<T, String>;
+
+/// Why a receipt is refused that came with something else before. One noted while the key
+/// could not be read looks the same later: whether it ran is not known either.
+pub const OTHER_REQUEST: &str = "message id already used for another request";
+
+/// The `session` of a start that has no session yet.
+pub const NEW_SESSION: &str = "new";
 
 fn failure<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
@@ -54,6 +63,16 @@ impl Journal {
         Self {
             path: dir.join("chat-recovery.sqlite3"),
             key: key(token, b"seeagents-chat-journal-v1"),
+            for_this_run: false,
+        }
+    }
+
+    /// With a key for this run only: the real one could not be read or kept. A request made
+    /// before is still known, and refused; the saved replies stay as they are.
+    pub fn for_this_run(dir: &Path, token: &str) -> Self {
+        Self {
+            for_this_run: true,
+            ..Self::new(dir, token)
         }
     }
 
@@ -102,6 +121,9 @@ impl Journal {
     }
 
     pub fn save_reply(&self, session: &str, snap: &Snapshot, observed: i64) -> Result<()> {
+        if self.for_this_run {
+            return Ok(());
+        }
         let db = self.db()?;
         let generation = snap.generation.to_string();
         let version = i64::try_from(snap.version).map_err(failure)?;
@@ -183,15 +205,44 @@ impl Journal {
             params![id, &fingerprint[..], session, bubble]).map_err(failure)? == 1 {
             return Ok(Claim::New);
         }
+        self.earlier(&db, &id, &fingerprint)
+    }
+
+    /// Reserve the start of a new session, so that asking again after a lost answer does
+    /// not start a second one.
+    pub fn claim_start(&self, id: uuid::Uuid, request: &impl Serialize) -> Result<Claim> {
+        let id = id.to_string();
+        let db = self.db()?;
+        let bytes = serde_json::to_vec(request).map_err(failure)?;
+        let fingerprint = key(&phone_crypto::b64(&self.key), &bytes);
+        if db.execute("INSERT INTO sends(id,fingerprint,session,bubble) VALUES(?1,?2,?3,NULL) ON CONFLICT(id) DO NOTHING",
+            params![id, &fingerprint[..], NEW_SESSION]).map_err(failure)? == 1 {
+            return Ok(Claim::New);
+        }
+        self.earlier(&db, &id, &fingerprint)
+    }
+
+    /// A start that certainly did not happen: the same request may try again.
+    pub fn release(&self, id: uuid::Uuid) -> Result<()> {
+        self.db()?
+            .execute(
+                "DELETE FROM sends WHERE id=?1 AND status IS NULL",
+                [id.to_string()],
+            )
+            .map_err(failure)?;
+        Ok(())
+    }
+
+    fn earlier(&self, db: &Connection, id: &str, fingerprint: &Key) -> Result<Claim> {
         let (saved, code, result): (Vec<u8>, Option<u16>, Option<String>) = db
             .query_row(
                 "SELECT fingerprint,status,response FROM sends WHERE id=?1",
-                [&id],
+                [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .map_err(failure)?;
         if saved != fingerprint {
-            return Err("message id already used for another request".into());
+            return Err(OTHER_REQUEST.into());
         }
         match (code, result) {
             (Some(code), Some(result)) => Ok(Claim::Previous(code, self.open(&result)?)),
@@ -226,7 +277,14 @@ impl Journal {
             .map_err(failure)?
         {
             let (bubble, target) = row.map_err(failure)?;
-            let mut item = self.open(&bubble)?;
+            // Written with an older key, say: the readable messages still come back.
+            let mut item = match self.open(&bubble) {
+                Ok(item) => item,
+                Err(error) => {
+                    tracing::warn!(%error, "a saved message could not be read");
+                    continue;
+                }
+            };
             if item["key"] != target {
                 item["cursor"] = Value::Null;
                 item["key"] = target.into();
@@ -334,6 +392,62 @@ impl ReplyCheckpoints {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_start_is_not_repeated_while_the_key_cannot_be_read() {
+        let dir = std::env::temp_dir().join(format!("seeagents-keyless-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (id, request) = (uuid::Uuid::new_v4(), serde_json::json!({ "prompt": "hi" }));
+        let journal = Journal::new(&dir, "real");
+        assert!(matches!(journal.claim_start(id, &request), Ok(Claim::New)));
+        let keyless = Journal::for_this_run(&dir, "other");
+        assert!(keyless.claim_start(id, &request).is_err());
+        let next = uuid::Uuid::new_v4();
+        assert!(matches!(
+            keyless.claim_start(next, &request),
+            Ok(Claim::New)
+        ));
+        let done = json!({ "session_id": "s" });
+        keyless.finish(next, NEW_SESSION, 200, &done).unwrap();
+        // The key is back after a restart: known, but not what became of it.
+        let Err(error) = journal.claim_start(next, &request) else {
+            panic!("not started a second time");
+        };
+        assert_eq!(error, OTHER_REQUEST);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_new_session_is_started_once_for_one_receipt() {
+        let dir = std::env::temp_dir().join(format!("seeagents-start-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let journal = Journal::new(&dir, "fixture key");
+        let id = uuid::Uuid::new_v4();
+        let ask = json!({"provider": "claude", "prompt": "hi"});
+        assert!(matches!(journal.claim_start(id, &ask), Ok(Claim::New)));
+        assert!(matches!(
+            journal.claim_start(id, &ask),
+            Ok(Claim::Unconfirmed)
+        ));
+        // Certainly not started: it may be tried again.
+        journal.release(id).unwrap();
+        assert!(matches!(journal.claim_start(id, &ask), Ok(Claim::New)));
+        journal
+            .finish(id, NEW_SESSION, 200, &json!({"session_id": "s"}))
+            .unwrap();
+        journal.release(id).unwrap();
+        let Ok(Claim::Previous(200, body)) = journal.claim_start(id, &ask) else {
+            panic!("the first answer is given again");
+        };
+        assert_eq!(body["session_id"], "s");
+        assert!(
+            journal
+                .claim_start(id, &json!({"prompt": "other"}))
+                .is_err()
+        );
+        assert!(journal.pending(NEW_SESSION).unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn accepts_the_empty_transcript_cursor_sent_by_the_composer() {
         let cursor: Cursor = serde_json::from_value(json!({"offset": -1, "index": -1})).unwrap();

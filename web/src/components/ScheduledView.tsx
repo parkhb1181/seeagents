@@ -50,11 +50,13 @@ export function ScheduledView({ folders }: { folders: string[] }) {
   const [editing, setEditing] = useState<Schedule | 'new' | null>(null);
   const [deleting, setDeleting] = useState<Schedule | null>(null);
   const [listError, setListError] = useState<unknown>(null);
+  const [lost, setLost] = useState<string | null>(null);
   const pending = useRef(new Set<string>());
   const [running, setRunning] = useState(new Set<string>());
   // A list asked for before a change must not undo it on screen.
   const asked = useRef(0);
   const load = () => {
+    api.lostSchedules().then(r => setLost(r.lost), () => {});
     const seq = ++asked.current;
     return api.getSchedules().then(
       rows => { if (seq === asked.current) { setList(rows); setListError(null); } },
@@ -97,6 +99,7 @@ export function ScheduledView({ folders }: { folders: string[] }) {
       </div>
       {error != null && <InlineError><ErrorMessage error={error} wrap="common.failed" /></InlineError>}
       {listError != null && <InlineError><ErrorMessage error={listError} wrap="common.failed" /></InlineError>}
+      {lost && <InlineError>{lost}</InlineError>}
       {!list && listError == null && <Skeleton lines={4} />}
       {list && list.length === 0 && <StateCard title={t('library.noSchedules')} body={t('library.noSchedulesBody')} />}
       {list && list.length > 0 && (
@@ -252,7 +255,8 @@ export function ScheduleForm({
           <input className="input" value={name} placeholder={t('library.namePlaceholder')} onChange={(e) => setName(e.target.value)} />
         </label>
         <ProviderField options={providers} value={provider} onChange={(p) => { if (p !== provider) { setProvider(p); setModel(''); setEffort(''); } }} />
-        <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />
+        {initial?.resume ? <div className="field"><span>{t('library.folder')}</span><span className="muted">{cwd}</span></div>
+          : <FolderField value={cwd} onChange={setCwd} folders={folders} label={t('library.folder')} />}
         <label className="field">
           <span>{t('library.prompt')}</span>
           <textarea className="input" rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} />

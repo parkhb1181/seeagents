@@ -386,6 +386,61 @@ async fn rpc_timeout_is_504() {
     assert!(f["rid"].as_str().is_some_and(|r| !r.is_empty()));
 }
 
+/// A desktop that stopped reading: a request the phone was told had failed must not be
+/// written later, when the desktop reads again.
+#[tokio::test]
+async fn a_request_is_not_written_after_the_phone_was_told_it_failed() {
+    let settings = Settings {
+        rpc_timeout: Duration::from_millis(500),
+        max_body: 1024 * 1024,
+        ..Settings::default()
+    };
+    let t = start_with(settings, PushOutcome::Sent).await;
+    let mut stuck = desktop(&t).await;
+    let path = format!("/v1/rpc/{DESKTOP}");
+    let big = "x".repeat(900 * 1024);
+    // Far more than the socket buffers hold, so a write blocks.
+    let sent = 24;
+    let posts = (0..sent).map(|_| {
+        post(
+            &t,
+            &path,
+            json!({ "device": PHONE_A, "env": { "n": "a", "c": big } }),
+        )
+    });
+    // Behind the blocked write until its time is up: it must never arrive.
+    let last = async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let body = json!({ "device": PHONE_A, "env": { "n": "last", "c": "b" } });
+        post(&t, &path, body).await
+    };
+    let (posts, last) =
+        futures_util::future::join(futures_util::future::join_all(posts), last).await;
+    assert!([503, 504].contains(&last.status().as_u16()));
+    for res in posts {
+        assert!(
+            [503, 504].contains(&res.status().as_u16()),
+            "{}",
+            res.status()
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut seen = 0;
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(message)) = stuck.next().await {
+            seen += usize::from(matches!(message, Message::Text(_)));
+            if let Message::Text(text) = &message {
+                assert!(!text.as_str().contains("\"last\""), "written too late");
+            }
+            // A close frame can only follow the rest of the request that was cut off.
+            assert!(!message.is_close(), "written after the time was up");
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the blocked connection is given up");
+    assert!(seen < sent, "{seen} of {sent} were written");
+}
+
 #[tokio::test]
 async fn rpc_error_status_from_the_desktop_reaches_the_phone() {
     let t = start().await;

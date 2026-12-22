@@ -605,6 +605,9 @@ fn open_with_shell(
     Ok(term)
 }
 
+/// How long a dropped [`ShellChild`] waits for its killed shell to be reaped.
+const REAP_LIMIT: Duration = Duration::from_secs(2);
+
 /// Fallback for a runtime that drops the terminal task before it reaches its
 /// normal blocking cleanup. The guard owns the actual child, not a stale PID.
 struct ShellChild(Box<dyn Child + Send + Sync>);
@@ -629,7 +632,14 @@ impl Drop for ShellChild {
             }
         }
         if matches!(self.0.try_wait(), Ok(None)) && self.0.kill().is_ok() {
-            let _ = self.0.wait();
+            // Never `wait()` without a limit. On macOS a killed session leader stays
+            // in exit until its PTY output is read or the master closes, for as long
+            // as anything holds the slave open. [`run`] closes the master first, but
+            // a dropped task may still have it open here.
+            let deadline = Instant::now() + REAP_LIMIT;
+            while matches!(self.0.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 }
@@ -640,7 +650,7 @@ async fn run(
     term: Arc<Term>,
     mut child: ShellChild,
     mut out_rx: mpsc::Receiver<Vec<u8>>,
-    pumps: JoinSet<()>,
+    #[cfg_attr(windows, allow(unused_mut))] mut pumps: JoinSet<()>,
     #[cfg(windows)] job: std::os::windows::io::OwnedHandle,
 ) {
     let keep = |bytes: &[u8]| {
@@ -676,13 +686,22 @@ async fn run(
     }
     drop(out_rx);
     term.input.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // The pumps hold duplicates of the master, so wait until they are closed too.
+    // Windows pumps block until the pseudoconsole closes and cannot be aborted.
+    #[cfg(unix)]
+    pumps.shutdown().await;
     drop(pumps);
     let master = term.master.lock().unwrap_or_else(|e| e.into_inner()).take();
     // Terminating a shell and closing a Windows pseudoconsole can block.
     let _ = tokio::task::spawn_blocking(move || {
         #[cfg(windows)]
         drop(job);
+        // Nothing reads the PTY any more, and on macOS the shell cannot finish
+        // exiting with unread output while the master is open.
+        #[cfg(unix)]
+        drop(master);
         drop(child);
+        #[cfg(windows)]
         drop(master);
     })
     .await;
@@ -929,6 +948,81 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(!dir.join("survived").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// On macOS a killed session leader waits for its PTY output to drain, without
+    /// limit while something still holds the slave open.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_the_shell_does_not_wait_for_unread_output() {
+        let ready =
+            std::env::temp_dir().join(format!("seeagents-term-unread-{}", uuid::Uuid::new_v4()));
+        let pair = NativePtySystem::default()
+            .openpty(PtySize::default())
+            .unwrap();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.env_clear();
+        cmd.cwd(std::env::temp_dir());
+        cmd.args(["-c", "echo unread; : > \"$0\"; exec sleep 60"]);
+        cmd.arg(&ready);
+        let child = ShellChild(pair.slave.spawn_command(cmd).unwrap());
+        let start = Instant::now();
+        while !ready.exists() {
+            assert!(start.elapsed() < Duration::from_secs(5), "shell started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::remove_file(ready).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(child);
+            let _ = done_tx.send(());
+        });
+        // Both ends of the PTY stay open here, and nothing reads the master.
+        done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(pair);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_ends_a_flooding_terminal_whose_tty_is_still_open() {
+        let id = format!("term-test-{}", uuid::Uuid::new_v4().simple());
+        let _gate = crate::sessions::owned::test_gate::slot().await;
+        let tty_file =
+            std::env::temp_dir().join(format!("seeagents-term-tty-{}", uuid::Uuid::new_v4()));
+        let term = open_with_shell(&id, &std::env::temp_dir(), |slave, cwd| {
+            let mut cmd = CommandBuilder::new("/bin/sh");
+            cmd.env_clear();
+            cmd.cwd(cwd);
+            cmd.args(["-c", "tty > \"$0.tmp\"; mv \"$0.tmp\" \"$0\"; exec yes"]);
+            cmd.arg(&tty_file);
+            slave.spawn_command(cmd).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let mut done = term.finished.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !tty_file.exists() || term.screen.lock().unwrap().ring.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // Stands in for a descendant that left the shell's session but kept its tty.
+        let tty = std::fs::read_to_string(&tty_file).unwrap();
+        let slave = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NOCTTY)
+                .open(tty.trim())
+                .unwrap()
+        };
+        std::fs::remove_file(tty_file).unwrap();
+        assert!(close(&id));
+        let ended = tokio::time::timeout(Duration::from_secs(10), done.wait_for(|v| *v))
+            .await
+            .is_ok();
+        drop(slave);
+        assert!(ended, "the terminal ends while its tty is still open");
     }
 
     #[test]

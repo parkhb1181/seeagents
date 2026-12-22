@@ -266,6 +266,8 @@ export interface Meta {
   platform: 'windows' | 'macos' | 'linux';
   locale: string;
   dataDir: string;
+  /** When a damaged chat recovery file was replaced (Unix milliseconds). */
+  recoveryRenewed?: number | null;
 }
 
 export interface FocusResp {

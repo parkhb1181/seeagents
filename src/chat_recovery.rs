@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 #[derive(Debug, Deserialize)]
 pub struct Receipt {
@@ -30,6 +32,18 @@ pub struct Journal {
     key: Key,
     /// The key is not the one the saved replies were written with, nor kept.
     for_this_run: bool,
+    file: Arc<File>,
+}
+
+/// The database file, shared by every copy of the journal.
+#[derive(Default)]
+struct File {
+    /// Written to while the file is replaced: nobody may go on in the old one.
+    in_use: RwLock<()>,
+    /// How often it was replaced in this run.
+    replaced: AtomicU64,
+    /// When it was last replaced, in Unix milliseconds; 0: never.
+    renewed: AtomicI64,
 }
 
 pub enum Claim {
@@ -47,8 +61,20 @@ pub const OTHER_REQUEST: &str = "message id already used for another request";
 /// The `session` of a start that has no session yet.
 pub const NEW_SESSION: &str = "new";
 
-fn failure<E: std::fmt::Display>(e: E) -> String {
-    e.to_string()
+/// The file is damaged, not just busy or out of reach.
+const DAMAGED: &str = "the chat recovery file is damaged";
+
+fn failure<E: std::error::Error + 'static>(e: E) -> String {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    match (&e as &dyn std::any::Any).downcast_ref::<rusqlite::Error>() {
+        Some(rusqlite::Error::SqliteFailure(why, _))
+            if matches!(why.code, DatabaseCorrupt | NotADatabase) =>
+        {
+            tracing::warn!(error = %e, "{DAMAGED}");
+            DAMAGED.into()
+        }
+        _ => e.to_string(),
+    }
 }
 
 pub fn key(token: &str, purpose: &[u8]) -> Key {
@@ -58,12 +84,25 @@ pub fn key(token: &str, purpose: &[u8]) -> Key {
     hash.finalize().into()
 }
 
+/// When this file took the place of a damaged one, in Unix milliseconds; 0: it did not.
+fn renewed(db: &Connection) -> Result<i64> {
+    db.query_row("SELECT COALESCE(MAX(at),0) FROM renewed", [], |r| r.get(0))
+        .map_err(failure)
+}
+
+/// When an id with its time in it (version 7) was made, in Unix milliseconds.
+fn made_at(id: uuid::Uuid) -> Option<i64> {
+    let (secs, nanos) = id.get_timestamp()?.to_unix();
+    i64::try_from(secs * 1000 + u64::from(nanos) / 1_000_000).ok()
+}
+
 impl Journal {
     pub fn new(dir: &Path, token: &str) -> Self {
         Self {
             path: dir.join("chat-recovery.sqlite3"),
             key: key(token, b"seeagents-chat-journal-v1"),
             for_this_run: false,
+            file: Default::default(),
         }
     }
 
@@ -74,6 +113,86 @@ impl Journal {
             for_this_run: true,
             ..Self::new(dir, token)
         }
+    }
+
+    /// Runs `op` on the database; a damaged one is set aside first, and `op` runs on a new one.
+    fn with<T>(&self, op: impl Fn(&mut Connection) -> Result<T>) -> Result<T> {
+        let run = || {
+            let _open = self.file.in_use.read().unwrap_or_else(|e| e.into_inner());
+            let seen = self.file.replaced.load(Ordering::Acquire);
+            (self.db().and_then(|mut db| op(&mut db)), seen)
+        };
+        match run() {
+            (Err(error), seen) if error == DAMAGED => {
+                self.renew(seen)?;
+                run().0
+            }
+            (result, _) => result,
+        }
+    }
+
+    /// Keep the damaged file beside a new one, which remembers since when it is there.
+    /// `seen`: the count of replacements the damage was found at.
+    fn renew(&self, seen: u64) -> Result<()> {
+        let _alone = self.file.in_use.write().unwrap_or_else(|e| e.into_inner());
+        if self.file.replaced.load(Ordering::Acquire) != seen {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let beside = |suffix: &str| {
+            let mut name = self.path.clone().into_os_string();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        // Its journal first: left behind, it would be played into the new file.
+        for part in ["-journal", "-wal", "-shm", ""] {
+            match std::fs::rename(beside(part), beside(&format!(".corrupt-{now}{part}"))) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(failure(e)),
+                _ => {}
+            }
+        }
+        self.file.replaced.fetch_add(1, Ordering::AcqRel);
+        // Known for this run even if it can not be noted in the new file.
+        self.file.renewed.store(now, Ordering::Release);
+        self.db()?
+            .execute("INSERT INTO renewed(at) VALUES(?1)", [now])
+            .map_err(failure)?;
+        tracing::warn!("a new chat recovery file was started; the damaged one is kept beside it");
+        Ok(())
+    }
+
+    /// A receipt that is new in this file: it may have been used before if it was `made`
+    /// before the damaged file was replaced.
+    fn first_use(&self, db: &Connection, made: Option<i64>) -> Result<Claim> {
+        let since = renewed(db)?.max(self.file.renewed.load(Ordering::Acquire));
+        Ok(match made {
+            Some(made) if made <= since => Claim::Unconfirmed,
+            _ => Claim::New,
+        })
+    }
+
+    /// At startup, before anything is sent: finds damage that no request would meet at once.
+    pub fn check(&self) -> Result<()> {
+        if !self.path.is_file() {
+            return Ok(());
+        }
+        let at = self.with(|db| {
+            let state: String = db
+                .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+                .map_err(failure)?;
+            if state != "ok" {
+                tracing::warn!(%state, "{DAMAGED}");
+                return Err(DAMAGED.into());
+            }
+            renewed(db)
+        })?;
+        self.file.renewed.fetch_max(at, Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// When a damaged file was last replaced, in Unix milliseconds.
+    pub fn renewed_at(&self) -> Option<i64> {
+        Some(self.file.renewed.load(Ordering::Acquire)).filter(|at| *at > 0)
     }
 
     fn db(&self) -> Result<Connection> {
@@ -103,6 +222,7 @@ impl Journal {
               observed INTEGER NOT NULL, body TEXT
             );
             CREATE TABLE IF NOT EXISTS send_destinations(id TEXT PRIMARY KEY, target TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS renewed(at INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS by_target ON send_destinations(target);
             CREATE INDEX IF NOT EXISTS pending_session ON sends(session) WHERE bubble IS NOT NULL;
             ",
@@ -124,9 +244,9 @@ impl Journal {
         if self.for_this_run {
             return Ok(());
         }
-        let db = self.db()?;
         let generation = snap.generation.to_string();
         let version = i64::try_from(snap.version).map_err(failure)?;
+        self.with(|db| {
         if db.query_row("SELECT EXISTS(SELECT 1 FROM latest_reply WHERE session=?1 AND generation=?2 AND version>=?3)",
             params![session, generation, version], |r| r.get::<_, bool>(0)).map_err(failure)? {
             return Ok(());
@@ -139,21 +259,22 @@ impl Journal {
                OR (latest_reply.generation<>excluded.generation AND latest_reply.observed<excluded.observed)",
             params![session, generation, version, observed, body]).map_err(failure)?;
         Ok(())
+        })
     }
 
     pub fn restore_reply(&self, session: &str) -> Result<Option<Snapshot>> {
         if !self.path.is_file() {
             return Ok(None);
         }
-        let db = self.db()?;
-        let saved: Option<(String, i64)> = db
-            .query_row(
+        let saved: Option<(String, i64)> = self.with(|db| {
+            db.query_row(
                 "SELECT body, observed FROM latest_reply WHERE session=?1 AND body IS NOT NULL",
                 [session],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .map_err(failure)?;
+            .map_err(failure)
+        })?;
         saved
             .map(|(body, observed)| {
                 let saved: SavedReply =
@@ -172,17 +293,19 @@ impl Journal {
         version: u64,
     ) -> Result<()> {
         if self.path.is_file() {
-            self.db()?.execute("UPDATE latest_reply SET body=NULL WHERE session=?1 AND generation=?2 AND version=?3 AND body IS NOT NULL",
-                params![session, generation.to_string(), i64::try_from(version).map_err(failure)?]).map_err(failure)?;
+            let version = i64::try_from(version).map_err(failure)?;
+            self.with(|db| db.execute("UPDATE latest_reply SET body=NULL WHERE session=?1 AND generation=?2 AND version=?3 AND body IS NOT NULL",
+                params![session, generation.to_string(), version]).map_err(failure))?;
         }
         Ok(())
     }
 
     pub fn forget_reply(&self, session: &str) -> Result<()> {
         if self.path.is_file() {
-            self.db()?
-                .execute("DELETE FROM latest_reply WHERE session=?1", [session])
-                .map_err(failure)?;
+            self.with(|db| {
+                db.execute("DELETE FROM latest_reply WHERE session=?1", [session])
+                    .map_err(failure)
+            })?;
         }
         Ok(())
     }
@@ -194,42 +317,45 @@ impl Journal {
         request: &crate::sessions::SendSessionPromptReq,
     ) -> Result<Claim> {
         let id = receipt.id.to_string();
-        let db = self.db()?;
         let bytes = serde_json::to_vec(request).map_err(failure)?;
         let fingerprint = key(&phone_crypto::b64(&self.key), &bytes);
         let bubble = self.seal(&serde_json::json!({
             "receipt":id, "at":receipt.at, "text":receipt.text.as_deref().unwrap_or(&request.prompt), "recordText":request.prompt,
             "cursor":receipt.cursor, "key":session
         }))?;
+        self.with(|db| {
         if db.execute("INSERT INTO sends(id,fingerprint,session,bubble) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO NOTHING",
             params![id, &fingerprint[..], session, bubble]).map_err(failure)? == 1 {
-            return Ok(Claim::New);
+            return self.first_use(db, made_at(receipt.id).or(Some(receipt.at)));
         }
-        self.earlier(&db, &id, &fingerprint)
+        self.earlier(db, &id, &fingerprint)
+        })
     }
 
     /// Reserve the start of a new session, so that asking again after a lost answer does
     /// not start a second one.
     pub fn claim_start(&self, id: uuid::Uuid, request: &impl Serialize) -> Result<Claim> {
-        let id = id.to_string();
-        let db = self.db()?;
+        let key_of = id.to_string();
         let bytes = serde_json::to_vec(request).map_err(failure)?;
         let fingerprint = key(&phone_crypto::b64(&self.key), &bytes);
+        self.with(|db| {
         if db.execute("INSERT INTO sends(id,fingerprint,session,bubble) VALUES(?1,?2,?3,NULL) ON CONFLICT(id) DO NOTHING",
-            params![id, &fingerprint[..], NEW_SESSION]).map_err(failure)? == 1 {
-            return Ok(Claim::New);
+            params![key_of, &fingerprint[..], NEW_SESSION]).map_err(failure)? == 1 {
+            return self.first_use(db, made_at(id));
         }
-        self.earlier(&db, &id, &fingerprint)
+        self.earlier(db, &key_of, &fingerprint)
+        })
     }
 
     /// A start that certainly did not happen: the same request may try again.
     pub fn release(&self, id: uuid::Uuid) -> Result<()> {
-        self.db()?
-            .execute(
+        self.with(|db| {
+            db.execute(
                 "DELETE FROM sends WHERE id=?1 AND status IS NULL",
                 [id.to_string()],
             )
-            .map_err(failure)?;
+            .map_err(failure)
+        })?;
         Ok(())
     }
 
@@ -251,22 +377,23 @@ impl Journal {
     }
 
     pub fn finish(&self, id: uuid::Uuid, session: &str, code: u16, response: &Value) -> Result<()> {
-        let mut db = self.db()?;
-        let tx = db.transaction().map_err(failure)?;
         let id = id.to_string();
+        let response = self.seal(response)?;
+        self.with(|db| {
+        let tx = db.transaction().map_err(failure)?;
         tx.execute(
             "UPDATE sends SET status=?2,response=?3 WHERE id=?1",
-            params![id, code, self.seal(response)?],
+            params![id, code, response],
         )
         .map_err(failure)?;
         tx.execute("INSERT OR REPLACE INTO send_destinations(id,target) SELECT id,?2 FROM sends WHERE id=?1 AND session<>?2",
             params![id, session]).map_err(failure)?;
-        tx.commit().map_err(failure)?;
-        Ok(())
+        tx.commit().map_err(failure)
+        })
     }
 
     pub fn pending(&self, session: &str) -> Result<Vec<Value>> {
-        let db = self.db()?;
+        self.with(|db| {
         let mut query = db.prepare("SELECT s.bubble,COALESCE(d.target,s.session) FROM sends s
             LEFT JOIN send_destinations d ON s.id=d.id WHERE (s.session=?1 OR d.target=?1) AND s.bubble IS NOT NULL ORDER BY s.rowid").map_err(failure)?;
         let mut result = Vec::new();
@@ -292,13 +419,15 @@ impl Journal {
             result.push(item);
         }
         Ok(result)
+        })
     }
 
     pub fn acknowledge(&self, id: uuid::Uuid) -> Result<()> {
         // Keep the receipt to prevent a replay while dropping the saved prompt.
-        self.db()?
-            .execute("UPDATE sends SET bubble=NULL WHERE id=?1", [id.to_string()])
-            .map_err(failure)?;
+        self.with(|db| {
+            db.execute("UPDATE sends SET bubble=NULL WHERE id=?1", [id.to_string()])
+                .map_err(failure)
+        })?;
         Ok(())
     }
 }
@@ -392,6 +521,118 @@ impl ReplyCheckpoints {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn id_from(millis: i64) -> uuid::Uuid {
+        let millis = u64::try_from(millis).unwrap();
+        uuid::Builder::from_unix_timestamp_millis(millis, &rand::random()).into_uuid()
+    }
+
+    fn copies(dir: &Path) -> Vec<PathBuf> {
+        let files = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path());
+        files
+            .filter(|f| f.to_string_lossy().contains(".corrupt-"))
+            .collect()
+    }
+
+    #[test]
+    fn a_damaged_file_is_replaced_and_nothing_from_before_runs_twice() {
+        let dir = std::env::temp_dir().join(format!("seeagents-damaged-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let ask = json!({"prompt": "hi"});
+        let now = || chrono::Utc::now().timestamp_millis();
+        let journal = Journal::new(&dir, "fixture key");
+        journal.check().unwrap();
+        let before = id_from(now() - 5000);
+        assert!(matches!(journal.claim_start(before, &ask), Ok(Claim::New)));
+        assert_eq!(journal.renewed_at(), None);
+
+        std::fs::write(&journal.path, b"not a database at all, but long enough").unwrap();
+        // Several requests meet it at once: replaced a single time.
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| journal.pending("codex:x").unwrap());
+            }
+        });
+        let kept = copies(&dir);
+        assert_eq!(kept.len(), 1);
+        assert!(
+            std::fs::read(&kept[0])
+                .unwrap()
+                .starts_with(b"not a database")
+        );
+        assert!(matches!(
+            journal.claim_start(before, &ask),
+            Ok(Claim::Unconfirmed)
+        ));
+        let after = id_from(now() + 5000);
+        assert!(matches!(journal.claim_start(after, &ask), Ok(Claim::New)));
+        // An id without a time, as other clients send, still works.
+        let plain = uuid::Uuid::new_v4();
+        assert!(matches!(journal.claim_start(plain, &ask), Ok(Claim::New)));
+
+        // A message says when it was sent, whatever its id is.
+        let request =
+            serde_json::from_value(json!({"provider":"codex","session_id":"s","prompt":"private"}))
+                .unwrap();
+        let mut receipt = Receipt {
+            id: uuid::Uuid::new_v4(),
+            at: now() - 5000,
+            text: None,
+            cursor: None,
+        };
+        let claim = |receipt: &Receipt| journal.claim(receipt, "codex:s", &request).unwrap();
+        assert!(matches!(claim(&receipt), Claim::Unconfirmed));
+        (receipt.id, receipt.at) = (uuid::Uuid::new_v4(), now() + 5000);
+        assert!(matches!(claim(&receipt), Claim::New));
+
+        // Known after a restart too.
+        let again = Journal::new(&dir, "fixture key");
+        again.check().unwrap();
+        assert_eq!(again.renewed_at(), journal.renewed_at());
+        assert!(again.renewed_at().is_some());
+        let queued = id_from(again.renewed_at().unwrap() - 1);
+        assert!(matches!(
+            again.claim_start(queued, &ask),
+            Ok(Claim::Unconfirmed)
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn damage_inside_the_file_is_found_at_startup_and_a_lock_is_not_damage() {
+        let dir = std::env::temp_dir().join(format!("seeagents-pages-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let journal = Journal::new(&dir, "fixture key");
+        for _ in 0..200 {
+            journal
+                .claim_start(uuid::Uuid::new_v4(), &json!({}))
+                .unwrap();
+        }
+        let holder = Connection::open(&journal.path).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        assert!(journal.check().is_err());
+        assert!(copies(&dir).is_empty());
+        drop(holder);
+
+        let mut bytes = std::fs::read(&journal.path).unwrap();
+        let page = 4096;
+        assert!(bytes.len() > 4 * page);
+        bytes[page..].fill(0xa5);
+        std::fs::write(&journal.path, bytes).unwrap();
+        // Of an interrupted write: it belongs to the damaged file.
+        let mut left = journal.path.clone().into_os_string();
+        left.push("-journal");
+        std::fs::write(&left, b"").unwrap();
+        journal.check().unwrap();
+        assert!(!Path::new(&left).exists());
+        assert!(journal.renewed_at().is_some());
+        journal.check().unwrap();
+        let databases = copies(&dir)
+            .into_iter()
+            .filter(|f| !f.to_string_lossy().ends_with("-journal"));
+        assert_eq!(databases.count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_start_is_not_repeated_while_the_key_cannot_be_read() {

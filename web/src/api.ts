@@ -510,7 +510,7 @@ export const api = {
   getSettings: (signal?: AbortSignal) => request<DeepPartial<Settings>>('/api/settings', { signal }),
   patchSettings: (patch: DeepPartial<Settings>, keepalive = false) =>
     request<Settings & { notApplied?: string[] }>('/api/settings', { method: 'PATCH', body: patch, keepalive }),
-  getMeta: () => request<Meta>('/api/meta'),
+  getMeta: (signal?: AbortSignal) => request<Meta>('/api/meta', { signal }),
 
   // ── accounts ──
   getDashboard: (lang: Lang, signal?: AbortSignal) => request<DashboardResponse>(`/api/dashboard?lang=${enc(lang)}`, { signal }),

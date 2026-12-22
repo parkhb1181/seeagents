@@ -224,6 +224,7 @@ export function ReviewPanel({ pane, title, onInsert, session, events = [], runni
                       ? <p className="muted small review-pad">{t('review.maskedHunk')}</p>
                       : actions(f.path, area === 'staged', area === 'unstaged', h.raw))}
                     <table className={`diff-table${split ? ' diff-split' : ''}`}>
+                    {split && <colgroup><col className="diff-no" /><col /><col className="diff-no" /><col /></colgroup>}
                     <tbody>
                       <tr className="diff-hunk"><td colSpan={split ? 4 : 3}>{h.header}</td></tr>
                       {split ? splitRows(h.lines).map(({ left, right }, li) => (

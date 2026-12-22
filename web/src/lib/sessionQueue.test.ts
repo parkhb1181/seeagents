@@ -144,7 +144,7 @@ it('moves what was queued behind a handoff to the new session, in order, for the
   expect(queueEntries(to)).toEqual([]);
 });
 
-it('leaves an item being sent or awaiting a check in the old queue when handing off', async () => {
+it('leaves an item being sent in the old queue when handing off, and takes along one awaiting a check', async () => {
   vi.stubGlobal('navigator', {});
   const from = 'claude:busy', to = 'codex:busy';
   for (const item of [message('claimed'), message('sending'), message('waiting')]) enqueue(from, item, true);
@@ -153,8 +153,8 @@ it('leaves an item being sent or awaiting a check in the old queue when handing 
   await sendQueuedNow(from, sending.id, () => true, async () => {
     await moveQueued(from, to, work => handedOff(work, { provider: 'codex', id: 'busy' }));
   });
-  expect(queueEntries(from).map(entry => entry.text)).toEqual(['claimed']);
-  expect(queueEntries(to).map(entry => entry.text)).toEqual(['waiting']);
+  expect(queueEntries(from)).toHaveLength(0);
+  expect(queueEntries(to).map(entry => [entry.text, entry.phase])).toEqual([['claimed', 'claimed'], ['waiting', 'waiting']]);
 });
 
 it('keeps the queue in place when nothing is moved (a failed handoff)', () => {

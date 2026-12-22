@@ -31,6 +31,8 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - `serve` in the installed app finds the bundled web UI.
 - A damaged `chat-recovery.sqlite3` no longer blocks sending and new sessions: it is kept as a copy and replaced, the app
   says so, and what may have been sent before is not sent a second time by itself.
+- A queued message whose sending broke off is shown in the session a conversation was handed to, to send again or remove.
+- The side-by-side diff gives the line numbers a narrow column.
 - An account you removed is not added again by the background search for local logins.
 - Schedules that could not be read are reported instead of shown as none.
 - Deleting, turning off or changing a schedule also takes back its message that still waits behind a running turn.

@@ -324,7 +324,7 @@ pub struct StopSessionRunResp {
     pub stopped: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct StartNewSessionReq {
     pub provider: ProviderKind,
     #[serde(default)]
@@ -2079,7 +2079,7 @@ fn cli_name(provider: ProviderKind) -> &'static str {
 }
 
 /// `sessions.claudePath` / `sessions.codexPath` when set (and present), else auto-discovery.
-fn find_cli_binary(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_cli_binary(name: &str) -> Option<PathBuf> {
     crate::settings::current()
         .cli_override(name)
         .or_else(|| crate::platform::find_cli_binary(name))
@@ -2142,17 +2142,16 @@ async fn try_codex_queue_fallback(
         .map_err(|e| format!("codex queue spawn failed: {e}"))?;
     let stdout = child.stdout.take().ok_or("codex queue stdout missing")?;
     let stderr = child.stderr.take().ok_or("codex queue stderr missing")?;
-    let (status, (stdout, _), (stderr, _)) =
-        tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            tokio::try_join!(
-                child.wait(),
-                read_capped(stdout, 64 * 1024),
-                read_capped(stderr, 64 * 1024)
-            )
-        })
-        .await
-        .map_err(|_| "codex queue timed out")?
-        .map_err(|e| e.to_string())?;
+    let (status, (stdout, _), (stderr, _)) = tokio::time::timeout(QUEUE_LIMIT, async {
+        tokio::try_join!(
+            child.wait(),
+            read_capped(stdout, 64 * 1024),
+            read_capped(stderr, 64 * 1024)
+        )
+    })
+    .await
+    .map_err(|_| QUEUE_TIMED_OUT)?
+    .map_err(|e| e.to_string())?;
     if status.success() {
         Ok(String::from_utf8_lossy(&stdout).trim().to_owned())
     } else {
@@ -2525,10 +2524,11 @@ async fn queue_codex(
     cwd: Option<&Path>,
     id: &str,
     prompt: &str,
-) -> Result<SendSessionPromptResp, String> {
+) -> Result<SendSessionPromptResp, StartFailed> {
     if crate::settings::current().privacy.local_sessions_only {
         return Err(LOCAL_SESSION_REQUIRED.into());
     }
+    check_wanted()?;
     try_codex_queue_fallback(
         bin,
         &enriched_path(),
@@ -2537,9 +2537,19 @@ async fn queue_codex(
         prompt,
     )
     .await
-    .map_err(|e| format!("CODEX_ACTIVE_WRITER: The thread is in use and queueing failed ({e})."))?;
+    .map_err(|e| StartFailed {
+        message: format!("CODEX_ACTIVE_WRITER: The thread is in use and queueing failed ({e})."),
+        // It may have queued the message before it hung: not to be sent again by itself.
+        uncertain: e == QUEUE_TIMED_OUT,
+        stopped: false,
+    })?;
     Ok(codex_delivery("native_cli_queued"))
 }
+
+/// How long `codex queue` may take.
+const QUEUE_LIMIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 10 } else { 20 });
+const QUEUE_TIMED_OUT: &str = "codex queue timed out";
 
 type StopSender = tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<bool>>;
 
@@ -2571,8 +2581,10 @@ async fn legacy_codex_resume(
     id: &str,
     prompt: &str,
     args: Vec<String>,
-) -> Result<SendSessionPromptResp, String> {
+) -> Result<SendSessionPromptResp, StartFailed> {
     use tokio::io::AsyncWriteExt;
+    // Finding out that there is no app-server took a while: the schedule may be gone.
+    check_wanted()?;
     let key = format!("codex:{id}");
     let (sender, receiver) = tokio::sync::mpsc::channel(1);
     let mut cmd = codex_exec_command(bin, cwd);
@@ -2603,6 +2615,7 @@ async fn legacy_codex_resume(
         prompt.to_owned(),
     );
     let stderr = child.stderr.take().expect("piped stderr");
+    let wanted = WANTED.try_with(Wanted::clone).ok();
     let monitor = tokio::spawn(async move {
         let output = tokio::spawn(read_capped(stderr, 64 * 1024));
         let mut stdin = child.stdin.take().expect("piped stdin");
@@ -2623,7 +2636,13 @@ async fn legacy_codex_resume(
                 return Ok(codex_delivery("native_cli"));
             }
             if is_codex_writer_conflict(&stderr) {
-                return queue_codex(&bin, cwd.as_deref(), &id, &prompt).await;
+                // A schedule may have been deleted since.
+                let queue = queue_codex(&bin, cwd.as_deref(), &id, &prompt);
+                return match wanted {
+                    Some(wanted) => WANTED.scope(wanted, queue).await,
+                    None => queue.await,
+                }
+                .map_err(String::from);
             }
             Err(format_cli_error(
                 ProviderKind::Codex,
@@ -2649,6 +2668,31 @@ async fn legacy_codex_resume(
     Ok(early_result(monitor)
         .await?
         .unwrap_or_else(|| codex_delivery("native_cli")))
+}
+
+/// Start a session with `codex exec`. Its id, when Codex names it at once.
+async fn legacy_codex_start(
+    bin: &Path,
+    dir: &Path,
+    prompt: &str,
+    args: Vec<String>,
+    picks: perm::Picks,
+) -> Result<Option<String>, StartFailed> {
+    // As in `legacy_codex_resume`.
+    check_wanted()?;
+    let mut cmd = codex_exec_command(bin, Some(dir));
+    cmd.stdout(std::process::Stdio::piped())
+        .args(["exec", "--json", "--skip-git-repo-check"])
+        .args(args)
+        .args(perm::cli_args(ProviderKind::Codex, &picks))
+        .args(["--", "-"]);
+    let monitor = tokio::spawn(monitor_new_codex(
+        spawn_legacy(&mut cmd)?,
+        prompt.to_owned(),
+        dir.to_owned(),
+        picks,
+    ));
+    Ok(early_result(monitor).await?.flatten())
 }
 
 /// A legacy `codex exec` names the thread in its JSON output. Record the
@@ -2679,12 +2723,14 @@ async fn remember_new_codex(
     id
 }
 
+/// The thread it named, also when it failed after that: the session exists then and shows
+/// what went wrong, so the start is not reported as one to try again.
 async fn monitor_new_codex(
     mut child: tokio::process::Child,
     prompt: String,
     dir: PathBuf,
     picks: perm::Picks,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let stderr = child.stderr.take().expect("piped stderr");
     let stdout = child.stdout.take().expect("piped stdout");
     let errors = tokio::spawn(read_capped(stderr, 64 * 1024));
@@ -2711,7 +2757,7 @@ async fn monitor_new_codex(
         }
     });
     let error = match status {
-        Ok(s) if s.success() => return Ok(()),
+        Ok(s) if s.success() => return Ok(id),
         Ok(s) => format_cli_error(
             ProviderKind::Codex,
             "codex",
@@ -2720,7 +2766,7 @@ async fn monitor_new_codex(
         ),
         Err(e) => e.to_string(),
     };
-    let key = id.map(|id| format!("codex:{id}"));
+    let key = id.as_ref().map(|id| format!("codex:{id}"));
     if let Some(key) = &key
         && let Ok(mut g) = run_tracker().lock()
     {
@@ -2732,7 +2778,7 @@ async fn monitor_new_codex(
         dir.file_name().map(|s| s.to_string_lossy().into_owned()),
         &error,
     );
-    Err(error)
+    id.map(Some).ok_or(error)
 }
 
 /// The legacy session list exposes a rollout filename while Codex resumes the
@@ -2929,6 +2975,30 @@ pub async fn codex_goal(id: &str, command: GoalCommand) -> Result<Value, String>
     owned::codex::goal(&bin, &recorded, cwd.as_deref(), &command).await
 }
 
+type Wanted = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+tokio::task_local! {
+    /// Set by [`while_wanted`] for a schedule: whether the prompt being sent in this task still
+    /// should be.
+    static WANTED: Wanted;
+}
+
+/// Run `send`, which asks `wanted` once it has its turn, right before anything goes out.
+pub(crate) async fn while_wanted<T>(
+    wanted: impl Fn() -> bool + Send + Sync + 'static,
+    send: impl Future<Output = T>,
+) -> T {
+    WANTED.scope(std::sync::Arc::new(wanted), send).await
+}
+
+pub(crate) fn check_wanted() -> Result<(), StartFailed> {
+    if WANTED.try_with(|wanted| wanted()).unwrap_or(true) {
+        Ok(())
+    } else {
+        Err("Taken back before the message was sent".into())
+    }
+}
+
 /// Send a follow-up prompt into the exact session. Claude, Antigravity and Codex go to
 /// the process SeeAgents holds for them (`owned`); a Codex thread another program is
 /// writing (Codex Desktop) gets it through `codex queue`. Without an app-server Codex
@@ -2991,6 +3061,7 @@ async fn send_prompt_inner(
     picks: perm::Picks,
 ) -> Result<SendSessionPromptResp, StartFailed> {
     let _login = crate::provider_login::reading(req.provider).await;
+    check_wanted()?;
     let prompt = req.prompt.trim().to_owned();
     if prompt.is_empty() {
         return Err("Prompt is empty".into());
@@ -3143,7 +3214,7 @@ async fn send_prompt_inner(
                         && !req.fork
                         && !crate::gpt_accounts::customized()? =>
                 {
-                    return Ok(queue_codex(&bin, cwd, resume_id, &prompt).await?);
+                    return queue_codex(&bin, cwd, resume_id, &prompt).await;
                 }
                 // No app-server (an older Codex): `codex exec resume` below.
                 Err(e) if owned::codex::unavailable(&e.message) && req.fork => {
@@ -3162,7 +3233,7 @@ async fn send_prompt_inner(
             req.fast.as_deref(),
         );
         args.extend(perm::codex_args(&picks, true));
-        return Ok(legacy_codex_resume(&bin, cwd, resume_id, &prompt, args).await?);
+        return legacy_codex_resume(&bin, cwd, resume_id, &prompt, args).await;
     }
     if crate::provider_login::selection(req.provider)?.is_some() {
         return Err("The selected account requires its local CLI.".into());
@@ -3174,6 +3245,14 @@ async fn send_prompt_inner(
         return Err("Forking a session requires a CLI that supports it.".into());
     }
 
+    // Nobody is there to paste it: a schedule must not take over the clipboard.
+    if WANTED.try_with(|_| ()).is_ok() {
+        return Err(format!(
+            "{} needs its CLI for a scheduled message",
+            req.provider.display_name()
+        )
+        .into());
+    }
     // Fallback when the CLI is missing (Antigravity without `agy`): copy to clipboard & focus app ONLY.
     // Never auto-paste or press Enter into an unverified conversation window (prevents context pollution).
     let resp = open_native_app(OpenNativeAppReq {
@@ -3346,6 +3425,8 @@ fn handoff_target_enabled(
 pub(crate) struct StartFailed {
     pub message: String,
     pub uncertain: bool,
+    /// The user stopped the session before the prompt went out: not to be tried again.
+    pub stopped: bool,
 }
 
 impl From<String> for StartFailed {
@@ -3353,6 +3434,7 @@ impl From<String> for StartFailed {
         Self {
             message,
             uncertain: false,
+            stopped: false,
         }
     }
 }
@@ -3426,6 +3508,7 @@ async fn start_session_in(
         prompt,
     )
     .await;
+    check_wanted()?;
     // A session SeeAgents holds (see `owned`), started before answering so a failure
     // reaches the user and the new id lets the page open it at once. The one-shot
     // CLI run below only when that way is not available at all.
@@ -3499,24 +3582,13 @@ async fn start_session_in(
         });
     }
 
-    let mut cmd = codex_exec_command(bin, Some(&dir));
-    cmd.stdout(std::process::Stdio::piped())
-        .args(["exec", "--json", "--skip-git-repo-check"])
-        .args(model_args(
-            provider,
-            req.model.as_deref(),
-            req.effort.as_deref(),
-            req.fast.as_deref(),
-        ))
-        .args(perm::cli_args(provider, &picks))
-        .args(["--", "-"]);
-    let monitor = tokio::spawn(monitor_new_codex(
-        spawn_legacy(&mut cmd)?,
-        prompt.to_owned(),
-        dir.clone(),
-        picks,
-    ));
-    early_result(monitor).await?;
+    let args = model_args(
+        provider,
+        req.model.as_deref(),
+        req.effort.as_deref(),
+        req.fast.as_deref(),
+    );
+    let new_id = legacy_codex_start(bin, &dir, prompt, args, picks).await?;
     Ok(StartNewSessionResp {
         ok: true,
         provider,
@@ -3529,6 +3601,121 @@ async fn start_session_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_prompt_taken_back_while_it_waited_is_not_sent() {
+        assert!(check_wanted().is_ok());
+        assert!(
+            while_wanted(|| true, async { check_wanted() })
+                .await
+                .is_ok()
+        );
+        assert!(
+            while_wanted(|| false, async { check_wanted() })
+                .await
+                .is_err()
+        );
+    }
+
+    /// A stand-in for `codex` that notes each `queue` in `sent` and then runs `then`.
+    #[cfg(unix)]
+    fn fake_codex(then: &str) -> (PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("seeagents-queue-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let (bin, sent) = (dir.join("codex"), dir.join("sent"));
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = queue ]; then echo \"$3\" >> '{}'; {then}; exit; fi\n\
+             cat >>'{}'; echo 'thread is already has an active writer' >&2; exit 1\n",
+            sent.display(),
+            dir.join("exec").display()
+        );
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        (dir, bin, sent)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_message_codex_may_have_queued_before_it_hung_is_not_sent_again() {
+        let _slot = owned::test_gate::slot().await;
+        let (dir, bin, sent) = fake_codex("sleep 30");
+        let Err(hung) = queue_codex(&bin, Some(&dir), "t", "hi").await else {
+            panic!("it never answered");
+        };
+        assert!(hung.uncertain && !hung.stopped, "{}", hung.message);
+        assert_eq!(fs::read_to_string(&sent).unwrap(), "--message=hi\n");
+        fs::remove_dir_all(dir).unwrap();
+        // Refused outright: a schedule may try it again.
+        let (dir, bin, _) = fake_codex("echo no >&2; exit 1");
+        let refused = queue_codex(&bin, Some(&dir), "t", "hi").await;
+        assert!(refused.is_err_and(|e| !e.uncertain));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_schedule_deleted_before_the_fallback_is_not_queued() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _slot = owned::test_gate::slot().await;
+        let (dir, bin, sent) = fake_codex("exit 0");
+        let queue = queue_codex(&bin, Some(&dir), "t", "hi");
+        assert!(while_wanted(|| false, queue).await.is_err());
+        // Nor given to `codex exec`, where there is no app-server.
+        let resume = legacy_codex_resume(&bin, Some(&dir), "t", "hi", Vec::new());
+        assert!(while_wanted(|| false, resume).await.is_err());
+        let start = legacy_codex_start(&bin, &dir, "hi", Vec::new(), Default::default());
+        assert!(while_wanted(|| false, start).await.is_err());
+        assert!(!dir.join("exec").exists());
+        // Also when Codex says only after a moment that another program has the thread.
+        static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static WANTS: AtomicBool = AtomicBool::new(true);
+        for wants in [false, true] {
+            WANTS.store(wants, Ordering::SeqCst);
+            ASKED.store(0, Ordering::SeqCst);
+            let id = uuid::Uuid::new_v4().to_string();
+            let resume = legacy_codex_resume(&bin, Some(&dir), &id, "hi", Vec::new());
+            let _ = while_wanted(
+                // Still there when `codex exec` starts.
+                || ASKED.fetch_add(1, Ordering::SeqCst) == 0 || WANTS.load(Ordering::SeqCst),
+                resume,
+            )
+            .await;
+            let key = format!("codex:{id}");
+            for _ in 0..200 {
+                if !run_tracker().lock().unwrap().legacy.contains_key(&key) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert_eq!(sent.exists(), wants);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_legacy_codex_that_fails_after_naming_its_thread_is_not_started_again() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let run = async |script: String| {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", &script])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let child = spawn_legacy(&mut cmd).unwrap();
+            monitor_new_codex(child, "hi".into(), "/tmp/x".into(), Default::default()).await
+        };
+        let named = serde_json::json!({"type": "thread.started", "thread_id": id});
+        let failed = run(format!(
+            "cat >/dev/null; echo '{named}'; echo no >&2; exit 1"
+        ))
+        .await;
+        assert_eq!(failed.unwrap().as_deref(), Some(id.as_str()));
+        let key = format!("codex:{id}");
+        assert!(run_tracker().lock().unwrap().last_error.contains_key(&key));
+        assert!(run("cat >/dev/null; exit 1".into()).await.is_err());
+    }
 
     #[tokio::test]
     async fn legacy_codex_remembers_initial_picks_as_soon_as_thread_is_named() {

@@ -15,7 +15,7 @@ pub(super) fn init(store: Arc<Store>, client: reqwest::Client) {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Target {
-    account_id: String,
+    pub(super) account_id: String,
     pub(super) workspace: String,
 }
 fn target(a: &AccountRecord) -> Option<Target> {
@@ -48,6 +48,13 @@ pub fn status(accounts: &[AccountRecord]) -> Result<Status, String> {
         .collect();
     let active = match saved {
         Some(super::Saved::Quota(q)) => Some(q.account_id),
+        // Nothing it could be: the login file is not read before an account is there.
+        _ if !accounts
+            .iter()
+            .any(|a| a.source == AccountSource::LocalAuto && target(a).is_some()) =>
+        {
+            None
+        }
         legacy => {
             let login = match legacy {
                 Some(super::Saved::Profile(s)) => Some(s.login),
@@ -82,6 +89,18 @@ pub async fn choose(account: &AccountRecord) -> Result<(), String> {
         .await
 }
 
+/// Remove the copy of a deleted account's login.
+pub fn forget(id: &str) {
+    if let Ok(root) = super::root() {
+        crate::store::remove_login_copy(&account_dir(root, id).join("auth.json"));
+    }
+}
+
+fn account_dir(root: &std::path::Path, id: &str) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    root.join(format!("quota-{:x}", Sha256::digest(id.as_bytes())))
+}
+
 pub(crate) struct ExecutionLogin {
     pub(crate) params: Value,
     pub(crate) email: Option<String>,
@@ -97,11 +116,7 @@ fn claim_email(claims: &Value) -> Option<&str> {
 
 impl Target {
     pub(super) fn profile_dir(&self, root: &std::path::Path) -> std::path::PathBuf {
-        use sha2::{Digest, Sha256};
-        root.join(format!(
-            "quota-{:x}",
-            Sha256::digest(self.account_id.as_bytes())
-        ))
+        account_dir(root, &self.account_id)
     }
 
     pub(super) fn matches(&self, account: &AccountRecord) -> bool {

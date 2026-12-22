@@ -147,6 +147,8 @@ pub struct SessionSettings {
     /// A session SeeAgents runs that stops at a usage limit goes on by itself on the
     /// next account whose profile is ready (`handoff`). Off by default.
     pub auto_continue_other_account: bool,
+    /// Ask Claude for a likely next message after each turn (shown above the message box).
+    pub prompt_suggestions: bool,
 }
 
 impl Default for SessionSettings {
@@ -167,6 +169,7 @@ impl Default for SessionSettings {
             compact_idle_minutes: 54,
             compact_min_tokens: 200_000,
             auto_continue_other_account: false,
+            prompt_suggestions: true,
         }
     }
 }
@@ -1062,6 +1065,14 @@ pub fn from_stored(stored: &Value) -> Settings {
         single.insert(key.clone(), value.clone());
         if let Ok(next) = apply_patch(&current, &Value::Object(single)) {
             current = next;
+            continue;
+        }
+        // One damaged value must not take the rest of its group with it.
+        for (field, value) in value.as_object().into_iter().flatten() {
+            let single = serde_json::json!({ key.as_str(): { field.as_str(): value } });
+            if let Ok(next) = apply_patch(&current, &single) {
+                current = next;
+            }
         }
     }
     current
@@ -1274,7 +1285,7 @@ mod tests {
                     "processProbe": true, "restoreLayout": true,
                     "ownedIdleMinutes": 60, "ownedMax": 8,
                     "autoCompact": true, "compactIdleMinutes": 54, "compactMinTokens": 200000,
-                    "autoContinueOtherAccount": false
+                    "autoContinueOtherAccount": false, "promptSuggestions": true
                 },
                 "layout": { "view": "split", "panes": [], "focus": 0, "sidebarOpen": true },
                 "notifications": {

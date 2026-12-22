@@ -1,7 +1,8 @@
 # seeagents-relay
 
 휴대폰(HTTPS)과 데스크톱(WebSocket 1개) 사이에서 암호화된 `env` 봉투와 페어링 프레임만 전달하는 중계 서버입니다.
-중계 서버는 아무것도 복호화하지 않으며, 저장하는 것은 데스크톱별 `sha256(desktop_secret)`과 기기별 Web Push 구독뿐입니다.
+중계 서버는 봉투를 복호화하지 않습니다. 저장하는 것은 데스크톱별 `sha256(desktop_secret)`, 기기 인증 정보의 해시, 기기별 Web Push 구독, 마지막 접속 시각입니다.
+휴대폰에서 실행되는 웹 앱도 이 서버가 제공하므로, 서버를 운영하는 사람을 믿을 수 있어야 합니다.
 프로토콜은 [`docs/REMOTE-PROTOCOL.md`](../docs/REMOTE-PROTOCOL.md)의 "Relay transport" 절을 따릅니다.
 
 ## 실행

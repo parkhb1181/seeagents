@@ -368,6 +368,48 @@ pub fn load_or_create_token(data_dir: &Path) -> std::io::Result<String> {
     Ok(token)
 }
 
+/// The secret behind the saved chat recovery data and browser drafts. Apart from the API
+/// token, so that replacing the token loses nothing. Earlier versions used the token
+/// itself: the one stored now is taken over, to keep what it encrypted.
+/// `Err`: the real one is there but could not be read, or a first one could not be saved.
+/// This one is for this run only, and nothing may be written with it over what the real one
+/// encrypted.
+pub fn load_or_create_recovery_secret(data_dir: &Path) -> Result<String, String> {
+    let path = data_dir.join("recovery-key");
+    match std::fs::read(&path) {
+        Ok(stored) => {
+            let stored = String::from_utf8_lossy(&stored);
+            if valid_token(stored.trim()) {
+                return Ok(stored.trim().to_owned());
+            }
+            tracing::error!("the recovery key is damaged; saved chats cannot be read");
+            let aside = data_dir.join(format!("recovery-key.damaged-{}", random_hex(4)));
+            if std::fs::rename(&path, aside).is_err() {
+                return Err(random_hex(32));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            // It is there: never replaced, or what it encrypted would be lost for good.
+            tracing::error!(kind = ?e.kind(), "could not read the recovery key; saved chats are unavailable in this run");
+            return Err(random_hex(32));
+        }
+    }
+    if let Err(error) = std::fs::read(token_path(data_dir))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        // It may be what the saved chats were written with: nothing is settled yet.
+        tracing::error!(kind = ?error.kind(), "could not read the API token to take it over");
+        return Err(random_hex(32));
+    }
+    let secret = read_token(data_dir).unwrap_or_else(|| random_hex(32));
+    if let Err(error) = crate::store::write_private(&path, format!("{secret}\n").as_bytes()) {
+        tracing::warn!(kind = ?error.kind(), "could not save the recovery key");
+        return Err(secret);
+    }
+    Ok(secret)
+}
+
 /// Answer to `GET /api/health?challenge=…`: proves that the server knows this
 /// user's token without revealing it. Clients check it before they send the token,
 /// so a process of another user that took over the port never receives it.
@@ -733,6 +775,37 @@ mod tests {
             Some(guard.browser_token())
         );
         assert_eq!(guard.redeem_ticket(&ticket), None);
+    }
+
+    #[test]
+    fn saved_chats_stay_readable_when_the_token_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("seeagents-recovery-{}", random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        // An earlier version: a token without the marker, which is replaced once.
+        let old = random_hex(32);
+        // Not readable for the moment: no other key takes its place.
+        std::fs::create_dir(token_path(&dir)).unwrap();
+        assert!(load_or_create_recovery_secret(&dir).is_err());
+        assert!(!dir.join("recovery-key").exists());
+        std::fs::remove_dir(token_path(&dir)).unwrap();
+        std::fs::write(token_path(&dir), &old).unwrap();
+        assert_eq!(load_or_create_recovery_secret(&dir), Ok(old.clone()));
+        assert_ne!(load_or_create_token(&dir).unwrap(), old);
+        assert_eq!(load_or_create_recovery_secret(&dir), Ok(old.clone()));
+        // There, but not readable for the moment: kept as it is.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key = dir.join("recovery-key");
+            let mode = |mode| {
+                std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            mode(0o000);
+            assert_ne!(load_or_create_recovery_secret(&dir).unwrap_err(), old);
+            mode(0o600);
+            assert_eq!(load_or_create_recovery_secret(&dir), Ok(old.clone()));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

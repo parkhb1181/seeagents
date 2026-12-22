@@ -1,9 +1,9 @@
 import { Thumbnail } from './MessageImages';
 import { MaskedContent } from './MaskedContent';
 import { IconButton, EmptyState } from './common';
-import { memo, useEffect, useId, useMemo, useRef, useState, useImperativeHandle, useSyncExternalStore, type Ref, type KeyboardEvent } from 'react';
-import { CornerDownLeft, FileText, Plus, Square, SquareArrowOutUpRight, X } from 'lucide-react';
-import { canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedQueueMode, saveQueueMode, watchQueue, type QueueEntry } from '../lib/sessionQueue';
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useImperativeHandle, useSyncExternalStore, type Ref, type KeyboardEvent } from 'react';
+import { CornerDownLeft, FileText, Plus, Sparkles, Square, SquareArrowOutUpRight, X } from 'lucide-react';
+import { canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedDraftMode, saveDraftMode, savedQueueMode, saveQueueMode, sharedQueueMode, waitingIds, watchQueue, type QueueEntry } from '../lib/sessionQueue';
 import { api, ApiError, isNotShared, MOCK } from '../api';
 import { approvalList, approvalsFor, hookAsksFor } from '../lib/approvals';
 import { VoiceInput } from './VoiceInput';
@@ -18,18 +18,21 @@ import { ModelCard, modelLabel, sessionPick, startChoice } from './ModelCard';
 import { PermissionBar, PermissionLoad, PermissionMenu, useDraftPermissions } from './PermissionModes';
 import type { BoardProvider, ChatEvent, BoardSession, PaneRef, ShellResp, SlashCommand } from '../types';
 import { Menu, type MenuItem } from './Menu';
-import type { LiveSnapshot } from '../lib/live';
+import { offeredText, type LiveSnapshot } from '../lib/live';
 import { jsonEqual, useLiveSelect, type LiveStore } from '../lib/useLive';
 import { autosizeStep } from '../lib/autosize';
-import { ConfirmDialog, RichText, StatusDot } from './ui';
-import { agentNames, handoffTargets } from '../lib/conversations';
-import { HandoffFolder } from './HandoffFolder';
+import { RichText, StatusDot } from './ui';
+import { handoffTargets } from '../lib/conversations';
+import { HandoffDialog } from './HandoffDialog';
 import { copyText, recallStep, resumeCommand } from '../lib/actions';
 import { canStopTurn, deliveredTo } from '../lib/pane';
 import { PaneAsks } from './Approvals';
 import { useModelCatalog } from './useModelCatalog';
-import { hasRecoveryRow, prepareRecovery } from '../lib/recoveryStorage';
-import { freshInsert, readDraft, saveDraft, type DraftImage } from '../lib/composerDraft';
+import { hasRecoveryRow, isUnsaved, onRecoveryKey, prepareRecovery, savedValue, savedValueKey, saveValue } from '../lib/recoveryStorage';
+import type { DraftPicks } from '../lib/perm';
+import { useUnsaved } from '../lib/useUnsaved';
+import { startSession } from '../lib/startSession';
+import { freshInsert, readDraft, saveDraft, type DraftImage, joinMoved, watchDraft } from '../lib/composerDraft';
 import { useFocusWindow, type Notice } from './useFocusWindow';
 import { SessionAgents, type OpenAgent } from './AgentsButton';
 import { errorText } from '../lib/apiError';
@@ -124,6 +127,7 @@ function recentPrompts(history: string[], local: string[]) {
 const selApprovals = (s: LiveSnapshot | null) => s?.approvals;
 const selCompacting = (s: LiveSnapshot | null) => Boolean(s?.compacting);
 const selCompacted = (s: LiveSnapshot | null) => s?.compacted ?? null;
+const selSuggestion = (s: LiveSnapshot | null) => (s && !s.running ? offeredText(s.suggestion) : undefined);
 export const selRunning = (s: LiveSnapshot | null) => Boolean(s?.running);
 
 /** Whether the browser sizes text areas to their content itself (no measuring per keystroke). */
@@ -154,7 +158,7 @@ export const SessionComposer = memo(function SessionComposer({
   activeRun: boolean;
   events?: ChatEvent[];
   /** Hands the conversation to another agent; resolves to the session it continues in. */
-  handoff?: (provider: BoardProvider) => Promise<PaneRef | void>;
+  handoff?: (provider: BoardProvider, asked?: string[]) => Promise<PaneRef | void>;
   handoffBlocked?: string;
   onPanel?: (panel: 'review' | 'terminal') => void;
   onNative?: (command: string, queued: boolean) => void | Promise<void>;
@@ -179,6 +183,7 @@ export const SessionComposer = memo(function SessionComposer({
   const asks = useMemo(() => approvalsFor(approvals, session.provider, session.id), [approvals, session.provider, session.id]);
   const compacting = useLiveSelect(feed, selCompacting);
   const compacted = useLiveSelect(feed, selCompacted, jsonEqual);
+  const suggestion = useLiveSelect(feed, selSuggestion);
   // The unsent draft survives showing another session in this pane (see `saveDraft`).
   const [restored] = useState(() => readDraft(sessionKey(session)));
   const [text, setText] = useState(restored?.text ?? '');
@@ -198,12 +203,14 @@ export const SessionComposer = memo(function SessionComposer({
     showImages(imageSlots.current);
   };
   const [queuedBefore] = useState(() => savedQueueMode(sessionKey(session)));
-  const [forkNext, setForkNext] = useState(queuedBefore === 'fork');
-  const [newNext, setNewNext] = useState(queuedBefore === 'new');
+  const [modeBefore] = useState(() => queuedBefore ?? savedDraftMode(sessionKey(session)));
+  const [forkNext, setForkNext] = useState(modeBefore === 'fork');
+  const [newNext, setNewNext] = useState(modeBefore === 'new');
   // Set by a queued `/fork` or `/new`: only then do queued messages take that mode.
   const [modeFromQueue, setModeFromQueue] = useState(queuedBefore !== null);
   const queueMode = queuedMessageMode({ fork: forkNext, fresh: newNext, fromQueue: modeFromQueue });
-  const draftPermission = useDraftPermissions(session.provider, phoneActive && phoneReady && newNext);
+  const [permissionBefore] = useState(() => modeBefore === 'new' ? savedValue<DraftPicks>('draft-permission:' + sessionKey(session)) : undefined);
+  const draftPermission = useDraftPermissions(session.provider, phoneActive && phoneReady && newNext, permissionBefore);
   const attaching = images.filter(image => !image.path).length;
   /** The draft put aside while a command from the + menu is typed. */
   const menuDraft = useRef<{ text: string; start: number; end: number } | null>(null);
@@ -222,7 +229,7 @@ export const SessionComposer = memo(function SessionComposer({
       } else send(insert.text);
     }
     else if (insert.mode === 'replace') setText(insert.text);
-    else setText((cur) => (cur.trim() ? `${cur.trimEnd()}\n\n${insert.text}` : insert.text));
+    else setText((cur) => joinMoved(cur.trimEnd(), insert.text));
     input.current?.focus();
     // `input` is a ref; only a new insert should run this.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -241,9 +248,41 @@ export const SessionComposer = memo(function SessionComposer({
     refresh();
     return unsubscribe;
   }, [key]);
+  const resetPermission = useRef(draftPermission.reset);
+  resetPermission.current = draftPermission.reset;
+  // What a handoff confirmed later brings along, also through another window.
+  useEffect(() => watchDraft(key, added => {
+    if (menuDraft.current) menuDraft.current.text = joinMoved(menuDraft.current.text, added.text);
+    else setText(current => joinMoved(current, added.text));
+    if (added.mode && !input.current?.value) {
+      // Never with what was picked for another draft here, and taken back.
+      resetPermission.current(session.provider, added.mode === 'new' ? savedValue<DraftPicks>('draft-permission:' + key) : undefined);
+      setNewNext(added.mode === 'new');
+      setForkNext(added.mode === 'fork');
+    }
+    if (added.images.length) setImages(list => [...list, ...added.images.map(image => ({ ...image, id: ++imageSeq.current }))]);
+  }), [key, session.provider]);
   // While a command is typed over the draft (+ menu), the draft itself is what to keep.
-  useEffect(() => saveDraft(key, menuDraft.current?.text ?? text, images), [key, text, images]);
-  useEffect(() => saveQueueMode(key, queueMode), [key, queueMode]);
+  useEffect(() => { saveDraft(key, menuDraft.current?.text ?? text, images); }, [key, text, images]);
+  /** The queue's mode as all windows know it: only a change made here is written. */
+  const sharedMode = useRef(queuedBefore);
+  const shareQueueMode = (mode: 'new' | 'fork' | null) => { sharedMode.current = mode; saveQueueMode(key, mode); };
+  // At once: the queue is checked against what is stored (see `syncQueueMode`).
+  useLayoutEffect(() => { if (sharedMode.current !== queueMode) shareQueueMode(queueMode); }, [key, queueMode]);
+  const draftMode: 'new' | 'fork' | null = modeFromQueue ? null : newNext ? 'new' : forkNext ? 'fork' : null;
+  // The key came late: what was saved before is known only now (`keyCame`).
+  const [keyCame, setKeyCame] = useState(0);
+  useEffect(() => saveDraftMode(key, draftMode), [key, draftMode, keyCame]);
+  const { draft: pickedPermission, inherited: inheritedPermission } = draftPermission;
+  useEffect(() => {
+    if (!newNext) saveValue('draft-permission:' + key);
+    // Nothing yet: the choices are still loading.
+    else if (pickedPermission) saveValue('draft-permission:' + key, { picked: pickedPermission, inherited: inheritedPermission });
+  }, [key, newNext, pickedPermission, inheritedPermission, keyCame]);
+  // Without its mode the draft would go elsewhere after a restart, and a start repeated
+  // then without its request id could run twice.
+  const [draftUnsaved, modeUnsaved, permissionUnsaved, startUnsaved] = [useUnsaved('draft:' + key), useUnsaved('draft-mode:' + key), useUnsaved('draft-permission:' + key), useUnsaved('start:' + key)];
+  const unsaved = draftUnsaved || modeUnsaved || permissionUnsaved || startUnsaved;
   const goWindow = useFocusWindow(session, setNotice);
   const models = useModelCatalog('shared', phoneActive && phoneReady);
   const { meta, update } = useSessionMeta();
@@ -520,7 +559,7 @@ export const SessionComposer = memo(function SessionComposer({
     };
     if (!holdDraft) clearSubmitted();
     if (override === undefined || queuedMode === 'fork') setForkNext(false);
-    if (queuedMode === 'fork') setModeFromQueue(false);
+    if (queuedMode === 'fork') { setModeFromQueue(false); shareQueueMode(null); }
     setNotice(null);
     let manualPaste = false;
     const deliver = () => {
@@ -591,7 +630,7 @@ export const SessionComposer = memo(function SessionComposer({
     setNewNext(true);
     setModeFromQueue(fromQueue);
     // Before the queue drops the command: a window closed now must not lose it.
-    if (fromQueue) saveQueueMode(key, 'new');
+    if (fromQueue) shareQueueMode('new');
     setNotice({ tone: 'ok', text: t('composer.newHint') });
     input.current?.focus();
   };
@@ -604,8 +643,7 @@ export const SessionComposer = memo(function SessionComposer({
     sendLock.current = true;
     setBusy(true);
     const options = queued ? { model: queued.payload.model, effort: queued.payload.effort, fast: queued.payload.fast } : choice;
-    return api
-      .newSession({ provider: session.provider, cwd: session.cwd, prompt: queued ? prompt : withContext(prompt), ...options, permission: draftPermission.picks })
+    return startSession(key + (queued ? ':' + queued.id : ''), { provider: session.provider, cwd: session.cwd, prompt: queued ? prompt : withContext(prompt), ...options, permission: draftPermission.picks }, queued && t('common.unsaved'))
       .then((r) => {
         if (!queued) {
           // This composer is replaced below, before its own save would run.
@@ -617,6 +655,10 @@ export const SessionComposer = memo(function SessionComposer({
         }
         setNewNext(false);
         setModeFromQueue(false);
+        // `onSwitch` replaces this composer before its own save would run.
+        shareQueueMode(null);
+        saveDraftMode(key, null);
+        saveValue('draft-permission:' + key);
         // Known at once (Claude): show the new conversation here, keeping the chosen model.
         const chosen = startChoice(options);
         if (r.session_id && chosen) update(sessionKey({ provider: session.provider, id: r.session_id }), chosen);
@@ -637,16 +679,25 @@ export const SessionComposer = memo(function SessionComposer({
     ).finally(() => { stopLock.current = false; setStopping(false); refreshBoard(); });
   };
 
-  const [handoffTarget, setHandoffTarget] = useState<BoardProvider | null>(null);
-  const runHandoff = (target: BoardProvider) => {
+  /** Asked about before it runs. `typed`: the `/handoff` command it came from. */
+  const [handingOff, setHandingOff] = useState<{ target: BoardProvider; asked: string[]; typed?: SlashCommand } | null>(null);
+  const runHandoff = (target: BoardProvider, asked?: string[]) => {
     if (!handoff || sendLock.current) return;
     sendLock.current = true;
     setBusy(true);
     // `handoff` also moves what was queued behind it to the new session.
-    return handoff(target).then(() => undefined).finally(() => { sendLock.current = false; setBusy(false); });
+    return handoff(target, asked).then(() => undefined).finally(() => { sendLock.current = false; setBusy(false); });
   };
 
   const pick = (c: SlashCommand, args = '', deferred = false) => {
+    // Asked first, and only then done or queued: it gives the conversation to another provider.
+    const target = c.kind === 'app' && c.name === 'handoff' ? args.trim().toLowerCase().replace(/^gemini$/, 'antigravity') as BoardProvider : undefined;
+    if (!deferred && target) {
+      // One that cannot run is not queued either: it could later, and nobody would ask.
+      if (handoff && handoffTo.includes(target)) setHandingOff({ target, asked: waitingIds(key), typed: c });
+      else setNotice({ tone: 'error', text: t('composer.handoffUsage') });
+      return;
+    }
     const needsArgs = c.kind === 'app' && !args.trim() && ['rename', 'handoff'].includes(c.name);
     if (!deferred && !needsArgs && (c.kind === 'app' || c.kind === 'native') && c.name !== 'stop' && c.name !== 'phone' && shouldQueue()) {
       if (!saveToQueue({ kind: 'command', text: '/' + c.name + (args ? ' ' + args : ''), command: c, args })) return;
@@ -677,19 +728,14 @@ export const SessionComposer = memo(function SessionComposer({
         return;
       }
       if (c.name === 'handoff') {
-        const target = args.trim().toLowerCase().replace(/^gemini$/, 'antigravity');
-        if (!args.trim()) {
+        if (!target) {
           finish('/handoff ');
           setNotice({ tone: 'ok', text: t('composer.handoffUsage') });
           input.current?.focus();
           return;
         }
-        if (!handoff || handoffBlocked || !handoffTo.includes(target as BoardProvider)) {
-          if (deferred) throw new Error(handoffBlocked ?? t('composer.handoffUsage'));
-          setNotice({ tone: 'error', text: handoffBlocked ?? t('composer.handoffUsage') });
-          return;
-        }
-        return runHandoff(target as BoardProvider)?.then(() => finish(), failed);
+        if (!handoff || handoffBlocked || !handoffTo.includes(target)) throw new Error(handoffBlocked ?? t('composer.handoffUsage'));
+        return runHandoff(target)?.then(() => finish(), failed);
       }
       if (c.name === 'goal') {
         if (sendLock.current) return;
@@ -734,7 +780,7 @@ export const SessionComposer = memo(function SessionComposer({
         setNewNext(false);
         setForkNext(true);
         setModeFromQueue(deferred);
-        if (deferred) saveQueueMode(key, 'fork');
+        if (deferred) shareQueueMode('fork');
         input.current?.focus();
       }
       return;
@@ -767,6 +813,11 @@ export const SessionComposer = memo(function SessionComposer({
         return;
       }
     }
+    if (e.key === 'Tab' && offered && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
+      e.preventDefault();
+      takeSuggestion();
+      return;
+    }
     // ↑ in an empty composer (or while stepping) brings back earlier prompts; ↓ goes forward.
     if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
       if (recall.current < 0 && (text || e.key === 'ArrowDown')) return;
@@ -798,6 +849,16 @@ export const SessionComposer = memo(function SessionComposer({
       e.preventDefault();
       send();
     }
+  };
+
+  // A likely next message, offered while the box is empty; it is only filled in, never sent.
+  const offered = suggestion && !text && images.length === 0 && runs.length === 0 && queue.length === 0
+    && !running && !busy && !locked && !needs && !newNext && !forkNext ? suggestion : undefined;
+  const takeSuggestion = () => {
+    if (!offered) return;
+    recall.current = -1;
+    setText(offered);
+    input.current?.focus();
   };
 
   const canStop = phoneReady && (running || (managed && needs));
@@ -865,8 +926,52 @@ export const SessionComposer = memo(function SessionComposer({
     && !compacting && !requestCompact && !stopping && !queueTakesMode && Boolean(head && canJoinRunningTurn(head));
   const queueBlocked = !queueReady || locked || busy || shellBusy || (waitingForTurn && !joinHead) || (newNext && modeFromQueue && queue[0]?.kind === 'message' && !draftPermission.ready);
   const canSendNow = queueReady && !locked && !busy && !compacting && !requestCompact;
-  const dispatch = useRef({ blocked: queueBlocked, joinHead, waitingForTurn, canSendNow, send, pick });
-  dispatch.current = { blocked: queueBlocked, joinHead, waitingForTurn, canSendNow, send, pick };
+  const now = { blocked: queueBlocked, joinHead, waitingForTurn, canSendNow, send, pick, queueMode, draftMode, picked: pickedPermission, inherited: inheritedPermission };
+  const dispatch = useRef(now);
+  dispatch.current = now;
+  /** The draft's own mode, put aside while the queue's applies. */
+  const heldMode = useRef<{ mode: 'new' | 'fork'; permission: DraftPicks } | null>(null);
+  /** Takes over the queue's mode, and what the new session may do, from the window that set
+   * them. `false`: they were different here, so nothing may be sent before the next render. */
+  const syncQueueMode = (): boolean => {
+    const own = dispatch.current;
+    const mode = sharedQueueMode(key, own.queueMode);
+    const slot = 'draft-permission:' + key;
+    const permission = mode === 'new' && !isUnsaved(slot) ? savedValue<DraftPicks>(slot) : undefined;
+    const picksDiffer = Boolean(permission?.picked && own.picked && !jsonEqual(permission.picked, own.picked));
+    if (mode === own.queueMode && !picksDiffer) return true;
+    if (mode === 'new') resetPermission.current(session.provider, permission);
+    if (mode === own.queueMode) return false;
+    sharedMode.current = mode;
+    if (mode && own.draftMode) heldMode.current = { mode: own.draftMode, permission: { picked: own.picked, inherited: own.inherited } };
+    // The mode this window's draft had comes back with it.
+    const held = mode || !input.current?.value ? null : heldMode.current;
+    if (!mode) heldMode.current = null;
+    if (held?.mode === 'new') resetPermission.current(session.provider, held.permission);
+    setModeFromQueue(mode !== null);
+    setNewNext((mode ?? held?.mode) === 'new');
+    setForkNext((mode ?? held?.mode) === 'fork');
+    return false;
+  };
+  const syncMode = useRef(syncQueueMode);
+  syncMode.current = syncQueueMode;
+  useEffect(() => {
+    const changed = (e: StorageEvent) => {
+      if (!e.key || e.key === savedValueKey('queue-mode:' + key) || e.key === savedValueKey('draft-permission:' + key)) syncMode.current();
+    };
+    window.addEventListener('storage', changed);
+    const stopWaiting = onRecoveryKey(() => {
+      const mode = savedDraftMode(key);
+      // Text written here meanwhile stays in this session, as shown.
+      if (syncMode.current() && mode && !input.current?.value && !dispatch.current.draftMode && !dispatch.current.queueMode) {
+        if (mode === 'new') resetPermission.current(session.provider, savedValue<DraftPicks>('draft-permission:' + key));
+        setNewNext(mode === 'new');
+        setForkNext(mode === 'fork');
+      }
+      setKeyCame(n => n + 1);
+    });
+    return () => { window.removeEventListener('storage', changed); stopWaiting(); };
+  }, [key, session.provider]);
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const sendWaitingMessage = (id: string) =>
@@ -903,8 +1008,11 @@ export const SessionComposer = memo(function SessionComposer({
           } catch (error) {
             if (dispatch.current.waitingForTurn || !(error instanceof ApiError && error.status === 404)) return false;
           }
-          return active && !dispatch.current.blocked && !sendLock.current;
+          return active && syncMode.current() && !dispatch.current.blocked && !sendLock.current;
         }, async entry => {
+          if (entry.kind === 'command' && entry.foreign) throw new Error(t('composer.otherAgentCommand', { command: entry.text }));
+          if (entry.kind === 'command' && entry.command.name === 'handoff' && !entry.agreed) throw new Error(t('composer.handoffNotAgreed'));
+          if (entry.unasked) throw new Error(t('composer.unaskedMessage'));
           if (entry.kind === 'command') await dispatch.current.pick(entry.command, entry.args, true);
           else await dispatch.current.send(entry.text, entry);
         });
@@ -998,6 +1106,15 @@ export const SessionComposer = memo(function SessionComposer({
             ))}
             <p className="muted small">{t('composer.shellAttached')}</p>
           </div>
+        )}
+        {unsaved && <p className="inline-error small" role="status">{t('common.unsaved')}</p>}
+        {offered && (
+          <button type="button" className="next-suggestion" title={t('composer.suggestionUse')} onClick={takeSuggestion}>
+            <Sparkles size={14} aria-hidden="true" />
+            <span className="sr-only">{t('composer.suggestion')}</span>
+            <span className="next-suggestion-text">{offered}</span>
+            {!onPhone && <kbd>Tab</kbd>}
+          </button>
         )}
         {(images.length > 0 || attaching > 0) && (
           <ul className="attach-strip" aria-label={t('composer.attach')}>
@@ -1144,7 +1261,7 @@ export const SessionComposer = memo(function SessionComposer({
           onChange={(next) => update(key, next)}
           onReset={() => update(key, { model: '', effort: '', fast: '' })}
           openSignal={cardOpen}
-          handoff={handoff && handoffTo.length > 0 ? { current: session.provider, targets: handoffTo, blocked: handoffBlocked || (waitingForTurn ? t('handover.running') : undefined), onPick: setHandoffTarget } : undefined}
+          handoff={handoff && handoffTo.length > 0 ? { current: session.provider, targets: handoffTo, blocked: handoffBlocked || (waitingForTurn ? t('handover.running') : undefined), onPick: target => setHandingOff({ target, asked: waitingIds(key) }) } : undefined}
         />}
         permissions={phoneActive && phoneReady && (newNext
           ? draftPermission.axes
@@ -1153,24 +1270,27 @@ export const SessionComposer = memo(function SessionComposer({
             : <PermissionLoad failed={draftPermission.failed} retry={draftPermission.retry} />
           : !live && <PermissionBar provider={session.provider} sessionId={session.id} />)}
       />
-      {handoffTarget && (
-        <ConfirmDialog title={t('composer.handoffTitle', { name: agentNames[handoffTarget] })} onClose={() => setHandoffTarget(null)}
-          confirmLabel={t('composer.handoffConfirm')} confirmVariant="primary" busy={busy} busyLabel={t('handover.pending')}
+      {handingOff && (
+        <HandoffDialog session={session} target={handingOff.target} busy={busy}
+          waiting={handingOff.asked.length} later={Boolean(handingOff.typed) && shouldQueue()}
+          onClose={() => setHandingOff(null)}
           onConfirm={() => {
-            const target = handoffTarget;
+            const { target, asked, typed } = handingOff;
+            if (typed && shouldQueue()) {
+              if (saveToQueue({ kind: 'command', text: '/handoff ' + target, command: typed, args: target, agreed: true })) finishMenu();
+              setHandingOff(null);
+              return;
+            }
             // The turn may have started (or a question come up) while the dialog was open.
             const blocked = handoffBlocked || (waitingForTurn ? t('handover.running') : undefined);
             if (blocked) {
-              setHandoffTarget(null);
+              setHandingOff(null);
               setNotice({ tone: 'error', text: blocked });
               return;
             }
-            void runHandoff(target)?.then(() => setHandoffTarget(null), (e: unknown) => { setHandoffTarget(null); fail(e); });
-          }}>
-          <p>{t('composer.handoffBody', { name: agentNames[handoffTarget] })}</p>
-          <HandoffFolder session={session} />
-          <p className="muted small">{t('composer.handoffCost', { name: agentNames[handoffTarget] })}</p>
-        </ConfirmDialog>
+            if (typed) finishMenu();
+            void runHandoff(target, asked)?.then(() => setHandingOff(null), (e: unknown) => { setHandingOff(null); fail(e); });
+          }} />
       )}
     </div>
   );

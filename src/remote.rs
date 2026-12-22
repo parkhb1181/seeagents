@@ -129,6 +129,11 @@ struct Saved {
     lan_http: Option<bool>,
     #[serde(default)]
     devices: Vec<SavedDevice>,
+    /// Phones were limited to shared sessions. The setting is in `store.json`; when that
+    /// is lost they must not see more than before.
+    /// `None`: not noted yet (an earlier version).
+    #[serde(default)]
+    limited: Option<bool>,
     /// Accepted writes, kept until their signed timestamp is too old to dispatch.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     writes: HashMap<String, i64>,
@@ -192,6 +197,7 @@ impl Saved {
             relay_url: None,
             lan_http: Some(false),
             devices: Vec::new(),
+            limited: Some(false),
             writes: HashMap::new(),
         }
     }
@@ -761,6 +767,10 @@ impl Remote {
             if saved.lan_http.is_none() {
                 saved.lan_http = Some(saved.devices.iter().any(|d| d.via == Via::Lan.as_str()));
             }
+            // Saved by an older version as typed: phones compare it with the browser's origin.
+            if let Some(origin) = saved.relay_url.as_deref().and_then(relay_origin) {
+                saved.relay_url = Some(origin);
+            }
             let now = Utc::now().timestamp_millis();
             saved.writes.retain(|_, expires| *expires >= now);
             Ok(saved)
@@ -836,11 +846,28 @@ impl Remote {
         crate::store::write_private(file, &bytes)
     }
 
+    /// Whether phones were limited to shared sessions when this was last saved; `None`
+    /// when phones are paired and an earlier version did not note it.
+    pub fn was_limited(&self) -> Option<bool> {
+        let saved = &self.lock().saved;
+        saved
+            .limited
+            .or_else(|| saved.devices.is_empty().then_some(false))
+    }
+
     /// Local session mode on (`Some`): phones keep their connection but see and act on
     /// only the sessions shared with `/phone`. `None`: the whole board.
     pub fn set_scope(&self, scope: Option<HashSet<String>>) {
         let scope = scope.map(Arc::new);
         let mut inner = self.lock();
+        let limited = Some(scope.is_some());
+        if inner.saved.limited != limited
+            && self
+                .update_saved(&mut inner, |s| s.limited = limited)
+                .is_err()
+        {
+            tracing::warn!("could not save what phones may see");
+        }
         if inner.scope == scope {
             return;
         }

@@ -54,8 +54,21 @@ export function cleanupCandidate(entry: WorktreeEntry, linked: BoardSession[], d
     && (entry.merged || (last > 0 && last <= now - days * 86_400_000));
 }
 
+/** What a refused removal (`worktree_unsafe`) would have lost. */
+interface LostWork { changed: number; unpushed: number; ignored?: string[] }
+export function LostWorkNote({ counts }: { counts: LostWork }) {
+  const { t } = useT();
+  return <>
+    <p>{t('worktrees.changed', { n: counts.changed })} · {t('worktrees.unpushed', { n: counts.unpushed })}</p>
+    {Boolean(counts.ignored?.length) && <p className="wt-path">{t('worktrees.ignoredLost', { list: counts.ignored!.join(', ') })}</p>}
+  </>;
+}
+
 /** Setup jobs started by hand, by worktree: leaving the form does not stop them. */
 const startedJobs = new Map<string, WorktreeSetupJob>();
+
+/** A worktree made or removed at `path`: an earlier one's setup result is not its own. */
+export const forgetSetup = (path: string) => { startedJobs.delete(path); };
 
 export function WorktreeSetup({ cwd, created, onRunning }: {
   cwd: string; created: WorktreeCreated; onRunning?: (running: boolean) => void;
@@ -192,7 +205,7 @@ export function WorktreesDialog({ cwd, sessions, onOpen, onClose }: {
   const [created, setCreated] = useState<WorktreeCreated | null>(null);
   const setupRef = useRef<HTMLDivElement>(null);
   useEffect(() => { if (created) setupRef.current?.scrollIntoView({ block: 'nearest' }); }, [created]);
-  const [confirm, setConfirm] = useState<{ paths: string[]; force: boolean; prune?: boolean; batch?: boolean; counts?: { changed: number; unpushed: number } } | null>(null);
+  const [confirm, setConfirm] = useState<{ paths: string[]; force: boolean; prune?: boolean; batch?: boolean; counts?: LostWork } | null>(null);
   const confirmationRef = useRef<HTMLElement>(null);
   const removalTrigger = useRef<HTMLButtonElement | null>(null);
   const cancelRemoval = useRef<HTMLButtonElement>(null);
@@ -225,6 +238,7 @@ export function WorktreesDialog({ cwd, sessions, onOpen, onClose }: {
   };
   const create = () => action(async () => {
     const result = await api.createWorktree(rootRef.current, name.trim(), base || listing?.base || 'HEAD');
+    forgetSetup(result.path);
     setCreated(result); setName('');
     await refresh();
   });
@@ -249,11 +263,13 @@ export function WorktreesDialog({ cwd, sessions, onOpen, onClose }: {
               continue;
             }
             await api.removeWorktree(listing.root, path, request.force, false);
+            forgetSetup(path);
+            setCreated(shown => (shown?.path === path ? null : shown));
             removed += 1;
           }
           catch (e) {
             if (e instanceof ApiError && e.message === 'worktree_unsafe' && !request.batch && request.paths.length === 1 && !request.force) {
-              setConfirm({ paths: [path], force: true, counts: e.details as { changed: number; unpushed: number } | undefined });
+              setConfirm({ paths: [path], force: true, counts: e.details as LostWork | undefined });
             } else failures.push(path + ': ' + errorText(e, t));
           }
         }
@@ -294,7 +310,7 @@ export function WorktreesDialog({ cwd, sessions, onOpen, onClose }: {
       {created && !readOnly && <div ref={setupRef}><WorktreeSetup key={created.path} cwd={created.path} created={created} onRunning={setSetupRunning} /></div>}
       {confirm && !readOnly && <section className="wt-confirm" role="alert" ref={confirmationRef}>
         <strong>{t(confirm.prune ? 'worktrees.pruneConfirm' : confirm.force ? 'worktrees.forceConfirm' : 'worktrees.removeConfirm', { n: confirm.paths.length })}</strong>
-        {confirm.counts && <p>{t('worktrees.changed', { n: confirm.counts.changed })} · {t('worktrees.unpushed', { n: confirm.counts.unpushed })}</p>}
+        {confirm.counts && <LostWorkNote counts={confirm.counts} />}
         {confirm.paths.map(path => <small className="wt-path" key={path}>{path}</small>)}
         <div className="btn-row"><Button variant="danger" disabled={busy} onClick={remove}>{t(confirm.force ? 'worktrees.force' : confirm.prune ? 'worktrees.prune' : 'worktrees.remove')}</Button><Button ref={cancelRemoval} onClick={() => { setConfirm(null); removalTrigger.current?.focus(); }}>{t('common.cancel')}</Button></div>
       </section>}

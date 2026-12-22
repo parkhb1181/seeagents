@@ -1,7 +1,7 @@
 import { InlineError, Button, IconButton } from './common';
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { api, ApiError } from '../api';
-import { WorktreeSetup } from './Worktrees';
+import { forgetSetup, WorktreeSetup } from './Worktrees';
 import type { WorktreeCreated, WorktreeListing } from '../types';
 import { PermissionLoad, PermissionPicker, useDraftPermissions } from './PermissionModes';
 import { phoneMode } from '../lib/phone';
@@ -9,9 +9,11 @@ import { useT, type TKey } from '../i18n';
 import type { BoardProvider } from '../types';
 import { ArrowUp, CornerDownLeft, Settings2, X } from 'lucide-react';
 import { newTerminalRef } from '../lib/terminals';
-import { readDraft, saveDraft } from '../lib/composerDraft';
-import { clearNewSessionDraft } from '../lib/draftPane';
+import { readDraft, saveDraft, watchDraft } from '../lib/composerDraft';
+import { clearNewSessionDraft, draftFolder, draftPicks } from '../lib/draftPane';
 import { savedValue, saveValue } from '../lib/recoveryStorage';
+import { startSession } from '../lib/startSession';
+import { useUnsaved } from '../lib/useUnsaved';
 import type { LayoutPane } from '../types';
 import type { PermPicks } from '../lib/perm';
 import type { ModelPick } from './ModelCard';
@@ -26,7 +28,8 @@ import { sessionKey } from '../lib/status';
 
 interface DraftOptions {
   configuring: boolean;
-  permissions: PermPicks;
+  /** See `draftPicks`. */
+  picked?: PermPicks;
   provider: BoardProvider;
   choice: ModelPick;
   cwd: string;
@@ -63,12 +66,18 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   });
   const [provider, setProvider] = useState(initial.provider);
   const [choice, setChoice] = useState(saved?.provider === initial.provider ? saved.choice : initial.choice);
-  const [cwd, setCwd] = useState(() => initialFolder(saved?.cwd, initialCwd, folders));
-  const autoFolder = useRef(!saved && !initialCwd?.trim() && !folders.length);
+  const [opened] = useState(() => initialCwd ?? draftFolder(draftId));
+  const [cwd, setCwd] = useState(() => initialFolder(saved?.cwd, opened, folders));
+  const autoFolder = useRef(!saved && !opened?.trim() && !folders.length);
   useEffect(() => {
     if (autoFolder.current && folders[0]) { setCwd(folders[0]); autoFolder.current = false; }
   }, [folders]);
   const [prompt, setPrompt] = useState(() => readDraft(draftId)?.text ?? '');
+  // The saved draft was read only after this opened (see `onRecoveryKey`).
+  useEffect(() => watchDraft(draftId, () => setPrompt(readDraft(draftId)?.text ?? '')), [draftId]);
+  // Without its request id a start repeated after a restart could run twice.
+  const [draftUnsaved, optionsUnsaved, startUnsaved] = [useUnsaved('draft:' + draftId), useUnsaved('options:' + draftId), useUnsaved('start:' + draftId)];
+  const unsaved = draftUnsaved || optionsUnsaved || startUnsaved;
   const input = useRef<HTMLTextAreaElement>(null);
   const pane = useRef<HTMLElement>(null);
   const [configuring, setConfiguring] = useState(saved?.configuring ?? true);
@@ -90,7 +99,7 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
     api.getWorktrees(cwd).then(r => { if (live) setRepo(r); }, e => { if (live) setBaseError(errText(e)); });
     return () => { live = false; };
   }, [cwd, useWorktree, created]);
-  const permission = useDraftPermissions(provider, true, saved?.provider === initial.provider ? saved.permissions : undefined);
+  const permission = useDraftPermissions(provider, true, draftPicks(saved, initial.provider));
   // An empty override lets the execution server apply the account chosen in Account limits.
   const [pickedAccount, setAccount] = useState<string | null>(saved?.account ?? '');
   const readyList = useReadyAccounts(provider);
@@ -100,8 +109,8 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
   const suggested = useMemo(() => slugBranch(prompt), [prompt]);
   const startLock = useRef(false);
   useEffect(() => {
-    saveValue('options:' + draftId, { configuring, permissions: permission.remembered, provider, choice, cwd, terminal, useWorktree, branch, base, account: pickedAccount, created });
-  }, [draftId, configuring, permission.remembered, provider, choice, cwd, terminal, useWorktree, branch, base, pickedAccount, created]);
+    saveValue('options:' + draftId, { configuring, picked: permission.draft, permissions: permission.inherited, provider, choice, cwd, terminal, useWorktree, branch, base, account: pickedAccount, created });
+  }, [draftId, configuring, permission.draft, provider, choice, cwd, terminal, useWorktree, branch, base, pickedAccount, created]);
   useEffect(() => {
     if (focused) (configuring ? pane.current : input.current)?.focus({ preventScroll: true });
   }, [focused, configuring]);
@@ -125,6 +134,7 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
       if (useWorktree && !created) {
         const worktree = branch.trim() || suggested;
         const result = await api.createWorktree(cwd, worktree, base || 'HEAD');
+        forgetSetup(result.path);
         setCreated(result);
         setSetupRunning(Boolean(result.setup_job && !result.setup_job.done));
         // Keep the dialog open for copy results, command approval and output.
@@ -139,7 +149,7 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
         return;
       }
       const chosen = startChoice(choice);
-      const r = await api.newSession({
+      const r = await startSession(draftId, {
         provider, cwd: target || null, prompt,
         ...chosen,
         permission: permission.picks,
@@ -229,6 +239,7 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
         </fieldset>}
       <div className="draft-composer">
         {error && <InlineError>{t('common.failed', { msg: WT_ERR[error] ? t(WT_ERR[error]) : error })}</InlineError>}
+        {unsaved && !terminal && <p className="inline-error small" role="status">{t('common.unsaved')}</p>}
         {!terminal && <textarea ref={input} className="draft-input" rows={2} value={prompt} readOnly={busy}
           aria-label={t('library.firstMessage')} placeholder={t('library.firstMessagePlaceholder')}
           onChange={e => { setPrompt(e.target.value); saveDraft(draftId, e.target.value, []); }}
@@ -253,6 +264,8 @@ const WT_ERR: Record<string, TKey> = {
   bad_worktree_name: 'library.err.worktreeName',
   worktree_exists: 'library.err.worktreeExists',
   not_a_repo: 'library.err.notRepo',
+  start_unconfirmed: 'library.err.startUnconfirmed',
+  start_pending: 'library.err.startPending',
 };
 
 /** `fix the login page` → `seeagents/fix-the-login-page` (empty when nothing usable). */

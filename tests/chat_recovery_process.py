@@ -124,6 +124,42 @@ def exercise(binary, directory, mode):
             return
 
         request("PATCH", "settings", {"sessions": {"claudePath": str(fixture)}})
+        if mode == "commit":
+            # A client that goes away while a hook runs must not leave everything staged.
+            repo = root / "repo"
+            repo.mkdir()
+            def git(*args):
+                return subprocess.run(["git", *args],
+                                      cwd=repo, check=True, capture_output=True, text=True).stdout
+            git("init", "-q")
+            # In the repository: the server commits there too, and a CI runner has no identity.
+            git("config", "user.name", "t")
+            git("config", "user.email", "t@example.invalid")
+            for name in ("a", "b"):
+                (repo / name).write_text("base\n")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            (repo / "a").write_text("staged\n")
+            git("add", "a")
+            (repo / "b").write_text("not staged\n")
+            (repo / ".git/info/exclude").write_text("next\nfinish\n")
+            hook = repo / ".git/hooks/pre-commit"
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_text("#!/bin/sh\ntouch .git/hook-started\nsleep 2\ntouch .git/hook-ended\nexit 1\n")
+            hook.chmod(0o755)
+            for name in ("next", "finish"):
+                (repo / name).touch()
+            session = request("POST", "sessions/new", {"provider": "claude", "cwd": str(repo), "prompt": "fixture"})["session_id"]
+            until(lambda: any(row["id"] == session for rows in request("GET", "board")["groups"].values() for row in rows))
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request("POST", f"/api/sessions/claude/{session}/git/commit", json.dumps({"message": "refused"}),
+                         {"Authorization": "Bearer " + (data / "api-token").read_text().strip(),
+                          "X-SeeAgents": "1", "Content-Type": "application/json"})
+            until(lambda: (repo / ".git/hook-started").exists())
+            conn.close()
+            until(lambda: (repo / ".git/hook-ended").exists())
+            until(lambda: git("--no-optional-locks", "status", "--porcelain") == "M  a\n M b\n")
+            return
         session = request("POST", "sessions/new", {"provider": "claude", "cwd": str(root), "prompt": "fixture"})["session_id"]
         route = "sessions/claude/" + session + "/live"
         def stored_version():
@@ -204,7 +240,7 @@ def exercise(binary, directory, mode):
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv[1]).resolve())
-    for mode in (sys.argv[2:] or ("normal", "crash", "offline", "codex-interrupted")):
+    for mode in (sys.argv[2:] or ("normal", "crash", "offline", "codex-interrupted", "commit")):
         with tempfile.TemporaryDirectory(prefix="seeagents-recovery-") as directory:
             exercise(binary, directory, mode)
         print("PASS", mode, flush=True)

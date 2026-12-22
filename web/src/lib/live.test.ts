@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { addPending, observeNewestPage, caughtUp, cutAt, REPLY_CORRELATION_MS, reconcilePending, revealStep, sameMessage, sinceIndex, splitStable, extendStable, sseFrames, type Pending } from './live';
+import { addPending, observeNewestPage, caughtUp, cutAt, REPLY_CORRELATION_MS, reconcilePending, revealStep, sameMessage, sinceIndex, splitStable, extendStable, sseFrames, type Pending, offeredText } from './live';
 
 const K = 'claude:s1';
 const base = { key: K, at: 1000, state: 'sent' as const };
@@ -378,4 +378,9 @@ it('gives the one record to the send the server accepted, not to an unconfirmed 
   expect(left.map(p => [p.id, p.state])).toEqual([[1, 'unconfirmed']]);
   // The same record must not settle the unconfirmed one at the next poll either.
   expect(reconcilePending(left, K, [record]).map(p => p.id)).toEqual([1]);
+});
+
+it('never offers a suggestion the composer would run as a command', () => {
+  expect(offeredText(' Run the tests ')).toBe('Run the tests');
+  for (const text of [undefined, '', '  ', '!pwd', ' !rm x', '/clear', '\n/new']) expect(offeredText(text)).toBeUndefined();
 });

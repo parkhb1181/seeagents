@@ -4,7 +4,7 @@ import { api } from '../api';
 import { useT } from '../i18n';
 import { fmtTime } from '../lib/format';
 import { pairingError } from '../lib/pairing';
-import { APK_URL } from '../lib/phone';
+import { APK_URL, opensInApk } from '../lib/phone';
 import { useSettings } from '../state/app';
 import type { PairingOffer, RemoteStatus } from '../types';
 
@@ -21,6 +21,8 @@ export function Mobile() {
   const [error, setError] = useState<string | null>(null);
   const [offerError, setOfferError] = useState<string | null>(null);
   const lock = useRef(false);
+  /** Whether the first QR was made, by itself or by hand, or phone access was off. */
+  const opened = useRef(false);
   const sequence = useRef(0);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(() => Date.now());
@@ -28,6 +30,7 @@ export function Mobile() {
   const newQr = useCallback(() => {
     if (lock.current) return;
     lock.current = true;
+    opened.current = true;
     sequence.current++;
     setBusy(true);
     setError(null);
@@ -43,15 +46,20 @@ export function Mobile() {
       .finally(() => { lock.current = false; setBusy(false); });
   }, []);
 
-  // A fresh QR when the page opens; the phone list is polled while it is open.
+  // A fresh QR when the page opens, unless phone access is off: a QR turns it on, also for
+  // the phones already paired. The phone list is polled while it is open.
   useEffect(() => {
-    newQr();
     let live = true;
     const load = () => {
       if (lock.current) return;
       const seq = ++sequence.current;
       api.getRemote().then(
-        r => { if (live && seq === sequence.current) { setRemote(r); setError(r.error ?? null); } },
+        r => {
+          if (!live || seq !== sequence.current) return;
+          setRemote(r); setError(r.error ?? null);
+          if (!opened.current && r.enabled) newQr();
+          opened.current = true;
+        },
         e => { if (live && seq === sequence.current) setError(e instanceof Error ? e.message : String(e)); },
       );
     };
@@ -69,6 +77,7 @@ export function Mobile() {
   const expired = offer ? new Date(offer.expires_at).getTime() <= now : false;
   const inactive = offer && remote && (!remote.enabled || remote.offer_expires_at !== offer.expires_at);
   const fresh = offer && !expired && !inactive;
+  const off = remote?.enabled === false && !busy;
   const qrError = offerError ?? error;
   const clock = (iso: string) => fmtTime(iso, lang, settings.clock);
 
@@ -92,13 +101,13 @@ export function Mobile() {
               <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(offer.qr_svg)}`} alt={t('phone.qrAlt')} width={260} height={260} />
             ) : (
               <div className="mobile-qr-empty">
-                <p>{expired ? t('mobile.expired') : inactive ? t('mobile.inactive') : qrError ? pairingError(t, qrError) : t('common.loading')}</p>
+                <p>{off && !qrError ? t('mobile.off') : expired ? t('mobile.expired') : inactive ? t('mobile.inactive') : qrError ? pairingError(t, qrError) : t('common.loading')}</p>
               </div>
             )}
             <div className="mobile-qr-foot">
               <span className="muted small">{fresh ? t('phone.expires', { time: clock(offer.expires_at) }) : ''}</span>
-              <button type="button" className="btn" disabled={busy} onClick={newQr}>
-                <RefreshCw size={14} aria-hidden="true" /> {t('mobile.newQr')}
+              <button type="button" className={off ? 'btn btn-primary' : 'btn'} disabled={busy || (!remote && !offer)} onClick={newQr}>
+                <RefreshCw size={14} aria-hidden="true" /> {t(off ? 'mobile.turnOn' : 'mobile.newQr')}
               </button>
             </div>
             {qrError && offer && <p className="inline-error" role="alert">{pairingError(t, qrError)}</p>}
@@ -115,12 +124,12 @@ export function Mobile() {
                 <h2>{t('mobile.step2')}</h2>
                 <p className="muted">{t('mobile.step2Android')}</p>
                 <p className="muted">{t('mobile.step2Iphone')}</p>
-                <a className="link-btn small" href={APK_URL} target="_blank" rel="noreferrer noopener" onClick={(e) => {
+                {opensInApk(offer) && <a className="link-btn small" href={APK_URL} target="_blank" rel="noreferrer noopener" onClick={(e) => {
                   e.preventDefault();
                   api.openUrl(APK_URL).catch(() => window.open(APK_URL, '_blank', 'noopener'));
                 }}>
                   {t('mobile.apkLink')}
-                </a>
+                </a>}
               </li>
               <li>
                 <h2>{t('mobile.step3')}</h2>

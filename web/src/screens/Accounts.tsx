@@ -200,7 +200,8 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
   const onPhone = phoneMode();
   const accountKeys = JSON.stringify(data?.accounts.map(a => [a.id, a.enabled, a.last_synced_at]));
   useEffect(() => {
-    if (onPhone || !accountKeys) return;
+    // Without accounts nothing is asked: the answer would look into the login files.
+    if (onPhone || !accountKeys || accountKeys === '[]') return;
     let live = true;
     const load = () => {
       const n = ++version.current;
@@ -222,11 +223,7 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
       ++version.current;
       setSelection(next);
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      setSwitchError((msg.includes('Wait for active Codex work') || msg.includes('quota_account_busy')) ? t('gpt.busy')
-        : msg.includes('quota_account_native_open') ? t('gpt.nativeOpen')
-        : msg.includes('quota_account_reconnect') ? t('gpt.reconnect')
-        : msg.includes('quota_account_unavailable') ? t('gpt.unavailable') : errorText(t, e));
+      setSwitchError(errorText(t, e));
     } finally { setSwitching(null); }
   };
 
@@ -406,7 +403,7 @@ export function Accounts({ onUsage }: { onUsage?: () => void }) {
         )}
       </Page>
       {adding && <AddAccountDialog onClose={() => setAdding(false)} />}
-      {editingAccount && <EditAccountDialog account={editingAccount} onClose={() => setEditing(null)} />}
+      {editingAccount && <EditAccountDialog account={editingAccount} runsSessions={Boolean(selection?.[editingAccount.provider]?.customized && selection[editingAccount.provider].active === editingAccount.id)} onClose={() => setEditing(null)} />}
     </div>
   );
 }

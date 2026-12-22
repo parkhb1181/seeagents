@@ -74,6 +74,9 @@ export function diagnostics(settings: Settings, meta: Meta | null, saveFailed: b
 const JOURNAL = 'seeagents.settings.unconfirmed.';
 
 /** Created only when a desktop window leaves with a save outstanding. */
+/** Stands for a save error: saved, but not all of it took effect. */
+export const NOT_APPLIED = 'settings_not_applied';
+
 export function recordUnconfirmed(key: string | null, patch: Patch | null): string | null {
   if (!key && !patch) return null;
   key ??= JOURNAL + Date.now() + '.' + crypto.getRandomValues(new Uint32Array(1))[0];

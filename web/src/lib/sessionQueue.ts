@@ -1,10 +1,14 @@
 import type { api } from '../api';
 import type { SlashCommand } from '../types';
-import { newReceiptId, readRecoveryRows, recoveryRowPrefix, savedValue, saveValue, writeRecoveryRow } from './recoveryStorage';
+import { isUnsaved, newReceiptId, onRecoveryKey, readRecoveryRows, recoveryRowPrefix, savedValue, savedValueKey, saveValue, writeRecoveryRow } from './recoveryStorage';
 
 export type QueuedWork =
-  | { kind: 'message'; text: string; joinTurn?: boolean; payload: Parameters<typeof api.sendPrompt>[0] }
-  | { kind: 'command'; text: string; command: SlashCommand; args: string };
+  /** `unasked` (of either kind): written for another agent, and not among what a handoff
+   * to this one was confirmed with. */
+  | { kind: 'message'; text: string; joinTurn?: boolean; payload: Parameters<typeof api.sendPrompt>[0]; unasked?: true }
+  /** `foreign`: queued for another agent, which this one cannot run (see `handedOff`).
+   * `agreed`: a `/handoff` the user confirmed; one of an earlier version was never asked about. */
+  | { kind: 'command'; text: string; command: SlashCommand; args: string; foreign?: true; agreed?: true; unasked?: true };
 /** Only the managed Codex and Claude transports accept input during a turn.
  * Existing persisted queue entries and explicit "add to queue" keep waiting. */
 export function canJoinRunningTurn(work: QueuedWork): boolean {
@@ -36,6 +40,25 @@ export function savedQueueMode(key: string): 'new' | 'fork' | null {
 
 export function saveQueueMode(key: string, mode: 'new' | 'fork' | null) {
   saveValue('queue-mode:' + key, mode ?? undefined);
+}
+
+/** The mode that applies to the queue now. Another window may have run the `/new` or `/fork`,
+ * or used it up, so what is stored counts, not what this window last knew (`own`), unless
+ * this one could not store it. */
+export function sharedQueueMode(key: string, own: 'new' | 'fork' | null): 'new' | 'fork' | null {
+  const name = 'queue-mode:' + key;
+  return isUnsaved(name) || !savedValueKey(name) ? own : savedQueueMode(key);
+}
+
+/** `/new` or `/fork` picked for the draft itself: without it, sending the draft after a
+ * restart would go into the session it was meant to leave. */
+export function savedDraftMode(key: string): 'new' | 'fork' | null {
+  const mode = savedValue<unknown>('draft-mode:' + key);
+  return mode === 'new' || mode === 'fork' ? mode : null;
+}
+
+export function saveDraftMode(key: string, mode: 'new' | 'fork' | null) {
+  saveValue('draft-mode:' + key, mode ?? undefined);
 }
 
 /** What the first queued item is waiting for, in the order the composer checks it. */
@@ -81,7 +104,9 @@ export function watchQueue(key: string, refresh: () => void) {
     if (!e.key || (prefix && e.key.startsWith(prefix))) refresh();
   };
   window.addEventListener('storage', changed);
+  const stopWaiting = onRecoveryKey(refresh);
   return () => {
+    stopWaiting();
     set.delete(refresh);
     if (!set.size) listeners.delete(key);
     window.removeEventListener('storage', changed);
@@ -102,10 +127,10 @@ function store(key: string, id: string, entry?: QueueEntry) {
   return true;
 }
 
-export function enqueue(key: string, work: QueuedWork, demoMode = false) {
+export function enqueue(key: string, work: QueuedWork, demoMode = false, moved?: { id: string; at: number }) {
   if (demoMode && !demo.has(key)) demo.set(key, new Map());
-  const id = newReceiptId();
-  const at = Math.max(Date.now(), (queueEntries(key).at(-1)?.at ?? 0) + 1);
+  const id = moved?.id ?? newReceiptId();
+  const at = moved?.at ?? Math.max(Date.now(), (queueEntries(key).at(-1)?.at ?? 0) + 1);
   return store(key, id, { ...work, id, at, phase: 'waiting' });
 }
 
@@ -120,7 +145,9 @@ export async function changeQueued(key: string, id: string, retry = false) {
   const change = () => {
     const entry = queueEntries(key).find(row => row.id === id);
     if (!entry || active.has(id)) return;
-    store(key, id, retry ? { ...entry, phase: 'waiting' } : undefined);
+    if (!retry) return void store(key, id);
+    // Trying it again is the user's word for one nobody was asked about.
+    store(key, id, { ...entry, phase: 'waiting', unasked: undefined });
   };
   // Waiting items may be cancelled even while an earlier command holds the lock.
   if (queueEntries(key).find(row => row.id === id)?.phase === 'waiting') change();
@@ -162,29 +189,71 @@ export function sendQueuedNow(key: string, id: string, ready: () => boolean, run
 /**
  * A queued item rewritten for the session a conversation was handed to: messages go
  * to the new session in the same folder, without the old agent's model, effort, speed
- * or route (they meant nothing to the new agent).
+ * or route (they meant nothing to the new agent). A command only the old agent has is
+ * marked: it is shown, not run. So is another `/handoff`: it was agreed to for the session
+ * it was typed in. Anything the handoff was not confirmed with (not `asked`: another browser
+ * kept it) waits until the user sends it.
  */
-export function handedOff(work: QueuedWork, to: { provider: QueuedMessage['payload']['provider']; id: string }, cwd?: string | null): QueuedWork {
-  if (work.kind !== 'message') return work;
-  return { ...work, payload: { provider: to.provider, session_id: to.id, cwd: cwd ?? work.payload.cwd, prompt: work.payload.prompt } };
+export function handedOff(work: QueuedWork, to: { provider: QueuedMessage['payload']['provider']; id: string }, cwd?: string | null, asked = true): QueuedWork {
+  if (work.kind === 'command') {
+    const { kind, name } = work.command;
+    const foreign = kind === 'native' || name === 'handoff' || (name === 'goal' && to.provider !== 'codex')
+      || (['compact', 'fork'].includes(name) && to.provider === 'antigravity');
+    if (foreign) return { ...work, foreign: true };
+    // Handed on again, to an agent that has it.
+    const { foreign: _before, unasked: _asked, ...own } = work;
+    if (!asked) return { ...own, unasked: true };
+    return 'foreign' in work || 'unasked' in work ? own : work;
+  }
+  const { unasked: _before, ...message } = work;
+  return { ...message, payload: { provider: to.provider, session_id: to.id, cwd: cwd ?? work.payload.cwd, prompt: work.payload.prompt }, ...(asked ? {} : { unasked: true as const }) };
+}
+
+type Provider = QueuedMessage['payload']['provider'];
+interface Confirmed { to: Provider; ids: string[] }
+const confirmed = new Map<string, Confirmed>();
+
+/** Still to go along with a handoff: not sent, and not being sent. */
+export const toCarry = (entry: QueueEntry) => entry.phase === 'waiting' || Boolean(entry.unasked);
+
+/** What waits in the queue now: what the question before a handoff names. */
+export const waitingIds = (key: string) => queueEntries(key).filter(entry => entry.phase === 'waiting').map(entry => entry.id);
+
+/** The user confirmed a handoff of this session to `to`, with the items `ids` that the
+ * question named. Without them: with all that waits now. */
+export function confirmQueued(key: string, to: Provider, ids = queueEntries(key).map(entry => entry.id)) {
+  const value = { to, ids };
+  confirmed.set(key, value);
+  saveValue('handed:' + key, value);
+}
+
+/** What may go on to `to` without asking again: the conversation can have moved on since. */
+export function confirmedQueued(key: string, to: Provider): ReadonlySet<string> {
+  const value = confirmed.get(key) ?? savedValue<Confirmed>('handed:' + key);
+  return new Set(value?.to === to ? value.ids : []);
 }
 
 /**
  * After a handoff: move the items still waiting in one session's queue to another's,
- * in order, behind anything already waiting there. An item being sent (or claimed and
- * not yet confirmed) stays where it is, so nothing is sent twice.
+ * in the order they were written, also with what waits there. An item being sent (or claimed and
+ * not yet confirmed) stays where it is, so nothing is sent twice; one held back because
+ * nobody was asked about it goes along, to be asked about there. A moved item keeps its
+ * id, which is also its receipt: closed between the two writes, the app finds it in both
+ * queues and only takes it out of the first; sent already, the server knows the receipt.
  */
-export async function moveQueued(from: string, to: string, change: (work: QueuedWork) => QueuedWork) {
+export async function moveQueued(from: string, to: string, change: (work: QueuedWork, id: string) => QueuedWork) {
   if (demo.has(from) && !demo.has(to)) demo.set(to, new Map());
+  const movable = (entry: QueueEntry) => toCarry(entry) && !active.has(entry.id);
   let moved = 0;
   for (const entry of queueEntries(from)) {
-    if (entry.phase !== 'waiting' || active.has(entry.id)) continue;
+    if (!movable(entry)) continue;
     let done = false;
     await exclusive(from, entry.id, async () => {
       const current = queueEntries(from).find(row => row.id === entry.id);
-      if (current?.phase !== 'waiting' || active.has(current.id)) return;
-      const { id, at: _at, phase: _phase, ...work } = current;
-      if (enqueue(to, change(work as QueuedWork), demo.has(to))) {
+      if (!current || !movable(current)) return;
+      const { id, at, phase: _phase, ...work } = current;
+      const there = queueEntries(to).some(row => row.id === id);
+      if (there || enqueue(to, change(work as QueuedWork, id), demo.has(to), { id, at })) {
         store(from, id);
         moved++;
         done = true;

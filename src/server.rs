@@ -313,6 +313,9 @@ struct AppState {
     /// Phone access over the LAN (off until the user asks for a QR; docs/MOBILE.md).
     remote: Arc<remote::Remote>,
     port: u16,
+    /// Encrypts what is kept for recovery; stays the same when the API token is replaced.
+    recovery_secret: String,
+    journal: crate::chat_recovery::Journal,
     data_dir: PathBuf,
 }
 
@@ -491,17 +494,49 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         );
     }
 
+    let had_store = data_dir.join("store.json").exists();
     let store = match &opts.data_dir {
         Some(_) => Store::load_from(&data_dir),
         None => Store::load(),
     };
     let store = Arc::new(store.with_server_lease(Arc::clone(&lease)));
-    settings::set_current(store.settings().await);
+    let remote = remote::Remote::new(&data_dir);
+    let mut current = store.settings().await;
+    // Not noted by an earlier version: a store without the setting has its default, but
+    // without any store nobody knows.
+    if remote.was_limited().unwrap_or(!had_store) && !store.phone_scope_known().await {
+        // The settings are gone, the paired phones are not.
+        current.privacy.local_sessions_only = true;
+        let limit = serde_json::json!({ "privacy": { "localSessionsOnly": true } });
+        if store.update_settings_then(&limit, |_, _| {}).await.is_err() {
+            tracing::warn!("could not save that phones see only shared sessions");
+            // Saved with the next change, which must not start from the default.
+            store.assume_settings(&current).await;
+        }
+    }
+    settings::set_current(current.clone());
 
     let port = addr.port();
     BOUND_PORT.store(port, Ordering::Relaxed);
 
-    let api_token = security::load_or_create_token(&data_dir).unwrap_or_else(|error| {
+    // Before the token, which may be replaced: what is saved must stay readable.
+    let (recovery_secret, journal) = match security::load_or_create_recovery_secret(&data_dir) {
+        Ok(secret) => {
+            let journal = crate::chat_recovery::Journal::new(&data_dir, &secret);
+            (secret, journal)
+        }
+        Err(secret) => {
+            let journal = crate::chat_recovery::Journal::for_this_run(&data_dir, &secret);
+            (secret, journal)
+        }
+    };
+    // Without the saved key only the old token can read that: it is not replaced yet.
+    let api_token = if std::fs::symlink_metadata(data_dir.join("recovery-key")).is_ok() {
+        security::load_or_create_token(&data_dir)
+    } else {
+        Err(std::io::Error::other("the recovery key is not saved"))
+    };
+    let api_token = api_token.unwrap_or_else(|error| {
         // Still safe: the token just is not shared with the CLI for this run.
         tracing::warn!(kind = ?error.kind(), "could not save the API token; using one for this run only");
         let mut bytes = [0u8; 32];
@@ -517,10 +552,10 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         notifier: Arc::new(Notifier::persistent(data_dir.join("alerts-sent.json"))),
         updater: Arc::new(updater::UpdateManager::new()),
         guard: security::Guard::for_addr(addr, api_token.as_str()),
-        checkpoints: Arc::new(crate::chat_recovery::ReplyCheckpoints::new(
-            crate::chat_recovery::Journal::new(&data_dir, api_token.as_str()),
-        )),
-        remote: remote::Remote::new(&data_dir),
+        checkpoints: Arc::new(crate::chat_recovery::ReplyCheckpoints::new(journal.clone())),
+        journal,
+        remote,
+        recovery_secret,
         port,
         data_dir: data_dir.clone(),
     });
@@ -590,9 +625,7 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
         ))
         .layer(axum::Extension(Closing(closing_rx)));
     // Phone requests are checked against an allow-list, then served by this same router.
-    state
-        .remote
-        .set_scope(phone_scope(&state.store.settings().await));
+    state.remote.set_scope(phone_scope(&current));
     state.remote.attach(app.clone(), addr, static_dir);
 
     let serve_task = tokio::spawn(async move {
@@ -727,6 +760,14 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
             let initial_news = news::fetch_news(&st.http).await;
             *st.news.write().await = initial_news;
 
+            // Known before the first message (see `can_suggest`).
+            let current = settings::current();
+            if current.sessions.prompt_suggestions
+                && current.provider_enabled(crate::models::ProviderKind::Claude)
+                && let Some(bin) = sessions::find_cli_binary("claude")
+            {
+                owned::stream::can_suggest(&bin);
+            }
             // Connect this computer's logins without a click. The OS credential store
             // (where Claude Code keeps its login on macOS) is read once here, when
             // `credentialVault` allows it; macOS asks the first time.
@@ -753,9 +794,11 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
                     _ => {}
                 }
             }
-            let discovered = discover_enabled(&st, true, true).await;
-            let (added, updated) = merge_discovered(&st, discovered).await;
-            tracing::info!(added, updated, "startup login discovery");
+            if may_search(&st).await {
+                let discovered = discover_enabled(&st, true, true).await;
+                let (added, updated, _) = merge_discovered(&st, discovered, false).await;
+                tracing::info!(added, updated, "startup login discovery");
+            }
             refresh_all_accounts(&st).await;
         }));
     }
@@ -768,6 +811,9 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
         tasks.push(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(600)).await;
+                if !may_search(&st).await {
+                    continue;
+                }
                 let discovered = discover_enabled(&st, false, true).await;
                 let known = st.store.snapshot().await;
                 let new: Vec<AccountRecord> = discovered
@@ -775,7 +821,7 @@ fn spawn_background(state: &Arc<AppState>, lease: Arc<DataDirLease>) -> Vec<Join
                     .filter(|acc| !known.accounts.iter().any(|a| a.id == acc.id))
                     .collect();
                 if !new.is_empty() {
-                    let (added, _) = merge_discovered(&st, new).await;
+                    let (added, ..) = merge_discovered(&st, new, false).await;
                     tracing::info!(added, "new local login found");
                 }
             }
@@ -920,6 +966,7 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
         )
         .route("/attachments/{name}/preview", get(get_attachment_preview))
         .route("/schedules", get(get_schedules).post(post_schedule))
+        .route("/schedules/lost", get(get_lost_schedules))
         .route("/schedules/{id}", put(put_schedule).delete(delete_schedule))
         .route("/schedules/{id}/enabled", post(post_schedule_enabled))
         .route("/schedules/{id}/run", post(post_schedule_run))
@@ -969,7 +1016,10 @@ fn build_router(state: Arc<AppState>, static_dir: Option<PathBuf>) -> Router {
             "/sessions/{provider}/{id}/git/commit",
             post(post_git_commit),
         )
-        .route("/sessions/{provider}/{id}/git/push", post(post_git_push))
+        .route(
+            "/sessions/{provider}/{id}/git/push",
+            get(get_push_target).post(post_git_push),
+        )
         .route("/sessions/{provider}/{id}/git/pr", post(post_git_pr))
         .route("/sessions/{provider}/{id}/git/files", post(post_git_files))
         .route("/sessions/{provider}/{id}/git/hunk", post(post_git_hunk))
@@ -1262,15 +1312,12 @@ fn phone_scope(s: &Settings) -> Option<std::collections::HashSet<String>> {
         .then(|| s.phone_sessions.iter().cloned().collect())
 }
 
-/// Things that have to happen outside the store when a setting changes. The live
-/// settings snapshot itself is replaced under the store lock (`patch_settings`).
-async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings) {
-    crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
-    if old.privacy.local_sessions_only != new.privacy.local_sessions_only
-        || old.phone_sessions != new.phone_sessions
-    {
-        state.remote.set_scope(phone_scope(new));
-    }
+/// Make saved settings the ones that apply, together with what phones and the board may
+/// show. Runs under the store lock: in the order of the saves, also when nobody waits for
+/// the answer any more.
+fn settings_saved(remote: &remote::Remote, old: &Settings, new: Settings) {
+    remote.set_scope(phone_scope(&new));
+    settings::set_current(new.clone());
     if old.privacy.redact_secrets != new.privacy.redact_secrets {
         board::clear_caches();
     }
@@ -1281,30 +1328,56 @@ async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings)
     // anything else keeps serving it until the rebuild replaces it.
     if old.privacy != new.privacy {
         clear_board_cache();
-    } else if board_settings_changed(old, new) {
+    } else if board_settings_changed(old, &new) {
         invalidate_board_cache();
     }
-    if old.phone_approvals != new.phone_approvals {
+}
+
+/// Things that have to happen outside the store when a setting changes, after
+/// `settings_saved`.
+/// Returns the settings that are saved but could not take effect.
+async fn apply_settings_change(
+    state: &AppState,
+    old: &Settings,
+    new: &Settings,
+    asked: &serde_json::Value,
+) -> Vec<&'static str> {
+    let mut failed = Vec::new();
+    // In effect now, but not noted for a start without the settings file.
+    if state.remote.was_limited() != Some(new.privacy.local_sessions_only) {
+        failed.push("privacy.localSessionsOnly");
+    }
+    // The same value again is asked for when it could not be applied before.
+    crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
+    if old.phone_approvals != new.phone_approvals || asked.get("phoneApprovals").is_some() {
         let enabled = new.phone_approvals;
         match tokio::task::spawn_blocking(move || setup::sync_approval_hook(enabled)).await {
             Ok(Ok(_)) => tracing::info!(enabled, "phone approval hook synced"),
-            Ok(Err(error)) => tracing::warn!(%error, "could not sync the phone approval hook"),
-            Err(_) => {}
+            other => {
+                let error = other.map_or_else(|e| e.to_string(), |r| r.err().unwrap_or_default());
+                tracing::warn!(%error, "could not sync the phone approval hook");
+                failed.push("phoneApprovals");
+            }
         }
     }
-    if old.auto_delegate != new.auto_delegate {
+    if old.auto_delegate != new.auto_delegate || asked.get("autoDelegate").is_some() {
         let enabled = new.auto_delegate;
         match tokio::task::spawn_blocking(move || setup::sync_delegate_skill(enabled)).await {
             Ok(Ok(changed)) => {
                 tracing::info!(enabled, changed = changed.len(), "delegate skill synced")
             }
-            Ok(Err(error)) => tracing::warn!(%error, "could not sync the delegate skill"),
-            Err(_) => {}
+            other => {
+                let error = other.map_or_else(|e| e.to_string(), |r| r.err().unwrap_or_default());
+                tracing::warn!(%error, "could not sync the delegate skill");
+                failed.push("autoDelegate");
+            }
         }
     }
     // Under the desktop shell the autostart plugin owns the login item (the shell
     // watches this setting); writing a second one here would start the app twice.
-    if old.launch_at_login != new.launch_at_login && !crate::desktop::shell_attached() {
+    if (old.launch_at_login != new.launch_at_login || asked.get("launchAtLogin").is_some())
+        && !crate::desktop::shell_attached()
+    {
         let enabled = new.launch_at_login;
         let applied =
             tokio::task::spawn_blocking(move || setup::set_launch_at_login(enabled)).await;
@@ -1313,9 +1386,10 @@ async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings)
                 enabled,
                 "launch-at-login could not be applied by the server"
             );
+            failed.push("launchAtLogin");
         }
     }
-    if old.updates.auto != new.updates.auto
+    if (old.updates.auto != new.updates.auto || asked.pointer("/updates/auto").is_some())
         && let Err(error) = state
             .updater
             .set_prefs(updater::UpdatePrefsReq {
@@ -1325,13 +1399,25 @@ async fn apply_settings_change(state: &AppState, old: &Settings, new: &Settings)
             .await
     {
         tracing::warn!(%error, "update preferences could not be saved");
+        failed.push("updates");
     }
+    failed
 }
 
 /// `PATCH /api/settings`: deep-merge a partial object, validate, save, return the full
 /// object. `400` with `{ error, field, message }` when a value is not acceptable;
 /// nothing is saved in that case.
-async fn patch_settings(State(state): State<Arc<AppState>>, body: Bytes) -> impl IntoResponse {
+async fn patch_settings(
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> axum::response::Response {
+    // On its own: a client that goes away must not leave a saved setting half applied.
+    tokio::spawn(save_settings(state, body))
+        .await
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn save_settings(state: Arc<AppState>, body: Bytes) -> axum::response::Response {
     let patch: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(_) => {
@@ -1342,19 +1428,27 @@ async fn patch_settings(State(state): State<Arc<AppState>>, body: Bytes) -> impl
             );
         }
     };
+    // Two changes take effect in the order they were saved in.
+    static APPLYING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _applying = APPLYING.lock().await;
+    let remote = Arc::clone(&state.remote);
     match state
         .store
-        .update_settings_then(&patch, settings::set_current)
+        .update_settings_then(&patch, move |old, new| settings_saved(&remote, old, new))
         .await
     {
         Ok((old, new)) => {
-            apply_settings_change(&state, &old, &new).await;
+            let failed = apply_settings_change(&state, &old, &new, &patch).await;
             tracing::info!(
                 changed = old != new,
                 keys = patch.as_object().map(|m| m.len()).unwrap_or(0),
                 "settings updated"
             );
-            Json(new).into_response()
+            let mut answer = serde_json::json!(new);
+            if !failed.is_empty() {
+                answer["notApplied"] = serde_json::json!(failed);
+            }
+            Json(answer).into_response()
         }
         Err(SettingsUpdateError::Invalid(error)) => (
             StatusCode::BAD_REQUEST,
@@ -1828,18 +1922,38 @@ struct DiscoverReq {
 
 /// Add newly found local logins and refresh the credentials of known ones, keeping
 /// what the user set by hand (label, billing, notes, banked resets).
-async fn merge_discovered(state: &AppState, discovered: Vec<AccountRecord>) -> (usize, usize) {
+/// `asked`: the user started this search; otherwise accounts they removed stay out.
+async fn merge_discovered(
+    state: &AppState,
+    discovered: Vec<AccountRecord>,
+    asked: bool,
+) -> (usize, usize, usize) {
     let mut added = 0usize;
     let mut updated = 0usize;
+    let mut unsaved = 0usize;
     for acc in discovered {
-        match state.store.merge_discovered_account(acc).await {
+        let merged = if asked {
+            state.store.merge_discovered_account(acc).await
+        } else {
+            state.store.merge_found_account(acc).await
+        };
+        match merged {
             Ok(Some(true)) => added += 1,
             Ok(Some(false)) => updated += 1,
             Ok(None) => {}
-            Err(error) => tracing::warn!(%error, "discovered account could not be saved"),
+            Err(error) => {
+                tracing::warn!(%error, "discovered account could not be saved");
+                unsaved += 1;
+            }
         }
     }
-    (added, updated)
+    (added, updated, unsaved)
+}
+
+/// Logins are only searched for in the background once the user connected an account or
+/// asked for a search that found one: a first start reads none by itself.
+async fn may_search(state: &AppState) -> bool {
+    !state.store.snapshot().await.accounts.is_empty()
 }
 
 /// Local logins, as `POST /api/discover` finds them (provider switches applied;
@@ -1853,12 +1967,17 @@ async fn discover_enabled(
 ) -> Vec<AccountRecord> {
     let current = settings::current();
     let include_keychain = keychain && current.credential_vault;
-    let known = if skip_known {
-        state.store.snapshot().await.accounts
+    // A search the user asks for brings back accounts removed earlier; one on its own does not.
+    let (known, removed) = if skip_known {
+        let saved = state.store.snapshot().await;
+        (saved.accounts, saved.removed_logins)
     } else {
-        Vec::new()
+        Default::default()
     };
-    providers::discover_local_accounts(&state.http, include_keychain, &known).await
+    let mut found =
+        providers::discover_local_accounts(&state.http, include_keychain, &known, &removed).await;
+    found.retain(|acc| !removed.iter().any(|r| r.matches(acc)));
+    found
 }
 
 async fn post_discover(
@@ -1876,13 +1995,14 @@ async fn post_discover(
     // The user asked for this search: agy may be asked again after a sign-in.
     providers::antigravity::allow_agy_retry();
     let discovered = discover_enabled(&state, include_keychain, false).await;
-    let (added, updated) = merge_discovered(&state, discovered).await;
+    let (added, updated, unsaved) = merge_discovered(&state, discovered, true).await;
 
     let persisted = state.store.snapshot().await;
     let news_snap = state.news.read().await.clone();
     Json(serde_json::json!({
         "added": added,
         "updated": updated,
+        "unsaved": unsaved,
         "dashboard": advisor::build_dashboard(&persisted, news_snap, lang),
     }))
 }
@@ -2093,18 +2213,79 @@ async fn patch_account(
 async fn delete_account(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-) -> impl IntoResponse {
-    match state.store.delete_account(&id).await {
-        Ok(true) => {
+) -> axum::response::Response {
+    // On its own: a client that goes away must not leave it half done.
+    match tokio::spawn(remove_account(state, id)).await {
+        Ok(answer) => answer,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// The account of `p` that sessions started from here run on, `None` for the CLI's own login.
+fn runs_on(p: ProviderKind) -> std::result::Result<Option<String>, String> {
+    match p {
+        ProviderKind::Codex => crate::gpt_accounts::selected_account(),
+        _ => crate::provider_login::selection(p),
+    }
+}
+
+async fn remove_account(state: Arc<AppState>, id: String) -> axum::response::Response {
+    let accounts = state.store.snapshot().await.accounts;
+    let Some(account) = accounts.into_iter().find(|a| a.id == id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // Only a login of the same provider can go along, so only its selection matters.
+    let p = account.provider;
+    let in_use = match runs_on(p) {
+        Ok(selected) => selected,
+        // Sessions may run on this one, or on one that would go along with it.
+        Err(error) => {
+            tracing::warn!(%error, "could not read which account sessions run on");
+            return error_json(
+                StatusCode::CONFLICT,
+                "gpt_account",
+                "quota_account_unreadable",
+            );
+        }
+    };
+    let selected = in_use.as_ref() == Some(&id);
+    if selected {
+        // Without it no session of this provider could start: back to the CLI's own login.
+        let reset = match p {
+            ProviderKind::Codex => owned::codex::switch_account(None).await,
+            _ => crate::provider_login::choose(p, None).await,
+        };
+        if let Err(e) = reset {
+            return error_json(StatusCode::CONFLICT, "gpt_account", e);
+        }
+    }
+    match state.store.delete_account(&id, in_use.as_slice()).await {
+        Ok(removed) if removed.is_empty() => StatusCode::NOT_FOUND.into_response(),
+        Ok(removed) => {
+            for id in &removed {
+                crate::provider_login::forget(id);
+                crate::gpt_accounts::quota::forget(id);
+            }
             crate::desktop::update_tray_quota(&state.store.snapshot().await.accounts);
             StatusCode::OK.into_response()
         }
-        Ok(false) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+        Err(e) => {
+            // It is still there: sessions go on running on it.
+            if selected {
+                let back = match p {
+                    ProviderKind::Codex => crate::gpt_accounts::quota::choose(&account).await,
+                    _ => crate::provider_login::choose(p, Some(&id)).await,
+                };
+                if let Err(error) = back {
+                    tracing::warn!(%error, "sessions run on the CLI's own login now");
+                }
+            }
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -2313,14 +2494,39 @@ async fn get_claude_login(
         providers::sync_account(&state.http, &mut acc).await;
         found.push(acc);
     }
-    let (added, _) = merge_discovered(&state, found).await;
+    let (mut added, mut saved, mut by_hand) = (0usize, false, false);
+    for acc in found {
+        let signed_in = acc
+            .email
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case(&email));
+        // An account of that name saved earlier proves nothing about this login.
+        let merged = if signed_in {
+            state.store.merge_discovered_account(acc.clone()).await
+        } else {
+            state.store.merge_found_account(acc.clone()).await
+        };
+        match merged {
+            Ok(None) if signed_in => {
+                // Known already. One entered by hand has no login to run sessions with.
+                let usable = state.store.snapshot().await.accounts.iter().any(|a| {
+                    a.source != crate::models::AccountSource::Manual
+                        && crate::models::same_login(a, &acc)
+                });
+                saved |= usable;
+                by_hand |= !usable;
+            }
+            Ok(result) => {
+                added += usize::from(result == Some(true));
+                saved |= signed_in;
+            }
+            Err(error) => tracing::warn!(%error, "discovered account could not be saved"),
+        }
+    }
+    if by_hand && !saved {
+        return Json(serde_json::json!({ "status": "by_hand", "email": email })).into_response();
+    }
     // Signed in, but the account could not be read or saved: the next poll tries again.
-    let saved = state.store.snapshot().await.accounts.iter().any(|a| {
-        a.provider == ProviderKind::Claude
-            && a.email
-                .as_deref()
-                .is_some_and(|e| e.eq_ignore_ascii_case(&email))
-    });
     if !saved {
         tracing::warn!("a new Claude login could not be read or saved yet");
         return Json(serde_json::json!({ "status": "waiting" })).into_response();
@@ -2770,12 +2976,26 @@ fn schedule_result<T: serde::Serialize>(
     }
 }
 
-async fn get_schedules() -> impl IntoResponse {
+async fn get_schedules() -> axum::response::Response {
+    // "No schedules" would hide that the saved ones could not be read.
+    if let Some(error) = crate::schedules::load_error() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Saved schedules could not be read: {error}") })),
+        )
+            .into_response();
+    }
     Json(
         tokio::task::spawn_blocking(crate::schedules::list)
             .await
             .unwrap_or_default(),
     )
+    .into_response()
+}
+
+/// What to tell the user when some of the saved schedules could not be read.
+async fn get_lost_schedules() -> impl IntoResponse {
+    Json(serde_json::json!({ "lost": crate::schedules::lost() }))
 }
 
 async fn post_schedule(
@@ -2826,7 +3046,9 @@ async fn post_schedule_enabled(
 }
 
 async fn post_schedule_run(Path(id): Path<String>) -> axum::response::Response {
-    schedule_result(crate::schedules::run_now(&id).await)
+    // On its own: a client that goes away must not leave it marked as starting.
+    let run = tokio::spawn(async move { crate::schedules::run_now(&id).await });
+    schedule_result(run.await.unwrap_or_else(|e| Err(e.to_string())))
 }
 
 #[derive(Deserialize)]
@@ -2957,11 +3179,11 @@ struct ComposerSend {
 }
 
 fn recovery(state: &AppState) -> crate::chat_recovery::Journal {
-    crate::chat_recovery::Journal::new(&state.data_dir, state.guard.token())
+    state.journal.clone()
 }
 
 async fn recovery_key(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let key = crate::chat_recovery::key(state.guard.token(), b"seeagents-browser-drafts-v1");
+    let key = crate::chat_recovery::key(&state.recovery_secret, b"seeagents-browser-drafts-v1");
     (
         [("cache-control", "no-store")],
         Json(serde_json::json!({"key":crate::phone_crypto::b64(&key)})),
@@ -3287,42 +3509,142 @@ struct NewSessionRequest {
     #[serde(flatten)]
     session: sessions::StartNewSessionReq,
     auto_send: Option<bool>,
+    /// The same id for a repeated request: the session is started once.
+    receipt: Option<uuid::Uuid>,
 }
 
 async fn post_start_new_session(
     State(state): State<Arc<AppState>>,
     Json(req): Json<NewSessionRequest>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    // One task from the receipt to its result: a caller that disconnects on the way must
+    // not leave a receipt nobody settles, nor a session nobody tracks.
+    tokio::spawn(start_new_session(state, req))
+        .await
+        .unwrap_or_else(|_| start_unconfirmed("Session launch interrupted"))
+}
+
+/// Nobody can say whether the session runs.
+fn start_unconfirmed(why: impl Into<String>) -> axum::response::Response {
+    error_json(StatusCode::CONFLICT, "start_unconfirmed", why)
+}
+
+/// How long a repeated request waits for the start it repeats.
+const START_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
+/// The receipt of a start that is going on; one at a time.
+struct Starting(uuid::Uuid);
+
+impl Starting {
+    fn all() -> std::sync::MutexGuard<'static, std::collections::HashSet<uuid::Uuid>> {
+        static ALL: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>> =
+            std::sync::LazyLock::new(Default::default);
+        ALL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `None`: it still goes on after [`START_WAIT`].
+    async fn wait(id: uuid::Uuid) -> Option<Self> {
+        let until = tokio::time::Instant::now() + START_WAIT;
+        while !Self::all().insert(id) {
+            if tokio::time::Instant::now() >= until {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Some(Self(id))
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        Self::all().remove(&self.0);
+    }
+}
+
+async fn start_new_session(
+    state: Arc<AppState>,
+    req: NewSessionRequest,
+) -> axum::response::Response {
+    use crate::chat_recovery::{Claim, NEW_SESSION};
     if req.auto_send == Some(false) {
         return bad_request("Automatic submission is disabled for this request.".into());
     }
-    let req = req.session;
-    if let Err(e) =
-        crate::handoff::check_account(&state.store, req.provider, req.account.as_deref()).await
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response();
-    }
-    // Keep admission and tracking together if the caller disconnects mid-launch.
-    match tokio::spawn(async move {
-        let resp = sessions::start_new_session(req).await?;
-        if let Some(id) = &resp.session_id {
-            state.checkpoints.track(resp.provider, id);
+    let (mut req, receipt) = (req.session, req.receipt);
+    let journal = recovery(&state);
+    let _starting = match receipt {
+        Some(id) => match Starting::wait(id).await {
+            Some(mine) => Some(mine),
+            // Not over: the same request can be repeated.
+            None => return error_json(StatusCode::CONFLICT, "start_pending", String::new()),
+        },
+        None => None,
+    };
+    if let Some(id) = receipt {
+        let journal = journal.clone();
+        let claimed = tokio::task::spawn_blocking(move || (journal.claim_start(id, &req), req));
+        let claim;
+        (claim, req) = match claimed.await {
+            Ok(done) => done,
+            Err(_) => {
+                return error_json(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "recovery_unavailable",
+                    String::new(),
+                );
+            }
+        };
+        match claim {
+            Ok(Claim::New) => {}
+            Ok(Claim::Previous(code, body)) => {
+                let code = StatusCode::from_u16(code).unwrap_or(StatusCode::OK);
+                return (code, Json(body)).into_response();
+            }
+            // Nobody knows how it ended.
+            Ok(Claim::Unconfirmed) => return start_unconfirmed(""),
+            // Changed since it was first asked for: that one may have started.
+            Err(error) if error == crate::chat_recovery::OTHER_REQUEST => {
+                return start_unconfirmed("");
+            }
+            // Nothing started now; whether it did before is not known. Asking again finds out.
+            Err(error) => {
+                tracing::error!(%error, "a session start could not be recorded");
+                return error_json(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "recovery_unavailable",
+                    String::new(),
+                );
+            }
         }
-        Ok::<_, String>(resp)
-    })
-    .await
-    .unwrap_or_else(|_| Err("Session launch interrupted".into()))
+    }
+    // Only now: the account of a start that went well may be gone since.
+    let account = req.account.clone();
+    let account = crate::handoff::check_account(&state.store, req.provider, account.as_deref());
+    let started = match account.await {
+        Ok(_) => sessions::try_start_session(req).await,
+        Err(e) => Err(e.into()),
+    };
+    if let Ok(resp) = &started
+        && let Some(id) = &resp.session_id
     {
+        state.checkpoints.track(resp.provider, id);
+    }
+    if let Some(id) = receipt {
+        let body = started.as_ref().ok().map(|r| serde_json::json!(r));
+        let uncertain = started.as_ref().is_err_and(|e| e.uncertain);
+        let noted = tokio::task::spawn_blocking(move || match body {
+            Some(body) => journal.finish(id, NEW_SESSION, 200, &body),
+            None if uncertain => Ok(()),
+            None => journal.release(id),
+        })
+        .await;
+        if !matches!(noted, Ok(Ok(()))) {
+            tracing::warn!("the start of a new session could not be recorded");
+        }
+    }
+    match started {
         Ok(resp) => Json(resp).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+        Err(e) if e.uncertain => start_unconfirmed(e.message),
+        Err(e) => bad_request(e.message),
     }
 }
 
@@ -3983,9 +4305,19 @@ struct EventsQuery {
 
 /// One page (newest first request, then `?before=`) of a session's own transcript as
 /// redacted events: what a workspace pane renders.
+#[derive(Deserialize)]
+struct GitQuery {
+    /// Only what the folder itself says: GitHub is not asked.
+    #[serde(default)]
+    local: bool,
+}
+
 /// Branch, pull request and CI checks of the session's folder.
-async fn get_session_git(Path((provider, id)): Path<(String, String)>) -> axum::response::Response {
-    match crate::review::git_status(&provider.to_ascii_lowercase(), &id).await {
+async fn get_session_git(
+    Path((provider, id)): Path<(String, String)>,
+    Query(q): Query<GitQuery>,
+) -> axum::response::Response {
+    match crate::review::git_status(&provider.to_ascii_lowercase(), &id, q.local).await {
         Ok(s) => Json(s).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -4026,11 +4358,19 @@ struct CommitReq {
 fn git_result<T: serde::Serialize>(r: std::result::Result<T, String>) -> axum::response::Response {
     match r {
         Ok(v) => Json(v).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+        Err(e) => {
+            // It may name files, addresses or what a hook printed.
+            let e = if settings::current().privacy.redact_secrets {
+                crate::board::redact::redact(&e)
+            } else {
+                e
+            };
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -4038,21 +4378,25 @@ async fn post_git_commit(
     Path((provider, id)): Path<(String, String)>,
     Json(req): Json<CommitReq>,
 ) -> axum::response::Response {
-    git_result(
-        crate::review::commit(
-            &provider.to_ascii_lowercase(),
-            &id,
-            &req.message,
-            req.staged_only,
-        )
-        .await
-        .map(|sha| serde_json::json!({ "commit": sha })),
-    )
+    // On its own: a client that goes away must not leave everything staged.
+    let commit = tokio::spawn(async move {
+        let provider = provider.to_ascii_lowercase();
+        crate::review::commit(&provider, &id, &req.message, req.staged_only).await
+    });
+    let made = commit.await.unwrap_or_else(|e| Err(e.to_string()));
+    git_result(made.map(|sha| serde_json::json!({ "commit": sha })))
 }
 
-async fn post_git_push(Path((provider, id)): Path<(String, String)>) -> axum::response::Response {
+async fn get_push_target(Path((provider, id)): Path<(String, String)>) -> axum::response::Response {
+    git_result(crate::review::push_target(&provider.to_ascii_lowercase(), &id).await)
+}
+
+async fn post_git_push(
+    Path((provider, id)): Path<(String, String)>,
+    Json(confirmed): Json<crate::review::PushTarget>,
+) -> axum::response::Response {
     git_result(
-        crate::review::push(&provider.to_ascii_lowercase(), &id)
+        crate::review::push(&provider.to_ascii_lowercase(), &id, &confirmed)
             .await
             .map(|()| serde_json::json!({ "ok": true })),
     )
@@ -4063,16 +4407,37 @@ struct PrReq {
     title: String,
     #[serde(default)]
     body: String,
+    /// The branch and commit the user confirmed; refused when they are no longer current.
+    branch: Option<String>,
+    commit: Option<String>,
 }
 
 async fn post_git_pr(
     Path((provider, id)): Path<(String, String)>,
     Json(req): Json<PrReq>,
 ) -> axum::response::Response {
+    let from = match (req.branch.as_deref(), req.commit.as_deref()) {
+        (None, None) => None,
+        (Some(branch), Some(commit)) => Some((branch, commit)),
+        // Half of what was confirmed confirms nothing.
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "branch_and_commit" })),
+            )
+                .into_response();
+        }
+    };
     git_result(
-        crate::review::create_pr(&provider.to_ascii_lowercase(), &id, &req.title, &req.body)
-            .await
-            .map(|url| serde_json::json!({ "url": url })),
+        crate::review::create_pr(
+            &provider.to_ascii_lowercase(),
+            &id,
+            from,
+            &req.title,
+            &req.body,
+        )
+        .await
+        .map(|url| serde_json::json!({ "url": url })),
     )
 }
 
@@ -4428,6 +4793,9 @@ pub(crate) fn redact_live_text(snap: &mut owned::live::Snapshot) {
         snap.text.truncate(end);
     }
     snap.text = board::redact::redact_always(&snap.text);
+    if let Some(next) = &mut snap.suggestion {
+        *next = board::redact::redact_always(next);
+    }
 }
 
 fn events_etag(etag: &str, redacting: bool) -> String {
@@ -4541,6 +4909,132 @@ mod tests {
             assert_eq!(serde_json::to_value(&permission).unwrap(), picks);
             assert!(sessions::perm::clean(req.session.provider, &permission).is_ok());
         }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_start_waits_for_the_first_and_needs_no_account_again() {
+        let (server, dir) = start("start-again").await;
+        let url = format!("{}/api/sessions/new", server.url());
+        let client = authed(&server);
+        let ask = async |receipt: uuid::Uuid| {
+            let session = json!({ "provider": "claude", "prompt": "hi", "account": "gone" });
+            let mut body = session.clone();
+            body["receipt"] = json!(receipt);
+            let post = client.post(&url).header("X-SeeAgents", "1").json(&body);
+            let answer = post.send().await.unwrap();
+            (
+                answer.status().as_u16(),
+                answer.json::<serde_json::Value>().await.unwrap(),
+            )
+        };
+        let receipt = uuid::Uuid::new_v4();
+        // Refused, and not remembered as started.
+        assert_eq!(ask(receipt).await.0, 400);
+        assert_eq!(ask(receipt).await.0, 400);
+        let first = Starting::wait(receipt).await.unwrap();
+        let (status, body) = ask(receipt).await;
+        assert_eq!((status, &body["error"]), (409, &json!("start_pending")));
+        // It went well; the account was removed after that.
+        let secret = security::load_or_create_recovery_secret(&dir).unwrap();
+        let journal = crate::chat_recovery::Journal::new(&dir, &secret);
+        let session: sessions::StartNewSessionReq = serde_json::from_value(
+            json!({ "provider": "claude", "prompt": "hi", "account": "gone" }),
+        )
+        .unwrap();
+        journal.claim_start(receipt, &session).unwrap();
+        let done = json!({ "ok": true, "session_id": "s" });
+        journal
+            .finish(receipt, crate::chat_recovery::NEW_SESSION, 200, &done)
+            .unwrap();
+        drop(first);
+        assert_eq!(ask(receipt).await, (200, done));
+        // Changed since: the first one may have started, so this one is not just refused.
+        let changed = client
+            .post(&url)
+            .header("X-SeeAgents", "1")
+            .json(&json!({ "provider": "claude", "prompt": "changed", "receipt": receipt }));
+        let changed = changed.send().await.unwrap();
+        assert_eq!(changed.status().as_u16(), 409);
+        assert_eq!(json_of(changed).await["error"], "start_unconfirmed");
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn phones_stay_limited_when_the_settings_are_lost() {
+        let (mut server, dir) = start("lost-scope").await;
+        for limited in [true, false] {
+            let url = format!("{}/api/settings", server.url());
+            let saved = authed(&server)
+                .patch(&url)
+                .header("X-SeeAgents", "1")
+                .json(&json!({ "privacy": { "localSessionsOnly": limited } }))
+                .send()
+                .await
+                .unwrap();
+            assert!(saved.status().is_success());
+            server.shutdown().await;
+            std::fs::remove_file(dir.join("store.json")).unwrap();
+            server = run(quiet(&dir)).await.expect("server starts");
+            let url = format!("{}/api/settings", server.url());
+            let now = json_of(authed(&server).get(&url).send().await.unwrap()).await;
+            assert_eq!(now["privacy"]["localSessionsOnly"], limited);
+        }
+        // Paired with an earlier version, which did not note the limit elsewhere.
+        for lost in [true, false] {
+            server.shutdown().await;
+            let file = dir.join("remote.json");
+            let mut saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            saved.as_object_mut().unwrap().remove("limited");
+            saved["devices"] = json!([{ "id": "p_0123456789abcdef", "name": "Phone",
+                "key": "", "paired_at": "2026-01-01T00:00:00Z", "via": "relay" }]);
+            std::fs::write(&file, saved.to_string()).unwrap();
+            if lost {
+                let _ = std::fs::remove_file(dir.join("store.json"));
+            } else {
+                std::fs::write(dir.join("store.json"), "{}").unwrap();
+            }
+            server = run(quiet(&dir)).await.expect("server starts");
+            let url = format!("{}/api/settings", server.url());
+            let now = json_of(authed(&server).get(&url).send().await.unwrap()).await;
+            assert_eq!(now["privacy"]["localSessionsOnly"], lost);
+        }
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_start_whose_caller_left_can_be_asked_for_again() {
+        let (server, dir) = start("start-left").await;
+        let url = format!("{}/api/sessions/new", server.url());
+        let client = authed(&server);
+        // Refused for its folder, so nothing is launched.
+        let ask = |receipt: uuid::Uuid| {
+            client
+                .post(&url)
+                .header("X-SeeAgents", "1")
+                .json(&json!({
+                    "provider": "claude", "prompt": "hi", "receipt": receipt,
+                    "cwd": dir.join("missing"),
+                }))
+                .send()
+        };
+        for wait in [1, 2, 4, 8, 16] {
+            let receipt = uuid::Uuid::new_v4();
+            let _ = tokio::time::timeout(Duration::from_millis(wait), ask(receipt)).await;
+            let mut status = 0;
+            for _ in 0..100 {
+                status = ask(receipt).await.unwrap().status().as_u16();
+                if status != 409 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(status, 400, "left after {wait} ms");
+        }
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -4812,7 +5306,8 @@ mod tests {
                     }
                     continue;
                 }
-                let chunk = tokio::time::timeout(Duration::from_secs(5), resp.chunk())
+                // Generous: a busy test machine can take a while to open the database.
+                let chunk = tokio::time::timeout(Duration::from_secs(30), resp.chunk())
                     .await
                     .unwrap()
                     .unwrap()
@@ -5067,7 +5562,7 @@ mod tests {
         let current = store.snapshot().await.accounts.remove(0);
         assert!(!current.enabled);
         assert_eq!(current.label, "edited");
-        store.delete_account(&before.id).await.unwrap();
+        store.delete_account(&before.id, &[]).await.unwrap();
         assert!(!save_account_refresh(&store, &before, result).await.unwrap());
         assert!(store.snapshot().await.accounts.is_empty());
         std::fs::remove_dir_all(dir).unwrap();

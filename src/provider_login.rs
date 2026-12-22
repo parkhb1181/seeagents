@@ -207,7 +207,11 @@ async fn credential(p: ProviderKind, id: &str) -> Result<AccountRecord, String> 
                     Ok(account)
                 };
             }
-            if claude::reread_local(&http, &mut account).await.is_err() {
+            let later_than = expires_at(&account).filter(|_| !needed);
+            if claude::reread_local(&http, &mut account, later_than)
+                .await
+                .is_err()
+            {
                 // Not renewed by Claude Code yet: the current token still works.
                 return if needed {
                     Err("quota_account_reconnect".into())
@@ -253,6 +257,18 @@ pub async fn newer_login(p: ProviderKind, than: i64) -> bool {
         .and_then(|a| expires_at(&a))
         .is_some_and(|e| e > than)
 }
+/// Where the login of an Antigravity account is laid out for its sessions.
+fn agy_home(root: &Path, id: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    root.join(format!("agy-{:x}", Sha256::digest(id)))
+}
+/// Remove the copy of a deleted account's login.
+pub fn forget(id: &str) {
+    if let Some(root) = root() {
+        let cli = agy_home(&root, id).join(".gemini/antigravity-cli");
+        crate::store::remove_login_copy(&cli.join("antigravity-oauth-token"));
+    }
+}
 pub async fn configure(cmd: &mut tokio::process::Command, p: ProviderKind) -> Result<(), String> {
     configure_login(cmd, p).await.map(|_| ())
 }
@@ -285,10 +301,7 @@ pub async fn configure_login(
         cmd.env("CLAUDE_CODE_OAUTH_TOKEN", token);
         return Ok(c.expires_at);
     }
-    use sha2::{Digest, Sha256};
-    let dir = root()
-        .ok_or("quota_account_unavailable")?
-        .join(format!("agy-{:x}", Sha256::digest(id)));
+    let dir = agy_home(&root().ok_or("quota_account_unavailable")?, &id);
     let native = dirs::home_dir()
         .ok_or("Missing home directory")?
         .join(".gemini");

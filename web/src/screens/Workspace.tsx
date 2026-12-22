@@ -18,10 +18,11 @@ import { ShortcutsDialog, hasWorkspaceModifier, isHelpKey } from '../components/
 import { ApprovalsBar, initialPhoneNotices, NoticesBar } from '../components/Phone';
 import { shownInPane } from '../lib/approvals';
 import type { LibraryView } from '../components/LibraryNav';
-import { clearNewSessionDraft, isDraftPane, newDraftPane } from '../lib/draftPane';
+import { clearNewSessionDraft, isDraftPane, newDraftPane, setDraftFolder } from '../lib/draftPane';
 import { focusedFolder, newSessionDefaults } from '../lib/newSessionDefaults';
 import { columnsThatFit, splitterWidth, visibleColumns } from '../lib/paneWindow';
 import { readDraft } from '../lib/composerDraft';
+import { carryDraft } from '../lib/handoffCarry';
 import { maskEmails } from '../lib/format';
 import type { ApprovalOrigin } from '../components/Approvals';
 import { usePaneLimit } from '../lib/displayPanes';
@@ -34,6 +35,7 @@ import { parseHash, parseOpenKey, soloHash } from '../lib/route';
 import { api, ApiError } from '../api';
 import { allSessions, byUrgency, folderOf, projectKey, isUnseen, nextNeeds, sessionKey } from '../lib/status';
 import { useData, useSessionMeta, useSettings } from '../state/app';
+import { NOT_APPLIED } from '../state/settings';
 import type { AgentStatus, Approval, BoardProvider, BoardSession, LayoutPane, NoticesPage, PaneRef } from '../types';
 
 const Accounts = lazy(() => import('./Accounts').then(m => ({ default: m.Accounts })));
@@ -401,19 +403,41 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     [refreshBoard],
   );
 
+  /** A window of its own for one session: the desktop app opens it; a browser opens a tab. */
+  const openInWindow = useCallback((ref: PaneRef, x?: number, y?: number) => {
+    const browser = () => Boolean(window.open(soloHash(ref.provider, ref.id), '_blank'));
+    return api.openWindow(ref.provider, ref.id, x, y).then(r => r.ok || browser(), browser);
+  }, []);
+  const [blockedLink, setBlockedLink] = useState<PaneRef | null>(null);
+
+  /**
+   * Show a session without replacing a tab that holds unsent work. `false`: every tab is
+   * a terminal or holds such work, so there is no place for it.
+   */
+  const openKeeping = useCallback((ref: PaneRef): boolean => {
+    const { panes, focus: at } = layoutRef.current;
+    const here = panes[at];
+    // Closing a new-session tab deletes what was written in it.
+    const keep = panes.filter(pane => {
+      const draft = isDraftPane(pane) ? readDraft(pane.id) : undefined;
+      return Boolean(draft?.text.trim() || draft?.images.length);
+    }).map(paneKey);
+    const action: LayoutAction = { type: 'open', ref, keepFocused: Boolean(here && keep.includes(paneKey(here))), keep };
+    const shown = panes.some(pane => paneKey(pane) === paneKey(ref));
+    if (!shown && !phoneMode() && reduceLayout(paneLimit, layoutRef.current, action) === layoutRef.current) return false;
+    dispatch(action);
+    return true;
+  }, [paneLimit]);
   const open = useCallback(
     (ref: PaneRef) => {
       if (suppressClick.current) return;
       setLibraryView(null);
       expectArrival(ref);
-      const { panes, focus: at } = layoutRef.current;
-      const here = panes[at];
-      const draft = here && isDraftPane(here) ? readDraft(here.id) : undefined;
-      dispatch({ type: 'open', ref, keepFocused: Boolean(draft?.text.trim()) });
+      if (!openKeeping(ref)) void openInWindow(ref).then(opened => { if (!opened) setBlockedLink(ref); });
       // On a phone-sized screen the list covers the pane: get it out of the way.
       if (window.matchMedia('(max-width: 760px)').matches) dispatch({ type: 'sidebar', open: false });
     },
-    [expectArrival],
+    [expectArrival, openKeeping, openInWindow],
   );
   const approvalOrigin = useCallback((a: Approval): ApprovalOrigin | undefined => {
     const s = byKeyRef.current.get(`${a.provider}:${a.session_id}`);
@@ -463,14 +487,6 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     if (window.matchMedia('(max-width: 760px)').matches) dispatch({ type: 'sidebar', open: false });
   }, [layout.panes, focus, expectArrival, paneLimit]);
 
-  /** A window of its own for one session: the desktop app opens it; a browser opens a tab. */
-  const openInWindow = useCallback((ref: PaneRef, x?: number, y?: number) => {
-    const browser = () => Boolean(window.open(soloHash(ref.provider, ref.id), '_blank'));
-    return api.openWindow(ref.provider, ref.id, x, y).then(r => r.ok || browser(), browser);
-  }, []);
-
-  const [blockedLink, setBlockedLink] = useState<PaneRef | null>(null);
-  const fullOfTerminals = layout.panes.length >= paneLimit && layout.panes.every(isTerminal);
   useEffect(() => {
     if (!restored || !openParam) return;
     let active = true;
@@ -480,21 +496,18 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       window.dispatchEvent(new Event('hashchange'));
     };
     const ref = parseOpenKey(openParam);
-    if (ref && fullOfTerminals) {
+    if (ref && !openKeeping(ref)) {
       openInWindow(ref).then(opened => {
         if (!active) return;
         if (!opened) setBlockedLink(ref);
         consume();
       });
     } else {
-      if (ref) {
-        setLibraryView(null);
-        dispatch({ type: 'open', ref });
-      }
+      if (ref) setLibraryView(null);
       consume();
     }
     return () => { active = false; };
-  }, [restored, openParam, fullOfTerminals, openInWindow]);
+  }, [restored, openParam, openInWindow, openKeeping]);
 
   const openBranch = useCallback((next: PaneRef) => {
     if (layout.panes.length < paneLimit || layout.panes.some(p => paneKey(p) === paneKey(next))) addTab(next);
@@ -772,6 +785,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     if (index < 0) return;
     const { head } = conversations.get(paneKey(layout.panes[index]))!;
     expectArrival(head);
+    carryDraft(layout.panes[index] as PaneRef, head);
     dispatch({ type: 'follow', index, ref: head });
   }, [restored, layout.panes, conversations, expectArrival]);
   const toggleSidebar = useCallback(() => dispatch({ type: 'sidebar' }), []);
@@ -782,7 +796,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
     const explicit = typeof provider === 'string' ? provider as BoardProvider : undefined;
     const draft = newDraftPane(newSessionDefaults(settings, explicit).provider);
     const cwd = focusedFolder(focusedRef, focusedSession);
-    if (cwd) draftFolders.current.set(draft.id, cwd);
+    if (cwd) { draftFolders.current.set(draft.id, cwd); setDraftFolder(draft.id, cwd); }
     if (layout.panes.length < paneLimit) addTab(draft);
     else open(draft);
   }, [settings, layout.panes.length, paneLimit, addTab, open, focusedRef, focusedSession]);
@@ -874,7 +888,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
         <StateCard tone="error" title={t('state.offlineTitle')} body={t(needsLogin ? 'tx.reauth' : 'state.offlineBody')} action={{ label: t('common.retry'), onClick: board.refresh }} />
       </div>
     );
-  } else if (count === 0 && sessions.length === 0 && !phoneMode() && dashboard.data && dashboard.data.accounts.length === 0) {
+  } else if (count === 0 && !phoneMode() && dashboard.data && dashboard.data.accounts.length === 0) {
     main = <Onboarding />;
   } else if (sessions.length === 0 && count === 0) {
     main = (
@@ -960,7 +974,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       {/* On a phone the session list covers the main pane: answers go above everything. */}
       {phone && <ApprovalsBar initial={initialApprovals ?? undefined} />}
       {phone && <NoticesBar onOpen={open} initial={initialNotices ?? undefined} />}
-      {saveError && <p className="banner inline-error" role="alert">{t('common.failed', { msg: saveError })}</p>}
+      {saveError && <p className="banner inline-error" role="alert">{saveError === NOT_APPLIED ? t('set.notApplied') : t('common.failed', { msg: saveError })}</p>}
       <div className="workspace">
         {!solo && (
         <Sidebar

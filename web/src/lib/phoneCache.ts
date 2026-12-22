@@ -81,6 +81,11 @@ export const readPhoneConversation = (ref: PaneRef) => {
   const chat = read<CachedConversation>('chat');
   return chat?.ref.provider === ref.provider && chat.ref.id === ref.id ? chat : undefined;
 };
+/** The desktop no longer shares this conversation: its copy here goes too. */
+export function forgetPhoneConversation(ref: PaneRef) {
+  const creds = loadCreds();
+  if (creds && readPhoneConversation(ref)) try { localStorage.removeItem(snapshotKey(creds, 'chat')); } catch { /* Not available: nothing kept either. */ }
+}
 export function cachePhoneConversation(chat: CachedConversation) {
   // Keep the newest contiguous records, not the entire history. Preserve the
   // paging cursor so a cached window can still load the older records.

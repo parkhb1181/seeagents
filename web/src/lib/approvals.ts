@@ -13,7 +13,7 @@ export function approvalsFor(list: Approval[] | undefined, provider: string, id:
 
 /** The provider offers a session approval, and this is not a question. */
 export function canAllowAlways(a: Approval): boolean {
-  return a.source === 'owned' && a.allow_always === true && !a.questions;
+  return a.source === 'owned' && a.allow_always === true && !a.questions && !a.truncated;
 }
 
 // A pane can be open before its live feed has delivered a particular question.
@@ -82,7 +82,8 @@ export function answersComplete(questions: ApprovalQuestion[], picked: Picks, ty
  * choices' own order, then the typed text (which replaces a single pick).
  */
 export function buildAnswers(questions: ApprovalQuestion[], picked: Picks, typed: Typed): Record<string, string> {
-  const out: Record<string, string> = {};
+  // No prototype: a question named `__proto__` is an answer like any other.
+  const out: Record<string, string> = Object.create(null);
   for (const q of questions) {
     const labels = q.options.map((o) => o.label).filter((l) => answerOf(picked, q.question)?.includes(l));
     const text = typedOf(q, typed);

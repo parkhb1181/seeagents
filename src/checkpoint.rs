@@ -264,6 +264,22 @@ impl TempIndex {
             uuid::Uuid::new_v4().simple()
         )))
     }
+
+    /// One that starts as this index, for its owner only. The folder it is in belongs to
+    /// everybody and stays as it is.
+    pub(crate) fn holding(bytes: &[u8]) -> std::io::Result<TempIndex> {
+        use std::io::Write;
+        let index = TempIndex::new();
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(&index.0)?.write_all(bytes)?;
+        Ok(index)
+    }
 }
 
 impl Drop for TempIndex {

@@ -2,9 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { notesPrompt, parseDiff, type LineNote } from './diff';
 
 const store = new Map<string, string>();
+let full = false;
 vi.mock('./recoveryStorage', () => ({
   savedValue: (name: string) => { const raw = store.get(name); return raw === undefined ? undefined : JSON.parse(raw); },
-  saveValue: (name: string, value?: unknown) => { if (value === undefined) store.delete(name); else store.set(name, JSON.stringify(value)); },
+  newReceiptId: () => crypto.randomUUID(),
+  savedValueKey: (name: string) => 'key:' + name,
+  isUnsaved: () => full,
+  onRecoveryKey: () => () => {},
+  saveValue: (name: string, value?: unknown) => { if (full) return false; if (value === undefined) store.delete(name); else store.set(name, JSON.stringify(value)); },
 }));
 
 const note = (over: Partial<LineNote> = {}): LineNote => ({ path: 'a.ts', line: 2, removed: false, code: 'const b = 2;', note: 'why 2?', ...over });
@@ -33,6 +38,61 @@ describe('unsent review notes', () => {
     m.moveNotes('claude:a', 'codex:b');
     expect(m.readNotes('claude:a').size).toBe(0);
     expect([...m.readNotes('codex:b').keys()].sort()).toEqual(['a.ts:2', 'b.ts:1']);
+  });
+
+  it('stay where they are when the other session cannot save them', async () => {
+    const m = await load();
+    m.saveNotes('claude:a', new Map([['a.ts:2', note()]]));
+    full = true;
+    try { m.moveNotes('claude:a', 'codex:b'); } finally { full = false; }
+    const after = await load();
+    expect(after.readNotes('claude:a').size).toBe(1);
+    expect(after.readNotes('codex:b').size).toBe(0);
+  });
+
+  it('on the same line of both sessions become one note with both texts', async () => {
+    const m = await load();
+    m.saveNotes('claude:a', new Map([['a.ts:2', note({ note: 'old' })]]));
+    m.saveNotes('codex:b', new Map([['a.ts:2', note({ note: 'new' })]]));
+    m.moveNotes('claude:a', 'codex:b');
+    expect([...m.readNotes('codex:b').values()].map((n) => n.note)).toEqual(['new\n\nold']);
+    // Two notes saved for one line by an earlier version: neither is dropped.
+    const files = diff(' const a = 1;\n+const b = 2;\n const c = 3;\n');
+    const { placed, lost } = m.placeNotes(new Map([['a.ts:2', note({ note: 'x' })], ['a.ts:2#1', note({ note: 'y' })]]), files);
+    expect([...placed.values()].map((p) => p.note.note)).toEqual(['x']);
+    expect(lost.map((l) => l.note.note)).toEqual(['y']);
+  });
+
+  it('follow a change made in another window', async () => {
+    const [here, there] = [await load(), await load()];
+    here.saveNotes('claude:a', new Map([['a.ts:2', note()]]));
+    expect(there.readNotes('claude:a').size).toBe(1);
+    here.saveNotes('claude:a', new Map([['a.ts:2', note({ note: 'newer' })]]));
+    here.moveNotes('claude:a', 'codex:b');
+    there.otherWindowSaved('key:review-notes:claude:a');
+    there.moveNotes('claude:a', 'codex:b');
+    there.otherWindowSaved('key:review-notes:codex:b');
+    expect([...there.readNotes('codex:b').values()].map((n) => n.note)).toEqual(['newer']);
+  });
+
+  it('that could not be saved survive a change made in another window', async () => {
+    const m = await load();
+    full = true;
+    try {
+      m.saveNotes('claude:a', new Map([['a.ts:2', note()]]));
+      m.otherWindowSaved('key:review-notes:claude:a');
+      m.otherWindowSaved(null);
+      expect(m.readNotes('claude:a').size).toBe(1);
+    } finally { full = false; }
+  });
+
+  it('a new note on the old line of a moved note keeps both', async () => {
+    const { freeKey, placeNotes } = await load();
+    const notes = new Map([['a.ts:2', note()]]);
+    notes.set(freeKey(notes, 'a.ts:2'), note({ code: 'new2', note: 'and this?' }));
+    const { placed, lost } = placeNotes(notes, diff('+new\n+new2\n+const a = 1;\n+const b = 2;\n'));
+    expect(lost).toEqual([]);
+    expect([placed.get('a.ts:2')?.note.note, placed.get('a.ts:4')?.note.note]).toEqual(['and this?', 'why 2?']);
   });
 
   it('ignores stored data of another shape', async () => {

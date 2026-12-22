@@ -28,7 +28,7 @@ use super::registry::{self, Record, Role};
 use super::{clear_error, key, live, set_busy, set_error, terminate};
 use crate::models::ProviderKind;
 use crate::sessions::perm;
-use crate::sessions::{enriched_path, run_tracker};
+use crate::sessions::{StartFailed, enriched_path, run_tracker};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -396,6 +396,8 @@ pub(super) struct Owned {
     /// When the access token in its environment expires (a selected execution login):
     /// the process cannot renew it, so `send` starts a new one on a newer token first.
     login_expires: Option<i64>,
+    /// Started with `--prompt-suggestions`.
+    suggests: bool,
 }
 
 impl Owned {
@@ -737,11 +739,65 @@ fn end_process(run: &Owned) {
     run.shutdown.notify_one();
 }
 
+/// Whether this `claude` knows `--prompt-suggestions`: an older one refuses to start with
+/// it. The answer is looked up in the background, so a message never waits for it, and
+/// again when the file changes (an update).
+pub(crate) fn can_suggest(bin: &Path) -> bool {
+    type Known = HashMap<std::path::PathBuf, (Option<std::time::SystemTime>, bool)>;
+    static KNOWN: LazyLock<std::sync::Mutex<Known>> = LazyLock::new(Default::default);
+    // Test programs stand in for `claude` and know nothing of `--help`: a file says so.
+    if cfg!(test) {
+        return bin.with_file_name("suggests").exists();
+    }
+    let changed = std::fs::metadata(bin).and_then(|m| m.modified()).ok();
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, can)) = known.get(bin)
+        && *at == changed
+    {
+        return *can;
+    }
+    known.insert(bin.to_path_buf(), (changed, false));
+    let bin = bin.to_path_buf();
+    tokio::spawn(async move {
+        let can = knows_suggestions(&bin).await;
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        known.insert(bin, (changed, can));
+    });
+    false
+}
+
+async fn knows_suggestions(bin: &Path) -> bool {
+    let mut cmd = crate::platform::cli_command(bin);
+    cmd.arg("--help")
+        .env("PATH", enriched_path())
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let help = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output()).await;
+    matches!(help, Ok(Ok(out))
+        if String::from_utf8_lossy(&out.stdout).contains("--prompt-suggestions"))
+}
+
+/// Whether an idle process has to start again to suggest next messages, or to stop doing
+/// so. One that suggests is kept while an updated `claude` is being asked again.
+fn suggestions_changed(suggests: bool, wanted: bool, can: impl FnOnce() -> bool) -> bool {
+    if suggests { !wanted } else { wanted && can() }
+}
+
 const LOCAL_ARTIFACT_DENY: &str = "--disallowedTools=Artifact";
 
 fn restrict_claude_session(cli: Cli, args: &mut Vec<String>) {
     if cli == Cli::Claude && crate::settings::current().privacy.local_sessions_only {
         args.push(LOCAL_ARTIFACT_DENY.to_owned());
+    }
+}
+
+/// The user stopped the session before it took the message: nobody sends it again.
+fn stopped_first(why: &str) -> StartFailed {
+    StartFailed {
+        message: format!("the session was stopped before it took the message{why}"),
+        uncertain: false,
+        stopped: true,
     }
 }
 
@@ -756,7 +812,7 @@ pub async fn send(
     prompt: &str,
     mut args: Vec<String>,
     fork: bool,
-) -> Result<Sent, String> {
+) -> Result<Sent, StartFailed> {
     restrict_claude_session(cli, &mut args);
     let provider = cli.provider();
     let fork = fork && cli == Cli::Claude;
@@ -773,7 +829,7 @@ pub async fn send(
             .as_ref()
             .is_some_and(|(turns, stops)| turns.stops() != *stops)
         {
-            return Err("the session was stopped before it took the message".into());
+            return Err(stopped_first(""));
         }
         if registry::eviction_pending(&k) {
             return Err(
@@ -807,7 +863,7 @@ pub async fn send(
             drop(owned);
             dispatch = Some(gate.lock_owned().await);
             if turns.stops() != stops {
-                return Err("the session was stopped before it took the message".into());
+                return Err(stopped_first(""));
             }
             continue;
         }
@@ -841,7 +897,13 @@ pub async fn send(
         // Folders found later (`--add-dir`) never restart a running process.
         if (!same_choice(&run.args, &args)
             || dirs_differ(&run.args, &args)
-            || switch == Switch::Restart)
+            || switch == Switch::Restart
+            || cli == Cli::Claude
+                && suggestions_changed(
+                    run.suggests,
+                    crate::settings::current().sessions.prompt_suggestions,
+                    || can_suggest(bin),
+                ))
             && idle(&k, run)
         {
             if cli == Cli::Claude && profile.is_none() {
@@ -864,12 +926,19 @@ pub async fn send(
         let stops = in_turn.stops();
         if let Switch::Live(mode) = switch {
             drop(owned);
-            change_mode(&k, pid, &mode).await?;
+            let changed = change_mode(&k, pid, &mode).await;
             owned = OWNED.lock().await;
-            if in_turn.retired() || in_turn.stops() != stops {
-                return Err("the session was stopped before it took the message".into());
+            // A stop also ends the change: whatever that then says, nothing is tried again.
+            if in_turn.stops() != stops {
+                return Err(stopped_first(""));
+            }
+            changed?;
+            if in_turn.retired() {
+                return Err(stopped_first(""));
             }
         }
+        // The schedule of this message may have been deleted meanwhile.
+        crate::sessions::check_wanted()?;
         // Antigravity's results name no message (`spawn` writes its first one so too).
         let uuid = match cli {
             Cli::Claude => new_uuid(),
@@ -900,20 +969,19 @@ pub async fn send(
                 // Stopped while the write waited: the message is not started again
                 // in a new process.
                 if in_turn.stops() != stops {
-                    return Err(format!(
-                        "the session was stopped before it took the message: {e}"
-                    ));
+                    return Err(stopped_first(&format!(": {e}")));
                 }
                 tracing::warn!(key = %k, "owned session stdin failed ({e}); restarting it");
                 let_go(&k, pid).await;
                 if retry.is_some() {
-                    return Err(format!("could not reach the session: {e}"));
+                    return Err(format!("could not reach the session: {e}").into());
                 }
                 retry = Some((in_turn, stops));
             }
         }
     };
     let reservation = super::make_room(Some(&mut owned)).await?;
+    crate::sessions::check_wanted()?;
 
     live::sent(provider, &target, prompt);
     spawn(
@@ -1268,6 +1336,7 @@ async fn spawn(
         cmd.env(var, dir);
     }
     let login_expires = crate::provider_login::configure_login(&mut cmd, provider).await?;
+    let mut suggests = false;
     match cli {
         Cli::Claude => {
             let session = fork_to
@@ -1297,6 +1366,10 @@ async fn spawn(
                 "--permission-prompt-tool",
                 "stdio",
             ]);
+            suggests = crate::settings::current().sessions.prompt_suggestions && can_suggest(bin);
+            if suggests {
+                cmd.args(["--prompt-suggestions", "true"]);
+            }
             if let Some(id) = resume {
                 cmd.arg(format!("--resume={id}"));
             }
@@ -1331,6 +1404,8 @@ async fn spawn(
         cmd.current_dir(dir);
     }
     let name = cli_name(cli);
+    // Signing in took a while: the schedule may have been deleted.
+    crate::sessions::check_wanted()?;
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not start {name}: {e}"))?;
@@ -1364,6 +1439,7 @@ async fn spawn(
         args,
         in_turn: in_turn.clone(),
         login_expires,
+        suggests,
     };
     // Known now (resume / fork), or learned from the output (a new conversation):
     // then the reader holds the process until the id arrives and registers it.
@@ -2469,6 +2545,34 @@ mod process_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_claude_that_lists_suggestions_is_started_with_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("seeagents-help-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, help, can) in [
+            ("new", "--print --prompt-suggestions", true),
+            ("old", "--print", false),
+        ] {
+            let bin = dir.join(name);
+            std::fs::write(&bin, format!("#!/bin/sh\necho '{help}'\n")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(knows_suggestions(&bin).await, can, "{name}");
+        }
+        assert!(!knows_suggestions(&dir.join("missing")).await);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_process_restarts_when_suggestions_are_turned_on_or_off() {
+        assert!(suggestions_changed(true, false, || true));
+        assert!(suggestions_changed(false, true, || true));
+        assert!(!suggestions_changed(false, true, || false), "too old");
+        assert!(!suggestions_changed(true, true, || false), "just updated");
+        assert!(!suggestions_changed(false, false, || true));
+    }
 
     #[test]
     fn claude_user_message_is_one_stream_json_line() {

@@ -55,3 +55,39 @@ it('queues a long Unicode message with one encrypted copy and restores the compl
   expect(enqueue(key, { kind: 'message', text, payload: { provider: 'codex', session_id: 'long-queue', prompt: text } })).toBeTruthy();
   expect(queueEntries(key)[0]).toMatchObject({ text, payload: { prompt: text } });
 });
+
+it('says what is only in memory, and saves it once that is possible', async () => {
+  vi.useFakeTimers();
+  try {
+    const rows = new Map<string, string>([['seeagents.apiToken', 'fixture-login']]);
+    let full = false;
+    let key: string | undefined;
+    vi.stubGlobal('window', {});
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => rows.get(k) ?? null, removeItem: (k: string) => rows.delete(k),
+      setItem: (k: string, v: string) => { if (full) throw Error('quota'); rows.set(k, v); },
+    });
+    vi.stubGlobal('location', new URL('http://127.0.0.1:4747'));
+    vi.stubGlobal('fetch', vi.fn(async () => key ? Response.json({ key }) : new Response(null, { status: 500 })));
+    const storage = await import('./recoveryStorage');
+    const asked = storage.prepareRecovery();
+    storage.saveValue('draft:a', 'early');
+    expect(storage.isUnsaved('draft:a')).toBe(false);
+    // Asked in vain: closing the app now would lose it, and the screen says so.
+    await asked;
+    expect(storage.isUnsaved('draft:a')).toBe(true);
+    // Still so while it is asked again. The key comes after all: saved.
+    await vi.advanceTimersByTimeAsync(3000 * 60);
+    expect(storage.isUnsaved('draft:a')).toBe(true);
+    key = btoa('X'.repeat(32));
+    await storage.prepareRecovery();
+    expect(storage.isUnsaved('draft:a')).toBe(false);
+    expect(storage.savedValue('draft:a')).toBe('early');
+    full = true;
+    expect(storage.saveValue('draft:a', 'later')).toBe(false);
+    expect(storage.isUnsaved('draft:a')).toBe(true);
+    full = false;
+    storage.saveValue('draft:a', 'later');
+    expect(storage.isUnsaved('draft:a')).toBe(false);
+  } finally { vi.useRealTimers(); }
+});

@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { translate, type TKey } from '../i18n';
 import { PermissionMenu, PermissionPicker } from '../components/PermissionModes';
 import { api } from '../api';
-import { currentOption, newSessionPicks, optionLabel, optionTitle, readPermissionPreference, rememberPermissionPick, withPick, type PermAxis } from './perm';
+import { currentOption, isDangerous, newSessionPicks, rememberedPicks, optionLabel, optionTitle, readPermissionPreference, rememberPermissionPick, withPick, type PermAxis } from './perm';
 
 const opt = (id: string, level: 'safe' | 'caution' | 'danger') => ({ id, label: `L-${id}`, description: `D-${id}`, level });
 const claude: PermAxis[] = [
@@ -83,6 +83,15 @@ describe('new session permission draft', () => {
     expect(newSessionPicks(codex, { approval: 'auto-review', sandbox: 'workspace-write', mode: 'plan' }))
       .toEqual({ approval: 'auto-review', sandbox: 'workspace-write' });
     expect(newSessionPicks(codex, { approval: 'removed', sandbox: 'removed' })).toEqual({});
+  });
+
+  it('never starts a new session with a remembered choice that asks for nothing', () => {
+    expect(rememberedPicks(claude, { mode: 'bypassPermissions' })).toEqual({});
+    expect(rememberedPicks(claude, { mode: 'acceptEdits' })).toEqual({ mode: 'acceptEdits' });
+    expect(rememberedPicks(codex, { approval: 'never', sandbox: 'workspace-write' })).toEqual({ sandbox: 'workspace-write' });
+    expect(isDangerous(codex, 'sandbox', 'danger-full-access')).toBe(true);
+    // Picked for this very session, it holds.
+    expect(newSessionPicks(claude, { mode: 'bypassPermissions' })).toEqual({ mode: 'bypassPermissions' });
   });
 
   it('remembers choices separately by provider and axis, including after a provider switch', () => {

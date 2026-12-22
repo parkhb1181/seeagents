@@ -45,6 +45,42 @@ IFS= read -r finish
 }
 
 #[tokio::test]
+async fn a_claude_that_learns_to_suggest_is_restarted_and_its_suggestion_shown() {
+    let fake = FakeClaude::new(
+        r#"
+printf '%s\n' "$*" >> args
+IFS= read -r line
+printf '%s\n' '{"type":"system","subtype":"session_state_changed","state":"running"}'
+case "$*" in *--prompt-suggestions*)
+printf '%s\n' '{"type":"prompt_suggestion","suggestion":"run the tests"}';; esac
+printf '%s\n' '{"type":"system","subtype":"session_state_changed","state":"idle"}'
+IFS= read -r finish
+"#,
+    );
+    let p = ProviderKind::Claude;
+    let pane = live::subscribe(p, &fake.id);
+    fake.start("first").await;
+    wait_for("the first turn to end", || !is_busy(p, &fake.id)).await;
+    assert_eq!(pane.borrow().suggestion, None);
+    // Updated meanwhile.
+    fs::write(fake.dir.join("suggests"), "").unwrap();
+    fake.send("second").await;
+    wait_for("the suggestion", || {
+        pane.borrow().suggestion.as_deref() == Some("run the tests")
+    })
+    .await;
+    let args = fs::read_to_string(fake.dir.join("args")).unwrap();
+    let with: Vec<_> = args
+        .lines()
+        .map(|line| line.contains("--prompt-suggestions true"))
+        .collect();
+    assert_eq!(with, [false, true]);
+    wait_for("the second turn to end", || !is_busy(p, &fake.id)).await;
+    fake.send("finish").await;
+    fake.wait_exit().await;
+}
+
+#[tokio::test]
 async fn a_stale_idle_does_not_make_stop_skip_the_next_message() {
     let fake = FakeClaude::new(
         r#"
@@ -248,7 +284,11 @@ sleep 30
         .await
         .expect("the send never returned")
         .unwrap();
-    assert!(sent.is_err(), "the stopped message was sent again");
+    // A schedule tells this from a failure it may try again.
+    assert!(
+        sent.is_err_and(|e| e.stopped),
+        "the stopped message was sent again"
+    );
     fake.wait_exit().await;
     assert!(!holds(ProviderKind::Claude, &fake.id).await);
     let runs = fs::read_to_string(fake.dir.join("runs")).unwrap();
@@ -293,6 +333,7 @@ printf '%s\n' "$msg" > accepted
             .await
             .err()
             .unwrap()
+            .message
             .contains("denied")
     );
     assert!(
@@ -321,19 +362,23 @@ async fn stdout_eof_reaps_a_process_waiting_on_stdin() {
 
 #[tokio::test]
 async fn a_stopped_mode_change_does_not_dispatch_or_restart() {
-    let fake = FakeClaude::new(
-        r#"
+    tokio::join!(stop_mode_change("success"), stop_mode_change("error"));
+}
+
+/// Claude answers the mode change (with `answer`) only after the user stopped the session.
+async fn stop_mode_change(answer: &str) {
+    let script = r#"
 echo run >> runs
 IFS= read -r first
 IFS= read -r req
 printf '%s\n' "$req" > pending
 IFS= read -r interrupt
 id=$(printf '%s' "$req" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
-printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$id"
+printf '{"type":"control_response","response":{"subtype":"ANSWER","request_id":"%s"}}\n' "$id"
 IFS= read -r finish
 printf '%s\n' "$finish" > final
-"#,
-    );
+"#;
+    let fake = FakeClaude::new(&script.replace("ANSWER", answer));
     fake.start("first").await;
     let bin = fake.dir.join("claude");
     let send_pending = send(
@@ -349,7 +394,7 @@ printf '%s\n' "$finish" > final
         fake.read_json("pending").await;
         assert!(stop(ProviderKind::Claude, &fake.id).await);
     });
-    assert!(result.is_err());
+    assert!(result.is_err_and(|e| e.stopped), "{answer}");
     fake.send("finish").await;
     assert_eq!(
         fake.read_json("final").await["message"]["content"][0]["text"],

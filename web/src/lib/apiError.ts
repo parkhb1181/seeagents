@@ -17,6 +17,18 @@ const GENERIC = new Set([
 /** Codes whose meaning the UI already has a sentence for. */
 const KNOWN: Record<string, TKey> = {
   session_not_shared: 'phoneApp.notShared',
+  start_unconfirmed: 'library.err.startUnconfirmed',
+  start_pending: 'library.err.startPending',
+  push_changed: 'git.pushChanged',
+  no_push_target: 'git.noPushTarget',
+  still_staged: 'git.stillStaged',
+  already_starting: 'library.err.starting',
+  quota_account_busy: 'gpt.busy',
+  'Wait for active Codex work to finish before changing the GPT account.': 'gpt.busy',
+  quota_account_native_open: 'gpt.nativeOpen',
+  quota_account_reconnect: 'gpt.reconnect',
+  quota_account_unavailable: 'gpt.unavailable',
+  quota_account_unreadable: 'gpt.unreadable',
 };
 
 /**

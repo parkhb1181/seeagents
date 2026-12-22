@@ -43,6 +43,7 @@ export function ClaudeCliLogin({ onDone, onCancel }: { onDone: () => void; onCan
         s => {
           if (!active) return;
           if (s.status === 'completed') { setEmail(s.email ?? ''); onDone(); }
+          else if (s.status === 'by_hand') setError(t('add.claudeCliByHand', { email: maskEmail(s.email ?? '', settings.privacy.mask) }));
           else timer = setTimeout(poll, 2000);
         },
         e => {
@@ -54,7 +55,7 @@ export function ClaudeCliLogin({ onDone, onCancel }: { onDone: () => void; onCan
     };
     timer = setTimeout(poll, 2000);
     return () => { active = false; clearTimeout(timer); };
-  }, [start, email, onDone, t]);
+  }, [start, email, onDone, t, settings.privacy.mask]);
 
   const cancel = () => {
     if (start && !email) void api.cancelClaudeLogin(start.id).catch(() => {});

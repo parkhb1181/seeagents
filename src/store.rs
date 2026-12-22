@@ -44,6 +44,18 @@ fn preserve_discovered_fields(account: &mut AccountRecord, previous: &AccountRec
     }
 }
 
+/// Another folder can hold an older token of the same Claude login: the one that lasts
+/// longer stays. A token that does not say how long it lasts replaces only an expired one.
+fn keep_longer_login(account: &mut AccountRecord, previous: &AccountRecord) {
+    let expires = |a: &AccountRecord| a.credentials.as_ref().and_then(|c| c.expires_at);
+    if account.provider == crate::models::ProviderKind::Claude
+        && let Some(old) = expires(previous)
+        && old > expires(account).unwrap_or_else(|| chrono::Utc::now().timestamp())
+    {
+        account.credentials.clone_from(&previous.credentials);
+    }
+}
+
 fn legacy_local_login(old: &AccountRecord, new: &AccountRecord) -> bool {
     use crate::models::{AccountSource, ProviderKind};
     if old.source != AccountSource::LocalAuto
@@ -158,12 +170,48 @@ fn read_store(path: &Path) -> io::Result<PersistedStore> {
     let Some(raw) = read_optional(path)? else {
         return Ok(PersistedStore::default());
     };
-    match serde_json::from_slice(&raw) {
-        Ok(data) => Ok(data),
+    let mut store = match serde_json::from_slice(&raw) {
+        Ok(data) => data,
         Err(_) => {
             back_up_corrupt(path, &raw)?;
-            Ok(salvage_store(&raw))
+            salvage_store(&raw)
         }
+    };
+    keep_phones_out(&mut store.settings);
+    Ok(store)
+}
+
+/// Settings that could not be read. Local session mode may have been on, and paired
+/// phones are remembered elsewhere: they must not see more than before.
+fn unread_settings() -> serde_json::Value {
+    serde_json::json!({ "privacy": { "localSessionsOnly": true } })
+}
+
+/// The same for settings of which only the privacy part is damaged.
+fn keep_phones_out(settings: &mut serde_json::Value) {
+    let damaged = match settings {
+        serde_json::Value::Null => false,
+        serde_json::Value::Object(map) => match map.get("privacy") {
+            None => false,
+            Some(serde_json::Value::Object(privacy)) => privacy
+                .get("localSessionsOnly")
+                .is_some_and(|v| !v.is_boolean()),
+            Some(_) => true,
+        },
+        _ => true,
+    };
+    if !damaged {
+        return;
+    }
+    if let Some(privacy) = settings
+        .get_mut("privacy")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        privacy.insert("localSessionsOnly".into(), true.into());
+    } else if let Some(map) = settings.as_object_mut() {
+        map.insert("privacy".into(), unread_settings()["privacy"].take());
+    } else {
+        *settings = unread_settings();
     }
 }
 
@@ -172,25 +220,20 @@ fn read_store(path: &Path) -> io::Result<PersistedStore> {
 fn salvage_store(raw: &[u8]) -> PersistedStore {
     let mut store = PersistedStore::default();
     let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(raw) else {
+        store.settings = unread_settings();
         return store;
     };
     for (key, value) in map {
-        if key == "accounts" {
-            let serde_json::Value::Array(items) = value else {
+        match key.as_str() {
+            "accounts" => {
+                store.accounts = readable_items(value, "accounts");
                 continue;
-            };
-            let total = items.len();
-            store.accounts = items
-                .into_iter()
-                .filter_map(|item| serde_json::from_value(item).ok())
-                .collect();
-            if store.accounts.len() < total {
-                tracing::warn!(
-                    skipped = total - store.accounts.len(),
-                    "unreadable stored accounts skipped"
-                );
             }
-            continue;
+            "removed_logins" => {
+                store.removed_logins = readable_items(value, "removed logins");
+                continue;
+            }
+            _ => {}
         }
         let Ok(part) = serde_json::from_value::<PersistedStore>(serde_json::json!({ &key: value }))
         else {
@@ -205,6 +248,29 @@ fn salvage_store(raw: &[u8]) -> PersistedStore {
         }
     }
     store
+}
+
+/// The items of a damaged list that still parse.
+fn readable_items<T: serde::de::DeserializeOwned>(
+    value: serde_json::Value,
+    what: &'static str,
+) -> Vec<T> {
+    let serde_json::Value::Array(items) = value else {
+        return Vec::new();
+    };
+    let total = items.len();
+    let kept: Vec<T> = items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value(item).ok())
+        .collect();
+    if kept.len() < total {
+        tracing::warn!(
+            what,
+            skipped = total - kept.len(),
+            "unreadable stored items skipped"
+        );
+    }
+    kept
 }
 
 pub(crate) fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -267,6 +333,26 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// Delete the copy of a login made for sessions; none is fine.
+pub(crate) fn remove_login_copy(path: &Path) {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!(kind = ?e.kind(), "the login copy of a deleted account is still there");
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_login_copy_is_removed_once() {
+    let file = std::env::temp_dir().join(format!("seeagents-copy-{}", uuid::Uuid::new_v4()));
+    std::fs::write(&file, "x").unwrap();
+    remove_login_copy(&file);
+    remove_login_copy(&file);
+    assert!(!file.exists());
+}
+
 /// `create_dir_all`, then owner-only (0700) on Unix. A failure to restrict is an error.
 pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
@@ -320,7 +406,11 @@ impl Store {
             Ok(data) => (data, None),
             Err(error) => {
                 tracing::error!(%error, "cannot safely load account store; writes are disabled");
-                (PersistedStore::default(), Some(error.to_string()))
+                let store = PersistedStore {
+                    settings: unread_settings(),
+                    ..Default::default()
+                };
+                (store, Some(error.to_string()))
             }
         };
         Self {
@@ -380,7 +470,7 @@ impl Store {
     }
 
     pub async fn upsert_account(&self, account: AccountRecord) -> Result<AccountRecord, String> {
-        self.merge_account(account, false)
+        self.merge_account(account, false, false)
             .await
             .map(|result| result.expect("ordinary upsert cannot skip an account").0)
     }
@@ -390,7 +480,18 @@ impl Store {
         &self,
         account: AccountRecord,
     ) -> Result<Option<bool>, String> {
-        self.merge_account(account, true)
+        self.merge_account(account, true, false)
+            .await
+            .map(|result| result.map(|(_, added)| added))
+    }
+
+    /// `merge_discovered_account` for a search nobody asked for: an account the user
+    /// removed, even while the search ran, stays removed (`None`).
+    pub async fn merge_found_account(
+        &self,
+        account: AccountRecord,
+    ) -> Result<Option<bool>, String> {
+        self.merge_account(account, true, true)
             .await
             .map(|result| result.map(|(_, added)| added))
     }
@@ -399,9 +500,14 @@ impl Store {
         &self,
         mut account: AccountRecord,
         discovery: bool,
+        unasked: bool,
     ) -> Result<Option<(AccountRecord, bool)>, String> {
         let guard = self.data.clone().write_owned().await;
         let mut staged = guard.clone();
+        // Before the ids are compared: another login of the same app may have this one's.
+        if unasked && staged.removed_logins.iter().any(|r| r.matches(&account)) {
+            return Ok(None);
+        }
         let added;
         if let Some(existing) = staged.accounts.iter_mut().find(|a| a.id == account.id) {
             added = false;
@@ -410,6 +516,7 @@ impl Store {
             let unsynced = discovery && account.last_synced_at.is_none();
             if discovery {
                 preserve_discovered_fields(&mut account, existing);
+                keep_longer_login(&mut account, existing);
                 if unsynced {
                     account.last_synced_at = existing.last_synced_at;
                     if account.last_error.is_none() {
@@ -434,6 +541,7 @@ impl Store {
             account.id = previous.id.clone();
             added = false;
             preserve_discovered_fields(&mut account, previous);
+            keep_longer_login(&mut account, previous);
             if account.last_error.is_some() || account.last_synced_at.is_none() {
                 keep_last_reading(&mut account, previous);
             }
@@ -441,6 +549,9 @@ impl Store {
         } else {
             added = true;
             staged.accounts.push(account.clone());
+        }
+        if !unasked {
+            staged.removed_logins.retain(|r| !r.matches(&account));
         }
         self.commit(guard, staged).await?;
         Ok(Some((account, added)))
@@ -464,14 +575,45 @@ impl Store {
         Ok(updated)
     }
 
-    pub async fn delete_account(&self, id: &str) -> Result<bool, String> {
+    /// `in_use`: accounts new sessions run on. One of those only goes when it is `id` itself.
+    /// Returns every account that went, none when there is no `id`.
+    pub async fn delete_account(&self, id: &str, in_use: &[String]) -> Result<Vec<String>, String> {
         let guard = self.data.clone().write_owned().await;
         let mut staged = guard.clone();
-        let before = staged.accounts.len();
-        staged.accounts.retain(|a| a.id != id);
-        let removed = staged.accounts.len() < before;
-        if removed {
-            staged.account_profiles.remove(id);
+        let mut removed = Vec::new();
+        if staged.accounts.iter().any(|a| a.id == id) {
+            use crate::models::{RemovedLogin, is_duplicate_login, same_login};
+            let shown = guard.accounts.iter().find(|a| a.id == id);
+            staged.accounts.retain(|a| a.id != id);
+            // The same login found on this computer was hidden behind this account: it goes
+            // too, or it would take its place in the list at once. Only when it is known to be
+            // the same one: an account that never told who it is may be another.
+            let left = staged.accounts.clone();
+            let hidden: Vec<_> = left
+                .iter()
+                .filter(|a| {
+                    !is_duplicate_login(a, &left)
+                        && is_duplicate_login(a, &guard.accounts)
+                        && shown.is_some_and(|gone| same_login(a, gone))
+                })
+                .collect();
+            // Two workspaces of one address: nothing says which of them this account was.
+            let one = hidden
+                .iter()
+                .all(|a| hidden.iter().all(|b| a.id == b.id || same_login(a, b)));
+            staged
+                .accounts
+                .retain(|a| !one || in_use.contains(&a.id) || !hidden.iter().any(|h| h.id == a.id));
+            for gone in &guard.accounts {
+                if staged.accounts.iter().any(|a| a.id == gone.id) {
+                    continue;
+                }
+                let login = RemovedLogin::of(gone);
+                staged.removed_logins.retain(|r| *r != login);
+                staged.removed_logins.push(login);
+                staged.account_profiles.remove(&gone.id);
+                removed.push(gone.id.clone());
+            }
             self.commit(guard, staged).await?;
         }
         Ok(removed)
@@ -525,31 +667,46 @@ impl Store {
         settings::from_stored(&self.data.read().await.settings)
     }
 
+    /// Whether the store says what phones may see; not in a new one, or one that lost it.
+    pub async fn phone_scope_known(&self) -> bool {
+        self.data
+            .read()
+            .await
+            .settings
+            .pointer("/privacy/localSessionsOnly")
+            .is_some_and(serde_json::Value::is_boolean)
+    }
+
     /// Deep-merge `patch` into the saved settings, validate, save. All or nothing.
     #[cfg(test)]
     pub async fn update_settings(
         &self,
         patch: &serde_json::Value,
     ) -> Result<Settings, SettingsUpdateError> {
-        self.update_settings_then(patch, |_| {})
+        self.update_settings_then(patch, |_, _| {})
             .await
             .map(|(_, next)| next)
     }
 
-    /// `update_settings`, returning the settings it replaced and handing the saved ones
-    /// to `apply` under the store lock, so concurrent patches apply in save order.
+    /// Go on with these settings though they could not be saved: the next save has them.
+    pub async fn assume_settings(&self, settings: &Settings) {
+        self.data.write().await.settings = settings.to_value();
+    }
+
+    /// `update_settings`, returning the settings it replaced and handing those and the saved
+    /// ones to `apply` under the store lock, so concurrent patches apply in save order.
     pub async fn update_settings_then(
         &self,
         patch: &serde_json::Value,
-        apply: impl FnOnce(Settings) + Send + 'static,
+        apply: impl FnOnce(&Settings, Settings) + Send + 'static,
     ) -> Result<(Settings, Settings), SettingsUpdateError> {
         let guard = self.data.clone().write_owned().await;
         let mut staged = guard.clone();
         let current = settings::from_stored(&guard.settings);
         let next = settings::apply_patch(&current, patch).map_err(SettingsUpdateError::Invalid)?;
         staged.settings = next.to_value();
-        let applied = next.clone();
-        self.commit_then(guard, staged, move || apply(applied))
+        let (before, applied) = (current.clone(), next.clone());
+        self.commit_then(guard, staged, move || apply(&before, applied))
             .await
             .map_err(SettingsUpdateError::Storage)?;
         Ok((current, next))
@@ -563,6 +720,22 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("seeagents-store-{tag}-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[tokio::test]
+    async fn settings_that_could_not_be_saved_come_with_the_next_change() {
+        let dir = temp_dir("assumed");
+        let store = Store::load_from(&dir);
+        let mut limited = store.settings().await;
+        limited.privacy.local_sessions_only = true;
+        store.assume_settings(&limited).await;
+        store
+            .update_settings(&json!({"phoneSessions": ["claude:a"]}))
+            .await
+            .unwrap();
+        let saved = Store::load_from(&dir).settings().await;
+        assert!(saved.privacy.local_sessions_only);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -693,6 +866,7 @@ mod tests {
                     {"id": "bad", "provider": "nope"}
                 ],
                 "account_profiles": {"good": "p"},
+                "removed_logins": [{"id": "gone", "provider": "claude"}, {"provider": 1}],
                 "notifications": "junk",
                 "settings": {"theme": "dark"}
             })
@@ -703,6 +877,8 @@ mod tests {
         let data = store.data.try_read().unwrap().clone();
         assert_eq!(data.accounts.len(), 1);
         assert_eq!(data.accounts[0].id, "good");
+        assert_eq!(data.removed_logins.len(), 1);
+        assert_eq!(data.removed_logins[0].id, "gone");
         assert_eq!(
             data.account_profiles.get("good").map(String::as_str),
             Some("p")
@@ -718,13 +894,49 @@ mod tests {
         let store = Store::load_from(&dir);
         let (seen_tx, seen_rx) = std::sync::mpsc::channel();
         let (old, new) = store
-            .update_settings_then(&json!({"theme": "dark"}), move |s| {
+            .update_settings_then(&json!({"theme": "dark"}), move |_, s| {
                 seen_tx.send(s.theme).unwrap();
             })
             .await
             .unwrap();
         assert_eq!((old.theme.as_str(), new.theme.as_str()), ("system", "dark"));
         assert_eq!(seen_rx.try_recv().unwrap(), "dark");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn deleting_a_manual_account_keeps_two_workspaces_of_its_address() {
+        let dir = temp_dir("workspaces");
+        let store = Store::load_from(&dir);
+        let add = |id: &str, source: &str, workspace: Option<&str>| {
+            serde_json::from_value::<AccountRecord>(json!({
+                "id": id, "provider": "codex", "source": source, "label": id,
+                "email": "one@example.invalid", "enabled": true,
+                "credentials": workspace.map(|w| json!({ "external_account_id": w }))
+            }))
+            .unwrap()
+        };
+        for account in [
+            add("a", "local_auto", Some("a")),
+            add("b", "local_auto", Some("b")),
+        ] {
+            store.upsert_account(account).await.unwrap();
+        }
+        // Also when sessions run on one of them.
+        for in_use in [vec![], vec!["a".to_owned()]] {
+            let by_hand = add("by-hand", "manual", None);
+            store.upsert_account(by_hand).await.unwrap();
+            assert!(
+                !store
+                    .delete_account("by-hand", &in_use)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let left = store.snapshot().await.accounts;
+            let ids: Vec<_> = left.iter().map(|a| a.id.as_str()).collect();
+            assert_eq!(ids, ["a", "b"]);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -752,7 +964,44 @@ mod tests {
                 .map(String::as_str),
             Some("test-profile")
         );
-        assert!(reopened.delete_account("test-profile").await.unwrap());
+        assert!(
+            !reopened
+                .delete_account("test-profile", &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // A search on its own must not bring the login back; connecting it again does.
+        let found = |email: &str| {
+            serde_json::from_value::<AccountRecord>(json!({
+                "id": "claude-local-account-x", "provider": "claude", "source": "local_auto",
+                "label": "Test", "email": email, "enabled": true
+            }))
+            .unwrap()
+        };
+        let removed = Store::load_from(&dir).snapshot().await.removed_logins;
+        assert!(
+            removed
+                .iter()
+                .any(|r| r.matches(&found("Test@example.invalid")))
+        );
+        assert!(
+            !removed
+                .iter()
+                .any(|r| r.matches(&found("other@example.invalid")))
+        );
+        // Removed while a search that had already found it was still running.
+        let late = reopened
+            .merge_found_account(found("test@example.invalid"))
+            .await;
+        assert_eq!(late.unwrap(), None);
+        assert!(reopened.snapshot().await.accounts.is_empty());
+        assert_eq!(reopened.snapshot().await.removed_logins.len(), 1);
+        reopened
+            .merge_discovered_account(found("test@example.invalid"))
+            .await
+            .unwrap();
+        assert!(reopened.snapshot().await.removed_logins.is_empty());
         assert!(
             Store::load_from(&dir)
                 .snapshot()
@@ -760,6 +1009,157 @@ mod tests {
                 .account_profiles
                 .is_empty()
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_search_never_replaces_a_login_by_an_older_or_a_removed_one() {
+        let dir = temp_dir("older-login");
+        let store = Store::open(dir.join("store.json"));
+        let login = |provider: &str, id: &str, email: &str, expires: i64| -> AccountRecord {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "label": id, "provider": provider, "source": "local_auto",
+                "enabled": true, "email": email,
+                "credentials": { "access_token": format!("t{expires}"), "expires_at": expires },
+            }))
+            .unwrap()
+        };
+        let token = async |id: &str| {
+            let accounts = store.snapshot().await.accounts;
+            let account = accounts.into_iter().find(|a| a.id == id).unwrap();
+            (account.email, account.credentials.unwrap().expires_at)
+        };
+        let claude = |expires| login("claude", "c", "c@example.invalid", expires);
+        for expires in [20, 10] {
+            store.merge_found_account(claude(expires)).await.unwrap();
+            assert_eq!(token("c").await.1, Some(20));
+        }
+        store.merge_found_account(claude(30)).await.unwrap();
+        assert_eq!(token("c").await.1, Some(30));
+        // One that does not say how long it lasts replaces an expired login only.
+        let mut open_ended = claude(1);
+        open_ended.credentials.as_mut().unwrap().expires_at = None;
+        store.merge_found_account(open_ended.clone()).await.unwrap();
+        assert_eq!(token("c").await.1, None);
+        let later = chrono::Utc::now().timestamp() + 3600;
+        store.merge_found_account(claude(later)).await.unwrap();
+        store.merge_found_account(open_ended).await.unwrap();
+        assert_eq!(token("c").await.1, Some(later));
+
+        // Also when an entry with an id of an earlier version is taken over.
+        let local = |id: &str, expires| {
+            let mut found = login("claude", id, "old@example.invalid", expires);
+            found.credentials.as_mut().unwrap().external_account_id = Some("acct".into());
+            found
+        };
+        store
+            .merge_found_account(local("claude-local-1", 20))
+            .await
+            .unwrap();
+        store
+            .merge_found_account(local("claude-local-account-1", 10))
+            .await
+            .unwrap();
+        assert_eq!(token("claude-local-1").await.1, Some(20));
+
+        // Found on this computer first, then added by hand: removed together.
+        let mut manual = login("claude", "by-hand", "c@example.invalid", 1);
+        manual.source = crate::models::AccountSource::Manual;
+        let by_hand = manual.clone();
+        // Sessions run on the one found here: it stays, and shows again.
+        store.upsert_account(manual).await.unwrap();
+        let in_use = ["c".to_owned()];
+        assert!(
+            !store
+                .delete_account("by-hand", &in_use)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let left = store.snapshot().await.accounts;
+        assert!(left.iter().any(|a| a.id == "c") && left.iter().all(|a| a.id != "by-hand"));
+        store.upsert_account(by_hand).await.unwrap();
+        let mut gone = store.delete_account("by-hand", &[]).await.unwrap();
+        gone.sort();
+        assert_eq!(gone, ["by-hand", "c"]);
+        let left = store.snapshot().await.accounts;
+        assert!(left.iter().all(|a| a.id != "c" && a.id != "by-hand"));
+        assert!(left.iter().any(|a| a.id == "claude-local-1"));
+        let found = store.merge_found_account(claude(later)).await;
+        assert_eq!(found.unwrap(), None);
+
+        // Both logins of the app are found under one id.
+        let app = |email| login("antigravity", "app", email, 1);
+        store
+            .upsert_account(app("a@example.invalid"))
+            .await
+            .unwrap();
+        store.delete_account("app", &[]).await.unwrap();
+        let other = store.merge_found_account(app("b@example.invalid")).await;
+        assert_eq!(other.unwrap(), Some(true));
+        let removed = store.merge_found_account(app("a@example.invalid")).await;
+        assert_eq!(removed.unwrap(), None);
+        let kept = Some("b@example.invalid".to_owned());
+        assert_eq!(token("app").await.0, kept);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_account_that_never_said_who_it_is_stays_when_another_is_removed() {
+        let dir = temp_dir("unknown-login");
+        std::fs::create_dir_all(&dir).unwrap();
+        let account = |id: &str, email: Option<&str>| {
+            json!({ "id": id, "provider": "antigravity", "source": "local_auto",
+                "label": "Test", "email": email, "enabled": true })
+        };
+        let agy = crate::providers::antigravity::AGY_ACCOUNT_ID;
+        let store = json!({ "accounts": [
+            account(agy, Some("a@example.invalid")),
+            account("keychain", None),
+            account("same", Some("A@example.invalid")),
+        ] });
+        std::fs::write(dir.join("store.json"), store.to_string()).unwrap();
+        let store = Store::load_from(&dir);
+        assert!(!store.delete_account(agy, &[]).await.unwrap().is_empty());
+        let left = store.snapshot().await.accounts;
+        assert_eq!(
+            left.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            ["keychain"]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_settings_never_open_sessions_to_phones() {
+        let dir = temp_dir("lost-settings");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("store.json");
+        let local = |settings: &serde_json::Value| {
+            settings::from_stored(settings).privacy.local_sessions_only
+        };
+        let read = |raw: &str| {
+            std::fs::write(&file, raw).unwrap();
+            local(&read_store(&file).unwrap().settings)
+        };
+        assert!(read(r#"{"accounts":[],"settings":{"privacy":{"localSessi"#));
+        assert!(read(r#"{"settings":[1]}"#));
+        assert!(read(r#"{"settings":{"privacy":7}}"#));
+        assert!(read(
+            r#"{"settings":{"privacy":{"localSessionsOnly":"x"}}}"#
+        ));
+        assert!(read(
+            r#"{"settings":{"privacy":{"localSessionsOnly":true,"mask":"x"}}}"#
+        ));
+        // Readable settings are taken as they are.
+        assert!(!read(r#"{"accounts":5,"settings":{"theme":"dark"}}"#));
+        assert!(!read(
+            r#"{"settings":{"privacy":{"localSessionsOnly":false}}}"#
+        ));
+        // The file cannot be read at all.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let store = Store::open(file.clone());
+        assert!(local(&store.data.try_read().unwrap().settings));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -913,7 +1313,7 @@ mod tests {
         store.upsert_account(account).await.unwrap();
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert!(store.delete_account("test").await.is_err());
+        assert!(store.delete_account("test", &[]).await.is_err());
         assert_eq!(store.snapshot().await.accounts.len(), 1);
         std::fs::remove_dir(&path).unwrap();
         store

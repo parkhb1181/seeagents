@@ -467,6 +467,13 @@ describe('unsent work and handed-off conversations', () => {
     expect(reduceLayout(1, alone, { type: 'open', ref: ref('x'), keepFocused: true })).toBe(alone);
   });
 
+  it('at the pane limit leaves the other tabs with unsent text alone too', () => {
+    const full = withPanes(['draft:1', 'draft:2', 'a']);
+    const keep = ['draft:1', 'draft:2'].map(id => paneKey(ref(id)));
+    const s = reduceLayout(3, full, { type: 'open', ref: ref('x'), keepFocused: true, keep });
+    expect(ids(s)).toEqual(['draft:1', 'draft:2', 'x']);
+  });
+
   it('follows a handoff once when both sessions are open, instead of swapping them forever', () => {
     const s = run(withPanes(['old', 'new', 'c'], 0), { type: 'follow', index: 0, ref: ref('new') });
     expect(ids(s)).toEqual(['new', 'c']);
@@ -476,4 +483,12 @@ describe('unsent work and handed-off conversations', () => {
     expect(other.panes[other.focus].id).toBe('c');
     expect(ids(run(withPanes(['old', 'c']), { type: 'follow', index: 0, ref: ref('new') }))).toEqual(['new', 'c']);
   });
+});
+
+it('has no place for a session when every tab is a terminal or holds unsent work', () => {
+  const state = { ...EMPTY_LAYOUT, panes: [{ provider: 'terminal', id: 't' }, { provider: 'claude', id: 'draft' }], focus: 1 } as Parameters<typeof reduceLayout>[1];
+  const ref = { provider: 'codex', id: 'x' } as const;
+  // The same state tells the workspace to open a window instead.
+  expect(reduceLayout(2, state, { type: 'open', ref, keepFocused: true, keep: ['claude:draft'] })).toBe(state);
+  expect(reduceLayout(2, state, { type: 'open', ref })).not.toBe(state);
 });

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { ApiError, isNotShared } from '../api';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { api, ApiError, isNotShared } from '../api';
 import { translate, type TFn } from '../i18n';
 import { describeError, errorText, isRawMessage } from './apiError';
 import { scheduleError } from './schedule';
@@ -60,6 +60,24 @@ describe('describeError', () => {
     expect(scheduleError(ko, new ApiError(400, 'too_many'))).toBe(translate('ko', 'library.err.tooMany'));
     expect(scheduleError(ko, new ApiError(404, 'not found'))).toBe(translate('ko', 'common.failed', { msg: translate('ko', 'apiError.notFound') }));
   });
+});
+
+describe('an account that cannot be removed yet', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it.each([
+    ['quota_account_busy', 'gpt.busy'],
+    ['Wait for active Codex work to finish before changing the GPT account.', 'gpt.busy'],
+    ['quota_account_native_open', 'gpt.nativeOpen'],
+    ['quota_account_unreadable', 'gpt.unreadable'],
+  ] as const)('says why: %s', async (message, key) => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: 'gpt_account', message }, { status: 409 })));
+    const refused = await api.deleteAccount('a').then(() => null, (e: unknown) => e);
+    expect(errorText(ko, refused)).toBe(translate('ko', key));
+  });
+});
+
+it('says that a schedule cannot be changed while its message goes out', () => {
+  expect(errorText(ko, new ApiError(400, 'already_starting'))).toBe(translate('ko', 'library.err.starting'));
 });
 
 describe('isRawMessage', () => {

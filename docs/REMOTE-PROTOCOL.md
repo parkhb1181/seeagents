@@ -161,7 +161,7 @@ Older desktops fall back to the two individual reads. Session transcript, subage
 `/api/sessions/new` (only an existing board folder, no shell prompts or worktrees),
 and `/api/attachments` (message images only, server-chosen names). A paired phone can read a thumbnail at `GET /api/attachments/{name}/preview`.
 
-Never: shell commands, Trash, settings changes, accounts, OAuth, updates, quit,
+Never: shell commands, Trash, settings changes, account changes, OAuth, updates, quit,
 windows, phone management.
 
 Local session mode keeps phone access on but scopes it to the sessions shared with

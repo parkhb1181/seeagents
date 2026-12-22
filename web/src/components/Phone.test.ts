@@ -1,4 +1,5 @@
 import { expect, it, vi } from 'vitest';
+import { APK_HOST, opensInApk } from '../lib/phone';
 import { unreadNotices } from './Phone';
 
 it('retrieves notices from zero immediately after desktop sequence numbers restart', async () => {
@@ -14,4 +15,12 @@ it('keeps the cursor and uses only one request when no newer notices exist', asy
   const load = vi.fn().mockResolvedValue(page);
   await expect(unreadNotices(90, load)).resolves.toEqual({ reset: false, page });
   expect(load.mock.calls).toEqual([[90]]);
+});
+
+it('offers the Android app only for a code through its own relay', () => {
+  const url = `https://${APK_HOST}/#pair`;
+  expect(opensInApk({ via: 'relay', url })).toBe(true);
+  expect(opensInApk({ via: 'relay', url: 'https://relay.example/#pair' })).toBe(false);
+  expect(opensInApk({ via: 'lan', url: 'http://10.0.0.2:4749/#pair' })).toBe(false);
+  expect(opensInApk(null)).toBe(false);
 });

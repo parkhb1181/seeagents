@@ -1,14 +1,34 @@
 /** Line notes of the review pane: kept until sent, across restarts and handoffs. */
-import { useCallback, useState, type Dispatch, type SetStateAction } from 'react';
+import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from 'react';
 import type { DiffFile, DiffLine, LineNote } from './diff';
-import { savedValue, saveValue } from './recoveryStorage';
+import { isUnsaved, newReceiptId, onRecoveryKey, savedValue, savedValueKey, saveValue } from './recoveryStorage';
 
 export type ReviewNotes = Map<string, LineNote>;
 
 export const noteKey = (path: string, l: DiffLine) => `${path}:${l.kind === 'del' ? `-${l.old}` : l.new}`;
 
+/**
+ * Where to store a note: a note that moved with its code still has the key of its old
+ * line, and a new note on that line must not replace it.
+ */
+export const freeKey = (notes: ReviewNotes, key: string) => (notes.has(key) ? `${key}#${newReceiptId()}` : key);
+
 const kept = new Map<string, ReviewNotes>();
+const watchers = new Map<string, Set<() => void>>();
 const slot = (session: string) => 'review-notes:' + session;
+
+// Another window changed, sent or moved a session's notes: this one must not go on with,
+// or move, its older copy.
+export function otherWindowSaved(key: string | null): void {
+  for (const session of new Set([...kept.keys(), ...watchers.keys()])) {
+    if (key !== null && savedValueKey(slot(session)) !== key) continue;
+    // Notes that could not be saved are nowhere else.
+    if (isUnsaved(slot(session))) continue;
+    kept.delete(session);
+    for (const refresh of watchers.get(session) ?? []) refresh();
+  }
+}
+if (typeof window !== 'undefined') window.addEventListener('storage', e => otherWindowSaved(e.key));
 
 export function readNotes(session: string): ReviewNotes {
   const current = kept.get(session);
@@ -24,13 +44,39 @@ export function saveNotes(session: string, notes: ReviewNotes): void {
   if (notes.size) kept.set(session, notes);
   else kept.delete(session);
   saveValue(slot(session), notes.size ? [...notes] : undefined);
+  for (const refresh of watchers.get(session) ?? []) refresh();
 }
+
+function joinNotes(there: ReviewNotes, notes: ReviewNotes): ReviewNotes {
+  const all = new Map(there);
+  for (const [key, note] of notes) {
+    // The same line has a note there already: one note with both texts.
+    const at = [...all].find(([, n]) => n.path === note.path && n.line === note.line && n.removed === note.removed && n.code === note.code);
+    if (!at) all.set(freeKey(all, key), note);
+    else if (!at[1].note.split('\n\n').includes(note.note)) all.set(at[0], { ...at[1], note: `${at[1].note}\n\n${note.note}` });
+  }
+  return all;
+}
+
+// The key came after the app opened: notes made meanwhile join the saved ones.
+onRecoveryKey(() => {
+  for (const session of new Set([...kept.keys(), ...watchers.keys()])) {
+    const made = kept.get(session);
+    if (made && !isUnsaved(slot(session))) continue;
+    kept.delete(session);
+    if (made) saveNotes(session, joinNotes(readNotes(session), made));
+    else for (const refresh of watchers.get(session) ?? []) refresh();
+  }
+});
 
 /** After a handoff: unsent notes go on in the session the conversation moved to. */
 export function moveNotes(from: string, to: string): void {
   const notes = readNotes(from);
   if (!notes.size || from === to) return;
-  saveNotes(to, new Map([...readNotes(to), ...notes]));
+  const all = joinNotes(readNotes(to), notes);
+  // Not saved there (storage full): they stay where they are safe.
+  if (saveValue(slot(to), [...all]) === false) return;
+  saveNotes(to, all);
   saveNotes(from, new Map());
 }
 
@@ -38,6 +84,14 @@ export function moveNotes(from: string, to: string): void {
 export function useReviewNotes(session: string): [ReviewNotes, Dispatch<SetStateAction<ReviewNotes>>] {
   const [state, setState] = useState(() => ({ session, notes: readNotes(session) }));
   const notes = state.session === session ? state.notes : readNotes(session);
+  // Notes can arrive from the session this conversation was handed over from.
+  useEffect(() => {
+    const refresh = () => setState({ session, notes: readNotes(session) });
+    const set = watchers.get(session) ?? new Set();
+    watchers.set(session, set.add(refresh));
+    refresh();
+    return () => { set.delete(refresh); if (!set.size) watchers.delete(session); };
+  }, [session]);
   const setNotes = useCallback((next: SetStateAction<ReviewNotes>) => {
     const value = typeof next === 'function' ? next(readNotes(session)) : next;
     saveNotes(session, value);
@@ -67,7 +121,9 @@ export function placeNotes(notes: ReviewNotes, files: DiffFile[]): PlacedNotes {
       .flatMap((h) => h.lines)
       .filter((l) => (l.kind === 'del') === note.removed && l.text === note.code);
     const same = lines.find((l) => lineNo(l) === note.line);
-    if (same) placed.set(noteKey(note.path, same), { from, note });
+    // A line shows one note: a second one on it is listed, never dropped.
+    if (same && placed.has(noteKey(note.path, same))) lost.push({ from, note });
+    else if (same) placed.set(noteKey(note.path, same), { from, note });
     else moved.push([from, note, lines]);
   }
   for (const [from, note, lines] of moved) {

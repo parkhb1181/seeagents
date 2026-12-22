@@ -234,6 +234,8 @@ export interface Settings {
     compactMinTokens?: number;
     /** Continue a limited session on the next ready account by itself. */
     autoContinueOtherAccount?: boolean;
+    /** Offer a likely next message after a Claude turn. */
+    promptSuggestions?: boolean;
     restoreLayout: boolean;
   };
   layout: LayoutState;
@@ -376,6 +378,8 @@ export interface Approval {
   questions?: ApprovalQuestion[];
   /** Provider explicitly offers session-scoped approval. */
   allow_always?: boolean;
+  /** `detail` is only the beginning: it cannot be allowed from here. */
+  truncated?: boolean;
 }
 
 export interface ApprovalQuestion {
@@ -388,6 +392,16 @@ export interface ApprovalQuestion {
 }
 
 /** `GET /api/sessions/{provider}/{id}/git` */
+/** What a push would send, and where (`GET …/git/push`). */
+export interface PushTarget {
+  branch: string;
+  commit: string;
+  remote: string;
+  url: string;
+  /** `refs/heads/…` on the remote. */
+  target: string;
+}
+
 export interface GitStatus {
   branch: string | null;
   ahead: number;
@@ -410,6 +424,8 @@ export interface ReviewResp {
   truncated: boolean;
   /** Changed paths and where each change is (index / work tree). */
   files?: GitFileState[];
+  /** How many changed paths are left out of `files` because they look like a secret. */
+  hidden?: number;
 }
 
 /** One changed path (`git status` letters; `' '` when that side has nothing). */

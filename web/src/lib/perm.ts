@@ -32,6 +32,9 @@ export interface PermCatalog {
 export type PermPicks = Record<string, string>;
 
 /** `GET`/`POST /api/sessions/{provider}/{id}/permission-mode`. */
+/** What a draft starts with: its own picks, or those an earlier version left in it. */
+export interface DraftPicks { picked?: PermPicks; inherited?: PermPicks }
+
 export interface PermState {
   picks: PermPicks;
   /** After a change: switched at once, or with the next message. */
@@ -57,6 +60,18 @@ export function newSessionPicks(axes: PermAxis[], remembered: PermPicks): PermPi
     const value = remembered[axis.id];
     return axis.options.some(o => o.id === value) ? [[axis.id, value]] : [];
   }));
+}
+
+/** An option that lets the agent do anything without asking holds for the session it was
+ * picked in; a later session in another project never starts with it by itself. */
+export function isDangerous(axes: PermAxis[], axis: string, option: string | undefined): boolean {
+  return axes.find(a => a.id === axis)?.options.find(o => o.id === option)?.level === 'danger';
+}
+
+/** The remembered picks a new session starts with. */
+export function rememberedPicks(axes: PermAxis[], remembered: PermPicks): PermPicks {
+  return Object.fromEntries(Object.entries(newSessionPicks(axes, remembered))
+    .filter(([axis, option]) => !isDangerous(axes, axis, option)));
 }
 
 function preferenceKey(provider: BoardProvider): string {

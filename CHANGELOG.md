@@ -7,9 +7,19 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ### Added
 - Review notes stay after a restart or a change of agent until they are put in a message.
 - Handing a conversation to another agent shows the folder, branch and number of uncommitted files first.
+- After a Claude turn, a likely next message is offered above the message box (Tab puts it in the box).
+
+### Changed
+- The app comes with the licence texts of the software it is built with (`THIRD-PARTY-NOTICES.txt`).
+- A new installation looks for logins on this computer only after you ask for it.
+- Push shows the commit and the remote branch first, and pushes only that.
+- Every way to hand a conversation to another agent asks first and names the messages that go along.
 
 ### Fixed
-- Removing a worktree no longer skips ignored files that could not be read.
+- Removing a worktree asks again, and names them, when ignored files or folders exist only there; files that could not be
+  read count too.
+- A draft or review note saved earlier is not written over when the app opened before it could read it.
+- With a session open in two windows, a queued `/new` or `/fork` applies to the messages behind it whichever window sends them.
 - A one-time schedule whose prompt may already have been received is not run again; relative folders are stored as
   absolute ones; a result that could not be saved is saved later.
 - Moving a Codex session to the Trash stops when its turn could not be stopped. Queued messages lost with a closed
@@ -19,6 +29,35 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Unsent drafts, queued messages, review notes and schedule edits are kept in more cases.
 - Relay: replaced connections, unpaired phones and failed saves are handled; relay addresses are stored in one form.
 - `serve` in the installed app finds the bundled web UI.
+- An account you removed is not added again by the background search for local logins.
+- Schedules that could not be read are reported instead of shown as none.
+- Deleting, turning off or changing a schedule also takes back its message that still waits behind a running turn.
+- Saved chats and drafts stay readable when the API token is replaced.
+- Phones limited to shared sessions stay limited when the settings file is lost.
+- A commit is refused while a conflict that leaves no markers (`-merge`, binary, own merge drivers) is not staged.
+- Messages another browser had queued are not sent to the new agent of a handoff without asking.
+- An account whose last quota check failed is not picked by itself to continue a session.
+- A scheduled message waiting behind a running Codex turn counts as run once Codex took it.
+- When the settings cannot be read, paired phones see only shared sessions.
+- Commit in Review is refused while files still have unresolved conflicts.
+- A handoff also takes the unsent draft along; drafts and review notes that cannot be saved say so.
+- Opening the phone page no longer turns phone access back on by itself; it asks first.
+- Due schedules that cannot start because they cannot be saved are reported; one of an agent turned off in Settings no longer runs.
+- A schedule that continues a session stays in that session's folder.
+- Deleting the account sessions run on says so, goes back to the CLI's own login and removes the copies of its login; when it
+  cannot be deleted yet, the reason is shown.
+- A commit whose hook takes too long no longer leaves Git's lock files or everything staged.
+- A commit or scheduled run goes on when the window that started it is closed.
+- Deleting an account typed in by hand keeps the workspaces found under the same address.
+- Handoff and Trash questions say everything that is passed on or deleted.
+- After a permission change that failed or was made on another device, the session shows what really holds.
+- A conversation that is no longer shared disappears from the phone, with its saved copy.
+- Limiting phones to shared sessions takes effect with the save, also when the request was cut off.
+- Some unreadable schedules among readable ones are reported; a schedule deleted while it waits to start is not sent,
+  also while Antigravity opens or through `codex exec`.
+- A scheduled message no longer opens the provider's app or uses the clipboard when its CLI is missing.
+- `/new` and `/fork` picked for a draft are still set after a restart or a handoff (with the permissions for `/new`, except in another provider), and a draft never joins a shell command.
+- A handoff takes along only the queued messages its question named, not one added while it was open.
 - Search finds messages typed while Claude was working; History shows the newest copy of a session.
 
 ## [1.0.0] - 2026-11-29

@@ -33,14 +33,14 @@ async fn accept_start(
 async fn first_turn(server: &mut FakeServer, thread: &str, choice: &Choice, id: &str) {
     hold(thread);
     let (sent, ()) = tokio::join!(
-        turn(thread, "first", choice),
+        try_turn(thread, "first", choice),
         accept_start(server, thread, "first", choice, id),
     );
     sent.unwrap();
 }
 
 async fn queue_message(thread: &str, prompt: &str, choice: &Choice) {
-    tokio::time::timeout(Duration::from_secs(2), turn(thread, prompt, choice))
+    tokio::time::timeout(Duration::from_secs(2), try_turn(thread, prompt, choice))
         .await
         .expect("a queued message does not wait for an RPC reply")
         .unwrap();
@@ -65,7 +65,7 @@ async fn interrupted_turns_stay_stopped_as_the_next_message_starts() {
         assert!(stopped);
         assert!(!is_busy(CODEX, thread));
 
-        let (sent, ()) = tokio::join!(turn(thread, "next", &choice), async {
+        let (sent, ()) = tokio::join!(try_turn(thread, "next", &choice), async {
             let rpc = expect_start(server, thread, "next", &choice).await;
             complete(server, thread, "old", "interrupted").await;
             server.barrier().await;
@@ -96,7 +96,7 @@ async fn late_interrupt_acknowledgement_preserves_the_next_turns_busy_state() {
             complete(server, thread, "old", "interrupted").await;
             server.barrier().await;
             let (sent, ()) = tokio::join!(
-                turn(thread, "next", &choice),
+                try_turn(thread, "next", &choice),
                 accept_start(server, thread, "next", &choice, "new")
             );
             sent.unwrap();
@@ -309,4 +309,63 @@ async fn quiet_turn_reconciles_only_its_own_terminal_record() {
         }
         server.barrier().await;
     }).await;
+}
+
+#[tokio::test]
+async fn a_tracked_message_behind_a_turn_reports_what_became_of_it() {
+    with_server(async |server| {
+        let thread = "tracked-queue";
+        let choice = Choice::default();
+        let other = Choice {
+            model: Some("other".into()),
+            ..Choice::default()
+        };
+        first_turn(server, thread, &choice, "one").await;
+        let (_, refused) = tracked(try_turn(thread, "refused", &other)).await.unwrap();
+        let (_, taken) = tracked(try_turn(thread, "taken", &other)).await.unwrap();
+        let (_, dropped) = tracked(try_turn(thread, "dropped", &other)).await.unwrap();
+        complete(server, thread, "one", "completed").await;
+        let rpc = expect_start(server, thread, "refused", &other).await;
+        server
+            .emit(json!({"id":rpc, "error":{"code":-1,"message":"no such model"}}))
+            .await;
+        let lost = outcome(refused.unwrap()).await.unwrap_err();
+        assert!(
+            !lost.uncertain && lost.message.contains("no such model"),
+            "{lost:?}"
+        );
+        accept_start(server, thread, "taken", &other, "two").await;
+        assert!(outcome(taken.unwrap()).await.is_ok());
+        // The queue goes away with the thread.
+        state().threads.get_mut(thread).unwrap().queued.clear();
+        assert!(!outcome(dropped.unwrap()).await.unwrap_err().uncertain);
+        complete(server, thread, "two", "completed").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_tracked_message_dropped_by_a_stop_says_the_user_stopped_it() {
+    with_server(async |server| {
+        let thread = "tracked-stop";
+        let choice = Choice::default();
+        let other = Choice {
+            model: Some("other".into()),
+            ..Choice::default()
+        };
+        first_turn(server, thread, &choice, "one").await;
+        let (_, later) = tracked(try_turn(thread, "waits", &other)).await.unwrap();
+        let (result, ()) = tokio::join!(stop_result(thread), async {
+            let interrupt = server.recv().await;
+            assert_eq!(interrupt["method"], "turn/interrupt");
+            server
+                .emit(json!({"id":interrupt["id"], "result":{}}))
+                .await;
+        });
+        assert!(matches!(result, super::super::super::StopResult::Stopped));
+        let lost = outcome(later.unwrap()).await.unwrap_err();
+        assert!(lost.stopped && !lost.uncertain, "{lost:?}");
+        complete(server, thread, "one", "interrupted").await;
+    })
+    .await;
 }

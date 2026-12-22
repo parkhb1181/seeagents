@@ -76,6 +76,10 @@ describe('an account that cannot be removed yet', () => {
   });
 });
 
+it('says that a schedule cannot be changed while its message goes out', () => {
+  expect(errorText(ko, new ApiError(400, 'already_starting'))).toBe(translate('ko', 'library.err.starting'));
+});
+
 describe('isRawMessage', () => {
   it.each(['not_found', 'HTTP 502', 'not found', 'Failed to fetch', 'session_still_running', ''])('%s is raw', (m) => {
     expect(isRawMessage(m)).toBe(true);

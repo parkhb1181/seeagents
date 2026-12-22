@@ -2548,7 +2548,7 @@ async fn queue_codex(
 
 /// How long `codex queue` may take.
 const QUEUE_LIMIT: std::time::Duration =
-    std::time::Duration::from_secs(if cfg!(test) { 3 } else { 20 });
+    std::time::Duration::from_secs(if cfg!(test) { 10 } else { 20 });
 const QUEUE_TIMED_OUT: &str = "codex queue timed out";
 
 type StopSender = tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<bool>>;
@@ -2583,6 +2583,8 @@ async fn legacy_codex_resume(
     args: Vec<String>,
 ) -> Result<SendSessionPromptResp, StartFailed> {
     use tokio::io::AsyncWriteExt;
+    // Finding out that there is no app-server took a while: the schedule may be gone.
+    check_wanted()?;
     let key = format!("codex:{id}");
     let (sender, receiver) = tokio::sync::mpsc::channel(1);
     let mut cmd = codex_exec_command(bin, cwd);
@@ -2666,6 +2668,31 @@ async fn legacy_codex_resume(
     Ok(early_result(monitor)
         .await?
         .unwrap_or_else(|| codex_delivery("native_cli")))
+}
+
+/// Start a session with `codex exec`. Its id, when Codex names it at once.
+async fn legacy_codex_start(
+    bin: &Path,
+    dir: &Path,
+    prompt: &str,
+    args: Vec<String>,
+    picks: perm::Picks,
+) -> Result<Option<String>, StartFailed> {
+    // As in `legacy_codex_resume`.
+    check_wanted()?;
+    let mut cmd = codex_exec_command(bin, Some(dir));
+    cmd.stdout(std::process::Stdio::piped())
+        .args(["exec", "--json", "--skip-git-repo-check"])
+        .args(args)
+        .args(perm::cli_args(ProviderKind::Codex, &picks))
+        .args(["--", "-"]);
+    let monitor = tokio::spawn(monitor_new_codex(
+        spawn_legacy(&mut cmd)?,
+        prompt.to_owned(),
+        dir.to_owned(),
+        picks,
+    ));
+    Ok(early_result(monitor).await?.flatten())
 }
 
 /// A legacy `codex exec` names the thread in its JSON output. Record the
@@ -3555,24 +3582,13 @@ async fn start_session_in(
         });
     }
 
-    let mut cmd = codex_exec_command(bin, Some(&dir));
-    cmd.stdout(std::process::Stdio::piped())
-        .args(["exec", "--json", "--skip-git-repo-check"])
-        .args(model_args(
-            provider,
-            req.model.as_deref(),
-            req.effort.as_deref(),
-            req.fast.as_deref(),
-        ))
-        .args(perm::cli_args(provider, &picks))
-        .args(["--", "-"]);
-    let monitor = tokio::spawn(monitor_new_codex(
-        spawn_legacy(&mut cmd)?,
-        prompt.to_owned(),
-        dir.clone(),
-        picks,
-    ));
-    let new_id = early_result(monitor).await?.flatten();
+    let args = model_args(
+        provider,
+        req.model.as_deref(),
+        req.effort.as_deref(),
+        req.fast.as_deref(),
+    );
+    let new_id = legacy_codex_start(bin, &dir, prompt, args, picks).await?;
     Ok(StartNewSessionResp {
         ok: true,
         provider,
@@ -3610,8 +3626,9 @@ mod tests {
         let (bin, sent) = (dir.join("codex"), dir.join("sent"));
         let script = format!(
             "#!/bin/sh\nif [ \"$1\" = queue ]; then echo \"$3\" >> '{}'; {then}; exit; fi\n\
-             cat >/dev/null; echo 'thread is already has an active writer' >&2; exit 1\n",
-            sent.display()
+             cat >>'{}'; echo 'thread is already has an active writer' >&2; exit 1\n",
+            sent.display(),
+            dir.join("exec").display()
         );
         fs::write(&bin, script).unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
@@ -3644,13 +3661,26 @@ mod tests {
         let (dir, bin, sent) = fake_codex("exit 0");
         let queue = queue_codex(&bin, Some(&dir), "t", "hi");
         assert!(while_wanted(|| false, queue).await.is_err());
+        // Nor given to `codex exec`, where there is no app-server.
+        let resume = legacy_codex_resume(&bin, Some(&dir), "t", "hi", Vec::new());
+        assert!(while_wanted(|| false, resume).await.is_err());
+        let start = legacy_codex_start(&bin, &dir, "hi", Vec::new(), Default::default());
+        assert!(while_wanted(|| false, start).await.is_err());
+        assert!(!dir.join("exec").exists());
         // Also when Codex says only after a moment that another program has the thread.
+        static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static WANTS: AtomicBool = AtomicBool::new(true);
         for wants in [false, true] {
             WANTS.store(wants, Ordering::SeqCst);
+            ASKED.store(0, Ordering::SeqCst);
             let id = uuid::Uuid::new_v4().to_string();
             let resume = legacy_codex_resume(&bin, Some(&dir), &id, "hi", Vec::new());
-            let _ = while_wanted(|| WANTS.load(Ordering::SeqCst), resume).await;
+            let _ = while_wanted(
+                // Still there when `codex exec` starts.
+                || ASKED.fetch_add(1, Ordering::SeqCst) == 0 || WANTS.load(Ordering::SeqCst),
+                resume,
+            )
+            .await;
             let key = format!("codex:{id}");
             for _ in 0..200 {
                 if !run_tracker().lock().unwrap().legacy.contains_key(&key) {

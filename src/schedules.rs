@@ -461,8 +461,14 @@ pub fn update(id: &str, input: ScheduleInput) -> Result<ScheduleView, String> {
         s.model = input.model.filter(|m| !m.trim().is_empty());
         s.effort = input.effort.filter(|e| !e.trim().is_empty());
         s.when = input.when;
-        apply_enabled(s, input.enabled, timing_changed)?;
         s.resume = input.resume;
+        // What waits is the old message: a due one starts again with the changes.
+        let waits = s.claimed_at.take().is_some();
+        apply_enabled(s, input.enabled, timing_changed)?;
+        // Last: a change that is refused leaves the message where it is.
+        if waits && !take_back(id) {
+            return Err("already_starting".into());
+        }
         Ok(view(s))
     })
 }
@@ -494,15 +500,25 @@ fn apply_enabled(s: &mut Schedule, enabled: bool, timing_changed: bool) -> Resul
     Ok(())
 }
 
+/// Turned off, a message that still waits behind a running turn is not sent.
 pub fn set_enabled(id: &str, enabled: bool) -> Result<ScheduleView, String> {
     with(|list| {
         let s = list.iter_mut().find(|s| s.id == id).ok_or("not_found")?;
+        if !enabled && s.claimed_at.is_some() && take_back(id) {
+            s.claimed_at = None;
+        }
         apply_enabled(s, enabled, false)?;
         Ok(view(s))
     })
 }
 
-type Waiting = std::collections::BTreeMap<String, tokio::task::AbortHandle>;
+/// A message behind a running turn, and what ends the wait for it.
+struct Behind {
+    ticket: codex::Ticket,
+    taken: std::sync::Arc<tokio::sync::Notify>,
+}
+
+type Waiting = std::collections::BTreeMap<String, Behind>;
 
 /// Starts whose message waits behind a running turn, by schedule.
 static WAITING: std::sync::Mutex<Waiting> = std::sync::Mutex::new(Waiting::new());
@@ -511,35 +527,58 @@ fn waiting() -> std::sync::MutexGuard<'static, Waiting> {
     WAITING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Wait for the end of a start that is behind a running turn. Nobody waiting any more
-/// (`forget`) takes its message out of the queue.
-fn follow(
-    s: Schedule,
-    automatic: bool,
-    later: tokio::sync::oneshot::Receiver<Result<(), StartFailed>>,
-) {
-    let id = s.id.clone();
-    let mut handles = waiting();
-    let task = tokio::spawn(async move {
-        let result = codex::outcome(later).await;
-        waiting().remove(&s.id);
+/// Wait for the end of a start that is behind a running turn, or until its message is
+/// taken back (`take_back`).
+fn follow(s: Schedule, automatic: bool, later: codex::Later) {
+    let taken = std::sync::Arc::new(tokio::sync::Notify::new());
+    let behind = Behind {
+        ticket: later.1.clone(),
+        taken: taken.clone(),
+    };
+    waiting().insert(s.id.clone(), behind);
+    tokio::spawn(async move {
+        let result = tokio::select! {
+            result = codex::outcome(later) => result,
+            // Changes nothing, unless the change it was taken back for was not saved.
+            () = taken.notified() => Err(StartFailed {
+                message: "Taken back before the message was sent.".into(),
+                uncertain: false,
+                stopped: true,
+            }),
+        };
+        {
+            let mut waiting = waiting();
+            // The schedule may have started again since.
+            if waiting
+                .get(&s.id)
+                .is_some_and(|b| std::sync::Arc::ptr_eq(&b.taken, &taken))
+            {
+                waiting.remove(&s.id);
+            }
+        }
         if let Err(error) = record_start(s, automatic, result).await {
             tracing::error!(%error, "could not record scheduled start");
         }
     });
-    handles.insert(id, task.abort_handle());
 }
 
-fn forget(id: &str) {
-    if let Some(task) = waiting().remove(id) {
-        task.abort();
+/// Take the message of `id` out of the queue it waits in. `false`: none waits, or it is
+/// already on its way.
+fn take_back(id: &str) -> bool {
+    let mut waiting = waiting();
+    if !waiting.get(id).is_some_and(|b| b.ticket.take_back()) {
+        return false;
     }
+    if let Some(behind) = waiting.remove(id) {
+        behind.taken.notify_one();
+    }
+    true
 }
 
 /// Also takes back a message of it that still waits behind a running turn.
 pub fn delete(id: &str) -> Result<(), String> {
     delete_saved(id)?;
-    forget(id);
+    take_back(id);
     Ok(())
 }
 
@@ -633,7 +672,7 @@ async fn start(s: Schedule, automatic: bool) -> Result<(), String> {
             follow(s, automatic, later);
             // Deleted while it was being handed over.
             if with(|list| Ok(!list.iter().any(|s| s.id == id))).unwrap_or(false) {
-                forget(&id);
+                take_back(&id);
             }
             Ok(())
         }
@@ -677,9 +716,7 @@ async fn record_start(
 }
 
 /// Send the prompt. `Some`: what became of it is not known yet (`codex::outcome`).
-async fn launch(
-    s: &Schedule,
-) -> Result<Option<tokio::sync::oneshot::Receiver<Result<(), StartFailed>>>, StartFailed> {
+async fn launch(s: &Schedule) -> Result<Option<codex::Later>, StartFailed> {
     if !crate::settings::current().provider_enabled(s.provider) {
         return Err(format!("{} is turned off in Settings", s.provider.display_name()).into());
     }
@@ -786,14 +823,70 @@ mod tests {
         let now = Utc::now();
         let mut s = sched(When::Once { at: now }, now);
         s.id = "taken-back".into();
-        let (mut told, later) = tokio::sync::oneshot::channel();
+        let (mut told, later) = codex::teller();
         follow(s, true, later);
         tokio::task::yield_now().await;
         assert!(!told.is_closed());
-        forget("taken-back");
+        assert!(take_back("taken-back"));
         tokio::time::timeout(std::time::Duration::from_secs(5), told.closed())
             .await
             .expect("nobody waits for the message any more");
+    }
+
+    #[tokio::test]
+    async fn a_waiting_schedule_can_be_turned_off_or_changed() {
+        let dir = std::env::temp_dir().join(format!("seeagents-sched-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        TEST_STORE.with(|c| c.set(Some(Box::leak(Box::new(Store::load(&dir))))));
+        let input = |prompt: &str| ScheduleInput {
+            name: "Waits".into(),
+            provider: ProviderKind::Claude,
+            cwd: dir.display().to_string(),
+            prompt: prompt.into(),
+            model: None,
+            effort: None,
+            when: When::Daily {
+                time: "09:00".into(),
+            },
+            enabled: true,
+            resume: None,
+        };
+        let id = create(input("old")).unwrap().schedule.id;
+        let wait = || {
+            let (told, later) = codex::teller();
+            follow(claim(&id, Utc::now(), false).unwrap(), true, later);
+            told
+        };
+        let saved = || list().remove(0).schedule;
+
+        let told = wait();
+        // Refused: the message stays where it is.
+        assert_eq!(update(&id, input("")).unwrap_err(), "bad_prompt");
+        assert_eq!(set_enabled(&id, true).unwrap_err(), "already_starting");
+        assert!(!told.is_closed());
+        assert!(!set_enabled(&id, false).unwrap().schedule.enabled);
+        assert!(told.is_closed() && saved().claimed_at.is_none());
+
+        set_enabled(&id, true).unwrap();
+        let told = wait();
+        let changed = update(&id, input("new")).unwrap().schedule;
+        assert!(told.is_closed() && changed.enabled);
+        assert_eq!((changed.prompt.as_str(), changed.claimed_at), ("new", None));
+
+        // The end of the wait before does not touch the one that followed it.
+        let told = wait();
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!told.is_closed() && waiting().contains_key(&id));
+        // On its way already: said so, and nothing changes.
+        let told = Some(told);
+        assert!(codex::goes(&told));
+        assert_eq!(set_enabled(&id, false).unwrap_err(), "already_starting");
+        assert_eq!(update(&id, input("late")).unwrap_err(), "already_starting");
+        assert!(saved().enabled && saved().prompt == "new" && saved().claimed_at.is_some());
+        TEST_STORE.with(|c| c.set(None));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn sched(when: When, created: DateTime<Utc>) -> Schedule {

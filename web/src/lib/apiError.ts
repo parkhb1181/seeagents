@@ -22,6 +22,7 @@ const KNOWN: Record<string, TKey> = {
   push_changed: 'git.pushChanged',
   no_push_target: 'git.noPushTarget',
   still_staged: 'git.stillStaged',
+  already_starting: 'library.err.starting',
   quota_account_busy: 'gpt.busy',
   'Wait for active Codex work to finish before changing the GPT account.': 'gpt.busy',
   quota_account_native_open: 'gpt.nativeOpen',

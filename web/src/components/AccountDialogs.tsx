@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Check, ChevronRight, ExternalLink, Globe, Monitor, Trash2 } from 'lucide-react';
 import { ApiError, api } from '../api';
 import { useT } from '../i18n';
+import { errorText } from '../lib/apiError';
 import { accountName, maskEmails } from '../lib/format';
 import { useDashboard, useSettings } from '../state/app';
 import type { OAuthSessionView, ProviderKind, PublicAccount } from '../types';
@@ -14,8 +15,6 @@ const PROVIDERS: { id: ProviderKind; name: string }[] = [
   { id: 'claude', name: 'Claude' },
   { id: 'antigravity', name: 'Antigravity' },
 ];
-
-const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /** Shared "Detect local logins" action (onboarding, add-account dialog). */
 export function useDiscover() {
@@ -40,7 +39,7 @@ export function useDiscover() {
             text: r.added + r.updated === 0 ? t('add.discoverNone') : t('add.discoverResult', { added: r.added, updated: r.updated }),
           });
         },
-        (e: unknown) => setResult({ tone: 'error', text: t('common.failed', { msg: errorText(e) }) }),
+        (e: unknown) => setResult({ tone: 'error', text: t('common.failed', { msg: errorText(t, e) }) }),
       )
       .finally(() => { lock.current = false; setBusy(false); });
   };
@@ -81,7 +80,7 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
       e => {
         if (!active) return;
         if (e instanceof ApiError && e.status === 404) rememberOAuth(null);
-        else setPollError(errorText(e));
+        else setPollError(errorText(t, e));
       },
     ).finally(() => { if (active) { lock.current = false; setBusy(false); } });
     return () => { active = false; lock.current = false; };
@@ -100,8 +99,8 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
         view => { if (active) { setOauth(view); setPollError(null); } },
         e => {
           if (!active) return;
-          if (e instanceof ApiError && e.status === 404) setOauth({ ...oauth, status: 'failed', error: errorText(e) });
-          else setPollError(errorText(e));
+          if (e instanceof ApiError && e.status === 404) setOauth({ ...oauth, status: 'failed', error: errorText(t, e) });
+          else setPollError(errorText(t, e));
         },
       ).finally(() => { if (active) timer = setTimeout(poll, 1500); });
     };
@@ -114,7 +113,7 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
     if (oauth?.status === 'completed') refreshDashboard();
   }, [oauth?.status, refreshDashboard]);
 
-  const openBrowser = (id: string) => api.openOAuthInBrowser(id).catch(e => setError(t('common.failed', { msg: errorText(e) })));
+  const openBrowser = (id: string) => api.openOAuthInBrowser(id).catch(e => setError(t('common.failed', { msg: errorText(t, e) })));
   const start = (provider: ProviderKind) => {
     if (lock.current) return;
     lock.current = true;
@@ -128,7 +127,7 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
           setOauth(view);
           return openBrowser(view.id);
         },
-        (e: unknown) => setError(t('common.failed', { msg: errorText(e) })),
+        (e: unknown) => setError(t('common.failed', { msg: errorText(t, e) })),
       )
       .finally(() => { lock.current = false; setBusy(false); });
   };
@@ -143,7 +142,7 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
       .submitOAuthCode(oauth.id, code.trim())
       .then(
         () => { setCode(''); setOauth({ ...oauth, status: 'completed' }); },
-        (err: unknown) => setError(t('common.failed', { msg: errorText(err) })),
+        (err: unknown) => setError(t('common.failed', { msg: errorText(t, err) })),
       )
       .finally(() => { lock.current = false; setBusy(false); });
   };
@@ -174,7 +173,7 @@ export function AddAccountDialog({ onClose }: { onClose: () => void }) {
           dashboard.refresh();
           onClose();
         },
-        (err: unknown) => setError(t('common.failed', { msg: errorText(err) })),
+        (err: unknown) => setError(t('common.failed', { msg: errorText(t, err) })),
       )
       .finally(() => { lock.current = false; setBusy(false); });
   };
@@ -322,7 +321,7 @@ export function EditAccountDialog({ account, runsSessions = false, onClose }: { 
     onClose();
   };
   const fail = (e: unknown) => {
-    setError(t('common.failed', { msg: errorText(e) }));
+    setError(t('common.failed', { msg: errorText(t, e) }));
     lock.current = false;
     setBusy(false);
   };

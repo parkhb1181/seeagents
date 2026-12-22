@@ -132,9 +132,63 @@ fn not_sent(e: CallError) -> StartFailed {
 /// What became of one message.
 pub(super) type Outcome = Result<(), StartFailed>;
 /// Who waits to hear what became of a queued message; dropped with it, it was not sent.
-pub(super) type Told = Option<oneshot::Sender<Outcome>>;
+pub(crate) type Told = Option<Teller>;
 type Queued = (String, Choice, Told);
-type Later = oneshot::Receiver<Outcome>;
+
+/// Decides once whether a queued message goes out or is taken back.
+#[derive(Clone, Default)]
+pub(crate) struct Ticket(std::sync::Arc<std::sync::OnceLock<bool>>);
+
+impl Ticket {
+    /// `false`: it was taken back, nothing of it may go out.
+    fn go(&self) -> bool {
+        *self.0.get_or_init(|| true)
+    }
+
+    /// `false`: it is already on its way.
+    pub(crate) fn take_back(&self) -> bool {
+        !*self.0.get_or_init(|| false)
+    }
+}
+
+/// The sending side of [`Later`].
+pub(crate) struct Teller(oneshot::Sender<Outcome>, Ticket);
+
+impl Teller {
+    pub(crate) fn send(self, outcome: Outcome) -> Result<(), Outcome> {
+        // It went out, or may have: too late to take it back.
+        if outcome.as_ref().map_or_else(|e| e.uncertain, |()| true) {
+            self.1.go();
+        }
+        self.0.send(outcome)
+    }
+
+    /// Nobody wants the message sent any more.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.is_closed() || self.1.0.get() == Some(&false)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn closed(&mut self) {
+        self.0.closed().await;
+    }
+}
+
+/// What becomes of a message left open by [`tracked`], and the means to take it back.
+pub(crate) struct Later(oneshot::Receiver<Outcome>, pub(crate) Ticket);
+
+pub(crate) fn teller() -> (Teller, Later) {
+    let (tx, rx) = oneshot::channel();
+    let ticket = Ticket::default();
+    (Teller(tx, ticket.clone()), Later(rx, ticket))
+}
+
+/// Right before a queued message goes out: whether it still should. From here on it
+/// cannot be taken back.
+pub(crate) fn goes(told: &Told) -> bool {
+    told.as_ref()
+        .is_none_or(|told| !told.is_closed() && told.1.go())
+}
 
 tokio::task_local! {
     /// Set by [`tracked`]: how the message sent in this task turned out, when `Ok` alone
@@ -155,7 +209,7 @@ pub(crate) async fn tracked<T>(
 
 /// Wait until a message [`tracked`] left open was taken, refused or dropped.
 pub(crate) async fn outcome(later: Later) -> Outcome {
-    later.await.unwrap_or_else(|_| {
+    later.0.await.unwrap_or_else(|_| {
         Err("The session ended or was stopped before the message was sent".into())
     })
 }
@@ -164,9 +218,9 @@ pub(crate) async fn outcome(later: Later) -> Outcome {
 pub(super) fn told() -> Told {
     TRACKED
         .try_with(|slot| {
-            let (tx, rx) = oneshot::channel();
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
-            tx
+            let (teller, later) = teller();
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(later);
+            teller
         })
         .ok()
 }
@@ -2310,17 +2364,15 @@ async fn start_turn(
     } else {
         choice
     };
-    let forgotten = queued
-        .and_then(Option::as_ref)
-        .is_some_and(|told| told.is_closed())
-        || crate::sessions::check_wanted().is_err();
+    let forgotten =
+        crate::sessions::check_wanted().is_err() || queued.is_some_and(|told| !goes(told));
     let r = if forgotten {
-        // Deleted since it left the queue or was asked for; nothing of it went out.
+        // Taken back since it left the queue or was asked for; nothing of it went out.
         if let Some(t) = state().threads.get_mut(thread) {
             t.starting = t.starting.saturating_sub(1);
         }
         Err(CallError::Rpc(
-            "Not sent: the schedule of this message was deleted.".into(),
+            "Not sent: the schedule of this message was deleted, turned off or changed.".into(),
         ))
     } else {
         request(
@@ -3350,11 +3402,34 @@ mod tests {
     }
 
     #[test]
+    fn a_message_is_either_sent_or_taken_back() {
+        let (told, later) = teller();
+        let told = Some(told);
+        assert!(goes(&told));
+        assert!(!later.1.take_back(), "it is on its way");
+        let (told, later) = teller();
+        assert!(later.1.take_back());
+        assert!(!goes(&Some(told)));
+        // Never answered: it may have been taken.
+        let (told, later) = teller();
+        let _ = told.send(heard(false));
+        assert!(!later.1.take_back());
+        assert!(goes(&None));
+    }
+
+    #[test]
     fn a_message_of_a_deleted_schedule_leaves_the_queue_unsent() {
         let mut t = Thread::new();
-        let (gone, _) = oneshot::channel();
-        let (told, _waiting) = oneshot::channel();
-        for (text, told) in [("gone", Some(gone)), ("kept", Some(told)), ("typed", None)] {
+        let (gone, _) = teller();
+        let (taken, later) = teller();
+        assert!(later.1.take_back());
+        let (told, _waiting) = teller();
+        for (text, told) in [
+            ("gone", Some(gone)),
+            ("taken back", Some(taken)),
+            ("kept", Some(told)),
+            ("typed", None),
+        ] {
             t.queued.push_back((text.into(), Choice::default(), told));
         }
         assert_eq!(t.take_next().unwrap().0, "kept");

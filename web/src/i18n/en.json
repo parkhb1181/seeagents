@@ -1,4 +1,7 @@
 {
+  "recovery": {
+    "renewed": "The file that records sent messages was damaged and has been replaced. The damaged one is kept in the data folder as chat-recovery.sqlite3.corrupt-*. If a message from before that is shown as unconfirmed, check the conversation before sending it again."
+  },
   "apiError": {
     "network": "Could not reach SeeAgents. Check that it is running and that you are connected.",
     "timeout": "The server took too long to answer. Try again in a moment.",

@@ -1,4 +1,7 @@
 {
+  "recovery": {
+    "renewed": "记录已发送消息的文件已损坏，现已重新创建。损坏的文件保留在数据文件夹中，名为 chat-recovery.sqlite3.corrupt-*。如果此前的消息显示为未确认，请先查看对话，再决定是否重新发送。"
+  },
   "apiError": {
     "network": "无法连接 SeeAgents。请确认应用正在运行并检查网络连接。",
     "timeout": "服务器响应时间过长。请稍后重试。",

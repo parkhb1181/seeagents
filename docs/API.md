@@ -116,8 +116,9 @@ translated advisor sentences.
 ```json
 { "version": "0.1.0", "commit": "abc1234", "platform": "windows",
   "locale": "ko-KR", "dataDir": "C:\\Users\\me\\AppData\\Roaming\\seeagents",
-  "port": 4747, "languages": ["ko", "en", "ja", "zh-CN"] }
+  "port": 4747, "recoveryRenewed": null, "languages": ["ko", "en", "ja", "zh-CN"] }
 ```
+`recoveryRenewed` is when a damaged `chat-recovery.sqlite3` was last replaced (Unix milliseconds), or `null`.
 `platform` is `windows` | `macos` | `linux`; `locale` is the OS UI locale (BCP 47, `en` if unknown).
 
 ### `GET /api/diagnostics/responsiveness`
@@ -427,7 +428,7 @@ Body `{ "provider": "claude" | "codex" | "antigravity", "id": "<session id>" }` 
 | `POST /api/sessions/open` | `{ provider, prompt?, app_override?, resume_id?, cwd?, auto_paste?, auto_send? }` | `{ ok, app_opened, deep_linked, copied_prompt, auto_pasted, auto_sent, paste_hint }` |
 | `POST /api/sessions/send` | `{ provider, session_id, prompt, resume_id?, cwd?, model?, effort?, fast?, route?, fork?, auto_send? }` | `{ ok, mode, target, auto_sent, hint, session_id? }` |
 | `POST /api/sessions/stop` | `{ provider, session_id }` | `{ ok, stopped }` |
-| `POST /api/sessions/new` | `{ provider, prompt, cwd?, model?, effort?, fast?, worktree?, worktree_base?, permission?, account?, receipt? }` | `{ ok, provider, cwd, hint, session_id? }`. A nonempty `worktree` requests a new Git worktree and branch of that name, from `worktree_base` (default: the current checkout’s HEAD). `permission` is a picks object as below. `receipt` (a UUID) makes a repeated request return the session it already started; `409 start_pending` while that is still starting (repeat the same request), `409 start_unconfirmed` when nobody can say whether it started. |
+| `POST /api/sessions/new` | `{ provider, prompt, cwd?, model?, effort?, fast?, worktree?, worktree_base?, permission?, account?, receipt? }` | `{ ok, provider, cwd, hint, session_id? }`. A nonempty `worktree` requests a new Git worktree and branch of that name, from `worktree_base` (default: the current checkout’s HEAD). `permission` is a picks object as below. `receipt` (a UUID; version 7, whose time also tells requests from before a damaged receipt file was replaced) makes a repeated request return the session it already started; `409 start_pending` while that is still starting (repeat the same request), `409 start_unconfirmed` when nobody can say whether it started. |
 | `GET /api/profiles` | — | Account profile views: `account_id, provider, state, dir, login_command, logout_command, login_email`. State is `unsupported\|none\|needs_login\|ready\|mismatch`. |
 | `POST /api/profiles/{id}` | `{}` | Create a private CLI home, return its profile view and login command. The user signs in directly; no credential is copied. |
 | `POST /api/sessions/handoff` | `{ provider, session_id, account? }` | `{ ok, session_id, account_id, account_label, cwd }`. Claude only. Source must be stopped at a limit; uses the source's recorded folder and redacted recent conversation. Optional account restricts recommendation candidates. |
@@ -657,6 +658,7 @@ and `$XDG_CONFIG_HOME/seeagents` or `~/.config/seeagents` (Linux).
 | File | Content |
 |---|---|
 | `store.json` | accounts (with credentials), promos, notification switches, settings. Never read it from tools. A file that can not be parsed is copied to `store.json.corrupt-<time>` before a fresh one is started. |
+| `chat-recovery.sqlite3` | send receipts and the last saved replies. A damaged file is renamed to `chat-recovery.sqlite3.corrupt-<time>` and a fresh one is started. |
 | `server.json` | port and pid of the running server |
 | `logs/seeagents.log` | JSON lines, rotated at 2 MiB, 5 old files kept (`.1` … `.5`) |
 

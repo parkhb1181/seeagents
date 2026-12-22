@@ -175,3 +175,31 @@ it('asks again when the conversation went on to another agent than the confirmed
   await carryOver({ provider: 'claude', id: 'far' }, { provider: 'antigravity', id: 'far' });
   expect(queueEntries('antigravity:far')).toMatchObject([{ unasked: true }, { unasked: true }]);
 });
+
+it('takes a message along whose sending broke off, and leaves sending it again to the user', async () => {
+  const message = (text: string) => ({ kind: 'message' as const, text, payload: { provider: 'claude' as const, session_id: 's', prompt: text, cwd: '/w' } });
+  enqueue('claude:broke', message('broke off'), true);
+  enqueue('claude:broke', message('behind it'), true);
+  const [first] = queueEntries('claude:broke');
+  confirmQueued('claude:broke', 'codex');
+  const go = () => carryOver({ provider: 'claude', id: 'broke' }, { provider: 'codex', id: 'broke2' });
+  let fail = () => {};
+  const sending = dispatchHead('claude:broke', first.id, async () => true, () => new Promise<void>((_, no) => { fail = () => no(new Error('gone')); }));
+  await vi.waitFor(() => expect(queueEntries('claude:broke')[0].phase).toBe('claimed'));
+  // On its way: it stays, and is looked at again.
+  expect(await go()).toBe(1);
+  fail();
+  await expect(sending).rejects.toThrow('gone');
+  expect(await go()).toBe(0);
+  expect(queueEntries('codex:broke2')).toMatchObject([
+    { id: first.id, text: 'broke off', phase: 'claimed', payload: { provider: 'codex', session_id: 'broke2' } },
+    { text: 'behind it', phase: 'waiting' },
+  ]);
+  // Nothing sends it, nor what is behind it, before the user says so.
+  const run = vi.fn(async () => {});
+  await dispatchHead('codex:broke2', first.id, async () => true, run);
+  expect(run).not.toHaveBeenCalled();
+  await changeQueued('codex:broke2', first.id, true);
+  await dispatchHead('codex:broke2', first.id, async () => true, run);
+  expect(run).toHaveBeenCalledOnce();
+});

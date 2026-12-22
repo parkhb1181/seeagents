@@ -5489,7 +5489,8 @@ body.is-tray {
 .review-tools .input { min-width: 0; flex: 1 1 100px; }
 .review-actions { justify-content: flex-end; }
 .diff-split { table-layout: fixed; }
-.diff-split .diff-no { width: 3em; }
+/* On the columns: the first row spans them all, so its cells say nothing about widths. */
+.diff-split col.diff-no { width: calc(5ch + 2 * var(--space-3)); }
 .diff-split .diff-code {
   width: auto;
   vertical-align: top;

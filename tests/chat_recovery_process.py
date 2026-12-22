@@ -129,9 +129,12 @@ def exercise(binary, directory, mode):
             repo = root / "repo"
             repo.mkdir()
             def git(*args):
-                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                return subprocess.run(["git", *args],
                                       cwd=repo, check=True, capture_output=True, text=True).stdout
             git("init", "-q")
+            # In the repository: the server commits there too, and a CI runner has no identity.
+            git("config", "user.name", "t")
+            git("config", "user.email", "t@example.invalid")
             for name in ("a", "b"):
                 (repo / name).write_text("base\n")
             git("add", ".")

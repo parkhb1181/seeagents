@@ -1,9 +1,9 @@
 import { Thumbnail } from './MessageImages';
 import { MaskedContent } from './MaskedContent';
 import { IconButton, EmptyState } from './common';
-import { memo, useEffect, useId, useMemo, useRef, useState, useImperativeHandle, useSyncExternalStore, type Ref, type KeyboardEvent } from 'react';
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useImperativeHandle, useSyncExternalStore, type Ref, type KeyboardEvent } from 'react';
 import { CornerDownLeft, FileText, Plus, Sparkles, Square, SquareArrowOutUpRight, X } from 'lucide-react';
-import { canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedDraftMode, saveDraftMode, savedQueueMode, saveQueueMode, waitingIds, watchQueue, type QueueEntry } from '../lib/sessionQueue';
+import { canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedDraftMode, saveDraftMode, savedQueueMode, saveQueueMode, sharedQueueMode, waitingIds, watchQueue, type QueueEntry } from '../lib/sessionQueue';
 import { api, ApiError, isNotShared, MOCK } from '../api';
 import { approvalList, approvalsFor, hookAsksFor } from '../lib/approvals';
 import { VoiceInput } from './VoiceInput';
@@ -28,7 +28,7 @@ import { copyText, recallStep, resumeCommand } from '../lib/actions';
 import { canStopTurn, deliveredTo } from '../lib/pane';
 import { PaneAsks } from './Approvals';
 import { useModelCatalog } from './useModelCatalog';
-import { hasRecoveryRow, prepareRecovery, savedValue, saveValue } from '../lib/recoveryStorage';
+import { hasRecoveryRow, isUnsaved, onRecoveryKey, prepareRecovery, savedValue, savedValueKey, saveValue } from '../lib/recoveryStorage';
 import type { DraftPicks } from '../lib/perm';
 import { useUnsaved } from '../lib/useUnsaved';
 import { startSession } from '../lib/startSession';
@@ -264,15 +264,21 @@ export const SessionComposer = memo(function SessionComposer({
   }), [key, session.provider]);
   // While a command is typed over the draft (+ menu), the draft itself is what to keep.
   useEffect(() => { saveDraft(key, menuDraft.current?.text ?? text, images); }, [key, text, images]);
-  useEffect(() => saveQueueMode(key, queueMode), [key, queueMode]);
-  const draftMode = modeFromQueue ? null : newNext ? 'new' : forkNext ? 'fork' : null;
-  useEffect(() => saveDraftMode(key, draftMode), [key, draftMode]);
+  /** The queue's mode as all windows know it: only a change made here is written. */
+  const sharedMode = useRef(queuedBefore);
+  const shareQueueMode = (mode: 'new' | 'fork' | null) => { sharedMode.current = mode; saveQueueMode(key, mode); };
+  // At once: the queue is checked against what is stored (see `syncQueueMode`).
+  useLayoutEffect(() => { if (sharedMode.current !== queueMode) shareQueueMode(queueMode); }, [key, queueMode]);
+  const draftMode: 'new' | 'fork' | null = modeFromQueue ? null : newNext ? 'new' : forkNext ? 'fork' : null;
+  // The key came late: what was saved before is known only now (`keyCame`).
+  const [keyCame, setKeyCame] = useState(0);
+  useEffect(() => saveDraftMode(key, draftMode), [key, draftMode, keyCame]);
   const { draft: pickedPermission, inherited: inheritedPermission } = draftPermission;
   useEffect(() => {
     if (!newNext) saveValue('draft-permission:' + key);
     // Nothing yet: the choices are still loading.
     else if (pickedPermission) saveValue('draft-permission:' + key, { picked: pickedPermission, inherited: inheritedPermission });
-  }, [key, newNext, pickedPermission, inheritedPermission]);
+  }, [key, newNext, pickedPermission, inheritedPermission, keyCame]);
   // Without its mode the draft would go elsewhere after a restart, and a start repeated
   // then without its request id could run twice.
   const [draftUnsaved, modeUnsaved, permissionUnsaved, startUnsaved] = [useUnsaved('draft:' + key), useUnsaved('draft-mode:' + key), useUnsaved('draft-permission:' + key), useUnsaved('start:' + key)];
@@ -553,7 +559,7 @@ export const SessionComposer = memo(function SessionComposer({
     };
     if (!holdDraft) clearSubmitted();
     if (override === undefined || queuedMode === 'fork') setForkNext(false);
-    if (queuedMode === 'fork') setModeFromQueue(false);
+    if (queuedMode === 'fork') { setModeFromQueue(false); shareQueueMode(null); }
     setNotice(null);
     let manualPaste = false;
     const deliver = () => {
@@ -624,7 +630,7 @@ export const SessionComposer = memo(function SessionComposer({
     setNewNext(true);
     setModeFromQueue(fromQueue);
     // Before the queue drops the command: a window closed now must not lose it.
-    if (fromQueue) saveQueueMode(key, 'new');
+    if (fromQueue) shareQueueMode('new');
     setNotice({ tone: 'ok', text: t('composer.newHint') });
     input.current?.focus();
   };
@@ -650,7 +656,7 @@ export const SessionComposer = memo(function SessionComposer({
         setNewNext(false);
         setModeFromQueue(false);
         // `onSwitch` replaces this composer before its own save would run.
-        saveQueueMode(key, null);
+        shareQueueMode(null);
         saveDraftMode(key, null);
         saveValue('draft-permission:' + key);
         // Known at once (Claude): show the new conversation here, keeping the chosen model.
@@ -774,7 +780,7 @@ export const SessionComposer = memo(function SessionComposer({
         setNewNext(false);
         setForkNext(true);
         setModeFromQueue(deferred);
-        if (deferred) saveQueueMode(key, 'fork');
+        if (deferred) shareQueueMode('fork');
         input.current?.focus();
       }
       return;
@@ -920,8 +926,52 @@ export const SessionComposer = memo(function SessionComposer({
     && !compacting && !requestCompact && !stopping && !queueTakesMode && Boolean(head && canJoinRunningTurn(head));
   const queueBlocked = !queueReady || locked || busy || shellBusy || (waitingForTurn && !joinHead) || (newNext && modeFromQueue && queue[0]?.kind === 'message' && !draftPermission.ready);
   const canSendNow = queueReady && !locked && !busy && !compacting && !requestCompact;
-  const dispatch = useRef({ blocked: queueBlocked, joinHead, waitingForTurn, canSendNow, send, pick });
-  dispatch.current = { blocked: queueBlocked, joinHead, waitingForTurn, canSendNow, send, pick };
+  const now = { blocked: queueBlocked, joinHead, waitingForTurn, canSendNow, send, pick, queueMode, draftMode, picked: pickedPermission, inherited: inheritedPermission };
+  const dispatch = useRef(now);
+  dispatch.current = now;
+  /** The draft's own mode, put aside while the queue's applies. */
+  const heldMode = useRef<{ mode: 'new' | 'fork'; permission: DraftPicks } | null>(null);
+  /** Takes over the queue's mode, and what the new session may do, from the window that set
+   * them. `false`: they were different here, so nothing may be sent before the next render. */
+  const syncQueueMode = (): boolean => {
+    const own = dispatch.current;
+    const mode = sharedQueueMode(key, own.queueMode);
+    const slot = 'draft-permission:' + key;
+    const permission = mode === 'new' && !isUnsaved(slot) ? savedValue<DraftPicks>(slot) : undefined;
+    const picksDiffer = Boolean(permission?.picked && own.picked && !jsonEqual(permission.picked, own.picked));
+    if (mode === own.queueMode && !picksDiffer) return true;
+    if (mode === 'new') resetPermission.current(session.provider, permission);
+    if (mode === own.queueMode) return false;
+    sharedMode.current = mode;
+    if (mode && own.draftMode) heldMode.current = { mode: own.draftMode, permission: { picked: own.picked, inherited: own.inherited } };
+    // The mode this window's draft had comes back with it.
+    const held = mode || !input.current?.value ? null : heldMode.current;
+    if (!mode) heldMode.current = null;
+    if (held?.mode === 'new') resetPermission.current(session.provider, held.permission);
+    setModeFromQueue(mode !== null);
+    setNewNext((mode ?? held?.mode) === 'new');
+    setForkNext((mode ?? held?.mode) === 'fork');
+    return false;
+  };
+  const syncMode = useRef(syncQueueMode);
+  syncMode.current = syncQueueMode;
+  useEffect(() => {
+    const changed = (e: StorageEvent) => {
+      if (!e.key || e.key === savedValueKey('queue-mode:' + key) || e.key === savedValueKey('draft-permission:' + key)) syncMode.current();
+    };
+    window.addEventListener('storage', changed);
+    const stopWaiting = onRecoveryKey(() => {
+      const mode = savedDraftMode(key);
+      // Text written here meanwhile stays in this session, as shown.
+      if (syncMode.current() && mode && !input.current?.value && !dispatch.current.draftMode && !dispatch.current.queueMode) {
+        if (mode === 'new') resetPermission.current(session.provider, savedValue<DraftPicks>('draft-permission:' + key));
+        setNewNext(mode === 'new');
+        setForkNext(mode === 'fork');
+      }
+      setKeyCame(n => n + 1);
+    });
+    return () => { window.removeEventListener('storage', changed); stopWaiting(); };
+  }, [key, session.provider]);
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const sendWaitingMessage = (id: string) =>
@@ -958,7 +1008,7 @@ export const SessionComposer = memo(function SessionComposer({
           } catch (error) {
             if (dispatch.current.waitingForTurn || !(error instanceof ApiError && error.status === 404)) return false;
           }
-          return active && !dispatch.current.blocked && !sendLock.current;
+          return active && syncMode.current() && !dispatch.current.blocked && !sendLock.current;
         }, async entry => {
           if (entry.kind === 'command' && entry.foreign) throw new Error(t('composer.otherAgentCommand', { command: entry.text }));
           if (entry.kind === 'command' && entry.command.name === 'handoff' && !entry.agreed) throw new Error(t('composer.handoffNotAgreed'));

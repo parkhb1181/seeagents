@@ -695,7 +695,7 @@ setup commands and outputs are desktop-only.
 | --- | --- | --- |
 | `GET /api/worktrees` | query `cwd`, optional `base` | `{ root, base, branches, worktrees, setup }`; paths, branches, ahead/behind, changed count, unintegrated commits, lock/prune state and last activity in Unix milliseconds |
 | `POST /api/worktrees` | `{ cwd, name, base? }` | `{ path, branch, copied, skipped, setup, setup_job? }` |
-| `POST /api/worktrees/remove` | `{ cwd, path, force?, delete_branch? }` | `{ ok, branch_deleted, branch_note }`; 409 `worktree_unsafe` with changed/unpushed counts before force |
+| `POST /api/worktrees/remove` | `{ cwd, path, force?, delete_branch? }` | `{ ok, branch_deleted, branch_note }`; 409 `worktree_unsafe` with `changed`, `unpushed` and `ignored` before force. `ignored` names up to 20 Git-ignored files and folders found only there, which `changed` counts too; folders that tools make again, such as `node_modules`, are left out |
 | `POST /api/worktrees/prune` | `{ cwd }` | `{ ok, pruned }`; stale registrations only |
 | `POST /api/worktrees/setup` | `{ cwd, path, approve?, commands? }` | setup job; approval must include the exact displayed command list |
 | `GET /api/worktrees/setup/{id}` | — | `{ id, path, commands, step, done, ok, output }` |

@@ -8,6 +8,7 @@ vi.mock('./recoveryStorage', () => ({
   newReceiptId: () => crypto.randomUUID(),
   savedValueKey: (name: string) => 'key:' + name,
   isUnsaved: () => full,
+  onRecoveryKey: () => () => {},
   saveValue: (name: string, value?: unknown) => { if (full) return false; if (value === undefined) store.delete(name); else store.set(name, JSON.stringify(value)); },
 }));
 

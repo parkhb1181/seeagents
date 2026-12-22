@@ -374,13 +374,15 @@ result(opening["id"], {answer})
 record("after", recv())
 "#
         ));
+        // Before the clock of `record` starts: other tests may hold every slot for long.
+        let slot = crate::sessions::owned::test_gate::slot().await;
+        *fake.slot.lock().unwrap() = Some(slot);
         let wanted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let asked = wanted.clone();
         let send = async {
             if method == "session/new" {
                 fake.start("deleted").await.map(drop)
             } else {
-                *fake.slot.lock().unwrap() = Some(crate::sessions::owned::test_gate::slot().await);
                 fake.send("deleted").await
             }
         };

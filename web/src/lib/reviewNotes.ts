@@ -1,7 +1,7 @@
 /** Line notes of the review pane: kept until sent, across restarts and handoffs. */
 import { useCallback, useEffect, useState, type Dispatch, type SetStateAction } from 'react';
 import type { DiffFile, DiffLine, LineNote } from './diff';
-import { isUnsaved, newReceiptId, savedValue, savedValueKey, saveValue } from './recoveryStorage';
+import { isUnsaved, newReceiptId, onRecoveryKey, savedValue, savedValueKey, saveValue } from './recoveryStorage';
 
 export type ReviewNotes = Map<string, LineNote>;
 
@@ -47,17 +47,33 @@ export function saveNotes(session: string, notes: ReviewNotes): void {
   for (const refresh of watchers.get(session) ?? []) refresh();
 }
 
-/** After a handoff: unsent notes go on in the session the conversation moved to. */
-export function moveNotes(from: string, to: string): void {
-  const notes = readNotes(from);
-  if (!notes.size || from === to) return;
-  const all = new Map(readNotes(to));
+function joinNotes(there: ReviewNotes, notes: ReviewNotes): ReviewNotes {
+  const all = new Map(there);
   for (const [key, note] of notes) {
     // The same line has a note there already: one note with both texts.
     const at = [...all].find(([, n]) => n.path === note.path && n.line === note.line && n.removed === note.removed && n.code === note.code);
     if (!at) all.set(freeKey(all, key), note);
     else if (!at[1].note.split('\n\n').includes(note.note)) all.set(at[0], { ...at[1], note: `${at[1].note}\n\n${note.note}` });
   }
+  return all;
+}
+
+// The key came after the app opened: notes made meanwhile join the saved ones.
+onRecoveryKey(() => {
+  for (const session of new Set([...kept.keys(), ...watchers.keys()])) {
+    const made = kept.get(session);
+    if (made && !isUnsaved(slot(session))) continue;
+    kept.delete(session);
+    if (made) saveNotes(session, joinNotes(readNotes(session), made));
+    else for (const refresh of watchers.get(session) ?? []) refresh();
+  }
+});
+
+/** After a handoff: unsent notes go on in the session the conversation moved to. */
+export function moveNotes(from: string, to: string): void {
+  const notes = readNotes(from);
+  if (!notes.size || from === to) return;
+  const all = joinNotes(readNotes(to), notes);
   // Not saved there (storage full): they stay where they are safe.
   if (saveValue(slot(to), [...all]) === false) return;
   saveNotes(to, all);

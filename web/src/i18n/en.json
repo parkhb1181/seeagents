@@ -928,6 +928,7 @@
       "days": "Pick at least one day.",
       "interval": "Hours must be between 1 and 168.",
       "tooMany": "You can keep up to 50 schedules.",
+      "starting": "The scheduled message is being sent right now, so it cannot be changed. Try again in a moment.",
       "startUnconfirmed": "An earlier request may already have started this session. Check the session list first; if it is not there, start again.",
       "startPending": "The session is still starting. Try again in a moment; it will not start twice.",
       "worktreeName": "Use letters, digits and . _ / - for the branch name.",

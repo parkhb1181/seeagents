@@ -1981,7 +1981,7 @@ async fn drive(
             continue;
         }
         if q.told.as_ref().is_some_and(|told| told.is_closed()) {
-            // Its schedule was deleted while it waited.
+            // Its schedule was deleted or changed while it waited.
             finish_turn(&peer, &id, &turns, None);
             continue;
         }
@@ -2023,10 +2023,8 @@ async fn drive(
             // Under the gate, Stop either drops this message here or cancels it
             // after it was written: never cancel first and prompt after.
             let _gate = lock(&peer.gate);
-            // Or its schedule was deleted since.
-            if q.epoch < epoch.load(Ordering::SeqCst)
-                || q.told.as_ref().is_some_and(|told| told.is_closed())
-            {
+            // Or its schedule was deleted or changed since.
+            if q.epoch < epoch.load(Ordering::SeqCst) || !super::codex::goes(&q.told) {
                 None
             } else {
                 // The turn takes over from work agy was doing on its own.
@@ -2178,6 +2176,8 @@ fn queue(
     epoch: u64,
     choice: &Choice,
 ) -> Result<(), String> {
+    // Opening the conversation took a while: the schedule may have been deleted.
+    crate::sessions::check_wanted()?;
     if run.peer.is_closed() {
         return Err(run.peer.disconnected().message());
     }

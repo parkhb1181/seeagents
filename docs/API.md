@@ -310,9 +310,9 @@ A live registered Claude session can appear before its transcript is available.
 | `GET /api/schedules` | — | Array of schedule views. |
 | `GET /api/schedules/lost` | — | `{ lost }`: why some saved schedules are missing from the list, or `null`. |
 | `POST /api/schedules` | Schedule input | Creates a schedule and returns its view. |
-| `PUT /api/schedules/{id}` | Full schedule input | Replaces editable fields and returns the updated view. |
+| `PUT /api/schedules/{id}` | Full schedule input | Replaces editable fields and returns the updated view. A message still waiting behind a running turn is taken back; if the schedule is due, it starts again with the changes. `already_starting`: the message is being sent. |
 | `DELETE /api/schedules/{id}` | — | Deletes the schedule and returns `{ ok: true }`. |
-| `POST /api/schedules/{id}/enabled` | `{ enabled: true }` or `{ enabled: false }` | Returns the updated view. |
+| `POST /api/schedules/{id}/enabled` | `{ enabled: true }` or `{ enabled: false }` | Returns the updated view. Turning it off also takes back a message still waiting behind a running turn. `already_starting`: the message is being sent, or it was turned on while one waits. |
 | `POST /api/schedules/{id}/run` | — | Attempts a run immediately, even for a disabled schedule. Returns the updated view. Check `last_error` for launch failures. |
 
 Schedule input requires `name`, `provider` (`claude`, `codex` or `antigravity`), an existing `cwd`, a

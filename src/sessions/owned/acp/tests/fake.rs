@@ -5,10 +5,10 @@ use std::os::unix::fs::PermissionsExt;
 
 pub(super) struct FakeAgy {
     pub(super) id: String,
-    dir: PathBuf,
+    pub(super) dir: PathBuf,
     bin: PathBuf,
     /// Held while the process may run (see `owned::test_gate`).
-    slot: std::sync::Mutex<Option<Slot>>,
+    pub(super) slot: std::sync::Mutex<Option<Slot>>,
 }
 
 impl FakeAgy {

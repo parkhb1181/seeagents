@@ -356,3 +356,47 @@ result(after["id"], {"stopReason": "end_turn"})
     assert_eq!(after["params"], prompt_params(&id, "typed"));
     fake.close().await;
 }
+
+#[tokio::test]
+async fn a_schedule_deleted_while_its_conversation_opens_sends_nothing() {
+    // A new conversation, and one loaded again.
+    for (method, answer) in [
+        ("session/new", r#"{"sessionId": sid}"#),
+        ("session/load", "{}"),
+    ] {
+        let fake = FakeAgy::on_open(&format!(
+            r#"
+opening = recv()
+assert opening["method"] == "{method}"
+record("opening", True)
+wait_signal("open")
+result(opening["id"], {answer})
+record("after", recv())
+"#
+        ));
+        let wanted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let asked = wanted.clone();
+        let send = async {
+            if method == "session/new" {
+                fake.start("deleted").await.map(drop)
+            } else {
+                *fake.slot.lock().unwrap() = Some(crate::sessions::owned::test_gate::slot().await);
+                fake.send("deleted").await
+            }
+        };
+        let send = crate::sessions::while_wanted(
+            move || asked.load(std::sync::atomic::Ordering::SeqCst),
+            send,
+        );
+        let delete = async {
+            fake.record("opening").await;
+            wanted.store(false, std::sync::atomic::Ordering::SeqCst);
+            fake.signal("open");
+        };
+        let (sent, ()) = tokio::join!(send, delete);
+        assert!(sent.unwrap_err().contains("Taken back"), "{method}");
+        assert!(!holds(&fake.id).await);
+        assert!(!fake.dir.join("after").exists());
+        fake.close().await;
+    }
+}

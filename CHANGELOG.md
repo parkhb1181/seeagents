@@ -28,7 +28,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - `serve` in the installed app finds the bundled web UI.
 - An account you removed is not added again by the background search for local logins.
 - Schedules that could not be read are reported instead of shown as none.
-- Deleting a schedule also takes back its message that still waits behind a running turn.
+- Deleting, turning off or changing a schedule also takes back its message that still waits behind a running turn.
 - Saved chats and drafts stay readable when the API token is replaced.
 - Phones limited to shared sessions stay limited when the settings file is lost.
 - A commit is refused while a conflict that leaves no markers (`-merge`, binary, own merge drivers) is not staged.
@@ -50,7 +50,8 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - After a permission change that failed or was made on another device, the session shows what really holds.
 - A conversation that is no longer shared disappears from the phone, with its saved copy.
 - Limiting phones to shared sessions takes effect with the save, also when the request was cut off.
-- Some unreadable schedules among readable ones are reported; a schedule deleted while it waits to start is not sent.
+- Some unreadable schedules among readable ones are reported; a schedule deleted while it waits to start is not sent,
+  also while Antigravity opens or through `codex exec`.
 - A scheduled message no longer opens the provider's app or uses the clipboard when its CLI is missing.
 - `/new` and `/fork` picked for a draft are still set after a restart or a handoff (with the permissions for `/new`, except in another provider), and a draft never joins a shell command.
 - A handoff takes along only the queued messages its question named, not one added while it was open.

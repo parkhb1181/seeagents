@@ -160,10 +160,13 @@ export function readRecoveryRows<T>(session: string): T[] {
   return rows;
 }
 
+/** Version 7, with the time in it: after a damaged receipt file was replaced, the server
+ * can tell what may have been sent before. */
 export function newReceiptId(): string {
-  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
   const b = nacl.randomBytes(16);
-  b[6] = (b[6] & 15) | 64;
+  const now = Date.now();
+  for (let i = 0; i < 6; i++) b[i] = Math.floor(now / 2 ** (8 * (5 - i))) & 255;
+  b[6] = (b[6] & 15) | 112;
   b[8] = (b[8] & 63) | 128;
   const h = Array.from(b, n => n.toString(16).padStart(2, '0')).join('');
   return [h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join('-');

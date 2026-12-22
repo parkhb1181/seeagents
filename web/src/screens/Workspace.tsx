@@ -15,6 +15,7 @@ import { AgentPanel } from '../components/AgentPanel';
 import { Sidebar } from '../components/Sidebar';
 import { CommandPalette, isPaletteKey, PALETTE_KEY } from '../components/CommandPalette';
 import { ShortcutsDialog, hasWorkspaceModifier, isHelpKey } from '../components/Shortcuts';
+import { RecoveryNotice } from '../components/RecoveryNotice';
 import { ApprovalsBar, initialPhoneNotices, NoticesBar } from '../components/Phone';
 import { shownInPane } from '../lib/approvals';
 import type { LibraryView } from '../components/LibraryNav';
@@ -974,6 +975,7 @@ export function Workspace({ openParam, solo = null, accountsOpen = false }: { op
       {/* On a phone the session list covers the main pane: answers go above everything. */}
       {phone && <ApprovalsBar initial={initialApprovals ?? undefined} />}
       {phone && <NoticesBar onOpen={open} initial={initialNotices ?? undefined} />}
+      {!phone && !solo && <RecoveryNotice />}
       {saveError && <p className="banner inline-error" role="alert">{saveError === NOT_APPLIED ? t('set.notApplied') : t('common.failed', { msg: saveError })}</p>}
       <div className="workspace">
         {!solo && (

@@ -91,3 +91,14 @@ it('says what is only in memory, and saves it once that is possible', async () =
     expect(storage.isUnsaved('draft:a')).toBe(false);
   } finally { vi.useRealTimers(); }
 });
+
+it('makes receipt ids that carry their time', async () => {
+  const { newReceiptId } = await import('./recoveryStorage');
+  const before = Date.now();
+  const id = newReceiptId();
+  expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  const at = parseInt(id.replace(/-/g, '').slice(0, 12), 16);
+  expect(at).toBeGreaterThanOrEqual(before);
+  expect(at).toBeLessThanOrEqual(Date.now());
+  expect(newReceiptId()).not.toBe(id);
+});

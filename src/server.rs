@@ -530,6 +530,9 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
             (secret, journal)
         }
     };
+    if let Err(error) = journal.check() {
+        tracing::warn!(%error, "the chat recovery file could not be checked");
+    }
     // Without the saved key only the old token can read that: it is not replaced yet.
     let api_token = if std::fs::symlink_metadata(data_dir.join("recovery-key")).is_ok() {
         security::load_or_create_token(&data_dir)
@@ -1497,6 +1500,7 @@ async fn get_meta(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "locale": locale,
         "dataDir": state.data_dir.to_string_lossy(),
         "port": state.port,
+        "recoveryRenewed": state.journal.renewed_at(),
         "languages": ["ko", "en", "ja", "zh-CN"],
     }))
 }
@@ -4956,6 +4960,32 @@ mod tests {
         let changed = changed.send().await.unwrap();
         assert_eq!(changed.status().as_u16(), 409);
         assert_eq!(json_of(changed).await["error"], "start_unconfirmed");
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_recovery_file_blocks_no_start_and_is_reported() {
+        let dir = temp_dir("damaged-recovery");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("chat-recovery.sqlite3"), b"damaged beyond repair").unwrap();
+        let server = run(quiet(&dir)).await.expect("server starts");
+        let http = authed(&server);
+        let meta = http.get(format!("{}/api/meta", server.url())).send().await;
+        let renewed = json_of(meta.unwrap()).await["recoveryRenewed"].as_u64();
+        let ask = async |receipt: uuid::Uuid| {
+            let answer = http
+                .post(format!("{}/api/sessions/new", server.url()))
+                .header("X-SeeAgents", "1")
+                .json(&json!({ "provider": "claude", "prompt": "hi", "account": "gone", "receipt": receipt }))
+                .send();
+            answer.await.unwrap().status().as_u16()
+        };
+        let made = |at| uuid::Builder::from_unix_timestamp_millis(at, &[7; 10]).into_uuid();
+        let renewed = renewed.expect("said when");
+        // Refused for its account, as ever; the one from before may have started.
+        assert_eq!(ask(made(renewed + 1)).await, 400);
+        assert_eq!(ask(made(renewed - 1)).await, 409);
         server.shutdown().await;
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -9,7 +9,7 @@ import { useT, type TKey } from '../i18n';
 import type { BoardProvider } from '../types';
 import { ArrowUp, CornerDownLeft, Settings2, X } from 'lucide-react';
 import { newTerminalRef } from '../lib/terminals';
-import { readDraft, saveDraft } from '../lib/composerDraft';
+import { readDraft, saveDraft, watchDraft } from '../lib/composerDraft';
 import { clearNewSessionDraft, draftFolder, draftPicks } from '../lib/draftPane';
 import { savedValue, saveValue } from '../lib/recoveryStorage';
 import { startSession } from '../lib/startSession';
@@ -73,6 +73,8 @@ export function NewSessionPane({ draftId, folders, initialCwd, onClose, onOpen, 
     if (autoFolder.current && folders[0]) { setCwd(folders[0]); autoFolder.current = false; }
   }, [folders]);
   const [prompt, setPrompt] = useState(() => readDraft(draftId)?.text ?? '');
+  // The saved draft was read only after this opened (see `onRecoveryKey`).
+  useEffect(() => watchDraft(draftId, () => setPrompt(readDraft(draftId)?.text ?? '')), [draftId]);
   // Without its request id a start repeated after a restart could run twice.
   const [draftUnsaved, optionsUnsaved, startUnsaved] = [useUnsaved('draft:' + draftId), useUnsaved('options:' + draftId), useUnsaved('start:' + draftId)];
   const unsaved = draftUnsaved || optionsUnsaved || startUnsaved;

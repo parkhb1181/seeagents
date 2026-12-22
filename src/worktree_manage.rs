@@ -357,6 +357,8 @@ pub enum RemoveError {
     Unsafe {
         changed: u32,
         unpushed: u32,
+        /// Ignored files and folders found only here (at most `IGNORED_SHOWN`).
+        ignored: Vec<String>,
     },
     Other(String),
 }
@@ -412,7 +414,7 @@ pub async fn remove(
                 ],
             )
             .await?;
-            let only_here = tokio::task::spawn_blocking({
+            let mut ignored = tokio::task::spawn_blocking({
                 let (root, dir) = (root.clone(), dir.clone());
                 move || {
                     let copies = worktree_setup::plan(&root).copy;
@@ -420,10 +422,15 @@ pub async fn remove(
                 }
             })
             .await
-            .unwrap_or(u32::MAX);
-            let changed = changed.saturating_add(only_here);
+            .map_err(|_| "worktree_unknown_status".to_owned())?;
+            let changed = changed.saturating_add(u32::try_from(ignored.len()).unwrap_or(u32::MAX));
             if changed > 0 || unpushed > 0 {
-                return Err(RemoveError::Unsafe { changed, unpushed });
+                ignored.truncate(IGNORED_SHOWN);
+                return Err(RemoveError::Unsafe {
+                    changed,
+                    unpushed,
+                    ignored,
+                });
             }
         }
         let mut args = vec!["worktree", "remove"];
@@ -452,49 +459,85 @@ pub async fn remove(
     Ok(out)
 }
 
-/// Ignored files in the worktree `dir` that removing it would lose: those that are
-/// not the same as in the main checkout `root`. `listing` is `git ls-files --others
-/// --ignored --directory -z`. A wholly ignored folder (dependencies, build output)
-/// counts only when the setup hook copies something in it, as with `.env` files.
-fn ignored_only_here(root: &Path, dir: &Path, listing: &str, copies: &[String]) -> u32 {
-    fn differs(root: &Path, dir: &Path, rel: &Path) -> u32 {
-        let (mine, main) = (dir.join(rel), root.join(rel));
-        match std::fs::symlink_metadata(&mine) {
-            Ok(m) if m.is_dir() => std::fs::read_dir(&mine)
-                .map(|it| {
-                    it.map(|e| e.map_or(1, |e| differs(root, dir, &rel.join(e.file_name()))))
-                        .fold(0u32, u32::saturating_add)
+const IGNORED_SHOWN: usize = 20;
+
+/// Folders that tools make again: dependencies, build output and caches.
+const REBUILT: &[&str] = &[
+    "node_modules",
+    "bower_components",
+    "target",
+    "build",
+    "dist",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
+    ".vite",
+    ".cache",
+    ".gradle",
+    ".dart_tool",
+    "DerivedData",
+    "Pods",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    "coverage",
+];
+
+fn rebuilt(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| REBUILT.iter().any(|r| name == *r))
+}
+
+/// Whether removing the worktree `dir` would lose something in `rel`: a file that is not
+/// the same in the main checkout `root`. `all`: also look in folders that tools make again.
+fn only_here(root: &Path, dir: &Path, rel: &Path, all: bool) -> bool {
+    let (mine, main) = (dir.join(rel), root.join(rel));
+    match std::fs::symlink_metadata(&mine) {
+        Ok(m) if m.is_dir() => {
+            (all || !rebuilt(rel))
+                && std::fs::read_dir(&mine).map_or(true, |mut entries| {
+                    entries.any(|e| {
+                        e.map_or(true, |e| {
+                            only_here(root, dir, &rel.join(e.file_name()), all)
+                        })
+                    })
                 })
-                .unwrap_or(1),
-            Ok(m) if m.is_file() => {
-                let same = std::fs::symlink_metadata(&main)
-                    .is_ok_and(|o| o.is_file() && o.len() == m.len())
-                    // A file that cannot be read is not known to be the same.
-                    && matches!((std::fs::read(&mine), std::fs::read(&main)), (Ok(a), Ok(b)) if a == b);
-                u32::from(!same)
-            }
-            _ => 1,
         }
+        Ok(m) if m.is_file() => {
+            let same = std::fs::symlink_metadata(&main)
+                .is_ok_and(|o| o.is_file() && o.len() == m.len())
+                // A file that cannot be read is not known to be the same.
+                && matches!((std::fs::read(&mine), std::fs::read(&main)), (Ok(a), Ok(b)) if a == b);
+            !same
+        }
+        _ => true,
     }
+}
+
+/// Ignored files and folders in the worktree `dir` that removing it would lose.
+/// `listing` is `git ls-files --others --ignored --directory -z`. A folder that tools
+/// make again counts only when the setup hook copies something in it.
+fn ignored_only_here(root: &Path, dir: &Path, listing: &str, copies: &[String]) -> Vec<String> {
     listing
         .split('\0')
         .filter(|e| !e.is_empty())
-        .map(|entry| match entry.strip_suffix('/') {
-            Some(folder) => {
-                let copied = copies.iter().any(|c| {
-                    c == folder
-                        || c.starts_with(&format!("{folder}/"))
-                        || folder.starts_with(&format!("{c}/"))
-                });
-                if copied {
-                    differs(root, dir, Path::new(folder))
-                } else {
-                    0
-                }
-            }
-            None => differs(root, dir, Path::new(entry)),
+        .filter(|entry| {
+            let path = entry.strip_suffix('/').unwrap_or(entry);
+            let copied = copies.iter().any(|c| {
+                c == path
+                    || c.starts_with(&format!("{path}/"))
+                    || path.starts_with(&format!("{c}/"))
+            });
+            only_here(root, dir, Path::new(path), copied)
         })
-        .fold(0, u32::saturating_add)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// `git worktree prune -v`: what it removed, one line each.
@@ -620,9 +663,13 @@ pub async fn post_remove(Json(r): Json<RemoveReq>) -> Response {
     };
     match remove(&dir, Path::new(&r.path), r.force, r.delete_branch).await {
         Ok(out) => Json(out).into_response(),
-        Err(RemoveError::Unsafe { changed, unpushed }) => (
+        Err(RemoveError::Unsafe {
+            changed,
+            unpushed,
+            ignored,
+        }) => (
             StatusCode::CONFLICT,
-            Json(json!({ "error": "worktree_unsafe", "changed": changed, "unpushed": unpushed })),
+            Json(json!({ "error": "worktree_unsafe", "changed": changed, "unpushed": unpushed, "ignored": ignored })),
         )
             .into_response(),
         Err(RemoveError::Other(e)) => bad(e),
@@ -698,13 +745,59 @@ mod tests {
             std::fs::create_dir_all(folder).unwrap();
             std::fs::write(folder.join(".env"), text).unwrap();
         }
-        assert_eq!(ignored_only_here(&root, &dir, ".env\0", &[]), 1);
+        assert_eq!(ignored_only_here(&root, &dir, ".env\0", &[]), [".env"]);
         for folder in [&root, &dir] {
             let hidden = std::fs::Permissions::from_mode(0o000);
             std::fs::set_permissions(folder.join(".env"), hidden).unwrap();
         }
-        assert_eq!(ignored_only_here(&root, &dir, ".env\0", &[]), 1);
+        assert_eq!(ignored_only_here(&root, &dir, ".env\0", &[]), [".env"]);
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn work_in_an_ignored_folder_is_named_before_it_is_deleted() {
+        let parent = std::env::temp_dir().join(format!("seeagents-ign-{}", uuid::Uuid::new_v4()));
+        let repo = parent.join("app");
+        std::fs::create_dir_all(repo.join("data")).unwrap();
+        sh(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(
+            repo.join(".gitignore"),
+            "data/\nnode_modules/\ntarget/\nempty/\n",
+        )
+        .unwrap();
+        sh(&repo, &["add", "."]);
+        sh(&repo, &["commit", "-q", "-m", "init"]);
+        std::fs::write(repo.join("data/shared.csv"), "1,2").unwrap();
+        let tree = crate::worktree::create_with(&repo, "work", None)
+            .await
+            .unwrap()
+            .path;
+        for (file, text) in [
+            ("data/shared.csv", "1,2"),
+            ("data/node_modules/x.js", "made again"),
+            ("web/node_modules/x.js", "made again"),
+            ("target/out", "made again"),
+        ] {
+            let file = tree.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        std::fs::create_dir_all(tree.join("empty/inside")).unwrap();
+        std::fs::write(tree.join("data/mine.csv"), "3,4").unwrap();
+        assert_eq!(
+            remove(&repo, &tree, false, false).await.unwrap_err(),
+            RemoveError::Unsafe {
+                changed: 1,
+                unpushed: 0,
+                ignored: vec!["data/".into()]
+            }
+        );
+        assert!(tree.join("data/mine.csv").is_file());
+        // The same in the main checkout, or made again by tools: nothing to lose.
+        std::fs::remove_file(tree.join("data/mine.csv")).unwrap();
+        remove(&repo, &tree, false, false).await.unwrap();
+        assert!(!tree.exists());
+        std::fs::remove_dir_all(parent).unwrap();
     }
 
     #[test]
@@ -880,7 +973,8 @@ mod tests {
             remove(&repo, &two, false, true).await.unwrap_err(),
             RemoveError::Unsafe {
                 changed: 0,
-                unpushed: 1
+                unpushed: 1,
+                ignored: vec![]
             }
         );
         std::fs::write(c.path.join("dirty.txt"), "x").unwrap();
@@ -888,7 +982,8 @@ mod tests {
             remove(&repo, &c.path, false, false).await.unwrap_err(),
             RemoveError::Unsafe {
                 changed: 1,
-                unpushed: 0
+                unpushed: 0,
+                ignored: vec![]
             }
         );
         assert_eq!(

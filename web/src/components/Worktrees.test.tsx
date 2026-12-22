@@ -1,7 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { cleanupCandidate, lastActivity, sessionsForWorktree, WorktreeRows } from './Worktrees';
+import { cleanupCandidate, lastActivity, sessionsForWorktree, WorktreeRows, LostWorkNote } from './Worktrees';
 import type { BoardSession, WorktreeEntry, WorktreeListing } from '../types';
 
 const now = 2_000_000_000_000;
@@ -57,4 +57,10 @@ describe('worktree management rows', () => {
     expect(desktop).toContain('type="checkbox"');
     expect(desktop).toContain('aria-label="Remove · feature"');
   });
+});
+
+it('names what only the worktree has before it is removed by force', () => {
+  const html = renderToStaticMarkup(<LostWorkNote counts={{ changed: 2, unpushed: 0, ignored: ['data/', '.env'] }} />);
+  expect(html).toContain('data/, .env');
+  expect(renderToStaticMarkup(<LostWorkNote counts={{ changed: 2, unpushed: 0 }} />)).not.toContain('Ignored by Git');
 });

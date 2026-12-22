@@ -16,7 +16,10 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Every way to hand a conversation to another agent asks first and names the messages that go along.
 
 ### Fixed
-- Removing a worktree no longer skips ignored files that could not be read.
+- Removing a worktree asks again, and names them, when ignored files or folders exist only there; files that could not be
+  read count too.
+- A draft or review note saved earlier is not written over when the app opened before it could read it.
+- With a session open in two windows, a queued `/new` or `/fork` applies to the messages behind it whichever window sends them.
 - A one-time schedule whose prompt may already have been received is not run again; relative folders are stored as
   absolute ones; a result that could not be saved is saved later.
 - Moving a Codex session to the Trash stops when its turn could not be stopped. Queued messages lost with a closed

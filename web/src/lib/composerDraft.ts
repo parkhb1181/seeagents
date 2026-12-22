@@ -1,4 +1,4 @@
-import { isUnsaved, newReceiptId, savedValue, savedValueKey, saveValue } from './recoveryStorage';
+import { isUnsaved, newReceiptId, onRecoveryKey, savedValue, savedValueKey, saveValue } from './recoveryStorage';
 /** An image attached to a draft: uploaded once `path` is set; `preview` is its data URL. */
 export interface DraftImage {
   id: number;
@@ -108,6 +108,20 @@ export function joinMoved(there: string | undefined, moved: string): string {
   const joined = joinDraft(there, moved);
   return there?.trim() && moved.trim() && joined.startsWith('!') ? '\n' + joined : joined;
 }
+
+// The key came after the app opened: the saved draft goes behind what was written meanwhile.
+onRecoveryKey(() => {
+  for (const key of new Set([...drafts.keys(), ...composers.keys()])) {
+    const current = drafts.get(key);
+    const saved = savedValue<SavedDraft>(slotOf(key));
+    if (!saved || (current && !isUnsaved(slotOf(key)))) continue;
+    for (const { id } of arrivals(key)) shown.add(id);
+    if (current && sameDraft(current, saved)) { saveValue(slotOf(key), saved); continue; }
+    const images = [...(current?.images ?? []), ...saved.images].map((image, i) => ({ ...image, id: i + 1 }));
+    saveDraft(key, joinMoved(current?.text, saved.text), images);
+    composers.get(key)?.({ text: saved.text, images: saved.images });
+  }
+});
 
 /** Drafts already shown in the new session, which could not be saved there. */
 const carried = new Map<string, ComposerDraft>();

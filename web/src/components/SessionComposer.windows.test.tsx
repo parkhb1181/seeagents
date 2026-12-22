@@ -1,0 +1,107 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { api, ApiError } from '../api';
+import { allSessions } from '../lib/status';
+import { createLiveStore } from '../lib/useLive';
+import { buildBoard } from '../mock/fixtures';
+import { prepareRecovery, savedValue, savedValueKey, saveValue } from '../lib/recoveryStorage';
+import { enqueue, queueEntries, savedQueueMode, saveQueueMode } from '../lib/sessionQueue';
+import { SessionComposer } from './SessionComposer';
+
+const session = { ...allSessions(buildBoard()).find(s => s.provider === 'claude')!, status: 'idle' as const, root_status: undefined, needs: null, managed: true, writer: undefined } as unknown as Parameters<typeof SessionComposer>[0]['session'];
+const key = 'claude:' + session.id;
+const listeners = new Set<(e: { key: string | null }) => void>();
+let view: ReactTestRenderer;
+let box: { value: string };
+const onSwitch = vi.fn();
+const message = (text: string) => ({ kind: 'message' as const, text, payload: { provider: 'claude' as const, session_id: session.id, cwd: '/w', prompt: text } });
+const mount = () => act(async () => {
+  view = create(<SessionComposer session={session} activeRun={false} title="Fixture"
+    outbox={{ add: () => 1, sent: vi.fn(), failed: vi.fn(), discard: vi.fn() }} onSwitch={onSwitch}
+    getHistory={() => []} feed={createLiveStore()} refreshBoard={vi.fn()} />, {
+    createNodeMock: element => element.type === 'textarea' ? box : { focus: () => {}, style: {}, querySelector: () => null, scrollIntoView: () => {} },
+  });
+});
+const wait = () => act(async () => { await vi.advanceTimersByTimeAsync(2100); });
+const tell = (name: string) => act(async () => { for (const f of listeners) f({ key: savedValueKey(name)! }); });
+const badge = () => view.root.findAll(n => n.type === 'button' && String(n.props.className).includes('fork-badge')).map(n => n.children.join(''));
+
+beforeEach(async () => {
+  vi.useFakeTimers();
+  const rows = new Map<string, string>([['seeagents.apiToken', 'fixture-login']]);
+  box = Object.assign({ value: '' }, { focus: () => {}, style: {}, scrollHeight: 20, setSelectionRange: () => {} });
+  const target = {
+    addEventListener: (type: string, f: never) => { if (type === 'storage') listeners.add(f); }, removeEventListener: (_: string, f: never) => { listeners.delete(f); },
+  };
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('localStorage', {
+    get length() { return rows.size; }, key: (i: number) => [...rows.keys()][i] ?? null,
+    getItem: (k: string) => rows.get(k) ?? null, setItem: (k: string, v: string) => { rows.set(k, v); }, removeItem: (k: string) => { rows.delete(k); },
+  });
+  vi.stubGlobal('window', { ...target, setTimeout, clearTimeout, setInterval, clearInterval, innerWidth: 1000, innerHeight: 800, matchMedia: () => ({ matches: false, ...target }) });
+  vi.stubGlobal('document', { ...target, hidden: false, body: {}, activeElement: null });
+  vi.stubGlobal('getComputedStyle', () => ({ maxHeight: '200px', lineHeight: '20px' }));
+  vi.stubGlobal('navigator', {});
+  vi.stubGlobal('location', new URL('http://127.0.0.1:4747'));
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => String(url).endsWith('/chat-recovery/key') ? Response.json({ key: btoa('X'.repeat(32)) }) : Response.json({ error: 'not_found' }, { status: 404 })));
+  await prepareRecovery();
+  vi.spyOn(api, 'liveSnapshot').mockRejectedValue(new ApiError(404, 'not_found'));
+  vi.spyOn(api, 'sendPrompt').mockImplementation(async p => ({ ok: true, auto_sent: true, session_id: p.session_id, mode: 'headless' }) as never);
+  vi.spyOn(api, 'newSession').mockResolvedValue({ ok: true, provider: 'claude', session_id: 'fresh' } as never);
+  vi.spyOn(api, 'getPermissionModes').mockResolvedValue({ claude: [{ id: 'mode', label: 'Mode', default: 'ask', options: [{ id: 'ask', label: 'Ask' }, { id: 'plan', label: 'Plan' }] }], codex: [], antigravity: [] } as never);
+});
+afterEach(async () => { await act(async () => view.unmount()); onSwitch.mockClear(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+// What another window stores shows up here at once, but its event may come later or not at all.
+it('sends a waiting message as the branch another window switched to', async () => {
+  await mount();
+  saveQueueMode(key, 'fork');
+  await act(async () => { enqueue(key, message('for the branch')); });
+  await wait(); await wait();
+  expect(api.sendPrompt).toHaveBeenCalledOnce();
+  expect(vi.mocked(api.sendPrompt).mock.calls[0][0]).toMatchObject({ prompt: 'for the branch', fork: true });
+  // Used up, for every window.
+  expect(savedQueueMode(key)).toBeNull();
+  expect(queueEntries(key)).toEqual([]);
+});
+
+it('starts the new conversation another window switched to, with what was picked there', async () => {
+  await mount();
+  saveQueueMode(key, 'new');
+  saveValue('draft-permission:' + key, { picked: { mode: 'plan' } });
+  await act(async () => { enqueue(key, message('for the new one')); });
+  await wait(); await wait(); await wait();
+  expect(api.sendPrompt).not.toHaveBeenCalled();
+  expect(api.newSession).toHaveBeenCalledOnce();
+  expect(vi.mocked(api.newSession).mock.calls[0][0]).toMatchObject({ prompt: 'for the new one', permission: { mode: 'plan' } });
+  expect(savedQueueMode(key)).toBeNull();
+});
+
+it('does not branch again once another window has used the mode up', async () => {
+  saveQueueMode(key, 'fork');
+  await mount();
+  expect(badge()).toHaveLength(1);
+  saveQueueMode(key, null);
+  await act(async () => { enqueue(key, message('stays here')); });
+  await wait(); await wait();
+  expect(vi.mocked(api.sendPrompt).mock.calls[0][0]).toMatchObject({ prompt: 'stays here' });
+  expect(vi.mocked(api.sendPrompt).mock.calls[0][0].fork).toBeUndefined();
+  expect(badge()).toHaveLength(0);
+});
+
+it('gives the draft its own mode back when the queue is done with its own', async () => {
+  saveValue('draft:' + key, { text: 'my draft', images: [] });
+  saveValue('draft-mode:' + key, 'new');
+  saveValue('draft-permission:' + key, { picked: { mode: 'plan' } });
+  box.value = 'my draft';
+  await mount();
+  const before = badge();
+  saveQueueMode(key, 'fork');
+  await tell('queue-mode:' + key);
+  expect(badge()).not.toEqual(before);
+  saveQueueMode(key, null);
+  await tell('queue-mode:' + key);
+  expect(badge()).toEqual(before);
+  expect(savedValue('draft-mode:' + key)).toBe('new');
+  expect(savedValue('draft-permission:' + key)).toMatchObject({ picked: { mode: 'plan' } });
+});

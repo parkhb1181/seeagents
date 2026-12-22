@@ -492,7 +492,7 @@ export const api = {
     request<WorktreeListing>(`/api/worktrees?cwd=${enc(cwd)}${base ? `&base=${enc(base)}` : ''}`),
   createWorktree: (cwd: string, name: string, base?: string) =>
     post<WorktreeCreated>('/api/worktrees', { cwd, name, ...(base ? { base } : {}) }),
-  /** 409 `worktree_unsafe` (with `changed`, `unpushed`) unless `force`. */
+  /** 409 `worktree_unsafe` (with `changed`, `unpushed`, `ignored`) unless `force`. */
   removeWorktree: (cwd: string, path: string, force: boolean, deleteBranch: boolean) =>
     post<{ ok: boolean; branch_deleted: boolean; branch_note: string | null }>('/api/worktrees/remove', {
       cwd,

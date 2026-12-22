@@ -1301,7 +1301,7 @@
   },
   "worktrees": {
     "badBase": "Invalid base branch",
-    "unsafe": "Local changes or unintegrated commits; not removed",
+    "unsafe": "Local changes, ignored files found only here or unintegrated commits; not removed",
     "unknown": "Git status is unknown; not removed",
     "planChanged": "Setup commands have changed. Reopen the repository to review them.",
     "skipUnsafe": "Unsafe or outside path",
@@ -1344,7 +1344,8 @@
     "prune": "Clear registrations for missing folders",
     "pruneConfirm": "Prune stale git worktree registrations? Existing checkouts and branches are kept.",
     "removeConfirm": "Remove {n} selected worktree(s)? Branches are kept; ignored files (including copied files) may be deleted.",
-    "forceConfirm": "Changes or commits not in the default base/remotes were detected. Force removal will discard local files; the branch is kept. Continue?",
+    "forceConfirm": "Changes, ignored files found only here or commits not in the default base/remotes were detected. Force removal will discard local files; the branch is kept. Continue?",
+    "ignoredLost": "Ignored by Git, but only in this worktree: {list}",
     "force": "Force remove",
     "pruned": "Pruned {n} registrations",
     "removed": "Removed {n} worktree(s)"

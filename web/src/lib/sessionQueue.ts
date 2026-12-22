@@ -1,6 +1,6 @@
 import type { api } from '../api';
 import type { SlashCommand } from '../types';
-import { newReceiptId, readRecoveryRows, recoveryRowPrefix, savedValue, saveValue, writeRecoveryRow } from './recoveryStorage';
+import { isUnsaved, newReceiptId, onRecoveryKey, readRecoveryRows, recoveryRowPrefix, savedValue, savedValueKey, saveValue, writeRecoveryRow } from './recoveryStorage';
 
 export type QueuedWork =
   /** `unasked` (of either kind): written for another agent, and not among what a handoff
@@ -40,6 +40,14 @@ export function savedQueueMode(key: string): 'new' | 'fork' | null {
 
 export function saveQueueMode(key: string, mode: 'new' | 'fork' | null) {
   saveValue('queue-mode:' + key, mode ?? undefined);
+}
+
+/** The mode that applies to the queue now. Another window may have run the `/new` or `/fork`,
+ * or used it up, so what is stored counts, not what this window last knew (`own`), unless
+ * this one could not store it. */
+export function sharedQueueMode(key: string, own: 'new' | 'fork' | null): 'new' | 'fork' | null {
+  const name = 'queue-mode:' + key;
+  return isUnsaved(name) || !savedValueKey(name) ? own : savedQueueMode(key);
 }
 
 /** `/new` or `/fork` picked for the draft itself: without it, sending the draft after a
@@ -96,7 +104,9 @@ export function watchQueue(key: string, refresh: () => void) {
     if (!e.key || (prefix && e.key.startsWith(prefix))) refresh();
   };
   window.addEventListener('storage', changed);
+  const stopWaiting = onRecoveryKey(refresh);
   return () => {
+    stopWaiting();
     set.delete(refresh);
     if (!set.size) listeners.delete(key);
     window.removeEventListener('storage', changed);

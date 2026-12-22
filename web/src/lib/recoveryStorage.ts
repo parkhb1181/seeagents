@@ -21,7 +21,7 @@ export function prepareRecovery(): Promise<void> {
       });
       if (res.ok) {
         const key = unb64((await res.json()).key);
-        if (key.length === 32) { desktopKey = key; saveWaiting(); }
+        if (key.length === 32) { desktopKey = key; saveWaiting(); for (const ready of [...keyWaiters]) ready(); }
       }
     } catch { /* The backend journal also preserves submitted messages. */ }
     finally {
@@ -54,6 +54,14 @@ export const isUnsaved = (name: string): boolean => unsaved.has(name);
 export function watchUnsaved(refresh: () => void): () => void {
   watching.add(refresh);
   return () => { watching.delete(refresh); };
+}
+
+const keyWaiters = new Set<() => void>();
+/** Runs `ready` when the key comes: what was saved before can be read only then, and must
+ * not be written over by a screen that opened without it. */
+export function onRecoveryKey(ready: () => void): () => void {
+  keyWaiters.add(ready);
+  return () => { keyWaiters.delete(ready); };
 }
 
 /** The key came late: save what was written meanwhile, but never over an older value. */

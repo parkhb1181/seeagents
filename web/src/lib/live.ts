@@ -227,6 +227,9 @@ export function addPending(list: Pending[], p: Pending, displayed: ChatEvent[]):
   return [...list, { ...p, cursor }];
 }
 
+// Claude records these runs as tool cards (sessions::split_shell_runs).
+const SHELL_RUN = /<bash-input>.*?<\/bash-input>(?:\s*<bash-stdout>.*?<\/bash-stdout>)?(?:\s*<bash-stderr>.*?<\/bash-stderr>)?(?:\s*\(exit code [^)]*\))?/gs;
+
 /** A loose substring/prefix match is fine for locating a live reply's turn,
  * but not for permanently acknowledging a user send. Compare the full body,
  * allowing only actual clipping/redaction and known composer context. */
@@ -234,7 +237,13 @@ function pendingMatches(event: ChatEvent, p: Pending): boolean {
   const have = normalize(event.text);
   if (!have) return false;
   const clipped = event.truncated && have.endsWith('…');
-  for (const text of [p.recordText ?? p.text, p.text]) {
+  const candidates = [p.text];
+  if (p.recordText) {
+    candidates.push(p.recordText);
+    if (p.key.startsWith('claude:') && p.recordText.startsWith('<bash-input>'))
+      candidates.push(p.recordText.replace(SHELL_RUN, ''));
+  }
+  for (const text of candidates) {
     const want = normalize(text);
     if (!want) continue;
     if (have === want || clipped && want.startsWith(have.slice(0, -1).trimEnd())) return true;
@@ -351,20 +360,34 @@ export function createPendingOutbox(durable = false) {
   };
   return {
     get: () => list,
-    restore(items: Pending[]) {
+    restore(local: Pending[], server: Pending[] = []) {
       const added: Pending[] = [];
-      const known = new Set(list.map(p => p.receipt));
-      for (const p of items) {
-        if (!p.receipt || known.has(p.receipt)) continue;
+      const known = new Map(list.map(p => [p.receipt, p.key]));
+      // Only server receipts can correct a fork whose response was lost.
+      const resolved = new Map(server.map(p => [p.receipt, p.key]));
+      const current = list.map(p => {
+        const key = p.receipt && resolved.get(p.receipt);
+        return key && key !== p.key && p.state === 'unconfirmed' ? { ...p, key, cursor: undefined } : p;
+      });
+      for (const p of [...local, ...server]) {
+        if (!p.receipt) continue;
+        const target = resolved.get(p.receipt);
+        if (target && target !== p.key) {
+          // commit handles the saved copy of any entry still in memory.
+          if (durable && known.get(p.receipt) !== p.key) writeRecoveryRow(p.key, p.receipt);
+          continue;
+        }
+        if (known.has(p.receipt)) continue;
         if (forgotten.get(p.receipt)) {
           // Discarded here, but the server did not hear of it: it would be back after a restart.
           void api.acknowledgeReceipt(p.receipt).catch(() => {});
           continue;
         }
-        known.add(p.receipt);
+        known.set(p.receipt, p.key);
         added.push({ ...p, id: ++seq, state: 'unconfirmed', cursor: p.cursor ?? undefined });
       }
-      if (added.length) commit([...list,...added].sort((a,b) => a.at - b.at));
+      if (added.length) commit([...current, ...added].sort((a, b) => a.at - b.at));
+      else if (current.some((p, i) => p !== list[i])) commit(current);
     },
     interrupt(key: string) {
       if (list.some(p => p.key === key && p.state === 'sent'))

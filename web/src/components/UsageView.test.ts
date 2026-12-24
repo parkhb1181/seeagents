@@ -1,6 +1,8 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { expect, it, vi } from 'vitest';
+import { api } from '../api';
 import { csvText, dailyTokens, projectFolderName, UsageTables, UsageView } from './UsageView';
 import { SidebarFoot } from './SidebarFoot';
 import { Accounts } from '../screens/Accounts';
@@ -139,6 +141,44 @@ it('shortens project labels for both path separators without merging same-named 
   expect(html).toContain('title="/Users/demo/work/repo">repo</td><td>100</td><td>$0.50</td>');
   expect(html).toContain('title="/other/repo">repo</td><td>200</td><td>$1.50</td>');
   expect(html).not.toContain('>/Users/demo/work/repo<');
+});
+
+it.each([false, true])('rolls unchanged usage past local midnight (hidden: %s)', async hidden => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(2026, 11, 25, 23, 59, 50));
+  const doc = Object.assign(new EventTarget(), { hidden: false });
+  vi.stubGlobal('document', doc);
+  vi.stubGlobal('window', Object.assign(new EventTarget(), { setTimeout, clearTimeout }));
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const read = vi.spyOn(api, 'getUsage').mockImplementation(async () => ({
+    rows: [{ ...row, day: '2026-12-25' }], skipped: { oversized: 0, unparsable: 0, unreadable_files: 0 },
+  }));
+  let view: ReactTestRenderer;
+  const lastDay = () => view.root.findByType('figure').findAllByType('span').at(-1)?.children;
+  try {
+    await act(async () => { view = create(createElement(UsageView)); });
+    expect(lastDay()).toEqual(['12-25']);
+    if (hidden) {
+      doc.hidden = true;
+      doc.dispatchEvent(new Event('visibilitychange'));
+    }
+    await act(async () => { await vi.advanceTimersByTimeAsync(35_000); });
+    if (hidden) {
+      expect(read).toHaveBeenCalledTimes(1);
+      doc.hidden = false;
+      await act(async () => { doc.dispatchEvent(new Event('visibilitychange')); });
+    }
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(lastDay()).toEqual(['12-26']);
+    const latest = view.root.findByType('details').findAllByType('tr').at(-1)!;
+    expect(latest.findByType('th').children).toEqual(['2026-12-26']);
+    expect(latest.findByType('td').children).toEqual(['0']);
+  } finally {
+    await act(async () => view?.unmount());
+    read.mockRestore();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
 });
 
 it('preserves empty calendar days and all token categories in daily totals', () => {

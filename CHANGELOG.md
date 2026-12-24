@@ -19,6 +19,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 - Every way to hand a conversation to another agent asks first and names the messages that go along.
 
 ### Fixed
+- Claude messages with shell output and attachments leave the queue, fork delivery warnings follow the message, queued Codex turns show their own result, and Usage rolls over at local midnight.
 - `seeagents delegate --help` shows usage without starting an agent. Invalid options before the task are reported.
 - Failed quota refreshes show when the displayed values were last confirmed, or say when that time is unknown.
   If Codex OAuth authentication fails, SeeAgents can read usage from a CLI login with the same account ID and email.

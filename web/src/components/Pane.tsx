@@ -22,7 +22,7 @@ import type { BoardSession, PaneRef } from '../types';
 import type { OpenAgent } from './AgentsButton';
 import { Transcript } from './Transcript';
 import { useSessionEvents } from './sessionEvents';
-import { readRecoveryRows, writeRecoveryRow } from '../lib/recoveryStorage';
+import { readRecoveryRows } from '../lib/recoveryStorage';
 import { pendingOutbox, type Pending } from '../lib/live';
 import { useDocumentVisible, useFollowLive, useLiveSelect, useLiveStore } from '../lib/useLive';
 import { shallowEqualProps } from '../lib/share';
@@ -189,14 +189,7 @@ function PaneView({
     if (phoneMode()) pendingOutbox.restore(local);
     else void api.recoveryRows(paneRef.provider, paneRef.id, abort.signal)
       .then(rows => {
-        if (abort.signal.aborted) return;
-        const resolved = new Map(rows.map(row => [row.receipt, row.key]));
-        const hereOrUnknown = local.filter(p => {
-          if (!p.receipt || !resolved.has(p.receipt) || resolved.get(p.receipt) === here) return true;
-          writeRecoveryRow(here, p.receipt);
-          return false;
-        });
-        pendingOutbox.restore([...hereOrUnknown, ...rows]);
+        if (!abort.signal.aborted) pendingOutbox.restore(local, rows);
       }).catch(() => { if (!abort.signal.aborted) pendingOutbox.restore(local); });
     return () => abort.abort();
   }, [here, paneRef.provider, paneRef.id]);

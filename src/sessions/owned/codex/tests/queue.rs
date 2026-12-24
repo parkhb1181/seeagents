@@ -155,6 +155,64 @@ async fn model_and_effort_changes_start_new_turns_in_fifo_order() {
 }
 
 #[tokio::test]
+async fn queued_turn_reports_its_own_result_after_a_failure() {
+    use crate::board::status::{Status, managed_end};
+
+    with_server(async |server| {
+        let other = Choice {
+            model: Some("model-b".into()),
+            ..Choice::default()
+        };
+        for (thread, result, expected) in [
+            ("queued-success", "completed", Status::Done),
+            ("queued-failure", "failed", Status::Failed),
+        ] {
+            first_turn(server, thread, &Choice::default(), "one").await;
+            queue_message(thread, "switch model", &other).await;
+            complete(server, thread, "one", "failed").await;
+            accept_start(server, thread, "switch model", &other, "two").await;
+            assert!(
+                registry::get(&key(CODEX, thread))
+                    .unwrap()
+                    .last_error
+                    .is_none()
+            );
+            complete(server, thread, "two", result).await;
+            server.barrier().await;
+            let record = registry::get(&key(CODEX, thread)).unwrap();
+            assert_eq!(record.last_error.is_some(), expected == Status::Failed);
+            assert_eq!(
+                managed_end(record.last_error.is_some(), live::end_reason(CODEX, thread)),
+                Some(expected)
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn withdrawn_queued_turn_keeps_the_previous_failure() {
+    with_server(async |server| {
+        let thread = "withdrawn-queue";
+        let other = Choice {
+            model: Some("model-b".into()),
+            ..Choice::default()
+        };
+        first_turn(server, thread, &Choice::default(), "one").await;
+        let (_, later) = tracked(try_turn(thread, "queued", &other)).await.unwrap();
+        // Withdraw after finish reserves the start, before the spawned task runs.
+        finish(thread, Some("one"), Some("first failed".into()), false);
+        let later = later.unwrap();
+        assert!(later.1.take_back());
+        assert!(outcome(later).await.is_err());
+        server.barrier().await;
+        let record = registry::get(&key(CODEX, thread)).unwrap();
+        assert_eq!(record.last_error.as_deref(), Some("first failed"));
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn rejected_queued_start_releases_the_following_message() {
     with_server(async |server| {
         let thread = "refused-choice-test";

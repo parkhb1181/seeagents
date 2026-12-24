@@ -412,6 +412,11 @@ impl OAuthManager {
         };
         let result = match account {
             Ok(mut account) => {
+                // A rate limit is remembered by id: it must not hit a workspace colleague.
+                if account.provider == ProviderKind::Codex {
+                    let saved = store.snapshot().await.accounts;
+                    providers::codex::resolve_account_id(&mut account, &saved);
+                }
                 providers::sync_account(http, &mut account).await;
                 self.save_account(store, account, explicit_label, http)
                     .await

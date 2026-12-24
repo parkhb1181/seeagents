@@ -1065,6 +1065,7 @@ async fn execute(
         child.stderr.take().ok_or("missing sub-agent stderr")?,
     ));
     let mut answered = None;
+    let turn = crate::sessions::UnnamedTurn::start();
     let wait = async {
         let (sent, reply) = tokio::join!(
             async move { stdin.write_all(input.as_bytes()).await },
@@ -1072,6 +1073,7 @@ async fn execute(
         );
         let finished = reply.as_ref().is_ok_and(|r| r.finished);
         answered = Some((sent, reply));
+        drop(turn);
         if finished {
             // The answer is in; a descendant may still keep the leader or a pipe busy.
             tokio::time::timeout(EXIT_GRACE, child.wait()).await.ok()

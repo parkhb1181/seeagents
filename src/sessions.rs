@@ -19,6 +19,7 @@ use std::{
 
 #[derive(Debug, Default)]
 struct RunTracker {
+    unnamed: usize,
     running: HashMap<String, bool>,
     pids: HashMap<String, u32>,
     cancelled: HashMap<String, bool>,
@@ -30,6 +31,51 @@ struct RunTracker {
 fn run_tracker() -> &'static Mutex<RunTracker> {
     static TRACKER: OnceLock<Mutex<RunTracker>> = OnceLock::new();
     TRACKER.get_or_init(|| Mutex::new(RunTracker::default()))
+}
+
+/// Schedules use the same tracker as interactive turns, including legacy resumes.
+/// Copy only active keys so we don't hold the tracker while consulting live state.
+pub(crate) fn working_turns() -> usize {
+    working_in(run_tracker())
+}
+
+fn working_in(tracker: &Mutex<RunTracker>) -> usize {
+    let tracker = tracker.lock().unwrap_or_else(|e| e.into_inner());
+    let unnamed = tracker.unnamed;
+    let active: Vec<_> = tracker
+        .running
+        .iter()
+        .filter(|(_, running)| **running)
+        .map(|(key, _)| key.clone())
+        .collect();
+    drop(tracker);
+    unnamed
+        + active
+            .iter()
+            .filter(|key| !owned::live::waiting(key))
+            .count()
+}
+
+/// Count work without a session key until it registers or exits, including cancellation.
+pub(crate) struct UnnamedTurn(());
+
+impl UnnamedTurn {
+    pub(crate) fn start() -> Self {
+        run_tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unnamed += 1;
+        Self(())
+    }
+}
+
+impl Drop for UnnamedTurn {
+    fn drop(&mut self) {
+        run_tracker()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unnamed -= 1;
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2731,6 +2777,7 @@ async fn monitor_new_codex(
     dir: PathBuf,
     picks: perm::Picks,
 ) -> Result<Option<String>, String> {
+    let turn = UnnamedTurn::start();
     let stderr = child.stderr.take().expect("piped stderr");
     let stdout = child.stdout.take().expect("piped stdout");
     let errors = tokio::spawn(read_capped(stderr, 64 * 1024));
@@ -2740,6 +2787,7 @@ async fn monitor_new_codex(
     let (status, written) = tokio::join!(child.wait(), async move {
         stdin.write_all(prompt.as_bytes()).await
     });
+    drop(turn);
     let status = status.and_then(|s| {
         if s.success() {
             written.map(|_| s)
@@ -3601,6 +3649,27 @@ async fn start_session_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_awake_counts_work_but_skips_idle_and_waiting_sessions() {
+        use owned::live::{self, Ev};
+        let tracker = Mutex::new(RunTracker::default());
+        let id = "keep-awake-waiting";
+        let claude = ProviderKind::Claude;
+        tracker.lock().unwrap().running = HashMap::from([
+            (owned::key(claude, id), true),
+            ("codex:idle".into(), false),
+            ("antigravity:tool".into(), true),
+        ]);
+        assert_eq!(working_in(&tracker), 2);
+        live::apply(claude, id, Ev::RequiresAction);
+        assert_eq!(working_in(&tracker), 1);
+        tracker.lock().unwrap().running.remove("antigravity:tool");
+        assert_eq!(working_in(&tracker), 0);
+        tracker.lock().unwrap().unnamed = 1;
+        assert_eq!(working_in(&tracker), 1);
+        live::ended(claude, id);
+    }
 
     #[tokio::test]
     async fn a_prompt_taken_back_while_it_waited_is_not_sent() {

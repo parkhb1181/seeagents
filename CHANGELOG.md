@@ -5,6 +5,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
+- On macOS and Windows, you can keep the computer awake while SeeAgents runs agents and still let the display sleep.
 - Choose Enter, Shift+Enter or Cmd/Ctrl+Enter to send messages in General settings.
 - Review notes stay after a restart or a change of agent until they are put in a message.
 - Handing a conversation to another agent shows the folder, branch and number of uncommitted files first.

@@ -44,6 +44,9 @@ pub struct Snapshot {
     pub version: u64,
     /// A turn is running.
     pub running: bool,
+    /// Claude can report this even before we receive the approval request.
+    #[serde(skip)]
+    requires_action: bool,
     /// Present only while no new provider progress has been observed for a minute.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_health: Option<TurnHealth>,
@@ -311,6 +314,7 @@ pub enum Ev {
     End,
     /// A turn runs, maybe one the agent started on its own (a background task woke it).
     Running,
+    RequiresAction,
     /// A predicted next message (Claude `--prompt-suggestions`), after the turn's result.
     Suggest(String),
     /// The conversation was summarised.
@@ -386,6 +390,7 @@ impl Snapshot {
                 self.awaiting_record = true;
             }
             Ev::End | Ev::Interrupted => {
+                self.requires_action = false;
                 self.end_reason = Some(
                     if ev == Ev::Interrupted || self.end_reason == Some("interrupted") {
                         "interrupted"
@@ -397,7 +402,8 @@ impl Snapshot {
                 self.done = true;
                 self.compacting = false;
             }
-            Ev::Running => {
+            Ev::Running | Ev::RequiresAction => {
+                self.requires_action = ev == Ev::RequiresAction;
                 if !self.running {
                     self.new_segment(None);
                     self.running = true;
@@ -500,6 +506,15 @@ const MAX_QUIET: usize = 256;
 
 static LIVE: LazyLock<Mutex<HashMap<String, watch::Sender<Snapshot>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) fn waiting(key: &str) -> bool {
+    LIVE.lock().is_ok_and(|map| {
+        map.get(key).is_some_and(|tx| {
+            let s = tx.borrow();
+            s.requires_action || !s.approvals.is_empty()
+        })
+    })
+}
 
 fn new_channel() -> watch::Sender<Snapshot> {
     watch::channel(Snapshot {
@@ -732,7 +747,7 @@ pub fn claude_event(v: &Value) -> Option<Ev> {
             }
             "session_state_changed" => match v.get("state").and_then(Value::as_str)? {
                 "idle" => Some(Ev::End),
-                // `requires_action`: still in the turn, waiting on an answer.
+                "requires_action" => Some(Ev::RequiresAction),
                 _ => Some(Ev::Running),
             },
             _ => None,
@@ -992,7 +1007,10 @@ mod tests {
         assert!(s.running && !s.done && s.text.is_empty());
         let seg = s.segment;
         s.apply(claude_event(&state("requires_action")).unwrap());
+        assert!(s.requires_action);
         assert_eq!(s.segment, seg, "still the same turn");
+        s.apply(claude_event(&state("running")).unwrap());
+        assert!(!s.requires_action);
         s.apply(claude_event(&state("idle")).unwrap());
         assert!(!s.running && s.done);
     }
@@ -1286,6 +1304,7 @@ mod tests {
         // A stale list handed in late never replaces what the table holds now.
         let (k, id) = ("claude:live-test-approvals", "live-test-approvals");
         let rx = subscribe(ProviderKind::Claude, id);
+        assert!(!waiting(k));
         let input = json!({"file_path": "a.txt"});
         let ask = crate::approvals::open_owned(
             crate::approvals::Ask {
@@ -1302,8 +1321,10 @@ mod tests {
         );
         let stale = crate::approvals::owned_for("claude", id);
         assert_eq!(rx.borrow().approvals, stale);
+        assert!(waiting(k));
         crate::approvals::close_owned(&ask);
         set_approvals(k, stale);
         assert!(rx.borrow().approvals.is_empty());
+        assert!(!waiting(k));
     }
 }

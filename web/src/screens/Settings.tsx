@@ -425,6 +425,7 @@ export function Settings() {
         { kind: 'text', label: t('set.codexPath'), desc: t('set.pathDesc'), value: s.sessions.codexPath ?? '', placeholder: t('set.auto'), set: (v) => patch({ sessions: { codexPath: v.trim() || null } }) },
         { kind: 'select', label: t('set.stale'), desc: t('set.staleDesc'), value: String(s.sessions.staleMinutes), options: minutes([15, 30, 60]), set: (v) => patch({ sessions: { staleMinutes: Number(v) } }) },
         { kind: 'toggle', label: t('set.probe'), desc: t('set.probeDesc'), value: s.sessions.processProbe, set: (v) => patch({ sessions: { processProbe: v } }) },
+        { kind: 'toggle', label: t('set.keepAwake'), desc: t('set.keepAwakeDesc'), value: s.sessions.keepAwake, set: (v) => patch({ sessions: { keepAwake: v } }) },
         { kind: 'toggle', label: t('set.suggest'), desc: t('set.suggestDesc'), value: s.sessions.promptSuggestions !== false, set: (v) => patch({ sessions: { promptSuggestions: v } }) },
         { kind: 'toggle', label: t('profile.auto'), desc: t('profile.autoDesc'), value: s.sessions.autoContinueOtherAccount === true, set: (v) => patch({ sessions: { autoContinueOtherAccount: v } }) },
         { kind: 'toggle', label: t('set.restore'), desc: t('set.restoreDesc'), value: s.sessions.restoreLayout, set: (v) => patch({ sessions: { restoreLayout: v } }) },

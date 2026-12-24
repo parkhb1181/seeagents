@@ -32,6 +32,7 @@ mod git_ops;
 mod gpt_accounts;
 mod handoff;
 pub mod i18n;
+mod keep_awake;
 mod library;
 pub mod logging;
 mod mcp;

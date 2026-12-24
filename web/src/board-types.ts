@@ -229,6 +229,7 @@ export interface Settings {
     doneHideMinutes: number;
     boardHours: number;
     processProbe: boolean;
+    keepAwake: boolean;
     ownedIdleMinutes?: number;
     autoCompact?: boolean;
     compactIdleMinutes?: number;

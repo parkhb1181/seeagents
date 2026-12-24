@@ -668,8 +668,16 @@ pub async fn run(opts: ServerOptions) -> Result<ServerHandle> {
     let checkpoints = state.checkpoints.clone();
     let checkpoint_lease = lease.clone();
     background.push(tokio::spawn(async move {
+        // Aborting this task on server shutdown (including desktop quit) drops
+        // the sleep hold before the task gives up its data directory lease.
+        let mut keep_awake = crate::keep_awake::monitor();
+        let mut last_check = Instant::now();
         loop {
             tokio::time::sleep(Duration::from_millis(400)).await;
+            if last_check.elapsed() >= Duration::from_secs(2) {
+                keep_awake();
+                last_check = Instant::now();
+            }
             if checkpoints.has_sessions() {
                 let checkpoints = checkpoints.clone();
                 let lease = checkpoint_lease.clone();

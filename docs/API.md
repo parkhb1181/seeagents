@@ -142,7 +142,7 @@ The full `Settings` object with defaults filled in. Defaults:
   "sessions": {
     "extraClaudeRoots": [], "extraCodexRoots": [], "claudePath": null, "codexPath": null,
     "staleMinutes": 30, "doneHideMinutes": 0, "boardHours": 720,
-    "processProbe": true, "restoreLayout": true, "ownedIdleMinutes": 60, "ownedMax": 8,
+    "processProbe": true, "keepAwake": false, "restoreLayout": true, "ownedIdleMinutes": 60, "ownedMax": 8,
     "autoCompact": true, "compactIdleMinutes": 54, "compactMinTokens": 200000,
     "promptSuggestions": true
   },
@@ -185,6 +185,7 @@ settings that did not take effect; sending them again tries again.
 | `externalNotify.kind`, `externalNotify.url` | `off`, `ntfy` or `webhook`, and a destination URL | forwards selected notices when configured. Not checked on save: a URL that is not `https` (or `http` to `localhost` / `127.0.0.1`) is stored but never sent to |
 | `sessions.extraClaudeRoots` / `extraCodexRoots` | ≤ 16 absolute paths (or `~/…`) | scanned in addition to `~/.claude/projects` / `~/.codex/sessions`; the folder itself or its parent is accepted |
 | `sessions.promptSuggestions` | Boolean (default true) | Ask Claude for a likely next message after each turn (`suggestion` in the live view). |
+| `sessions.keepAwake` | Boolean (default false) | On macOS and Windows, prevent idle system sleep while this server runs a turn, including scheduled and delegated work. Idle sessions and turns waiting for input do not count. The display can sleep. No effect on Linux. |
 | `sessions.autoContinueOtherAccount` | Boolean (default false) | Automatically continue managed Claude sessions stopped at a usage limit on another ready account. |
 | `sessions.claudePath` / `codexPath` | absolute path or `null` | CLI used for send / new session; a path that no longer exists falls back to auto-discovery |
 | `sessions.staleMinutes` | 1–1440 | quiet longer than this with no owning process = `stopped` |

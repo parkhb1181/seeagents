@@ -696,6 +696,8 @@
     "export": "내보내기",
     "delegate": "다른 모델에 자동 위임",
     "delegateDesc": "Claude Code와 Codex가 검토·독립 작업을 서로에게 알아서 맡김 (짧은 답만 돌려받고, 한도가 많이 남은 쪽으로). 켜면 ~/.claude 와 ~/.codex 에 스킬 파일을 넣고, 끄면 지웁니다.",
+    "keepAwake": "에이전트 작업 중 절전 방지",
+    "keepAwakeDesc": "macOS와 Windows에서 SeeAgents가 작업할 때만 절전을 막습니다. 답변 대기 중에는 적용되지 않으며 화면은 꺼질 수 있습니다.",
     "suggest": "다음 메시지 추천",
     "suggestDesc": "Claude 답변이 끝나면 다음에 보낼 만한 메시지를 입력창 위에 보여줍니다. 사용량이 조금 더 듭니다. 바꾼 설정은 다음 메시지부터 적용됩니다.",
     "nReset": "한도 초기화 알림",

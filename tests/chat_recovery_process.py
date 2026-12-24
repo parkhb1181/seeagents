@@ -29,6 +29,7 @@ def exercise(binary, directory, mode):
     fixture.write_text(
         "#!" + sys.executable + "\n"
         "import json,sys,time,pathlib\n"
+        "if '--warm-up' in sys.argv: sys.exit()\n"
         "sys.stdin.readline()\n"
         "def answer(text):\n"
         " print(json.dumps({'type':'assistant','message':{'id':'test','content':text}}), flush=True)\n"
@@ -43,6 +44,8 @@ def exercise(binary, directory, mode):
         "  print(json.dumps({'type':'result','is_error':False}), flush=True)\n"
     )
     fixture.chmod(0o700)
+    # macOS can hold a new executable for half a minute at its first start.
+    subprocess.run([fixture, "--warm-up"], check=True)
 
     def start():
         child = subprocess.Popen(
@@ -240,6 +243,7 @@ def exercise(binary, directory, mode):
 
 if __name__ == "__main__":
     binary = str(Path(sys.argv[1]).resolve())
+    subprocess.run([binary, "--version"], check=True, stdout=subprocess.DEVNULL)
     for mode in (sys.argv[2:] or ("normal", "crash", "offline", "codex-interrupted", "commit")):
         with tempfile.TemporaryDirectory(prefix="seeagents-recovery-") as directory:
             exercise(binary, directory, mode)

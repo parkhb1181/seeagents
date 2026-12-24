@@ -5,6 +5,7 @@ All notable changes to SeeAgents are listed here. The format follows Keep a Chan
 ## [Unreleased]
 
 ### Added
+- A queued `/fork` stays with its first message. Copying an unconfirmed fork into an empty composer restores the fork choice.
 - Where the browser supports Web Locks, only one tab at a time can start a session from the same draft.
 - While Antigravity is sending a draft, you can queue an edit without sending the original twice, even after reopening the conversation.
 - The desktop waits past the relay’s 10-second window between pushes to each phone, even after reconnecting. It groups pending approvals and sends them first. Up to three recent ordinary notices wait for the next free slot.

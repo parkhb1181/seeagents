@@ -3,7 +3,7 @@ import { MaskedContent } from './MaskedContent';
 import { IconButton, EmptyState } from './common';
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useImperativeHandle, useSyncExternalStore, type Ref, type KeyboardEvent } from 'react';
 import { CornerDownLeft, Plus, Sparkles, Square, SquareArrowOutUpRight, X } from 'lucide-react';
-import { canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedDraftMode, saveDraftMode, savedQueueMode, saveQueueMode, sharedQueueMode, waitingIds, watchQueue, type QueueEntry } from '../lib/sessionQueue';
+import { bindQueuedFork, canJoinRunningTurn, dispatchHead, sendQueuedNow, enqueue, queueEntries, changeQueued, queueExecuting, queuedMessageMode, queueWait, savedDraftMode, saveDraftMode, savedQueueMode, saveQueueMode, sharedQueueMode, waitingIds, watchQueue, type QueueEntry } from '../lib/sessionQueue';
 import { api, ApiError, isNotShared, MOCK } from '../api';
 import { approvalList, approvalsFor, hookAsksFor } from '../lib/approvals';
 import { VoiceInput } from './VoiceInput';
@@ -42,6 +42,7 @@ import { errorText } from '../lib/apiError';
 export interface ComposerInsert {
   text: string;
   seq: number;
+  fork?: boolean;
   /** append (default): add below the draft · replace: put in place of it · send: send it now. */
   mode?: 'append' | 'replace' | 'send';
 }
@@ -49,7 +50,7 @@ export interface ComposerInsert {
 /** Messages shown in the transcript from the moment Enter is pressed. */
 export interface Outbox {
   /** Show `text` as being sent; returns its id. */
-  add: (text: string, recordText: string, receiptId?: string) => number;
+  add: (text: string, recordText: string, receiptId?: string, fork?: boolean) => number;
   /** It went through, to session `key` (a new branch has its own). */
   sent: (id: number, key: string) => void;
   receipt?: (id: number) => NonNullable<Parameters<typeof api.sendPrompt>[0]['receipt']> | undefined;
@@ -223,6 +224,10 @@ export const SessionComposer = memo(function SessionComposer({
     if (!insert || !freshInsert(insert.seq, handledInsert.current)) return;
     handledInsert.current = insert.seq;
     recall.current = -1;
+    if (insert.fork && !text && !images.length && !runs.length) {
+      setNewNext(false);
+      setForkNext(true);
+    }
     if (insert.mode === 'send') {
       if (sendLock.current || busy || locked) {
         setNotice({ tone: 'ok', text: t('composer.resendDraft') });
@@ -497,7 +502,7 @@ export const SessionComposer = memo(function SessionComposer({
     const immediate = mode === 'now';
     // A queued message follows a `/fork` or `/new` queued before it, never a mode the
     // draft has switched on since (that would send it to another session).
-    const queuedMode = override === undefined || (queued && !immediate) ? queueMode : null;
+    const queuedMode = override === undefined ? sharedQueueMode(key, queueMode) : queued && !immediate ? queueMode : null;
     const raw = (override ?? text).trim();
     if ((!raw && (override !== undefined || images.length === 0)) || locked || (override === undefined && attaching > 0)) return;
     if (override === undefined && bash) {
@@ -518,13 +523,14 @@ export const SessionComposer = memo(function SessionComposer({
         if (!commands) return;
       }
     }
+    const draftFork = draftMode === 'fork' || (queuedMode === 'fork' && !queueEntries(key).some(row => row.kind === 'message'));
     const payload: Parameters<typeof api.sendPrompt>[0] = queued ? { ...queued.payload, ...(queuedMode === 'fork' ? { fork: true, route: undefined } : {}) } : {
       provider: session.provider,
       session_id: session.id,
       cwd: session.cwd,
       prompt: override === undefined ? withContext(raw) : raw,
       ...choice,
-      ...((override === undefined && forkNext) || takeOver ? { fork: true } : live ? { route: 'live' as const } : {}),
+      ...((override === undefined && draftFork) || takeOver ? { fork: true } : live ? { route: 'live' as const } : {}),
     };
     const starting = newNext && (queued ? queuedMode === 'new' : override === undefined);
     if (!canNew && (starting || payload.fork)) {
@@ -550,7 +556,7 @@ export const SessionComposer = memo(function SessionComposer({
       return;
     }
     // On screen at once; the composer is free for the next message.
-    const pendingId = outbox.add(raw || payload.prompt, payload.prompt, queued?.id);
+    const pendingId = outbox.add(raw || payload.prompt, payload.prompt, queued?.id, payload.fork);
     if (raw) sentHere.current = [...sentHere.current, raw].slice(-50);
     recall.current = -1;
     // Antigravity can hand the prompt to the clipboard. Keep the original draft
@@ -800,6 +806,7 @@ export const SessionComposer = memo(function SessionComposer({
       else if (c.name === 'new') beginNew(deferred);
       else if (c.name === 'stop') stop();
       else if (c.name === 'fork') {
+        if (deferred && bindQueuedFork(key)) return;
         setNewNext(false);
         setForkNext(true);
         setModeFromQueue(deferred);
@@ -976,6 +983,11 @@ export const SessionComposer = memo(function SessionComposer({
   };
   const syncMode = useRef(syncQueueMode);
   syncMode.current = syncQueueMode;
+  useEffect(() => {
+    if (savedQueueMode(key) !== 'fork' || !bindQueuedFork(key)) return;
+    saveQueueMode(key, null);
+    syncMode.current();
+  }, [key, queue, queueMode]);
   useEffect(() => {
     const changed = (e: StorageEvent) => {
       if (!e.key || e.key === savedValueKey('queue-mode:' + key) || e.key === savedValueKey('draft-permission:' + key)) syncMode.current();

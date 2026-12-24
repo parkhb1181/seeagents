@@ -7,7 +7,9 @@ import { allSessions } from '../lib/status';
 import { createLiveStore } from '../lib/useLive';
 import { buildBoard } from '../mock/fixtures';
 import { prepareRecovery, savedValue, savedValueKey, saveValue } from '../lib/recoveryStorage';
-import { enqueue, queueEntries, savedQueueMode, saveQueueMode } from '../lib/sessionQueue';
+import { changeQueued, enqueue, queueEntries, savedQueueMode, saveQueueMode, sendQueuedNow } from '../lib/sessionQueue';
+import { Pane } from './Pane';
+import { Transcript } from './Transcript';
 import { NewSessionPane } from './NewSessionDialog';
 import { DEFAULT_SETTINGS } from '../state/defaults';
 import { SessionComposer, type Outbox } from './SessionComposer';
@@ -22,6 +24,9 @@ import { phoneDraftPane } from '../lib/draftPane';
 import { DraftAttachments } from './MessageImages';
 import { ProviderField } from './SessionFields';
 
+vi.mock('./Transcript', () => ({ Transcript: () => null }));
+vi.mock('./PaneHeader', () => ({ PaneHeader: () => null }));
+
 const session = { ...allSessions(buildBoard()).find(s => s.provider === 'claude')!, status: 'idle' as const, root_status: undefined, needs: null, managed: true, writer: undefined } as unknown as Parameters<typeof SessionComposer>[0]['session'];
 const key = 'claude:' + session.id;
 const listeners = new Set<(e: { key: string | null }) => void>();
@@ -35,7 +40,7 @@ function phoneOutbox() {
   return {
     ...rows,
     interrupt: () => rows.interrupt(key),
-    add: (text: string, record: string, receipt?: string) => rows.add(key, text, record, [], receipt),
+    add: (text: string, record: string, receipt?: string, fork?: boolean) => rows.add(key, text, record, [], receipt, fork),
     receipt: (id: number) => {
       const row = rows.get().find(p => p.id === id)!;
       return { id: row.receipt!, at: row.at };
@@ -66,7 +71,7 @@ beforeEach(async () => {
     getItem: (k: string) => rows.get(k) ?? null, setItem: (k: string, v: string) => { rows.set(k, v); }, removeItem: (k: string) => { rows.delete(k); },
   });
   vi.stubGlobal('window', { ...target, setTimeout, clearTimeout, setInterval, clearInterval, innerWidth: 1000, innerHeight: 800, matchMedia: () => ({ matches: false, ...target }) });
-  vi.stubGlobal('document', { ...target, hidden: false, body: {}, activeElement: null });
+  vi.stubGlobal('document', { ...target, hasFocus: () => false, hidden: false, body: {}, activeElement: null });
   vi.stubGlobal('getComputedStyle', () => ({ maxHeight: '200px', lineHeight: '20px' }));
   vi.stubGlobal('navigator', {});
   vi.stubGlobal('location', new URL('http://127.0.0.1:4747'));
@@ -539,7 +544,7 @@ it('keeps a refused phone message and its attachment separate from the next draf
   await act(async () => { sendButton().onClick(); });
   await typeMessage('second');
   await act(async () => refuse());
-  expect(outbox.add).toHaveBeenCalledWith('first', expect.stringContaining('/sent.png'), undefined);
+  expect(outbox.add).toHaveBeenCalledWith('first', expect.stringContaining('/sent.png'), undefined, undefined);
   expect(outbox.discard).not.toHaveBeenCalled();
   expect(outbox.failed).toHaveBeenCalledWith(1, expect.stringContaining('not shared'), expect.any(Function));
   expect(readDraft(key)).toEqual({ text: 'second', images: [] });
@@ -587,11 +592,112 @@ it('consumes a fork even when the response immediately unmounts the source', asy
   expect(savedValue('draft-mode:' + key)).toBeUndefined();
 });
 
+const queueFork = () => enqueue(key, { kind: 'command', text: '/fork', command: { name: 'fork', kind: 'app', scope: 'app', description: '', insert: '' }, args: '' });
+
+it.each(['command', 'saved mode'])('keeps a queued fork on the first message while its readiness check waits (%s)', async source => {
+  if (source === 'command') queueFork();
+  else saveQueueMode(key, 'fork');
+  enqueue(key, message('branch'));
+  let release!: () => void;
+  vi.mocked(api.liveSnapshot).mockImplementation(async () => {
+    if (queueEntries(key)[0].text === 'branch') await new Promise<void>(resolve => { release = resolve; });
+    throw new ApiError(404, 'not_found');
+  });
+  await mount();
+  expect(queueEntries(key).map(row => row.text)).toEqual(['branch']);
+  await typeMessage('ordinary');
+  await act(async () => sendButton().onClick());
+  expect(api.sendPrompt).not.toHaveBeenCalled();
+  await act(async () => release());
+  await wait();
+  expect(vi.mocked(api.sendPrompt).mock.calls.map(([p]) => [p.prompt, p.fork])).toEqual([
+    ['branch', true], ['ordinary', undefined],
+  ]);
+});
+
+it.each(['remove', 'send now'])('consumes a waiting fork even before the command runs (%s)', async action => {
+  queueFork();
+  enqueue(key, message('branch'));
+  enqueue(key, message('ordinary'));
+  const id = queueEntries(key).find(row => row.text === 'branch')!.id;
+  if (action === 'remove') await changeQueued(key, id);
+  else {
+    const run = vi.fn(async () => {});
+    await sendQueuedNow(key, id, () => true, run);
+    expect(run).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ payload: expect.objectContaining({ prompt: 'branch', fork: true }) }));
+  }
+  await mount();
+  await wait();
+  expect(vi.mocked(api.sendPrompt).mock.calls.map(([p]) => [p.prompt, p.fork])).toEqual([['ordinary', undefined]]);
+});
+
+it('uses a queued fork with no waiting message for the next typed message', async () => {
+  queueFork();
+  await mount();
+  await typeMessage('branch');
+  await act(async () => sendButton().onClick());
+  expect(api.sendPrompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt: 'branch', fork: true }));
+});
+
+it.each([true, false])('checks the other window before its storage event arrives (fork available: %s)', async available => {
+  if (!available) saveQueueMode(key, 'fork');
+  await mount();
+  saveQueueMode(key, available ? 'fork' : null);
+  await typeMessage('direct');
+  await act(async () => sendButton().onClick());
+  expect(vi.mocked(api.sendPrompt).mock.calls[0][0].fork).toBe(available || undefined);
+  expect(savedQueueMode(key)).toBeNull();
+});
+
+it('removes the fork with a queued message blocked by Local session mode', async () => {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
+  queueFork();
+  enqueue(key, message('branch'));
+  enqueue(key, message('ordinary'));
+  const settings = app.useSettings;
+  vi.spyOn(app, 'useSettings').mockImplementation(() => {
+    const ctx = settings();
+    return { ...ctx, settings: { ...ctx.settings, privacy: { ...ctx.settings.privacy, localSessionsOnly: true } } };
+  });
+  await mount();
+  const [blocked] = queueEntries(key);
+  expect(blocked).toMatchObject({ text: 'branch', phase: 'claimed' });
+  expect(api.sendPrompt).not.toHaveBeenCalled();
+  await act(async () => changeQueued(key, blocked.id));
+  await wait();
+  expect(vi.mocked(api.sendPrompt).mock.calls.map(([p]) => [p.prompt, p.fork])).toEqual([['ordinary', undefined]]);
+  expect(savedQueueMode(key)).toBeNull();
+});
+
+it.each(['', 'existing'])('copies an offline phone fork back into a "%s" draft', async existing => {
+  vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
+  vi.mocked(api.sendPrompt).mockRejectedValueOnce(new Error('offline'));
+  saveValue('draft-mode:' + key, 'fork');
+  await act(async () => {
+    view = create(<Pane paneRef={session} session={session} index={0} count={1} focused={false} boardReady showClose
+      getSessions={() => [session]} onFocus={vi.fn()} onClose={vi.fn()} onSwitch={onSwitch} onOpenBranch={vi.fn()} refreshBoard={vi.fn()} />,
+      { createNodeMock: el => el.type === 'textarea' ? box : null });
+  });
+  await typeMessage('branch');
+  await act(async () => sendButton().onClick());
+  const { pending, onRetry } = view.root.findByType(Transcript).props;
+  const row = pending.at(-1);
+  expect(row.state).toBe('unconfirmed');
+  await typeMessage(existing);
+  await act(async () => onRetry(row.id));
+  await act(async () => sendButton().onClick());
+  const after = view.root.findByType(Transcript).props;
+  await act(async () => { for (const p of after.pending) after.onDiscard(p.id); });
+  expect(vi.mocked(api.sendPrompt).mock.calls.map(([p]) => [p.prompt, p.fork])).toEqual([
+    ['branch', true], [existing ? 'existing\n\nbranch' : 'branch', existing ? undefined : true],
+  ]);
+});
+
 it('applies a refused queued /fork only to its first message and its retry', async () => {
   vi.spyOn(phone, 'phoneMode').mockReturnValue(true);
   vi.mocked(api.sendPrompt).mockRejectedValueOnce(new ApiError(403, 'local_session_creation'));
   const outbox = phoneOutbox();
-  enqueue(key, { kind: 'command', text: '/fork', command: { name: 'fork', kind: 'app', scope: 'app', description: '', insert: '' }, args: '' });
+  queueFork();
   enqueue(key, message('branch'));
   enqueue(key, message('ordinary'));
   await mount(outbox);

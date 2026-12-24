@@ -136,6 +136,24 @@ export function enqueue(key: string, work: QueuedWork, demoMode = false, moved?:
 
 export function queueExecuting(id: string) { return active.has(id); }
 
+/** A queued /fork belongs to the first message behind it. When sending or removing
+ * that message early, consume the still-waiting command too. */
+export function bindQueuedFork(key: string, earlyId?: string, removing = false) {
+  const commands: string[] = [];
+  for (const row of queueEntries(key)) {
+    if (row.kind === 'command') {
+      if (row.command.name === 'fork' && row.phase === 'waiting' && !row.foreign && !row.unasked) commands.push(row.id);
+      continue;
+    }
+    if (earlyId && row.id !== earlyId) { commands.length = 0; continue; }
+    if (earlyId && (!commands.length || row.phase !== 'waiting')) return false;
+    if (!removing && !row.payload.fork && !store(key, row.id, { ...row, payload: { ...row.payload, fork: true, route: undefined } })) return false;
+    if (earlyId) for (const id of commands) store(key, id);
+    return true;
+  }
+  return false;
+}
+
 async function exclusive(key: string, id: string, run: () => Promise<void>, wait = false) {
   if (navigator.locks) await navigator.locks.request('seeagents/queue/' + key + '/' + id, { ifAvailable: !wait }, lock => lock ? run() : undefined);
   else await run();
@@ -143,6 +161,7 @@ async function exclusive(key: string, id: string, run: () => Promise<void>, wait
 
 export async function changeQueued(key: string, id: string, retry = false) {
   const change = () => {
+    if (!retry) bindQueuedFork(key, id, true);
     const entry = queueEntries(key).find(row => row.id === id);
     if (!entry || active.has(id)) return;
     if (!retry) return void store(key, id);
@@ -163,6 +182,7 @@ async function dispatchQueued<T extends QueueEntry>(
 ) {
   await exclusive(key, id, async () => {
     if (!await ready()) return;
+    if (wait) bindQueuedFork(key, id);
     const entry = select(queueEntries(key));
     if (entry?.id !== id || entry.phase !== 'waiting' || active.has(id)) return;
     active.add(id);

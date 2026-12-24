@@ -154,7 +154,7 @@ function PaneView({
   const [rewindTarget, setRewindTarget] = useState<RewindTarget | null | undefined>(undefined);
   const onRewind = useCallback((target: RewindTarget) => setRewindTarget(target), []);
   const toComposer = useCallback(
-    (text: string, mode: ComposerInsert['mode']) => setInsert((cur) => ({ text, mode, seq: (cur?.seq ?? 0) + 1 })),
+    (text: string, mode: ComposerInsert['mode'], fork?: boolean) => setInsert((cur) => ({ text, mode, fork, seq: (cur?.seq ?? 0) + 1 })),
     [],
   );
   const promptActions = useMemo(
@@ -252,10 +252,10 @@ function PaneView({
   const outbox = useMemo<Outbox>(
     () => ({
       discard,
-      add: (text, recordText, receiptId) => {
+      add: (text, recordText, receiptId, fork) => {
         setChangesOnly(false);
         setSendRevision(n => n + 1);
-        return pendingOutbox.add(here, text, recordText, eventsRef.current, receiptId);
+        return pendingOutbox.add(here, text, recordText, eventsRef.current, receiptId, fork);
       },
       sent: (id, key) => {
         pendingOutbox.sent(id, key);
@@ -275,7 +275,7 @@ function PaneView({
     setChangesOnly(false);
     setSendRevision(n => n + 1);
     const p = pendingOutbox.get().find(p => p.id === id);
-    if (p?.state === 'unconfirmed') toComposer(p.recordText || p.text, 'append');
+    if (p?.state === 'unconfirmed') toComposer(p.recordText || p.text, 'append', p.fork && !p.resolved);
     else pendingOutbox.retry(id, eventsRef.current);
   }, [toComposer]);
   // The running turn's clock: the last user message, or when this client saw the turn start.

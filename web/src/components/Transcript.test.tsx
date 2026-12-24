@@ -75,6 +75,37 @@ it('labels an unfinished tool and stops naming it after a result or a new prompt
     .toContain('<span>Thinking</span>');
 });
 
+it('shows the matching call and latest progress even when parallel tools are folded', async () => {
+  const { createLiveStore } = await import('../lib/useLive');
+  const feed = createLiveStore('codex:progress');
+  const events = ['a', 'b'].map((tool_use_id, offset) => ({
+    tool_use_id, offset, index: 0, kind: 'command', text: 'lookup ' + tool_use_id, file: '', failed: false, timestamp: '',
+  }));
+  const render = () => renderToStaticMarkup(<Transcript state={{ ...state, events }} live changesOnly={false} feed={feed} />);
+  const snap = { version: 1, segment: 1, running: true, done: false, user: null, text: '',
+    running_tools: [{ item_id: 'a', name: 'lookup', message: 'Page <2> [REDACTED]' }] };
+  feed.set(snap);
+  expect(render()).toContain('lookup a</span> · <span>Page &lt;2&gt; <span class="chip-hidden">hidden</span>');
+  expect(render()).not.toContain('lookup b</span> ·');
+  feed.set({ ...snap, version: 2, running_tools: [{ item_id: 'a', name: 'lookup', message: 'Page 3' }] });
+  expect(render()).toContain('lookup a</span> · <span>Page 3');
+  events.push({ ...events[0], kind: 'result', offset: 2, text: 'done' });
+  expect(render()).not.toContain('Page 3');
+  feed.set({ ...snap, version: 3, running: false, done: true });
+  expect(render()).not.toContain('tx-tool-progress');
+});
+
+it('shows Claude elapsed time once before the tool reaches the transcript', async () => {
+  const { createLiveStore } = await import('../lib/useLive');
+  const feed = createLiveStore('claude:progress');
+  const snap = { version: 1, segment: 1, running: true, done: false, user: null, text: '' };
+  const render = () => renderToStaticMarkup(<Transcript state={state} live changesOnly={false} feed={feed} />);
+  feed.set({ ...snap, running_tools: [{ item_id: 'a', name: 'lookup', elapsed_seconds: 72 }] });
+  expect(render().match(/1m 12s elapsed/g)).toHaveLength(1);
+  feed.set({ ...snap, version: 2 });
+  expect(render()).not.toContain('elapsed');
+});
+
 it('keeps typing dots while awaiting the record after delivery or while running', () => {
   const pending = [{ id: 1, key: 'codex:test', text: 'Prompt', at: 1, state: 'sent' as const }];
   expect(renderToStaticMarkup(<Transcript state={state} pending={pending} live={false} changesOnly={false} />)).toContain('class="tx-live"');

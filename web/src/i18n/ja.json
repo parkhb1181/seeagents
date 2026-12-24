@@ -249,6 +249,7 @@
     "replying": "返信を作成中",
     "cmdStopped": "中断",
     "cmdRunning": "実行中",
+    "toolElapsed": "{time}経過",
     "cmdOk": "完了",
     "newCount": "新着 {n} 件",
     "newCount_one": "新着 1 件",

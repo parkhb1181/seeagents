@@ -4810,6 +4810,12 @@ pub(crate) fn redact_live_text(snap: &mut owned::live::Snapshot) {
     if let Some(next) = &mut snap.suggestion {
         *next = board::redact::redact_always(next);
     }
+    for tool in &mut snap.running_tools {
+        tool.name = board::redact::redact_always(&tool.name);
+        if let Some(message) = &mut tool.message {
+            *message = board::redact::redact_always(message);
+        }
+    }
 }
 
 fn events_etag(etag: &str, redacting: bool) -> String {

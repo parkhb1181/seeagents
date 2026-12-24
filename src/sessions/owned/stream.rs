@@ -203,6 +203,7 @@ struct Seen {
     /// Claude wrote model output of the main conversation.
     output: bool,
     progress: bool,
+    tools: Vec<live::Ev>,
 }
 
 fn parse_line(cli: Cli, line: &str) -> Seen {
@@ -254,9 +255,15 @@ fn parse_line(cli: Cli, line: &str) -> Seen {
                         ..Seen::default()
                     }
                 }
-                Some("assistant" | "stream_event") => Seen {
+                Some(kind @ ("assistant" | "user" | "stream_event")) => Seen {
                     progress,
-                    output: true,
+                    output: kind != "user",
+                    tools: v["message"]["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(live::claude_tool)
+                        .collect(),
                     ..Seen::default()
                 },
                 _ => Seen {
@@ -1805,6 +1812,9 @@ impl Reader {
             // Claude resumed on its own (no state events to say so).
             set_busy(provider, &id, true);
             live::apply(provider, &id, live::Ev::Running);
+        }
+        for tool in seen.tools {
+            live::apply(provider, &id, tool);
         }
         if let Some(end) = seen.end {
             self.in_turn.with(|t| t.result(&seen.answered));
@@ -3396,6 +3406,38 @@ mod tests {
             reported_mode(&json!({"type":"system","subtype":"status","status":"compacting"})),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn claude_tool_progress_tracks_root_calls_until_result_or_idle() {
+        let id = new_uuid();
+        let mut reader = claude_reader(&id);
+        let p = ProviderKind::Claude;
+        live::sent(p, &id, "hi");
+        let view = live::subscribe(p, &id);
+        reader.line(r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"lookup","id":"a"}}}"#).await;
+        let progress = r#"{"type":"tool_progress","tool_use_id":"a","tool_name":"lookup","elapsed_time_seconds":12.5}"#;
+        reader.line(progress).await;
+        reader.line(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Checking"},{"type":"tool_use","name":"lookup","id":"a"},{"type":"tool_use","name":"lookup","id":"b"}]}}"#).await;
+        reader.line(r#"{"type":"tool_progress","tool_use_id":"a","tool_name":"lookup","parent_tool_use_id":"child","elapsed_time_seconds":99}"#).await;
+        {
+            let snap = view.borrow();
+            assert_eq!(snap.text, "Checking");
+            assert_eq!(snap.running_tools.len(), 2);
+            assert_eq!(snap.running_tools[0].elapsed_seconds, Some(12));
+            assert_eq!(snap.running_tools[1].elapsed_seconds, None);
+        }
+        reader.line(r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a"}]}}"#).await;
+        reader.line(progress).await;
+        assert_eq!(view.borrow().running_tools.len(), 1);
+        assert_eq!(view.borrow().running_tools[0].item_id, "b");
+        reader
+            .line(r#"{"type":"system","subtype":"session_state_changed","state":"idle"}"#)
+            .await;
+        reader.line(progress).await;
+        assert!(view.borrow().running_tools.is_empty());
+        assert!(view.borrow().done);
+        run_tracker().lock().unwrap().running.remove(&key(p, &id));
     }
 
     #[tokio::test]

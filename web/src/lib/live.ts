@@ -18,6 +18,7 @@ export interface LiveSnapshot {
   end_reason?: 'completed' | 'interrupted';
   cut?: boolean;
   running: boolean;
+  running_tools?: { item_id: string; name: string; message?: string; elapsed_seconds?: number }[];
   turn_health?: { last_progress_at: number; provider_active: boolean };
   user: { text: string; at: number } | null;
   /** The reply message streaming now (or the last one, with `done`). */

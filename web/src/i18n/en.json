@@ -249,6 +249,7 @@
     "replying": "Reply in progress",
     "cmdStopped": "Stopped",
     "cmdRunning": "Running",
+    "toolElapsed": "{time} elapsed",
     "cmdOk": "Done",
     "newCount": "{n} new",
     "newCount_one": "1 new",

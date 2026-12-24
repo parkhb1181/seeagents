@@ -2060,15 +2060,15 @@ impl Remote {
                 .filter(|d| d.via == Via::Relay.as_str() && event.for_device(&d.id))
                 .map(|d| d.id.clone())
                 .collect();
-            for notice in list {
-                if notice["kind"] != "approval" {
-                    for device in &devices {
-                        let recent = inner.ordinary_pushes.entry(device.clone()).or_default();
-                        recent.push_front(notice.clone());
-                        recent.truncate(MAX_ORDINARY_PUSHES);
-                    }
-                    continue;
+            // A list has its newest first, as the queue does: the phone shows the first.
+            for notice in list.iter().rev().filter(|n| n["kind"] != "approval") {
+                for device in &devices {
+                    let recent = inner.ordinary_pushes.entry(device.clone()).or_default();
+                    recent.push_front(notice.clone());
+                    recent.truncate(MAX_ORDINARY_PUSHES);
                 }
+            }
+            for notice in list.iter().filter(|n| n["kind"] == "approval") {
                 if inner
                     .approval_pushes
                     .iter()
@@ -4209,6 +4209,34 @@ mod tests {
             },
         ));
         (task, rx)
+    }
+
+    #[test]
+    fn the_newest_of_several_notices_stays_first() {
+        let remote = Remote::in_memory();
+        let (device, _) = pair(&remote, &offer_secret(&remote));
+        let notify = |titles: &[&str]| {
+            let list: Vec<_> = titles
+                .iter()
+                .map(|t| json!({"kind":"failed", "title":t}))
+                .collect();
+            remote.notify(PhoneEvent {
+                kind: "notice",
+                data: json!({ "push": list }),
+                push: true,
+                device: None,
+            });
+        };
+        let waiting = || -> Vec<String> {
+            let list = remote.pending_pushes(&device);
+            list.iter()
+                .map(|n| n["title"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        notify(&["4", "3", "2", "1"]);
+        assert_eq!(waiting(), ["4", "3", "2"]);
+        notify(&["6", "5"]);
+        assert_eq!(waiting(), ["6", "5", "4"]);
     }
 
     #[tokio::test(start_paused = true)]

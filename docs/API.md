@@ -219,6 +219,8 @@ settings that did not take effect; sending them again tries again.
   in a new branch from the end of the conversation. To branch earlier, use the
   branch icon beside a completed reply in an idle Claude or Codex session.
   For Codex, choose the final reply of a completed turn.
+  A queued `/fork` applies only to the first message behind it. Removing that message cancels the fork.
+  Copying an unconfirmed fork into an empty composer restores the fork choice.
 - **Rewind to a message.** Use the rewind icon beside your message. You can branch
   from just before it, restore files when a checkpoint is available, or select both.
   Check the preview for files marked **Remove**. To reverse a file restore, open

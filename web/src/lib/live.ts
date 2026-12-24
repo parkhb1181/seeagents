@@ -101,6 +101,7 @@ export function after(event: EventCursor, cursor: EventCursor): boolean {
 
 export interface Pending {
   receipt?: string;
+  fork?: boolean;
   /** The server recorded a fork destination for this receipt. */
   resolved?: boolean;
   id: number;
@@ -401,16 +402,16 @@ export function createPendingOutbox(durable = false) {
       subs.add(fn);
       return () => { subs.delete(fn); };
     },
-    add(key: string, text: string, recordText: string, displayed: ChatEvent[], receiptId?: string) {
+    add(key: string, text: string, recordText: string, displayed: ChatEvent[], receiptId?: string, fork?: boolean) {
       const previous = receiptId && list.find(p => p.receipt === receiptId && p.key === key);
       if (previous) return previous.id;
       const id = ++seq;
-      commit(addPending(list, { id, key, text, recordText, ...(durable ? { receipt: receiptId ?? newReceiptId() } : {}), at: Date.now(), state: 'sending' }, displayed));
+      commit(addPending(list, { id, key, text, recordText, fork, ...(durable ? { receipt: receiptId ?? newReceiptId() } : {}), at: Date.now(), state: 'sending' }, displayed));
       return id;
     },
     sent(id: number, key: string) {
       retries.delete(id);
-      update(id, p => ({ ...p, key, state: 'sent', error: undefined,
+      update(id, p => ({ ...p, key, state: 'sent', error: undefined, fork: undefined,
         // A fork has its own transcript positions, not the source's cursor.
         cursor: p.key === key ? p.cursor : undefined }));
     },
